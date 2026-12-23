@@ -1,6 +1,6 @@
 //! The process-wide VST3 registry: scan cache, leaked `PluginInfo`s, instantiation.
 
-use crate::ffi::{Bundle, Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam};
+use crate::ffi::{Bundle, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam, on_main_thread};
 use crate::plugin::Vst3Plugin;
 use crate::scan as paths;
 use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
@@ -30,6 +30,10 @@ struct Registry {
     /// number of distinct installed plugins).
     /// Each is kept with the file it was learned from: it describes that copy only.
     infos: HashMap<String, (Vst3Descriptor, &'static PluginInfo)>,
+    /// Ids in `infos` built off the main thread with choice parameters: the controller's text is
+    /// main-thread only, so their labels are step numbers. The next lookup on the main thread
+    /// builds the info again and replaces it.
+    provisional: HashSet<String>,
     /// Ids that failed to instantiate (not retried every UI frame), with the file that failed: another copy is tried.
     failed: HashMap<String, PathBuf>,
     /// Each file the last scan read, with its modified time and the plugins in it, so a scan for new plugins reads
@@ -230,6 +234,9 @@ fn helper_error(path: &Path, why: String) -> Vst3Error {
 /// which aborts) takes the app down before any error can be logged. The log file is written
 /// unbuffered, so the last `scanning` line then names the plugin that did it.
 fn read_in_process(bundles: &[PathBuf]) -> Vec<Result<Vec<Vst3Descriptor>, Vst3Error>> {
+    // A test may have just stored a progress value in these same counters.
+    #[cfg(test)]
+    let _hold = crate::isolated::hold_progress();
     let started = Instant::now();
     crate::isolated::start_progress(bundles.len());
     let mut failed = 0usize;
@@ -767,6 +774,24 @@ pub fn scan_in_background() -> crate::ScanState {
     crate::ScanState::Scanning { done, total }
 }
 
+/// A scan is running or queued on the background thread. Cheap: copies no list.
+pub fn scan_running() -> bool {
+    let r = lock();
+    r.scanning || r.background
+}
+
+/// How far a scan that is already running got. `None` when none is running, including after one
+/// ended without a list. Never starts a scan: a menu refresh can read this and stay idle.
+pub fn scan_progress() -> Option<(usize, usize)> {
+    let r = lock();
+    (r.scanning || r.background).then(crate::isolated::progress)
+}
+
+/// Whether a scan has stored its list. Copies nothing and never starts a scan.
+pub fn is_scanned() -> bool {
+    lock().scanned.is_some()
+}
+
 /// Clears the background-scan flag when the background scan ends, also if it unwinds.
 struct BackgroundDone;
 
@@ -839,6 +864,44 @@ pub(crate) fn unit_from_label(units: &str) -> Unit {
     }
 }
 
+/// Points kept of a plugin's own curve: close enough together that straight lines between them
+/// follow a frequency knob to a small part of a slider's point.
+const CURVE_POINTS: usize = 129;
+/// Evenly spaced points, less one, that tell a linear or logarithmic mapping from another curve.
+const CHECKS: u32 = 17;
+
+/// How the plugin's normalized value maps to its plain one over `lo..hi` (`plain` is the
+/// controller's `normalizedParamToPlain`): linear, logarithmic (frequency knobs), or the plugin's
+/// own curve. A stepped parameter (`smooth` false) whose steps lie on neither of the first two, or one
+/// whose value falls or stands still on the way, gets no curve: the travel could not be read back from the
+/// value. It is logarithmic when its middle is (a frequency in whole hertz strays from the exact curve
+/// where one step is a large part of the value), and linear otherwise.
+fn taper_of(plain: impl Fn(f64) -> Option<f64>, (lo, hi): (f64, f64), smooth: bool) -> Taper {
+    let close = |to: &dyn Fn(f64) -> f64, tolerance: &dyn Fn(f64) -> f64| {
+        (1..CHECKS).map(|i| f64::from(i) / f64::from(CHECKS)).all(|n| plain(n).is_some_and(|v| (v - to(n)).abs() <= tolerance(to(n))))
+    };
+    if close(&|n| lo + n * (hi - lo), &|_| 0.01 * (hi - lo)) {
+        return Taper::Linear;
+    }
+    if lo > 0.0 && close(&|n| lo * (hi / lo).powf(n), &|v| 0.01 * v) {
+        return Taper::Log;
+    }
+    let mean = (lo * hi).sqrt();
+    let no_curve = match plain(0.5) {
+        Some(mid) if lo > 0.0 && (mid - mean).abs() <= 0.01 * mean && (mid - (lo + hi) / 2.0).abs() > 0.01 * (hi - lo) => Taper::Log,
+        _ => Taper::Linear,
+    };
+    if !smooth {
+        return no_curve;
+    }
+    let points: Option<Vec<f32>> =
+        (0..CURVE_POINTS).map(|i| plain(i as f64 / (CURVE_POINTS - 1) as f64).map(|v| v as f32).filter(|v| v.is_finite())).collect();
+    match points {
+        Some(points) if points.is_sorted_by(|a, b| a < b) => Taper::Curve(Box::leak(points.into_boxed_slice())),
+        _ => no_curve,
+    }
+}
+
 fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
     let name = if p.title.is_empty() { format!("Param {}", p.id) } else { p.title.clone() };
     let base = ParamInfo {
@@ -850,6 +913,7 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
         unit: Unit::None,
         taper: Taper::Linear,
         choices: &[],
+        automatable: p.flags & PARAM_AUTOMATABLE != 0,
     };
     if p.step_count == 1 {
         return ParamInfo { unit: Unit::Toggle, default: p.default_normalized.round() as f32, ..base };
@@ -871,24 +935,15 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
     match (inst.to_plain(p.id, 0.0), inst.to_plain(p.id, 1.0)) {
         (Some(lo), Some(hi)) if hi > lo && (lo as f32).is_finite() && (hi as f32).is_finite() && (hi as f32) > (lo as f32) => {
             let default = inst.to_plain(p.id, p.default_normalized).map_or(lo, |d| d.clamp(lo, hi));
-            // A logarithmic plugin mapping (frequency knobs) shows its geometric mean at mid travel.
-            let taper = match inst.to_plain(p.id, 0.5) {
-                Some(mid)
-                    if lo > 0.0
-                        && ((mid - (lo * hi).sqrt()).abs() <= 0.01 * (lo * hi).sqrt())
-                        && (mid - (lo + hi) / 2.0).abs() > 0.01 * (hi - lo) =>
-                {
-                    Taper::Log
-                }
-                _ => Taper::Linear,
-            };
+            let taper = taper_of(|n| inst.to_plain(p.id, n), (lo, hi), p.step_count == 0);
             ParamInfo { min: lo as f32, max: hi as f32, default: default as f32, unit, taper, ..base }
         }
         _ => ParamInfo { default: p.default_normalized as f32, unit, ..base },
     }
 }
 
-/// Builds and leaks the `PluginInfo` for one plugin type. Called at most once per id (cached).
+/// Builds and leaks the `PluginInfo` for one plugin type. Called once per id (cached), or twice
+/// when the first build was off the main thread and had choice labels to read (`provisional`).
 fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
     let params: Vec<ParamInfo> =
         inst.params().iter().filter(|p| p.flags & (PARAM_HIDDEN | PARAM_READ_ONLY | PARAM_BYPASS) == 0).map(|p| param_info(inst, p)).collect();
@@ -934,9 +989,14 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
                 r.loaded.insert(desc.path.clone(), (at_load, plugins));
             }
             let info = match r.infos.get(id).filter(|(d, _)| d.path == desc.path) {
-                Some((_, i)) => *i,
-                None => {
+                Some((_, i)) if !(r.provisional.contains(id) && on_main_thread()) => *i,
+                _ => {
                     let i = build_info(&desc, &inst);
+                    if !on_main_thread() && i.params.iter().any(|p| p.unit == Unit::Choice) {
+                        r.provisional.insert(id.to_string());
+                    } else {
+                        r.provisional.remove(id);
+                    }
                     r.infos.insert(id.to_string(), (desc.clone(), i));
                     i
                 }
@@ -963,22 +1023,84 @@ pub fn instantiate_plugin(id: &str) -> Result<Vst3Plugin, Vst3Error> {
 
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     parse_id(id)?;
-    {
+    let cached = {
         let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(i) = info_for(&r, id) {
+        let cached = info_for(&r, id);
+        if let Some(i) = cached
+            && !(r.provisional.contains(id) && on_main_thread())
+        {
             return Some(i);
         }
         if failed_now(&r, id) {
             return None;
         }
-    }
+        cached
+    };
     // Instantiate once to learn the parameters (VST3 exposes them only on a live controller).
-    instantiate_raw(id).ok().map(|(_, info)| info)
+    let built = instantiate_raw(id).map(|(_, info)| info);
+    keep_provisional_on_failure(&mut registry().lock().unwrap_or_else(PoisonError::into_inner), id, cached, built)
+}
+
+/// The info a lookup returns after it tried to build one. When the main-thread rebuild of a
+/// provisional info fails (a plugin limited to one instance that is already loaded, say), the
+/// provisional info is kept, step-number labels and all, instead of losing the plugin's
+/// parameters. It is then final: the plugin did instantiate before, so it is not marked failed,
+/// and the rebuild is not tried again on every frame.
+fn keep_provisional_on_failure(
+    r: &mut Registry,
+    id: &str,
+    cached: Option<&'static PluginInfo>,
+    built: Result<&'static PluginInfo, Vst3Error>,
+) -> Option<&'static PluginInfo> {
+    match (built, cached) {
+        (Ok(info), _) => Some(info),
+        (Err(e), Some(info)) => {
+            log::warn!("{e}; keeping the parameter info read off the main thread");
+            r.failed.remove(id);
+            r.provisional.remove(id);
+            Some(info)
+        }
+        (Err(_), None) => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clears a `background` flag this test set, including when an assertion fails.
+    struct BackgroundGuard;
+    impl Drop for BackgroundGuard {
+        fn drop(&mut self) {
+            lock().background = false;
+        }
+    }
+
+    #[test]
+    fn reading_progress_does_not_start_a_scan_and_reports_one_already_queued() {
+        // Every other test that scans or marks the registry as scanning holds this too, so the registry stays idle
+        // between the checks below.
+        let _registry = crate::registry_test_guard();
+        let had_list = {
+            let r = lock();
+            assert!(!r.scanning && !r.background, "no scan runs while the registry is held by this test");
+            r.scanned.is_some()
+        };
+        assert!(scan_progress().is_none(), "an idle registry has no progress");
+        assert_eq!(is_scanned(), had_list, "asking whether a list is stored does not scan");
+        {
+            let mut r = lock();
+            assert!(!r.scanning && !r.background);
+            assert_eq!(r.scanned.is_some(), had_list, "reading progress does not scan");
+            r.background = true;
+        }
+        let _guard = BackgroundGuard;
+        // Scans in this process reset the same counters.
+        let _hold = crate::isolated::hold_progress();
+        crate::isolated::start_progress(3);
+        crate::isolated::step_progress();
+        assert_eq!(scan_progress(), Some((1, 3)));
+    }
 
     /// The folders are walked and their files stat-ed with the registry unlocked, so its other callers (the plugin
     /// menu asks every frame) don't wait for a slow folder, while another scan does.
@@ -991,6 +1113,68 @@ mod tests {
             Walk::default()
         });
         assert!(!r.scanning, "and no longer scanning after it");
+    }
+
+    /// Mid travel lands where the plugin puts it (#1801), whatever its curve.
+    #[test]
+    fn control_travel_follows_the_plugins_own_curve() {
+        let info = |plain: fn(f64) -> f64, smooth: bool| {
+            let (lo, hi) = (plain(0.0), plain(1.0));
+            let taper = taper_of(|n| Some(plain(n)), (lo, hi), smooth);
+            ParamInfo {
+                id: "1",
+                name: "P",
+                min: lo as f32,
+                max: hi as f32,
+                default: lo as f32,
+                unit: Unit::None,
+                taper,
+                choices: &[],
+                automatable: true,
+            }
+        };
+        assert_eq!(info(|n| 3.0 * n - 1.0, true).taper, Taper::Linear);
+        assert_eq!(info(|n| 20.0 * 1000f64.powf(n), true).taper, Taper::Log);
+        // Rounded to whole numbers, it strays from the exact curve near its low end, whether it reports steps or not.
+        for smooth in [true, false] {
+            assert_eq!(info(|n| 2000f64.powf(n).round(), smooth).taper, Taper::Log, "smooth: {smooth}");
+        }
+        // A time knob from zero, and a frequency knob that is logarithmic only at mid travel.
+        let curves: [fn(f64) -> f64; 2] = [|n| 5000.0 * n.powi(3), |n| 100.0 * 100f64.powf(n + 0.2 * (n * std::f64::consts::TAU).sin() / 2.0)];
+        for plain in curves {
+            let p = info(plain, true);
+            assert!(matches!(p.taper, Taper::Curve(_)), "{:?}", p.taper);
+            for n in [0.0, 0.1, 0.33, 0.5, 0.77, 1.0] {
+                let v = plain(n) as f32;
+                assert!((f64::from(p.to_normalized(v)) - n).abs() < 0.005, "{v} sits at {} not {n}", p.to_normalized(v));
+                assert!((p.to_normalized(p.from_normalized(n as f32)) - n as f32).abs() < 1e-3, "the round trip stays at {n}");
+            }
+        }
+        assert_eq!(info(|n| (n * 30.0).round().powi(2), false).taper, Taper::Linear, "steps have no curve");
+        assert!(matches!(info(|n| n + 0.03 * (n * 8.0 * std::f64::consts::PI).sin(), true).taper, Taper::Curve(_)), "linear only at the quarters");
+        assert_eq!(info(|n| (n - 0.5).max(0.0), true).taper, Taper::Linear, "a value that stands still can't be stepped through");
+        assert_eq!(info(|n| n + (n * 9.0).sin(), true).taper, Taper::Linear, "a value that falls on the way has none");
+    }
+
+    #[test]
+    fn a_failed_main_thread_rebuild_keeps_the_provisional_info() {
+        let info: &'static PluginInfo = Box::leak(Box::new(PluginInfo {
+            id: "vst3:test",
+            name: "Test",
+            short_name: "Test",
+            category: soundcraft_dsp::Category::Eq,
+            params: &[],
+            is_instrument: false,
+            audiosuite: false,
+        }));
+        let mut r = Registry::default();
+        r.provisional.insert("x".into());
+        r.failed.insert("x".into(), PathBuf::from("x.vst3"));
+        let err = || Err(Vst3Error::Instantiate("x".into(), "one instance only".into()));
+        assert_eq!(keep_provisional_on_failure(&mut r, "x", Some(info), err()).map(|i| i.name), Some("Test"));
+        assert!(!r.failed.contains_key("x"), "it instantiated before, so a later insert may still try");
+        assert!(!r.provisional.contains("x"), "not rebuilt again on every frame");
+        assert!(keep_provisional_on_failure(&mut r, "y", None, err()).is_none(), "nothing cached, nothing to keep");
     }
 
     #[test]

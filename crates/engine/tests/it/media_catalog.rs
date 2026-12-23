@@ -12,6 +12,7 @@ use soundcraft_model::{Source, TrackId};
 use soundcraft_time::Range;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// A mono OP-Atom recording: `seed` is its identity, `polarity` its audio.
 fn mxf(seed: &str, polarity: i32) -> Vec<u8> {
@@ -125,6 +126,10 @@ fn a_recording_is_found_on_another_drive_and_its_edits_survive_while_it_is_offli
     // It comes back in place, for Undo too, and that is not an edit.
     run(&mut e, "edit.trim_to_selection", json!({"tracks": [linked["track"]], "start": 600, "end": 2000}));
     fs::write(&moved, &bytes).unwrap();
+    // Two same-size rewrites within one kernel clock tick keep the file's stamp, and the catalog
+    // its old digest. A real restore comes later (#2970).
+    let later = fs::metadata(&moved).unwrap().modified().unwrap() + Duration::from_secs(1);
+    fs::File::options().write(true).open(&moved).unwrap().set_modified(later).unwrap();
     assert_eq!(run(&mut e, "media.refresh", json!({}))["brought_online"], json!([saved.id]));
     assert!(online(&e));
     run(&mut e, "edit.undo", json!({}));

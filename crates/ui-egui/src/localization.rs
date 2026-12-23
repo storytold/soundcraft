@@ -99,13 +99,19 @@ pub fn text(source: &str) -> &str {
 }
 
 /// Translates an engine error message for display. Messages are matched against the catalog's
-/// error templates and their embedded values are carried over; text that matches no template is
-/// returned unchanged, so low-level library errors stay in English.
+/// error templates and their embedded values are carried over: a wrapped message (`{why}`) is
+/// translated too, a fraction takes the language's decimal separator, and names and paths stay as
+/// written. Text that matches no template is returned unchanged, so low-level library errors stay
+/// in English.
 pub fn error_text(message: &str) -> String {
     error_text_in(current_language(), message, 0)
 }
 
 const MAX_ERROR_DEPTH: usize = 4;
+
+/// The error template placeholders that hold a number with a possible fraction. A value anywhere
+/// else may be a name that only looks like a number: a clip file called `1.2` must not become `1,2`.
+const FRACTION_FIELDS: [&str; 2] = ["ratio", "secs"];
 
 fn error_text_in(language: Language, message: &str, depth: usize) -> String {
     let templates: &[(&str, &str)] = match language {
@@ -127,7 +133,8 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
     let captures: Vec<(String, String)> = captures
         .into_iter()
         .map(|(name, value)| {
-            let value = if depth < MAX_ERROR_DEPTH { error_text_in(language, &value, depth + 1) } else { value };
+            // Only `why` wraps another message. A name that reads like one stays as written.
+            let value = if name == "why" && depth < MAX_ERROR_DEPTH { error_text_in(language, &value, depth + 1) } else { value };
             (name, value)
         })
         .collect();
@@ -220,7 +227,9 @@ fn fill_captures(language: Language, translation: &str, captures: &[(String, Str
             Piece::Field(field) => {
                 let name = field.split(':').next().unwrap_or_default();
                 match captures.iter().find(|(captured, _)| captured == name) {
-                    Some((_, value)) if value.parse::<f64>().is_ok() => out.push_str(&language.localize_decimal(value)),
+                    Some((_, value)) if FRACTION_FIELDS.contains(&name) && value.parse::<f64>().is_ok() => {
+                        out.push_str(&language.localize_decimal(value));
+                    }
                     Some((_, value)) => out.push_str(value),
                     None => {
                         out.push('{');
@@ -464,6 +473,27 @@ mod tests {
     }
 
     #[test]
+    fn a_file_in_use_is_reported_in_the_singular_and_the_plural() {
+        // The file's name is carried over as written, even when it reads as a number or a message.
+        for name in ["Take 7", "1.2", "no clips"] {
+            let file = format!("`{name}`");
+            let one = format!("bad parameters for `clip.clear`: {file} is used by 1 clip on the timeline; pass `with_clips: true` to remove it too");
+            let six =
+                format!("bad parameters for `clip.clear`: {file} is used by 6 clips on the timeline; pass `with_clips: true` to remove them too");
+            for (language, singular, plural) in [
+                (Language::Spanish, "lo usa 1 clip de", "lo usan 6 clips de"),
+                (Language::PortugueseBrazil, "usado por 1 clipe na", "usado por 6 clipes na"),
+            ] {
+                let _scope = enter(language);
+                for (message, expected) in [(&one, singular), (&six, plural)] {
+                    let translated = error_text(message);
+                    assert!(translated.contains(expected) && translated.contains(&file), "{language:?}: {translated}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn positional_templates_fill_in_order() {
         assert_eq!(format_positional("{} of {}", &[Arg::new(&1), Arg::new(&"two")]), "1 of two");
         assert_eq!(format_positional("no fields", &[Arg::new(&1)]), "no fields");
@@ -480,6 +510,16 @@ mod tests {
         for (template, expected) in [("{:.0}", "3"), ("{:.1}", "3.1"), ("{:.2}", "3.14"), ("{:.3}", "3.143"), ("{}", "3.14259")] {
             assert_eq!(format_positional(template, &[Arg::new(&value)]), expected, "{template}");
         }
+    }
+
+    /// The template has no translation yet (rule 16), so it shows in English, but the number
+    /// still takes the language's decimal separator.
+    #[test]
+    fn reported_latency_uses_the_language_decimal_separator() {
+        let ms = 6.8_f64;
+        assert_eq!(format_positional("{:.1} ms ({} samples)", &[Arg::new(&ms), Arg::new(&326)]), "6.8 ms (326 samples)");
+        let _scope = enter(Language::PortugueseBrazil);
+        assert_eq!(format_positional("{:.1} ms ({} samples)", &[Arg::new(&ms), Arg::new(&326)]), "6,8 ms (326 samples)");
     }
 
     #[test]

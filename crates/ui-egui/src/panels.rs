@@ -9,6 +9,7 @@ use soundcraft_model::{ClipId, SourceId};
 mod about;
 mod clips;
 mod color_palette;
+pub(crate) mod escape;
 mod history;
 mod memory;
 mod plugin_view;
@@ -25,12 +26,14 @@ pub use color_palette::PaletteTarget;
 pub(crate) use color_palette::{retarget as palette_retarget, target_color as palette_target_color};
 pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
+pub(crate) use midi_editor::fret_has_keyboard;
 pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
 pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
 
 pub mod extra_windows;
+pub mod impulse_window;
 pub mod midi_editor;
 pub mod sampler_window;
 pub mod score_editor;
@@ -92,8 +95,9 @@ fn gutter_scroll<R>(ui: &Ui, gutter: Rect, out: &egui::scroll_area::ScrollAreaOu
     }
 }
 
-/// Floating windows.
+/// Floating windows. Escape closes the topmost of them ([`escape`]).
 pub fn floating(app: &mut SoundApp, ctx: &egui::Context) {
+    escape::begin(app, ctx);
     transport_window(app, ctx);
     big_counter(app, ctx);
     plugin_windows(app, ctx);
@@ -101,4 +105,15 @@ pub fn floating(app: &mut SoundApp, ctx: &egui::Context) {
     crate::mix_window::output_window(app, ctx);
     about(app, ctx);
     session_info(app, ctx);
+}
+
+/// End of the pass, after every window that can hold a text field has drawn: records whether a menu or a text
+/// field holds the keyboard, so the next pass leaves its Escape to them.
+pub(crate) fn floating_end(ctx: &egui::Context) {
+    escape::end(ctx);
+}
+
+/// After a floating window's `show` outside this module: closes it on this pass's Escape when it is on top.
+pub(crate) fn escape_window<R>(ctx: &egui::Context, shown: &Option<egui::InnerResponse<R>>, open: &mut bool) {
+    escape::window(ctx, shown, open);
 }

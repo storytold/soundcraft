@@ -20,6 +20,45 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Keeps the Fretboard's fingerings in step with a note command that succeeded: an added note
+    /// moves the stored fingerings of the same-pitch notes it sorts ahead of, and a fret write then
+    /// remembers its string for every caller, panel or automation alike (the parameter counts
+    /// strings from 1, high E; the store from 0).
+    fn note_fingering(&mut self, id: &str, params: &Value, v: &Value) {
+        if !matches!(id, "midi.note_add" | "midi.fret_write") {
+            return;
+        }
+        let (Some(clip), Some(index)) = (params["clip"].as_u64(), v["index"].as_u64()) else { return };
+        let key = self.midi.fingering.note_added(self.engine.session(), soundcraft_model::ClipId(clip), index);
+        if id == "midi.fret_write"
+            && let Some(key) = key
+            && let Some(string) = params["string"].as_u64().and_then(|s| usize::try_from(s).ok()).and_then(|s| s.checked_sub(1))
+        {
+            self.midi.fingering.remember(key, string);
+        }
+    }
+
+    /// Hands a note `midi.audition` sent to the host to the player now, if nothing has to go before
+    /// it; `sent` stays true only when it is in the player's queue.
+    fn hand_off_audition(&mut self, id: &str, v: &mut Value) {
+        if id == "midi.audition" && v["sent"] == true {
+            if !self.auditions_can_go_now() {
+                // A transport command or a session update is ahead of it: it goes after
+                // them, at the end of this frame ([`Self::logic`]).
+                v["sent"] = Value::Bool(false);
+                v["pending"] = Value::Bool(true);
+                v["reason"] = Value::from("pending");
+                v["message"] = Value::from("the note goes to the audio engine at the end of this frame, after the commands before it");
+            } else if !self.forward_auditions() {
+                v["sent"] = Value::Bool(false);
+                v["reason"] = Value::from("queue_full");
+                v["message"] = Value::from("too many notes were waiting to sound: this one was dropped, and every auditioned note released");
+                // The note of a key held in the editor may be among those released.
+                midi_editor::audition_dropped(self);
+            }
+        }
+    }
+
     fn announce_clip_mute_inversion(&mut self, result: &Value) {
         let count = result["clips"].as_u64().unwrap_or(0);
         if count == 0 {
@@ -33,6 +72,18 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Say on the status line, and through its live region, why Consolidate did nothing when every
+    /// track it was asked for is video.
+    fn explain_video_only_consolidate(&mut self, params: &Value, result: &Value) {
+        if result["consolidated"] == 0
+            && let Ok(tracks) = soundcraft_engine::cmd::tracks_required(&self.engine, "edit.consolidate", params)
+            && tracks.iter().all(|&id| self.engine.session().track(id).is_some_and(|track| track.kind == soundcraft_model::TrackKind::Video))
+        {
+            self.ui.status = crate::localization::text("Video tracks cannot be consolidated.").into();
+            self.ui.announce_status();
+        }
+    }
+
     /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
     /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
     /// still waits in its plan.
@@ -44,6 +95,34 @@ impl SoundApp {
         }
     }
 
+    /// Puts a command's error on the status line, and keeps its text when a session replacement should clear it.
+    fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
+        self.ui.status = crate::localization::error_text(&e.to_string());
+        // Only track bad arguments to edit commands. Device, I/O, and replacement errors keep their own lifetime.
+        let document_error =
+            matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
+        self.document_command_status = document_error.then(|| self.ui.status.clone());
+        if matches!(id, "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down") {
+            // A refused drop is heard, like one that lands.
+            self.ui.announce_status();
+        }
+    }
+
+    /// Stores what a track's comments box holds now, in one undo step with what was typed there before. The box takes
+    /// what a comment can hold and no more, so a pasted text can lose its end there: a full box says so.
+    pub(crate) fn store_track_comments(&mut self, track: soundcraft_model::TrackId, comments: &str) {
+        let max = soundcraft_model::MAX_COMMENT_CHARS;
+        if comments.chars().count() >= max {
+            self.ui.say(crate::localized_format!("Comments can hold {} characters", max));
+        }
+        // The box counts a key as a change also when it is full and takes none.
+        if self.engine.session().track(track).is_none_or(|t| t.comments == comments) {
+            return;
+        }
+        let params = serde_json::json!({"track": track.0, "comments": comments});
+        let _ = self.engine.execute_merged("track.comments", &params, &format!("comments:{}", track.0));
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -52,6 +131,9 @@ impl SoundApp {
             return Err(self.ui.status.clone());
         }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
+            if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
+                self.document_command_status = None;
+            }
             return r;
         }
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
@@ -94,16 +176,19 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
+        // The piano roll selects notes by index: undo, redo, a fret write and a step edit (from
+        // their view or an agent) can move them.
+        let notes_move = matches!(id, "edit.undo" | "edit.redo" | "midi.fret_write" | "midi.step_set");
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
-        // The piano roll selects notes by index: an undo, a redo or a step edit (from the grid or an agent) can move them.
-        let before_history =
-            (matches!(id, "edit.undo" | "edit.redo" | "midi.step_set") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
+        let before_history = (notes_move && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
-            Ok(v) => {
+            Ok(mut v) => {
+                self.hand_off_audition(id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
+                self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);
                 }
@@ -138,7 +223,7 @@ impl SoundApp {
                     self.midi.band = None;
                 }
                 if let Some(before) = before_history
-                    && (v["undone"] == true || v["redone"] == true || id == "midi.step_set")
+                    && (v["undone"] == true || v["redone"] == true || matches!(id, "midi.fret_write" | "midi.step_set"))
                 {
                     midi_editor::reconcile_note_history(self, &before);
                 }
@@ -157,8 +242,9 @@ impl SoundApp {
                     self.dialogs.history_moved();
                 }
                 match id {
-                    "edit.move_clips" => self.announce_clip_move(&v),
+                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
@@ -167,11 +253,7 @@ impl SoundApp {
                 Ok(v)
             }
             Err(e) => {
-                self.ui.status = crate::localization::error_text(&e.to_string());
-                if id == "edit.move_clips" {
-                    // A refused drop is heard, like one that lands.
-                    self.ui.announce_status();
-                }
+                self.show_command_error(id, &e);
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
@@ -206,10 +288,10 @@ impl SoundApp {
         }
     }
 
-    /// Zoom In / Out centre the insertion point on the timeline, whose width only the window knows.
+    /// The zoom commands centre the insertion point on the timeline, whose width only the window knows.
     fn add_timeline_width(&self, id: &str, params: &mut Value) {
         let [x0, _, x1, _] = self.edit_layout.timeline;
-        if matches!(id, "view.zoom_in" | "view.zoom_out")
+        if matches!(id, "view.zoom_in" | "view.zoom_out" | "view.zoom_by")
             && x1 > x0
             && let Some(p) = params.as_object_mut()
         {
