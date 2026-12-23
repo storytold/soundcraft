@@ -519,11 +519,10 @@ impl SoundApp {
         }
     }
 
-    /// The pointer is up: a gesture's undo merge ends, unless a running automation pass has
-    /// written, which keeps itself and what is dragged during it one step until Stop.
+    /// A gesture's undo merge ends, unless a running automation pass has written, which keeps
+    /// itself and what is dragged during it one step until Stop.
     pub(crate) fn end_idle_merge(&mut self) {
-        if !self.wants_keyboard
-            && self.touched.is_empty()
+        if self.touched.is_empty()
             && self.touched_sends.is_empty()
             && !self.write_pass.wrote
             // A gesture in the separate Mix window has a pointer of its own; once that window

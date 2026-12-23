@@ -1479,3 +1479,8 @@ automation	trim	微调
 	The end is not a position.	终点不是有效位置。
 	The start is not a position.	起点不是有效位置。
 	Yellow	黄色
+	Show unavailable settings	显示不可用的设置
+	Choose the app's light or dark appearance, or follow the system setting.	选择应用的浅色或深色外观，或跟随系统设置。
+	Reduce optional animation and decoration during playback or all the time.	仅在播放时或始终减少可选的动画和装饰效果。
+	Set how many recent edits can be undone.	设置可撤销的最近编辑次数。
+	Choose the starting level for new sends in the Mix window.	选择混音窗口中新建发送的初始电平。

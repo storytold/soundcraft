@@ -87,7 +87,7 @@ fn row<'a>(h: &'a Harness<'_, SoundApp>, button: &str, name: &'a str) -> Option<
     h.query_all_by_role(Role::RadioButton).find(|n| n.accesskit_node().label().as_deref() == Some(name) && n.rect().top() >= below)
 }
 
-const STEP: &str = "Low Floor Tom (F1), step 1";
+const STEP: &str = "Acoustic Snare (D1), step 1";
 const FRET: &str = "string 1 (E4), fret 0";
 
 /// The step or fret called `name`, whatever its state adds after it.
