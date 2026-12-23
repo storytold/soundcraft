@@ -141,6 +141,7 @@ fn a_dropped_plugin_leaves_no_message_behind() {
     let mut copy = soundcraft_clap_host::create(GAIN).expect("fixture");
     copy.prepare(48_000.0, 64, 2);
     drop(copy);
+    // SAFETY: `PeekMessageW`/`DispatchMessageW` on this thread's own queue; `msg` outlives both.
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
