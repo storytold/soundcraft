@@ -148,7 +148,7 @@ fn disk_usage(app: &mut SoundApp, ctx: &egui::Context) {
 
 fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_system_usage;
-    win(ctx, &mut open, "System Usage", vec2(320.0, 240.0), |ui| {
+    win(ctx, &mut open, "System Usage", vec2(320.0, 260.0), |ui| {
         let t = Tokens::current();
         ui.label(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
         ui.checkbox(&mut app.ui.show_frame_time, crate::localization::text("Show frame time in the status bar"));
@@ -171,6 +171,11 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
             ui.add(bar);
             let late = crate::localized_format!("Late callbacks (dropouts): {} · worst {}", load.late, load_pct(load.worst));
             ui.label(if load.late > 0 { egui::RichText::new(late).color(t.meter_red) } else { egui::RichText::new(late) });
+            let xruns = match load.xruns {
+                Some(n) => crate::localized_format!("Device dropouts (xruns): {}", n),
+                None => crate::localization::text("Device dropouts (xruns): not reported by this audio system").to_owned(),
+            };
+            ui.label(if load.xruns.is_some_and(|n| n > 0) { egui::RichText::new(xruns).color(t.meter_red) } else { egui::RichText::new(xruns) });
             if ui.small_button(crate::localization::text("Reset")).clicked() {
                 let _ = app.run("ui.audio_load", json!({"reset": true}));
             }
@@ -198,10 +203,12 @@ fn unmeasured_why(player: Option<bool>, web: bool) -> &'static str {
     }
 }
 
-/// One decimal place below 10%, so a healthy 0.4% load is not rounded to 0%.
+/// One decimal place below 10%, so a healthy 0.4% load is not rounded to 0%. The number takes the
+/// active language's decimal separator.
 fn load_pct(load: f32) -> String {
     let pct = if load.is_finite() { load * 100.0 } else { 0.0 };
-    if pct.abs() < 10.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") }
+    let number = if pct.abs() < 10.0 { format!("{pct:.1}") } else { format!("{pct:.0}") };
+    format!("{}%", crate::localization::current_language().localize_decimal(&number))
 }
 
 /// The plugins a session runs: every insert, plus each instrument track's hosted or built-in
@@ -256,7 +263,7 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
         let mut c = s.comments.clone();
         let label = ui.label(crate::localization::text("Session comments"));
         if ui.text_edit_multiline(&mut c).labelled_by(label.id).changed() {
-            app.engine.session_mut().comments = c;
+            let _ = app.engine.execute_merged("session.comments", &json!({"comments": c}), "session_comments");
         }
     });
     app.ui.show_metadata = open;
@@ -464,6 +471,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.language = app.ui.language;
     st.show_preferences = app.ui.show_preferences;
     st.preferences_page = app.ui.preferences_page;
+    st.show_unavailable_preferences = app.ui.show_unavailable_preferences;
     st.preferences_window_pos = app.ui.preferences_window_pos;
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.show_frame_time = app.ui.show_frame_time;
@@ -812,16 +820,17 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 /// `ui.audio_load`: `{reset?: bool}` → the audio callback's load (`soundcraft_playback::AudioLoad`):
 /// render time over buffer duration, averaged (`average`) and at its heaviest (`peak`) over the
 /// last half second, the heaviest (`worst`) and the callbacks that ran past their buffer (`late`,
-/// dropouts) since the stream opened. `reset: true` returns the current values, then clears them.
+/// dropouts) and the dropouts the output device reported (`xruns`) since the stream opened.
+/// `xruns` is null when the audio system doesn't report playback dropouts (WASAPI, for one). One
+/// dropout can count in both, so don't add them up. `reset: true` returns the current values, then
+/// clears them; `audio.health` keeps its own counts.
 /// Without an audio device `measured` is false.
 pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     let Some(player) = &app.player else {
         return serde_json::to_value(soundcraft_playback::AudioLoad::default()).map_err(|e| e.to_string());
     };
-    let load = player.audio_load();
-    if p.get("reset").and_then(serde_json::Value::as_bool) == Some(true) {
-        player.reset_audio_load();
-    }
+    let reset = p.get("reset").and_then(serde_json::Value::as_bool) == Some(true);
+    let load = if reset { player.take_audio_load() } else { player.audio_load() };
     serde_json::to_value(load).map_err(|e| e.to_string())
 }
 
@@ -1187,7 +1196,18 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod audio_load_tests {
-    use super::unmeasured_why;
+    use super::{load_pct, unmeasured_why};
+    use crate::localization::{Language, enter};
+
+    #[test]
+    fn a_load_percentage_takes_the_languages_decimal_separator() {
+        assert_eq!(load_pct(0.004), "0.4%");
+        assert_eq!(load_pct(0.5), "50%");
+        let _scope = enter(Language::PortugueseBrazil);
+        assert_eq!(load_pct(0.004), "0,4%");
+        assert_eq!(load_pct(0.5), "50%");
+        assert_eq!(load_pct(f32::NAN), "0,0%");
+    }
 
     #[test]
     fn an_unmeasured_load_says_why_on_desktop_and_web() {
