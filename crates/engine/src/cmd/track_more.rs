@@ -445,6 +445,8 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
             tr.mixer.output = keep.1;
             tr.mixer.vca = keep.2;
             tr.mixer.record_arm = keep.3;
+            // Key inputs name this session's busses too.
+            super::mix::key_input::clear_keys(tr, |_| true);
             tr.mixer.input_monitor = keep.4;
             if tr.mixer.pan.len() != keep.5.len() {
                 tr.mixer.pan = keep.5;
@@ -1282,6 +1284,25 @@ mod tests {
         assert_eq!(e.state_generation(vox, 0), before.0, "the slot the preset leaves as it was");
         assert_ne!(e.state_generation(vox, 1), before.1, "the slot it gives another plugin");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_preset_leaves_key_inputs_behind() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bass.json").to_string_lossy().into_owned();
+        let mut e = crate::demo::demo_engine();
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "Kick Key"})).unwrap();
+        e.execute("mix.send", &json!({"track": "Kick", "slot": 1, "bus": "Kick Key"})).unwrap();
+        e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": "Kick Key"})).unwrap();
+        e.execute("edit.select", &json!({"tracks": ["Bass"]})).unwrap();
+        e.execute("track.save_preset", &json!({"path": path})).unwrap();
+        e.execute("edit.select", &json!({"tracks": ["Hats"]})).unwrap();
+        e.execute("track.load_preset", &json!({"path": path})).unwrap();
+        let ins = e.session().track_by_name("Hats").unwrap().mixer.inserts[0].clone().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ins.plugin, "compressor");
+        assert_eq!((ins.key, ins.params["ext_key"]), (None, 0.0));
     }
 
     #[test]

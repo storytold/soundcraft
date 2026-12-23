@@ -178,6 +178,15 @@ pub fn specs() -> Vec<CommandSpec> {
             send_transfer::send_transfer
         ),
         cmd!(
+            "mix.insert_key",
+            "Key Input",
+            [],
+            None,
+            "{track?, slot, bus: name | null} (built-in Compressor/Limiter and Expander/Gate; a bus turns External Key on, null clears both)",
+            has_selection,
+            key_input::insert_key
+        ),
+        cmd!(
             "mix.send",
             "Assign Send",
             [],
@@ -2708,6 +2717,7 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+pub(crate) mod key_input;
 mod send_transfer;
 
 mod route_to_track;

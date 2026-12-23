@@ -3488,3 +3488,63 @@ fn remove_point_preserves_legacy_lanes_when_another_track_cannot_resolve() {
     assert_eq!(removed["removed"], 1);
     assert_eq!(e.session().track(a).and_then(|tr| tr.lane(&stored)).map(|l| l.points.len()), Some(0));
 }
+
+#[test]
+fn insert_key_sets_the_key_bus_and_refuses_a_feedback_loop() {
+    let mut e = Engine::default();
+    for name in ["Kick", "Bass"] {
+        e.execute("track.new", &json!({"count": 1, "name": name, "format": "mono"})).unwrap();
+    }
+    e.execute("setup.io", &json!({"action": "create_bus", "name": "Kick Key"})).unwrap();
+    e.execute("mix.send", &json!({"track": "Kick", "slot": 0, "bus": "Kick Key", "pre_fader": true})).unwrap();
+    for track in ["Kick", "Bass"] {
+        e.execute("mix.insert", &json!({"track": track, "slot": 0, "plugin": "compressor"})).unwrap();
+    }
+    let key = e.session().bus_by_name("Kick Key").unwrap().id;
+    let insert = |e: &Engine, track: &str| e.session().track_by_name(track).unwrap().mixer.inserts[0].clone().unwrap();
+
+    let r = e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": "Kick Key"})).unwrap();
+    assert_eq!(r["key"], "Kick Key");
+    assert_eq!(insert(&e, "Bass").key, Some(key));
+    assert_eq!(insert(&e, "Bass").params["ext_key"], 1.0);
+
+    // The kick feeds the key bus: keying the kick from it would feed back.
+    let err = e.execute("mix.insert_key", &json!({"track": "Kick", "slot": 0, "bus": "Kick Key"})).unwrap_err();
+    assert!(err.to_string().contains("feedback loop"), "{err}");
+    assert_eq!(insert(&e, "Kick").key, None);
+
+    // Plugins without a key input, unknown busses, and clearing.
+    e.execute("mix.insert", &json!({"track": "Bass", "slot": 1, "plugin": "gain"})).unwrap();
+    assert!(e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 1, "bus": "Kick Key"})).is_err());
+    assert!(e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": "Nope"})).is_err());
+    e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": null})).unwrap();
+    assert_eq!(insert(&e, "Bass").key, None);
+    assert_eq!(insert(&e, "Bass").params["ext_key"], 0.0);
+}
+
+#[test]
+fn routing_a_keyed_track_into_its_key_bus_is_refused() {
+    let mut e = Engine::default();
+    for name in ["Kick", "Bass", "Sub"] {
+        e.execute("track.new", &json!({"count": 1, "name": name, "format": "mono"})).unwrap();
+    }
+    e.execute("setup.io", &json!({"action": "create_bus", "name": "Kick Key"})).unwrap();
+    e.execute("mix.send", &json!({"track": "Kick", "slot": 0, "bus": "Kick Key"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Bass", "slot": 0, "plugin": "compressor"})).unwrap();
+    e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": "Kick Key"})).unwrap();
+    let before = e.session().clone();
+    // Straight from the keyed track, by send or by output.
+    let err = e.execute("mix.send", &json!({"track": "Bass", "slot": 0, "bus": "Kick Key"})).unwrap_err();
+    assert!(err.to_string().contains("feedback loop"), "{err}");
+    assert!(e.execute("track.output", &json!({"tracks": ["Bass"], "output": "Kick Key"})).is_err());
+    // Through an aux downstream of the keyed track.
+    e.execute("track.new", &json!({"count": 1, "name": "Ret", "kind": "aux", "format": "mono"})).unwrap();
+    e.execute("track.input", &json!({"tracks": ["Ret"], "input": "Ret Bus"})).unwrap();
+    e.execute("track.output", &json!({"tracks": ["Bass"], "output": "Ret Bus"})).unwrap();
+    assert!(e.execute("track.output", &json!({"tracks": ["Ret"], "output": "Kick Key"})).is_err());
+    assert!(e.execute("mix.send", &json!({"track": "Ret", "slot": 0, "bus": "Kick Key"})).is_err());
+    // Another track can still feed the key.
+    e.execute("mix.send", &json!({"track": "Sub", "slot": 0, "bus": "Kick Key"})).unwrap();
+    let bass = |s: &Session| s.track_by_name("Bass").unwrap().mixer.sends.clone();
+    assert_eq!(bass(e.session()), bass(&before));
+}

@@ -1722,6 +1722,12 @@ impl Engine {
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }
         };
+        let result = result.and_then(|v| {
+            if !Arc::ptr_eq(&before, &self.doc) {
+                cmd::mix::key_input::refuse_key_loop(&before, &self.doc, id)?;
+            }
+            Ok(v)
+        });
         // A locate that adds no undo step of its own, while a step is held (an automation pass),
         // leaves it to the host: the pass writes where the playhead leaves into the step it ends,
         // then calls `end_merge`. Ending it here would put those points in the step after.

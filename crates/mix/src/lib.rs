@@ -74,6 +74,7 @@ use std::sync::Arc;
 mod automation;
 mod clips;
 mod instances;
+mod key_input;
 mod lfe;
 mod live_midi;
 mod meter;
@@ -98,6 +99,8 @@ pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
     is_third_party, made_outside, param_text_on_this_thread,
 };
+use key_input::reads_busses;
+pub use key_input::{key_feeds_back, key_loop};
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
@@ -928,7 +931,7 @@ impl MixEngine {
         let mut work = std::mem::take(&mut self.work);
         work.clear();
         for &i in &order {
-            let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !is_aux(t)) else { continue };
+            let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !reads_busses(t)) else { continue };
             if let Some(st) = self.strips.remove(&t.id) {
                 work.push((i, st));
             }
@@ -1147,7 +1150,7 @@ impl MixEngine {
         let pdc = s.edit.delay_compensation;
         let lmax_a = self.aux_latency;
         let armed_input = self.armed_input(pos, frames);
-        for (i, t) in order.iter().filter_map(|&i| Some((i, s.tracks.get(i)?))).filter(|(_, t)| is_live(t) && is_aux(t)) {
+        for (i, t) in order.iter().filter_map(|&i| Some((i, s.tracks.get(i)?))).filter(|(_, t)| is_live(t) && reads_busses(t)) {
             let Some(mut st) = self.strips.remove(&t.id) else { continue };
             let blk = Block { soloed_out: self.solo_muted.get(i).copied().unwrap_or(false), ..blk };
             if st.scratch.len() < self.max_block {

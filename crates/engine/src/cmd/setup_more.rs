@@ -302,8 +302,8 @@ fn io_state(s: &Session) -> Value {
     json!({"busses": s.busses, "outputs": s.outputs})
 }
 
-/// Disconnect every track input, output and send that used bus `bid`. Returns the send slots it emptied, for the caller
-/// to mark with [`Engine::replace_send`].
+/// Disconnect every track input, output, send and key input that used bus `bid`. Returns the send slots it emptied, for the
+/// caller to mark with [`Engine::replace_send`].
 fn unroute_bus(s: &mut Session, bid: BusId) -> Vec<(soundcraft_model::TrackId, usize)> {
     let mut emptied = Vec::new();
     for t in &mut s.tracks {
@@ -319,6 +319,7 @@ fn unroute_bus(s: &mut Session, bid: BusId) -> Vec<(soundcraft_model::TrackId, u
                 emptied.push((t.id, slot));
             }
         }
+        super::mix::key_input::clear_keys(t, |key| key == bid);
     }
     emptied
 }
@@ -912,6 +913,12 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
             let target = remap(s, &slot.target, &mut missing);
             slot.target = import_output_route(s, &other, &track, target, &mut missing);
         }
+        for ins in tr.mixer.inserts.iter_mut().flatten() {
+            ins.key = ins.key.and_then(|b| match remap(s, &Route::Bus(b)) {
+                Route::Bus(b) => Some(b),
+                _ => None,
+            });
+        }
         let pos = s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len());
         out.push(tr.id);
         s.tracks.insert(pos, tr);
@@ -987,6 +994,21 @@ mod tests {
         assert!(!e.can_redo());
         assert!(e.undo());
         assert!(e.session().busses.iter().any(|b| b.name == "Drums"));
+    }
+
+    #[test]
+    fn deleting_a_key_bus_clears_the_key() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "Kick Key"})).unwrap();
+        e.execute("mix.send", &json!({"track": "Kick", "slot": 1, "bus": "Kick Key"})).unwrap();
+        e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": "Kick Key"})).unwrap();
+        e.execute("mix.insert_key", &json!({"track": "Kick", "slot": 1, "bus": "Verb"})).unwrap();
+        e.execute("setup.io", &json!({"action": "delete_bus", "name": "Kick Key"})).unwrap();
+        let ins = |track: &str, slot: usize| e.session().track_by_name(track).unwrap().mixer.inserts[slot].clone().unwrap();
+        assert_eq!((ins("Bass", 0).key, ins("Bass", 0).params["ext_key"]), (None, 0.0));
+        // Another bus's key stays.
+        let verb = e.session().bus_by_name("Verb").unwrap().id;
+        assert_eq!((ins("Kick", 1).key, ins("Kick", 1).params["ext_key"]), (Some(verb), 1.0));
     }
 
     #[test]

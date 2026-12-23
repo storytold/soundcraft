@@ -1703,7 +1703,7 @@ fn surviving_parent(s: &Session, deleted: &[TrackId], folder: TrackId) -> Option
     parent
 }
 
-/// Clear inputs and sends that used the removed bus; outputs that used it move to `replacement`.
+/// Clear inputs, sends and key inputs that used the removed bus; outputs that used it move to `replacement`.
 fn reroute_deleted_bus(s: &mut Session, bus: soundcraft_model::BusId, replacement: &Route) {
     for track in &mut s.tracks {
         if track.mixer.input == Route::Bus(bus) {
@@ -1717,6 +1717,7 @@ fn reroute_deleted_bus(s: &mut Session, bus: soundcraft_model::BusId, replacemen
                 *send = None;
             }
         }
+        super::mix::key_input::clear_keys(track, |key| key == bus);
     }
 }
 
