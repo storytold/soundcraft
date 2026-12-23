@@ -1068,11 +1068,16 @@ mod tests {
         assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
         assert_eq!(app.run("ui.language", json!({"language": "pt-BR"})), Ok(json!({"language": "pt-BR"})));
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
-        assert!(app.run("ui.language", json!({"language": "xx"})).is_err());
+        let error = app.run("ui.language", json!({"language": "xx"})).unwrap_err();
+        for language in crate::localization::Language::ALL {
+            assert!(error.contains(language.id()), "{error} does not list {}", language.id());
+        }
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
         assert!(crate::menus::UI_COMMANDS.iter().any(|command| command.0 == "ui.language"));
         assert_eq!(app.run("ui.language", json!({"language": "zh-Hans"})), Ok(json!({"language": "zh-Hans"})));
         assert_eq!(app.ui.language, crate::localization::Language::SimplifiedChinese);
+        assert_eq!(app.run("ui.language", json!({"language": "cs"})), Ok(json!({"language": "cs"})));
+        assert_eq!(app.ui.language, crate::localization::Language::Czech);
     }
 
     #[test]

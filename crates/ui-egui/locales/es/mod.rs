@@ -994,6 +994,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "end bpm " => "bpm final ",
         "End to Fill Selection" => "Final hasta llenar la selección",
         "End to Insertion" => "Final hasta el punto de inserción",
+        "Czech" => "Checo",
         "English" => "Inglés",
         "EQ" => "EQ",
         "EQ 1-Band" => "EQ 1-Band",

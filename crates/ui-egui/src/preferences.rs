@@ -1266,51 +1266,55 @@ mod tests {
     }
 
     /// AGENTS.md rule 16: a feature PR adds English only, translations are added in
-    /// storytold/craft-i18n, and a string without one shows in English. So a preference text the
-    /// pt-BR catalog lacks is reported here, not a failure.
+    /// storytold/craft-i18n, and a string without one shows in English. So a preference text a
+    /// catalog lacks is reported here, not a failure.
     #[test]
-    fn preference_texts_without_a_portuguese_translation_are_reported() {
-        let (mut total, mut missing) = (0usize, Vec::new());
-        let mut check = |text: &str| {
-            if is_numeric(text) {
-                return;
-            }
-            total += 1;
-            if !crate::localization::has_pt_br_entry(text) {
-                missing.push(text.to_owned());
-            }
-        };
-        for page in PreferencesPage::ALL {
-            check(page.label());
-            for section in page.sections() {
-                check(section.title);
-                for control in section.controls {
-                    check(control.label());
-                    match *control {
-                        Control::Choice(_, value) | Control::Value(_, value) => check(value),
-                        Control::ChoiceOptions(_, value, values) => {
-                            check(value);
-                            values.iter().for_each(|v| check(v));
+    fn preference_texts_without_a_translation_are_reported() {
+        for (locale, language) in [("pt-BR", crate::localization::Language::PortugueseBrazil), ("cs", crate::localization::Language::Czech)] {
+            let (mut total, mut missing) = (0usize, Vec::new());
+            let mut check = |text: &str| {
+                if is_numeric(text) {
+                    return;
+                }
+                total += 1;
+                if !crate::localization::has_entry(language, text) {
+                    missing.push(text.to_owned());
+                }
+            };
+            for page in PreferencesPage::ALL {
+                check(page.label());
+                for section in page.sections() {
+                    check(section.title);
+                    for control in section.controls {
+                        check(control.label());
+                        match *control {
+                            Control::Choice(_, value) | Control::Value(_, value) => check(value),
+                            Control::ChoiceOptions(_, value, values) => {
+                                check(value);
+                                values.iter().for_each(|v| check(v));
+                            }
+                            Control::Radios(_, values) => values.iter().for_each(|v| check(v)),
+                            _ => {}
                         }
-                        Control::Radios(_, values) => values.iter().for_each(|v| check(v)),
-                        _ => {}
                     }
                 }
             }
-        }
-        assert!(missing.len() < total, "the pt-BR catalog translates none of the {total} preference texts");
-        if !missing.is_empty() {
-            eprintln!("pt-BR: {} of {total} preference texts have no entry and show in English: {missing:?}", missing.len());
+            assert!(missing.len() < total, "the {locale} catalog translates none of the {total} preference texts");
+            if !missing.is_empty() {
+                eprintln!("{locale}: {} of {total} preference texts have no entry and show in English: {missing:?}", missing.len());
+            }
         }
     }
 
     #[test]
     fn preference_search_matches_both_languages() {
-        let _scope = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
-        let control = Control::Check("Auto Backup");
-        assert!(text_matches(&control.search_text(), crate::localization::Language::PortugueseBrazil.text("Auto Backup")));
-        assert!(text_matches(&control.search_text(), "auto backup"));
-        assert!(!text_matches(&control.search_text(), "mixagem"));
+        for language in [crate::localization::Language::PortugueseBrazil, crate::localization::Language::Czech] {
+            let _scope = crate::localization::enter(language);
+            let control = Control::Check("Auto Backup");
+            assert!(text_matches(&control.search_text(), language.text("Auto Backup")));
+            assert!(text_matches(&control.search_text(), "auto backup"));
+            assert!(!text_matches(&control.search_text(), "mixagem"));
+        }
     }
 
     #[test]
