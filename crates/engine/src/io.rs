@@ -1388,7 +1388,8 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> 
     let mut names = ClipNames::default();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
-        let audio = render_track_checked(s, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
+        // Only this clip is rendered, so a clip overlapping it on the track is not mixed in.
+        let audio = render_track_checked(s, t, c.range(), &c.name, |s, t, r| soundcraft_mix::render_one_clip(s, t, *id, r))?;
         let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
         let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).map_err(|err| EngineError::Io(err.to_string()))?;
         let stem = sanitize_name(&c.name);
@@ -1486,7 +1487,14 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             && Path::new(&src.path).is_relative()
             && let Some(f) = &from
         {
-            src.path = f.join(&src.path).to_string_lossy().into_owned();
+            // Not from the folder this program runs in, which only `f` may be relative to. It is empty for a bare file name.
+            let f = std::path::absolute(Path::new(".").join(f)).unwrap_or_else(|_| f.clone());
+            // A path that isn't Unicode can't be stored as it is: it would name another file once read back.
+            src.path = f
+                .join(&src.path)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| EngineError::Io("missing audio file path is not valid Unicode".into()))?;
         }
         let exists_rel = same_dir && !Path::new(&src.path).is_absolute() && file_found(dir.join(&src.path));
         let shared = shared_paths.get(i).copied().unwrap_or(false);
