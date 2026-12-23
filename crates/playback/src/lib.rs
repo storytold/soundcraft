@@ -267,10 +267,10 @@ impl Player {
         self.load.snapshot()
     }
 
-    /// Clears the published load and the dropout counts. The in-progress window is dropped on the
-    /// next callback.
-    pub fn reset_audio_load(&self) {
-        self.load.reset();
+    /// [`Player::audio_load`] so far, then count afresh. No dropout is lost between the reading and
+    /// the restart. The in-progress window is dropped on the next callback.
+    pub fn take_audio_load(&self) -> AudioLoad {
+        self.load.take()
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or
@@ -323,6 +323,8 @@ impl Player {
             side.gone_tracks(&session);
             Arc::new(Mutex::new(side))
         };
+        // The audio system every candidate is found on. It does not depend on the device's own id.
+        let host_name = devices::host(cfg).id().name();
         let (candidates, is_default) = devices::candidates(cfg, true);
         let opened = first_working(
             candidates,
@@ -347,7 +349,7 @@ impl Player {
                         let (back, returned) = channel();
                         let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(&session), f64::from(rate), gtx), back);
                         let fault = Arc::new(Fault::default());
-                        let load = Arc::new(load::LoadMeter::default());
+                        let load = Arc::new(load::LoadMeter::new(Some(host_name)));
                         let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
                         let stream = match format {
                             cpal::SampleFormat::I32 => build_output::<i32>(device, *config, state, &out),
