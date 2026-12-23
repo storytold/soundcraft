@@ -9,7 +9,7 @@ use soundcraft_model::{ClipId, SourceId};
 mod about;
 mod clips;
 mod color_palette;
-mod escape;
+pub(crate) mod escape;
 mod history;
 mod memory;
 mod plugin_view;
