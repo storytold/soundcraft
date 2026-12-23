@@ -6613,6 +6613,7 @@ dependencies = [
  "craft-update",
  "eframe",
  "egui",
+ "image",
  "log",
  "muda",
  "objc2 0.6.5",
