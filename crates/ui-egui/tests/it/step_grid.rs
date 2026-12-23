@@ -597,6 +597,33 @@ fn tab_from_the_grid_does_not_stop_on_the_lane() {
 }
 
 #[test]
+fn a_primary_press_elsewhere_with_another_button_held_on_the_lane_sets_nothing() {
+    let mut h = lane_harness();
+    let p = lane_point(&h, 1, 0.3);
+    one_frame(&mut h, egui::PointerButton::Secondary, &[(p, Some(true))]);
+    // Above the lane, in the grid's name column: nothing there takes the press.
+    let away = egui::pos2(p.x - 60.0, p.y - 60.0);
+    pointer(&mut h, away, Some(true));
+    pointer(&mut h, away, Some(false));
+    assert!(velocities(&h).iter().all(|(_, v)| *v == 100), "{:?}", velocities(&h));
+}
+
+#[test]
+fn a_drag_that_left_its_row_stays_ended_back_on_it() {
+    let mut h = lane_harness();
+    pointer_at(&mut h, 1, 0.3, Some(true));
+    let after = velocities(&h);
+    let far = lane_point(&h, 9, 0.9);
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(h.query_all_by_role(Role::Meter).count(), 0, "a row without notes");
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(h.query_all_by_role(Role::Meter).count(), 3, "back on the row with the notes");
+    pointer(&mut h, far, None);
+    pointer(&mut h, far, Some(false));
+    assert_eq!(velocities(&h), after);
+}
+
+#[test]
 fn a_press_that_changes_nothing_adds_no_undo_step() {
     let mut h = lane_harness();
     // Pointer height of 100 on a lane where the full height is 127: the velocity stays 100.

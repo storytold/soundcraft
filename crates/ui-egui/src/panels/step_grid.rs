@@ -358,7 +358,8 @@ type Gesture = (u64, u8, i64);
 /// What a lane drag keeps between frames.
 #[derive(Clone, Default)]
 struct LaneDrag {
-    gesture: Gesture,
+    /// None once the drag has ended, or when the press was not on the lane: a new press starts the next one.
+    gesture: Option<Gesture>,
     /// The column and height the pointer was at.
     column: i64,
     y: f32,
@@ -458,16 +459,18 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
         }
         let held = ui.ctx().data(|d| d.get_temp::<LaneDrag>(last_key));
         // A drag belongs to the clip, row and page it was pressed on. When one of them changes under a held pointer
-        // (a key moves the row or page, a command picks another clip), the drag ends and the new target waits for a
-        // new press: nothing is written, and the old drag's undo step is closed. The old drag stays recorded until
-        // the pointer is released, so the held pointer does not start a new drag.
-        if !pressed && held.as_ref().is_some_and(|d| d.gesture != gesture) {
+        // (a key moves the row or page, a command picks another clip), it ends for good, also if the old target comes
+        // back. A primary press elsewhere starts none: the lane still answers it while another button is held on it.
+        let live = if pressed { resp.interact_rect.contains(pos) } else { held.as_ref().is_some_and(|d| d.gesture == Some(gesture)) };
+        if !live {
             if app.engine.merge_key() == Some("step_velocity") {
                 app.engine.end_merge();
             }
+            ui.ctx().data_mut(|d| d.insert_temp(last_key, LaneDrag::default()));
         } else {
             // A new press starts fresh, so a stale position never reaches steps the pointer never crossed.
-            let mut drag = held.filter(|_| !pressed).unwrap_or_else(|| LaneDrag { gesture, column: here, y: pos.y, written: HashMap::new() });
+            let mut drag =
+                held.filter(|_| !pressed).unwrap_or_else(|| LaneDrag { gesture: Some(gesture), column: here, y: pos.y, written: HashMap::new() });
             // A fast drag skips columns between two frames: fill them along the line from the last pointer position.
             let span = (here - drag.column).abs();
             for k in 0..=span {
@@ -497,14 +500,10 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
     }
     resp.widget_info(|| WidgetInfo::labeled(Role::Group, true, crate::localized_format!("Velocity, {row}", row = row_name(l.pitch))));
 
+    // A long row name wraps in the names' column instead of running out of it.
     let name = row_name(l.pitch);
-    ui.painter().text(
-        pos2(first_x - 8.0, area.center().y),
-        Align2::RIGHT_CENTER,
-        crate::localized_format!("Velocity, {row}", row = name),
-        regular(12.0),
-        t.text,
-    );
+    let label = ui.painter().layout(crate::localized_format!("Velocity, {row}", row = name), regular(12.0), t.text, NAME_WIDTH - 8.0);
+    ui.painter().galley(pos2(first_x - 8.0 - label.size().x, area.center().y - label.size().y / 2.0), label, t.text);
     for i in 0..l.count {
         let step = l.first_step + i;
         let col = Rect::from_min_max(pos2(area.min.x + (l.x)(i), bars.min.y), pos2(area.min.x + (l.x)(i) + CELL, bars.max.y));
