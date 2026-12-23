@@ -287,6 +287,9 @@ impl Autosave {
 
     /// Delete the folder: the session closed with nothing left to recover.
     fn discard(mut self) {
+        // The session first: killed halfway, a folder that lost only its origin would be offered
+        // as unsaved work without a file.
+        let _ = std::fs::remove_file(self.dir.join(SESSION));
         self.lock = None;
         let _ = std::fs::remove_dir_all(&self.dir);
     }
