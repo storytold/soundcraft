@@ -524,10 +524,18 @@ impl Dialogs {
     }
 
     /// After a command changed the session: an open memory-location dialog checks its values against the session as it is
-    /// now, so a host client's OK right after that command (freeing a number, say) is not held off by the last pass.
+    /// now, so a host client's OK right after that command (freeing a number, say) is not held off by the last pass. An
+    /// open Clear question words itself again, so the clips and plugins it names are the ones Remove takes now (a track
+    /// duplicated meanwhile brings a plugin that plays the same file).
     pub(crate) fn session_changed(&mut self, s: &Session) {
-        if let Some(Dialog::MemoryLocation(l)) = &mut self.open {
-            l.recheck(s);
+        match &mut self.open {
+            Some(Dialog::MemoryLocation(l)) => l.recheck(s),
+            Some(Dialog::ClearClips { clips, sources, message }) => {
+                if let Some(now) = clear_message(s, clips, sources) {
+                    *message = now;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2549,6 +2557,26 @@ mod tests {
         assert_eq!(ask(&e), "Remove 3 clips and 1 file from the session? This plugin loses the audio it plays: Sampler on Keys.");
         e.session_mut().track_mut(verb).unwrap().mixer.inserts[4] = playing("ir_reverb");
         assert!(ask(&e).ends_with(" These plugins lose the audio they play: Sampler on Keys, IR Reverb on Verb."), "{}", ask(&e));
+    }
+
+    #[test]
+    fn an_open_clear_question_names_the_plugins_that_lose_their_audio_now() {
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let kick = e.session().sources.iter().find(|f| f.name == "Kick").map(|f| f.id).unwrap();
+        let clips: Vec<ClipId> = e.session().clips_using(kick).map(|c| c.id).collect();
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        e.session_mut().track_mut(keys).unwrap().instrument =
+            Some(soundcraft_model::Insert { sample: Some(kick), ..soundcraft_model::Insert::new("sampler") });
+        let mut d = Dialogs::default();
+        assert!(d.open_clear(&e, clips, vec![kick]));
+        let message = |d: &Dialogs| match &d.open {
+            Some(Dialog::ClearClips { message, .. }) => message.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(message(&d).ends_with(" This plugin loses the audio it plays: Sampler on Keys."), "{}", message(&d));
+        e.execute("track.duplicate", &json!({"track": keys.0})).unwrap();
+        d.session_changed(e.session());
+        assert!(message(&d).contains(" These plugins lose the audio they play: Sampler on Keys, Sampler on "), "{}", message(&d));
     }
 
     #[test]
