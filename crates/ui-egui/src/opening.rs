@@ -419,7 +419,7 @@ mod tests {
         // An agent's edit would be lost with the session it goes to; its other commands run.
         app.remote_request = true;
         assert!(app.run("track.new", json!({})).unwrap_err().contains("being opened"));
-        for no_undo_step in ["track.folder_toggle", "setup.current_feet_frames"] {
+        for no_undo_step in ["track.folder_toggle", "setup.current_feet_frames", "options.link_track_edit", "video.online"] {
             assert!(app.run(no_undo_step, json!({"feet_frames": "12+08"})).unwrap_err().contains("being opened"), "{no_undo_step}");
         }
         app.run("transport.stop", json!({})).unwrap();

@@ -130,7 +130,8 @@ impl SoundApp {
         }
         // An agent's edit would land in the session about to be replaced.
         // (some commands write to the session without an undo step)
-        let writes = ["session.", "track.", "clip.", "mix.", "midi.", "event.", "setup."].iter().any(|group| id.starts_with(group));
+        let writes =
+            ["session.", "track.", "clip.", "mix.", "midi.", "event.", "setup.", "options.", "video."].iter().any(|group| id.starts_with(group));
         let edits =
             matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable || (c.journal && writes));
         (self.remote_request && edits)
