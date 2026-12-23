@@ -25,6 +25,9 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     let src = s.track(t).ok_or_else(|| bad(CMD, "no track"))?;
     let snd = src.mixer.sends.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
     let dst = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?;
+    if !soundcraft_mix::has_pan_and_sends(dst.kind) {
+        return Err(bad(CMD, super::NO_SENDS));
+    }
     // A move within its track changes no routing: a send that already loops (a feedback delay) or
     // whose bus is gone can still change slots.
     let reroutes = copy || t != to_t;

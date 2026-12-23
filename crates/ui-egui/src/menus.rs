@@ -313,6 +313,12 @@ pub fn tree() -> Vec<MenuNode> {
         let at = options.children.iter().position(|n| n.path == "Options > Low Latency Monitoring").map_or(options.children.len(), |i| i + 1);
         options.children.insert(at, MenuNode { label: label.into(), path: format!("Options > {label}"), children: Vec::new() });
     }
+    // Not in the observed catalog (#864): the way back from Split into Mono, right under it.
+    if let Some(track) = roots.iter_mut().find(|n| n.path == "Track") {
+        let label = "Merge into Stereo";
+        let at = track.children.iter().position(|n| n.path == "Track > Split into Mono").map_or(track.children.len(), |i| i + 1);
+        track.children.insert(at, MenuNode { label: label.into(), path: format!("Track > {label}"), children: Vec::new() });
+    }
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
     }
@@ -1389,6 +1395,22 @@ mod tests {
         }
     }
 
+    /// #864: in the Track menu, greyed out until two mono audio tracks are selected.
+    #[test]
+    fn the_track_menu_merges_two_selected_mono_tracks() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let track = tree().into_iter().find(|n| n.path == "Track").unwrap();
+        let item = track.children.iter().find(|n| n.label == "Merge into Stereo").expect("the menu lists it");
+        let id = command_for_path(&item.path, &[]).expect("it runs a command");
+        for (tracks, on) in [(vec!["Kick"], false), (vec!["Kick", "Pad"], false), (vec!["Kick", "Snare"], true)] {
+            app.engine.execute("edit.select", &json!({"tracks": tracks})).unwrap();
+            assert_eq!(item_state(&app, &item.path, Some(&id)).0, on, "{tracks:?}");
+        }
+        let before = app.engine.session().tracks.len();
+        invoke_menu(&mut app, &id, &item.path);
+        assert_eq!(app.engine.session().tracks.len(), before + 1);
+    }
+
     #[test]
     fn mix_view_aliases_are_allocated_once() {
         let first = ui_aliases();
@@ -1716,6 +1738,24 @@ mod tests {
         let reported = run_ui_command(&mut app, "view.mix_section", &json!({"section": "all"})).expect("a UI command").expect("All runs");
         assert_eq!(reported["mix_views"], json!(shown), "the result lists what the menu's All shows");
         assert!(!shown.iter().any(|v| v == "object"), "All leaves the unavailable Object view off: {shown:?}");
+    }
+
+    /// If two menu items ran a command with the same parameters, one of them wouldn't do what it says.
+    #[test]
+    fn no_two_menu_items_do_the_same() {
+        let extra = ui_aliases();
+        let mut seen = std::collections::BTreeMap::new();
+        for path in catalog::catalog() {
+            let Some(id) = command_for_path(path, &extra) else { continue };
+            // Several items may lead to one window or stand for one of our processors, and Solo Mode has its own issue (#2718).
+            if id.starts_with("window.") || matches!(id.as_str(), "audiosuite.process" | "options.solo_mode") {
+                continue;
+            }
+            let params = params_for(path, &id).to_string();
+            if let Some(other) = seen.insert((id, params), path) {
+                panic!("`{other}` and `{path}` do the same");
+            }
+        }
     }
 
     #[test]
