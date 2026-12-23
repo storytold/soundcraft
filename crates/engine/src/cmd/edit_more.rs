@@ -483,14 +483,15 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "edit.paste_merge_midi";
     let tracks = tracks_required(e, id, p)?;
     let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
+    // The same rules as `edit.paste`, and refused before the session is taken mutably, as there.
+    super::edit::check_paste_targets(e.session(), &e.clipboard, &tracks, |_| true).map_err(|why| bad(id, why))?;
     let cb = super::edit::clipboard_for_paste(e, id, tracks.len(), Samples::MAX)?;
     let s = e.session_mut();
     let tempo = s.tempo.clone();
     let sr = s.sample_rate;
     let mut merged = 0;
     let mut placed = 0;
-    for (i, t) in tracks.iter().enumerate() {
-        let Some(clips) = cb.tracks.get(i % cb.tracks.len().max(1)) else { continue };
+    for (t, clips) in tracks.iter().zip(&cb.tracks) {
         for source in clips {
             let mut c = source.clone();
             let pos = at.saturating_add(c.start);

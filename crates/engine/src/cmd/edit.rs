@@ -479,7 +479,12 @@ fn holds(kind: TrackKind, c: &Clip) -> bool {
 /// out, and selected tracks without a copied track get nothing. Checked before anything changes, so a
 /// paste that would put clips on a track that can't hold them is refused whole, with the reason. Only
 /// the clips `placed` accepts count: Paste to Fill leaves out those that start past the end of its range.
-fn check_paste_targets(s: &Session, cb: &Clipboard, tracks: &[TrackId], placed: impl Fn(&Clip) -> bool) -> std::result::Result<(), String> {
+pub(super) fn check_paste_targets(
+    s: &Session,
+    cb: &Clipboard,
+    tracks: &[TrackId],
+    placed: impl Fn(&Clip) -> bool,
+) -> std::result::Result<(), String> {
     for (t, clips) in tracks.iter().zip(&cb.tracks) {
         let Some(tr) = s.track(*t) else { continue };
         if let Some(c) = clips.iter().filter(|c| placed(c)).find(|c| !holds(tr.kind, c)) {
