@@ -896,3 +896,20 @@ fn a_name_typed_back_in_memory_locations_does_not_undo_a_later_rename() {
     click(&mut h, pos2(5.0, 995.0));
     assert_eq!(h.state().engine.session().markers[0].name, "Chorus");
 }
+
+/// Not the position that far from the start of the session, which counts from bar 1 and from its start time.
+#[test]
+fn memory_locations_show_how_long_a_selection_is() {
+    use soundcraft_time::TimeFormat;
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    // Two bars at 120 BPM, in a session that starts at one hour.
+    app.run("markers.add", json!({"name": "Chorus", "kind": "selection", "start": 96_000, "end": 288_000})).unwrap();
+    app.engine.session_mut().timecode_start = 3_600 * 48_000;
+    let mut h = harness(app);
+    for (format, length) in [(TimeFormat::BarsBeats, "2| 0| 000"), (TimeFormat::Timecode, "00:00:04:00")] {
+        h.state_mut().engine.session_mut().edit.main_counter = format;
+        h.run_steps(2);
+        assert_eq!(h.query_all_by_label(length).count(), 1, "{format:?}");
+    }
+}
