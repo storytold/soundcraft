@@ -1,5 +1,5 @@
 use crate::{MainWindow, SoundApp, theme::Tokens};
-use egui::{Context, DragAndDrop, LayerId, Order, PointerButton, Rect, Response, Stroke, ViewportId, pos2};
+use egui::{Context, DragAndDrop, Event, LayerId, Order, PointerButton, Rect, Response, Stroke, ViewportId, pos2};
 use serde_json::json;
 use soundcraft_model::TrackId;
 
@@ -26,8 +26,8 @@ pub(crate) fn begin(app: &SoundApp, response: &Response, track: TrackId, view: V
     response.dnd_set_drag_payload(TrackDrag { track, view, viewport_id: response.ctx.viewport_id(), document: app.doc_epoch, focused });
 }
 
-/// The view owns the drag after its source row scrolls away. Use the same gap for the
-/// marker and the drop, and leave the document untouched until the primary button releases.
+/// The view owns the drag after its source row scrolls away. Preview folder bodies and gap markers
+/// in their respective zones, and leave the document untouched until the primary button releases.
 pub(crate) fn update(
     app: &mut SoundApp,
     ctx: &Context,
@@ -41,41 +41,73 @@ pub(crate) fn update(
     if drag.view != view || drag.viewport_id != ctx.viewport_id() {
         return None;
     }
-    let (focused, held, released, dt) =
-        ctx.input(|i| (i.focused, i.pointer.primary_down(), i.pointer.button_released(PointerButton::Primary), i.stable_dt));
+    let (focused, held, release_pos, dt) = ctx.input(|i| {
+        let release_pos = i.events.iter().find_map(|event| match event {
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            _ => None,
+        });
+        (i.focused, i.pointer.primary_down(), release_pos, i.stable_dt)
+    });
+    let released = release_pos.is_some();
     // Losing focus during the gesture cancels it; a drag that began unfocused (scripted input) is not cancelled.
     if drag.document != app.doc_epoch || (drag.focused && !focused) || (!held && !released) {
         DragAndDrop::clear_payload(ctx);
         return None;
     }
-    let p = ctx.pointer_latest_pos()?;
+    // Motion later in the same pass can move the preview but must not retarget a completed drop.
+    let p = release_pos.or_else(|| ctx.pointer_latest_pos())?;
 
     let y = p.y.clamp(viewport.min.y, viewport.max.y);
     let mut marker = viewport.min.y;
-    let mut previous = None;
     let mut rows = rows.peekable();
     rows.peek()?;
-    let before = rows.find_map(|(id, top, bottom)| {
-        if y < (top + bottom) * 0.5 {
-            marker = top;
-            Some(id)
+    let (folder_target, moving, end, gap_to, invalid_folder) = {
+        let s = app.engine.session();
+        s.track_index(drag.track)?;
+        let mut folder_target = None;
+        let before = rows.find_map(|(id, top, bottom)| {
+            let quarter = (bottom - top) * 0.25;
+            if p.y >= top + quarter && p.y <= bottom - quarter && viewport.contains(p) && s.track(id).is_some_and(|track| track.is_folder()) {
+                folder_target = Some((id, Rect::from_min_max(pos2(viewport.min.x, top + quarter), pos2(viewport.max.x, bottom - quarter))));
+            }
+            if y < (top + bottom) * 0.5 {
+                marker = top;
+                Some(id)
+            } else {
+                marker = bottom;
+                None
+            }
+        });
+        let needs_moving = folder_target.is_some() || released;
+        let moving = needs_moving.then(|| soundcraft_engine::folders::dragged_tracks(s, drag.track));
+        let invalid = folder_target.as_ref().is_some_and(|(target, _)| {
+            moving.as_ref().is_some_and(|roots| roots.iter().any(|root| *root == *target || soundcraft_engine::folders::is_inside(s, *target, *root)))
+        });
+        let gap_to = if released && folder_target.is_none() {
+            let gap = before.and_then(|track| s.track_index(track)).unwrap_or(s.tracks.len());
+            moving.as_ref().and_then(|tracks| soundcraft_engine::folders::drop_index(s, tracks, gap))
         } else {
-            marker = bottom;
-            previous = Some(id);
             None
-        }
-    });
-    let s = app.engine.session();
-    let from = s.track_index(drag.track)?;
-    let gap = before.and_then(|track| s.track_index(track)).unwrap_or(s.tracks.len());
+        };
+        let end = s.tracks.len();
+        (folder_target, moving, end, gap_to, invalid)
+    };
 
     if released {
         DragAndDrop::clear_payload(ctx);
-        let to = if gap > from { gap - 1 } else { gap };
-        // A listed gap just after the source is still adjacent, even if it hides folder members.
-        let stays_in_list = matches!(view, View::Tracks(_)) && previous == Some(drag.track);
-        if to != from && !stays_in_list {
-            let _ = app.run("track.move", json!({"track": drag.track.0, "to": to}));
+        // The engine moves a folder with its members and sets membership from the drop position, and
+        // a selected track brings the rest of the selection. `drop_index` leaves the dragged row where
+        // it is when dropped in the gap just above it. The one just below lands before the next listed
+        // row, which takes a folder's last member out of the folder (a closed folder's hidden members
+        // move with it, so it can't land after them).
+        if let Some((folder, _)) = folder_target {
+            if !invalid_folder {
+                let ids: Vec<u64> = moving.as_ref().into_iter().flatten().map(|track| track.0).collect();
+                let _ = app.run("track.move", json!({"tracks": ids, "to": end, "folder": folder.0}));
+            }
+        } else if let Some(to) = gap_to {
+            let ids: Vec<u64> = moving.as_ref().into_iter().flatten().map(|track| track.0).collect();
+            let _ = app.run("track.move", json!({"tracks": ids, "to": to}));
         }
         return None;
     }
@@ -86,9 +118,14 @@ pub(crate) fn update(
 
     let line = marker.clamp(viewport.min.y + 1.0, viewport.max.y - 1.0);
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-    ctx.layer_painter(LayerId::new(Order::Foreground, egui::Id::unique("track_reorder_marker")))
-        .with_clip_rect(viewport)
-        .line_segment([pos2(viewport.min.x, line), pos2(viewport.max.x, line)], Stroke::new(DROP_MARKER_WIDTH, Tokens::current().accent));
+    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, egui::Id::unique("track_reorder_marker"))).with_clip_rect(viewport);
+    if !invalid_folder {
+        if let Some((_, rect)) = folder_target {
+            painter.rect_stroke(rect, 0.0, Stroke::new(DROP_MARKER_WIDTH, Tokens::current().accent), egui::StrokeKind::Inside);
+        } else {
+            painter.line_segment([pos2(viewport.min.x, line), pos2(viewport.max.x, line)], Stroke::new(DROP_MARKER_WIDTH, Tokens::current().accent));
+        }
+    }
 
     let edge = 24.0_f32.min(viewport.height() * 0.25);
     let up = ((viewport.min.y + edge - p.y) / edge).clamp(0.0, 1.0);
@@ -106,12 +143,43 @@ pub(crate) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Event, Modifiers, RawInput};
+    use egui::{Modifiers, Pos2, RawInput};
+
+    fn release_then_move(app: &mut SoundApp, track: TrackId, release: Pos2, later: Pos2) {
+        let ctx = Context::default();
+        crate::framework::install_headless(&ctx);
+        let pane = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 120.0));
+        let ids: Vec<_> = app.engine.session().tracks.iter().map(|track| track.id).collect();
+        let rows = || ids.iter().copied().enumerate().map(|(i, id)| (id, i as f32 * 20.0, i as f32 * 20.0 + 16.0));
+        let input = |events| RawInput {
+            screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(240.0, 160.0))),
+            events,
+            focused: false,
+            ..Default::default()
+        };
+        let button = |pressed| Event::PointerButton { pos: release, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let view = View::Tracks(MainWindow::Edit);
+        ctx.run_ui(input(vec![Event::PointerMoved(release), button(true)]), |ui| {
+            DragAndDrop::set_payload(ui.ctx(), TrackDrag { track, view, viewport_id: ViewportId::ROOT, document: app.doc_epoch, focused: false });
+        })
+        .textures_delta
+        .clear();
+        ctx.run_ui(input(vec![button(false), Event::PointerMoved(later)]), |ui| {
+            assert!(ui.input(|i| i.pointer.button_released(PointerButton::Primary)));
+            assert_eq!(ui.ctx().pointer_latest_pos(), Some(later), "both events must reach the same pass");
+            update(app, ui.ctx(), view, pane, rows(), (0.0, 0.0));
+            assert!(DragAndDrop::payload::<TrackDrag>(ui.ctx()).is_none());
+        })
+        .textures_delta
+        .clear();
+    }
 
     #[test]
     fn same_viewport_release_uses_the_originating_tracks_pane_gap() -> soundcraft_engine::Result<()> {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 6}))?;
+        // `track.new` selects the tracks it makes, and a selected track brings the whole selection.
+        engine.session_mut().edit.selected_tracks.clear();
         let mut app = SoundApp::new(engine, None, crate::Services::default());
         let order = |app: &SoundApp| app.engine.session().tracks.iter().map(|track| track.id).collect::<Vec<_>>();
         let before = order(&app);
@@ -183,6 +251,8 @@ mod tests {
     fn release_over_a_pane_too_short_for_a_marker_still_drops() -> soundcraft_engine::Result<()> {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 4}))?;
+        // `track.new` selects the tracks it makes, and a selected track brings the whole selection.
+        engine.session_mut().edit.selected_tracks.clear();
         let mut app = SoundApp::new(engine, None, crate::Services::default());
         let order = |app: &SoundApp| app.engine.session().tracks.iter().map(|track| track.id).collect::<Vec<_>>();
         let before = order(&app);
@@ -217,6 +287,61 @@ mod tests {
         .clear();
 
         assert_ne!(order(&app), before, "the release moved no track");
+        Ok(())
+    }
+
+    #[test]
+    fn folder_row_drop_moves_the_selection_into_routing_folder_in_one_undo() -> soundcraft_engine::Result<()> {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 4}))?;
+        let folder = engine.execute("track.new", &json!({"kind": "folder", "name": "Routing"}))?["tracks"][0].as_u64().expect("folder id");
+        let ids: Vec<TrackId> = engine.session().tracks.iter().map(|track| track.id).collect();
+        engine.session_mut().edit.selected_tracks = vec![ids[1], ids[2]];
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        let folder_row = app.engine.session().track_index(TrackId(folder)).unwrap() as f32 * 20.0;
+        let drop = pos2(80.0, folder_row + 8.0);
+        let before_order: Vec<_> = app.engine.session().tracks.iter().map(|track| track.id).collect();
+        let undo_before = app.engine.undo_history().len();
+        release_then_move(&mut app, ids[1], drop, pos2(80.0, 1.0));
+        let s = app.engine.session();
+        let destination = soundcraft_model::TrackId(folder);
+        assert_eq!(s.track(ids[1]).unwrap().folder, Some(destination));
+        assert_eq!(s.track(ids[2]).unwrap().folder, Some(destination));
+        assert_eq!(s.track(ids[1]).unwrap().mixer.output, s.track(destination).unwrap().mixer.input);
+        assert_eq!(s.track(ids[2]).unwrap().mixer.output, s.track(destination).unwrap().mixer.input);
+        assert!(s.track_index(ids[1]).unwrap() < s.track_index(ids[2]).unwrap());
+        assert_eq!(app.engine.undo_history().len(), undo_before + 1);
+        assert!(app.engine.undo());
+        let s = app.engine.session();
+        assert_eq!(s.tracks.iter().map(|track| track.id).collect::<Vec<_>>(), before_order);
+        assert_eq!(s.track(ids[1]).unwrap().folder, None);
+        assert_eq!(s.track(ids[2]).unwrap().folder, None);
+        Ok(())
+    }
+
+    #[test]
+    fn later_motion_neither_retargets_a_gap_drop_nor_rescues_a_self_drop() -> soundcraft_engine::Result<()> {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 3}))?;
+        engine.execute("track.new", &json!({"kind": "folder", "name": "Routing"}))?;
+        let ids: Vec<TrackId> = engine.session().tracks.iter().map(|track| track.id).collect();
+        engine.session_mut().edit.selected_tracks.clear();
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        let order = |app: &SoundApp| app.engine.session().tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+        let gap = pos2(80.0, 1.0);
+        let body = pos2(80.0, 68.0);
+        let undo_before = app.engine.undo_history().len();
+
+        release_then_move(&mut app, ids[2], gap, body);
+        let after_gap = [ids[2], ids[0], ids[1], ids[3]];
+        assert_eq!(order(&app), after_gap);
+        assert_eq!(app.engine.session().track(ids[2]).unwrap().folder, None);
+        assert_eq!(app.engine.undo_history().len(), undo_before + 1);
+
+        release_then_move(&mut app, ids[3], body, gap);
+        assert_eq!(order(&app), after_gap);
+        assert_eq!(app.engine.session().track(ids[3]).unwrap().folder, None);
+        assert_eq!(app.engine.undo_history().len(), undo_before + 1);
         Ok(())
     }
 }
