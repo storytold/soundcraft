@@ -401,14 +401,16 @@ impl Player {
                 }
             }
             Err(none) => {
+                if let Some(e) = &none.first_error {
+                    log::warn!("no audio output: {e}");
+                }
                 let (tx, rx) = channel();
                 let (gtx, grx) = channel();
                 if none.configured {
                     log::warn!("no usable audio stream; using a silent clock");
                     Player::silent_clock(shared, tx, rx, want, new_side(grx), gtx)
                 } else {
-                    let e = none.first_error.unwrap_or_else(|| "no output device".to_string());
-                    log::warn!("no audio output: {e}; using a silent clock");
+                    log::warn!("no output device could be set up; using a silent clock");
                     Player::silent_clock_with(shared, tx, rx, Arc::clone(&session), new_side(grx), gtx)
                 }
             }

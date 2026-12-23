@@ -150,8 +150,8 @@ pub struct Recorder {
     pub monitor: Arc<InputRing>,
     _stream: Option<cpal::Stream>,
     pub device_name: String,
-    /// True when the system default input would not open and this is a fallback input (another
-    /// device than the user expects, which the app says, since a take from the wrong
+    /// True when the chosen input isn't there or the system default would not open, and this is
+    /// another one (another device than the user expects, which the app says, since a take from the wrong
     /// microphone is only noticed afterwards).
     pub fell_back: bool,
     pub sample_rate: u32,
@@ -304,7 +304,8 @@ impl Recorder {
     /// size when the device offers them, else at the device's defaults. Integer devices (ASIO
     /// drivers usually are) are converted to f32. When the system default will not open, the
     /// fallback inputs are tried as for playback (see [`crate::devices::fallback_devices`]) and
-    /// [`Recorder::fell_back`] is set; a chosen device has none. The error is the first device's.
+    /// [`Recorder::fell_back`] is set, as it is when the chosen device isn't there and the default
+    /// opens instead; a chosen device that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         use cpal::traits::StreamTrait;
         let (candidates, is_default) = crate::devices::candidates(audio, false);
@@ -324,9 +325,11 @@ impl Recorder {
             "no audio input device",
         )?;
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
-        let fell_back = i > 0 && is_default;
+        // With a chosen input, the default is only first when the host doesn't have the chosen one.
+        let fell_back = is_default && (i > 0 || audio.input.is_some());
         if fell_back {
-            log::warn!("the default audio input did not open; recording from {name} instead");
+            let expected = audio.input.as_deref().unwrap_or("the default audio input");
+            log::warn!("{expected} did not open; recording from {name} instead");
         }
         let channels = usize::from(config.channels).max(1);
         let seen = (0, Instant::now());
