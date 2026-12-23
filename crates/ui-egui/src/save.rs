@@ -401,10 +401,14 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-/// Cancels the save at it and the ones waiting, with what waited for them, saying so.
+/// Cancels the save at it, saying so. The saves waiting behind it still run: the note named only this one. What waited
+/// for any of them is dropped, so a Quit doesn't go on after a Cancel.
 pub(crate) fn cancel_saves(app: &mut SoundApp) {
     if app.saves.busy() {
+        let mut waiting = if app.saves.running.is_some() { std::mem::take(&mut app.saves.queue) } else { Default::default() };
+        waiting.iter_mut().for_each(|job| job.then = None);
         app.saves.cancel();
+        app.saves.queue = waiting;
         app.saves.failed.clear();
         app.engine.drop_offered_saves();
         app.ui.say(crate::localization::text("Save cancelled").into());
@@ -630,6 +634,25 @@ mod tests {
         let back = opened(&part);
         let tracks: Vec<_> = back.session().tracks.iter().map(|t| (t.name.as_str(), t.mixer.mute)).collect();
         assert!(tracks.contains(&("one", true)) && tracks.iter().all(|(name, _)| !["two", "Deleted"].contains(name)), "{tracks:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancel stops the copy it is shown for, not a Save of the session asked for meanwhile.
+    #[test]
+    fn cancelling_a_copy_keeps_the_save_waiting_for_it() {
+        let (mut app, dir, song) = app_with_audio("cancel-copy");
+        app.run("session.save_as", json!({"path": song})).unwrap();
+        app.run("track.new", json!({"kind": "audio", "name": "Meanwhile"})).unwrap();
+        let copy = dir.join("Copy").join("Copy.scraft").to_string_lossy().into_owned();
+        assert!(start(&mut app, "session.save_copy", &json!({"path": copy})));
+        crate::menus::invoke_menu(&mut app, "session.save", "File > Save Session");
+        assert!(wait_for(&mut app, "app.quit", &json!({})));
+        app.run("session.save.cancel", json!({})).unwrap();
+        settle(&mut app);
+        assert!(!app.engine.is_dirty(), "the session is still unsaved: {}", app.ui.status);
+        assert!(!Path::new(&copy).exists());
+        assert!(opened(&song).session().tracks.iter().any(|t| t.name == "Meanwhile"));
+        assert!(!app.quit_requested, "Cancel also stops the Quit");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
