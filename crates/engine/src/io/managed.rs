@@ -293,12 +293,14 @@ impl Finder {
     /// A rejected AAF hint survives in the session path, even outside the catalog.
     /// It can veto a substitution, never supply playback outside the Media Folders.
     /// A hint refused by the host path resolver is absent. Never open its raw text.
+    /// What a drive that is away left at the saved path isn't the recording, so it vetoes nothing.
     pub(crate) fn find_saved(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>, saved: Option<&Path>) -> Result<(PathBuf, [u8; 32])> {
         let (path, digest) = self.find(identity, expected)?;
         if expected.is_none()
             && let MediaIdentity::Mxf { file_package_umid, .. } = identity
             && let Some(saved) = saved
             && path != saved
+            && !self.settings.left_behind(saved)
         {
             file_access::check_read(saved).map_err(error)?;
             if saved.try_exists().map_err(error)? {

@@ -708,6 +708,36 @@ fn a_recording_is_not_taken_from_the_folder_a_drive_that_is_away_left_behind() {
     }
 }
 
+/// An import can leave a recording unverified, with only the path the other program named. Other audio
+/// at that path makes a copy found elsewhere doubtful, but not when a drive that is away left it there.
+#[test]
+fn what_an_away_drive_left_behind_does_not_dispute_a_connected_copy() {
+    let (_tmp, dir) = scratch();
+    let (media, other) = (folder(&dir, "Stage"), folder(&dir, "Archive"));
+    let (take, copy) = (media.join("take.mxf"), other.join("copy.mxf"));
+    fs::write(&take, mxf("boom", 1)).unwrap();
+    let session = dir.join("mix.scraft");
+    let mut e = engine(&dir, &[&media, &other]);
+    run(&mut e, "media.refresh", json!({}));
+    link(&mut e, &take);
+    let expected = render(&e);
+    e.session_mut().sources[0].reference.digest = None;
+    run(&mut e, "session.save", json!({"path": session}));
+    fs::rename(&take, &copy).unwrap();
+    fs::write(&take, mxf("boom", -1)).unwrap();
+
+    let mut connected = engine(&dir, &[&media, &other]);
+    let missing = run(&mut connected, "session.open", json!({"path": session}))["missing"].to_string();
+    assert!(missing.contains("conflict") && !online(&connected), "{missing}");
+
+    let mut away = engine(&dir, &[&media, &other]);
+    // A test can't mount a drive: what SoundCraft remembered of it is put in by hand.
+    away.media_catalog.mounts.insert(media.clone(), media.clone());
+    assert_eq!(run(&mut away, "session.open", json!({"path": session}))["missing"], json!([]));
+    assert_eq!(location(&away.session().sources[0]), Ok(copy.as_path()));
+    assert_eq!(render(&away), expected);
+}
+
 /// The folder a drive left behind can hold files (a desktop's own, say): the take isn't there
 /// because the drive is away, not because it was deleted, so its plan is kept.
 #[test]
