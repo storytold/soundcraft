@@ -74,7 +74,7 @@ impl Settings {
         super::check_folder(folder)?;
         if self.drive_away(folder) {
             return Err(error(format!(
-                "the Media Folder isn't connected: {}. Its drive is away and left a folder with the same name on this computer. Connect the drive, or, to use the folder that is there now, remove it from the Media Folders and add it again",
+                "the Media Folder isn't connected: {}. Its drive is away and left a folder with the same name on this computer. Connect the drive. If it still isn't found, move that folder somewhere else and connect the drive again. Or, to use the folder that is there now, remove it from the Media Folders and add it again",
                 folder.display()
             )));
         }
