@@ -316,7 +316,8 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let marks = MenuMarks::for_menu(app, ui, search.id, search.opened);
     if search.typing() {
         if let Some(plugin) = plugin_search(ui, &mut search, true, &marks) {
-            run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
+            pick_instrument(app, id, &plugin);
+            ui.close();
         }
         return;
     }
@@ -363,7 +364,8 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         picked = Some(p);
     }
     if let Some(plugin) = picked {
-        run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
+        pick_instrument(app, id, &plugin);
+        ui.close();
     }
 }
 
@@ -406,14 +408,19 @@ pub(crate) enum Kept {
     Failed(String),
 }
 
-/// Keeps the insert when the slot already holds `plugin`; a hosted one with no live instance is made again.
+/// Keeps the insert (or, with `INSTRUMENT_SLOT`, the instrument) when the slot already holds `plugin`; a hosted one
+/// with no live instance is made again.
 pub(crate) fn keep_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str) -> Option<Kept> {
-    let held = app.engine.session().track(id)?.mixer.inserts.get(slot)?.as_ref().filter(|i| i.plugin == plugin)?;
+    let track = app.engine.session().track(id)?;
+    let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
+    let held = if instrument { track.instrument.as_ref() } else { track.mixer.inserts.get(slot)?.as_ref() };
+    let held = held.filter(|i| i.plugin == plugin)?;
     let dead = soundcraft_mix::is_third_party(plugin) && app.player.as_ref().is_some_and(|p| p.state_generation(id, slot).is_none());
     if !dead {
         return Some(Kept::Running);
     }
     let state = held.state.clone();
+    let slot = if instrument { json!("instrument") } else { json!(slot) };
     Some(match app.run("mix.insert_state", json!({"track": id.0, "slot": slot, "state": state})) {
         Ok(_) => Kept::Reloading,
         Err(e) => Kept::Failed(e),
@@ -427,6 +434,17 @@ pub(crate) fn pick_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &s
         Some(Kept::Failed(e)) => app.ui.status = crate::localization::error_text(&e),
     }
     true
+}
+
+pub(crate) fn pick_instrument(app: &mut SoundApp, id: TrackId, plugin: &str) {
+    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    if let Some(kept) = keep_held(app, id, slot, plugin) {
+        let name = plugin_info(plugin).map_or(plugin, |p| p.name);
+        let track = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
+        app.ui.status = crate::plugin_browser::kept_note(&kept, name, &track, slot);
+    } else if let Err(e) = app.run("mix.instrument", json!({"track": id.0, "plugin": plugin})) {
+        app.ui.status = crate::localization::error_text(&e);
+    }
 }
 
 /// How to insert on more tracks than the slot's own, as the slot and its picker describe it.
@@ -967,5 +985,24 @@ mod tests {
         assert!(matches!(keep_held(&mut app, track, 2, missing), Some(Kept::Failed(_))), "a state that can't be read is said");
         assert!(!pick_held(&mut app, track, 0, "compressor"), "another plugin replaces it");
         assert_eq!(app.engine.session().tracks[0].mixer.inserts, before, "every insert keeps its settings and state");
+    }
+
+    #[test]
+    fn a_held_instrument_picked_again_is_reloaded_when_it_has_no_instance() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
+        let track = engine.session().tracks[0].id;
+        engine.execute("mix.instrument", &json!({"track": track.0, "plugin": "sampler"})).unwrap();
+        let missing = "au:no.such.plugin";
+        let ins = engine.session_mut().tracks[0].instrument.as_mut().unwrap();
+        (ins.plugin, ins.state) = (missing.into(), Some("c3RhdGU=".into()));
+        let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        let slot = soundcraft_mix::INSTRUMENT_SLOT;
+        let (before, was) = (app.engine.session().tracks[0].instrument.clone(), app.engine.state_generation(track, slot));
+        pick_instrument(&mut app, track, missing);
+        assert_ne!(app.engine.state_generation(track, slot), was, "made again: {}", app.ui.status);
+        assert_eq!(app.engine.session().tracks[0].instrument, before, "with its settings and state");
+        assert!(app.ui.status.contains("loading it again"), "{}", app.ui.status);
     }
 }
