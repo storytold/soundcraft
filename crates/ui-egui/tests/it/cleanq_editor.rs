@@ -549,6 +549,34 @@ fn an_undone_sweep_starts_again() {
     assert_eq!(params(&h, track)["b01_gain"], 12.0, "a new sweep, not the cut");
 }
 
+/// An Undo that changes nothing in the swept insert (a pan on another track taken back) leaves the
+/// sweep going: the band stays parked and soloed, and the card still offers to end it.
+#[test]
+fn an_undo_elsewhere_leaves_a_sweep_going() {
+    let (mut h, track) = harness();
+    let other = h.state().engine.session().tracks[1].id;
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Cut it").is_some());
+    let solo = params(&h, track)["solo"];
+    assert_eq!(solo, 1.0);
+    let pan = h.state().engine.session().track(other).unwrap().mixer.pan.clone();
+    h.state_mut().engine.execute("mix.pan", &json!({"track": other.0, "pan": 0.37})).unwrap();
+    assert_ne!(h.state().engine.session().track(other).unwrap().mixer.pan, pan, "the pan moved");
+    h.run_steps(3);
+    assert!(h.state_mut().engine.undo());
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().track(other).unwrap().mixer.pan, pan, "the pan was taken back");
+    assert!(h.query_by_label("Cut it").is_some(), "the sweep is still on");
+    assert_eq!(params(&h, track)["solo"], solo);
+    // Ending it still puts back the solo it replaced.
+    h.get_by_label("Cut it").click();
+    h.run_steps(3);
+    assert_eq!(params(&h, track)["solo"], 0.0);
+}
+
 #[test]
 fn a_notch_or_band_pass_has_no_slope() {
     let (mut h, _) = harness();

@@ -2916,3 +2916,28 @@ fn a_malformed_copy_flag_moves_and_copies_nothing() {
         assert_eq!(e.undo_history(), undo_before);
     }
 }
+
+/// Undo, Redo and a cancelled gesture retake only the inserts they change: a view working on
+/// another slot is left alone.
+#[test]
+fn undo_and_redo_retake_only_the_inserts_they_change() {
+    let (mut e, t) = tone_session(&[]);
+    for slot in [0, 1] {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": slot, "plugin": "cleanq"})).unwrap();
+    }
+    let seen = [0, 1].map(|s| e.inserts_retaken(t, s));
+    e.execute("mix.pan", &json!({"track": t.0, "pan": 0.25})).unwrap();
+    assert!(e.undo());
+    assert!(e.redo());
+    assert_eq!([0, 1].map(|s| e.inserts_retaken(t, s)), seen, "a pan change taken back and made again touches no insert");
+    e.execute("mix.insert_remove", &json!({"track": t.0, "slot": 1})).unwrap();
+    let removed = [0, 1].map(|s| e.inserts_retaken(t, s));
+    assert!(removed[1] != seen[1] && removed[0] == seen[0]);
+    assert!(e.undo());
+    let undone = [0, 1].map(|s| e.inserts_retaken(t, s));
+    assert!(undone[1] != removed[1], "the removed insert came back: slot 1 is retaken");
+    assert_eq!(undone[0], removed[0], "slot 0 is not");
+    assert!(e.redo());
+    assert!(e.inserts_retaken(t, 1) != undone[1]);
+    assert_eq!(e.inserts_retaken(t, 0), undone[0]);
+}

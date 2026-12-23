@@ -329,9 +329,9 @@ pub struct Engine {
     auditions: Vec<audition::Held>,
     auditions_rev: u64,
     next_audition: u64,
-    /// How many times Undo, Redo or a new session may have changed every insert, and per track and
-    /// slot how many times a command other than an in-place edit changed or replaced its insert
-    /// (see [`Engine::inserts_retaken`]).
+    /// How many times a new session may have changed every insert, and per track and slot how many
+    /// times Undo, Redo, a cancelled gesture or a command other than an in-place edit changed or
+    /// replaced its insert (see [`Engine::inserts_retaken`]).
     inserts_retaken: u64,
     slots_retaken: HashMap<(TrackId, usize), u64>,
     /// The values in-place parameter commands set, newest last (see [`Engine::insert_edits_since`]).
@@ -860,7 +860,7 @@ impl Engine {
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
-        self.inserts_retaken += 1;
+        self.retake_changed_inserts(&cur);
         self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -882,7 +882,7 @@ impl Engine {
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
-        self.inserts_retaken += 1;
+        self.retake_changed_inserts(&cur);
         self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -1258,7 +1258,7 @@ impl Engine {
         self.keep_runtime_track_states(&cur);
         // As Undo: an insert the gesture changed is taken back.
         self.follow_auditions(&cur, false);
-        self.inserts_retaken += 1;
+        self.retake_changed_inserts(&cur);
         let mut undo = start.evicted;
         undo.append(&mut self.undo);
         self.undo = undo;
@@ -1278,14 +1278,23 @@ impl Engine {
         true
     }
 
-    /// Bumps for `track`'s insert `slot` when Undo or Redo moves through history, a gesture is
-    /// cancelled (see [`Engine::cancel_merge`]), a session is opened, or a command other than
+    /// Bumps for `track`'s insert `slot` when Undo or Redo moves through history and changes that
+    /// insert, a gesture is cancelled and changes it (see [`Engine::cancel_merge`]), a session is
+    /// opened, or a command other than
     /// `mix.insert_param`, `mix.insert_params` or `mix.insert_bypass` changes or replaces that insert
     /// (adds, replaces, moves or removes it, even with one set alike). A view can then tell a value
     /// it set was taken back, or that the insert it was working on may not be the same one any more;
     /// other slots' changes leave it alone.
     pub fn inserts_retaken(&self, track: TrackId, slot: usize) -> u64 {
         self.inserts_retaken + self.slots_retaken.get(&(track, slot)).copied().unwrap_or(0)
+    }
+
+    /// Marks every insert that differs between `from` (the document before an Undo, Redo or
+    /// cancel) and the current one as a new one; the other slots are left alone.
+    fn retake_changed_inserts(&mut self, from: &Session) {
+        for (t, k) in inserts_changed(from, &self.doc) {
+            self.retake_insert(t, k);
+        }
     }
 
     /// Marks `track`'s insert `slot` as a new one (see [`Engine::inserts_retaken`]).
