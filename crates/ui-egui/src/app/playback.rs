@@ -13,6 +13,23 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
     last == i64::MIN || pos.saturating_sub(last) >= step || last.saturating_sub(pos) >= step
 }
 
+/// Hands the auditions among `reqs` to `push`, oldest first, and takes them out; the other
+/// requests stay, in order. Stops at the first one `push` could not queue: the queue then flags
+/// the loss and the audio thread releases every auditioned note, and a note sent after the
+/// failure could get in after that release and never be released. The rest are dropped unsent.
+/// False when one was dropped.
+fn send_until_full(reqs: &mut Vec<TransportRequest>, mut push: impl FnMut(TrackId, Option<u8>, u8) -> bool) -> bool {
+    let mut all = true;
+    reqs.retain(|r| match *r {
+        TransportRequest::Audition { track, note, velocity } => {
+            all = all && push(track, note, velocity);
+            false
+        }
+        _ => true,
+    });
+    all
+}
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -91,6 +108,21 @@ impl SoundApp {
             self.last_write_at = i64::MIN;
         }
         self.engine.transport.position = at;
+    }
+
+    /// Stop for a reason that is no transport request (playback ran to its end, the audio device
+    /// went, a file action ended a recording). The player's Stop resets the instruments, so a note
+    /// the editor shows as sounding is not heard any more: its key goes dark, as after a Stop
+    /// request ([`crate::panels::midi_editor::audition_cancelled`]). A note-on still waiting among
+    /// the transport requests goes out after the Stop, so that note stays held.
+    pub(crate) fn stop_play_unasked(&mut self) {
+        let cuts = self.audition_cuts();
+        self.stop_play();
+        if self.audition_cuts() != cuts {
+            let waiting = std::mem::take(&mut self.engine.transport_requests);
+            crate::panels::midi_editor::audition_cancelled(self, &waiting);
+            self.engine.transport_requests = waiting;
+        }
     }
 
     pub(crate) fn stop_play(&mut self) {
@@ -1067,11 +1099,93 @@ impl SoundApp {
         }
     }
 
+    /// `midi.audition` tells its callers whether a note can be heard: not with the silent clock.
+    pub(crate) fn sync_live_audio(&mut self) {
+        self.engine.live_audio = self.player.as_ref().is_some_and(|p| !p.silent);
+    }
+
+    /// Send the auditions `midi.audition` queued to the player now, without waiting for the next
+    /// frame: the editor's piano keys and frets sound as they are pressed. Not while the player
+    /// has an older session than the engine (a command just added the track, say): the audition
+    /// would reach the audio thread before the session that has its track, so it waits for the
+    /// frame's session update ([`Self::logic`]) to go after it.
+    ///
+    /// False when one of them did not fit in the player's audition queue and was dropped (the
+    /// engine then releases every auditioned note); true when all went out, or they wait.
+    pub(crate) fn forward_auditions(&mut self) -> bool {
+        if self.engine.revision != self.last_rev {
+            return true;
+        }
+        self.send_auditions()
+    }
+
+    /// Whether an audition queued now would go straight to the player: the player has the
+    /// engine's session and no other transport request waits before it (a Stop asked for first
+    /// has to reach the player first, or it would cancel the note).
+    pub(crate) fn auditions_can_go_now(&self) -> bool {
+        self.engine.revision == self.last_rev && self.engine.transport_requests.iter().all(|r| matches!(r, TransportRequest::Audition { .. }))
+    }
+
+    /// The frame's forward, after the transport and the session update: a note dropped here was
+    /// told to its caller as pending, so the editor's lit key goes dark and the status says why.
+    pub(crate) fn forward_auditions_in_frame(&mut self) {
+        if !self.forward_auditions() {
+            crate::panels::midi_editor::audition_dropped(self);
+        }
+    }
+
+    fn send_auditions(&mut self) -> bool {
+        let mut reqs = std::mem::take(&mut self.engine.transport_requests);
+        let all = send_until_full(&mut reqs, |track, note, velocity| self.send_audition(track, note, velocity));
+        // Nothing else adds requests meanwhile; keep any that came before, in order.
+        reqs.append(&mut self.engine.transport_requests);
+        self.engine.transport_requests = reqs;
+        all
+    }
+
+    /// How many times the player has cancelled the auditions sent before a Play, Stop or Locate.
+    fn audition_cuts(&self) -> Option<u64> {
+        self.player.as_ref().map(soundcraft_playback::Player::audition_cuts)
+    }
+
+    /// The player cancelled the auditions sent before a Play, Stop or Locate since it had `cuts`, and
+    /// reset the instruments: the ones still waiting (asked for before that command) go too, and
+    /// the note the editor shows as sounding, sent or pending, is not heard any more, unless its
+    /// note-on is among the `later` requests, asked for after that command: that one still
+    /// reaches the player and has to be released.
+    fn drop_cut_auditions(&mut self, cuts: Option<u64>, waiting: &mut Vec<TransportRequest>, later: &[TransportRequest]) {
+        if self.audition_cuts() != cuts {
+            waiting.clear();
+            crate::panels::midi_editor::audition_cancelled(self, later);
+        }
+    }
+
+    /// One audition to the player: `velocity` 0 releases `note`, no `note` releases them all.
+    /// False when the player's queue was full and dropped it.
+    fn send_audition(&self, track: soundcraft_model::TrackId, note: Option<u8>, velocity: u8) -> bool {
+        use soundcraft_mix::AuditionEvent;
+        let Some(p) = &self.player else { return true };
+        let event = match note {
+            Some(note) if velocity > 0 => AuditionEvent::On { note, velocity },
+            Some(note) => AuditionEvent::Off { note },
+            None => AuditionEvent::AllOff,
+        };
+        // A full queue makes the engine release every auditioned note: none is left sounding.
+        p.audition(track, event)
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
-        let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
-        for r in reqs {
+        self.sync_live_audio();
+        let mut reqs = std::mem::take(&mut self.engine.transport_requests).into_iter();
+        // Auditions go after the session update that follows ([`Self::forward_auditions`]): the
+        // track they sound on may be new in it. A Play, Stop or Locate the player gets meanwhile
+        // cancels those asked for before it, as it would have had they gone out first.
+        let mut auditions = Vec::new();
+        while let Some(r) = reqs.next() {
+            let cuts = self.audition_cuts();
+            let moved_stopped = matches!(r, TransportRequest::Locate(_) | TransportRequest::ReturnToZero) && !self.is_playing();
             match r {
                 TransportRequest::ResetSession => {
                     // Nothing of the old document's take is placed in the new one.
@@ -1184,8 +1298,15 @@ impl SoundApp {
                 }
                 TransportRequest::Scrub(at) => self.engine.transport.position = at,
                 TransportRequest::AllNotesOff => {}
+                TransportRequest::Audition { track, note, velocity } => auditions.push(TransportRequest::Audition { track, note, velocity }),
+            }
+            self.drop_cut_auditions(cuts, &mut auditions, reqs.as_slice());
+            if moved_stopped {
+                crate::panels::midi_editor::audition_located(self, &mut auditions, reqs.as_slice());
             }
         }
+        auditions.append(&mut self.engine.transport_requests);
+        self.engine.transport_requests = auditions;
         // Read back the position.
         if let Some(p) = &self.player {
             let playing = p.is_playing();
@@ -1217,7 +1338,7 @@ impl SoundApp {
             feed_meter(&mut self.main_meter, snap.main.peak, &snap.main.peaks, 0.0, dt);
             if ended {
                 self.pass_ended |= self.engine.transport.recording;
-                self.stop_play();
+                self.stop_play_unasked();
             }
         } else if let Some((pos, end, looped)) = &mut self.sim {
             let sr = self.engine.session().sample_rate.as_f64();
@@ -2189,6 +2310,21 @@ mod tests {
         assert_eq!(app.take_tail.as_ref().map(|t| t.record_offset), Some(-480));
         assert_eq!(app.take_plan.as_ref().map(|p| p.placement_offset), Some(480), "as the tail places it");
         app.end_take_tail();
+    }
+
+    #[test]
+    fn auditions_stop_at_the_first_that_does_not_fit() {
+        let note = |n| TransportRequest::Audition { track: TrackId(1), note: Some(n), velocity: 100 };
+        let mut reqs = vec![note(60), TransportRequest::Stop, note(62), note(64)];
+        // The queue is full for the first push; the audio thread frees room right after.
+        let mut pushed = Vec::new();
+        let all = send_until_full(&mut reqs, |_, n, _| {
+            pushed.push(n);
+            pushed.len() > 1
+        });
+        assert!(!all, "a dropped note is reported");
+        assert_eq!(pushed, [Some(60)], "nothing is sent after the failed push, so nothing gets in after the release");
+        assert_eq!(reqs, [TransportRequest::Stop], "the dropped auditions are gone, the other requests stay");
     }
 
     #[test]
