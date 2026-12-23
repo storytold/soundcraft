@@ -269,8 +269,10 @@ fn step3_damaged_session_and_audio_file_report_an_error() {
     }
     // Inside the header, so the decoder cannot read the cut file as a shorter one.
     // An entry is the file's path alone, or the path then `: ` and the reason. A bare substring could
-    // also match a parent folder with the same name.
-    let reported = audio.display().to_string();
+    // also match a parent folder with the same name. The engine reports the path as it resolves the
+    // stored one (`.` and `..` of the temp folder folded), so the expected text is resolved the same way.
+    let stored = format!("Audio Files/{}", audio.file_name().unwrap().to_str().unwrap());
+    let reported = soundcraft_engine::io::stored_path(&stored, &file).unwrap().display().to_string();
     for (name, damaged) in [("cut short", wav[..20].to_vec()), ("flipped", flipped(&wav))] {
         let (_, result) = with_bytes(&audio, &damaged, || open(&file));
         let missing = &result.unwrap()["missing"];
