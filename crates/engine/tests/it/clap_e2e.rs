@@ -188,6 +188,24 @@ fn clips_moved_to_another_track_bring_no_automation_of_a_parameter_the_plugin_th
     }
 }
 
+/// What the other track can't take stays on the old one, unless later clips close up over its time.
+#[test]
+fn a_clip_shuffled_to_another_track_leaves_behind_what_the_plugin_there_does_not_automate() {
+    for (closes, left) in [(false, Some(1)), (true, Some(0))] {
+        let (mut e, [from, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+        if closes {
+            let s = e.session_mut();
+            let next = s.new_clip_id();
+            s.track_mut(from).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(next, "dc", SourceId(77), 0, 1000, 1000));
+        }
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        let r = e.execute("edit.move_clips", &json!({"clips": [clip.0], "track": to.0, "by": 0})).unwrap();
+        assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(1)), "closes up: {closes}");
+        assert_eq!(mode_and_gain_points(&e, to, 0), [None, Some(1)], "closes up: {closes}");
+        assert_eq!(mode_and_gain_points(&e, from, 0), [left, Some(0)], "closes up: {closes}");
+    }
+}
+
 /// Such automation can be there from before the plugin was, and it stays with the clip it is under.
 #[test]
 fn a_clip_shuffled_along_its_track_keeps_automation_of_a_parameter_the_plugin_there_does_not_automate() {
