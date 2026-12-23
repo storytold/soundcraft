@@ -209,9 +209,10 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
     // A control in a plugin window keeps the keyboard for everything but Space, Shift+Space and Cmd+Space, which
     // play, stop and record from there as from the session (#2007). Enter still presses a focused button. A Step
-    // Sequencer cell and a fret do the same, so Space plays and stops while notes are written and Enter toggles the step
+    // Sequencer cell, a fret and a note in the piano roll do the same, so Space plays and stops while notes are written and Enter toggles the step
     // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo.
-    let note_grid = wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx));
+    let note_grid =
+        wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx) || crate::panels::roll_has_keyboard(ctx));
     let transport_only = note_grid || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     if wants_keys && !transport_only {
         return;
