@@ -1,11 +1,13 @@
-//! The setup forms drawn by craft-ui's shared parameter dialog: Session Setup, Score Setup and New Session. Each is a
-//! dialog named by its title whose controls are named by their visible labels and reached by Tab; Enter runs the
-//! dialog's command with the shown values, Escape closes it without running anything.
+//! The setup forms drawn by craft-ui's shared parameter dialog: Session Setup, Score Setup, New Session, Current Timecode
+//! Position, Current Feet+Frames Position and Video Sync Offset. Each is a dialog named by its title whose controls are
+//! named by their visible labels and reached by Tab; Enter runs the dialog's command with the shown values, Escape closes
+//! it without running anything.
 
-use egui::accesskit::{Role, Toggled};
+use egui::accesskit::{Live, Role, Toggled};
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
 use serde_json::{Value, json};
+use soundcraft_time::TimeFormat;
 use soundcraft_ui_egui::dialogs::Dialog;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
@@ -503,4 +505,126 @@ fn a_host_clients_ok_right_after_new_session_is_opened_again_creates_it() {
     h.run_steps(4);
     assert_eq!(h.state().dialogs.open_name(), None, "Create closes New Session");
     assert_eq!(h.state().engine.session().name, "From the host", "and makes the session the client named");
+}
+
+/// The three position forms: command, menu item, title and the name of their field.
+const POSITION_FORMS: [(&str, &str, &str, &str); 3] = [
+    ("setup.current_timecode", "Setup > Current Timecode Position...", "Current Timecode Position", "Timecode"),
+    ("setup.current_feet_frames", "Setup > Current Feet+Frames Position...", "Current Feet+Frames Position", "Feet+Frames"),
+    ("setup.video_sync_offset", "Setup > Video Sync Offset...", "Video Sync Offset", "Delay picture by"),
+];
+
+/// Opens position form `n` from its menu item with the insertion point at `at`, once `before` has run.
+fn position_form(n: usize, at: i64, before: impl FnOnce(&mut SoundApp)) -> AppHarness {
+    let (id, path, title, field) = POSITION_FORMS[n];
+    let h = harness(|app| {
+        before(app);
+        app.run("edit.select", json!({"start": at, "end": at})).unwrap();
+        menus::invoke_menu(app, id, path);
+    });
+    assert_eq!(h.state().dialogs.open_name(), id.strip_prefix("setup."), "{path} opens its form");
+    assert!(names_under(&h, title).iter().any(|(_, name)| name.starts_with(field)), "{title} names its field");
+    assert!(focused_name(&h).is_some_and(|name| name.starts_with(field)), "{title} opens on its field, not {:?}", focused_name(&h));
+    h
+}
+
+/// The value shown in the focused field.
+fn focused_value(h: &AppHarness) -> String {
+    h.get_by(|n| n.is_focused()).accesskit_node().value().unwrap_or_default()
+}
+
+/// What the insertion point reads in `format`.
+fn reading(h: &AppHarness, format: TimeFormat) -> String {
+    let s = h.state().engine.session();
+    s.format_position(s.edit.selection.start, format)
+}
+
+#[test]
+fn current_timecode_position_sets_what_the_insertion_point_reads() {
+    let mut h = position_form(0, 480_000, |_| {});
+    let before = reading(&h, TimeFormat::Timecode);
+    assert_eq!(focused_value(&h), before, "the form opens with the present reading");
+    type_over(&mut h, "10:00:00:00");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "OK closes the form");
+    assert_eq!(reading(&h, TimeFormat::Timecode), "10:00:00:00");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(reading(&h, TimeFormat::Timecode), before, "one Undo takes it back");
+}
+
+#[test]
+fn a_timecode_the_rate_does_not_have_keeps_the_form_open_with_the_reason() {
+    let mut h = position_form(0, 0, |app| {
+        app.run("setup.session", json!({"frame_rate": "29.97 Drop"})).unwrap();
+    });
+    let before = reading(&h, TimeFormat::Timecode);
+    type_over(&mut h, "01:01:00;00");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), Some("current_timecode"), "the form stays open");
+    assert_eq!(reading(&h, TimeFormat::Timecode), before, "and nothing changed");
+    let names = names_under(&h, "Current Timecode Position");
+    let shown = names.iter().any(|(_, name)| name.contains("01:01:00;00") && name.contains("29.97 Drop") && !name.contains("setup."));
+    assert!(shown, "the form says why, without the command's name: {names:?}");
+    let heard = |n: &egui_kittest::Node<'_>| {
+        n.accesskit_node().live() == Live::Polite && n.accesskit_node().label().is_some_and(|l| l.contains("29.97 Drop"))
+    };
+    assert!(h.query_all_by_role(Role::Status).any(|n| heard(&n)), "a screen reader hears why");
+
+    tab_back_to(&mut h, "Timecode");
+    type_over(&mut h, "01:01:00;02");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "a corrected timecode goes through");
+    assert_eq!(reading(&h, TimeFormat::Timecode), "01:01:00;02");
+    assert_eq!(h.state().ui.status, "", "and the refusal is off the status line");
+
+    // Escape after a refusal takes it off too.
+    menus::invoke_menu(h.state_mut(), "setup.current_timecode", "Setup > Current Timecode Position...");
+    h.run_steps(3);
+    type_over(&mut h, "01000000");
+    press(&mut h, Key::Enter);
+    assert!(h.state().ui.status.contains("HH:MM:SS:FF"), "says what to type: {}", h.state().ui.status);
+    press(&mut h, Key::Escape);
+    assert_eq!((h.state().dialogs.open_name(), h.state().ui.status.as_str()), (None, ""));
+}
+
+#[test]
+fn current_feet_frames_position_sets_what_the_insertion_point_reads() {
+    let mut h = position_form(1, 480_000, |_| {});
+    assert_eq!(focused_value(&h), reading(&h, TimeFormat::FeetFrames), "the form opens with the present reading");
+    type_over(&mut h, "12+08");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "OK closes the form");
+    assert_eq!(reading(&h, TimeFormat::FeetFrames), "12+08");
+}
+
+/// A typed plus sign is the number's own, not an addition to the offset shown.
+#[test]
+fn video_sync_offset_takes_signed_frames() {
+    for (typed, frames) in [("-3", -3.0), ("+2", 2.0)] {
+        let mut h = position_form(2, 0, |app| {
+            app.run("setup.video_sync_offset", json!({"frames": 5})).unwrap();
+        });
+        assert!(focused_value(&h).starts_with('5'), "the form opens with the stored offset: {}", focused_value(&h));
+        type_over(&mut h, typed);
+        press(&mut h, Key::Enter);
+        assert_eq!(h.state().dialogs.open_name(), None, "OK closes the form");
+        assert_eq!(h.state_mut().run("setup.video_sync_offset", json!({})).unwrap()["frames"], frames, "typed {typed}");
+    }
+}
+
+/// The forms round what they show, so OK without a change must not send it back: here the insertion point and the offset
+/// lie between two frames.
+#[test]
+fn a_position_form_left_unchanged_changes_nothing() {
+    for (n, (id, ..)) in POSITION_FORMS.iter().enumerate() {
+        for key in [Key::Enter, Key::Escape] {
+            let mut h = position_form(n, 480_100, |app| {
+                app.run("setup.video_sync_offset", json!({"samples": 100})).unwrap();
+            });
+            let before = h.state().engine.session().to_json().unwrap();
+            press(&mut h, key);
+            assert_eq!(h.state().dialogs.open_name(), None, "{key:?} closes {id}");
+            assert_eq!(h.state().engine.session().to_json().unwrap(), before, "{key:?} in {id} leaves the session as it was");
+        }
+    }
 }

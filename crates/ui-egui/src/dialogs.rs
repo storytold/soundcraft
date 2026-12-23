@@ -28,6 +28,7 @@ pub use strip_silence::{StripRects, strip_silence_rectangles};
 
 pub mod new_tracks;
 pub mod ops_windows;
+pub mod position_forms;
 pub(super) mod recent;
 pub mod recovery;
 mod rename_forms;
@@ -157,6 +158,8 @@ pub enum Dialog {
         opened: (&'static str, [bool; 8]),
         document_epoch: u64,
     },
+    // Setup › Current Timecode Position…, Current Feet+Frames Position… and Video Sync Offset….
+    Position(position_forms::PositionForm),
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
     // `filled` is the text the field opened with and the exact length it stands for.
     Loop {
@@ -341,6 +344,7 @@ impl Dialogs {
             Dialog::Group { id: Some(_), .. } => "modify_group",
             Dialog::Session { .. } => "session",
             Dialog::MidiInputFilter { .. } => "midi_input_filter",
+            Dialog::Position(p) => p.name(),
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
@@ -672,7 +676,7 @@ impl Dialogs {
                 let length = soundcraft_time::format_length(clip.start, exact, format, s.sample_rate, &s.tempo, s.frame_rate);
                 Dialog::Loop { by: LoopBy::Count, count: 4, length: length.clone(), format, start: clip.start, filled: (length, exact) }
             }
-            _ => match path_dialog(id, &home, &name) {
+            _ => match position_forms::open(e.session(), id).or_else(|| path_dialog(id, &home, &name)) {
                 Some(d) => d,
                 None => return false,
             },
@@ -1141,6 +1145,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Group { id: Some(_), .. } => "Modify Group",
         Dialog::Session { .. } => "Session Setup",
         Dialog::MidiInputFilter { .. } => "MIDI Input Filter",
+        Dialog::Position(p) => p.title(),
         Dialog::Loop { .. } => "Clip Looping",
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
@@ -1344,6 +1349,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::Fades { .. }
                 | Dialog::Session { .. }
                 | Dialog::MidiInputFilter { .. }
+                | Dialog::Position(_)
                 | Dialog::ScoreSetup { .. }
                 | Dialog::NewSession { .. }
                 | Dialog::MemoryLocation(_)
