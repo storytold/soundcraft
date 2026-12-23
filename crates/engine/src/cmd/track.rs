@@ -1,5 +1,5 @@
 //! Track menu commands.
-use super::more_util::activate_playlist;
+use super::more_util::{activate_playlist, midi_settings_of_copy};
 use super::{
     CommandSpec, always, bad, bool_or, comments_param, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param,
     tracks_required, validate_automation_target,
@@ -942,6 +942,8 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
             nt.mixer.sends.iter_mut().for_each(|i| *i = None);
         }
         out.push(nt.id);
+        let midi = midi_settings_of_copy(&s.edit, t, nt.id, 1.0);
+        s.edit.values.extend(midi);
         // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
         s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
     }
@@ -1364,11 +1366,16 @@ fn change_width(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
-            tr.format = f;
-            tr.mixer.pan = soundcraft_model::Mixer::new(f).pan;
+            set_width(tr, f);
         }
     }
     Ok(json!({"format": f}))
+}
+
+/// Gives the track width `f`, with that width's default pan.
+pub(super) fn set_width(tr: &mut soundcraft_model::Track, f: ChannelFormat) {
+    tr.format = f;
+    tr.mixer.pan = soundcraft_model::Mixer::new(f).pan;
 }
 
 /// The nearest ancestor folder of `folder` that is not itself being deleted (walks at most 64 levels).
