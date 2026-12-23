@@ -316,6 +316,19 @@ pub fn stored_path(stored: &str, session: &Path) -> std::result::Result<PathBuf,
     craft_docpath::resolve_absolute(stored, Some(&session)).map_err(|why| format!("not opened: {why}"))
 }
 
+/// Whether the Media Folders in use hold a verified copy of the identified recording `src`, which is
+/// where reopening a session looks for it when its saved path can't be opened. False for a source
+/// without an identity, with the folders off, or where there are none (the browser).
+pub(crate) fn media_folders_hold(e: &Engine, src: &Source) -> bool {
+    #[cfg(any(unix, windows))]
+    return managed::Finder::holds(e, src);
+    #[cfg(not(any(unix, windows)))]
+    return {
+        let _ = (e, src);
+        false
+    };
+}
+
 /// Create `dir` and its parents, inside the automation write root when there is one. The browser
 /// has no folders: there each file is delivered by its name ([`write_file`]) and this does nothing.
 pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
