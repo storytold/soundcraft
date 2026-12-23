@@ -33,9 +33,16 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     Ok(written)
 }
 
-/// Whether `src` has a saved file in its session's own folder.
-fn saved_here(src: &Source) -> bool {
-    !src.unsaved && !linked(src) && Path::new(&src.path).is_relative()
+/// The path from the session's folder `dir` of the saved file `src` has in there, if it has one. A
+/// take names its file by its full path until the next save.
+fn saved_here(src: &Source, dir: &Path) -> Option<String> {
+    if src.unsaved || linked(src) {
+        return None;
+    }
+    let path = Path::new(&src.path);
+    let path = if path.is_absolute() { path.strip_prefix(dir).ok()? } else { path };
+    let parts: Option<Vec<_>> = path.iter().map(OsStr::to_str).collect();
+    parts.filter(|_| path.is_relative()).map(|parts| parts.join("/"))
 }
 
 /// The sessions Undo and Redo can bring back that are in the folder of the session file `file`.
@@ -43,15 +50,14 @@ fn past_sessions_beside<'a>(e: &'a mut Engine, file: &'a Path) -> impl Iterator<
     e.past_sessions().filter(|doc| doc.folder.as_deref().zip(file.parent()).is_some_and(|(a, b)| super::same_path(a, b)))
 }
 
-/// The audio files, by the path a session names them with, that Undo and Redo can bring back to the
+/// The audio files, by their path from the session's folder, that Undo and Redo can bring back to the
 /// session file `file` and that aren't there any more: its folder was moved, say.
 fn gone_files(e: &mut Engine, file: &Path) -> std::collections::HashSet<String> {
     let mut found = std::collections::HashMap::new();
+    let Some(dir) = file.parent() else { return Default::default() };
     for doc in past_sessions_beside(e, file) {
-        for src in doc.sources.iter().filter(|src| saved_here(src)) {
-            if !found.contains_key(&src.path) {
-                found.insert(src.path.clone(), file.parent().is_some_and(|dir| super::file_found(dir.join(&src.path))));
-            }
+        for path in doc.sources.iter().filter_map(|src| saved_here(src, dir)) {
+            found.entry(path).or_insert_with_key(|path| super::file_found(dir.join(path)));
         }
     }
     found.into_iter().filter(|(_, found)| !found).map(|(path, _)| path).collect()
@@ -62,16 +68,19 @@ fn gone_files(e: &mut Engine, file: &Path) -> std::collections::HashSet<String> 
 /// it for another source. A session Undo or Redo brings back with one of them has to have its own
 /// audio written again.
 fn write_again_after_undo(e: &mut Engine, saved: &Session, file: &Path, gone: &std::collections::HashSet<String>) {
+    let Some(dir) = file.parent() else { return };
     // Sources can share a file. One that has it still, or that sounds the same, needs nothing.
-    let mut named: std::collections::HashMap<&str, Vec<&Source>> = std::collections::HashMap::new();
-    for src in saved.sources.iter().filter(|src| saved_here(src)) {
-        named.entry(&src.path).or_default().push(src);
+    let mut named: std::collections::HashMap<String, Vec<&Source>> = std::collections::HashMap::new();
+    for src in &saved.sources {
+        if let Some(path) = saved_here(src, dir) {
+            named.entry(path).or_default().push(src);
+        }
     }
     for doc in past_sessions_beside(e, file) {
         let again = |s: &Session, src: &Source| {
-            let Some(audio) = s.pool.get(src.id).filter(|_| saved_here(src)) else { return false };
+            let Some((audio, path)) = s.pool.get(src.id).zip(saved_here(src, dir)) else { return false };
             let same = |now: &&Source| now.id == src.id || saved.pool.get(now.id).is_some_and(|a| Arc::ptr_eq(a, audio));
-            gone.contains(&src.path) || named.get(src.path.as_str()).is_some_and(|now| !now.iter().any(same))
+            gone.contains(&path) || named.get(&path).is_some_and(|now| !now.iter().any(same))
         };
         let ids: Vec<_> = doc.sources.iter().filter(|src| again(doc, src)).map(|src| src.id).collect();
         if !ids.is_empty() {
@@ -587,6 +596,37 @@ mod save_tests {
         save_session(&mut e, &path).unwrap();
         assert!(e.undo() && e.undo());
         assert_eq!((e.session().sources.len(), unsaved(&e)), (2, 0), "the one that left has the same audio");
+    }
+
+    /// A take names its file by its full path until the next save.
+    #[test]
+    fn a_take_brought_back_after_a_save_into_a_moved_folder_keeps_its_audio() {
+        let dir = Scratch::new("moved-take");
+        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        let track = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+        save_session(&mut e, &path).unwrap();
+        // What Record and Stop do: a take file beside the session, placed as a clip.
+        let record = |e: &mut Engine, level: f32| {
+            let (track, _, file) = crate::io::plan_takes(e, &dir.0, 2).unwrap().remove(0);
+            let mut bytes = craft_audio::wav_float_header(48_000, 1, 4_800).unwrap();
+            bytes.extend([level.to_le_bytes(); 4_800].as_flattened());
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            crate::io::add_recording(e, 0, vec![(track, file)], None);
+        };
+        record(&mut e, 0.25);
+        let first = e.session().sources[0].id;
+        e.execute("clip.clear", &json!({"sources": [first.0], "with_clips": true})).unwrap();
+        std::fs::rename(dir.0.join("Song"), dir.0.join("Moved")).unwrap();
+        record(&mut e, 0.5);
+        save_session(&mut e, &path).unwrap();
+        assert!(e.undo() && e.undo());
+        let level = |e: &Engine| e.session().pool.get(first).unwrap().buffer.channels[0][0];
+        assert_eq!(level(&e), 0.25, "before saving");
+        save_session(&mut e, &path).unwrap();
+        assert_eq!(level(&reopen(&path)), 0.25, "opened again");
     }
 
     fn long_takes(dir: &Scratch, tracks: usize, frames: usize) -> String {
