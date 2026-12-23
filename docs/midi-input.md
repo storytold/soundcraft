@@ -104,6 +104,20 @@ so it cannot remove notes already played in this one.
 Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
 play incoming messages independently of this recording filter.
 
+With **Input Quantize** on, the notes of a take go to the nearest line of its grid when the pass ends,
+or part of the way when its strength is under 100. The grid counts from the start of the session,
+wherever the recording starts. Controllers stay where they were played, and so do a key held into the
+recording and a note that would leave the clip. Repeats of one pitch played one after another stay
+apart: when several would go to the same line only the nearest does, and a note ends by the time the
+next one starts. Notes of one pitch that sounded together may still share a line. **Event › MIDI
+Operations › Restore Performance…** puts the notes of the take back as they were played; do that
+before you trim or split the clip or record over part of it. As with any clip that keeps its
+performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
+doesn't join its pieces again. Input Quantize has no window yet
+([#1818](https://github.com/storytold/soundcraft/issues/1818)): switch it on with
+`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. It is saved
+with the session, and a change during recording applies to the next pass.
+
 ## If something is lost
 
 The path from a device to the engine has a fixed size. From all MIDI inputs together it plays about

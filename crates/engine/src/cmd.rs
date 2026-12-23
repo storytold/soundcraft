@@ -19,7 +19,7 @@ mod clip_more;
 mod edit;
 mod edit_more;
 mod event;
-mod event_more;
+pub(crate) mod event_more;
 mod file;
 mod health;
 pub(crate) mod impulse;
