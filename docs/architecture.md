@@ -63,6 +63,11 @@ they differ. There is no device or buffer-size selection, no ASIO, and no MIDI d
 (see [`hardware-parity.md`](hardware-parity.md)). Sources are decoded whole into the `SourcePool`
 while recordings are written to disk as they record, a long take going on in a new file.
 
+Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app, 1 GB
+unless `setup.disk_cache` or *Setup › Playback Engine* says otherwise. When it is full, blocks
+nothing plays go first, then the read-ahead furthest from playing. The block a clip plays and the
+next one are always read, even over the limit. The waveform overviews are not counted.
+
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and
 destroyed off the audio thread; only `process` runs on it.
