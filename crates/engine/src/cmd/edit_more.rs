@@ -531,6 +531,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         c.length = want_end.min(limit.unwrap_or(Samples::MAX)).saturating_sub(pos);
                     }
                     c.id = s.new_clip_id();
+                    cb.give_effects(s, std::slice::from_ref(source), &[c.id]);
                     c.start = pos;
                     ops::place_clip(s, *t, c);
                     placed += 1;

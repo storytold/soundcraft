@@ -89,6 +89,20 @@ fn every_piece_and_every_copy_of_a_clip_has_its_clip_effects() {
     }
 }
 
+/// There is no MIDI clip at that place to merge it into.
+#[test]
+fn a_midi_clip_that_merge_midi_places_has_its_clip_effects() {
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("Keys"));
+    let clip = s.new_clip_id();
+    edit::place_clip(&mut s, track, Clip::midi(clip, "Keys", 0, 48_000, Default::default()));
+    let mut e = Engine::new(s);
+    e.execute("clip.effects_set", &json!({"clips": [clip], "params": {"gain": -6.0}})).unwrap();
+    e.execute("edit.copy", &json!({"tracks": [track], "start": 0, "end": 48_000})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [track], "at": 60_000})).unwrap();
+    assert_eq!(effects(&e, clip_at(&e, track, 60_000)), (vec![("gain".to_string(), -6.0)], false));
+}
+
 #[test]
 fn a_clip_that_is_taken_out_leaves_no_clip_effects_behind_and_undo_brings_them_back() {
     let (_, track, clip) = voice(-6.0, false);
