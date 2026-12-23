@@ -410,7 +410,7 @@ impl MixEngine {
 
     /// Rendering pauses (stopped, nothing monitored): drop the live input still in the delay
     /// compensation of the tracks that were hearing it, so monitoring that starts again does not
-    /// replay it. Only those tracks: the rest keep their state. Zeroed in place, no allocation.
+    /// replay it. Only those tracks: the rest keep their state. No allocation.
     pub fn forget_live_input(&mut self) {
         for s in self.strips.values_mut().filter(|s| s.listening) {
             s.forget_delay();
@@ -489,6 +489,7 @@ impl MixEngine {
             }
         }
         let lfe_hz = lfe_lowpass_hz(s);
+        let has_aux = s.tracks.iter().any(is_aux);
         for t in &s.tracks {
             let ch = strip_channels(t, main_ch);
             let strip = self.strips.entry(t.id).or_insert_with(Strip::new);
@@ -507,6 +508,18 @@ impl MixEngine {
                 strip.lfe.reset();
             } else if lfe_hz > 0.0 {
                 strip.lfe.prepare(t.mixer.sends.len(), mb);
+            }
+            // Room for the delays that line this strip up with the others, before a plugin asks for
+            // any: the session's latency can then change in a playing block without allocating.
+            if s.edit.delay_compensation && is_live(t) {
+                strip.align.reserve(ch);
+                if !is_aux(t) && t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
+                    strip.align_pre.reserve(ch);
+                }
+                if has_aux && !is_aux(t) {
+                    strip.out_extra.reserve(ch);
+                    strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
+                }
             }
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();
@@ -967,6 +980,10 @@ impl MixEngine {
                 }
                 strip.out_extra.process(&mut strip.outbuf, frames);
                 &strip.outbuf
+            }
+            Route::Main | Route::Bus(_) => {
+                strip.out_extra.pass(&strip.buf, frames);
+                &strip.buf
             }
             _ => &strip.buf,
         };

@@ -262,7 +262,7 @@ fn state_saves_and_restores_into_a_new_instance() {
     assert!(s.save_state().is_none());
     assert!(s.state_reader().is_none());
     assert!(!s.load_state(&blob));
-    assert!(s.editor().is_none(), "the synth has no GUI");
+    assert!(s.editor().is_some_and(|e| !e.has_window()), "the synth has no GUI");
     assert!(s.open_editor().is_err());
 }
 

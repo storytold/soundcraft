@@ -153,6 +153,10 @@ unsafe extern "C" fn activate(p: *const clap_plugin, sr: f64, min: u32, max: u32
     if f.active || !(sr > 0.0) || min == 0 || max < min {
         return false;
     }
+    // Slow, as real plugins are: blocks that come meanwhile must not play the dry input.
+    if f.gain != 1.0 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     f.active = true;
     f.latency = latency_for(f.mode);
     true

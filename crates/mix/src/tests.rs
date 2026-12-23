@@ -2590,6 +2590,119 @@ fn offline_renders_follow_a_latency_reported_after_the_first_block() {
     }
 }
 
+/// A delay whose length changes while it plays, as `latency` says: like a look-ahead being turned.
+struct MovingDelay {
+    inner: Box<dyn Plugin>,
+    latency: Arc<std::sync::atomic::AtomicUsize>,
+    past: Vec<Vec<f32>>,
+}
+
+impl Plugin for MovingDelay {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, ch: usize) {
+        self.past = vec![Vec::new(); ch];
+    }
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _: &str, _: f32) -> bool {
+        false
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        None
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let latency = self.latency();
+        for (c, past) in io.iter_mut().zip(&mut self.past) {
+            for x in c.iter_mut().take(frames) {
+                past.push(*x);
+                *x = past.len().checked_sub(1 + latency).map_or(0.0, |i| past[i]);
+            }
+        }
+    }
+    fn latency(&self) -> usize {
+        self.latency.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// A plugin's latency goes up from nothing, down and up again while it plays, on a track or on an
+/// aux: the flipped copy without the plugin cancels it in every block, the ones of the changes
+/// too, and no delay line or buffer for one is made anew on the audio thread.
+#[test]
+fn a_latency_that_changes_while_playing_stays_lined_up() {
+    for (on_aux, pre_fader) in [(false, false), (true, false), (true, true)] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        let n = 48_000;
+        let noise: Vec<f32> = (0..n).map(|i| ((i * 7919) % 1000) as f32 / 4000.0 + 0.01).collect();
+        s.pool.insert(SourceId(904), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![noise.clone(), noise] })));
+        let tracks: Vec<TrackId> = (0..2)
+            .map(|_| {
+                let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+                let cid = s.new_clip_id();
+                s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "noise", SourceId(904), 0, 0, n as i64));
+                t
+            })
+            .collect();
+        s.track_mut(tracks[1]).unwrap().mixer.phase_invert = true;
+        let target = if on_aux {
+            let bus = s.add_bus("fx", ChannelFormat::Stereo);
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+            s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+            let feed = &mut s.track_mut(tracks[0]).unwrap().mixer;
+            if pre_fader {
+                let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+                send.pre_fader = true;
+                send.level_db = 0.0;
+                feed.sends[0] = Some(send);
+                feed.output = Route::None;
+            } else {
+                feed.output = Route::Bus(bus);
+            }
+            aux
+        } else {
+            tracks[0]
+        };
+        s.track_mut(target).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.moving"));
+        let latency = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut plugin = MovingDelay { inner: soundcraft_dsp::create("gain").unwrap(), latency: Arc::clone(&latency), past: Vec::new() };
+        plugin.prepare(48_000.0, 512, 2);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: target, slot: 0, id: "clap:test.moving".into(), ch: 2, plugin: Box::new(plugin) }]);
+        let rings = |eng: &MixEngine| -> Vec<*const f32> {
+            tracks
+                .iter()
+                .chain([&target])
+                .flat_map(|t| {
+                    let st = &eng.strips[t];
+                    let lines = [&st.align, &st.align_pre, &st.out_extra].map(|d| &d.bufs);
+                    lines.into_iter().chain([&st.outbuf]).flatten().map(|b| b.as_ptr()).collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut before = Vec::new();
+        for b in 0..80usize {
+            match b {
+                20 => latency.store(240, std::sync::atomic::Ordering::Relaxed),
+                35 => latency.store(4000, std::sync::atomic::Ordering::Relaxed),
+                50 => latency.store(16, std::sync::atomic::Ordering::Relaxed),
+                65 => latency.store(300, std::sync::atomic::Ordering::Relaxed),
+                _ => {}
+            }
+            eng.render(&s, (b * 512) as i64, 512, &mut out);
+            let left = out.iter().flatten().fold(0.0f32, |p, x| p.max(x.abs()));
+            assert!(left < 1e-5, "aux {on_aux}, pre-fader {pre_fader}, block {b}: {left} is left of the two copies");
+            if b == 0 {
+                before = rings(&eng);
+            }
+        }
+        assert!(eng.track_latency + eng.aux_latency > 0, "the latency was followed");
+        assert_eq!(rings(&eng), before, "aux {on_aux}, pre-fader {pre_fader}: a delay line or its buffer was made anew");
+    }
+}
+
 /// An echo 1000 samples later whose memory survives `reset` and is cleared only by `prepare`,
 /// like a VST3 processor: its reset only flushes notes, and activating it again clears its audio.
 struct KeepsTail {
