@@ -71,3 +71,27 @@ fn a_take_gets_another_name_than_a_missing_file() {
         assert_ne!(take.file_name().unwrap(), "Vox_02.wav", "{missing}.wav is missing");
     }
 }
+
+/// Files that go away while the session is open are written again by Save. Undo then goes back to the
+/// names they had, which must still hold their own audio.
+#[test]
+fn undo_after_files_were_written_again_keeps_each_sources_audio() {
+    let dir = Folder::new("missing-name-undo");
+    let path = dir.0.join("Song.scraft");
+    let mut e = Engine::default();
+    add(&mut e, "Vox", 0.5);
+    add(&mut e, "Vox", 0.25);
+    save(&mut e, &path);
+    std::fs::remove_dir_all(dir.0.join("Audio Files")).unwrap();
+    let before = e.session_arc();
+    e.session_mut().sources.swap(0, 1);
+    e.push_undo("Reorder", before);
+    save(&mut e, &path);
+    e.undo();
+    save(&mut e, &path);
+    let mut again = Engine::default();
+    assert_eq!(io::open_session(&mut again, &path).unwrap(), Vec::<String>::new());
+    let s = again.session();
+    let levels: Vec<_> = s.sources.iter().map(|src| s.pool.get(src.id).map(|a| a.buffer.channels[0][0])).collect();
+    assert_eq!(levels, [Some(0.5), Some(0.25)]);
+}

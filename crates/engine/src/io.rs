@@ -1345,8 +1345,14 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
         None
     };
     let named = named_files(&s);
+    // A file that went away while the session is open is written again below. Undo can go back to the
+    // name it had, so only its own source gets that name.
+    let had = |(i, src): (usize, &Source)| (same_dir && !src.unsaved && !linked(src)).then(|| Some((i, file_name(src)?))).flatten();
+    let had: Vec<(usize, String)> = session.sources.iter().enumerate().filter_map(had).collect();
     let mut written = 0;
     for (stem, audio, sources) in &pending {
+        let mut named = named.clone();
+        named.extend(had.iter().filter(|(i, _)| !sources.contains(i)).map(|(_, name)| name.clone()));
         make_dir(&audio_dir)?;
         let (name, new) = match soundcraft_mix::streamed(audio) {
             // A take played from disk (a long import, a long recording) can be larger than memory:
@@ -2669,7 +2675,12 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
 /// One that isn't on disk is missing, not free: a new file of that name would play in its place.
 fn named_files(s: &Session) -> std::collections::HashSet<String> {
     let own = s.sources.iter().filter(|src| !linked(src));
-    own.filter_map(|src| src.path.rsplit(['/', '\\']).next()).map(fold_case).collect()
+    own.filter_map(file_name).collect()
+}
+
+/// The name of the file `src` plays, as [`fold_case`] gives it.
+fn file_name(src: &Source) -> Option<String> {
+    src.path.rsplit(['/', '\\']).next().map(fold_case)
 }
 
 /// A file name as take names are compared: lowercased on every system, as the folder may be on a
