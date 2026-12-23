@@ -59,11 +59,16 @@ fn reports_while_loading_leave_the_stored_value(id: &str, kind: &str, param: &st
     // CLAP plugins report from `process`, so the instance has to play.
     h.state().player().unwrap().play(0, None, None);
     settle(&mut h);
+    assert_eq!(running(&h), 1, "{id}: the plugin is loaded");
+    let played = h.state().player().unwrap().position();
+    assert!(played > 0, "it plays");
     assert_eq!(values(&h, param), vec![Some(0.5)], "{id}: opening the song keeps the stored value");
     assert!(!h.state().engine.is_dirty(), "{id}: opening a song is not a change");
 
     h.state_mut().run("track.duplicate", json!({"tracks": ["A"]})).unwrap();
     settle(&mut h);
+    assert_eq!(running(&h), 2, "{id}: the copy's plugin is loaded too");
+    assert!(h.state().player().unwrap().position() > played, "it plays on");
     assert_eq!(values(&h, param), vec![Some(0.5); 2], "{id}: a duplicated track keeps it too");
 }
 
@@ -72,6 +77,13 @@ fn settle(h: &mut Harness<'_, SoundApp>) {
         std::thread::sleep(std::time::Duration::from_millis(20));
         h.run_steps(1);
     }
+}
+
+/// How many tracks have a live instance of the plugin.
+fn running(h: &Harness<'_, SoundApp>) -> usize {
+    let player = h.state().player().unwrap();
+    let tracks = &h.state().engine.session().tracks;
+    tracks.iter().filter(|t| player.has_editor(t.id, 0) || player.has_editor(t.id, soundcraft_mix::INSTRUMENT_SLOT)).count()
 }
 
 /// What the session stores for `param` on each track.

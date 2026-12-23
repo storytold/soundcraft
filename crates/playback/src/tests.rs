@@ -1022,7 +1022,9 @@ fn a_value_set_from_here_can_move_others_of_a_closed_editor() {
     side.add_editor(k, Box::new(Reports(false)));
     side.editor_set_param(k, "3", 1.0);
     assert_eq!(side.editor_edits(), vec![(k.0, k.1, "7".to_string(), 0.5)]);
+    side.editor_set_param(k, "3", 1.0);
     side.heard.get_mut(&k).unwrap().set = std::time::Instant::now().checked_sub(OPENING * 2);
+    assert_eq!(side.editor_edits().len(), 1, "also when the next frame is a long time off");
     assert!(side.editor_edits().is_empty(), "a while later it speaks for itself again");
     side.value_set(k);
     assert_eq!(side.editor_edits().len(), 1, "also when the value goes another way, as an instrument's does");
@@ -3631,4 +3633,47 @@ fn reports_from_a_slow_first_frame_of_a_window_are_not_edits() {
     side.open_editor(k).unwrap();
     side.heard.get_mut(&k).unwrap().opened = std::time::Instant::now().checked_sub(OPENING * 2);
     assert!(side.editor_edits().is_empty(), "reported while its window opened, read late");
+}
+
+#[test]
+fn an_edit_handed_over_after_the_window_closed_still_counts() {
+    let k = (TrackId(1), 0);
+    for with_a_block in [true, false] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let late = Arc::new(Mutex::new(Vec::new()));
+        side.add_editor(k, Box::new(Late(false, late.clone(), with_a_block)));
+        let report = |v: f32| late.lock().unwrap().push(("7".to_string(), v));
+        side.open_editor(k).unwrap();
+        opened_a_while_ago(&mut side, k);
+        side.editors.get_mut(&k).unwrap().close();
+        for _ in 0..3 {
+            assert!(side.editor_edits().is_empty(), "stopped: nothing handed over yet");
+        }
+        report(0.25);
+        assert_eq!(side.editor_edits().len(), usize::from(with_a_block), "playing again");
+        report(1.0);
+        assert!(side.editor_edits().is_empty(), "what follows is its own");
+    }
+}
+
+/// Reports what the test puts in; the last field says whether it does so with a block, as CLAP does.
+struct Late(bool, Arc<Mutex<Vec<(String, f32)>>>, bool);
+
+impl PluginEditor for Late {
+    fn open(&mut self) -> Result<(), String> {
+        self.0 = true;
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.0 = false;
+    }
+    fn is_open(&self) -> bool {
+        self.0
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        std::mem::take(&mut *self.1.lock().unwrap())
+    }
+    fn edits_come_with_a_block(&self) -> bool {
+        self.2
+    }
 }

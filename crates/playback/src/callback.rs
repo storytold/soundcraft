@@ -1304,6 +1304,11 @@ pub(crate) struct Heard {
     was_open: bool,
     was_settled: bool,
     pub(crate) set: Option<std::time::Instant>,
+    /// A value was set and nothing was read since: a frame can come later than `AFTER_SET`.
+    set_unread: bool,
+    /// The window closed without a last report, and the plugin hands its edits over with a block:
+    /// while the transport is stopped the next one can be a long time off.
+    closed_unread: bool,
 }
 
 impl Side {
@@ -1406,7 +1411,7 @@ impl Side {
     /// Services the editors; returns the parameter edits made in them since the last call. A plugin
     /// also reports values nobody turned, as when it loads or builds its window, and taken as edits
     /// those would replace the ones the session holds. So a report counts only from a window that has
-    /// been open for a moment (or closed since the last call), or just after a value was set from
+    /// been open for a moment (or closed since the last one), or just after a value was set from
     /// here, which can move other parameters of the same plugin.
     pub(crate) fn editor_edits(&mut self) -> Vec<super::EditorEdit> {
         let mut out = Vec::new();
@@ -1417,8 +1422,10 @@ impl Side {
             // A slow first frame of the window can end after `OPENING`: what is read then came during it.
             let settled = std::mem::replace(&mut heard.was_settled, settled) && settled;
             let is_open = e.is_open();
-            let set_here = heard.set.is_some_and(|at| at.elapsed() < AFTER_SET);
-            if ((is_open || heard.was_open) && settled) || set_here {
+            let set_here = std::mem::take(&mut heard.set_unread) || heard.set.is_some_and(|at| at.elapsed() < AFTER_SET);
+            let from_window = ((is_open || heard.was_open) && settled) || heard.closed_unread;
+            heard.closed_unread = from_window && !is_open && edits.is_empty() && e.edits_come_with_a_block();
+            if from_window || set_here {
                 out.extend(edits.into_iter().map(|(id, v)| (key.0, key.1, id, v)));
             }
             heard.was_open = is_open;
@@ -1458,7 +1465,8 @@ impl Side {
     /// A value of the plugin at `key` was set from here: what it reports in the next moment moved with it.
     pub(crate) fn value_set(&mut self, key: (TrackId, usize)) {
         if self.editors.contains_key(&key) {
-            self.heard.entry(key).or_default().set = Some(std::time::Instant::now());
+            let heard = self.heard.entry(key).or_default();
+            (heard.set, heard.set_unread) = (Some(std::time::Instant::now()), true);
         }
     }
 
@@ -1468,7 +1476,7 @@ impl Side {
         e.open()?;
         if !was_open {
             let heard = self.heard.entry(key).or_default();
-            (heard.opened, heard.was_settled) = (Some(std::time::Instant::now()), false);
+            (heard.opened, heard.was_settled, heard.closed_unread) = (Some(std::time::Instant::now()), false, false);
         }
         self.refused.remove(&key);
         Ok(())

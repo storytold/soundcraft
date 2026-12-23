@@ -373,6 +373,11 @@ pub trait PluginEditor: Send {
     fn shows_host_values(&self) -> bool {
         false
     }
+    /// Whether edits reach [`Self::idle`] only with the next processed block (CLAP), which can be long
+    /// after they were made, and after the editor closed, while nothing plays.
+    fn edits_come_with_a_block(&self) -> bool {
+        false
+    }
     /// The plugin's own text for a parameter value (SoundCraft units) when SoundCraft's
     /// [`ParamInfo::format`] would be wrong for it. Main thread only; `None` means "format it
     /// yourself".

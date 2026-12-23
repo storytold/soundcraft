@@ -476,6 +476,10 @@ struct ClapEditor {
 }
 
 impl PluginEditor for ClapEditor {
+    fn edits_come_with_a_block(&self) -> bool {
+        true
+    }
+
     fn open(&mut self) -> Result<(), String> {
         // Edits reported before the editor opened are stale.
         let _ = self.link.idle();
