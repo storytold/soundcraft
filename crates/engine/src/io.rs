@@ -50,7 +50,7 @@ pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
-pub(crate) use session::{SourceReader, linked, open_session_linked};
+pub(crate) use session::{SourceReader, linked, open_session_linked, save_session_warned};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
@@ -2071,17 +2071,23 @@ pub(crate) fn note_saved(audio: &Arc<SourceAudio>, path: PathBuf, rate: u32, bef
 }
 
 /// The name of the copy in `dir` that `audio` plays from, written at `rate`, unless the file
-/// changed since the save that wrote it.
+/// changed since the save that wrote it, or is spelt another way on disk now (its case, say):
+/// [`store_streamed`] finds the spelling.
 #[cfg(not(target_arch = "wasm32"))]
 fn saved_copy(dir: &Path, audio: &Arc<SourceAudio>, rate: u32) -> Option<String> {
-    let saved = SAVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let copy = saved.iter().rev().find(|c| std::ptr::eq(c.audio.as_ptr(), Arc::as_ptr(audio)))?;
-    let there = copy.rate == rate
-        && copy.path.parent().is_some_and(|p| same_path(p, dir))
-        && file_found(&copy.path)
-        && std::fs::symlink_metadata(&copy.path).is_ok_and(|m| m.is_file())
-        && stamp(&copy.path) == Some(copy.stamp);
-    copy.path.file_name()?.to_str().filter(|_| there).map(str::to_owned)
+    // The lock is let go before the folder is asked about: that can take a while on a network drive.
+    let (path, was) = {
+        let saved = SAVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let copy = saved.iter().rev().find(|c| std::ptr::eq(c.audio.as_ptr(), Arc::as_ptr(audio)))?;
+        (copy.rate == rate).then(|| (copy.path.clone(), copy.stamp))?
+    };
+    let name = path.file_name()?.to_str()?;
+    let there = path.parent().is_some_and(|p| same_path(p, dir))
+        && file_found(&path)
+        && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        && stamp(&path) == Some(was)
+        && list_folder(dir)?.iter().any(|file| file == name);
+    there.then(|| name.to_owned())
 }
 
 /// What became of long audio in a save: the file it is in and whether that is new, or, with its

@@ -13,8 +13,13 @@ use super::{
 /// In the browser there are no folders: the session and all its audio go out as one bundle file
 /// (`<name>.scraftz`, see [`session_bundle`]) through the host's delivery hook ([`set_deliver`]).
 pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
+    save_session_warned(e, path).map(|(written, _)| written)
+}
+
+/// [`save_session`], with what it could not do, all of it: the engine's messages keep the newest only.
+pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, Vec<String>)> {
     if cfg!(target_arch = "wasm32") {
-        return save_session_bundle(e, path);
+        return save_session_bundle(e, path).map(|written| (written, Vec::new()));
     }
     let mut left_out = LeftOut::default();
     let (mut fresh, written, p) = write_session(e.session(), path, false, Some(&mut left_out))?;
@@ -54,8 +59,9 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
         }
         e.saved = Arc::new(saved);
     }
-    left_out.why.into_iter().chain(stuck).for_each(|why| e.message(why));
-    Ok(written)
+    let why: Vec<String> = left_out.why.into_iter().chain(stuck).collect();
+    why.iter().for_each(|w| e.message(w.clone()));
+    Ok((written, why))
 }
 
 /// Audio replaced, with what plays instead.

@@ -164,9 +164,8 @@ pub fn specs() -> Vec<CommandSpec> {
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
             let mut tmp = crate::Engine::new(s);
-            let before = tmp.messages_total();
-            crate::io::save_session(&mut tmp, &path)?;
-            Ok(with_warning(json!({"path": path}), tmp.messages_since(before)))
+            let (_, why) = crate::io::save_session_warned(&mut tmp, &path)?;
+            Ok(with_warning(json!({"path": path}), &why))
         }),
         cmd!(noundo "file.export_sibelius", "MusicXML...", ["File", "Export"], None, "{path, tracks?} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {
             write_score(e, p, "file.export_sibelius", false)
@@ -372,9 +371,8 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
 
 /// Saves the session at `path`. `warning` says what could not be saved with it.
 fn save(e: &mut Engine, path: &str) -> Result<Value> {
-    let before = e.messages_total();
-    let written = crate::io::save_session(e, path)?;
-    Ok(with_warning(json!({"path": path, "audio_files_written": written}), e.messages_since(before)))
+    let (written, why) = crate::io::save_session_warned(e, path)?;
+    Ok(with_warning(json!({"path": path, "audio_files_written": written}), &why))
 }
 
 /// `result` of a save, with what it could not do as its `warning`.
