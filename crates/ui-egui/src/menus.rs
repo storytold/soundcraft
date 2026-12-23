@@ -520,13 +520,14 @@ const UNUSED: &str = "nothing uses this setting yet";
 
 /// Menu leaves without a command of their own, kept, disabled, for a feature that isn't implemented
 /// yet, with what is missing: they say so on hover, as the catalog's placeholders do, and
-/// `ui.menu.invoke` refuses them.
+/// `ui.menu.invoke` refuses them. (The Solo Mode leaves for AFL, PFL and Momentary are refused the
+/// same way, by `unavailable_solo_mode`.)
 const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
 
 /// Whether the menu leaf `path`, which runs command `id`, is disabled for good and says "Not
 /// available yet." on hover.
 fn says_not_available_yet(path: &str, id: Option<&str>) -> bool {
-    catalog::is_placeholder(path) || unavailable_solo_mode(path) || unavailable_parts(id.unwrap_or_default(), path).is_some()
+    catalog::is_placeholder(path) || unavailable_parts(id.unwrap_or_default(), path).is_some()
 }
 
 /// Why the window doesn't run command `id` reached through menu leaf `path`, if either belongs to a
@@ -538,7 +539,9 @@ pub fn unavailable(id: &str, path: &str) -> Option<String> {
 /// The command or menu leaf [`unavailable`] refuses, and what is missing, in English.
 fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'static str)> {
     let command = NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| (id, *why));
-    command.or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
+    command
+        .or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
+        .or_else(|| unavailable_solo_mode(path).then_some((path, SOLO_MODE_UNAVAILABLE)))
 }
 
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
@@ -649,7 +652,11 @@ fn mix_section_id(label: &str) -> &'static str {
     }
 }
 
-/// Solo Mode leaves for modes the mixer doesn't have (`options.solo_mode` refuses them): never enabled.
+/// What is missing for the Solo Mode leaves [`unavailable_solo_mode`] names.
+const SOLO_MODE_UNAVAILABLE: &str = "solos are heard in place (sip)";
+
+/// Solo Mode leaves for modes the mixer doesn't have (`options.solo_mode` refuses them): never
+/// enabled, and `ui.menu.invoke` refuses them too.
 fn unavailable_solo_mode(path: &str) -> bool {
     path.strip_prefix("Options > Solo Mode > ").is_some_and(|leaf| ["AFL", "PFL", "Momentary"].iter().any(|m| leaf.starts_with(m)))
 }
