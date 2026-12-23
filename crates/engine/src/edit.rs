@@ -880,12 +880,13 @@ fn join_gain_env(l: &mut Clip, r: &Clip) {
 }
 
 /// Move clips by `delta`, overwriting what they land on; `dest` sends whole tracks of them
-/// elsewhere (see [`destinations`]). Same-track moves clamped to zero leave all material intact.
+/// elsewhere (see [`destinations`]). Same-track moves clamped to zero leave all material intact. A `delta` of 0
+/// changes no time, not even of a clip that starts before 0.
 pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> usize {
     let ids: HashSet<ClipId> = ids.iter().copied().collect();
     // Limit the shift before removing any clips, so a stationary edit cannot overwrite overlaps.
     let limit = s.tracks.iter().flat_map(|t| t.clips()).filter(|c| ids.contains(&c.id) && !locked(c)).map(|c| c.start.saturating_neg()).max();
-    let delta = delta.max(limit.unwrap_or(0));
+    let delta = if delta == 0 { 0 } else { delta.max(limit.unwrap_or(0)) };
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return 0;
     }
