@@ -47,6 +47,10 @@ Newline-delimited JSON over TCP on `127.0.0.1`. One request per line, one reply 
 
 Errors: `{"id": 1, "ok": false, "error": "bad parameters for `mix.volume`: no track named `Nope`"}`. A line that is not a JSON object with a string `method` gets one error reply, and the connection is closed.
 
+A request that gets no reply in time (90 s with `--control`, 60 s on the agents channel) is answered with an error that starts with
+`timeout`. `timeout: not run` means the request was still waiting for the app: it was dropped, will not run later, and is safe to
+send again. Any other `timeout` means it had started and may still apply, so inspect the session before sending it again.
+
 ### Signing in
 
 Each run of `soundcraft --control <port>` makes a new random token and keeps it in a file only
