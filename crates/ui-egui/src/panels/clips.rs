@@ -77,7 +77,7 @@ fn clip_rows(s: &soundcraft_model::Session, needle: &str, numbers: &std::collect
 pub(super) fn select_by_name(app: &mut SoundApp, ctx: &egui::Context, text: &str) -> Option<String> {
     let filter: String = ctx.data(|d| d.get_temp(egui::Id::unique("clip_filter"))).unwrap_or_default();
     let s = app.engine.session();
-    let rows = clip_rows(s, &filter.to_lowercase());
+    let rows = clip_rows(s, &filter.to_lowercase(), &repeated_name_numbers(s));
     let (row, name, params) = rows.iter().enumerate().find_map(|(i, row)| {
         let (name, params) = match *row {
             ClipRow::Source(at) => s.sources.get(at).map(|x| (&x.name, json!({"sources": [x.id.0]})))?,
