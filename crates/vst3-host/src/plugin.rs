@@ -44,6 +44,9 @@ pub struct Vst3Plugin {
     /// of an `f64`, or [`SYNCED`]). `set_param` may run on the audio thread, so it never calls the
     /// controller; the state reader, which already does, hands them over first.
     unsynced: Arc<[AtomicU64]>,
+    /// The call order of each parameter's last host write (same order as `ids`; 0 before any), so
+    /// a resend of the values keeps its place among the controller points queued meanwhile.
+    written: Vec<u64>,
     /// Pending notes, kept sorted by time. Never grows past `EVENT_CAP`.
     notes: Vec<NoteEvent>,
     /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
@@ -99,6 +102,7 @@ impl Vst3Plugin {
             values: Vec::with_capacity(ids.len()),
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
+            written: vec![0; ids.len()],
             notes: Vec::with_capacity(EVENT_CAP),
             midi_map: Vec::new(),
             controls: Vec::with_capacity(EVENT_CAP),
@@ -208,18 +212,23 @@ impl Vst3Plugin {
             }
         }
         self.pending.clear();
+        // The loaded state is the latest write of every value.
+        let order = self.next_call();
+        self.written.fill(order);
         for u in self.unsynced.iter() {
             u.store(SYNCED, Ordering::Relaxed);
         }
     }
 
     /// Queues every parameter value for the next block, so a re-activated plugin matches the
-    /// session even when it reset its parameters while activating.
+    /// session even when it reset its parameters while activating. Each keeps the call order of
+    /// its last write, so a controller point that came in after that write still wins at a shared
+    /// sample.
     fn requeue_all_values(&mut self) {
         self.pending.clear();
-        let order = self.next_call();
         for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
+                let order = self.written.get(i).copied().unwrap_or(0);
                 self.pending.push((id, n, order));
             }
         }
@@ -393,6 +402,9 @@ impl Plugin for Vst3Plugin {
             u.store(n.to_bits(), Ordering::Relaxed);
         }
         let order = self.next_call();
+        if let Some(w) = self.written.get_mut(i) {
+            *w = order;
+        }
         if let Some(e) = self.pending.iter_mut().find(|(pid, ..)| *pid == vid) {
             (e.1, e.2) = (n, order);
         } else if self.pending.len() < self.pending.capacity() {

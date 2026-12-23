@@ -542,6 +542,22 @@ fn reactivate_sends_every_parameter_again_when_the_plugin_forgot_them() {
     set_fixture_activation_mode(false, false);
 }
 
+/// The resend after a reactivation is the host value written before a controller point that came
+/// in meanwhile, so at their shared sample the controller point still wins.
+#[test]
+fn a_resent_host_value_does_not_beat_a_later_controller_point() {
+    use soundcraft_dsp::Plugin;
+    let mut p = fixture_gain();
+    assert!(Plugin::set_param(&mut p, "7", 2.0));
+    Plugin::midi(&mut p, 0, [0xB0, 5, 32]);
+    p.reactivate().unwrap();
+    let mut io = vec![vec![1.0f32; 64]; 2];
+    Plugin::process(&mut p, &mut io, 64);
+    let cc = 2.0 * 32.0 / 127.0;
+    assert!((io[0][0] - cc).abs() < 1e-6, "the resent value replaced the later controller point: {}", io[0][0]);
+    assert!((io[0][63] - cc).abs() < 1e-6, "the older host value came back: {}", io[0][63]);
+}
+
 #[test]
 fn reactivate_after_a_failed_activation_is_refused_without_calling_the_plugin() {
     let mut p = fixture_gain();
