@@ -46,7 +46,7 @@ struct Asked {
     /// An answer lets the command go on, but not outside the folders it was asked for with.
     roots: Option<Arc<AutomationRoots>>,
     loaded: Option<LoadedSession>,
-    /// The file as it was read ([`stamp`]): Save can have written to it since.
+    /// The file as it was before the read ([`stamp`]): Save, or another program, can have written to it since.
     stamp: Option<Stamp>,
 }
 
@@ -63,6 +63,8 @@ struct Job {
     id: String,
     params: Value,
     path: PathBuf,
+    /// The file as it was when the read was asked for ([`stamp`]).
+    stamp: Option<Stamp>,
     roots: Option<Arc<AutomationRoots>>,
     /// The open session as it was when the read was asked for: its changes are saved, or may go.
     leaving: Arc<Session>,
@@ -119,15 +121,17 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
         return Err(app.ui.status.clone());
     }
     let asked = app.opening.asked.take_if(|a| a.id == id && a.path == path);
+    let now = stamp(&path);
     let (roots, worker) = match asked {
         Some(a) => {
-            let same = a.stamp.is_some() && a.stamp == stamp(&path);
+            let same = a.stamp.is_some() && a.stamp == now;
             (a.roots, a.loaded.filter(|_| same).map(already_read))
         }
         None => (file_access::current(), None),
     };
     app.opening.leaving = app.engine.session_serial();
-    app.opening.job = Some(Job { id: id.to_owned(), params, path, roots, leaving: app.engine.session_arc(), progress: Arc::default(), worker });
+    app.opening.job =
+        Some(Job { id: id.to_owned(), params, path, stamp: now, roots, leaving: app.engine.session_arc(), progress: Arc::default(), worker });
     if let Some(done) = advance(app, QUICK) {
         if done.is_err() {
             app.opening.after.clear();
@@ -214,7 +218,7 @@ fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> 
         // No thread to spare: open it on this one rather than not at all.
         None => None,
     };
-    let Job { id, params, path, roots, leaving, .. } = app.opening.job.take()?;
+    let Job { id, params, path, stamp, roots, leaving, .. } = app.opening.job.take()?;
     let name = file_name(&path);
     let mut loaded = None;
     match read {
@@ -232,7 +236,6 @@ fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> 
     }
     // Changes made since it was asked for (by a plugin's own window, an agent) are not lost.
     if app.engine.edited_since(&leaving) && crate::dialogs::ask_to_save(app, &id, &params) {
-        let stamp = stamp(&path);
         app.opening.asked = Some(Asked { id, path, roots, loaded, stamp });
         return Some(Ok(Value::Null));
     }
@@ -370,6 +373,7 @@ mod tests {
             id: "session.open".into(),
             params: json!({"path": song}),
             path: song.to_path_buf(),
+            stamp: stamp(song),
             roots: None,
             leaving: app.engine.session_arc(),
             progress: Arc::default(),
@@ -403,7 +407,9 @@ mod tests {
         // An agent's edit would be lost with the session it goes to; its other commands run.
         app.remote_request = true;
         assert!(app.run("track.new", json!({})).unwrap_err().contains("being opened"));
-        assert!(app.run("track.folder_toggle", json!({})).unwrap_err().contains("being opened"), "no undo step, but an edit");
+        for no_undo_step in ["track.folder_toggle", "setup.current_feet_frames"] {
+            assert!(app.run(no_undo_step, json!({"feet_frames": "12+08"})).unwrap_err().contains("being opened"), "{no_undo_step}");
+        }
         app.run("transport.stop", json!({})).unwrap();
         // The new session would cut a take short, and a save could replace the file being read.
         assert!(app.run("transport.record", json!({})).is_err());
@@ -483,6 +489,19 @@ mod tests {
         run(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
         settle(&mut app);
         assert!(app.engine.session().track_by_name("Mine").is_some(), "the file from before the save was opened");
+
+        // Another program wrote the file while it was being read.
+        let mut app = self::app();
+        let tx = start(&mut app, &saved.song());
+        app.run("track.new", json!({"name": "Edit"})).unwrap();
+        tx.send(saved.read()).unwrap();
+        let text = std::fs::read_to_string(saved.song()).unwrap();
+        std::fs::write(saved.song(), text.replace("\"Mine\"", "\"Theirs\"")).unwrap();
+        step(&mut app);
+        app.dialogs.open = None;
+        run(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
+        settle(&mut app);
+        assert!(app.engine.session().track_by_name("Theirs").is_some(), "the file from before the other program's save was opened");
     }
 
     /// Space and Quit work while a session is read; the editing shortcuts don't.
