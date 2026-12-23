@@ -1468,7 +1468,9 @@ mod tests {
     }
 
     /// The audio thread reads a stream's views while a publisher writes them back to back: a
-    /// cached block is found whichever view is being written.
+    /// cached block is found whichever view is being written. The reads start once the publisher
+    /// runs and go on until it has published many times beside them, so a busy machine cannot run
+    /// them without a race.
     #[test]
     fn a_reader_racing_publications_always_finds_a_cached_block() {
         let dir = Scratch::new("race");
@@ -1479,23 +1481,33 @@ mod tests {
         assert!(st.load(1).is_some());
         let x = STREAM_BLOCK as i64 + 5;
         let want = decoded.buffer.channels[0][x as usize];
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let published = Arc::new(AtomicU64::new(0));
         let publisher = {
-            let (st, stop) = (Arc::clone(&st), Arc::clone(&stop));
+            let (st, stop, published) = (Arc::clone(&st), Arc::clone(&stop), Arc::clone(&published));
             std::thread::spawn(move || {
-                let mut published = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     let cache = lock(&st.cache);
                     st.publish(&cache);
-                    published += 1;
+                    published.fetch_add(1, Ordering::Relaxed);
                 }
-                published
             })
         };
+        // A publisher that panicked is finished: both loops end, and `join` reports it.
+        while published.load(Ordering::Relaxed) == 0 && !publisher.is_finished() {
+            std::thread::yield_now();
+        }
+        let first = published.load(Ordering::Relaxed);
         let before = st.misses();
-        let wrong = (0..200_000).filter(|_| st.reader(true).at(0, x) != want).count();
+        let (mut reads, mut wrong, mut raced) = (0, 0, 0);
+        while (reads < 200_000 || raced < 1_000) && !publisher.is_finished() {
+            wrong += (0..1_000).filter(|_| st.reader(true).at(0, x) != want).count();
+            reads += 1_000;
+            raced = published.load(Ordering::Relaxed) - first;
+        }
         stop.store(true, Ordering::Relaxed);
-        assert!(publisher.join().unwrap() > 0);
+        publisher.join().unwrap();
+        assert!(reads >= 200_000 && raced >= 1_000, "{reads} reads raced {raced} publications");
         assert_eq!((wrong, st.misses() - before), (0, 0), "every read found the block");
     }
 

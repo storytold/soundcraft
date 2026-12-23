@@ -8,7 +8,7 @@ use super::{CommandSpec, bad, has_selection, param_id, str_param, track_param, t
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{Insert, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, INSTRUMENT_AUTO_SLOT, Insert, Track, TrackId, TrackKind, parse_auto_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move or Copy Instrument",
             [],
             None,
-            "{track?, to_track, copy?: false}: moves (or copies) an instrument or MIDI track's instrument, with its settings and plugin state, to another instrument or MIDI track, replacing the instrument there",
+            "{track?, to_track, copy?: false}: moves (or copies) an instrument or MIDI track's instrument, with its settings, plugin state and automation, to another instrument or MIDI track, replacing the instrument there",
             has_selection,
             transfer
         ),
@@ -49,6 +49,19 @@ const FIELDS: [&str; 4] = ["track", "tracks", "plugin", "params"];
 /// Whether track `t` has an instrument slot: an instrument or MIDI track.
 pub(super) fn has_instrument_slot(e: &Engine, t: TrackId) -> bool {
     e.session().track(t).is_some_and(|tr| matches!(tr.kind, TrackKind::Instrument | TrackKind::Midi))
+}
+
+fn is_instruments(a: &AutoParam) -> bool {
+    matches!(a, AutoParam::Plugin { slot: INSTRUMENT_AUTO_SLOT, .. })
+}
+
+/// Puts an instrument in a track's instrument slot, or empties it. The automation of another instrument that was there
+/// goes with it, as an insert's does.
+pub(super) fn fill_slot(tr: &mut Track, new: Option<Insert>) {
+    if tr.instrument.as_ref().is_some_and(|old| new.as_ref().is_none_or(|new| new.plugin != old.plugin)) {
+        super::mix::drop_lanes(tr, is_instruments);
+    }
+    tr.instrument = new;
 }
 
 fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -93,7 +106,7 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
         ins.params.insert(k, v);
     }
     if let Some(tr) = e.session_mut().track_mut(t) {
-        tr.instrument = Some(ins);
+        fill_slot(tr, Some(ins));
     }
     // A new instrument is a new instance, even of the plugin the track had.
     e.replace_plugin_state(t, soundcraft_mix::INSTRUMENT_SLOT);
@@ -122,11 +135,22 @@ fn transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let ins = e.session().track(t).and_then(|tr| tr.instrument.clone()).ok_or_else(|| bad(CMD, "the track has no instrument"))?;
     let s = e.session_mut();
-    if !copy && let Some(tr) = s.track_mut(t) {
-        tr.instrument = None;
+    // Its automation goes along, in place of the replaced instrument's, and so does the lane on show, as for an insert.
+    let (mut lanes, mut shown) = (Vec::new(), None);
+    if let Some(tr) = s.track_mut(t) {
+        lanes.extend(tr.automation.iter().filter(|l| is_instruments(&l.param)).cloned());
+        if !copy {
+            shown = parse_auto_param(&tr.view).is_some_and(|a| is_instruments(&a)).then(|| tr.view.clone());
+            fill_slot(tr, None);
+        }
     }
     if let Some(tr) = s.track_mut(to) {
-        tr.instrument = Some(ins);
+        fill_slot(tr, Some(ins));
+        tr.automation.retain(|l| !is_instruments(&l.param));
+        tr.automation.append(&mut lanes);
+        if let Some(view) = shown {
+            tr.view = view;
+        }
     }
     e.replace_plugin_state(to, soundcraft_mix::INSTRUMENT_SLOT);
     Ok(json!({"track": to}))
@@ -297,6 +321,7 @@ mod tests {
 
     #[test]
     fn refuses_effects_unknown_plugins_and_other_track_kinds() {
+        crate::cmd::clap::leave_out_system_plugin_folders();
         let mut e = Engine::default();
         let inst = track(&mut e, "instrument");
         let audio = track(&mut e, "audio");
@@ -404,6 +429,58 @@ mod tests {
             assert_eq!((on(&e, a), on(&e, b)), (synth.clone(), drums), "{from} to {to}: Undo restores both tracks");
             e.execute("mix.instrument_transfer", &json!({"track": a.0, "to_track": b.0, "copy": true})).unwrap();
             assert_eq!((on(&e, a), on(&e, b)), (synth.clone(), synth), "{from} to {to}: a copy keeps the original");
+        }
+    }
+
+    /// The track's automation, and what it shows.
+    fn automation(e: &Engine, t: TrackId) -> (Vec<(String, Vec<f32>)>, String) {
+        let tr = e.session().track(t).unwrap();
+        let lane = |l: &soundcraft_model::AutomationLane| (soundcraft_model::auto_param_label(&l.param), l.points.iter().map(|p| p.value).collect());
+        (tr.automation.iter().map(lane).collect(), tr.view.clone())
+    }
+
+    fn automate(e: &mut Engine, t: TrackId, param: &str, value: f32) {
+        e.execute("automation.set_point", &json!({"track": t.0, "param": param, "at": 100, "value": value})).unwrap();
+    }
+
+    #[test]
+    fn another_instrument_does_not_follow_the_automation_of_the_one_it_replaces() {
+        let mut e = Engine::default();
+        let t = track(&mut e, "instrument");
+        e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth"})).unwrap();
+        automate(&mut e, t, "volume", -3.0);
+        automate(&mut e, t, "plugin:instrument:level", -30.0);
+        e.execute("track.view", &json!({"tracks": [t.0], "view": "plugin:instrument:level"})).unwrap();
+        let before = automation(&e, t);
+        e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth"})).unwrap();
+        assert_eq!(automation(&e, t), before, "the same instrument again has the same parameters");
+        e.execute("mix.instrument", &json!({"track": t.0, "plugin": "drum_synth"})).unwrap();
+        assert_eq!(automation(&e, t), (vec![("volume".into(), vec![-3.0])], "volume".into()), "the drums have a level too, but not this one");
+        assert!(e.undo());
+        assert_eq!(automation(&e, t), before);
+    }
+
+    #[test]
+    fn a_moved_or_copied_instrument_takes_its_automation_along() {
+        for copy in [false, true] {
+            let mut e = Engine::default();
+            let (a, b) = (track(&mut e, "instrument"), track(&mut e, "midi"));
+            // The same instrument on both, with automation of its own on each.
+            for (t, cutoff) in [(a, 300.0), (b, 5000.0)] {
+                e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth"})).unwrap();
+                automate(&mut e, t, "plugin:instrument:cutoff", cutoff);
+            }
+            automate(&mut e, b, "plugin:instrument:resonance", 90.0);
+            e.execute("track.view", &json!({"tracks": [a.0], "view": "plugin:instrument:cutoff"})).unwrap();
+            let (on_a, on_b) = (automation(&e, a), automation(&e, b));
+            e.execute("mix.instrument_transfer", &json!({"track": a.0, "to_track": b.0, "copy": copy})).unwrap();
+            if copy {
+                assert_eq!((automation(&e, a), automation(&e, b)), (on_a.clone(), (on_a.0.clone(), on_b.1.clone())));
+            } else {
+                assert_eq!((automation(&e, a), automation(&e, b)), ((Vec::new(), "volume".into()), on_a.clone()), "the lane on show goes along");
+            }
+            assert!(e.undo());
+            assert_eq!((automation(&e, a), automation(&e, b)), (on_a, on_b), "copy: {copy}");
         }
     }
 

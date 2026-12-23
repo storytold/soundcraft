@@ -14,4 +14,6 @@ mod man_and_completions;
 mod run;
 mod script_status;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod typical_project;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod waveform_cache;

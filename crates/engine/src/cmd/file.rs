@@ -7,8 +7,9 @@ use super::{
 use crate::io::ImportTo;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_ltc::Decoder;
 use soundcraft_model::{Session, TrackId, TrackKind};
-use soundcraft_time::SampleRate;
+use soundcraft_time::{FrameRate, SampleRate};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -125,11 +126,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let supported = craft_audio::ENCODE_EXTENSIONS.join(", ");
                 bad("file.bounce_stems", format!("cannot write `{format_name}` files (supported: {supported})"))
             })?;
-            let bit_depth = match p.get("bit_depth").map(|b| b.to_string().trim_matches('"').to_string()).as_deref() {
-                Some("16") => craft_audio::BitDepth::Int16,
-                Some("32") | Some("32f") => craft_audio::BitDepth::Float32,
-                _ => craft_audio::BitDepth::Int24,
-            };
+            let bit_depth = bounce_bit_depth("file.bounce_stems", p)?;
             let fold = fold_down_param(p, "file.bounce_stems")?;
             let files = crate::io::bounce_stems_with(e, &dir, r, &craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(bool_or(p, "dither", true)), fold)?;
             Ok(json!({"files": files}))
@@ -142,6 +139,16 @@ pub fn specs() -> Vec<CommandSpec> {
             crate::io::write_file(&path, &bytes)?;
             Ok(json!({"path": path, "bytes": bytes.len()}))
         }),
+        cmd!(
+            query
+            "file.read_ltc",
+            "Read Linear Timecode...",
+            [],
+            None,
+            "{path, rate?: '30' (auto when omitted), channel?: 0, speed?: 1.0, max_frames?: 4096}",
+            always,
+            read_ltc
+        ),
         cmd!(noundo "file.export_session_text", "Session Info as Text...", ["File", "Export"], None, "{path?, replace?: false}", always, |e, p| {
             let text = crate::inspect::session_text(e);
             if let Some(path) = str_param(p, "path") {
@@ -264,6 +271,143 @@ pub(super) fn refuse_replacing(e: &Engine, id: &str, file: &std::path::Path, p: 
         return Err(bad(id, format!("{} already exists: pass `replace: true` to replace it", file.display())));
     }
     Ok(())
+}
+
+fn ltc_rate(e: &Engine, p: &Value, id: &str) -> Result<FrameRate> {
+    let rate = match p.get("rate") {
+        None => e.session().frame_rate,
+        Some(value) => {
+            let label = value.as_str().ok_or_else(|| bad(id, "`rate` must be a frame-rate label such as `30` or `29.97 Drop`"))?;
+            FrameRate::ALL
+                .into_iter()
+                .find(|rate| rate.label().eq_ignore_ascii_case(label))
+                .ok_or_else(|| bad(id, format!("unknown frame rate `{label}`")))?
+        }
+    };
+    if !soundcraft_ltc::is_supported(rate) {
+        return Err(bad(id, format!("LTC does not support {}", rate.label())));
+    }
+    Ok(rate)
+}
+
+fn detect_ltc_rate(channel: &[f32], sample_rate: SampleRate, speed: f64, fallback: FrameRate) -> FrameRate {
+    let window = &channel[..channel.len().min((sample_rate.as_f64() * 10.0) as usize)];
+    let mut best = fallback;
+    let mut best_count = 0usize;
+    let mut best_matches = false;
+    let mut rates = vec![fallback];
+    rates.extend(soundcraft_ltc::SUPPORTED_RATES.into_iter().filter(|rate| *rate != fallback));
+    for rate in rates {
+        let mut decoder = Decoder::new(sample_rate, rate);
+        decoder.set_speed(speed);
+        let mut count = 0usize;
+        decoder.push(window, |_| count = count.saturating_add(1));
+        // A higher hint can decode the same frames as the real rate. On a tie, prefer the
+        // candidate whose measured rate agrees with itself.
+        let matches = decoder.status().rate == Some(rate);
+        if count > best_count || (count == best_count && matches && !best_matches) {
+            best_count = count;
+            best = rate;
+            best_matches = matches;
+        }
+    }
+    best
+}
+
+/// The most bytes `file.read_ltc` reads from a file: 512 MiB, about an hour of 48 kHz mono 24-bit audio.
+const MAX_LTC_FILE_BYTES: u64 = 512 << 20;
+
+/// The bytes of the file at `path`, read no further than one byte past `limit`: a file of exactly
+/// `limit` bytes is read, a longer one (however it grew while being read) is refused.
+fn read_ltc_bytes(path: &str, limit: u64) -> Result<Vec<u8>> {
+    let bytes = crate::io::read_file_capped(path, limit)?;
+    if bytes.len() as u64 > limit {
+        return Err(EngineError::Io(format!("{path}: too large to read (at most {limit} bytes)")));
+    }
+    Ok(bytes)
+}
+
+fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "file.read_ltc";
+    let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
+    // Every parameter is checked before the file is read, so a bad request costs nothing.
+    let channel_index = match p.get("channel") {
+        None => 0,
+        Some(value) => usize::try_from(value.as_u64().ok_or_else(|| bad(id, "`channel` must be a non-negative integer"))?)
+            .map_err(|_| bad(id, "`channel` is out of range"))?,
+    };
+    let speed = match p.get("speed") {
+        None => 1.0,
+        Some(value) => value.as_f64().filter(|speed| speed.is_finite()).ok_or_else(|| bad(id, "`speed` must be a finite number"))?,
+    };
+    let speed = speed.clamp(0.25, 4.0);
+    let explicit_rate = if p.get("rate").is_some() { Some(ltc_rate(e, p, id)?) } else { None };
+    let max_frames = i64_or(p, "max_frames", 4096).clamp(1, 65_536) as usize;
+
+    let bytes = read_ltc_bytes(&path, MAX_LTC_FILE_BYTES)?;
+    let ext = std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str);
+    // Decoding stops at the import limit, so a capture that is short on bytes but long in samples
+    // (a compressed one) is refused instead of scanned.
+    let opts = craft_audio::DecodeOptions::default().with_max_samples(crate::io::MAX_IMPORT_SAMPLES as u64);
+    let (info, buffer) = craft_audio::decode_with(&bytes, ext, &opts).map_err(|err| match err {
+        craft_audio::AudioError::TooLarge(_) => {
+            EngineError::Io(format!("{path}: too large to read (at most {} samples): {err}", crate::io::MAX_IMPORT_SAMPLES))
+        }
+        _ => EngineError::Io(format!("{path}: {err}")),
+    })?;
+    let channel = buffer
+        .channels
+        .get(channel_index)
+        .ok_or_else(|| bad(id, format!("channel {channel_index} is outside the file's {} channels", buffer.num_channels())))?;
+    let sample_rate = SampleRate::new(info.sample_rate).map_err(|_| bad(id, "the file's sample rate is out of range"))?;
+    let rate = match explicit_rate {
+        Some(rate) => rate,
+        None => {
+            let fallback = if soundcraft_ltc::is_supported(e.session().frame_rate) { e.session().frame_rate } else { FrameRate::Fps30 };
+            detect_ltc_rate(channel, sample_rate, speed, fallback)
+        }
+    };
+
+    let mut decoder = Decoder::new(sample_rate, rate);
+    decoder.set_speed(speed);
+    let mut frames = Vec::new();
+    let mut first = None;
+    let mut last = None;
+    let mut count = 0u64;
+    let mut directions = std::collections::BTreeSet::new();
+    decoder.push(channel, |frame| {
+        count = count.saturating_add(1);
+        first.get_or_insert((frame.timecode, frame.rate));
+        last = Some((frame.timecode, frame.rate));
+        directions.insert(frame.direction.as_str());
+        if frames.len() < max_frames {
+            frames.push(json!({
+                "timecode": frame.timecode.format(frame.rate),
+                "rate": frame.rate.label(),
+                "direction": frame.direction.as_str(),
+                "sample": frame.sample,
+                "parity_ok": frame.parity_ok,
+                "measured_fps": frame.measured_fps,
+            }));
+        }
+    });
+    let status = decoder.status();
+    Ok(json!({
+        "path": path,
+        "sample_rate": info.sample_rate,
+        "channels": info.channels,
+        "frames_seen": count,
+        "first": first.map(|(timecode, rate)| timecode.format(rate)),
+        "last": last.map(|(timecode, rate)| timecode.format(rate)),
+        "rate": status.rate.map(|rate| rate.label()),
+        "directions": directions.into_iter().collect::<Vec<_>>(),
+        "parity_errors": status.parity_errors,
+        "errors": status.errors,
+        "locked": status.locked,
+        "speed": speed,
+        "frames": frames,
+        "truncated": count > max_frames as u64,
+    }))
 }
 
 fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -609,6 +753,18 @@ fn loudness_target(p: &Value) -> Result<Option<crate::io::LoudnessTarget>> {
     Ok(Some(crate::io::LoudnessTarget { lufs: lufs as f32, true_peak_ceiling_db: ceiling as f32 }))
 }
 
+/// The `bit_depth` of a bounce: 16, 24 (default) or 32 / "32f" (float), as a number or a string.
+/// Any other depth is refused rather than bounced at 24-bit, so a successful bounce has the
+/// depth that was asked for.
+fn bounce_bit_depth(name: &str, p: &Value) -> Result<craft_audio::BitDepth> {
+    match p.get("bit_depth").filter(|b| !b.is_null()).map(|b| b.to_string().trim_matches('"').to_string()).as_deref() {
+        Some("16") => Ok(craft_audio::BitDepth::Int16),
+        None | Some("24") => Ok(craft_audio::BitDepth::Int24),
+        Some("32") | Some("32f") => Ok(craft_audio::BitDepth::Float32),
+        Some(other) => Err(bad(name, format!("bit_depth must be 16, 24, 32 or \"32f\", not {other}"))),
+    }
+}
+
 /// The bounce `file.bounce_mix` runs for `p`, not rendered yet.
 pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     let path = str_param(p, "path").ok_or_else(|| bad("file.bounce_mix", "`path` required"))?.to_string();
@@ -619,11 +775,7 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
         let supported = craft_audio::ENCODE_EXTENSIONS.join(", ");
         bad("file.bounce_mix", format!("cannot write `{format_name}` files (supported: {supported})"))
     })?;
-    let bit_depth = match p.get("bit_depth").map(|b| b.to_string().trim_matches('"').to_string()).as_deref() {
-        Some("16") => craft_audio::BitDepth::Int16,
-        Some("32") | Some("32f") => craft_audio::BitDepth::Float32,
-        _ => craft_audio::BitDepth::Int24,
-    };
+    let bit_depth = bounce_bit_depth("file.bounce_mix", p)?;
     let opts = craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(bool_or(p, "dither", true));
     let normalize = bool_or(p, "normalize", false);
     let fold = fold_down_param(p, "file.bounce_mix")?;

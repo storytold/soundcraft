@@ -87,7 +87,7 @@ mod stream;
 mod strip;
 mod threads;
 
-use automation::{Level, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_level, transport_at, volume_level};
+use automation::{Level, apply_gain, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_gain, transport_at, volume_level, with_level};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
     is_third_party, made_outside, param_text_on_this_thread,
@@ -231,6 +231,8 @@ pub struct MixEngine {
     retired: Vec<Box<dyn Plugin>>,
     /// Ownership workspace reused for parallel strip processing.
     work: Vec<(usize, Strip)>,
+    /// What a send with a moving level taps, with that level.
+    send_buf: Vec<Vec<f32>>,
 }
 
 /// The weight ITU-R BS.1770 gives a speaker's channel in programme loudness: the LFE is left out,
@@ -284,6 +286,7 @@ impl MixEngine {
             unload: Vec::new(),
             retired: Vec::new(),
             work: Vec::new(),
+            send_buf: vec![vec![0.0; max_block]; MAX_CHANNELS],
         }
     }
 
@@ -963,6 +966,8 @@ impl MixEngine {
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
+        // While stopped (monitoring only) the position stands still, and the level of a send with it.
+        let level_frames = if self.monitor_only { 1 } else { frames };
         // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
         // are gated at the same frames, or the low-pass would ring on into the mute.
         let track_muted = strip::mute_automation_at(t);
@@ -977,7 +982,7 @@ impl MixEngine {
             if strip.muted && !snd.pre_fader {
                 continue;
             }
-            let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
+            let tap = if snd.pre_fader { &strip.pre } else { &strip.buf };
             let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
             let clock = age.clock(pos);
             let Route::Bus(b) = &snd.target else { continue };
@@ -987,12 +992,12 @@ impl MixEngine {
             if mute.is_none() && snd.mute {
                 continue;
             }
-            let lvl = send_level(t, i, snd.level_db, pos);
-            let gain = db_to_gain(lvl);
+            let (gain, moving) = send_gain(t, i, snd.level_db, pos, level_frames);
             if gain <= 0.0 {
                 continue;
             }
             dst.age.include(age);
+            let src = with_level(moving, pos, frames, tap, &mut self.send_buf);
             let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
                 .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
                 .flatten();
@@ -1013,7 +1018,9 @@ impl MixEngine {
             let filtered = match (&lfe_send, strip.lfe.sends.get_mut(i)) {
                 (Some(split), Some(feed)) => {
                     feed.aim(lfe::bus_number(b));
-                    feed.filter(lfe_hz, sample_rate, src, 0..frames, &split.gains);
+                    // The low-pass keeps what went through, so it hears the signal without the level.
+                    feed.filter(lfe_hz, sample_rate, tap, 0..frames, &split.gains);
+                    apply_gain(moving.as_slice(), pos, frames, SEND_LEVEL_MAX_DB, &mut feed.buf);
                     // A pre-fader send taps the strip before the mute and keeps sending.
                     if !snd.pre_fader
                         && let Some(muted) = muted_at(strip.align.len)

@@ -40,6 +40,14 @@ pub fn mono_to_stereo(id: &str) -> bool {
     matches!(id, "room_reverb" | "plate_reverb") || soundcraft_clap_host::mono_to_stereo(id) || soundcraft_vst3_host::mono_to_stereo(id)
 }
 
+/// Test harness: hosted-plugin scans read only `CLAP_PATH`/`VST3_PATH` and added folders, never
+/// the machine's installed plugins (some never let a test process exit once loaded).
+#[cfg(test)]
+pub(crate) fn leave_out_system_plugin_folders() {
+    soundcraft_clap_host::set_system_folders(false);
+    soundcraft_vst3_host::set_system_folders(false);
+}
+
 #[cfg(test)]
 mod tests {
     use crate::Engine;
@@ -47,6 +55,7 @@ mod tests {
 
     #[test]
     fn clap_plugins_query_returns_a_list() {
+        crate::cmd::clap::leave_out_system_plugin_folders();
         let mut e = Engine::default();
         let v = e.execute("engine.clap_plugins", &json!({})).unwrap();
         assert!(v.is_array());
@@ -54,6 +63,7 @@ mod tests {
 
     #[test]
     fn unknown_clap_insert_is_an_error() {
+        crate::cmd::clap::leave_out_system_plugin_folders();
         let mut e = Engine::default();
         e.execute("track.new", &json!({})).unwrap();
         let t = e.session().tracks[0].id.0;
