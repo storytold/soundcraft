@@ -592,21 +592,47 @@ fn not_recording(e: &Engine) -> std::result::Result<(), String> {
     if e.transport.recording || starting { Err("stop recording first".into()) } else { Ok(()) }
 }
 
+/// Whether the transport plays, and where it is, once the requests still waiting for the host have run: a Stop just
+/// asked for stays a stop, and two quick steps go two markers on. Last, whether that is the moving playhead.
+fn after_requests(e: &Engine) -> (bool, i64, bool) {
+    use crate::TransportRequest as R;
+    let edit = &e.session().edit;
+    let insertion = edit.selection.start;
+    let (mut playing, mut moving) = (e.transport.playing, e.transport.playing);
+    // By one of the requests: a jump after it is still to come, also when Stop leaves the insertion point elsewhere.
+    let mut stopped = false;
+    let mut at = if playing { e.transport.position } else { insertion };
+    for r in &e.transport_requests {
+        let was = (playing, at);
+        match r {
+            R::Play | R::TogglePlay if !playing => playing = true,
+            R::PlaySelection | R::HalfSpeed => (playing, at) = (true, if playing { insertion } else { at }),
+            R::PlayFrom(to) => (playing, at) = (true, *to),
+            R::Locate(to) if playing || stopped => at = *to,
+            R::ReturnToZero if playing || stopped => at = 0,
+            R::Stop | R::Pause | R::TogglePlay if playing => {
+                (playing, stopped) = (false, true);
+                // Play starts at the insertion point again, unless that stays where playback stopped.
+                if !edit.insertion_follows_playback {
+                    at = insertion;
+                }
+            }
+            R::ResetSession => (playing, at) = (false, insertion),
+            _ => {}
+        }
+        moving &= was == (playing, at);
+    }
+    (playing, at, moving)
+}
+
 /// Goes to the next (`dir` > 0) or previous marker, counted from the playhead while playing and
 /// from the insertion point while stopped. Playback goes on from there, past the end of the
 /// selection or loop it started with. Refused while recording, where a jump would move the take.
 fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
+    // Here too: a call that passes `at` or another target gets past a command's own check.
+    not_recording(e).map_err(|why| bad(if dir > 0 { "markers.next" } else { "markers.previous" }, why))?;
     let s = e.session();
-    // As it will be once the requests before this one have run: a Stop just asked for stays a stop.
-    let playing = super::midi::plays_on(e);
-    // A jump the host hasn't made yet counts, so two quick steps go two markers on.
-    let pending = e.transport_requests.iter().rev().find_map(|r| match r {
-        crate::TransportRequest::Locate(at) | crate::TransportRequest::PlayFrom(at) if playing => Some(*at),
-        crate::TransportRequest::ReturnToZero if playing => Some(0),
-        _ => None,
-    });
-    // Play that hasn't started yet will start at the insertion point.
-    let cur = pending.unwrap_or(if playing && e.transport.playing { e.transport.position } else { s.edit.selection.start });
+    let (playing, cur, moving) = after_requests(e);
     let starts = || s.markers.iter().map(|m| m.start);
     let before = |at: i64| starts().filter(|t| *t < at).max();
     let target = if dir > 0 {
@@ -614,7 +640,7 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
     } else {
         // Playback has moved on since the last step back: a marker only just passed is where that
         // step went, so go to the one before it when there is one.
-        let grace = if playing && e.transport.playing && pending.is_none() { s.sample_rate.samples(JUST_PASSED_SECS) } else { 0 };
+        let grace = if moving { s.sample_rate.samples(JUST_PASSED_SECS) } else { 0 };
         before(cur).map(|near| if cur.saturating_sub(near) <= grace { before(near).unwrap_or(near) } else { near })
     };
     let Some(t) = target else { return Ok(json!({"moved": false})) };
@@ -928,6 +954,32 @@ mod tests {
 
         // Playback goes on from the marker, past the end of the selection or loop it started with.
         assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::PlayFrom(6 * second)));
+
+        // Stop and Play before the host has done either: playback starts at the insertion point again, so the
+        // marker after that one is next, not the one after the playhead.
+        let restart = |e: &mut crate::Engine, follows: bool| {
+            e.session_mut().edit.insertion_follows_playback = follows;
+            e.session_mut().edit.selection = soundcraft_time::Range::point(0);
+            e.transport.position = 9 * second;
+            e.transport_requests = vec![crate::TransportRequest::Stop, crate::TransportRequest::Play];
+            e.execute("markers.next", &json!({})).unwrap()["at"].as_i64().map(|at| at / second)
+        };
+        assert_eq!(restart(&mut e, false), Some(2));
+        assert_eq!(restart(&mut e, true), Some(10), "the insertion point stays where playback stopped");
+        // Only a Stop: two steps still go two markers on.
+        e.transport_requests = vec![crate::TransportRequest::Stop];
+        e.session_mut().edit.insertion_follows_playback = true;
+        e.transport.position = second;
+        e.execute("markers.next", &json!({})).unwrap();
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
+        assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::Locate(6 * second)));
+
+        // A take isn't moved, whatever the call passes.
+        e.transport_requests = vec![crate::TransportRequest::Record];
+        for id in ["markers.next", "markers.previous"] {
+            assert!(e.execute(id, &json!({"at": 0})).is_err());
+        }
+        assert_eq!(e.transport_requests.len(), 1);
 
         // Of two markers just passed, only the nearer one is skipped.
         e.execute("markers.add", &json!({"at": 6 * second - second / 5})).unwrap();

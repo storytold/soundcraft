@@ -215,10 +215,10 @@ fn grid_ticks(s: &Session, at: i64) -> i64 {
 }
 
 /// Whether the transport plays once the requests already waiting for the host have run.
-pub(super) fn plays_on(e: &Engine) -> bool {
+pub(crate) fn plays_on(e: &Engine) -> bool {
     use crate::TransportRequest as R;
     e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
-        R::Play | R::PlayFrom(_) | R::PlaySelection => true,
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::HalfSpeed => true,
         R::Stop | R::Pause | R::ResetSession => false,
         R::TogglePlay => !playing,
         _ => playing,

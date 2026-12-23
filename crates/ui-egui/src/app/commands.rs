@@ -270,7 +270,7 @@ impl SoundApp {
     /// Scrolls to the marker a command went to, if it is out of view. Playback has its own way of
     /// following the playhead.
     fn show_marker_gone_to(&mut self, result: &Value) {
-        if !self.is_playing()
+        if !self.engine.will_play()
             && let Some(at) = result["at"].as_i64()
         {
             self.scroll_into_view(at, 0.25);

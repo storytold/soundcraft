@@ -754,6 +754,7 @@ impl SoundApp {
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
+        let mut stopped = false;
         for r in reqs {
             match r {
                 TransportRequest::ResetSession => {
@@ -807,7 +808,10 @@ impl SoundApp {
                         self.start_play(at, None, None);
                     }
                 }
-                TransportRequest::Stop | TransportRequest::Pause => self.stop_play(),
+                TransportRequest::Stop | TransportRequest::Pause => {
+                    self.stop_play();
+                    stopped = true;
+                }
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
                         self.stop_play();
@@ -829,7 +833,13 @@ impl SoundApp {
                         self.start_recording();
                     }
                 }
-                TransportRequest::Locate(at) => self.locate_transport(at),
+                TransportRequest::Locate(at) => {
+                    self.locate_transport(at);
+                    // The stop may have scrolled back to where playback was.
+                    if stopped && !self.is_playing() {
+                        self.scroll_into_view(at, 0.25);
+                    }
+                }
                 TransportRequest::ReturnToZero => {
                     self.locate_transport(0);
                     // Decided here, after the earlier requests of this pass: only a stopped Return to Zero
