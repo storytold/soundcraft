@@ -139,7 +139,8 @@ fn build(dir: &Path, audio_tracks: usize) -> Engine {
 }
 
 /// The full inspection plus every clip's own inspection (the session view counts a MIDI clip's notes,
-/// the clip view lists them), without what saving and opening change on purpose.
+/// the clip view lists them) and the document as it is stored (only there is a track's folder), without
+/// what saving and opening change on purpose.
 fn inspect(e: &mut Engine) -> Value {
     let mut v = run(e, "session.inspect", json!({"detail": "full"}));
     let clips: Vec<u64> = v["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap()).map(|c| id_at(c, "/id")).collect();
@@ -147,6 +148,7 @@ fn inspect(e: &mut Engine) -> Value {
     for key in ["path", "dirty", "undo", "redo"] {
         v.as_object_mut().unwrap().remove(key);
     }
+    v["document"] = serde_json::to_value(e.session()).unwrap();
     v
 }
 
@@ -167,7 +169,9 @@ fn is_refused<T>(result: &Result<T, soundcraft_engine::EngineError>) -> bool {
 }
 
 fn bounce(e: &mut Engine, path: &Path, end: u32) -> Result<Value, soundcraft_engine::EngineError> {
-    e.execute("file.bounce_mix", &json!({"path": path, "bit_depth": "32f", "dither": false, "start": 0, "end": seconds(end)}))
+    // `replace`: step 4 has to reach the read-only file, not the refusal to replace an existing one.
+    let params = json!({"path": path, "bit_depth": "32f", "dither": false, "start": 0, "end": seconds(end), "replace": true});
+    e.execute("file.bounce_mix", &params)
 }
 
 /// Step 1: every edit is there after saving and after opening the saved file.
@@ -183,9 +187,17 @@ fn step1_build_save_and_reopen_keeps_every_edit() {
     let saved = inspect(&mut e);
     // Saving names the session after its file and moves the sources into `Audio Files`; nothing else changes.
     let mut kept = saved.clone();
-    for key in ["name", "sources"] {
-        built.as_object_mut().unwrap().remove(key);
-        kept.as_object_mut().unwrap().remove(key);
+    for v in [&mut built, &mut kept] {
+        for key in ["name", "sources"] {
+            v.as_object_mut().unwrap().remove(key);
+        }
+        let document = v["document"].as_object_mut().unwrap();
+        document.remove("name");
+        for source in document["sources"].as_array_mut().unwrap() {
+            for key in ["path", "unsaved"] {
+                source.as_object_mut().unwrap().remove(key);
+            }
+        }
     }
     assert_eq!(kept, built, "saving changed the session");
     let (mut reopened, result) = open(&file);
