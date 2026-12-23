@@ -2982,6 +2982,7 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         // Nothing is written over a folder, and in a path prompt it is on the way to a file inside.
         "file.export_session_text"
         | "file.export_midi"
+        | "file.stripe_ltc"
         | "file.export_sibelius"
         | "file.send_to_sibelius"
         | "file.print_score"
