@@ -16,10 +16,16 @@ const HEIGHT: &str = "Z (height), Kick";
 
 /// The Mix window of the demo with a main output that has height speakers, and Kick a little left of the front centre.
 fn mix() -> Harness<'static, SoundApp> {
+    mix_in(false)
+}
+
+/// The same, with the Mix window separate or not.
+fn mix_in(separate: bool) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("setup.main_format", json!({"format": "7.1.4"})).unwrap();
     app.run("mix.surround_pan", json!({"track": "Kick", "x": -0.12, "y": 1.0, "z": 0.5, "divergence": 0.0})).unwrap();
     app.run("window.mix", json!({})).unwrap();
+    app.ui.mix_separate = separate;
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -213,4 +219,71 @@ fn a_value_set_after_a_step_replaces_it() {
     }
     h.run_steps(2);
     assert!((pan(&h).divergence - 0.4).abs() < 1e-3, "{:?}", pan(&h));
+}
+
+/// A click is an undo step of its own: what assistive technology sets after it, with no move of the focus, is another.
+#[test]
+fn a_value_set_after_a_click_is_an_undo_step_of_its_own() {
+    let mut h = mix_in(true);
+    let square = h.get_by_role_and_label(Role::Slider, ACROSS).rect();
+    let steps = h.state().engine.undo_history().len();
+    let pos = square.center() + (square.right_center() - square.center()) * 0.5;
+    h.event(Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+    let clicked = pan(&h).x;
+    assert!(clicked > 0.0);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+    let (target_node, target_tree) = h.get_by_role_and_label(Role::Slider, ACROSS).accesskit_node().locate();
+    let data = Some(ActionData::NumericValue(-40.0));
+    h.event(Event::AccessKitActionRequest(egui::accesskit::ActionRequest { action: Action::SetValue, target_node, target_tree, data }));
+    h.run_steps(2);
+    assert!(pan(&h).x < 0.0);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 2, "the click is not joined by what follows it");
+    let undo = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    chord(&mut h, Key::Z, undo);
+    assert_eq!(pan(&h).x, clicked, "Undo takes back the value set only, not the click");
+}
+
+/// An arrow key and a value set in the same pass apply in the order they came, whichever came first.
+#[test]
+fn a_key_and_a_value_set_in_one_pass_apply_in_the_order_they_came() {
+    let after = |value_first: bool| {
+        let mut h = mix();
+        h.get_by_role_and_label(Role::Slider, DIVERGENCE).focus();
+        h.run_steps(2);
+        let (target_node, target_tree) = h.get_by_role_and_label(Role::Slider, DIVERGENCE).accesskit_node().locate();
+        let data = Some(ActionData::NumericValue(40.0));
+        let set = Event::AccessKitActionRequest(egui::accesskit::ActionRequest { action: Action::SetValue, target_node, target_tree, data });
+        let key = Event::Key { key: Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let events = &mut h.input_mut().events;
+        if value_first {
+            events.extend([set, key]);
+        } else {
+            events.extend([key, set]);
+        }
+        h.run_steps(2);
+        pan(&h).divergence
+    };
+    assert!((after(false) - 0.4).abs() < 1e-3, "the value set last wins");
+    assert!((after(true) - 0.45).abs() < 1e-3, "a step after it moves from it");
+}
+
+/// A request for a node of another tree is not for the panner, though the node's number is the same.
+#[test]
+fn a_request_for_another_tree_leaves_the_panner_alone() {
+    let mut h = mix();
+    let (target_node, _) = h.get_by_role_and_label(Role::Slider, DIVERGENCE).accesskit_node().locate();
+    let target_tree = egui::accesskit::TreeId(egui::accesskit::Uuid::from_u128(1));
+    let data = Some(ActionData::NumericValue(40.0));
+    h.input_mut().events.push(Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: Action::SetValue,
+        target_node,
+        target_tree,
+        data,
+    }));
+    h.run_steps(2);
+    assert_eq!(pan(&h).divergence, 0.0);
 }

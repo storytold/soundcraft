@@ -1153,9 +1153,9 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
         let speakers = panner_speakers(out_fmt);
         let z = out_fmt.has_height().then_some(sp.z);
         let merge = format!("{PANNER_KEY}{}", id.0);
-        let (edit, boundary) = surround_panner(&mut c, size, &speakers, (sp.x, sp.y), sp.divergence, z, &track.name);
-        // The arrow keys pressed while a control keeps the focus are one undo step, and so is each drag.
-        if boundary && app.engine.merge_key() == Some(merge.as_str()) {
+        let (edit, gesture) = surround_panner(&mut c, size, &speakers, (sp.x, sp.y), sp.divergence, z, &track.name);
+        // The arrow keys pressed while a control keeps the focus are one undo step, and so are each drag and each click.
+        if gesture.boundary && app.engine.merge_key() == Some(merge.as_str()) {
             app.engine.end_merge();
         }
         if edit != PannerEdit::default() {
@@ -1167,6 +1167,9 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
                 }
             }
             let _ = app.engine.execute_merged("mix.surround_pan", &params, &merge);
+        }
+        if gesture.clicked && app.engine.merge_key() == Some(merge.as_str()) {
+            app.engine.end_merge();
         }
         y += size + rows * 11.0 + 6.0;
     } else if !track.mixer.pan.is_empty() && track.kind != TrackKind::Vca {
