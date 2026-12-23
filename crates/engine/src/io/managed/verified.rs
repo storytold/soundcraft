@@ -13,12 +13,16 @@ pub(super) struct Verified<S> {
 }
 
 impl<S: ByteSource> Verified<S> {
-    pub(super) fn new(file: S) -> io::Result<(Self, [u8; 32])> {
+    /// Reads all of `file` for its digest, giving up (with an error) between blocks when `stop` says to.
+    pub(super) fn new(file: S, stop: &dyn Fn() -> bool) -> io::Result<(Self, [u8; 32])> {
         let size = file.len();
         let mut hashes = Vec::new();
         let mut hash = blake3::Hasher::new();
         let mut buf = vec![0; BLOCK];
         for start in (0..size).step_by(BLOCK) {
+            if stop() {
+                return Err(io::Error::other("stopped"));
+            }
             let bytes = &mut buf[..(size - start).min(BLOCK as u64) as usize];
             file.read_at(start, bytes)?;
             hash.update(bytes);

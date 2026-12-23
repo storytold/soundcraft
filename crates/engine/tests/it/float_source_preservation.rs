@@ -60,7 +60,7 @@ fn generated_headroom_survives_folder_save_reopen_and_copy() {
     assert_source_bits(&reopened, source, &buffer);
 
     let copy = dir.join("Copy/Headroom.scraft").to_string_lossy().into_owned();
-    assert_eq!(io::save_session_copy(&reopened, &copy).unwrap(), 1);
+    assert_eq!(io::save_session_copy(&reopened, &copy).unwrap().0, 1);
     let mut copied = Engine::default();
     assert!(io::open_session(&mut copied, &copy).unwrap().is_empty());
     assert_source_bits(&copied, source, &buffer);

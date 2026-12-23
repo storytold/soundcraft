@@ -28,20 +28,18 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "session.save", "Save Session", ["File"], Some("Cmd+S"), "{path?, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").map(str::to_string).or_else(|| e.path.clone()).ok_or_else(|| bad("session.save", "no path yet: pass `path` (Save As)"))?;
             refuse_replacing(e, "session.save", &crate::io::session_file(&path), p)?;
-            let written = crate::io::save_session(e, &path)?;
-            Ok(json!({"path": path, "audio_files_written": written}))
+            save(e, &path)
         }),
         cmd!(noundo "session.save_as", "Save Session As...", ["File"], Some("Cmd+Shift+S"), "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.save_as", "`path` required"))?.to_string();
             refuse_replacing(e, "session.save_as", &crate::io::session_file(&path), p)?;
-            let written = crate::io::save_session(e, &path)?;
-            Ok(json!({"path": path, "audio_files_written": written}))
+            save(e, &path)
         }),
         cmd!(noundo "session.save_copy", "Save Session Copy In...", ["File"], None, "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.save_copy", "`path` required"))?.to_string();
             refuse_replacing(e, "session.save_copy", &crate::io::session_file(&path), p)?;
-            let written = crate::io::save_session_copy(e, &path)?;
-            Ok(json!({"path": path, "audio_files_written": written}))
+            let (written, left_out) = crate::io::save_session_copy(e, &path)?;
+            Ok(with_warning(json!({"path": path, "audio_files_written": written}), &left_out))
         }),
         cmd!(noundo "session.save_template", "Save As Template...", ["File"], None, "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.save_template", "`path` required"))?.to_string();
@@ -167,8 +165,8 @@ pub fn specs() -> Vec<CommandSpec> {
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
             let mut tmp = crate::Engine::new(s);
-            crate::io::save_session(&mut tmp, &path)?;
-            Ok(json!({"path": path}))
+            let (_, why) = crate::io::save_session_warned(&mut tmp, &path)?;
+            Ok(with_warning(json!({"path": path}), &why))
         }),
         cmd!(noundo "file.export_sibelius", "MusicXML...", ["File", "Export"], None, "{path, tracks?, replace?: false} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {
             write_score(e, p, "file.export_sibelius", false)
@@ -371,12 +369,27 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
     Ok(Value::Array(s.sources.iter().map(row).collect()))
 }
 
+/// Saves the session at `path`. `warning` says what could not be saved with it.
+fn save(e: &mut Engine, path: &str) -> Result<Value> {
+    let (written, why) = crate::io::save_session_warned(e, path)?;
+    Ok(with_warning(json!({"path": path, "audio_files_written": written}), &why))
+}
+
+/// `result` of a save, with what it could not do as its `warning`.
+fn with_warning(mut result: Value, why: &[String]) -> Value {
+    if !why.is_empty() {
+        result["warning"] = json!(why.join("\n"));
+    }
+    result
+}
+
 /// The audio of `path`, read for `to`.
 fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::DecodedImport> {
     let rate = e.session().sample_rate.hz();
     match to {
-        // A file too long to hold in memory is converted into the saved session's folder; a
-        // session never saved has none here, so such a file is refused as before.
+        // A long file that can't play from disk as it is gets converted into the saved session's
+        // folder. A session never saved has none here: the file is held in memory, or refused when
+        // it is too long for that.
         ImportTo::Session => crate::io::decode_import_into(path, rate, crate::io::LargeImport::for_session(e, None).as_ref()),
         #[cfg(any(unix, windows))]
         ImportTo::Link => crate::io::decode_link(path, rate, &e.media_catalog),
@@ -448,7 +461,13 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     #[cfg(any(unix, windows))]
     craft_media_catalog::PendingWave::publish_batch(copies).map_err(|err| crate::EngineError::Io(err.to_string()))?;
     converted.into_iter().for_each(crate::io::Placed::keep);
-    Ok(json!({"imported": out}))
+    let warnings: Vec<&str> = out.iter().filter_map(|r| r["warning"].as_str()).collect();
+    let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
+    let mut r = json!({"imported": out});
+    if let Some(why) = warning {
+        r["warning"] = json!(why);
+    }
+    Ok(r)
 }
 
 /// Destination for `file.import_audio`: an explicit `track` wins; otherwise `new_tracks`

@@ -836,6 +836,15 @@ fn worker() {
     }
 }
 
+/// Whether the file `dec` reads can be played from disk in a session at `rate`: PCM WAV or AIFF at
+/// that rate, of a known length and at least `min_samples` samples (frames × channels).
+pub fn can_stream(dec: &Decoder<'_>, rate: u32, min_samples: u64) -> bool {
+    let info = dec.info();
+    let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
+    let big = info.frames.saturating_mul(u64::from(info.channels)) >= min_samples;
+    pcm && big && dec.length_known() && info.sample_rate == rate && (1..=MAX_STREAM_CHANNELS).contains(&info.channels)
+}
+
 /// Opens the PCM WAV or AIFF file at `path` to be played from disk, when it holds at least
 /// `min_samples` samples (frames × channels) at `rate`. `Ok(None)` for any other file: decode
 /// it whole instead. The returned audio holds no samples; its waveform overview is built here,
@@ -853,23 +862,12 @@ pub fn open_streamed_until(path: &Path, rate: u32, min_samples: u64, stop: &dyn 
     }
     let file = Arc::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, stop)
+    open_streamed_audio(path, rate, min_samples, file, ext, dec, stop)
 }
 
 /// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
+/// Gives up when `stop` says to, as [`open_streamed_until`] does.
 pub fn open_streamed_audio(
-    path: &Path,
-    rate: u32,
-    min_samples: u64,
-    file: Arc<dyn craft_audio::ByteSource + Send + Sync>,
-    ext: Option<String>,
-    dec: Decoder<'static>,
-) -> Result<Option<Arc<SourceAudio>>, String> {
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, &|| false)
-}
-
-/// [`open_streamed_audio`], giving up as [`open_streamed_until`] does.
-fn open_streamed_audio_until(
     path: &Path,
     rate: u32,
     min_samples: u64,
@@ -879,9 +877,7 @@ fn open_streamed_audio_until(
     stop: &dyn Fn() -> bool,
 ) -> Result<Option<Arc<SourceAudio>>, String> {
     let info = dec.info().clone();
-    let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
-    let big = info.frames.saturating_mul(u64::from(info.channels)) >= min_samples;
-    if !pcm || !big || !dec.length_known() || info.sample_rate != rate || info.channels == 0 || info.channels > MAX_STREAM_CHANNELS {
+    if !can_stream(&dec, rate, min_samples) {
         return Ok(None);
     }
     register(path, rate, usize::from(info.channels), Backing::Audio { file, ext }, Some(dec), info.frames, stop)

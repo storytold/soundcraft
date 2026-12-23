@@ -174,8 +174,9 @@ The flags confine the in-process server (and make plain `mcp` headless), so
 confined. A running app started with `soundcraft --control` is not confined. `--demo` is the
 operator's own choice and is built before the roots apply.
 
-Playback and bounce need no check of their own. SoundCraft decodes audio into the session when it
-enters it (import, open, sampler load), so rendering reads nothing from disk afterwards. Movies are
+Playback and bounce need no check of their own. A file is checked when its audio enters the session
+(import, open, sampler load). Short audio is decoded then, and a long file that plays from disk is
+kept open, so rendering opens no other file afterwards. Movies are
 the exception: a session only references them by path and the desktop app decodes pictures from
 that file, but the headless server never does, and the movie's path is checked when it is imported
 and when a session naming it is opened.
