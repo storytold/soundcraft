@@ -111,7 +111,7 @@ impl SoundApp {
         let document_error =
             matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
         self.document_command_status = document_error.then(|| self.ui.status.clone());
-        if matches!(id, "edit.move_clips" | "edit.move_block" | "edit.trim_block") {
+        if matches!(id, "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" | "edit.trim_block") {
             // A refused drop is heard, like one that lands.
             self.ui.announce_status();
         }
@@ -251,7 +251,7 @@ impl SoundApp {
                     self.dialogs.history_moved();
                 }
                 match id {
-                    "edit.move_clips" | "edit.move_block" => self.announce_clip_move(&v),
+                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
                     "edit.trim_block" => self.announce_block_trim(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),

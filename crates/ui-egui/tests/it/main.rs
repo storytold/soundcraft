@@ -31,6 +31,7 @@ mod edit_window_headers;
 mod floating_escape;
 mod focused_dialog_buttons;
 mod folder_block;
+mod frame_time_option;
 mod group_dialog;
 mod groups_list_actions;
 mod header_meters;
