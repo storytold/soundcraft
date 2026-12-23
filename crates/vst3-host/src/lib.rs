@@ -168,6 +168,12 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         registry::scan_in_background()
     }
+    pub fn scan_running() -> bool {
+        registry::scan_running()
+    }
+    pub fn scan_progress() -> Option<(usize, usize)> {
+        registry::scan_progress()
+    }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
     }
@@ -227,6 +233,12 @@ mod api {
     }
     pub fn scan_in_background() -> ScanState {
         ScanState::Ready(Vec::new())
+    }
+    pub fn scan_running() -> bool {
+        false
+    }
+    pub fn scan_progress() -> Option<(usize, usize)> {
+        None
     }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
@@ -334,6 +346,19 @@ pub fn scan_in_background() -> ScanState {
     api::scan_in_background()
 }
 
+/// A scan is running, or started on the background thread and not finished. False again once
+/// the scan stored its list, and also when it ended without one, so a caller waiting for the
+/// list can stop waiting.
+pub fn scan_running() -> bool {
+    api::scan_running()
+}
+
+/// How far a scan that is already running got, as `(done, total)`. `None` when none is running.
+/// Unlike [`scan_in_background`], this never starts a scan.
+pub fn scan_progress() -> Option<(usize, usize)> {
+    api::scan_progress()
+}
+
 /// Adds a folder to the search path and merges its plugins into the cache. Returns how many plugins the files read
 /// hold (a file that changed while its code is loaded isn't read again, and isn't counted).
 pub fn add_search_dir(dir: &Path) -> usize {
@@ -410,6 +435,27 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
 }
 
+/// Whether this thread may ask a VST3 plugin to turn text into a value. The plugin's parser is
+/// main-thread only (`IEditController::getParamValueByString`), so elsewhere the answer is always "no value".
+pub fn param_text_on_this_thread() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ffi::on_main_thread()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        true
+    }
+}
+
+// Scans release the registry while walking folders and reading files. Keep other tests out of
+// the same registry until the scan and any restoration of its previous contents are complete.
+#[cfg(test)]
+fn registry_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,6 +507,7 @@ mod tests {
             assert!(load_bundle(&d.join(f)).is_err(), "{f}");
         }
         assert!(scan_paths(std::slice::from_ref(&d)).is_empty());
+        let _guard = registry_test_guard();
         let missing = "vst3:00000000000000000000000000000000";
         assert!(create(missing).is_none());
         assert!(plugin_info(missing).is_none());

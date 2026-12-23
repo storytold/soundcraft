@@ -62,6 +62,13 @@ Time Shift here is the incumbent's offline pitch-and-time process, which our `ti
 
 Other offline items already have descriptive names. Multiple legacy entries mapping to the same processor appear once per menu category. Every historical catalog path remains invokable. The catalog remains an observed interoperability/parity record; it is not used verbatim for rendered labels. Changing `lofi`'s display name does not change its id, parameters or audio implementation.
 
+## Name checks (naming.md rule 4)
+
+| Name | Date | Sources | Findings | Decision |
+| --- | --- | --- | --- | --- |
+| Step Grid (Window and Event menu; commands "Set Step" and "Read Step Grid") | 2026-12-11 | Web search only: "Step Grid" trademark music software; "step grid" drum sequencer DAW feature. The USPTO, EUIPO/TMview and WIPO register searches were not run. | Apple Logic Pro and MainStage documentation use "Step Grid" for the step area of Ultrabeat and its Step Sequencer guide, so one company names its own version of the feature this way. No registered mark "Step Grid" turned up in web results; "GridStep" is an app name (different word order). Other products say Step Editor, Pattern Editor or Step Sequencer. Three unrelated descriptive uses were not found. | Unclear, so per rule 5 the name was not used. Replaced by "Step Sequencer" (next row), as suggested in #2394. |
+| Step Sequencer (Event menu; commands "Set Step" and "Read Steps") | 2026-12-16 | Web search only: "step sequencer" DAW feature drum pattern; "Step Sequencer" trademark music software. The USPTO, EUIPO/TMview and WIPO register searches were not run. | A common descriptive term for a kind of sequencer, with its own encyclopedia entry (Wikipedia "Step sequencer"). Unrelated products use it for their own feature: PreSonus Studio One (Impact XT patterns are described as a step sequencer), Native Instruments Maschine+ ("using the step sequencer"), Renoise (a "Step Sequencer" tool), Apple Logic Pro (a "Step Sequencer" window). No registered mark turned up in web results. | Common: more than three unrelated descriptive uses. Used as the label; command ids `midi.step_set`, `midi.step_grid` and `window.step_grid` are unchanged. |
+
 ## Product-name decision
 
 Deferred by the owner. The SoundCraft product name remains unchanged; this work only changes feature labels.

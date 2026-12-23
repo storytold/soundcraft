@@ -19,7 +19,8 @@ pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: 
         seconds: pos as f64 / sr.as_f64().max(1.0),
         quarters: ticks / q,
         bar_start: s.tempo.bar_start_tick(bar) as f64 / q,
-        bar: bar - 1,
+        // A session file can number its first bar anything, up to the ends of the range.
+        bar: bar.saturating_sub(1),
     }
 }
 
