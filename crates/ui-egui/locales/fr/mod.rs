@@ -1251,8 +1251,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Le disque est trop lent : cette prise a déjà perdu {lost} ms d'entrée."
         }
         "the file \"{name}\"" => "le fichier « {name} »",
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "Le mixage fonctionne par blocs de 512 échantillons ; la taille du tampon fixe la latence propre du périphérique."
+        "The mix is rendered in blocks as long as the buffer, up to 512 samples; a larger buffer is rendered as several 512-sample blocks." => {
+            "Le mixage est rendu par blocs de la taille du tampon, jusqu'à 512 échantillons ; un tampon plus grand est rendu en plusieurs blocs de 512 échantillons."
         }
         "Theme" => "Thème",
         "Thin" => "Alléger",

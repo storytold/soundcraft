@@ -992,7 +992,7 @@ automation	trim	微调
 @plural	{n} hour ago|{n} hours ago	{n} 小时前
 @plural	{n} day ago|{n} days ago	{n} 天前
 	Version {version}	版本 {version}
-	The mix runs in 512-sample blocks; the buffer size sets the device's own latency.	混音以 512 个采样为一块运行；缓冲区大小决定设备自身的延迟。
+	The mix is rendered in blocks as long as the buffer, up to 512 samples; a larger buffer is rendered as several 512-sample blocks.	混音按与缓冲区等长的块渲染，每块最多 512 个采样；更大的缓冲区分成多个 512 个采样的块渲染。
 	Velocity	力度
 	MIDI in: all	MIDI 输入：全部
 	<ALL>	<全部>

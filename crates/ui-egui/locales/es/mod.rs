@@ -1863,8 +1863,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "El disco es demasiado lento: esta toma ya ha perdido {lost} ms de entrada."
         }
         "the file \"{name}\"" => "el archivo «{name}»",
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "La mezcla funciona en bloques de 512 muestras; el tamaño del búfer fija la latencia propia del dispositivo."
+        "The mix is rendered in blocks as long as the buffer, up to 512 samples; a larger buffer is rendered as several 512-sample blocks." => {
+            "La mezcla se procesa en bloques del tamaño del búfer, de hasta 512 muestras; un búfer mayor se procesa en varios bloques de 512 muestras."
         }
         "Theme" => "Tema",
         "Thin" => "Simplificar",
