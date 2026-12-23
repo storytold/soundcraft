@@ -269,3 +269,26 @@ fn a_window_still_offering_a_recovery_cannot_discard_audio_another_window_kept()
     assert!(h.state().ui.status.contains("wasn't discarded"), "{}", h.state().ui.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_window_still_offering_a_recovery_cannot_recover_it_again() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-twice");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.engine = soundcraft_engine::demo::demo_engine();
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    drop(first);
+    std::fs::write(copied_audio(&root).remove(0), b"damaged").unwrap();
+
+    let (mut recovering, mut offering) = (launch(&root), launch(&root));
+    offering.run("track.new", json!({"name": "Mine"})).unwrap();
+    let left = recovering.leftovers[0].clone();
+    recovering.recover(&left);
+    offering.recover(&left);
+    assert!(offering.ui.status.contains("Couldn't recover"), "{}", offering.ui.status);
+    let s = offering.engine.session();
+    assert!(s.track_by_name("Mine").is_some() && s.track_by_name("Vocal").is_none(), "the open session stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}

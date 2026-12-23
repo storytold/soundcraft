@@ -177,6 +177,14 @@ impl SoundApp {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
             return;
         }
+        // Held until it is recovered and autosaved again, so no other window recovers it too.
+        let claim = match soundcraft_engine::autosave::claim(left) {
+            Ok(claim) => claim,
+            Err(e) => {
+                self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
+                return;
+            }
+        };
         let Ok(keep_current_take) = self.preserve_unplaced_take() else { return };
         if !keep_current_take {
             self.close_autosave();
@@ -189,7 +197,7 @@ impl SoundApp {
                 self.document_replaced();
                 // One with a take on a drive that isn't connected is kept to be recovered again.
                 if self.write_autosave() && keep_plan.is_none() {
-                    soundcraft_engine::autosave::retire(left, self.engine.session());
+                    soundcraft_engine::autosave::retire(claim, self.engine.session());
                 }
                 let mut status = match missing.len() {
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
