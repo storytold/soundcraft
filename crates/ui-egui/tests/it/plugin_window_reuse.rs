@@ -24,6 +24,10 @@ fn engine() -> soundcraft_engine::Engine {
 }
 
 fn harness() -> Harness<'static, SoundApp> {
+    // A lookup of a hosted plugin id scans the plugin folders: only the test ones, never the
+    // machine's installed plugins (some crash or never let a test process exit once loaded).
+    soundcraft_clap_host::set_system_folders(false);
+    soundcraft_vst3_host::set_system_folders(false);
     let mut app = SoundApp::new(engine(), None, Services::default());
     app.ui.window = MainWindow::Mix;
     let mut h =
@@ -91,8 +95,14 @@ fn drag_window(h: &mut Harness<SoundApp>, t: TrackId, slot: usize, by: egui::Vec
 fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     let mut h = harness();
     let (vox, gtr) = (track(&h, "Vox"), track(&h, "Gtr"));
-    // Gtr's A gets the built-in effect with the most parameters, so its window is the tallest.
-    let big = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument).max_by_key(|p| p.params.len()).unwrap().id;
+    // Gtr's A gets the built-in effect with the most parameters in its list, so its window is the
+    // tallest. CleanQ shows its own fixed-size editor instead of a list.
+    let big = soundcraft_dsp::plugins()
+        .iter()
+        .filter(|p| !p.is_instrument && !matches!(p.view(), Some(soundcraft_dsp::PluginView::CleanQ)))
+        .max_by_key(|p| p.params.len())
+        .unwrap()
+        .id;
     h.state_mut().engine.execute("mix.insert", &json!({"track": "Gtr", "slot": 0, "plugin": big})).unwrap();
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
     assert_eq!(open(&h), vec![(vox, 0)]);
@@ -208,6 +218,24 @@ fn the_commands_match_the_clicks() {
 /// A plugin's own editor, faked: open or not.
 struct Editor(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
+/// A hosted editor can remain created after its window is hidden.
+struct HiddenEditor(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl soundcraft_dsp::PluginEditor for HiddenEditor {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+}
+
 impl soundcraft_dsp::PluginEditor for Editor {
     fn open(&mut self) -> Result<(), String> {
         self.0.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -309,6 +337,66 @@ fn an_instrument_slot_reuses_and_closes_its_window() {
     assert!(open(&h).is_empty(), "the next click closed it");
     click(&mut h, "Instrument for Keys", Modifiers::SHIFT);
     assert!(title(&h, "Keys · Instrument").unwrap().contains("kept"));
+}
+
+#[test]
+fn native_edit_instrument_reuses_the_window_and_focuses_it() {
+    use soundcraft_ui_egui::menus::dynamic::{self, Action};
+
+    let synth = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap().id;
+    let mut engine = soundcraft_engine::Engine::default();
+    for name in ["First", "Second", "Kept"] {
+        engine.execute("track.new", &json!({"kind":"instrument", "name":name})).unwrap();
+        engine.execute("mix.instrument", &json!({"track":name, "plugin":synth})).unwrap();
+    }
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let slot = |app: &SoundApp, name: &str| (app.engine.session().track_by_name(name).unwrap().id, soundcraft_mix::INSTRUMENT_SLOT);
+    let (first, second, kept) = (slot(&app, "First"), slot(&app, "Second"), slot(&app, "Kept"));
+    let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
+    let editor_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    player.set_editor(first.0, first.1, Box::new(Editor(editor_open.clone())));
+    app.set_player(Some(player));
+    app.show_plugin_window(first, false);
+    app.player().unwrap().open_editor(first.0, first.1).unwrap();
+    app.show_plugin_window(kept, true);
+    app.run("edit.select", json!({"tracks":["Second"]})).unwrap();
+    // A newly constructed app has document epoch zero.
+    let action = Action::EditInstrument { document: 0, track: second.0 };
+    dynamic::run(&mut app, &action);
+    assert_eq!(app.ui.plugin_windows, [second, kept]);
+    assert_eq!(app.ui.reusable_plugin_window, Some(second));
+    assert_eq!(app.ui.plugin_window_focus.into, Some(second));
+    assert!(!editor_open.load(std::sync::atomic::Ordering::Relaxed), "the replaced editor closes");
+    dynamic::run(&mut app, &action);
+    assert_eq!(app.ui.plugin_windows, [second, kept], "reopening does not duplicate windows");
+}
+
+#[test]
+fn replacing_a_window_destroys_its_hidden_editor() {
+    use soundcraft_ui_egui::menus::dynamic::{self, Action};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let synth = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap().id;
+    let mut engine = soundcraft_engine::Engine::default();
+    for name in ["First", "Second"] {
+        engine.execute("track.new", &json!({"kind":"instrument", "name":name})).unwrap();
+        engine.execute("mix.instrument", &json!({"track":name, "plugin":synth})).unwrap();
+    }
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let slot = |name| (app.engine.session().track_by_name(name).unwrap().id, soundcraft_mix::INSTRUMENT_SLOT);
+    let (first, second) = (slot("First"), slot("Second"));
+    let player = soundcraft_playback::Player::new(Arc::new(app.engine.session().clone()));
+    let created = Arc::new(AtomicBool::new(true));
+    player.set_editor(first.0, first.1, Box::new(HiddenEditor(created.clone())));
+    app.set_player(Some(player));
+    app.show_plugin_window(first, false);
+    assert!(!app.player().unwrap().editor_open(first.0, first.1));
+    dynamic::run(&mut app, &Action::EditInstrument { document: 0, track: second.0 });
+    assert_eq!(app.ui.reusable_plugin_window, Some(second));
+    assert!(!created.load(Ordering::Relaxed), "the replaced window's hidden editor was destroyed");
 }
 
 /// Closing a window by its title bar's close button puts focus back on the insert it came from,
