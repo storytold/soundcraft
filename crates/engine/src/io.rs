@@ -1338,11 +1338,10 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
     }
 }
 
-/// Whether the mix can still play a send of the muted track `t` somewhere in `r`: one before the fader that is on at
-/// some point and turned up at some point, there or by automation, into a bus an aux or folder listens to. The two are
-/// looked at apart, as the mixer reads the level once a block and the mute at every sample: a send that is on only
-/// while it is down can get a silent stem, but one that is heard is never left out.
-fn sends_while_muted(s: &Session, t: &soundcraft_model::Track, r: Range) -> bool {
+/// Whether the mix may still play a send of the muted track `t` from `start` on: one before the fader that is on at
+/// some point and turned up at some point, there or by automation, into a bus an aux or folder listens to. Only a
+/// first look, before [`plays_sound`]: the two may never be so at the same time, or only after what is bounced.
+fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples) -> bool {
     use soundcraft_model::{AutoParam, Route};
     let lane = |param| t.lane(&param).filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty());
     t.mixer.sends.iter().zip(0u8..).any(|(send, slot)| {
@@ -1352,12 +1351,10 @@ fn sends_while_muted(s: &Session, t: &soundcraft_model::Track, r: Range) -> bool
         let ambisonic = t.format.is_ambisonic() || s.bus(bus).is_some_and(|b| b.format.is_ambisonic());
         let mute = lane(AutoParam::SendMute(slot)).filter(|_| !ambisonic);
         let level = lane(AutoParam::SendLevel(slot));
-        // Between two points a mute stays as it is and a level only rises or falls: the range's ends and the points
-        // in it show all there is.
-        let last = r.end.saturating_sub(1).max(r.start);
+        // Between two points a mute stays as it is and a level only rises or falls: the start and the points after it
+        // show all there is.
         let ever = |l: &soundcraft_model::AutomationLane, base: f32, is: fn(f32) -> bool| {
-            let points = l.points.iter().map(|p| p.at).filter(|at| (r.start..last).contains(at));
-            points.chain([r.start, last]).any(|at| is(l.value_at(at, base)))
+            is(l.value_at(start, base)) || l.points.iter().any(|p| p.at >= start && is(p.value))
         };
         let up: fn(f32) -> bool = |db| soundcraft_dsp::db_to_gain(db) > 0.0;
         let heard = |o: &soundcraft_model::Track| matches!(o.kind, TrackKind::Aux | TrackKind::Folder) && !o.inactive && o.mixer.input == send.target;
@@ -1365,6 +1362,17 @@ fn sends_while_muted(s: &Session, t: &soundcraft_model::Track, r: Range) -> bool
             && level.map_or_else(|| up(send.level_db), |l| ever(l, send.level_db, up))
             && s.tracks.iter().any(heard)
     })
+}
+
+/// Whether the main mix of `s` plays anything at all over `r`. Renders it up to the first sound.
+fn plays_sound(s: &Session, r: Range) -> bool {
+    let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
+    while let Some((block, n)) = render.next_block(s) {
+        if block.iter().any(|c| c.iter().take(n).any(|v| *v != 0.0)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// How the system identifies the file at `path`: the same whichever of the file's names is asked for, and `None` when
@@ -1397,20 +1405,22 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     let ext = opts.format.extension();
     let mut out = Vec::new();
     let mut written: Vec<PathBuf> = Vec::new();
-    let stems: Vec<(TrackId, String)> = s
+    let stems: Vec<(TrackId, String, bool)> = s
         .tracks
         .iter()
         .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive)
-        .filter(|t| !t.mixer.mute || sends_while_muted(s, t, r))
-        .map(|t| (t.id, t.name.clone()))
+        .filter(|t| !t.mixer.mute || may_send_while_muted(s, t, r.start))
+        .map(|t| (t.id, t.name.clone(), t.mixer.mute))
         .collect();
-    for (id, name) in stems {
+    for (id, name, muted) in stems {
         let mut solo = s.clone();
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
-            // Solo Safe keeps the returns sounding, not the other tracks: those have stems of their own.
+            // Solo Safe keeps the returns sounding, not the other tracks: those have stems of their own. Nor does a bus
+            // as their input: only an aux or folder plays it, but the solo would let the track's own clips through.
             if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) {
                 t.mixer.solo_safe = false;
+                t.mixer.input = soundcraft_model::Route::None;
             }
         }
         // A pre-fader send keeps sending when its track is soloed out, so another track's
@@ -1432,6 +1442,9 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             .collect();
         for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
+        }
+        if muted && !plays_sound(&solo, r) {
+            continue;
         }
         let name = format!("{} - {}", sanitize_name(&s.name), sanitize_name(&name));
         let mut path = Path::new(dir).join(format!("{name}.{ext}"));

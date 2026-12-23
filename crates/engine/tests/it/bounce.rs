@@ -1114,7 +1114,7 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
         // Heard while the level rises, until the mute: neither point has it both on and turned up.
         ("Lane rises", soundcraft_model::AutoParam::SendMute(0), vec![(0, 0.0), (half, 1.0)]),
         ("Lane rises", soundcraft_model::AutoParam::SendLevel(0), vec![(0, -144.0), (half, 0.0)]),
-        // It is down by the time it is on, but the mixer keeps the level a block starts with.
+        // It is down by the time it is on: never heard, though each happens in the range.
         ("Lane falls", soundcraft_model::AutoParam::SendMute(0), vec![(0, 1.0), (100, 0.0)]),
         ("Lane falls", soundcraft_model::AutoParam::SendLevel(0), vec![(0, 0.0), (100, -144.0)]),
         // The mixer doesn't follow mute automation of a send to an ambisonic bus, only its own mute.
@@ -1127,6 +1127,12 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
             lane.set_point(at, value);
         }
     }
+    // A track the reverb is recorded onto plays its own clip, not its input: it is in no other stem.
+    let source = soundcraft_engine::io::add_source(s, "Print", tone(5_000.0), None, FileFormat::Wav);
+    let print = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Print"));
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "Print", source, 0, 0, frames as i64);
+    soundcraft_engine::edit::place_clip(s, print, clip);
+    s.track_mut(print).unwrap().mixer.input = soundcraft_model::Route::Bus(verb);
     // Solo Safe is for playing on under a solo: it puts neither track into the other's stem.
     for track in s.tracks.iter_mut().filter(|t| ["Drums", "Vocal"].contains(&t.name.as_str())) {
         track.mixer.solo_safe = true;
@@ -1136,7 +1142,7 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
     let range = Range::new(0, frames as i64);
     let files = bounce_stems(&e, &dir.to_string_lossy(), range, &opts).unwrap();
     let names: Vec<&str> = files.iter().filter_map(|f| f.rsplit(" - ").next()).collect();
-    assert_eq!(names, ["Drums.wav", "Vocal.wav", "Lane rises.wav", "Lane falls.wav", "Lane unread.wav"]);
+    assert_eq!(names, ["Drums.wav", "Vocal.wav", "Lane rises.wav", "Lane unread.wav", "Print.wav"]);
 
     let read = |path: &str| craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.channels.swap_remove(0);
     let mix = dir.join("Mix.wav").to_string_lossy().into_owned();
