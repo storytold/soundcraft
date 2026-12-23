@@ -63,9 +63,20 @@ pub struct FileDrops {
 struct Hover {
     path: PathBuf,
     rate: u32,
+    /// The file's size and modification time when the decode started. A drop reuses the decode only if the file
+    /// still has them: one written to meanwhile is read again. `None` when they could not be read.
+    stamp: Option<Stamp>,
     /// The worker's answer to come; `None` once it came (or the worker is gone).
     rx: Option<Receiver<Result<DecodedImport, String>>>,
     decoded: Option<DecodedImport>,
+}
+
+/// What tells that a file was written to: its size and modification time.
+type Stamp = (u64, std::time::SystemTime);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
 }
 
 /// Whether the pointer's position was reported in this pass (not carried over from an earlier one).
@@ -210,7 +221,8 @@ pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Op
     let rate = app.engine.session().sample_rate.hz();
     // What hovering already has of this file: its audio, or the decode under way, which the import waits for.
     let prepared = match app.file_drops.hover.take() {
-        Some(mut h) if h.path == path && h.rate == rate => {
+        // A file that changed since the decode started (or whose state is unknown) is read again.
+        Some(mut h) if h.path == path && h.rate == rate && h.stamp.is_some() && h.stamp == stamp(path) => {
             h.poll();
             match (h.decoded, h.rx) {
                 (Some(decoded), _) => Prepared::Ready(Box::new(decoded)),
@@ -230,6 +242,8 @@ impl Hover {
     /// Starts decoding `path` on a worker that holds `running` until it is done.
     fn start(path: &Path, rate: u32, ctx: &egui::Context, running: std::sync::Arc<()>) -> Option<Hover> {
         let text = crate::dialogs::unicode(path).ok()?.to_string();
+        // Taken before the file is read, so a write during the decode shows.
+        let stamp = stamp(path);
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         let work = move || {
@@ -238,7 +252,7 @@ impl Hover {
             ctx.request_repaint();
         };
         std::thread::Builder::new().name("audio-hover".into()).spawn(work).ok()?;
-        Some(Hover { path: path.to_path_buf(), rate, rx: Some(rx), decoded: None })
+        Some(Hover { path: path.to_path_buf(), rate, stamp, rx: Some(rx), decoded: None })
     }
 
     #[cfg(target_arch = "wasm32")]

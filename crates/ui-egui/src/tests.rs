@@ -2345,6 +2345,34 @@ fn a_hovering_file_is_measured_and_its_drop_lands_without_a_second_read() {
     assert_eq!(app.file_drops.hover_frames(), None);
 }
 
+/// A file written to while it hovered is not placed from what the hover decoded: the drop reads it again, and the
+/// clip is what is on disk at the release.
+#[test]
+fn a_file_changed_while_it_hovered_is_read_again_when_dropped() {
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("changed.wav");
+    let p = drop_lane_point(&app, audio);
+    let mut frames = None;
+    for _ in 0..2_000 {
+        drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+        frames = app.file_drops.hover_frames();
+        if frames.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(frames, Some(9_600));
+    // Another program rewrites it, shorter.
+    let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+    let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone(), tone] };
+    std::fs::write(&wav, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert!(app.imports.busy(), "the earlier decode was not used: the file waits to be read");
+    drop_settle(&mut app, &ctx);
+    let clips = app.engine.session().track(audio).unwrap().clips();
+    assert_eq!(clips.iter().map(|c| c.end() - c.start).collect::<Vec<_>>(), vec![4_800]);
+}
+
 /// A point over the audio track's lane of [`drop_app`].
 fn drop_lane_point(app: &super::SoundApp, audio: soundcraft_model::TrackId) -> egui::Pos2 {
     use crate::edit_window::file_drop::landing;
