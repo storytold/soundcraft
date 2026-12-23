@@ -1093,7 +1093,7 @@ impl Out {
                 if replace {
                     file.persist(path)?;
                 } else {
-                    file.persist_noclobber(path)?;
+                    publish_new_bounce(file, path, len)?;
                 }
                 sync_dir(path.parent().unwrap_or(Path::new(".")));
                 Ok(len)
@@ -1111,6 +1111,103 @@ impl Out {
             write_file(&path.to_string_lossy(), &bytes)?;
             Ok(bytes.len() as u64)
         }
+    }
+}
+
+/// Prefer an atomic no-replace publish. Some FAT-family filesystems do not support
+/// either exclusive rename or hard links. On those volumes, copy the already-complete
+/// render into a newly and exclusively created file, never rename over a reservation.
+#[cfg(any(unix, windows))]
+fn publish_new_bounce(file: tempfile::NamedTempFile, path: &Path, len: u64) -> std::io::Result<()> {
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        #[cfg(unix)]
+        Err(mut err) if no_replace_unsupported(&err.error) => {
+            use std::io::{Seek, SeekFrom};
+            // The source is our own private staged output, accessed through its open handle.
+            err.file.as_file_mut().seek(SeekFrom::Start(0))?;
+            copy_new_bounce(err.file.as_file_mut(), path, len)
+        }
+        Err(err) => {
+            let _ = len;
+            Err(err.error)
+        }
+    }
+}
+
+/// On macOS ENOTSUP and EOPNOTSUPP are distinct, and std::io::ErrorKind does
+/// not necessarily classify both as Unsupported. Match the native errors, not text.
+#[cfg(unix)]
+fn no_replace_unsupported(error: &std::io::Error) -> bool {
+    use rustix::io::Errno;
+    error.kind() == std::io::ErrorKind::Unsupported
+        || Errno::from_io_error(error).is_some_and(|code| code == Errno::NOTSUP || code == Errno::OPNOTSUPP || code == Errno::NOSYS)
+}
+
+/// The exclusive open is the only operation on the destination name. If another process
+/// creates or replaces that name, we never open its file for writing or unlink it by path.
+/// Unlike atomic publication, the destination is visible while copying. A failed transfer
+/// is explicitly reported and may leave an incomplete new file; it is not safe to delete
+/// that name automatically because another process may have replaced it in the meantime.
+#[cfg(unix)]
+fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> std::io::Result<()> {
+    crate::file_access::check_write(path).map_err(std::io::Error::other)?;
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let copied = (|| {
+        let written = std::io::copy(source, &mut output)?;
+        if written != len {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "staged bounce length changed"));
+        }
+        output.sync_all()
+    })();
+    copied.map_err(|err| std::io::Error::new(err.kind(), format!("bounce copy failed; the new destination may be incomplete: {err}")))
+}
+
+#[cfg(all(test, unix))]
+mod bounce_publication_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_only_for_unsupported_no_replace_operation() {
+        use rustix::io::Errno;
+        for errno in [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS] {
+            assert!(no_replace_unsupported(&errno.into()), "{errno:?}");
+        }
+        for errno in [Errno::EXIST, Errno::PERM, Errno::IO, Errno::NOSPC] {
+            assert!(!no_replace_unsupported(&errno.into()), "{errno:?}");
+        }
+    }
+
+    #[test]
+    fn exclusive_bounce_copy_preserves_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        std::fs::write(&path, b"original audio").unwrap();
+        let mut source = &b"completed bounce"[..];
+        let len = source.len() as u64;
+        let err = copy_new_bounce(&mut source, &path, len).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original audio");
+    }
+
+    #[test]
+    fn exclusive_bounce_copy_delivers_full_bytes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let bytes = vec![0x5a; 1024 * 1024 + 17];
+        copy_new_bounce(&mut bytes.as_slice(), &path, bytes.len() as u64).unwrap();
+        assert!(copy_new_bounce(&mut &b"second"[..], &path, 6).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn exclusive_bounce_copy_reports_an_incomplete_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let err = copy_new_bounce(&mut &b"short"[..], &path, 20).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(err.to_string().contains("may be incomplete"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"short");
     }
 }
 

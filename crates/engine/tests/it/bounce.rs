@@ -66,6 +66,18 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+// macOS creates AppleDouble sidecars for files and directories on FAT volumes.
+// Count the actual bounce output and staging entries, not filesystem metadata sidecars.
+fn bounce_entries(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|entry| {
+            let entry = entry.as_ref().unwrap();
+            !cfg!(target_os = "macos") || !entry.file_name().to_string_lossy().starts_with("._")
+        })
+        .count()
+}
+
 #[test]
 fn an_integer_bounce_reports_the_levels_of_the_clipped_file() {
     let mut e = soundcraft_engine::Engine::default();
@@ -137,7 +149,7 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
             assert_eq!((done.bytes, (done.peak_db, done.lufs, done.true_peak_db)), (bytes.len() as u64, levels));
         }
     }
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+    assert_eq!(bounce_entries(&dir), 4);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -377,7 +389,7 @@ fn an_existing_mix_is_refused_before_render_staging() {
     std::fs::write(&path, b"old mix").unwrap();
     let params = serde_json::json!({"path": path, "start": 0, "end": 1024});
     assert!(soundcraft_engine::cmd::bounce_job(&e, &params).is_err());
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(bounce_entries(dir.path()), 1);
     assert_eq!(std::fs::read(&path).unwrap(), b"old mix");
 }
 
@@ -389,12 +401,12 @@ fn bounce_preserves_a_file_published_by_another_job() {
     let job = || Bounce::new(e.session_arc(), &path, Range::new(0, 1024), &EncodeOptions::default(), None, false, false).unwrap();
     let first = job();
     let second = job();
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(bounce_entries(&dir), 2);
     first.run().unwrap();
     let delivered = std::fs::read(&path).unwrap();
     assert!(second.run().is_err());
     assert_eq!(std::fs::read(&path).unwrap(), delivered);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(bounce_entries(&dir), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
