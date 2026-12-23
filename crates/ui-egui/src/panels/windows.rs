@@ -924,7 +924,7 @@ fn buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNot
 
 /// The same for the open input.
 fn input_buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNote> {
-    app.recorder.as_ref()?.buffer_note
+    app.recorder.as_ref()?.buffer_note(app.ui.audio.buffer_size)
 }
 
 /// The window's wording of a [`soundcraft_playback::devices::BufferNote`].
@@ -953,11 +953,12 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list);
 /// both go through [`audio_device_command`]. Delay compensation still goes through the engine
 /// command, and only after the device change has been accepted. The result is the open device:
-/// its name, the buffer actually in use (`buffer_size`: the chosen size, or on the device default
-/// the size the open stream runs at, null when it reports none), `buffer_default` (true when the
-/// output is open in Device default mode, with no fixed size chosen), a `buffer_note` when that is
-/// not the chosen size (`input_buffer_note` for the open input), its sample rate, the reported
-/// output and input `latency`, and delay compensation. `applied` is true only when an audio device is open.
+/// its name, the buffer actually in use (`buffer_size`: the size it was opened with, or on the
+/// device default the size the open stream runs at, null when it reports none), `buffer_default`
+/// (true when the output is open in Device default mode, with no fixed size chosen), a
+/// `buffer_note` when that is not the chosen size (`input_buffer_note` for the open input), its
+/// sample rate, the reported output and input `latency`, and delay compensation. `applied` is
+/// true only when an audio device is open.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
