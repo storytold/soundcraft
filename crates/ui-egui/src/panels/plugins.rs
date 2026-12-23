@@ -230,6 +230,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             if p.taper == soundcraft_dsp::Taper::Log && p.min > 0.0 {
                                 sl = sl.logarithmic(true);
                             }
+                            if matches!(p.taper, soundcraft_dsp::Taper::Curve(_)) {
+                                sl = sl.curve(p);
+                            }
                             let r = sl.show(ui);
                             x = wide as f32;
                             r
@@ -323,7 +326,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             }
                         }
                         // A drag's frames move by more than a rounding error; a typed value moves however it was typed.
-                        let moved = fence || (x - v).abs() > f32::EPSILON;
+                        // Near the foot of a hosted plugin's curve a step may be smaller than that, and is still a step.
+                        let curve = matches!(p.taper, soundcraft_dsp::Taper::Curve(_));
+                        let moved = fence || (x - v).abs() > f32::EPSILON || (curve && x != v);
                         if moved {
                             let applied = if instrument {
                                 app.engine
@@ -365,6 +370,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 });
             });
         });
+        super::escape::window(ctx, &shown, &mut open);
         // Focus moved only if the window's body was drawn; otherwise the next frame tries again.
         let body_drawn = shown.as_ref().is_some_and(|w| w.inner.is_some());
         if let Some(w) = shown {

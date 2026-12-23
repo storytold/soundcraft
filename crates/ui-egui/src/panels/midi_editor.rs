@@ -81,6 +81,9 @@ pub struct VelocityDrag {
     /// Each target note as the drag last left it. A target that no longer matches was changed by
     /// something else (an undo that re-sorts the notes or restores a velocity), so the drag ends.
     pub expect: Vec<soundcraft_midi::Note>,
+    /// `targets` and the selection as they were when the drag's undo step began. Taking that step
+    /// back puts the notes in the places they had then.
+    pub step_places: (Vec<usize>, Vec<usize>),
 }
 
 /// What the pointer did to the velocity lane this frame.
@@ -103,6 +106,13 @@ struct LanePointer {
 impl VelocityDrag {
     fn end(&mut self) {
         *self = VelocityDrag::default();
+    }
+
+    /// Whether every target note is still as the drag last left it.
+    fn untouched(&self, notes: &[Note]) -> bool {
+        notes.len() == self.notes
+            && self.targets.len() == self.expect.len()
+            && self.targets.iter().zip(&self.expect).all(|(&i, want)| notes.get(i) == Some(want))
     }
 }
 
@@ -1604,6 +1614,12 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     if let Some(down) = ui.input(|i| primary_press(&i.events)) {
         app.midi.vel_press = Some(down).filter(|(p, _)| vel.contains(*p));
     }
+    // Escape takes the drag back. egui has ended its own drag on that Escape, so the rest of the press
+    // does nothing; a release in the same frame still reads as the end of a drag, and finds this one
+    // already ended.
+    if app.midi.vel_drag.as_ref().is_some_and(|d| !d.targets.is_empty()) && crate::framework::take_escape(ui.ctx()) {
+        cancel_velocity_drag(app, cid);
+    }
     // Only the primary button edits, and only once the gesture can no longer be a click: egui marks
     // the lane dragged as soon as the pointer leaves it, even a few points past its top edge, so a
     // click that drifts out of it is still a click and only selects. A keyboard activation of the
@@ -1654,10 +1670,55 @@ fn velocity_lane_input(app: &mut SoundApp, cid: ClipId, x_of: impl Fn(i64) -> f3
         app.midi.vel_drag = None;
         return;
     };
+    let key = velocity_merge_key(cid);
+    // Each drag is an undo step of its own, so Escape can only take back the drag it ends: the app
+    // does not end a merge between two drags while a widget has the keyboard.
+    if app.midi.vel_drag.is_none() && !ptr.click && app.engine.merge_key() == Some(key.as_str()) {
+        app.engine.end_merge();
+    }
     let Some((targets, values)) = app.midi.velocity_gesture(&sequence.notes, x_of, vel, ptr) else { return };
+    // This edit begins a new undo step: the drag's first, or one after another command's step.
+    if app.engine.merge_key() != Some(key.as_str())
+        && let Some(drag) = app.midi.vel_drag.as_mut()
+    {
+        drag.step_places = (targets.clone(), app.midi.selected.clone());
+    }
+    set_velocities(app, cid, &targets, &json!(values), &key);
+}
+
+/// The merge key of a velocity drag on the clip `cid`.
+fn velocity_merge_key(cid: ClipId) -> String {
+    format!("vel:{}", cid.0)
+}
+
+/// Sets the velocities of the notes at `targets` as part of the drag `key`, and keeps the selection
+/// and the drag on their notes.
+fn set_velocities(app: &mut SoundApp, cid: ClipId, targets: &[usize], values: &serde_json::Value, key: &str) {
     let params = json!({"clip": cid.0, "indices": targets, "values": values});
-    if let Ok(reply) = app.engine.execute_merged("midi.notes_velocity", &params, &format!("vel:{}", cid.0)) {
+    if let Ok(reply) = app.engine.execute_merged("midi.notes_velocity", &params, key) {
         app.midi.follow_moves(&reply);
+    }
+}
+
+/// Cancels the velocity drag in progress, leaving an ended one in its place. Its undo step is taken
+/// back, so the notes and the history are as they were before it. The starting velocities are set
+/// again where that does not bring them back: an automation pass has the drag in its own
+/// step, or another command split the drag into two steps.
+fn cancel_velocity_drag(app: &mut SoundApp, cid: ClipId) {
+    let Some(drag) = app.midi.vel_drag.replace(VelocityDrag::default()) else { return };
+    // Something else changed the notes since the last frame, which ends the drag without a cancel.
+    if !clip_notes(app.engine.session(), cid).is_some_and(|notes| drag.untouched(notes)) {
+        return;
+    }
+    let key = velocity_merge_key(cid);
+    let mut targets = drag.targets;
+    if app.engine.cancel_merge(&key) {
+        (targets, app.midi.selected) = drag.step_places;
+    }
+    let back = clip_notes(app.engine.session(), cid)
+        .is_some_and(|notes| targets.iter().zip(&drag.start).all(|(&i, &v)| notes.get(i).is_some_and(|n| n.velocity == v)));
+    if !back {
+        set_velocities(app, cid, &targets, &json!(drag.start), &key);
     }
 }
 
@@ -1709,7 +1770,7 @@ fn begin_velocity_drag(
     targets.retain(|&i| i < notes.len());
     let expect: Vec<soundcraft_midi::Note> = targets.iter().filter_map(|&i| notes.get(i).copied()).collect();
     let start = expect.iter().map(|n| n.velocity).collect();
-    VelocityDrag { targets, start, press_y: press.y, notes: notes.len(), expect }
+    VelocityDrag { targets, start, press_y: press.y, notes: notes.len(), expect, ..Default::default() }
 }
 
 /// Selects the note whose stem is at `press`, when it isn't already: a plain press makes it the
@@ -1740,10 +1801,7 @@ fn velocity_drag_step(drag: &mut VelocityDrag, notes: &[soundcraft_midi::Note], 
     if drag.targets.is_empty() {
         return None;
     }
-    let untouched = notes.len() == drag.notes
-        && drag.targets.len() == drag.expect.len()
-        && drag.targets.iter().zip(&drag.expect).all(|(&i, want)| notes.get(i) == Some(want));
-    if !untouched {
+    if !drag.untouched(notes) {
         drag.end();
         return None;
     }
@@ -2053,6 +2111,38 @@ mod tests {
         velocity_lane_input(&mut app, cid, x_of, vel, frame(false, true, 40.0));
         assert_eq!(velocities(&app), [50], "the note left at that index keeps its velocity");
         assert!(app.midi.vel_drag.is_none(), "and the drag is over");
+    }
+
+    #[test]
+    fn a_cancelled_velocity_drag_that_shares_or_splits_its_undo_step_still_restores_the_velocity() {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+        // An automation pass holds every edit in its own step; without one, the command below splits the drag in two.
+        for hold in [Some("pass"), None] {
+            let mut e = soundcraft_engine::Engine::default();
+            let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
+            // The quieter of two notes in one place is dragged past the other, so they change places.
+            for v in [80, 100] {
+                e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
+            }
+            let cid = ClipId(clip.as_u64().unwrap() as _);
+            let mut app = SoundApp::new(e, None, crate::Services::default());
+            app.midi.selected = vec![0];
+            app.engine.hold_merge(hold);
+            let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
+            let velocities = |app: &SoundApp| clip_notes(app.engine.session(), cid).unwrap().iter().map(|n| n.velocity).collect::<Vec<_>>();
+            let drag = |app: &mut SoundApp, y| {
+                let ptr = LanePointer { held: true, released: false, click: false, press: pos2(0.0, 60.0), at: pos2(0.0, y), add: false };
+                velocity_lane_input(app, cid, |t| t as f32, vel, ptr);
+            };
+            drag(&mut app, 30.0);
+            app.run("track.new", json!({"name": "Other"})).unwrap();
+            drag(&mut app, 20.0);
+            assert!(velocities(&app)[1] > 100, "the drag raises the quieter note past the other");
+            cancel_velocity_drag(&mut app, cid);
+            assert_eq!((velocities(&app), &app.midi.selected), (vec![80, 100], &vec![0]), "the note is back, and still selected (hold: {hold:?})");
+            assert!(app.engine.session().track_by_name("Other").is_some(), "the other command's edit stays (hold: {hold:?})");
+        }
     }
 
     #[test]
