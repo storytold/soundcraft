@@ -347,7 +347,8 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 /// Inserts the plugin picked in an insert's menu and, as DAWs do, opens it once the audio engine has
 /// it (`SoundApp::open_inserted`). With [`SELECTED_TRACKS`] or [`ALL_TRACKS`] held it goes in the
 /// same slot on the selected tracks (the clicked one too) or on every track instead, opens no
-/// window, and the status line says how many tracks took it and why the others didn't.
+/// window, and the status line says how many tracks took it and why the others didn't. The plugin the
+/// slot already holds is only opened: inserting it again would reset its settings (#2563).
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
     let tracks = match insert_reach(ui.input(|i| i.modifiers)) {
         Reach::One => None,
@@ -358,6 +359,7 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
         }
     };
     match tracks {
+        None if pick_held(app, id, slot, plugin) => {}
         None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
             Ok(_) => app.defer_open((id, slot), true, false),
             Err(e) => app.ui.status = crate::localization::error_text(&e),
@@ -372,6 +374,36 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
         },
     }
     ui.close();
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Kept {
+    Running,
+    Reloading,
+    Failed(String),
+}
+
+/// Keeps the insert when the slot already holds `plugin`; a hosted one with no live instance is made again.
+pub(crate) fn keep_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str) -> Option<Kept> {
+    let held = app.engine.session().track(id)?.mixer.inserts.get(slot)?.as_ref().filter(|i| i.plugin == plugin)?;
+    let dead = soundcraft_mix::is_third_party(plugin) && app.player.as_ref().is_some_and(|p| p.state_generation(id, slot).is_none());
+    if !dead {
+        return Some(Kept::Running);
+    }
+    let state = held.state.clone();
+    Some(match app.run("mix.insert_state", json!({"track": id.0, "slot": slot, "state": state})) {
+        Ok(_) => Kept::Reloading,
+        Err(e) => Kept::Failed(e),
+    })
+}
+
+pub(crate) fn pick_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str) -> bool {
+    match keep_held(app, id, slot, plugin) {
+        None => return false,
+        Some(Kept::Running | Kept::Reloading) => app.defer_open((id, slot), true, false),
+        Some(Kept::Failed(e)) => app.ui.status = crate::localization::error_text(&e),
+    }
+    true
 }
 
 /// How to insert on more tracks than the slot's own, as the slot and its picker describe it.
@@ -635,8 +667,13 @@ impl MenuSearch {
 }
 
 pub(super) fn menu_row(ui: &mut Ui, selected: bool, text: &str) -> bool {
-    let text = if selected { egui::RichText::new(text).color(Color32::WHITE) } else { egui::RichText::new(text) };
-    ui.add(egui::Button::selectable(selected, text).min_size(vec2(0.0, ui.spacing().interact_size.y))).clicked()
+    styled_menu_row(ui, selected, egui::RichText::new(text)).clicked()
+}
+
+/// [`menu_row`] for a text with a style of its own.
+pub(super) fn styled_menu_row(ui: &mut Ui, selected: bool, text: egui::RichText) -> egui::Response {
+    let text = if selected { text.color(Color32::WHITE) } else { text };
+    ui.add(egui::Button::selectable(selected, text).min_size(vec2(0.0, ui.spacing().interact_size.y)))
 }
 
 /// The CLAP, VST3 and (on macOS) Audio Units submenus, of effects or of instruments, from the menu's own lists;
@@ -814,5 +851,35 @@ mod tests {
         let s = insert_summary(&r);
         assert!(s.contains("slot in use (1)") && s.contains("no inserts on this kind of track (1)"), "{s}");
         assert!(!insert_summary(&json!({"plugin": "no.such", "inserted": [{}], "skipped": []})).contains("skipped"));
+    }
+
+    #[test]
+    fn a_held_plugin_picked_again_is_reloaded_only_when_it_has_no_instance() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"name": "Voice"})).unwrap();
+        let track = engine.session().tracks[0].id;
+        for slot in [0, 1, 2] {
+            engine.execute("mix.insert", &json!({"track": track.0, "slot": slot, "plugin": "gain", "params": {"gain": -14.0}})).unwrap();
+        }
+        let missing = "au:no.such.plugin";
+        for (slot, state) in [(1, "c3RhdGU="), (2, "not base64!")] {
+            let ins = engine.session_mut().tracks[0].mixer.inserts[slot].as_mut().unwrap();
+            (ins.plugin, ins.state) = (missing.into(), Some(state.into()));
+        }
+        let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        let before = app.engine.session().tracks[0].mixer.inserts.clone();
+        let generation = |app: &crate::SoundApp, slot| app.engine.state_generation(track, slot);
+
+        let was = [0, 1].map(|slot| generation(&app, slot));
+        assert!(pick_held(&mut app, track, 0, "gain"));
+        assert_eq!(generation(&app, 0), was[0], "a running plugin is left alone");
+        assert!(app.pending_open.take().is_some(), "and opens, editor included");
+        assert!(pick_held(&mut app, track, 1, missing));
+        assert_ne!(generation(&app, 1), was[1], "one with no instance is made again");
+        assert!(app.pending_open.is_some(), "and opens once the player has it");
+        assert!(matches!(keep_held(&mut app, track, 2, missing), Some(Kept::Failed(_))), "a state that can't be read is said");
+        assert!(!pick_held(&mut app, track, 0, "compressor"), "another plugin replaces it");
+        assert_eq!(app.engine.session().tracks[0].mixer.inserts, before, "every insert keeps its settings and state");
     }
 }

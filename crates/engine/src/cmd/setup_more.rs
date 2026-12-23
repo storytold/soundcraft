@@ -2,14 +2,18 @@
 //! shortcuts, MIDI setup) and File › Import › Session Data.
 use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_param, tracks_param};
 
-use super::more_util::{set_text, store_value, text, text_value, toggle_flag, values_with_prefix};
+use super::more_util::{set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{BusId, ChannelFormat, ClipContent, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
 use soundcraft_time::Timecode;
 use std::path::Path;
 
+/// An Options toggle; an `unused` one as in `view_more.rs`.
 macro_rules! option {
+    (unused $id:literal, $label:literal, $flag:literal) => {
+        cmd!(noundo $id, $label, ["Options"], None, "{value?: bool} (toggles when omitted) — nothing uses this setting yet: it is only saved with the session", always, |e, p| toggle_flag(e, p, $flag).map(unused))
+    };
     ($id:literal, $label:literal, $flag:literal) => {
         cmd!(noundo $id, $label, ["Options"], None, "{value?: bool} (toggles when omitted)", always, |e, p| toggle_flag(e, p, $flag))
     };
@@ -21,17 +25,17 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         option!("options.destructive_punch", "DestructivePunch", "options.destructive_punch"),
         option!("options.transport_online", "Transport Online", "options.transport_online"),
-        option!("options.dynamic_transport", "Dynamic Transport", "options.dynamic_transport"),
+        option!(unused "options.dynamic_transport", "Dynamic Transport", "options.dynamic_transport"),
         option!(
-            "options.marker_target_follows_selection",
+            unused "options.marker_target_follows_selection",
             "Marker Target Follows First Selected Track",
             "options.marker_target_follows_first_selected_track"
         ),
         option!("options.midi_thru", "MIDI Thru", "options.midi_thru"),
-        option!("options.auto_spot_clips", "Auto-Spot Clips", "options.auto_spot_clips"),
+        option!(unused "options.auto_spot_clips", "Auto-Spot Clips", "options.auto_spot_clips"),
         option!("options.keyboard_lock", "Edit/Tool Mode Keyboard Lock", "options.edit_tool_mode_keyboard_lock"),
-        option!("options.calibration_mode", "Calibration Mode", "options.calibration_mode"),
-        option!("options.midi_live_mode", "MIDI Live Mode", "options.midi_live_mode"),
+        option!(unused "options.calibration_mode", "Calibration Mode", "options.calibration_mode"),
+        option!(unused "options.midi_live_mode", "MIDI Live Mode", "options.midi_live_mode"),
         option!("options.low_latency_monitoring", "Low Latency Monitoring", "options.low_latency_monitoring"),
         // Off by default: arming a track does not feed its input to the outputs (#42). The flag is
         // `soundcraft_mix::MONITOR_ARMED_INPUT`.
@@ -658,6 +662,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     if picked.is_empty() {
         return Err(bad(id, "nothing to import"));
     }
+    // Each track with its folder and its VCA Master, by the donor's ids.
+    let links: Vec<(TrackId, Option<TrackId>, Option<u64>)> = picked.iter().map(|t| (t.id, t.folder, t.mixer.vca)).collect();
     let mut needed: Vec<SourceId> =
         picked.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.source()))).collect();
     // What a plugin plays (a Sampler's sample, an IR Reverb's impulse response) is session audio too.
@@ -738,6 +744,14 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         let pos = s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len());
         out.push(tr.id);
         s.tracks.insert(pos, tr);
+    }
+    // A track stays in its folder and on its VCA Master where these came along.
+    let here: std::collections::BTreeMap<u64, TrackId> = links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)).collect();
+    for ((_, folder, vca), id) in links.iter().zip(&out) {
+        if let Some(tr) = s.track_mut(*id) {
+            tr.folder = folder.and_then(|f| here.get(&f.0).copied());
+            tr.mixer.vca = vca.and_then(|v| here.get(&v)).map(|v| v.0);
+        }
     }
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
@@ -1148,5 +1162,46 @@ mod tests {
         assert_eq!(src.name, "hit");
         assert!(e.session().pool.get(sample).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `tracks` of `donor`, imported into a session that has a track already.
+    fn import_from(donor: &mut Engine, name: &str, tracks: &[&str]) -> Engine {
+        let dir = std::env::temp_dir().join(format!("sc-import-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Vox"})).unwrap();
+        e.execute("file.import_session_data", &json!({"path": path, "tracks": tracks})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        e
+    }
+
+    #[test]
+    fn import_session_data_keeps_tracks_in_the_folders_that_come_along() {
+        let mut donor = Engine::default();
+        for name in ["Kick", "Snare", "Bass"] {
+            donor.execute("track.new", &json!({"name": name})).unwrap();
+        }
+        donor.execute("track.move_to_new_folder", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+        donor.execute("track.move_to_new_folder", &json!({"tracks": ["Drums", "Bass"], "name": "Rhythm"})).unwrap();
+        let e = import_from(&mut donor, "folders", &["Bass", "Kick", "Snare", "Drums"]);
+        let s = e.session();
+        let tracks: Vec<_> = s.tracks.iter().map(|t| (t.name.as_str(), t.folder.map(|f| s.track(f).unwrap().name.as_str()))).collect();
+        assert_eq!(tracks, [("Vox", None), ("Bass", None), ("Drums", None), ("Kick", Some("Drums")), ("Snare", Some("Drums"))]);
+    }
+
+    #[test]
+    fn import_session_data_keeps_tracks_on_the_vca_masters_that_come_along() {
+        let mut donor = Engine::default();
+        for (name, kind) in [("Kick", "audio"), ("Bass", "audio"), ("Drums", "vca"), ("Low", "vca")] {
+            donor.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+        }
+        donor.execute("track.vca", &json!({"tracks": ["Kick"], "vca": "Drums"})).unwrap();
+        donor.execute("track.vca", &json!({"tracks": ["Bass"], "vca": "Low"})).unwrap();
+        let e = import_from(&mut donor, "vcas", &["Kick", "Bass", "Drums"]);
+        let track = |name| e.session().track_by_name(name).unwrap();
+        assert_eq!(track("Kick").mixer.vca, Some(track("Drums").id.0));
+        assert_eq!(track("Bass").mixer.vca, None);
     }
 }
