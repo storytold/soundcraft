@@ -30,6 +30,8 @@ struct Registry {
     /// number of distinct installed plugins).
     /// Each is kept with the file it was learned from: it describes that copy only.
     infos: HashMap<String, (Vst3Descriptor, &'static PluginInfo)>,
+    /// Ids in `infos` whose plugin makes stereo from mono.
+    mono_to_stereo: HashSet<String>,
     /// Ids in `infos` built off the main thread with choice parameters: the controller's text is
     /// main-thread only, so their labels are step numbers. The next lookup on the main thread
     /// builds the info again and replaces it.
@@ -998,6 +1000,11 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
                         r.provisional.remove(id);
                     }
                     r.infos.insert(id.to_string(), (desc.clone(), i));
+                    if inst.mono_to_stereo() {
+                        r.mono_to_stereo.insert(id.to_string());
+                    } else {
+                        r.mono_to_stereo.remove(id);
+                    }
                     i
                 }
             };
@@ -1062,6 +1069,10 @@ fn keep_provisional_on_failure(
         }
         (Err(_), None) => None,
     }
+}
+
+pub fn mono_to_stereo(id: &str) -> bool {
+    plugin_info(id).is_some() && lock().mono_to_stereo.contains(id)
 }
 
 #[cfg(test)]
