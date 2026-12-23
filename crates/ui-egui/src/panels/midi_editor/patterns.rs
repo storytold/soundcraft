@@ -158,10 +158,12 @@ pub(super) fn menu(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> 
         node.set_expanded(open);
         node.set_description(keys.as_str());
     });
-    if was_open && !open && (picked.is_some() || ui.input(|i| i.key_pressed(Key::Escape))) {
+    // After a choice with the mouse the keyboard goes back to the session, as with the header's other menus.
+    let by_keyboard = picked.as_ref().is_some_and(|(_, pointer)| !pointer);
+    if was_open && !open && (by_keyboard || ui.input(|i| i.key_pressed(Key::Escape))) {
         resp.request_focus();
     }
-    if let Some(picked) = picked {
+    if let Some((picked, _)) = picked {
         pick(app, now, picked);
     }
     next
@@ -183,8 +185,9 @@ fn paint_button(ui: &Ui, r: Rect, now: &Pattern, lit: bool, focused: bool) {
     }
 }
 
-/// The open menu: every pattern on the track, then the actions.
-fn rows(app: &mut SoundApp, ui: &mut Ui, shown: &Shown) -> Option<Pick> {
+/// The open menu: every pattern on the track, then the actions. Returns what was picked, and whether
+/// the pointer did it rather than the keyboard or a screen reader.
+fn rows(app: &mut SoundApp, ui: &mut Ui, shown: &Shown) -> Option<(Pick, bool)> {
     let mut picked = None;
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.set_width(MENU_W);
@@ -202,17 +205,23 @@ fn rows(app: &mut SoundApp, ui: &mut Ui, shown: &Shown) -> Option<Pick> {
                 resp.scroll_to_me(None);
             }
             if resp.clicked() {
-                picked = Some(Pick::Edit(p.clip));
+                picked = Some((Pick::Edit(p.clip), by_pointer(&resp)));
             }
         }
     });
     ui.separator();
     for (label, action) in [(text("New"), Pick::New), (text("Duplicate"), Pick::Duplicate), (text("Rename..."), Pick::Rename)] {
-        if row(ui, None, label, "", label).clicked() {
-            picked = Some(action);
+        let resp = row(ui, None, label, "", label);
+        if resp.clicked() {
+            picked = Some((action, by_pointer(&resp)));
         }
     }
     picked
+}
+
+/// Whether a click came from the pointer: `clicked` is also true for Enter, Space and screen readers.
+fn by_pointer(resp: &egui::Response) -> bool {
+    resp.clicked_by(egui::PointerButton::Primary)
 }
 
 /// One line of the menu. `on` is given for a pattern, a radio item with a dot when it is current.
