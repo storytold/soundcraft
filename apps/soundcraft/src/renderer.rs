@@ -91,7 +91,7 @@ impl<T> Once<T> {
     }
 
     /// Whether an attempt has created the app.
-    fn taken(&self) -> bool {
+    pub(crate) fn taken(&self) -> bool {
         self.0.borrow().is_none()
     }
 }

@@ -32,7 +32,7 @@ mod switch;
 
 use env::Env;
 use soundcraft_engine::Engine;
-use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window};
+use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window, video_window};
 
 struct App(SoundApp, Option<&'static logging::AppLogger>, Env, #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>);
 
@@ -42,6 +42,19 @@ fn set_title(ctx: &egui::Context, title: String) {
     if ctx.data(|d| d.get_temp::<String>(id)).as_deref() != Some(title.as_str()) {
         ctx.data_mut(|d| d.insert_temp(id, title.clone()));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+    }
+}
+
+/// Tells the Video window where the connected monitors are, when it wants to know: only the real window can say.
+fn hand_over_monitors(app: &mut SoundApp, frame: &eframe::Frame) {
+    if video_window::wants_monitors(app)
+        && let Some(window) = frame.winit_window()
+    {
+        let monitors = window.available_monitors().map(|m| {
+            let (at, size) = (m.position(), m.size());
+            video_window::monitor([at.x as f32, at.y as f32], [size.width as f32, size.height as f32], m.scale_factor() as f32)
+        });
+        video_window::set_monitors(app, monitors.collect());
     }
 }
 
@@ -68,7 +81,7 @@ impl App {
 impl eframe::App for App {
     /// Per-frame app logic: report audio-thread logs, run the shared app logic with the macOS menu driven around it,
     /// then handle dropped paths, quit/close requests, window geometry, recent-list persistence and the window title.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // What the realtime audio thread logged is written here, off that thread.
         if let Some(logger) = self.1 {
             logger.report_audio_thread();
@@ -77,6 +90,7 @@ impl eframe::App for App {
         if let Some(menu) = &mut self.3 {
             menu.process(&mut self.0);
         }
+        hand_over_monitors(&mut self.0, frame);
         self.0.guarded(|app| app.logic(ctx));
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.3 {
@@ -474,9 +488,6 @@ fn main() -> eframe::Result {
         if let Some(icon) = app_icon() {
             options.viewport = options.viewport.with_icon(icon);
         }
-        // Before eframe creates the wgpu instance: default Windows to DirectX 12 with FXC (see graphics.rs).
-        #[cfg(target_os = "windows")]
-        graphics::configure(&mut options, eframe::wgpu::Backends::from_env(), eframe::wgpu::Dx12Compiler::from_env());
         #[cfg(all(unix, not(target_os = "macos")))]
         if forced_x11 {
             options.event_loop_builder = Some(Box::new(|b| {
@@ -487,6 +498,11 @@ fn main() -> eframe::Result {
         options
     };
     let renderer_choice = env.renderer;
+    // Set when OpenGL could not start and DirectX 12 draws on Windows' software renderer instead.
+    #[cfg(target_os = "windows")]
+    let software_notice = std::rc::Rc::new(std::cell::Cell::new(false));
+    #[cfg(target_os = "windows")]
+    let software_notice_in_app = std::rc::Rc::clone(&software_notice);
     // Nightly session health: an owned lease plus a record removed only by a clean exit, so the
     // next start can say when the previous one did not finish. Stable and a secondary window keep
     // their existing behaviour and touch nothing. No document names or paths are collected.
@@ -561,6 +577,14 @@ fn main() -> eframe::Result {
         for f in &files {
             dialogs::open_path(&mut app, f);
         }
+        #[cfg(target_os = "windows")]
+        if software_notice_in_app.get() {
+            let _language = soundcraft_ui_egui::localization::enter(app.ui.language);
+            let notice = soundcraft_ui_egui::localization::text(
+                "Windows is drawing SoundCraft on the CPU, which is slow and keeps the processor busy. Updating the graphics driver should fix this.",
+            );
+            app.ui.status = if app.ui.status.is_empty() { notice.to_owned() } else { format!("{} {notice}", app.ui.status) };
+        }
         // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
         #[cfg(target_os = "macos")]
         let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx) {
@@ -587,15 +611,41 @@ fn main() -> eframe::Result {
         cfg!(target_os = "macos"),
         create,
         |renderer, once| {
-            eframe::run_native(
-                os_window::name_for(os_window::identity()),
-                options(renderer),
-                Box::new(move |cc| {
-                    let create = once.take().ok_or("the SoundCraft window was already created")?;
-                    log_renderer(renderer, cc);
-                    create(cc)
-                }),
-            )
+            let open_window = |options| {
+                let once = once.clone();
+                eframe::run_native(
+                    os_window::name_for(os_window::identity()),
+                    options,
+                    Box::new(move |cc| {
+                        let create = once.take().ok_or("the SoundCraft window was already created")?;
+                        log_renderer(renderer, cc);
+                        create(cc)
+                    }),
+                )
+            };
+            #[cfg(not(target_os = "windows"))]
+            let result = open_window(options(renderer));
+            // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
+            // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).
+            #[cfg(target_os = "windows")]
+            let result = {
+                let mut first = options(renderer);
+                let backend = graphics::prepare(&mut first);
+                match open_window(first) {
+                    // OpenGL failed before SoundCraft was created (for example, when only Windows' own
+                    // OpenGL 1.1 is there): open the window again on DirectX 12, which then draws on
+                    // Windows' software renderer, and say so once.
+                    Err(eframe::Error::Wgpu(error)) if backend == graphics::Renderer::Gl && !once.taken() => {
+                        log::warn!("Windows graphics: OpenGL could not start ({error}); falling back to DirectX 12 on the software renderer");
+                        software_notice.set(true);
+                        let mut second = options(renderer);
+                        graphics::configure(&mut second, &graphics::Renderer::Dx12, eframe::wgpu::Dx12Compiler::from_env());
+                        open_window(second)
+                    }
+                    result => result,
+                }
+            };
+            result
         },
         |e| matches!(e, eframe::Error::Wgpu(_)),
     );
