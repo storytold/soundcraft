@@ -1568,7 +1568,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             (before, same_dir && !before.unsaved)
         } else {
             let path = Path::new(&src.path);
-            (src, same_dir || path.is_relative() || path.parent().is_some_and(|d| same_path(d, &audio_dir)))
+            (src, path.is_relative() || path.parent().is_some_and(|d| same_path(d, &audio_dir)))
         };
         if let Some(name) = file_name(src).filter(|_| here) {
             names.entry(name).or_default().push(i);

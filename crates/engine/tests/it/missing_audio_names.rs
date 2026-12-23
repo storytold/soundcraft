@@ -99,11 +99,17 @@ fn undo_after_files_were_written_again_keeps_each_sources_audio() {
 /// Saved into another folder, a missing file is still looked for in the old one: its name is free here.
 #[test]
 fn a_missing_file_keeps_no_name_in_another_folder() {
-    let dir = Folder::new("missing-name-elsewhere");
-    let mut e = with_a_missing_file(&dir.0.join("Old/Song.scraft"), "Vox");
-    add(&mut e, "Vox", -0.25);
-    save(&mut e, &dir.0.join("New/Song.scraft"));
-    assert!(dir.0.join("New/Audio Files/Vox.wav").is_file());
+    for saved_there_before in [false, true] {
+        let dir = Folder::new("missing-name-elsewhere");
+        let mut e = with_a_missing_file(&dir.0.join("Old/Song.scraft"), "Vox");
+        let new = dir.0.join("New/Song.scraft");
+        if saved_there_before {
+            save(&mut e, &new);
+        }
+        add(&mut e, "Vox", -0.25);
+        save(&mut e, &new);
+        assert!(dir.0.join("New/Audio Files/Vox.wav").is_file(), "saved there before: {saved_there_before}");
+    }
 }
 
 /// The last name there is can still be used: no source has it yet while the save looks for one.
