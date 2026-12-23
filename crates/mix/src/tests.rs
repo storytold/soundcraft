@@ -22,6 +22,30 @@ fn synth_session(level_db: f32) -> Session {
     s
 }
 
+/// A mono instrument renders in stereo and has one panner: in the middle it sounds as a stereo instrument track does, and
+/// towards a side it moves there with both channels.
+#[test]
+fn the_pan_of_a_mono_instrument_track_places_its_sound() {
+    let mut stereo = synth_session(-6.0);
+    // (the synth's channels are alike, the panned ones are not)
+    stereo.tracks[0].mixer.inserts[0] = Some(Insert::new("auto_pan"));
+    let range = Range::new(0, 24_000);
+    let level = |c: &[f32]| c.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let panned = |pan: f32| {
+        let mut s = stereo.clone();
+        s.tracks[0].format = ChannelFormat::Mono;
+        s.tracks[0].mixer.pan = vec![pan];
+        render_range(&s, range, 480)
+    };
+    let middle = render_range(&stereo, range, 480);
+    assert_ne!(middle[0], middle[1]);
+    assert_eq!(panned(0.0), middle);
+    for (pan, side, other) in [(-1.0, 0, 1), (1.0, 1, 0)] {
+        let out = panned(pan);
+        assert!(level(&out[side]) > level(&middle[side]) && level(&out[other]) == 0.0, "all on one side at {pan}");
+    }
+}
+
 #[test]
 fn delay_line_change_keeps_buffers_and_history() {
     // #889: a latency change must not reallocate or zero the delay line in the callback.
@@ -429,6 +453,20 @@ fn soloing_an_empty_vca_mutes_nothing() {
     s.track_mut(vca).unwrap().mixer.solo = true;
     assert_eq!(render_range(&s, Range::new(0, 4800), 512), all);
     assert_eq!(shaded(&s), [false, false], "track, VCA");
+}
+
+#[test]
+fn an_inactive_vca_leaves_its_members_alone() {
+    let (mut s, member) = session_with_dc(0.5, 4800);
+    let alone = render_range(&s, Range::new(0, 4800), 512);
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, Some("VCA"));
+    s.track_mut(member).unwrap().mixer.vca = Some(vca.0);
+    s.track_mut(vca).unwrap().inactive = true;
+    for (db, mute) in [(-12.0, false), (0.0, true)] {
+        let vca = s.track_mut(vca).unwrap();
+        (vca.mixer.volume_db, vca.mixer.mute) = (db, mute);
+        assert_eq!(render_range(&s, Range::new(0, 4800), 512), alone, "the VCA at {db} dB, muted: {mute}");
+    }
 }
 
 /// A member of a VCA that is not soloed itself, reaching an aux through its output or through a send, next to a
@@ -1571,6 +1609,76 @@ fn reset_clears_clip_effect_history() {
         let mut expect = vec![vec![0.0f32; 512]; 2];
         fresh.render(&s, 4096, 512, &mut expect);
         assert_eq!(out, expect, "{param}: clip effect state survived the reset");
+    }
+}
+
+/// A clip-effect parameter that leaves the session (Undo of its first change) goes back to its
+/// default in the running plugin, though another parameter of the same module is still set.
+#[test]
+fn a_clip_effect_parameter_that_leaves_the_session_returns_to_its_default() {
+    for (kept, removed) in [(("eq.input_gain", -3.0), ("eq.output_gain", 12.0)), (("comp.ratio", 8.0), ("comp.makeup", 12.0))] {
+        let (mut s, t) = session_with_dc(0.1, 9600);
+        s.edit.click = false;
+        let cid = s.track(t).unwrap().clips()[0].id.0;
+        s.edit.values.insert(format!("clip_fx.{cid}.{}", kept.0), kept.1);
+        s.edit.values.insert(format!("clip_fx.{cid}.{}", removed.0), removed.1);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        for b in 0..4 {
+            eng.render(&s, b * 512, 512, &mut out);
+        }
+        s.edit.values.remove(&format!("clip_fx.{cid}.{}", removed.0));
+        let mut fresh = MixEngine::new(48_000.0, 512);
+        let mut expect = vec![vec![0.0f32; 512]; 2];
+        fresh.render(&s, 2048, 512, &mut expect);
+        assert!(expect[0][511] > 0.01 && out[0][511] > 1.5 * expect[0][511], "{}: the parameter should be heard", removed.0);
+        eng.render(&s, 2048, 512, &mut out);
+        // Only the values may differ from here on, not the filter history or the smoothing.
+        eng.reset();
+        fresh.reset();
+        eng.render(&s, 4096, 512, &mut out);
+        fresh.render(&s, 4096, 512, &mut expect);
+        assert_eq!(out, expect, "{} kept its old value", removed.0);
+    }
+}
+
+/// Clip effects that were all removed during playback start again like new ones when a parameter
+/// comes back: neither the old values nor the audio they held is heard. The clip need not play
+/// while they are gone.
+#[test]
+fn clip_effects_that_were_all_removed_start_again_like_new_ones() {
+    let cases: [(&str, i64, fn(&mut soundcraft_model::Track, bool)); 4] = [
+        ("the clip played", 2560, |_, _| {}),
+        ("the playhead was past the clip", 9600, |_, _| {}),
+        ("the track heard its input", 2560, |t, on| t.mixer.input_monitor = on),
+        ("the track was inactive", 2560, |t, on| t.inactive = on),
+    ];
+    for (meanwhile, gone_at, switch) in cases {
+        let (mut s, t) = session_with_dc(0.1, 9600);
+        s.edit.click = false;
+        let cid = s.track(t).unwrap().clips()[0].id.0;
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.render(&s, 0, 512, &mut out);
+        let plain = out[0][511];
+        s.edit.values.insert(format!("clip_fx.{cid}.comp.lookahead"), 5.0);
+        s.edit.values.insert(format!("clip_fx.{cid}.comp.makeup"), 12.0);
+        for b in 1..5 {
+            eng.render(&s, b * 512, 512, &mut out);
+        }
+        assert!(out[0][511] > 1.5 * plain, "the effects should be heard");
+        s.edit.values.retain(|k, _| !k.starts_with("clip_fx."));
+        eng.input = vec![vec![0.0; 512]];
+        switch(s.track_mut(t).unwrap(), true);
+        eng.render(&s, gone_at, 512, &mut out);
+        switch(s.track_mut(t).unwrap(), false);
+        s.edit.values.insert(format!("clip_fx.{cid}.comp.lookahead"), 5.0);
+        eng.render(&s, 3072, 512, &mut out);
+        let mut fresh = MixEngine::new(48_000.0, 512);
+        let mut expect = vec![vec![0.0f32; 512]; 2];
+        fresh.render(&s, 3072, 512, &mut expect);
+        assert!(expect[0][511] > 0.01, "the clip should sound");
+        assert_eq!(out, expect, "the effects removed while {meanwhile} came back");
     }
 }
 

@@ -60,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             extract_midi
         ),
-        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
+        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?, replace?: false} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
         cmd!(
             "track.load_preset",
             "Load Track Preset",
@@ -278,6 +278,7 @@ fn extract_midi(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad("track.save_preset", "`path` required"))?.to_string();
+    super::file::refuse_replacing(e, "track.save_preset", std::path::Path::new(&path), p)?;
     let t = tracks_required(e, "track.save_preset", p)?;
     let first = *t.first().ok_or_else(|| bad("track.save_preset", "no track"))?;
     let tr = e.session().track(first).ok_or_else(|| bad("track.save_preset", "no track"))?;
@@ -748,15 +749,21 @@ pub(super) fn clear_trim(e: &mut Engine, p: &Value) -> Result<Value> {
 fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.coalesce_vca";
     let picked = tracks_param(e, id, p)?;
-    let s = e.session_mut();
-    let vcas: Vec<TrackId> = if picked.is_empty() {
-        s.tracks.iter().filter(|t| t.kind == TrackKind::Vca).map(|t| t.id).collect()
-    } else {
-        picked.into_iter().filter(|t| s.track(*t).is_some_and(|x| x.kind == TrackKind::Vca)).collect()
+    // An inactive one leaves its members' level alone, so there is nothing to fold into it.
+    let acts = |t: &Track| t.kind == TrackKind::Vca && !t.inactive;
+    // Chosen before the document is opened for writing: a refusal then leaves an ongoing gesture alone.
+    let vcas: Vec<TrackId> = {
+        let s = e.session();
+        if picked.is_empty() {
+            s.tracks.iter().filter(|t| acts(t)).map(|t| t.id).collect()
+        } else {
+            picked.into_iter().filter(|t| s.track(*t).is_some_and(acts)).collect()
+        }
     };
     if vcas.is_empty() {
-        return Err(bad(id, "select a VCA master"));
+        return Err(bad(id, "select an active VCA master"));
     }
+    let s = e.session_mut();
     let mut out = Vec::new();
     for v in vcas {
         let Some(vca) = s.track(v).cloned() else { continue };
@@ -1183,6 +1190,23 @@ mod tests {
     }
 
     #[test]
+    fn coalescing_an_inactive_vca_is_refused() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        e.execute("track.new", &json!({"kind": "vca"})).unwrap();
+        let ids: Vec<TrackId> = e.session().tracks.iter().map(|t| t.id).collect();
+        e.execute("track.vca", &json!({"tracks": [ids[0].0], "vca": ids[1].0})).unwrap();
+        e.execute("mix.volume", &json!({"tracks": [ids[1].0], "db": -6.0})).unwrap();
+        e.execute("track.make_inactive", &json!({"tracks": [ids[1].0], "inactive": true})).unwrap();
+        for tracks in [json!([ids[1].0]), json!([])] {
+            let err = e.execute("track.coalesce_vca", &json!({"tracks": tracks})).unwrap_err().to_string();
+            assert!(err.contains("select an active VCA master"), "{err}");
+        }
+        let levels: Vec<f32> = e.session().tracks.iter().map(|t| t.mixer.volume_db).collect();
+        assert_eq!(levels, [0.0, -6.0]);
+    }
+
+    #[test]
     fn clear_trim_automation_removes_only_trim() {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"count": 2})).unwrap();
@@ -1223,5 +1247,41 @@ mod tests {
         e.execute("track.playlist_select", &json!({"index": 0})).unwrap();
         e.execute("track.designate_target_playlist", &json!({"index": null})).unwrap();
         assert_eq!(target_playlist(e.session(), kick), Some(0));
+    }
+
+    #[test]
+    fn toggle_recent_playlist_goes_back_however_the_shown_playlist_was_chosen() {
+        let shown = |e: &Engine| e.session().track_by_name("Kick").unwrap().active_playlist;
+        for (id, params) in [
+            ("track.playlist_select", json!({"index": 0})),
+            ("track.playlist_new", json!({})),
+            ("track.playlist_duplicate", json!({})),
+            ("edit.copy_to_new_playlist", json!({"start": 0, "end": 48_000})),
+        ] {
+            let mut e = crate::demo::demo_engine();
+            e.execute("edit.select", &json!({"tracks": ["Kick"]})).unwrap();
+            for _ in 0..2 {
+                e.execute("track.playlist_new", &json!({})).unwrap();
+            }
+            let before = shown(&e);
+            e.execute(id, &params).unwrap();
+            let chosen = shown(&e);
+            assert_ne!(chosen, before, "{id}");
+            for want in [before, chosen] {
+                e.execute("track.toggle_recent_playlist", &json!({})).unwrap();
+                assert_eq!(shown(&e), want, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_at_another_playlist_leaves_nothing_to_save() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.playlist_new", &json!({"tracks": ["Kick"]})).unwrap();
+        e.mark_clean();
+        for (index, changed) in [(0, true), (1, false)] {
+            e.execute("track.playlist_select", &json!({"tracks": ["Kick"], "index": index})).unwrap();
+            assert_eq!(e.is_dirty(), changed, "playlist {index}");
+        }
     }
 }
