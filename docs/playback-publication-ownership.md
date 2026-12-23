@@ -10,9 +10,9 @@ fixed-size return queue during a burst and keeps sample-rate replacement
 storage off the callback's destruction path.
 
 Adjacent plain document edits may replace the latest still-pending snapshot.
-Plugin and sample-rate changes, and transport commands, preserve ordered
-publication boundaries. The callback retries a contended slot before taking
-another command. Ordered boundaries still use the existing command queue;
+Plugin, sample-rate, and speaker-layout changes, and transport commands, preserve ordered
+publication boundaries. Unread PCM is retired when the layout changes even at equal channel counts. The callback retries a contended slot before taking
+another command and leaves new note auditions queued until their publication arrives. The final document is synchronized once per drain, after confirming an ended MIDI pass; solo-band auditions travel with their document. Ordered boundaries still use the existing command queue;
 this is not a universal bound on outstanding commands or a guarantee that
 all structural edits are allocation-free. The control thread retains the
 shadow and editor identity when admission fails. An absent output keeps

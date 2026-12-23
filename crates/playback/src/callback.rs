@@ -1,7 +1,7 @@
 use super::{
-    Arc, AtomicBool, AtomicU32, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, Ordering, OutputTrouble, Plugin,
-    PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared, StateGenerations, TrackId,
-    devices, itu_stereo_fold, line, main_channels, midi, record,
+    Arc, AtomicBool, AtomicU32, Auditions, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, Ordering, OutputTrouble,
+    Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared, StateGenerations,
+    TrackId, devices, itu_stereo_fold, line, main_channels, midi, record,
 };
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
@@ -144,26 +144,36 @@ pub(crate) struct Publication {
     session: Option<Arc<Session>>,
     instances: Vec<PreparedInstance>,
     failed: Vec<(TrackId, usize)>,
+    auditions: Option<Auditions>,
     gone: Vec<TrackId>,
     old_session: Option<Arc<Session>>,
     old_mix: Option<MixEngine>,
     old_pending: Option<Vec<Vec<f32>>>,
     old_line: Option<line::Line>,
     retired: Vec<Box<dyn Plugin>>,
+    synced_retired: Vec<Box<dyn Plugin>>,
 }
 
 impl Publication {
-    fn new(session: Arc<Session>, instances: Vec<PreparedInstance>, failed: Vec<(TrackId, usize)>, gone: Vec<TrackId>) -> Self {
+    fn new(
+        session: Arc<Session>,
+        instances: Vec<PreparedInstance>,
+        failed: Vec<(TrackId, usize)>,
+        gone: Vec<TrackId>,
+        auditions: Option<Auditions>,
+    ) -> Self {
         Self {
             session: Some(session),
             instances,
             failed,
+            auditions,
             gone,
             old_session: None,
             old_mix: None,
             old_pending: None,
             old_line: None,
             retired: Vec::new(),
+            synced_retired: Vec::new(),
         }
     }
 }
@@ -272,6 +282,12 @@ pub(crate) struct AudioState {
     old_sessions: Option<SyncSender<Arc<Session>>>,
     /// A contended publication stays here, before later commands in the same FIFO.
     pending_publication: Option<Arc<PublicationSlot>>,
+    /// The last installed publication also returns retirements from the one final sync.
+    sync_publication: Option<Arc<PublicationSlot>>,
+    /// A loss reported before a publication stalled audition-queue reading.
+    deferred_audition_loss: bool,
+    #[cfg(test)]
+    pub(crate) before_publication_sync: Option<Box<dyn FnMut() + Send>>,
     /// Counts the Play, Stop and Locate commands taken, for the app (see [`super::asked`]).
     taken: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Meters of blocks rendered while the UI held the shared snapshot (`try_lock` failed), so
@@ -311,6 +327,10 @@ impl AudioState {
             #[cfg(test)]
             old_sessions: None,
             pending_publication: None,
+            sync_publication: None,
+            deferred_audition_loss: false,
+            #[cfg(test)]
+            before_publication_sync: None,
             taken: None,
             fold: fold_gains(&session),
             rx,
@@ -436,10 +456,11 @@ impl AudioState {
                 }
                 Cmd::Punch(p) => self.punch = p,
                 #[cfg(test)]
-                Cmd::Session(s, instances) => {
+                Cmd::Session(s, instances, auditions) => {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
+                        self.mix.set_auditions(old.auditions());
                         // The auditions taken for the next block go with it (both hold
                         // `AUDITIONS`: nothing is allocated).
                         self.mix.audition.append(&mut old.audition);
@@ -461,6 +482,9 @@ impl AudioState {
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
                     }
+                    if let Some(a) = auditions {
+                        self.mix.set_auditions(a);
+                    }
                 }
                 #[cfg(test)]
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
@@ -477,6 +501,7 @@ impl AudioState {
                     self.drop_waiting();
                     self.mix.reset();
                 }
+                Cmd::Auditions(a) => self.mix.set_auditions(a),
                 Cmd::Stop => {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
@@ -528,6 +553,7 @@ impl AudioState {
         };
         self.install_publication(&mut publication);
         drop(publication);
+        self.sync_publication = Some(slot);
         self.pending_publication = None;
         true
     }
@@ -535,12 +561,14 @@ impl AudioState {
     fn install_publication(&mut self, publication: &mut Publication) {
         let Some(session) = publication.session.take() else { return };
         let rate_changed = (session.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5;
+        let layout_changed = session.main_format() != self.session.main_format();
         // Put displaced resources in the control-owned slot *before* any plugin call.
         // If a plugin panics during sync, unwinding leaves these resources with the slot.
         publication.old_session = Some(std::mem::replace(&mut self.session, session));
         if rate_changed {
             publication.old_mix = Some(std::mem::replace(&mut self.mix, new_engine(self.session.sample_rate.as_f64() as f32)));
             if let Some(old) = &mut publication.old_mix {
+                self.mix.set_auditions(old.auditions());
                 self.mix.audition.append(&mut old.audition);
                 self.mix.audition_lost = old.audition_lost;
             }
@@ -550,17 +578,38 @@ impl AudioState {
         self.mix.adopt_from(&mut publication.instances);
         self.mix.unload_from(&publication.failed);
         let nch = main_channels(&self.session);
-        if self.pending.len() != nch {
+        if self.pending.len() != nch || layout_changed {
             publication.old_pending = Some(std::mem::replace(&mut self.pending, vec![vec![0.0; BLOCK]; nch]));
             publication.old_line = Some(std::mem::replace(&mut self.line, line::Line::new(nch)));
             self.drop_waiting();
         }
         self.fold = fold_gains(&self.session);
-        self.mix.ensure_synced(&self.session);
+        if let Some(a) = publication.auditions.take() {
+            self.mix.set_auditions(a);
+        }
         publication.retired = self.mix.take_retired();
         self.unsent.forget(&publication.gone);
         self.forget_shared.extend_from_slice(&publication.gone);
         self.forget_meters();
+    }
+
+    /// As on main, only synchronize the final installed document. Confirm a MIDI
+    /// take before doing that structural work, and return its retired resources
+    /// in the last publication rather than in a second queue.
+    fn finish_publication_sync(&mut self) {
+        let Some(slot) = self.sync_publication.clone() else { return };
+        #[cfg(test)]
+        if let Some(hook) = &mut self.before_publication_sync {
+            hook();
+        }
+        self.mix.ensure_synced(&self.session);
+        // The UI can briefly hold this slot while discovering it was consumed.
+        // Leave retirement storage with the mix and keep the slot owned until next time.
+        if let Ok(mut publication) = slot.try_lock() {
+            publication.synced_retired = self.mix.take_retired();
+            drop(publication);
+            self.sync_publication = None;
+        }
     }
 
     #[cfg(test)]
@@ -819,11 +868,7 @@ impl AudioState {
     /// Hand the engine the auditions queued since the last callback, for the next block it
     /// renders. What does not fit counts as dropped: every auditioned note is released after
     /// the ones it gets.
-    fn take_auditions(&mut self) {
-        // The loss first, then where the queue ends: what was accepted before a loss is all
-        // taken in this block, and the release that recovers from it comes after.
-        let lost = self.shared.audition.take_lost();
-        let end = self.shared.audition.end();
+    fn take_auditions(&mut self, end: usize, lost: bool) {
         loop {
             let at = self.shared.audition.next();
             let Some(a) = self.shared.audition.pop_before(end) else { break };
@@ -1063,10 +1108,17 @@ impl AudioState {
         if let Some(hook) = &mut self.before_commands {
             hook();
         }
-        // The auditions before the commands: a session the UI sent before an audition is then
-        // among the commands, so the audition plays on the session that has its track.
-        self.take_auditions();
+        // Snapshot the auditions BEFORE commands: a publication sent before one
+        // is then among the commands. Only take those events after all earlier
+        // publications have installed, otherwise a new instrument would lose its note.
+        // Loss is read before the end and retained while a publication waits.
+        self.deferred_audition_loss |= self.shared.audition.take_lost();
+        let audition_end = self.shared.audition.end();
         self.drain();
+        if self.pending_publication.is_none() {
+            let lost = std::mem::take(&mut self.deferred_audition_loss);
+            self.take_auditions(audition_end, lost);
+        }
         if let Some(ended) = self.midi_ended.take() {
             // A command ended the pass. What arrived after the queue was read above and before
             // that command belongs to the pass too: take it in as well, with the pass as it was,
@@ -1093,6 +1145,7 @@ impl AudioState {
             drop(quiet);
         }
         self.midi_started = false;
+        self.finish_publication_sync();
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);
@@ -1655,7 +1708,7 @@ impl Side {
         self.collect_garbage();
     }
 
-    pub(crate) fn publish_session(&mut self, tx: &Sender<Cmd>, session: Arc<Session>, gens: &StateGenerations) -> bool {
+    pub(crate) fn publish_session(&mut self, tx: &Sender<Cmd>, session: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {
         self.collect_garbage();
         let mut plan = self.plan(&session, gens);
         let tracks = session.tracks.iter().map(|t| t.id).collect();
@@ -1669,6 +1722,9 @@ impl Side {
             && pending.session.as_ref().is_some_and(|s| s.main_format() == session.main_format())
         {
             let old = pending.session.replace(Arc::clone(&session));
+            if auditions.is_some() {
+                pending.auditions = auditions;
+            }
             for id in gone {
                 if !pending.gone.contains(&id) {
                     pending.gone.push(id);
@@ -1680,7 +1736,8 @@ impl Side {
             return true;
         }
         // If the previous slot had already been consumed, it cannot be replaced.
-        let slot = Arc::new(Mutex::new(Publication::new(session, std::mem::take(&mut plan.instances), std::mem::take(&mut plan.failed), gone)));
+        let slot =
+            Arc::new(Mutex::new(Publication::new(session, std::mem::take(&mut plan.instances), std::mem::take(&mut plan.failed), gone, auditions)));
         if tx.send(Cmd::Publish(Arc::clone(&slot))).is_err() {
             drop(plan);
             drop(slot);
@@ -1704,7 +1761,7 @@ impl Side {
         self.publications
             .iter()
             .filter_map(|s| s.try_lock().ok())
-            .fold((0, 0), |(engines, plugins), p| (engines + usize::from(p.old_mix.is_some()), plugins + p.retired.len()))
+            .fold((0, 0), |(engines, plugins), p| (engines + usize::from(p.old_mix.is_some()), plugins + p.retired.len() + p.synced_retired.len()))
     }
 
     /// The tests exercise the same plan and install path without a running audio peer.
