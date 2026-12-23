@@ -1,7 +1,7 @@
 //! Secondary floating windows (Window menu).
 
 use crate::SoundApp;
-use crate::theme::{Tokens, mono, rgb};
+use crate::theme::{Tokens, mono};
 use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     audio_health(app, ctx);
     automation(app, ctx);
-    color_palette(app, ctx);
+    super::color_palette::show(app, ctx);
     disk_usage(app, ctx);
     system_usage(app, ctx);
     task_manager(app, ctx);
@@ -81,7 +81,7 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui::Vec2, body: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui::Vec2, body: impl FnOnce(&mut egui::Ui)) {
     if !*open {
         return;
     }
@@ -131,31 +131,6 @@ fn automation(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_automation = open;
 }
 
-fn color_palette(app: &mut SoundApp, ctx: &egui::Context) {
-    let mut open = app.ui.show_color_palette;
-    win(ctx, &mut open, "Color Palette", vec2(300.0, 140.0), |ui| {
-        ui.label(crate::localization::text("Apply to selected tracks (Shift: selected clips)"));
-        ui.horizontal_wrapped(|ui| {
-            for (i, c) in soundcraft_model::TRACK_COLORS.iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                ui.painter().rect_filled(r, 3.0, rgb(*c));
-                if resp.clicked() {
-                    if ui.input(|x| x.modifiers.shift) {
-                        let _ = app.run("clip.color", json!({"color": c}));
-                    } else {
-                        let _ = app.run("track.color", json!({"color": i}));
-                    }
-                }
-            }
-        });
-        ui.separator();
-        ui.add(
-            egui::Slider::new(&mut app.ui.track_tint, 0.0..=1.0).show_value(false).text(crate::localization::text("Track tint in the Edit window")),
-        );
-    });
-    app.ui.show_color_palette = open;
-}
-
 fn disk_usage(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_disk_usage;
     win(ctx, &mut open, "Disk Usage", vec2(360.0, 160.0), |ui| {
@@ -173,21 +148,59 @@ fn disk_usage(app: &mut SoundApp, ctx: &egui::Context) {
 
 fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_system_usage;
-    win(ctx, &mut open, "System Usage", vec2(320.0, 140.0), |ui| {
+    win(ctx, &mut open, "System Usage", vec2(320.0, 240.0), |ui| {
+        let t = Tokens::current();
         ui.label(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
         ui.label(crate::localized_format!(
             "Audio: {}",
-            app.player.as_ref().map_or_else(
+            app.player().map_or_else(
                 || crate::localization::text("No engine").to_owned(),
                 |p| crate::localized_format!("{} @ {} Hz", p.device_name, p.device_rate)
             )
         ));
+        let load = app.player.as_ref().map(|p| p.audio_load()).unwrap_or_default();
+        if load.measured {
+            ui.label(crate::localized_format!("Audio load: {} of {:.1} ms", load_pct(load.average), load.buffer_ms));
+            let overload = load.peak > 1.0 || load.late > 0;
+            let peak = if load.peak.is_finite() { load.peak.clamp(0.0, 1.0) } else { 0.0 };
+            let mut bar = egui::ProgressBar::new(peak).text(crate::localized_format!("peak {}", load_pct(load.peak)));
+            if overload {
+                bar = bar.fill(t.meter_red);
+            }
+            ui.add(bar);
+            let late = crate::localized_format!("Late callbacks (dropouts): {} · worst {}", load.late, load_pct(load.worst));
+            ui.label(if load.late > 0 { egui::RichText::new(late).color(t.meter_red) } else { egui::RichText::new(late) });
+            if ui.small_button(crate::localization::text("Reset")).clicked() {
+                let _ = app.run("ui.audio_load", json!({"reset": true}));
+            }
+        } else {
+            let why = unmeasured_why(app.player.as_ref().map(|p| p.silent), cfg!(target_arch = "wasm32"));
+            ui.label(crate::localized_format!("Audio load: not measured ({why})", why = crate::localization::text(why)));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
         let plugins: usize = app.engine.session().tracks.iter().map(|t| t.mixer.inserts.iter().flatten().count()).sum();
         ui.label(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
         ui.label(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
         ui.label(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
     });
     app.ui.show_system_usage = open;
+}
+
+/// Why System Usage has no audio load to show. `player` is the running player's silent flag, if
+/// any. On the web the callback is never timed, so waiting for one would never end.
+fn unmeasured_why(player: Option<bool>, web: bool) -> &'static str {
+    match player {
+        None => "no playback engine running",
+        Some(true) => "no audio device",
+        Some(false) if web => "not measured in the browser",
+        Some(false) => "waiting for the first device callback",
+    }
+}
+
+/// One decimal place below 10%, so a healthy 0.4% load is not rounded to 0%.
+fn load_pct(load: f32) -> String {
+    let pct = if load.is_finite() { load * 100.0 } else { 0.0 };
+    if pct.abs() < 10.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") }
 }
 
 fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
@@ -448,6 +461,16 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
     st.sends_default = app.ui.sends_default;
+    // The palette's Hold and what it colours aren't saved with a configuration, so recalling one keeps them, as
+    // `ui.set` does.
+    st.color_palette_hold = app.ui.color_palette_hold;
+    st.color_palette_held = app.ui.color_palette_held;
+    st.color_palette_target = app.ui.color_palette_target;
+    st.color_palette_item = app.ui.color_palette_item;
+    #[cfg(any(unix, windows))]
+    {
+        st.media_catalog = app.ui.media_catalog.clone();
+    }
     st.show_configurations = true;
     crate::docking::cancel_replaced_state(app, &st);
     app.engine.set_history_limit(st.undo_levels);
@@ -556,12 +579,13 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     {
         debug.entry(from.to_string()).or_default().1 = Some(format!("{} (message {count} of all devices)", midi_event_text(&e)));
     }
-    let mut toggle = None;
+    // A drag across the switches can change several in one frame: apply each of them.
+    let mut toggles = Vec::new();
     egui::Grid::new("pe-midi").num_columns(3).show(ui, |ui| {
         for p in &ports {
             let mut on = p.enabled;
             if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text("Play and record from this device").changed() {
-                toggle = Some((p.name.clone(), on));
+                toggles.push((p.name.clone(), on));
             }
             match (p.enabled, p.open) {
                 (false, _) => ui.weak("off"),
@@ -575,7 +599,7 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
             ui.end_row();
         }
     });
-    if let Some((name, on)) = toggle {
+    for (name, on) in toggles {
         app.set_midi_input_enabled(&name, on);
     }
     for p in &ports {
@@ -705,13 +729,17 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         ui.separator();
         egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
             ui.label(crate::localization::text("Output"));
-            ui.label(app.player.as_ref().map_or(crate::localization::text("none").to_string(), |p| {
+            ui.label(app.player().map_or(crate::localization::text("none").to_string(), |p| {
                 if p.silent {
                     crate::localization::text("no device (silent clock)").to_string()
                 } else {
-                    let buf = p
-                        .device_buffer
-                        .map_or(crate::localization::text("default buffer").to_string(), |b| crate::localized_format!("{} samples", b));
+                    // On the device default, the size it runs at: on Core Audio not always the size
+                    // it started with, so "default" alone would not say what the device does.
+                    let buf = match (p.device_buffer, p.device_buffer_running) {
+                        (Some(b), _) => crate::localized_format!("{} samples", b),
+                        (None, Some(n)) => crate::localized_format!("Device default ({} samples)", n),
+                        (None, None) => crate::localization::text("default buffer").to_string(),
+                    };
                     crate::localized_format!("{} · {} Hz · {} ch · {}", p.device_name, p.device_rate, p.device_channels, buf)
                 }
             }));
@@ -726,11 +754,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
             }));
             ui.end_row();
+            ui.label(crate::localization::text("Latency"));
+            ui.label(latency_line(app));
+            ui.end_row();
             ui.label(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
             let note = app
-                .player
-                .as_ref()
+                .player()
                 .filter(|p| !p.silent && p.device_rate != sr)
                 .map_or(String::new(), |_| crate::localization::text(" (resampled to the device rate)").to_string());
             ui.label(crate::localized_format!("{sr} Hz{note}", sr = sr, note = note));
@@ -771,11 +801,30 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_playback_engine = open;
 }
 
+/// `ui.audio_load`: `{reset?: bool}` → the audio callback's load (`soundcraft_playback::AudioLoad`):
+/// render time over buffer duration, averaged (`average`) and at its heaviest (`peak`) over the
+/// last half second, the heaviest (`worst`) and the callbacks that ran past their buffer (`late`,
+/// dropouts) since the stream opened. `reset: true` returns the current values, then clears them.
+/// Without an audio device `measured` is false.
+pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let Some(player) = &app.player else {
+        return serde_json::to_value(soundcraft_playback::AudioLoad::default()).map_err(|e| e.to_string());
+    };
+    let load = player.audio_load();
+    if p.get("reset").and_then(serde_json::Value::as_bool) == Some(true) {
+        player.reset_audio_load();
+    }
+    serde_json::to_value(load).map_err(|e| e.to_string())
+}
+
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
 /// the choice and reopens the devices. Always returns the choice, the open device (with the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
-/// reports it runs at) and a `buffer_note` when the device does not run at the chosen buffer size.
+/// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size,
+/// and the `latency` the backend reports for the output and input (`{samples, ms}` each, the
+/// typical full-period report of the last half to one second; null when nothing was reported, the
+/// report was zero, or the stream was lost).
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut changed = false;
@@ -798,15 +847,58 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     if changed {
         app.apply_audio_config(cfg)?;
     }
-    let device = app.player.as_ref().map(|pl| {
+    let device = app.player().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
         json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
     });
-    let mut out = json!({"config": app.ui.audio, "device": device, "buffer_note": buffer_note(app).map(|n| n.english())});
+    let mut out = json!({
+        "config": app.ui.audio,
+        "device": device,
+        "buffer_note": buffer_note(app).map(|n| n.english()),
+        "latency": latency_json(app),
+    });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         out["systems"] = json!(soundcraft_playback::devices::audio_systems());
     }
     Ok(out)
+}
+
+/// The latency the backend reports for the open output and input, each as (frames at that
+/// device's rate, milliseconds): the typical full-period report of the last half to one second
+/// (see `soundcraft_playback::latency`), since WASAPI's input report varies from one callback to
+/// the next. The one source for the latency row, `ui.audio_device` and `setup.playback_engine`.
+/// `None` where nothing is open, nothing was reported yet, the report was zero (the backend did
+/// not know) or the stream was lost (and for WASAPI's output, see `latency::report_of`).
+fn reported_latency(app: &SoundApp) -> (Option<(u64, f64)>, Option<(u64, f64)>) {
+    let measure = |latency: Option<std::time::Duration>, rate: u32| {
+        soundcraft_playback::latency::shown(latency).map(|l| (soundcraft_playback::latency::frames(l, rate), l.as_secs_f64() * 1000.0))
+    };
+    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| measure(p.recent_output_latency(), p.device_rate));
+    let input = app.recorder.as_ref().and_then(|r| measure(r.recent_input_latency(), r.sample_rate));
+    (output, input)
+}
+
+/// The Playback Engine's latency row: output and input as the audio backend reports them.
+fn latency_line(app: &SoundApp) -> String {
+    let (output, input) = reported_latency(app);
+    latency_text(output, app.recorder.is_some(), input)
+}
+
+/// The latency row's text. An input that is not open yet (it opens on the first record or
+/// monitor) reads "not open"; an open stream that reported nothing reads "not reported".
+fn latency_text(output: Option<(u64, f64)>, input_open: bool, input: Option<(u64, f64)>) -> String {
+    let show = |m: Option<(u64, f64)>| {
+        m.map_or(crate::localization::text("not reported").to_string(), |(frames, ms)| crate::localized_format!("{:.1} ms ({} samples)", ms, frames))
+    };
+    let input = if input_open { show(input) } else { crate::localization::text("not open").to_string() };
+    crate::localized_format!("output {} · input {}", show(output), input)
+}
+
+/// The reported latencies for `ui.audio_device` and `setup.playback_engine`.
+fn latency_json(app: &SoundApp) -> serde_json::Value {
+    let (output, input) = reported_latency(app);
+    let part = |m: Option<(u64, f64)>| m.map_or(serde_json::Value::Null, |(frames, ms)| json!({"samples": frames, "ms": ms}));
+    json!({"output": part(output), "input": part(input)})
 }
 
 /// Why the open output does not run at the chosen buffer, when it does not (#1757).
@@ -845,9 +937,11 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list);
 /// both go through [`audio_device_command`]. Delay compensation still goes through the engine
 /// command, and only after the device change has been accepted. The result is the open device:
-/// its name, the buffer actually in use (`buffer_size`, null for the device default), a
-/// `buffer_note` when that is not the chosen size, its sample rate, and delay compensation.
-/// `applied` is true only when an audio device is open.
+/// its name, the buffer actually in use (`buffer_size`: the chosen size, or on the device default
+/// the size the open stream runs at, null when it reports none), `buffer_default` (true when the
+/// output is open in Device default mode, with no fixed size chosen), a `buffer_note` when that is
+/// not the chosen size, its sample rate, the reported output and input `latency`, and delay
+/// compensation. `applied` is true only when an audio device is open.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -869,23 +963,24 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
         app.engine.execute("setup.playback_engine", &json!({"delay_compensation": on})).map_err(|e| e.to_string())?;
     }
     let applied = app.player.as_ref().is_some_and(|player| !player.silent);
-    let (device, buffer_size, sample_rate) = match app.player.as_ref() {
-        Some(player) => {
-            let buffer = match player.device_buffer {
-                Some(n) => json!(n),
-                None => Value::Null,
-            };
-            (json!(player.device_name), buffer, json!(player.device_rate))
-        }
-        None => (Value::Null, Value::Null, json!(app.engine.session().sample_rate.hz())),
+    let (device, buffer_size, buffer_default, sample_rate) = match app.player.as_ref() {
+        Some(player) => (
+            json!(player.device_name),
+            json!(player.device_buffer.or(player.device_buffer_running)),
+            json!(!player.silent && player.device_buffer.is_none()),
+            json!(player.device_rate),
+        ),
+        None => (Value::Null, Value::Null, Value::Null, json!(app.engine.session().sample_rate.hz())),
     };
     Ok(json!({
         "applied": applied,
         "device": device,
         "buffer_size": buffer_size,
+        "buffer_default": buffer_default,
         "buffer_note": buffer_note(app).map(|n| n.english()),
         "sample_rate": sample_rate,
         "bit_depth": app.engine.session().bit_depth,
+        "latency": latency_json(app),
         "delay_compensation": app.engine.session().edit.delay_compensation,
     }))
 }
@@ -934,11 +1029,44 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
             format.response.labelled_by(main_label.id);
             ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
         });
+        lfe_lowpass_row(app, ui, main);
         for o in app.engine.session().outputs.clone() {
             ui.label(crate::localized_format!("{} — {} from channel {}", o.name, o.format.label(), o.first_channel + 1));
         }
     });
     app.ui.show_io_setup = open;
+}
+
+/// A low-pass corner as the list names it: whole corners without decimals, and one a command
+/// set between them with its own, so it does not read as the preset beside it.
+fn lfe_corner_label(hz: f32) -> String {
+    format!("{hz} Hz")
+}
+
+/// The session's LFE low-pass (`mix.lfe_lowpass`): what surround panners send to the LFE passes
+/// it first. Shown when the main output has an LFE channel, or while the setting is on.
+fn lfe_lowpass_row(app: &mut SoundApp, ui: &mut egui::Ui, main: soundcraft_model::ChannelFormat) {
+    let now = soundcraft_mix::lfe_lowpass_hz(app.engine.session());
+    if now == 0.0 && !main.speakers().contains(&soundcraft_model::Speaker::Lfe) {
+        return;
+    }
+    let name = |hz: f32| if hz == 0.0 { crate::localization::text("Off").to_string() } else { lfe_corner_label(hz) };
+    ui.horizontal(|ui| {
+        let label = ui.label(crate::localization::text("LFE low-pass"));
+        let choice = egui::ComboBox::from_id_salt("lfe_lowpass").selected_text(name(now)).show_ui(ui, |ui| {
+            // The usual corners, and the session's own if a command set another.
+            let mut corners = vec![0.0, 80.0, 120.0];
+            if !corners.contains(&now) {
+                corners.push(now);
+            }
+            for hz in corners {
+                if ui.selectable_label(hz == now, name(hz)).clicked() && hz != now {
+                    let _ = app.run("mix.lfe_lowpass", json!({"hz": hz}));
+                }
+            }
+        });
+        choice.response.labelled_by(label.id).on_hover_text(crate::localization::text("Low-passes what surround panners send to the LFE"));
+    });
 }
 
 /// Setup › Keyboard Shortcuts.
@@ -1050,6 +1178,22 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 #[cfg(test)]
+mod audio_load_tests {
+    use super::unmeasured_why;
+
+    #[test]
+    fn an_unmeasured_load_says_why_on_desktop_and_web() {
+        for web in [false, true] {
+            assert_eq!(unmeasured_why(None, web), "no playback engine running");
+            assert_eq!(unmeasured_why(Some(true), web), "no audio device");
+        }
+        assert_eq!(unmeasured_why(Some(false), false), "waiting for the first device callback");
+        // The web never times a callback: a device-backed player there must not wait forever.
+        assert_eq!(unmeasured_why(Some(false), true), "not measured in the browser");
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod audio_health_tests {
     use super::*;
@@ -1072,5 +1216,25 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
+    }
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+
+    #[test]
+    fn the_latency_row_says_the_input_is_not_open_before_one_is_opened() {
+        // No recorder yet: the input opens on the first record or monitor, so there is no input
+        // stream that could have reported anything.
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        assert_eq!(latency_line(&app), "output not reported · input not open");
+    }
+
+    #[test]
+    fn an_open_input_that_reports_nothing_reads_not_reported() {
+        assert_eq!(latency_text(None, true, None), "output not reported · input not reported");
+        assert_eq!(latency_text(Some((321, 6.6875)), true, Some((302, 6.2917))), "output 6.7 ms (321 samples) · input 6.3 ms (302 samples)");
+        assert_eq!(latency_text(Some((321, 6.6875)), false, None), "output 6.7 ms (321 samples) · input not open");
     }
 }

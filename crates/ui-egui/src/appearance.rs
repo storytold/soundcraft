@@ -11,16 +11,22 @@ pub fn resolve(reported: Option<egui::Theme>, desktop: impl FnOnce() -> Option<e
 }
 
 /// The desktop's appearance, or `None` when it is unknown or this platform has no portal.
-/// Unit tests never ask the real desktop, so they do not depend on the machine's setting.
+/// Unit tests never ask the real desktop, so they do not depend on the machine's setting: they
+/// read [`tests::set_desktop`]'s stand-in, if any.
 pub fn desktop_theme(ctx: &egui::Context) -> Option<egui::Theme> {
     #[cfg(all(target_os = "linux", not(test)))]
     {
         linux::current(ctx)
     }
-    #[cfg(any(not(target_os = "linux"), test))]
+    #[cfg(all(not(target_os = "linux"), not(test)))]
     {
         let _ = ctx;
         None
+    }
+    #[cfg(test)]
+    {
+        let _ = ctx;
+        tests::DESKTOP.with_borrow_mut(|d| d.as_mut().and_then(|d| d()))
     }
 }
 
@@ -107,8 +113,20 @@ mod linux {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    type Desktop = Box<dyn FnMut() -> Option<egui::Theme>>;
+
+    thread_local! {
+        pub(super) static DESKTOP: RefCell<Option<Desktop>> = const { RefCell::new(None) };
+    }
+
+    /// Stands in for the desktop's setting on this thread: each read calls `desktop`.
+    pub(crate) fn set_desktop(desktop: Option<Desktop>) {
+        DESKTOP.with_borrow_mut(|d| *d = desktop);
+    }
 
     #[test]
     fn desktop_setting_is_used_only_when_egui_reports_nothing() {

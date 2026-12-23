@@ -72,6 +72,57 @@ fn move_float_close_reopen_reload_retains_transport_and_mixer_commands() {
     assert!(!reloaded.state().engine.transport.recording);
 }
 
+/// The Step Sequencer is the MIDI Editor's view, and that editor is in the Edit layout only.
+#[test]
+fn the_step_sequencer_opens_the_edit_layout_from_mix_but_not_over_a_separate_mix_window() {
+    let mut h = harness(None, 1400.0, 1.0);
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    h.state_mut().run("window.step_grid", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.window, MainWindow::Edit, "the editor is on screen");
+    assert!(h.state().ui.docking.layout().contains(&Panel::Midi));
+
+    h.state_mut().run("window.step_grid", json!({"value": false})).unwrap();
+    h.state_mut().run("window.mix", json!({})).unwrap();
+    h.state_mut().run("window.mix_separate", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    h.state_mut().run("window.step_grid", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.window, MainWindow::Mix, "the Mix window stays where it is");
+}
+
+/// Bring to Front from the Mix window shows the MIDI Editor, which lives in the Edit layout.
+#[test]
+fn bring_to_front_from_mix_opens_the_edit_layout() {
+    let mut h = harness(None, 1400.0, 1.0);
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    h.state_mut().run("window.midi_front", json!({})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.window, MainWindow::Edit, "the editor is on screen");
+    assert!(h.state().ui.docking.layout().contains(&Panel::Midi));
+}
+
+/// A MIDI Editor that is a tab behind another panel comes to the front when the Step Sequencer or Bring to Front asks for it.
+#[test]
+fn the_step_sequencer_and_bring_to_front_show_a_midi_editor_that_is_a_tab_behind_another_panel() {
+    for command in ["window.step_grid", "window.midi_front"] {
+        let mut h = harness(None, 1400.0, 1.0);
+        h.state_mut().run("window.midi_editor", json!({"value": true})).unwrap();
+        h.run_steps(4);
+        h.state_mut().run("ui.dock", json!({"operation":"move","panel":"midi","target":"tracks","zone":"tab"})).unwrap();
+        h.run_steps(3);
+        h.state_mut().run("ui.dock", json!({"operation":"activate","panel":"tracks"})).unwrap();
+        h.run_steps(3);
+        let state = |h: &Harness<'_, SoundApp>| h.state().ui.docking.layout().panel_state(&Panel::Midi);
+        assert_ne!(state(&h), craft_behavior::dock::PanelState::Front, "set up behind Tracks");
+        h.state_mut().run(command, json!({})).unwrap();
+        h.run_steps(4);
+        assert_eq!(state(&h), craft_behavior::dock::PanelState::Front, "{command}");
+    }
+}
+
 #[test]
 fn activating_a_hidden_panel_shows_it_and_its_window_flag() {
     let mut h = harness(None, 1400.0, 1.0);

@@ -129,6 +129,11 @@ impl HostWindow {
         self.id as usize as *mut c_void
     }
 
+    /// X11 windows keep the size the plugin asks for: user resizes are not negotiated here yet,
+    /// so the window takes no sizer and no sizing border.
+    pub fn set_sizer(&mut self, _sizer: &std::sync::Arc<super::sizer::GuiSizer>) {}
+    pub fn set_resizable(&self, _resizable: bool) {}
+
     pub fn handle(&self) -> clap_window_handle {
         clap_window_handle { x11: std::ffi::c_ulong::from(self.id) }
     }
