@@ -81,6 +81,8 @@ mod panic_probe {
 pub use clip_more::is_looped;
 pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
+#[cfg(not(target_arch = "wasm32"))]
+pub use file::save_ahead;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
 pub use midi::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_reference_tracks, scientific_note_name};

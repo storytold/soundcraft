@@ -32,7 +32,11 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
     }
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
-    let (moved, stuck) = rebind_streams(e.session_mut(), &p, &left_out.links);
+    #[cfg(not(target_arch = "wasm32"))]
+    let opened = std::mem::take(&mut e.saved_audio);
+    #[cfg(target_arch = "wasm32")]
+    let opened = Vec::new();
+    let (moved, stuck) = rebind_streams(e.session_mut(), &p, &left_out.links, &opened);
     // Undo and Redo hold the session as it was: they play the copies too, not files that may go away.
     let copy_of = |s: &Session, src: &Source| {
         let audio = s.pool.get(src.id)?;
@@ -64,13 +68,20 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
     Ok((written, why))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::SavedAudio;
+/// The browser writes nothing ahead of a save.
+#[cfg(target_arch = "wasm32")]
+enum SavedAudio {}
+
 /// Audio replaced, with what plays instead.
 type Moved = Vec<(Arc<SourceAudio>, Arc<SourceAudio>)>;
 
 /// Makes the streamed sources of `s` play the files the save at `saved` names. Returns the audio
 /// replaced, and what to say about the files saved that can't be opened, so that the ones they were
-/// copied from still play. The sources in `left_out` were not saved.
-fn rebind_streams(s: &mut Session, saved: &Path, left_out: &[(usize, Source)]) -> (Moved, Vec<String>) {
+/// copied from still play. The sources in `left_out` were not saved. The files in `opened` were
+/// opened when they were written ([`super::SaveAhead`]).
+fn rebind_streams(s: &mut Session, saved: &Path, left_out: &[(usize, Source)], opened: &[SavedAudio]) -> (Moved, Vec<String>) {
     let (mut moved, mut stuck) = (Moved::new(), Vec::new());
     let rate = s.sample_rate.hz();
     let mut files = DecodedFiles::new();
@@ -88,7 +99,11 @@ fn rebind_streams(s: &mut Session, saved: &Path, left_out: &[(usize, Source)]) -
         }
         #[cfg(not(target_arch = "wasm32"))]
         let before = super::stamp(&abs);
-        match decode_file(&mut files, &abs, rate, false) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let ready = opened.iter().find(|o| o.is(&abs, rate, before)).map(|o| Ok(Arc::clone(&o.audio)));
+        #[cfg(target_arch = "wasm32")]
+        let ready = opened.first().map(|never| match *never {});
+        match ready.unwrap_or_else(|| decode_file(&mut files, &abs, rate, false)) {
             Ok(audio) => {
                 s.pool.insert(src.id, Arc::clone(&audio));
                 #[cfg(not(target_arch = "wasm32"))]
@@ -290,6 +305,8 @@ pub(crate) const STREAM_MIN_SAMPLES: u64 = 1 << 23;
 #[cfg(test)]
 thread_local! {
     static TEST_STREAM_MIN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Files [`stream_file`] has read through on this thread.
+    pub(crate) static STREAMS_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn stream_min_samples() -> u64 {
@@ -322,6 +339,8 @@ pub(super) fn stream_file(p: &Path, rate: u32) -> std::result::Result<Option<Arc
     if cfg!(target_arch = "wasm32") {
         return Ok(None);
     }
+    #[cfg(test)]
+    STREAMS_OPENED.with(|n| n.set(n.get() + 1));
     soundcraft_mix::open_streamed(p, rate, stream_min_samples())
 }
 

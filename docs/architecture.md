@@ -66,6 +66,12 @@ as they are imported; other sources (short ones, movie soundtracks, links to fil
 play as they are) are decoded whole into the `SourcePool`. Recordings are
 written to disk as they record, a long take going on in a new file.
 
+A save with much audio to write (the first one after a long import) is done in two steps in the
+app: a worker thread writes the audio next to the session (`io::SaveAhead`, started by
+`ui-egui/src/save.rs`), then the save command runs on the session as it is by then, finds those
+files and writes the session file last. Until that last step the session last saved is untouched.
+The command line and automation save in one step.
+
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and
 destroyed off the audio thread; only `process` runs on it.

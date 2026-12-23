@@ -274,7 +274,7 @@ impl Autosave {
             if let Some(st) = soundcraft_mix::streamed(audio) {
                 let path = audio_dir.join(name);
                 let f = create_folder(&audio_dir).and_then(|()| std::fs::File::create(&path)).map_err(|err| io_error(&path, err))?;
-                crate::io::write_streamed(f, &st, rate).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+                crate::io::write_streamed(f, &st, rate, None).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
                 crate::io::note_autosaved(audio, path);
                 return Ok(());
             }

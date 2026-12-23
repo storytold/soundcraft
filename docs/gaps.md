@@ -194,7 +194,8 @@ launch #142; Linux #45, #107.
   into a session never saved (or whose folder can't be written) plays the original until a save
   copies it. If the original can't be read by then, the session is saved with a link to it.
   Long compressed files, and files at another sample rate, are converted to a WAV file on disk as
-  they are imported, and play from it.
+  they are imported, and play from it. In the app a save copies long audio in the background and
+  writes the session file last.
 - **Missing:** a session never saved has a folder to convert into only when the import is made in
   the app; by command (command line, automation) those are held in memory. The converted file of a
   session never saved stays in the autosave folder after the session is saved or discarded, and in a
@@ -330,6 +331,7 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | trivial | G-06: a save copies long audio in the background instead of stopping the window; the gap and its estimate are unchanged |
 | 2026-12-23 | minor | G-06: long imports play from disk at once, compressed and other-rate files from a WAV they are converted into; links to such files remain. Estimate not remeasured |
 | 2026-12-21 | trivial | G-19: the shared UI layer's state: palette, sixteen theme colours, close buttons, Undo History and four dialog groups are shared; menu bar (#2860), shortcuts, toolbar, the other dialogs and most widgets are still own; ≈ 65–100 h left; G-19 estimate unchanged |
 | 2026-12-15 | trivial | G-01: record-enable no longer turns on input monitoring (only I does, or Options > Monitor Input on Record-Enabled Tracks), so the #42 evidence no longer cites forced monitoring; estimates unchanged |

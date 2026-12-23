@@ -341,6 +341,9 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// Audio a save wrote off the UI thread, open to play, waiting for that save (see `offer_saved`).
+    #[cfg(not(target_arch = "wasm32"))]
+    saved_audio: Vec<io::SavedAudio>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
     live_plugins: Option<Box<dyn LivePlugins>>,
     /// Whether a command may load a temporary plugin instance to read parameter text (see
@@ -495,6 +498,8 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            saved_audio: Vec::new(),
             live_plugins: None,
             temporary_plugins: true,
             serial: next_session_serial(),
@@ -575,6 +580,19 @@ impl Engine {
     #[cfg(any(unix, windows))]
     pub(crate) fn take_refresh(&mut self) -> Option<managed::Refreshed> {
         self.refreshed.take()
+    }
+
+    /// Hands over the files [`io::SaveAhead::run`] wrote and opened off the UI thread: the save
+    /// that follows plays them without reading them again. Without this it reads them itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn offer_saved(&mut self, ahead: &io::SaveAhead) {
+        self.saved_audio.append(&mut ahead.take_opened());
+    }
+
+    /// Drops audio offered for a save that didn't use it (it failed or was cancelled).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn drop_offered_saves(&mut self) {
+        self.saved_audio.clear();
     }
 
     /// Drops audio offered for imports that never ran (the command failed or was not sent).

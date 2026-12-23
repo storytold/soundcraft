@@ -33,6 +33,12 @@ fn saving_over_another_session_takes_the_replace_button() {
     assert_eq!(std::fs::read(&path).unwrap(), other);
     h.get_by_label("Replace").click();
     h.run_steps(3);
+    // The demo session has enough audio to be saved in the background.
+    while h.state().saves.busy() {
+        assert_eq!(std::fs::read(&path).unwrap(), other, "not replaced before all the audio is written");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.step();
+    }
     assert_ne!(std::fs::read(&path).unwrap(), other);
     assert_eq!(h.state().engine.path, Some(path.to_string_lossy().into_owned()));
     let _ = std::fs::remove_dir_all(&dir);

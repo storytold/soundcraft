@@ -1833,3 +1833,109 @@ fn a_converted_import_in_a_session_never_saved_is_recovered() {
     assert!(same_samples(&only_stream(&recovered).decode_whole().unwrap(), &whole.audio.buffer));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The audio of a save of `e` to `session`, however little it is.
+fn ahead_of(e: &Engine, session: &str) -> Option<crate::io::SaveAhead> {
+    save_ahead(e, "session.save_as", &json!({"path": session}), 0, &[])
+}
+
+/// A session with one long recording that `read` gives the samples of.
+fn long_take(read: impl Fn(u64, usize) -> std::result::Result<Vec<f32>, String> + Send + Sync + 'static) -> Engine {
+    let mut e = Engine::default();
+    let audio = soundcraft_mix::open_streamed_mono(std::path::Path::new("take"), 48_000, 1 << 20, read).unwrap();
+    let id = crate::io::add_source(
+        e.session_mut(),
+        "Take",
+        AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 8]] },
+        None,
+        soundcraft_model::FileFormat::Wav,
+    );
+    e.session_mut().pool.insert(id, audio);
+    e
+}
+
+/// The audio is written ahead of the save, which then takes in the edits made meanwhile and only
+/// writes the session file.
+#[test]
+fn a_save_uses_the_audio_written_ahead_of_it() {
+    let dir = fresh_dir("save-ahead");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    let ahead = ahead_of(&e, &session).unwrap();
+    e.execute("track.new", &json!({"kind": "audio", "name": "Added meanwhile"})).unwrap();
+    ahead.run().unwrap();
+    assert!(!std::path::Path::new(&session).exists(), "the session itself is not saved yet");
+    assert!(ahead_of(&e, &session).is_none(), "nothing is left to write ahead");
+    let opened = crate::io::STREAMS_OPENED.get();
+    e.offer_saved(&ahead);
+    let saved = e.execute("session.save_as", &json!({"path": session})).unwrap();
+    assert_eq!(saved["audio_files_written"], 0, "the save found it");
+    assert_eq!(crate::io::STREAMS_OPENED.get(), opened, "without reading all of it");
+    std::fs::write(&wav, b"gone").unwrap();
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &session).unwrap().is_empty());
+    assert!(back.session().tracks.iter().any(|t| t.name == "Added meanwhile"));
+    for e in [&e, &back] {
+        assert!(same_samples(&only_stream(e).decode_whole().unwrap(), &buf));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Another program wrote to the file since: the save doesn't take it for the audio.
+#[test]
+fn a_save_does_not_use_audio_changed_since_it_was_written_ahead() {
+    let dir = fresh_dir("save-ahead-changed");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    let ahead = ahead_of(&e, &session).unwrap();
+    ahead.run().unwrap();
+    let copy = std::fs::read_dir(dir.join("Song").join("Audio Files")).unwrap().next().unwrap().unwrap().path();
+    std::fs::write(&copy, b"something else").unwrap();
+    e.offer_saved(&ahead);
+    e.execute("session.save_as", &json!({"path": session})).unwrap();
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &session).unwrap().is_empty());
+    for e in [&e, &back] {
+        assert!(same_samples(&only_stream(e).decode_whole().unwrap(), &buf));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stopped halfway, or with the recording unreadable halfway, no part of a file stays, and a
+/// session saved there before is as it was.
+#[test]
+fn audio_written_ahead_leaves_nothing_behind_when_it_stops_halfway() {
+    use std::sync::{Arc, OnceLock, atomic::AtomicBool, atomic::Ordering};
+    let dir = fresh_dir("save-ahead-stopped");
+    let session = dir.join("Song.scraft").to_string_lossy().into_owned();
+    crate::io::save_session(&mut Engine::default(), &session).unwrap();
+    let before = std::fs::read(&session).unwrap();
+    for fails in [false, true] {
+        let ahead: Arc<OnceLock<crate::io::SaveAhead>> = Arc::default();
+        let (seen, halfway) = (Arc::clone(&ahead), Arc::new(AtomicBool::new(false)));
+        let reached = Arc::clone(&halfway);
+        let mut e = long_take(move |at, n| {
+            if at > 1 << 19
+                && let Some(ahead) = seen.get()
+            {
+                reached.store(true, Ordering::Relaxed);
+                if fails {
+                    return Err("the drive is gone".into());
+                }
+                ahead.cancel();
+            }
+            Ok(vec![0.25; n])
+        });
+        e.path = Some(session.clone());
+        let _ = ahead.set(ahead_of(&e, &session).unwrap());
+        assert!(ahead.get().unwrap().run().is_err());
+        assert!(halfway.load(Ordering::Relaxed));
+        assert_eq!(files_in(&dir.join("Audio Files")), 0);
+        assert_eq!(std::fs::read(&session).unwrap(), before);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

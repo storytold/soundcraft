@@ -367,6 +367,23 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
     Ok(Value::Array(s.sources.iter().map(row).collect()))
 }
 
+/// The audio the save command `id` with `p` would have to write first, when that is at least
+/// `at_least` bytes: written ahead on another thread, it leaves the command little to do. Audio in
+/// `skip` is left to the command. `None` too when the command would refuse: running it says why.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_ahead(
+    e: &Engine,
+    id: &str,
+    p: &Value,
+    at_least: u64,
+    skip: &[std::sync::Weak<soundcraft_model::SourceAudio>],
+) -> Option<crate::io::SaveAhead> {
+    let own = if id == "session.save" { e.path.as_deref() } else { None };
+    let path = str_param(p, "path").or(own)?;
+    refuse_replacing(e, id, &crate::io::session_file(path), p).ok()?;
+    crate::io::SaveAhead::new(&e.session_arc(), path, id != "session.save_copy", at_least, skip)
+}
+
 /// Saves the session at `path`. `warning` says what could not be saved with it.
 fn save(e: &mut Engine, path: &str) -> Result<Value> {
     let (written, why) = crate::io::save_session_warned(e, path)?;

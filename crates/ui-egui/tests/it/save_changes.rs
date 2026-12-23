@@ -20,6 +20,11 @@ fn steps(h: &mut Harness<'_, SoundApp>) {
     for _ in 0..4 {
         h.step();
     }
+    // The demo session has enough audio to be saved in the background.
+    while h.state().saves.busy() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.step();
+    }
 }
 
 fn click(h: &mut Harness<'_, SoundApp>, label: &str) {

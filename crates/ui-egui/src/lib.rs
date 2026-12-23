@@ -42,6 +42,8 @@ pub mod plugin_manager;
 pub mod plugin_slot;
 pub mod plugin_windows;
 pub mod preferences;
+#[cfg_attr(target_arch = "wasm32", path = "save_wasm.rs")]
+pub mod save;
 pub mod shortcuts;
 pub mod theme;
 pub mod toolbar;
@@ -772,6 +774,8 @@ pub struct SoundApp {
     pub bounce: Option<soundcraft_engine::io::Bounce>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    /// Saves writing their audio in the background.
+    pub saves: save::Saves,
     #[cfg(any(unix, windows))]
     pub media: media_catalog::MediaCatalog,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted

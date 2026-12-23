@@ -654,7 +654,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                             return Some(err(message));
                         }
                     } else {
-                        crate::menus::invoke_menu(app, &id, path);
+                        // The answer comes once a save is done, as every other control call's does.
+                        crate::save::at_once(app, |app| crate::menus::invoke_menu(app, &id, path));
                     }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
@@ -747,8 +748,12 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             Err(e) => err(e),
         },
         "app.quit" => {
-            app.quit_requested = true;
-            ok(json!({}))
+            if crate::save::quit_waits(app) {
+                ok(json!({"waiting": "save"}))
+            } else {
+                app.quit_requested = true;
+                ok(json!({}))
+            }
         }
         other => err(format!("unknown method `{other}`")),
     })
