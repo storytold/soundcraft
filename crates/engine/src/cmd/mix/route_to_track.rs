@@ -53,7 +53,8 @@ pub fn route_to_track_destinations(s: &Session, source: TrackId) -> Vec<TrackId>
 /// A bus name built on `base` (the destination track's name) that no bus, other track or output
 /// path uses and routing does not read as a built-in route or a hardware input or MIDI input:
 /// `base`, then `base 2`, …. A `base` that reads as a hardware input or MIDI input ("In 1", "MIDI:*:Keys")
-/// is put behind "Bus " (numbering would keep the prefix).
+/// is put behind "Bus " (numbering would keep the prefix), and so is one whose numbered form does ("In" → "In 2"),
+/// or no free name would ever be found.
 fn free_name(s: &Session, base: &str, destination: TrackId) -> String {
     let taken = |name: &str| {
         s.bus_by_name(name).is_some()
@@ -64,7 +65,11 @@ fn free_name(s: &Session, base: &str, destination: TrackId) -> String {
             // The Input menu submits "In 3" and the MIDI selector "MIDI:…": a bus of that name would answer them.
             || crate::cmd::track::reads_as_hardware_selector(name)
     };
-    let base = if crate::cmd::track::reads_as_hardware_selector(base) { format!("Bus {base}") } else { base.to_string() };
+    let base = if crate::cmd::track::reads_as_hardware_selector(base) || crate::cmd::track::reads_as_hardware_selector(&format!("{base} 2")) {
+        format!("Bus {base}")
+    } else {
+        base.to_string()
+    };
     std::iter::once(base.clone()).chain((2..).map(|n| format!("{base} {n}"))).find(|name| !taken(name)).unwrap_or(base)
 }
 
@@ -124,6 +129,11 @@ pub(super) fn route_to_track(e: &mut Engine, p: &Value) -> Result<Value> {
                 sp["level_db"] = level.clone();
             }
             send(e, &sp)?;
+            // `send` finds the bus by name, ignoring case: with two busses whose names differ only in case it
+            // can pick the other one. The destination's bus is the one the loop check looked at.
+            if let Some(x) = e.session_mut().track_mut(source).and_then(|t| t.mixer.sends.get_mut(slot)).and_then(Option::as_mut) {
+                x.target = Route::Bus(bus);
+            }
         }
     }
     Ok(json!({"bus": bus_name, "created": created, "destination": destination.0, "slot": slot}))
@@ -282,6 +292,61 @@ mod tests {
             assert!(e.redo());
             assert!(e.undo());
         }
+    }
+
+    /// An aux named "In" would be numbered "In 2", "In 3", …, every one of which reads as a hardware input: the
+    /// bus goes behind "Bus " and gets a number from there, so the search ends.
+    #[test]
+    fn a_destination_named_in_with_that_name_taken_gets_a_bus_behind_a_prefix() {
+        let mut e = engine();
+        let gtr = id(&e, "Gtr");
+        e.execute("track.new", &json!({"name": "In", "kind": "aux", "format": "stereo"})).unwrap();
+        let aux = id(&e, "In");
+        e.execute("track.input", &json!({"tracks": [aux.0], "input": "none"})).unwrap();
+        e.execute("mix.new_bus", &json!({"name": "In"})).unwrap();
+        let r = e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": aux.0})).unwrap();
+        assert_eq!(r["bus"], "Bus In");
+        // Again, with the aux back on no input and "Bus In" taken too.
+        e.execute("track.input", &json!({"tracks": [aux.0], "input": "none"})).unwrap();
+        let r = e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": aux.0})).unwrap();
+        assert_eq!(r["bus"], "Bus In 2");
+    }
+
+    /// `track.output` makes a bus for a name that is no input path or MIDI selector, "Midi: Synths" included
+    /// (only the exact `MIDI:` is a selector there), instead of storing a hardware route the mixer drops.
+    #[test]
+    fn track_output_still_makes_a_bus_for_a_name_that_only_looks_like_a_midi_selector() {
+        let mut e = engine();
+        let gtr = id(&e, "Gtr");
+        e.execute("track.output", &json!({"tracks": [gtr.0], "output": "Midi: Synths"})).unwrap();
+        let bus = e.session().bus_by_name("Midi: Synths").expect("a bus was made").id;
+        assert_eq!(e.session().track(gtr).unwrap().mixer.output, Route::Bus(bus));
+    }
+
+    /// Two busses whose names differ only in case: a send goes to the destination's own bus, not the first one
+    /// `mix.send` finds by name.
+    #[test]
+    fn a_send_goes_to_the_destinations_bus_when_another_differs_only_in_case() {
+        let mut e = engine();
+        let gtr = id(&e, "Gtr");
+        let (upper, lower) = {
+            let s = e.session_mut();
+            let (upper, lower) = (s.add_bus("Drums Bus", ChannelFormat::Stereo), s.add_bus("Other Bus", ChannelFormat::Stereo));
+            // As two folders named `Drums` and `drums` get them (`add_bus` itself would hand back the first).
+            s.busses.iter_mut().find(|b| b.id == lower).unwrap().name = "drums Bus".to_string();
+            (upper, lower)
+        };
+        for (name, bus) in [("Drums", upper), ("drums", lower)] {
+            let made = e.execute("track.new", &json!({"name": name, "kind": "aux", "format": "stereo"})).unwrap();
+            let t = TrackId(made["tracks"][0].as_u64().unwrap());
+            e.session_mut().track_mut(t).unwrap().mixer.input = Route::Bus(bus);
+        }
+        let lower_aux = e.session().tracks.iter().find(|t| t.name == "drums").unwrap().id;
+        let r = e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": lower_aux.0, "slot": 0})).unwrap();
+        assert_eq!(r["bus"], "drums Bus");
+        assert_eq!(e.session().track(gtr).unwrap().mixer.sends[0].as_ref().unwrap().target, Route::Bus(lower));
+        assert!(e.undo());
+        assert!(e.session().track(gtr).unwrap().mixer.sends[0].is_none(), "one undo step");
     }
 
     #[test]

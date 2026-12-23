@@ -1911,8 +1911,9 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let s = e.session_mut();
     if let Route::Hardware(name) = &r
         && create_bus
-        // An audio input path, or a MIDI input (device and channel) of a MIDI or instrument track, see `MidiInput`.
-        && !reads_as_hardware_selector(name)
+        && !name.to_ascii_lowercase().starts_with("in ")
+        // A MIDI input (device and channel) of a MIDI or instrument track, see `MidiInput`.
+        && !name.starts_with("MIDI:")
     {
         let fmt = tracks
             .first()
