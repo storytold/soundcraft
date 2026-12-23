@@ -296,6 +296,19 @@ fn copies_of_a_folders_members_go_into_the_copy_of_the_folder() {
     }
 }
 
+/// Here the inner folder hears the bus of the outer one, so the track plays through both.
+#[test]
+fn folders_that_hear_one_bus_still_do_in_their_copies() {
+    let mut e = session();
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["Folder 1"], "name": "Outer"})).unwrap();
+    e.execute("track.input", &json!({"tracks": ["Folder 1"], "input": "Outer Bus"})).unwrap();
+    e.execute("track.output", &json!({"tracks": ["T1"], "output": "Outer Bus"})).unwrap();
+    e.execute("track.duplicate", &json!({"tracks": ["Outer", "Folder 1", "T1"]})).unwrap();
+    assert_ne!(folder_bus(&e, "Outer.dup"), folder_bus(&e, "Outer"));
+    assert_eq!(folder_bus(&e, "Folder 1.dup"), folder_bus(&e, "Outer.dup"));
+    assert_eq!(output(&e, "T1.dup"), folder_bus(&e, "Outer.dup"));
+}
+
 /// Also when they don't play into it: a send into the folder, and an Aux Input in it that hears it.
 #[test]
 fn sends_and_inputs_of_a_folders_members_go_to_the_copy_with_them() {
@@ -350,15 +363,35 @@ fn the_copy_of_a_folder_that_only_other_tracks_feed_hears_them_too() {
     assert_eq!(folder_bus(&e, "Return.dup"), folder_bus(&e, "Return"));
 }
 
-#[test]
-fn a_bus_that_two_folders_hear_is_renamed_with_the_one_it_has_its_name_from() {
+/// An effect return, and its copy that hears the same bus.
+fn session_with_two_returns() -> Engine {
     let mut e = session();
     e.execute("track.new", &json!({"name": "Return", "kind": "folder"})).unwrap();
     e.execute("track.output", &json!({"tracks": ["T3"], "output": "Return Bus"})).unwrap();
     e.execute("track.duplicate", &json!({"tracks": ["Return"]})).unwrap();
-    for (folder, name, bus) in [("Return.dup", "Echo", "Return Bus"), ("Return", "Reverb", "Reverb Bus")] {
+    e
+}
+
+/// Whatever its number or its case. A name that the user gave it stays.
+#[test]
+fn a_bus_that_two_folders_hear_is_renamed_with_the_one_it_has_its_name_from() {
+    for (given, after) in [("Return Bus", "Reverb Bus"), ("Return Bus 2", "Reverb Bus"), ("return bus", "Reverb Bus"), ("Strings", "Strings")] {
+        let mut e = session_with_two_returns();
+        e.execute("setup.io", &json!({"action": "rename_bus", "name": "Return Bus", "new_name": given})).unwrap();
+        for (folder, name, bus) in [("Return.dup", "Echo", given), ("Return", "Reverb", after)] {
+            e.execute("track.rename", &json!({"track": folder, "name": name})).unwrap();
+            assert_eq!(folder_bus_name(&e, name), bus);
+        }
+    }
+}
+
+/// `Room BusVerb Bus` begins like `Room Bus`.
+#[test]
+fn a_bus_that_two_folders_hear_does_not_have_its_name_from_one_that_only_begins_like_it() {
+    let mut e = session_with_two_returns();
+    for (folder, name) in [("Return", "Room BusVerb"), ("Return.dup", "Room"), ("Room", "Attic")] {
         e.execute("track.rename", &json!({"track": folder, "name": name})).unwrap();
-        assert_eq!(folder_bus_name(&e, name), bus);
+        assert_eq!(folder_bus_name(&e, name), "Room BusVerb Bus");
     }
 }
 
@@ -387,11 +420,13 @@ fn an_imported_folder_does_not_play_the_members_of_one_with_its_name() {
     assert_eq!(output(&e, "T1"), folder_bus(&e, "Folder 1"));
 }
 
+/// Also when a track that comes in before it gets the next free name.
 #[test]
 fn the_bus_of_an_imported_folder_is_named_after_it() {
-    let mut e = session();
-    import_from_a_twin(&mut e, &["Folder 1"]);
-    assert_eq!(folder_bus_name(&e, "Folder 1 1"), "Folder 1 1 Bus");
+    let (mut e, mut donor) = (session(), session());
+    donor.execute("track.new", &json!({"name": "Folder 1 1"})).unwrap();
+    import(&mut e, &donor, &["Folder 1 1", "Folder 1"]);
+    assert_eq!(folder_bus_name(&e, "Folder 1 2"), "Folder 1 2 Bus");
 }
 
 /// Here, `Song Bus` is taken, so the folder's bus is `Song Bus 2`.

@@ -952,7 +952,8 @@ pub(super) fn summing_folders(s: &Session, tracks: &[TrackId]) -> Vec<(TrackId, 
 }
 
 /// Gives the copy of each of `folders` a bus of its own, and puts the copies of its members into it: on the original's
-/// bus it would play the members a second time. `copies` holds each duplicated track with its copy.
+/// bus it would play the members a second time. The copies of folders that hear one bus still do. `copies` holds each
+/// duplicated track with its copy.
 fn separate_copied_folders(s: &mut Session, folders: &[(TrackId, soundcraft_model::BusId)], copies: &[(TrackId, TrackId)]) {
     let copy_of = |track: TrackId| copies.iter().find(|(original, _)| *original == track).map(|(_, copy)| *copy);
     for (_, copy) in copies {
@@ -962,12 +963,16 @@ fn separate_copied_folders(s: &mut Session, folders: &[(TrackId, soundcraft_mode
             track.folder = Some(folder);
         }
     }
+    let mut busses: std::collections::BTreeMap<u64, soundcraft_model::BusId> = Default::default();
     for (folder, bus) in folders {
         let Some(copy) = copy_of(*folder) else { continue };
         let Some(name) = s.track(copy).map(|track| track.name.clone()) else { continue };
-        let format = s.bus(*bus).map_or(ChannelFormat::Stereo, |bus| bus.format);
-        let bus_name = unique_folder_bus_name(s, &format!("{name} Bus"), None);
-        let own = Route::Bus(s.add_bus(&bus_name, format));
+        let own = busses.entry(bus.0).or_insert_with(|| {
+            let format = s.bus(*bus).map_or(ChannelFormat::Stereo, |bus| bus.format);
+            let bus_name = unique_folder_bus_name(s, &format!("{name} Bus"), None);
+            s.add_bus(&bus_name, format)
+        });
+        let own = Route::Bus(*own);
         for (_, member) in copies {
             let inside = in_folder(s, *member, copy);
             let Some(track) = s.track_mut(*member).filter(|_| inside) else { continue };
@@ -1418,11 +1423,14 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"deleted": tracks.len()}))
 }
 
-/// Whether `bus` has its name from another folder than `folder` that hears it too, as with the copy of an effect return.
-fn named_after_another_folder(s: &Session, bus: soundcraft_model::BusId, folder: TrackId) -> bool {
-    let Some(name) = s.bus(bus).map(|bus| &bus.name) else { return false };
-    let mut others = s.tracks.iter().filter(|t| t.id != folder && t.kind == TrackKind::Folder && t.mixer.input == Route::Bus(bus));
-    others.any(|t| name.starts_with(&format!("{} Bus", t.name)))
+/// Whether `bus`, which `folder` hears, is renamed with it. If another folder hears it too, as with the copy of an effect
+/// return, that takes a name that it has from this one: `<folder> Bus`, or that with a number.
+fn bus_name_follows(s: &Session, bus: soundcraft_model::BusId, folder: TrackId) -> bool {
+    let (Some(bus), Some(track)) = (s.bus(bus), s.track(folder)) else { return false };
+    let shared = s.tracks.iter().any(|t| t.id != folder && t.kind == TrackKind::Folder && t.mixer.input == Route::Bus(bus.id));
+    let (name, own) = (bus.name.to_ascii_lowercase(), format!("{} bus", track.name.to_ascii_lowercase()));
+    let number = |rest: &str| rest.strip_prefix(' ').is_some_and(|n| n.parse::<u64>().is_ok());
+    !shared || name.strip_prefix(&own).is_some_and(|rest| rest.is_empty() || number(rest))
 }
 
 fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1434,7 +1442,7 @@ fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
     if s.tracks.iter().any(|x| x.name == name && x.id != t) {
         return Err(bad("track.rename", format!("a track named `{name}` already exists")));
     }
-    let bus = owned_folder_bus(s, t).filter(|bus| !named_after_another_folder(s, *bus, t));
+    let bus = owned_folder_bus(s, t).filter(|bus| bus_name_follows(s, *bus, t));
     let track = s.track(t).ok_or_else(|| bad("track.rename", "unknown track"))?;
     if track.name == name
         && bus.is_none_or(|id| {

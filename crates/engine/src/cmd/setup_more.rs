@@ -693,30 +693,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         map.insert(src.id.0, ns.id);
         s.sources.push(ns);
     }
-    // Busses are matched by name (created when missing). Only a folder sums its tracks on a bus of its own: one of the
-    // same name here may be another folder's, and one of the donor's may be on its way.
-    let ids: Vec<TrackId> = picked.iter().map(|t| t.id).collect();
-    let folders = super::track::summing_folders(&other, &ids);
-    let mut busses: std::collections::BTreeMap<u64, BusId> = Default::default();
-    for mixer in picked.iter().map(|t| &t.mixer) {
-        let sends = mixer.sends.iter().flatten().map(|send| &send.target);
-        for route in [&mixer.input, &mixer.output].into_iter().chain(sends) {
-            if let Route::Bus(b) = route
-                && !folders.iter().any(|(_, own)| own == b)
-                && let Some(bus) = other.bus(*b)
-            {
-                busses.insert(b.0, s.add_bus(&bus.name, bus.format));
-            }
-        }
-    }
-    for (folder, b) in folders {
-        if let (Some(folder), Some(bus)) = (other.track(folder), other.bus(b))
-            && !busses.contains_key(&b.0)
-        {
-            let name = super::track::unique_folder_bus_name(s, &format!("{} Bus", s.unique_track_name(&folder.name)), None);
-            busses.insert(b.0, s.add_bus(&name, bus.format));
-        }
-    }
+    let donors: Vec<TrackId> = picked.iter().map(|t| t.id).collect();
     let mut out = Vec::new();
     // The donor's Auto Rename schemes come along under new keys, shared as they were.
     let mut names: std::collections::BTreeMap<u64, u64> = Default::default();
@@ -747,23 +724,52 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         for plugin in crate::track_plugins_mut(&mut tr) {
             plugin.sample = plugin.sample.and_then(|sid| map.get(&sid.0).copied());
         }
-        let remap = |r: &Route| -> Route {
-            match r {
-                Route::Bus(b) => busses.get(&b.0).map_or(Route::None, |b| Route::Bus(*b)),
-                x => x.clone(),
-            }
-        };
-        tr.mixer.input = remap(&tr.mixer.input);
-        tr.mixer.output = remap(&tr.mixer.output);
-        for slot in tr.mixer.sends.iter_mut().flatten() {
-            slot.target = remap(&slot.target);
-        }
         let pos = s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len());
         out.push(tr.id);
         s.tracks.insert(pos, tr);
     }
+    let tracks: Vec<_> = donors.into_iter().zip(out.iter().copied()).collect();
+    import_busses(s, &other, &tracks);
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
+}
+
+/// Points the routes of imported tracks at the busses of this session. They are matched by name (created when missing).
+/// Only a folder sums its tracks on a bus of its own, named after it: one of the same name here may be another folder's,
+/// and one of the donor's may be on its way. `tracks` holds each of the donor's tracks with what it is here.
+fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)]) {
+    let ids: Vec<TrackId> = tracks.iter().map(|(donors, _)| *donors).collect();
+    let folders = super::track::summing_folders(donor, &ids);
+    let mut busses: std::collections::BTreeMap<u64, BusId> = Default::default();
+    for mixer in ids.iter().filter_map(|id| donor.track(*id)).map(|t| &t.mixer) {
+        let sends = mixer.sends.iter().flatten().map(|send| &send.target);
+        for route in [&mixer.input, &mixer.output].into_iter().chain(sends) {
+            if let Route::Bus(b) = route
+                && !folders.iter().any(|(_, own)| own == b)
+                && let Some(bus) = donor.bus(*b)
+            {
+                busses.insert(b.0, s.add_bus(&bus.name, bus.format));
+            }
+        }
+    }
+    for (folder, b) in folders {
+        let here = tracks.iter().find(|(donors, _)| *donors == folder).and_then(|(_, here)| s.track(*here));
+        if let (Some(folder), Some(bus)) = (here, donor.bus(b))
+            && !busses.contains_key(&b.0)
+        {
+            let name = super::track::unique_folder_bus_name(s, &format!("{} Bus", folder.name), None);
+            busses.insert(b.0, s.add_bus(&name, bus.format));
+        }
+    }
+    for (_, here) in tracks {
+        let Some(track) = s.track_mut(*here) else { continue };
+        let sends = track.mixer.sends.iter_mut().flatten().map(|send| &mut send.target);
+        for route in [&mut track.mixer.input, &mut track.mixer.output].into_iter().chain(sends) {
+            if let Route::Bus(b) = route {
+                *route = busses.get(&b.0).map_or(Route::None, |b| Route::Bus(*b));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
