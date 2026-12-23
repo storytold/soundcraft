@@ -191,7 +191,10 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
 /// (except the [`REPEATING`] zoom commands and the [`zoom_key`] zooms) while still running a host press alongside a scripted one.
+/// A press that depends on where the piano roll is waits for [`run_after_panels`].
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
+    // Left by a pass that ended before its panels: too old to run.
+    app.presses_after_panels.clear();
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     let floating = app.dialogs.open.as_ref().is_some_and(Dialog::floats);
@@ -264,17 +267,19 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if floating && (matches!(key, Key::Enter | Key::Escape) || focus_tab || (focused && kept_by_focus(key, mods, typing))) {
             continue;
         }
+        let press = Press { key, physical, mods };
+        if !repeat && !focused && roll_pointer_decides(app, press, mac, windows) {
+            app.presses_after_panels.push(press);
+            continue;
+        }
+        // A key after one that waits: that one runs now, so the two keep their order.
+        for earlier in std::mem::take(&mut app.presses_after_panels) {
+            dispatch(app, earlier, mac, windows);
+        }
         let ran = if repeat {
             repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
-        } else if let Some(id) = legacy_clipboard_command(key, mods, windows) {
-            if !notes_take_clipboard(app, key, mods, windows) && !crate::menus::invoke_shortcut_dialog(app, id) {
-                let _ = app.run(id, json!({}));
-            }
-            true
         } else {
-            fixed(app, key, mods, mac)
-                || registered(app, key, mods, mac)
-                || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
+            dispatch(app, press, mac, windows)
         };
         // The focused control keeps the focus, but not a key that ran a shortcut: it must not act
         // on it too (Space must not also press a focused button). A key no shortcut uses stays
@@ -287,6 +292,54 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             take_key(ctx, key, mods);
         }
     }
+}
+
+/// A key press [`handle`] read from this pass's events.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Press {
+    key: Key,
+    physical: Option<Key>,
+    mods: Modifiers,
+}
+
+/// Runs the presses [`handle`] left for after the panels: whether the piano roll or the Edit window takes them depends
+/// on the pointer being over the roll, and only now is the roll's place this frame's. With the pointer over it, the
+/// roll has already acted on them as it was drawn.
+pub(crate) fn run_after_panels(app: &mut SoundApp, ctx: &egui::Context) {
+    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    for press in std::mem::take(&mut app.presses_after_panels) {
+        if shortcuts_held(app) {
+            break;
+        }
+        if !(midi_editor_drawn(app) && roll_has_pointer(app)) {
+            dispatch(app, press, mac, windows);
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Whether this press is the piano roll's with the pointer over it and the Edit window's otherwise: Split with notes
+/// selected, Paste with notes copied, and the range keys I and O.
+fn roll_pointer_decides(app: &SoundApp, Press { key, mods, .. }: Press, mac: bool, windows: bool) -> bool {
+    let plain = !mods.command && !mods.alt && !mods.ctrl && !mods.shift;
+    let decides = (key == Key::E && mods_match(Modifiers::COMMAND, mods, mac) && !app.midi.selected.is_empty())
+        || (clipboard_chord(key, mods, windows) == Some(Clip::Paste) && !app.engine.note_clipboard.is_empty())
+        || (plain && matches!(key, Key::I | Key::O));
+    decides && midi_editor_drawn(app)
+}
+
+/// Runs what a press stands for. Returns whether it stood for anything.
+fn dispatch(app: &mut SoundApp, Press { key, physical, mods }: Press, mac: bool, windows: bool) -> bool {
+    if let Some(id) = legacy_clipboard_command(key, mods, windows) {
+        if !notes_take_clipboard(app, key, mods, windows) && !crate::menus::invoke_shortcut_dialog(app, id) {
+            let _ = app.run(id, json!({}));
+        }
+        return true;
+    }
+    fixed(app, key, mods, mac)
+        || registered(app, key, mods, mac)
+        || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
 }
 
 /// The Edit command Windows' older clipboard chords run: Shift+Delete, Ctrl+Insert and Shift+Insert
@@ -813,6 +866,8 @@ fn timeline_half_width(app: &SoundApp) -> f64 {
 /// window's Clear there (#1627).
 fn midi_editor_drawn(app: &SoundApp) -> bool {
     piano_roll_shown(app)
+        // The Mix window has no MIDI Editor, and leaves the rect as it was.
+        && (app.ui.mix_separate || app.ui.window == MainWindow::Edit)
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
         && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
 }

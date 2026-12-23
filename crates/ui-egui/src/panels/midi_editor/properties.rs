@@ -57,7 +57,9 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
     if state.notes != app.midi.selected || !unchanged {
         return;
     }
-    let (mut open, mut apply, mut cancel) = (true, false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+    // Taken, so the same Escape does not close a floating window too. A dialog or menu in front has it first.
+    let escape = !crate::framework::overlay_open(app, ctx) && crate::framework::take_escape(ctx);
+    let (mut open, mut apply, mut cancel) = (true, false, escape);
     egui::Window::new(crate::localization::text("Note Properties"))
         .open(&mut open)
         .collapsible(false)
