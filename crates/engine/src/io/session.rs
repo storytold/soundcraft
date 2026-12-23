@@ -3,8 +3,8 @@ use super::bundle::save_session_bundle;
 use super::import::add_source;
 use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos};
 use super::{
-    Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
-    write_session,
+    Arc, Engine, EngineError, LeftOut, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text,
+    stored_path, write_session,
 };
 
 /// Save the session to `path` (a `.scraft` file). Audio that only exists in memory is written
@@ -16,20 +16,18 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     if cfg!(target_arch = "wasm32") {
         return save_session_bundle(e, path);
     }
-    let mut offline = Vec::new();
-    let (mut fresh, written, p) = write_session(e.session(), path, false, Some(&mut offline))?;
-    let written_doc = (!offline.is_empty()).then(|| Arc::new(fresh.clone()));
+    let mut left_out = LeftOut::default();
+    let (mut fresh, written, p) = write_session(e.session(), path, false, Some(&mut left_out))?;
     // A source saved as a link to its unreadable original stays an import here, so the next save
     // tries to copy it again.
-    for (i, _) in &offline {
+    for (i, _) in &left_out.links {
         if let (Some(now), Some(was)) = (fresh.sources.get_mut(*i), e.session().sources.get(*i)) {
             now.clone_from(was);
         }
     }
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
-    let left_out: Vec<usize> = offline.iter().map(|(i, _)| *i).collect();
-    let moved = rebind_streams(e.session_mut(), &p, &left_out);
+    let (moved, stuck) = rebind_streams(e.session_mut(), &p, &left_out.links);
     // Undo and Redo hold the session as it was: they play the copies too, not files that may go away.
     let copy_of = |s: &Session, src: &Source| {
         let audio = s.pool.get(src.id)?;
@@ -43,23 +41,35 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
         },
     );
     e.path = Some(p.to_string_lossy().into_owned());
-    match written_doc {
-        // With audio left out the session still has unsaved work, and keeps its autosave.
-        Some(doc) => e.saved = doc,
-        None => e.mark_clean(),
+    if left_out.links.is_empty() {
+        e.mark_clean();
+    } else {
+        // With audio left out the session still has unsaved work, and keeps its autosave. What was
+        // saved names the links, and plays the copies made: no other original stays open for it.
+        let mut saved = e.session().clone();
+        for (i, link) in left_out.links {
+            if let Some(src) = saved.sources.get_mut(i) {
+                *src = link;
+            }
+        }
+        e.saved = Arc::new(saved);
     }
-    offline.into_iter().for_each(|(_, why)| e.message(why));
+    left_out.why.into_iter().chain(stuck).for_each(|why| e.message(why));
     Ok(written)
 }
 
+/// Audio replaced, with what plays instead.
+type Moved = Vec<(Arc<SourceAudio>, Arc<SourceAudio>)>;
+
 /// Makes the streamed sources of `s` play the files the save at `saved` names. Returns the audio
-/// replaced, each with what plays instead. The sources at the indices `left_out` were not saved.
-fn rebind_streams(s: &mut Session, saved: &Path, left_out: &[usize]) -> Vec<(Arc<SourceAudio>, Arc<SourceAudio>)> {
-    let mut moved = Vec::new();
+/// replaced, and what to say about the files saved that can't be opened, so that the ones they were
+/// copied from still play. The sources in `left_out` were not saved.
+fn rebind_streams(s: &mut Session, saved: &Path, left_out: &[(usize, Source)]) -> (Moved, Vec<String>) {
+    let (mut moved, mut stuck) = (Moved::new(), Vec::new());
     let rate = s.sample_rate.hz();
     let mut files = DecodedFiles::new();
     for (i, src) in s.sources.clone().into_iter().enumerate() {
-        if linked(&src) || left_out.contains(&i) {
+        if linked(&src) || left_out.iter().any(|(k, _)| *k == i) {
             continue;
         }
         let Some(old) = s.pool.get(src.id).cloned() else { continue };
@@ -70,12 +80,19 @@ fn rebind_streams(s: &mut Session, saved: &Path, left_out: &[usize]) -> Vec<(Arc
         if super::same_path(st.path(), &abs) {
             continue;
         }
-        if let Ok(audio) = decode_file(&mut files, &abs, rate, false) {
-            s.pool.insert(src.id, Arc::clone(&audio));
-            moved.push((old, audio));
+        match decode_file(&mut files, &abs, rate, false) {
+            Ok(audio) => {
+                s.pool.insert(src.id, Arc::clone(&audio));
+                moved.push((old, audio));
+            }
+            Err(err) => stuck.push(format!(
+                "{}: saved, but the saved file can't be opened, so it still plays from {} until the session is opened again: {err}",
+                src.name,
+                st.path().display()
+            )),
         }
     }
-    moved
+    (moved, stuck)
 }
 
 /// Write a copy of the session (and any audio it needs) without touching the open document —
@@ -85,9 +102,12 @@ pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
 }
 
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
-/// clean the session that stays open.
-pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, false, None).map(|(_, n, _)| n)
+/// clean the session that stays open. Returns how many audio files were written, and what could
+/// not be copied because its original can't be read any more: the copy links to it, as a save does.
+pub fn save_session_copy(e: &Engine, path: &str) -> Result<(usize, Vec<String>)> {
+    let mut left_out = LeftOut::default();
+    let (_, written, _) = write_session(e.session(), path, false, Some(&mut left_out))?;
+    Ok((written, left_out.why))
 }
 
 /// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).

@@ -414,8 +414,11 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
             }
         }
         // (a file that can't be read this way is decoded below, which says what is wrong with it)
-        if let Ok(d) = decode_in_place(path, rate, warning) {
-            return Ok(d);
+        let cancelled = || large.is_some_and(|l| l.cancel.load(std::sync::atomic::Ordering::Relaxed));
+        match decode_in_place(path, rate, warning, &cancelled) {
+            Ok(d) => return Ok(d),
+            Err(_) if cancelled() => return Err(EngineError::Io(format!("{name}: {CANCELLED}"))),
+            Err(_) => {}
         }
     }
     if let Some(large) = large {
@@ -465,11 +468,13 @@ fn plays_from_disk(_: &Path, _: u32) -> bool {
 
 /// An import that plays the file at `path` from where it is until a save copies it into the
 /// session. As for a link ([`decode_link`]), each block is checked as it is read: a file changed
-/// before that save fails to play or save, and never puts other audio in the session.
+/// before that save fails to play or save, and never puts other audio in the session. Refused for
+/// a file the session couldn't open again from the path it stores, and once `stop` says to give up.
 #[cfg(any(unix, windows))]
-fn decode_in_place(path: &str, rate: u32, warning: Option<String>) -> Result<DecodedImport> {
+fn decode_in_place(path: &str, rate: u32, warning: Option<String>, stop: &dyn Fn() -> bool) -> Result<DecodedImport> {
     let file = Path::new(path);
-    let loaded = super::managed::load(file, None, None, rate, false)?;
+    Link::storable(&std::path::absolute(file).map_err(|e| EngineError::Io(format!("{path}: {e}")))?)?;
+    let loaded = super::managed::load_until(file, rate, stop)?;
     Ok(DecodedImport {
         key: file_key(file),
         rate,
@@ -483,7 +488,7 @@ fn decode_in_place(path: &str, rate: u32, warning: Option<String>) -> Result<Dec
 }
 
 #[cfg(not(any(unix, windows)))]
-fn decode_in_place(path: &str, _: u32, _: Option<String>) -> Result<DecodedImport> {
+fn decode_in_place(path: &str, _: u32, _: Option<String>, _: &dyn Fn() -> bool) -> Result<DecodedImport> {
     Err(EngineError::Io(format!("{path}: not played from disk here")))
 }
 

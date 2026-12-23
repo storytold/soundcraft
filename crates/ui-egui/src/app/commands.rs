@@ -76,7 +76,9 @@ impl SoundApp {
 
     /// Says what an import or a save that went through could not do.
     fn say_warning(&mut self, id: &str, result: &Value) {
-        if let Some(why) = result["warning"].as_str().filter(|_| matches!(id, "file.import_audio" | "session.save" | "session.save_as")) {
+        let says =
+            matches!(id, "file.import_audio" | "session.save" | "session.save_as" | "session.save_copy" | "file.export_selected_tracks_as_session");
+        if let Some(why) = result["warning"].as_str().filter(|_| says) {
             self.ui.say(crate::localization::error_text(why));
         }
     }
