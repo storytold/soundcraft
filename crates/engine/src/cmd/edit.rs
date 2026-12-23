@@ -853,7 +853,8 @@ fn trim_to_file(e: &mut Engine, p: &Value, start: bool, end: bool) -> Result<Val
 }
 
 /// Moves the `start` and the `end` of each clip to that of the selection, or as far as its file reaches and its
-/// neighbours leave room. A trim of one end leaves a clip outside the selection alone: nothing of it would be left.
+/// neighbours leave room. A trim of one end only extends: it leaves alone a clip outside the selection (nothing of it
+/// would be left) and a clip whose named end already reaches the selection edge (it would shrink).
 fn trim_to_fill(e: &mut Engine, p: &Value, cmd: &str, start: bool, end: bool) -> Result<Value> {
     let r = range_param(e, cmd, p)?;
     let ids = clip_ids_param(e, p);
@@ -863,7 +864,7 @@ fn trim_to_fill(e: &mut Engine, p: &Value, cmd: &str, start: bool, end: bool) ->
         if let Some((frames, lo, hi)) = trim_limits(s, id)
             && let Some(c) = s.find_clip_mut(id)
         {
-            if start != end && !c.range().overlaps(&r) {
+            if start != end && (!c.range().overlaps(&r) || (start && c.start <= r.start) || (end && c.end() >= r.end)) {
                 continue;
             }
             let (file_start, file_end) = file_span(c, frames);
@@ -1917,6 +1918,19 @@ mod tests {
             let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 20_000)]);
             let r = e.execute(id, &json!({"clips": ids, "start": start, "end": start + 5_000})).unwrap();
             assert_eq!((bounds(&e, t), &r["trimmed"]), (vec![(20_000, 30_000, 20_000)], &json!(0)), "{id}");
+        }
+    }
+
+    /// Selecting across a gap picks up the clips on both sides: only the one whose named end is in the gap moves.
+    #[test]
+    fn a_trim_of_one_end_does_not_shrink_a_clip_past_the_selection_edge() {
+        for (id, expected) in [
+            ("edit.trim_start_to_fill_selection", [(0, 10_000, 0), (10_000, 30_000, 10_000)]),
+            ("edit.trim_end_to_fill_selection", [(0, 20_000, 0), (20_000, 30_000, 20_000)]),
+        ] {
+            let (mut e, t, ids) = trim_session(&[(0, 10_000, 0), (20_000, 10_000, 20_000)]);
+            let r = e.execute(id, &json!({"clips": ids, "start": 5_000, "end": 25_000})).unwrap();
+            assert_eq!((bounds(&e, t), &r["trimmed"]), (expected.to_vec(), &json!(1)), "{id}");
         }
     }
 
