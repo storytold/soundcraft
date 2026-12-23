@@ -60,6 +60,9 @@ fn an_insert_follows_its_lane_inside_the_block() {
 #[test]
 fn a_tempo_synced_plugin_keeps_its_place_in_the_song() {
     let (mut s, t) = with_insert("auto_pan");
+    // On the beat clock, where it is in its cycle comes from the song's position.
+    let params = &mut s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().params;
+    params.extend([("trigger".into(), 2.0), ("link_tempo".into(), 1.0), ("duration".into(), 0.0)]);
     automate(&mut s, t, 0, "width", &moves(0.0, 100.0));
     same_in_any_block(&s);
 }
