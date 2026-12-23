@@ -1,4 +1,5 @@
 use super::{Engine, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+use soundcraft_playback::record::Recorder;
 
 pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
     engine.set_live_plugins(Some(player.live_plugins()));
@@ -39,7 +40,7 @@ impl SoundApp {
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
-        match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
+        match Recorder::open_with(&self.ui.audio) {
             Ok(r) => {
                 if let Some(p) = &self.player {
                     p.set_input(std::sync::Arc::clone(&r.monitor));
@@ -89,9 +90,8 @@ impl SoundApp {
     /// as a slow disk loses input.
     pub(super) fn watch_input(&mut self) {
         let recording = self.engine.transport.recording;
-        let Some(r) = &mut self.recorder else { return };
-        let Some(trouble) = r.trouble() else {
-            let lost = r.lost_ms();
+        let Some(trouble) = self.recorder.iter_mut().chain(&mut self.bus_recorders).find_map(Recorder::trouble) else {
+            let lost = self.recorder.iter().chain(&self.bus_recorders).map(Recorder::lost_ms).max().unwrap_or(0);
             if recording && lost > self.lost_shown {
                 self.lost_shown = lost;
                 self.ui.status = crate::localized_format!("The disk is too slow: this take has lost {lost} ms of input so far.", lost = lost);
@@ -281,10 +281,16 @@ mod tests {
 }
 
 /// Whether a track needs the audio input opened: an audio track (or an aux) that is
-/// record-enabled or input-monitored. A MIDI or instrument track listens to MIDI devices, so
-/// arming one does not open an audio device or complain that there is none.
+/// record-enabled or input-monitored ([`takes_audio_input`]).
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
-    s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm))
+    s.tracks.iter().any(|t| takes_audio_input(t) && (t.mixer.input_monitor || t.mixer.record_arm))
+}
+
+/// Whether what a track records and monitors comes from the audio input. A MIDI or instrument
+/// track listens to MIDI devices, and one whose input is a bus to the mix, so arming either does
+/// not open an audio device or complain that there is none.
+pub(super) fn takes_audio_input(t: &soundcraft_model::Track) -> bool {
+    !t.kind.is_midi() && !matches!(t.mixer.input, soundcraft_model::Route::Bus(_))
 }
 
 #[cfg(test)]
@@ -368,7 +374,7 @@ mod reopen_tests {
 #[cfg(test)]
 mod audio_input_tests {
     use super::wants_audio_input;
-    use soundcraft_model::{ChannelFormat, Session, TrackKind};
+    use soundcraft_model::{ChannelFormat, Route, Session, TrackKind};
 
     #[test]
     fn only_audio_tracks_ask_for_the_audio_input() {
@@ -385,6 +391,19 @@ mod audio_input_tests {
         s.track_mut(vox).unwrap().mixer.input_monitor = false;
         s.track_mut(vox).unwrap().mixer.record_arm = true;
         assert!(wants_audio_input(&s));
+    }
+
+    /// It listens to the mix.
+    #[test]
+    fn an_audio_track_whose_input_is_a_bus_does_not_ask_for_the_audio_input() {
+        let mut s = Session::default();
+        let vox = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let bus = s.add_bus("Mix", ChannelFormat::Stereo);
+        let mixer = &mut s.track_mut(vox).unwrap().mixer;
+        (mixer.record_arm, mixer.input_monitor) = (true, true);
+        assert!(wants_audio_input(&s));
+        s.track_mut(vox).unwrap().mixer.input = Route::Bus(bus);
+        assert!(!wants_audio_input(&s));
     }
 }
 

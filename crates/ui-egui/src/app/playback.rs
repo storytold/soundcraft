@@ -1,6 +1,8 @@
 use super::audio::{age_meters, feed_meter};
 use super::plugins::failed_plugin_status;
 use super::{Gesture, MainWindow, MeterDisplay, Range, Samples, SoundApp, TrackId, TransportRequest, json};
+use soundcraft_engine::io::TakePlan;
+use soundcraft_playback::record::Recorder;
 
 /// Whether another automation-write pass is due: the transport moved at least
 /// `step` since `last` in either direction. `last == i64::MIN` marks "never
@@ -155,7 +157,10 @@ impl SoundApp {
         // A pass records audio, MIDI or both: it needs one of them ready. The audio input is
         // only opened for audio tracks. An inactive track keeps its record button but takes no
         // part (`plan_takes` leaves it out too), so it must not make the pass an audio one.
-        let audio_tracks = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && !t.kind.is_midi());
+        let audio = |t: &&soundcraft_model::Track| t.mixer.record_arm && !t.inactive && !t.kind.is_midi();
+        // One that would record its own output can't be recorded. It is named, and the others are.
+        let refused = soundcraft_engine::io::refused_takes(self.engine.session());
+        let audio_tracks = self.engine.session().tracks.iter().filter(audio).count() > refused.len();
         let midi_tracks = soundcraft_engine::io::records_midi(&self.engine);
         let midi_ready = midi_tracks && self.midi_connected();
         if midi_tracks && self.midi_pass_pending() {
@@ -165,7 +170,7 @@ impl SoundApp {
             .into();
             return;
         }
-        if audio_tracks {
+        if self.engine.session().tracks.iter().filter(audio).any(super::audio::takes_audio_input) {
             self.ensure_input();
         }
         let takes = if audio_tracks {
@@ -181,23 +186,33 @@ impl SoundApp {
         } else if midi_ready {
             // MIDI alone makes a pass.
             Vec::new()
+        } else if !refused.is_empty() {
+            self.ui.say(crate::localized_format!("Cannot record: {err}", err = refused.join(". ")));
+            return;
         } else {
             self.ui.status =
                 crate::localization::text("Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)").into();
             return;
         };
+        if !refused.is_empty() {
+            self.ui.say(refused.join(". "));
+        }
         self.lost_shown = 0;
         self.begin_midi_take();
+        // Punch in on the fly at the current playhead.
+        let punched_in = self.is_playing().then(|| self.position());
         if let Some(p) = &self.player {
+            if !self.bus_recorders.is_empty() {
+                p.record_busses(&self.bus_recorders, punched_in);
+            }
             p.set_recording(true);
         }
-        let already_playing = self.is_playing();
         self.engine.transport.recording = true;
         self.record_heard_lag = 0;
-        if already_playing {
-            // Punch in on the fly at the current playhead. The player hears it one output
-            // latency later: MIDI played from the press on is heard from that much before it.
-            self.record_start = self.position();
+        if let Some(at) = punched_in {
+            // The player hears it one output latency later: MIDI played from the press on is heard
+            // from that much before it.
+            self.record_start = at;
             let rate = self.engine.session().sample_rate.hz();
             self.record_heard_lag = self.player.as_ref().map_or(0, |p| p.heard_lag(rate));
             self.punch = None;
@@ -240,18 +255,27 @@ impl SoundApp {
         }
     }
 
-    /// Arm the input for the record-enabled tracks. The takes go into the Media Folder set to
-    /// record into when there is one (refused while it isn't connected); otherwise a session never
-    /// saved records into its autosave folder. Returns the takes it records.
+    /// Arm the input for the record-enabled tracks, and a recorder for each take of a bus. The takes
+    /// go into the Media Folder set to record into when there is one (refused while it isn't
+    /// connected); otherwise a session never saved records into its autosave folder. Returns the
+    /// takes it records.
     fn arm_recorder(&mut self) -> Result<Vec<soundcraft_engine::io::Take>, String> {
         let media_folder = soundcraft_engine::io::record_folder(&self.engine).map_err(|e| e.to_string())?;
         // Takes recorded into a Media Folder don't need a folder for a session never saved, so
         // without an autosave folder no temporary one is made for them.
         let unsaved_dir = if media_folder.is_some() && self.autosave_dir.is_none() { std::path::PathBuf::new() } else { self.unsaved_media_dir()? };
-        let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
-        let mut plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels).map_err(|e| e.to_string())?;
+        let input = self.recorder.as_ref().map(|r| (r.channels, r.sample_rate));
+        let mut plan =
+            soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, input.map_or(0, |(channels, _)| channels)).map_err(|e| e.to_string())?;
         if plan.is_empty() {
             return Err(crate::localization::text("no audio track is record-enabled").into());
+        }
+        if input.is_none() && plan.iter().any(|(_, from, _)| matches!(from, TakePlan::Input(_))) {
+            return Err(crate::localization::text("no audio input device").into());
+        }
+        // The player makes the busses.
+        if self.player.is_none() && plan.iter().any(|(_, from, _)| matches!(from, TakePlan::Bus(..))) {
+            return Err(crate::localization::text("no audio output device").into());
         }
         // The takes are unsaved work: on Unix the folder they go into is owner-only, like the
         // autosaves, before the recorder makes anything in it (other systems get the folder's
@@ -267,16 +291,31 @@ impl SoundApp {
         }
         let takes = plan
             .iter()
-            .map(|(track, inputs, path)| soundcraft_engine::io::Take { track: *track, path: path.clone(), channels: inputs.len() })
+            .map(|(track, from, path)| soundcraft_engine::io::Take { track: *track, path: path.clone(), channels: from.channels() })
             .collect();
+        let session_rate = self.engine.session().sample_rate.hz();
         // Each take file holds no more than the session can read back; a longer take goes on in the next.
-        let files = soundcraft_playback::record::TakeFiles {
+        let files = |rate| soundcraft_playback::record::TakeFiles {
             create_parent: media_folder.is_none(),
-            samples: soundcraft_engine::io::take_file_samples(r.sample_rate, self.engine.session().sample_rate.hz()),
+            samples: soundcraft_engine::io::take_file_samples(rate, session_rate),
             part: soundcraft_engine::io::take_part,
             header: soundcraft_engine::io::take_header,
         };
-        r.arm(plan, files)?;
+        let (mut inputs, mut busses) = (Vec::new(), Vec::new());
+        for (track, from, path) in plan {
+            match from {
+                TakePlan::Input(channels) => inputs.push((track, channels, path)),
+                TakePlan::Bus(bus, format) => {
+                    let mut take = Recorder::of_bus(bus, format, session_rate);
+                    take.arm(vec![(track, (0..take.channels).collect(), path)], files(session_rate))?;
+                    busses.push(take);
+                }
+            }
+        }
+        if let Some(r) = self.recorder.as_mut().filter(|_| !inputs.is_empty()) {
+            r.arm(inputs, files(r.sample_rate))?;
+        }
+        self.bus_recorders = busses;
         Ok(takes)
     }
 
@@ -324,13 +363,22 @@ impl SoundApp {
         let plan = self.take_plan.take();
         self.punch = None;
         self.autosaved_rev = 0;
-        // The recorder can already be gone (tests run headless): the plan still names the takes,
-        // so place what it holds; with neither, there is nothing to place.
-        let (takes, problem) = match (&mut self.recorder, &plan) {
-            (Some(r), _) => r.finish(),
-            (None, Some(plan)) => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
-            (None, None) => (Vec::new(), None),
+        let recorded: Vec<_> = self.recorder.iter_mut().chain(&mut self.bus_recorders).map(Recorder::finish).collect();
+        let (takes, problem) = match &plan {
+            // The recorder can already be gone (tests run headless): the plan still names the takes,
+            // so place what it holds; with neither, there is nothing to place.
+            Some(plan) if recorded.is_empty() => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
+            _ => recorded.into_iter().fold((Vec::new(), None), |(mut takes, problem), (more, other)| {
+                takes.extend(more);
+                (takes, problem.or(other))
+            }),
         };
+        if !self.bus_recorders.is_empty() {
+            self.bus_recorders.clear();
+            if let Some(p) = &self.player {
+                p.record_busses(&[], None);
+            }
+        }
         let midi_confirmed = self.await_midi_capture(midi_pass);
         // Where the pass ended: the audio engine's own position is the freshest.
         let engine_at = self.player.as_ref().map(|p| p.position());
@@ -766,6 +814,7 @@ impl SoundApp {
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
                     self.recorder_failed = false;
+                    self.bus_recorders.clear();
                     self.punch = None;
                     self.gesture = None;
                     self.touched.clear();
@@ -915,6 +964,9 @@ fn send_lane(slot: usize) -> String {
     let letter = u8::try_from(slot).ok().and_then(|s| b'a'.checked_add(s)).map_or('?', char::from);
     format!("send_{letter}_level")
 }
+
+#[cfg(test)]
+mod bus_take_tests;
 
 #[cfg(test)]
 mod tests {

@@ -4,9 +4,10 @@ use super::import::{Link, MAX_IMPORT_SAMPLES, add_source_audio};
 #[cfg(test)]
 use super::session::{save_copy, save_session};
 use super::{
-    Arc, AudioBuffer, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Range, Samples, Session, SourceAudio, TrackId, probe_file,
-    read_file,
+    Arc, AudioBuffer, BusId, ChannelFormat, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Range, Samples, Session, SourceAudio,
+    TrackId, TrackKind, probe_file, read_file,
 };
+use soundcraft_model::{Bus, Route, Track};
 
 /// A recording's plan, made when it starts: each record-enabled track's take file, where the
 /// takes start on the timeline, the loop length they split into when loop recording, and the
@@ -16,7 +17,8 @@ pub struct Recording {
     pub start: Samples,
     pub pass: Option<Samples>,
     pub punch: Option<Range>,
-    /// The input's sample rate, which the take files are written at.
+    /// The input's sample rate, which its take files are written at. One of a bus is written at the
+    /// session's.
     pub rate: u32,
     pub takes: Vec<Take>,
 }
@@ -27,6 +29,46 @@ pub struct Take {
     pub track: TrackId,
     pub path: PathBuf,
     pub channels: usize,
+}
+
+/// What a take is recorded from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TakePlan {
+    /// The audio input: the input channel that each channel of the take records.
+    Input(Vec<usize>),
+    /// A bus, as a track of this format hears it.
+    Bus(BusId, ChannelFormat),
+}
+
+impl TakePlan {
+    /// The channels of the take.
+    pub fn channels(&self) -> usize {
+        match self {
+            TakePlan::Input(channels) => channels.len(),
+            TakePlan::Bus(_, format) => format.channels().min(soundcraft_mix::MAX_CHANNELS),
+        }
+    }
+}
+
+/// The audio tracks that are to be recorded.
+pub(super) fn audio_takes(s: &Session) -> impl Iterator<Item = &Track> {
+    s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive)
+}
+
+/// The bus that `t` has as its input, if its own output or a send of it leads back into that bus: a take of it would hold
+/// the track itself.
+pub(super) fn recorded_loop<'a>(s: &'a Session, t: &Track) -> Option<&'a Bus> {
+    let Route::Bus(input) = &t.mixer.input else { return None };
+    soundcraft_mix::feeds_itself(s, t).then(|| s.bus(*input)).flatten()
+}
+
+/// Why record-enabled audio tracks can't be recorded, one line for each ([`plan_takes`](super::plan_takes) leaves them out).
+pub fn refused_takes(s: &Session) -> Vec<String> {
+    let line = |t: &Track| {
+        let bus = &recorded_loop(s, t)?.name;
+        Some(format!("“{}” can't record “{bus}”: its output or a send leads back into that bus", t.name))
+    };
+    audio_takes(s).filter_map(line).collect()
 }
 
 /// The `part`-th file (2, 3, …) of a take whose first file is `first`: a take recorded into
@@ -604,8 +646,9 @@ mod record_tests {
         let gtr = armed(&mut e, "Gtr", "stereo", "In 3-4");
         write_take(&dir.join("Audio Files/Vox_01.wav"), 10);
         let plan = plan_takes(&e, &dir, 4).unwrap();
-        assert_eq!(plan, vec![(vox, vec![1], dir.join("Audio Files/Vox_02.wav")), (gtr, vec![2, 3], dir.join("Audio Files/Gtr_01.wav"))]);
-        assert_eq!(plan_takes(&e, &dir, 2).unwrap()[1].1, vec![0, 1]);
+        let input = |channels: &[usize]| TakePlan::Input(channels.to_vec());
+        assert_eq!(plan, vec![(vox, input(&[1]), dir.join("Audio Files/Vox_02.wav")), (gtr, input(&[2, 3]), dir.join("Audio Files/Gtr_01.wav"))]);
+        assert_eq!(plan_takes(&e, &dir, 2).unwrap()[1].1, input(&[0, 1]));
 
         let session = dir.join("Song.scraft").to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": session})).unwrap();
@@ -619,6 +662,88 @@ mod record_tests {
         e.execute("edit.undo", &json!({})).unwrap();
         assert!(e.session().find_clip(clips[0]).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What each record-enabled audio track is to record.
+    fn planned(e: &Engine) -> Vec<(TrackId, TakePlan)> {
+        plan_takes(e, Path::new("."), 2).unwrap().into_iter().map(|(track, from, _)| (track, from)).collect()
+    }
+
+    /// The bus called `name`.
+    fn bus(e: &Engine, name: &str) -> BusId {
+        e.session().busses.iter().find(|b| b.name == name).unwrap().id
+    }
+
+    /// A stereo track for each of `kinds`, `Vox` first, which records the bus `Mix`. Each gets its input and its output.
+    fn routed(kinds: &[(&str, &str, &str)]) -> (Engine, TrackId) {
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "stereo", "Mix");
+        for (n, (kind, input, output)) in kinds.iter().enumerate() {
+            let id = e.execute("track.new", &json!({"name": format!("T{n}"), "kind": kind, "format": "stereo"})).unwrap()["tracks"][0].clone();
+            e.execute("track.input", &json!({"tracks": [id], "input": input})).unwrap();
+            e.execute("track.output", &json!({"tracks": [id], "output": output})).unwrap();
+        }
+        (e, vox)
+    }
+
+    /// It recorded hardware input 1.
+    #[test]
+    fn a_track_whose_input_is_a_bus_records_that_bus_in_its_own_format() {
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "stereo", "Mix");
+        let mono = armed(&mut e, "Mono", "mono", "Mix");
+        let mic = armed(&mut e, "Mic", "mono", "In 2");
+        let mix = bus(&e, "Mix");
+        let takes =
+            [(vox, TakePlan::Bus(mix, ChannelFormat::Stereo)), (mono, TakePlan::Bus(mix, ChannelFormat::Mono)), (mic, TakePlan::Input(vec![1]))];
+        assert_eq!(planned(&e), takes);
+        assert_eq!(takes.map(|(_, from)| from.channels()), [2, 1, 1]);
+        assert_eq!(TakePlan::Bus(mix, ChannelFormat::Ambisonics(4)).channels(), soundcraft_mix::MAX_CHANNELS, "as many as the mixer makes");
+    }
+
+    /// Only a damaged session has such an input: deleting a bus takes its tracks off it.
+    #[test]
+    fn a_track_whose_input_bus_is_gone_records_no_input() {
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "stereo", "Mix");
+        e.session_mut().busses.clear();
+        assert_eq!(planned(&e), [(vox, TakePlan::Input(vec![crate::no_input::NO_INPUT_CHANNEL; 2]))]);
+    }
+
+    /// Its take would hold the track itself, however many tracks its sound passes on the way.
+    #[test]
+    fn a_track_that_leads_back_into_the_bus_it_records_gets_no_take() {
+        let ways: [&[(&str, &str, &str)]; 4] =
+            [&[], &[("aux", "Back", "Mix")], &[("aux", "Back", "Further"), ("folder", "Further", "Mix")], &[("audio", "Back", "Mix")]];
+        for way in ways {
+            let (mut e, vox) = routed(way);
+            let mic = armed(&mut e, "Mic", "mono", "In 1");
+            assert_eq!(planned(&e).len(), 2, "{way:?}: its output is the main output so far");
+            assert_eq!(refused_takes(e.session()), [""; 0], "{way:?}");
+            let back = if way.is_empty() { "Mix" } else { "Back" };
+            e.execute("track.output", &json!({"tracks": [vox.0], "output": back})).unwrap();
+            assert_eq!(planned(&e), [(mic, TakePlan::Input(vec![0]))], "{way:?}: the other track is still recorded");
+            assert_eq!(refused_takes(e.session()), ["“Vox” can't record “Mix”: its output or a send leads back into that bus"], "{way:?}");
+        }
+    }
+
+    #[test]
+    fn a_track_with_a_send_into_the_bus_it_records_gets_no_take() {
+        let (mut e, vox) = routed(&[]);
+        e.execute("mix.send", &json!({"tracks": [vox.0], "slot": 3, "bus": "Mix"})).unwrap();
+        assert_eq!(planned(&e), []);
+        assert_eq!(refused_takes(e.session()).len(), 1);
+    }
+
+    /// Two tracks may record one bus, and what a track records may go on to another bus.
+    #[test]
+    fn a_track_that_only_shares_busses_with_others_is_recorded() {
+        let (mut e, vox) = routed(&[("audio", "In 1", "Mix"), ("aux", "Next", "main")]);
+        e.execute("track.output", &json!({"tracks": [vox.0], "output": "Next"})).unwrap();
+        let other = armed(&mut e, "Other", "stereo", "Mix");
+        let mix = TakePlan::Bus(bus(&e, "Mix"), ChannelFormat::Stereo);
+        assert_eq!(planned(&e), [(vox, mix.clone()), (other, mix)]);
+        assert_eq!(refused_takes(e.session()), [""; 0]);
     }
 
     #[test]

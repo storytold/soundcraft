@@ -265,6 +265,8 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> Vec<
             t.mixer.volume_db = 0.0;
             t.mixer.mute = false;
             t.mixer.solo = false;
+            // Its clips are committed, not the bus that it may hear as its input.
+            t.mixer.input_monitor = false;
             t.mixer.output = Route::Main;
             t.mixer.pan = match t.channels() {
                 1 => vec![0.0],

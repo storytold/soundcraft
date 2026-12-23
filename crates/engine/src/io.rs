@@ -40,8 +40,8 @@ pub use midi_take::{
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    Recording, Take, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder, take_file_samples,
-    take_header, take_into, take_part,
+    Recording, Take, TakePlan, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder, refused_takes,
+    take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
 pub(crate) use render::render_track_checked;
@@ -2612,13 +2612,14 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
     .map_err(|error| EngineError::Io(error.to_string()))
 }
 
-/// The record-enabled audio tracks, each with the input channels it records (those its input
-/// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
-/// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
-/// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
+/// The record-enabled audio tracks, each with what it records (the bus that is its input, or the
+/// input channels its input route names, "In 3" → 2, wrapped to the device's `input_channels`; with
+/// no input, [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new
+/// take file `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
 /// A name whose first file or any later part is already there is skipped; an error names the track
-/// when none of the 1,000 names after the session's sources is free.
-pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, Vec<usize>, PathBuf)>> {
+/// when none of the 1,000 names after the session's sources is free. A track that would record its
+/// own output is left out ([`refused_takes`]).
+pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, TakePlan, PathBuf)>> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
@@ -2628,15 +2629,16 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
-    for t in s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive) {
+    for t in record::audio_takes(s).filter(|t| record::recorded_loop(s, t).is_none()) {
         let first = match &t.mixer.input {
             soundcraft_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
             _ => 0,
         };
-        let inputs = if t.mixer.input == soundcraft_model::Route::None {
-            vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
-        } else {
-            (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+        let from = match &t.mixer.input {
+            soundcraft_model::Route::Bus(bus) if s.bus(*bus).is_some() => TakePlan::Bus(*bus, t.format),
+            // A bus that is gone is no input either.
+            soundcraft_model::Route::None | soundcraft_model::Route::Bus(_) => TakePlan::Input(vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]),
+            _ => TakePlan::Input((0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()),
         };
         let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
         // A name is free only when neither its first file nor any later part of a take by that
@@ -2647,7 +2649,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
             EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
         })?;
         chosen.extend(path.file_name().and_then(OsStr::to_str).map(fold_case));
-        plan.push((t.id, inputs, path));
+        plan.push((t.id, from, path));
     }
     Ok(plan)
 }

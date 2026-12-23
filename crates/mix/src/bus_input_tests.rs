@@ -1,0 +1,219 @@
+//! Audio tracks whose input is a bus (#1931).
+
+use super::*;
+use craft_audio::AudioBuffer;
+use soundcraft_model::{Insert, SendSlot, SourceAudio, SourceId};
+use std::sync::Arc;
+
+const FRAMES: usize = 4096;
+const ALL: Range = Range { start: 0, end: FRAMES as i64 };
+
+/// A clip on `t` that plays `level` on its channels, at the full rise of a ramp: no two samples are alike.
+fn add_ramp(s: &mut Session, t: TrackId, level: f32) {
+    let source = SourceId(900 + t.0);
+    let ramp = |gain: f32| (0..FRAMES).map(|i| gain * (0.5 + 0.5 * i as f32 / FRAMES as f32)).collect();
+    let channels = s.track(t).unwrap().channels();
+    let channels = (0..channels).map(|c| ramp(level / (c + 1) as f32)).collect();
+    s.pool.insert(source, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "ramp", source, 0, 0, FRAMES as i64));
+}
+
+/// An insert that only delays, by 240 samples.
+fn delay() -> Option<Insert> {
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    comp.params.insert("ratio".into(), 1.0);
+    Some(comp)
+}
+
+/// `Rec`, the first track, hears the bus `Mix`, which `Source` plays into.
+struct Setup {
+    s: Session,
+    mix: BusId,
+    rec: TrackId,
+    source: TrackId,
+}
+
+fn setup() -> Setup {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let mix = s.add_bus("Mix", ChannelFormat::Stereo);
+    let rec = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Rec"));
+    let source = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Source"));
+    add_ramp(&mut s, source, 0.5);
+    s.track_mut(source).unwrap().mixer.output = Route::Bus(mix);
+    let mixer = &mut s.track_mut(rec).unwrap().mixer;
+    mixer.input = Route::Bus(mix);
+    mixer.input_monitor = true;
+    Setup { s, mix, rec, source }
+}
+
+/// The main mix is `want`, sample by sample, and it is not silence.
+fn assert_main_is(s: &Session, want: &[Vec<f32>], what: &str) {
+    let main = render_range(s, ALL, 512);
+    assert!(want.iter().flatten().any(|x| x.abs() > 0.1), "{what}: there is something to hear");
+    for (c, (got, want)) in main.iter().zip(want).enumerate() {
+        let off = got.iter().zip(want).position(|(a, b)| (a - b).abs() > 1e-4);
+        assert_eq!(off, None, "{what}: channel {c} differs from there on");
+    }
+}
+
+/// `render_bus` is what `file.bounce_mix` writes for the bus. Neither the order of the tracks nor a delay in them matters.
+#[test]
+fn an_audio_track_plays_the_bus_it_has_as_its_input() {
+    let Setup { mut s, mix, rec, source } = setup();
+    assert_main_is(&s, &render_bus(&s, mix, ALL, 512), "no delay");
+    for late in [source, rec] {
+        s.track_mut(late).unwrap().mixer.inserts[0] = delay();
+        assert_main_is(&s, &render_bus(&s, mix, ALL, 512), &format!("a delay on {late:?}"));
+        s.track_mut(late).unwrap().mixer.inserts[0] = None;
+    }
+}
+
+/// `Source` plays into `Mix` by way of two returns, the second of which comes first in the session.
+fn setup_with_returns() -> Setup {
+    let mut setup = setup();
+    let s = &mut setup.s;
+    let busses = ["First", "Second"].map(|name| s.add_bus(name, ChannelFormat::Stereo));
+    for (input, output) in [(busses[1], setup.mix), (busses[0], busses[1])] {
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        let mixer = &mut s.track_mut(aux).unwrap().mixer;
+        (mixer.input, mixer.output) = (Route::Bus(input), Route::Bus(output));
+    }
+    s.track_mut(setup.source).unwrap().mixer.output = Route::Bus(busses[0]);
+    setup
+}
+
+#[test]
+fn a_bus_is_heard_after_the_returns_that_play_into_it() {
+    let Setup { s, mix, .. } = setup();
+    let dry = render_bus(&s, mix, ALL, 512);
+    assert_main_is(&setup_with_returns().s, &dry, "through two returns");
+}
+
+/// The mixer worked out its order while the track played its clips.
+#[test]
+fn a_track_comes_after_the_returns_from_when_it_hears_the_bus() {
+    let Setup { mut s, rec, .. } = setup_with_returns();
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut heard = [0.0; 3];
+    for (b, hears) in [false, true, false].into_iter().enumerate() {
+        s.track_mut(rec).unwrap().mixer.input_monitor = hears;
+        let mut out = vec![vec![0.0; 512]; 2];
+        eng.render(&s, b as i64 * 512, 512, &mut out);
+        heard[b] = out[0][500];
+    }
+    assert!(heard[0] == 0.0 && heard[1] > 0.2 && heard[2] == 0.0, "{heard:?}");
+}
+
+/// The mixer renders on the audio thread, where it should not have to allocate for that.
+#[test]
+fn a_track_that_starts_or_stops_hearing_its_bus_makes_the_mixer_prepare_nothing() {
+    for hears in [true, false] {
+        let Setup { mut s, rec, .. } = setup();
+        s.track_mut(rec).unwrap().mixer.output = Route::Bus(s.add_bus("Next", ChannelFormat::Stereo));
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut prepared = |hears: bool| {
+            s.track_mut(rec).unwrap().mixer.input_monitor = hears;
+            eng.render(&s, 0, 512, &mut [vec![0.0; 512], vec![0.0; 512]]);
+            (eng.synced, eng.work.capacity(), eng.aux_fed.capacity())
+        };
+        assert_eq!(prepared(hears), prepared(!hears), "it heard the bus first: {hears}");
+    }
+}
+
+/// What a track that hears a bus sends on is in the busses of the tracks that hear those.
+#[test]
+fn a_track_can_hear_what_another_makes_of_a_bus() {
+    let Setup { mut s, mix, rec, .. } = setup();
+    let dry = render_bus(&s, mix, ALL, 512);
+    let next = s.add_bus("Next", ChannelFormat::Stereo);
+    let mixer = &mut s.track_mut(rec).unwrap().mixer;
+    mixer.output = Route::None;
+    let mut send = SendSlot::new(Route::Bus(next));
+    send.level_db = 0.0;
+    mixer.sends[0] = Some(send);
+    let last = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Last"));
+    let mixer = &mut s.track_mut(last).unwrap().mixer;
+    (mixer.input, mixer.input_monitor) = (Route::Bus(next), true);
+    assert_main_is(&s, &dry, "the second track");
+}
+
+#[test]
+fn a_bus_is_heard_in_the_format_of_the_track_as_an_aux_hears_it() {
+    let formats = [ChannelFormat::Mono, ChannelFormat::Stereo, ChannelFormat::Quad, ChannelFormat::Surround51];
+    for (bus, track) in formats.iter().flat_map(|b| formats.iter().map(move |t| (*b, *t))) {
+        let Setup { mut s, mix, rec, source } = setup();
+        s.outputs[0].format = track;
+        s.busses.iter_mut().find(|b| b.id == mix).unwrap().format = bus;
+        let channels = bus.channels();
+        let tr = s.track_mut(source).unwrap();
+        (tr.format, tr.mixer.pan) = (bus, if channels == 1 { vec![0.0] } else { vec![-1.0, 1.0] });
+        tr.playlist_mut().unwrap().clips.clear();
+        add_ramp(&mut s, source, 0.5);
+        let tr = s.track_mut(rec).unwrap();
+        (tr.format, tr.mixer.pan) = (track, if track.channels() == 1 { vec![0.0] } else { vec![-1.0, 1.0] });
+        let as_audio = render_range(&s, ALL, 512);
+        s.track_mut(rec).unwrap().kind = TrackKind::Aux;
+        assert!(as_audio.iter().flatten().any(|x| x.abs() > 0.1), "{bus:?} to {track:?}");
+        assert_eq!(as_audio, render_range(&s, ALL, 512), "{bus:?} to {track:?}");
+    }
+}
+
+/// `Source` listens to In 2 here, and the bus has that. In 1 is another signal.
+#[test]
+fn a_stopped_track_hears_what_is_played_into_its_bus_and_no_input_of_the_device() {
+    let Setup { mut s, source, rec, .. } = setup();
+    let mut heard = |rec_hears: bool| {
+        s.track_mut(rec).unwrap().mixer.input_monitor = rec_hears;
+        let tr = s.track_mut(source).unwrap();
+        (tr.format, tr.mixer.pan) = (ChannelFormat::Mono, vec![-1.0]);
+        (tr.mixer.input, tr.mixer.input_monitor) = (Route::Hardware("In 2".into()), true);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        (eng.input, eng.monitor_only) = (vec![vec![0.25; 512], vec![0.5; 512]], true);
+        let mut out = vec![vec![0.0; 512]; 2];
+        eng.render(&s, 0, 512, &mut out);
+        [out[0][500], out[1][500]]
+    };
+    assert_eq!(heard(true), [0.5, 0.0]);
+    assert_eq!(heard(false), [0.0, 0.0]);
+}
+
+/// The bus is late by the delay on `Source`. The clip plays as late, so the change is at the edges of the punch.
+#[test]
+fn a_recording_track_hears_the_bus_in_the_punch_and_its_clip_around_it() {
+    let Setup { mut s, rec, source, .. } = setup();
+    s.track_mut(source).unwrap().mixer.inserts[0] = delay();
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let mixer = &mut s.track_mut(rec).unwrap().mixer;
+    (mixer.record_arm, mixer.input_monitor) = (true, false);
+    add_ramp(&mut s, rec, 0.1);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let punch = Range::new(700, 1300);
+    (eng.recording, eng.punch) = (true, Some(punch));
+    let mut out = vec![vec![0.0; 512]; 2];
+    let mut left = Vec::new();
+    for b in 0..5 {
+        eng.render(&s, b * 512, 512, &mut out);
+        left.extend_from_slice(&out[0]);
+    }
+    assert_eq!(eng.latency, 240);
+    for (at, got) in left.iter().skip(eng.latency).enumerate() {
+        let level = if punch.contains(at as i64) { 0.5 } else { 0.1 };
+        let want = level * (0.5 + 0.5 * at as f32 / FRAMES as f32);
+        assert!((got - want).abs() < 1e-4, "sample {at}: {got}, want {want}");
+    }
+}
+
+/// Commit prints what is on the track.
+#[test]
+fn committing_a_track_that_hears_a_bus_renders_its_clips() {
+    let Setup { mut s, rec, .. } = setup();
+    add_ramp(&mut s, rec, 0.1);
+    let committed = render_track_pre_fader(&s, rec, ALL);
+    s.track_mut(rec).unwrap().mixer.input = Route::None;
+    s.track_mut(rec).unwrap().mixer.input_monitor = false;
+    assert!(committed.iter().flatten().any(|x| x.abs() > 0.05));
+    assert_eq!(committed, render_track_pre_fader(&s, rec, ALL));
+}

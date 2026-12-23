@@ -4,15 +4,20 @@
 //! block into a preallocated lock-free ring (it never locks or allocates), and a writer thread
 //! streams the ring into one WAV file per take, rewriting the header every second so a crash leaves
 //! a playable file. A take that fills its file goes on in a new one ([`TakeFiles`]).
+//!
+//! A take of a bus needs no device ([`Recorder::of_bus`]): the output callback copies the bus from the
+//! mix into the ring, with every block of the pass it plays ([`crate::Player::record_busses`]).
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use soundcraft_model::TrackId;
+use soundcraft_mix::{MAX_CHANNELS, MixEngine};
+use soundcraft_model::{BusId, ChannelFormat, TrackId};
+use soundcraft_time::{Range, Samples};
 
 /// What [`Recorder::finish`] returns: the files of the takes that hold audio, a take's files in
 /// order, and the first problem met.
@@ -144,11 +149,77 @@ impl Shared {
     }
 }
 
+/// A ring that holds [`RING_SECONDS`] of input for the writer.
+fn ring_for(rate: u32, channels: usize) -> CaptureRing {
+    CaptureRing::new((rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25))
+}
+
+/// A take of a bus as the output callback fills it. Only the callback uses the counts.
+pub(crate) struct BusTap {
+    bus: BusId,
+    /// The bus is recorded as a track of this format hears it.
+    format: ChannelFormat,
+    /// Where the take starts on the timeline; `None`: with the first block it is given.
+    start: Option<Samples>,
+    shared: Arc<Shared>,
+    /// Frames the pass has played since the start of the take ([`BusTap::UNSET`] before the first block).
+    played: AtomicI64,
+    /// Frames the take holds, silence that is due included.
+    held: AtomicI64,
+    /// Samples due as silence (see [`Shared::capture`]).
+    owed: AtomicUsize,
+}
+
+impl BusTap {
+    const UNSET: i64 = i64::MIN;
+
+    /// How many frames the bus is behind the mix's position by its delay compensation; 0 when it isn't being recorded.
+    pub(crate) fn behind(&self, mix: &MixEngine) -> Samples {
+        if self.shared.armed.load(Ordering::Relaxed) { Samples::try_from(mix.bus_latency(self.bus)).unwrap_or(0) } else { 0 }
+    }
+
+    /// The output callback's work after a block of a record pass: add what the bus holds, the `n` frames `mix` has just
+    /// rendered at `pos`. The bus is late by its delay compensation, and the take lines up with the tracks it was made
+    /// from: what the bus holds of the time before the take is left out, and what it doesn't hold (any more) is silence.
+    /// `scratch` has room for a block of the widest format.
+    pub(crate) fn capture(&self, mix: &MixEngine, pos: Samples, looped: Option<Range>, n: usize, scratch: &mut (Vec<Vec<f32>>, Vec<f32>)) {
+        if !self.shared.armed.load(Ordering::Acquire) {
+            return;
+        }
+        let channels = self.format.channels().clamp(1, MAX_CHANNELS);
+        let mut played = self.played.load(Ordering::Relaxed);
+        if played == Self::UNSET {
+            // Punched in while playing, the take starts before this block, in the round before if the loop went round.
+            played = pos.saturating_sub(self.start.unwrap_or(pos));
+            if let Some(l) = looped.filter(|_| played < 0) {
+                played = played.saturating_add(l.len());
+            }
+        }
+        self.played.store(played.saturating_add(n as i64), Ordering::Relaxed);
+        // How far the bus is ahead of the end of the take, if it is, and how far behind. That changes when the delay does.
+        let ahead = played.saturating_sub(self.behind(mix)).saturating_sub(self.held.load(Ordering::Relaxed));
+        let (missing, skip) = (usize::try_from(ahead).unwrap_or(0), usize::try_from(ahead.saturating_neg()).unwrap_or(0).min(n));
+        self.held.fetch_add((missing + n - skip) as i64, Ordering::Relaxed);
+        let mut owed = self.owed.load(Ordering::Relaxed).saturating_add(missing.saturating_mul(channels));
+        let (heard, frames) = scratch;
+        if let (Some(heard), Some(frames)) = (heard.get_mut(..channels), frames.get_mut(..(n - skip) * channels)) {
+            mix.read_bus(self.bus, self.format, n, heard);
+            for (i, x) in frames.iter_mut().enumerate() {
+                *x = heard.get(i % channels).and_then(|c| c.get(skip + i / channels)).copied().unwrap_or(0.0);
+            }
+            self.shared.capture(frames, &mut owed);
+        }
+        self.owed.store(owed, Ordering::Relaxed);
+    }
+}
+
 pub struct Recorder {
     shared: Arc<Shared>,
     /// Live input for monitoring (always fed while the input stream runs).
     pub monitor: Arc<InputRing>,
     _stream: Option<cpal::Stream>,
+    /// The bus it records, as a track of this format hears it, instead of a device's input.
+    bus: Option<(BusId, ChannelFormat)>,
     pub device_name: String,
     pub sample_rate: u32,
     pub channels: usize,
@@ -270,8 +341,7 @@ impl Recorder {
         let mut config = cfg.config();
         config.buffer_size = crate::devices::buffer_size(audio.buffer_size, cfg.buffer_size());
         let channels = usize::from(config.channels).max(1);
-        let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
-        let shared = Arc::new(Shared::new(ring));
+        let shared = Arc::new(Shared::new(ring_for(config.sample_rate, channels)));
         let monitor = InputRing::new(usize::from(config.channels), config.sample_rate);
         let build = |config: cpal::StreamConfig| match format {
             cpal::SampleFormat::I32 => build_input::<i32>(&device, config, &shared, &monitor),
@@ -290,7 +360,32 @@ impl Recorder {
         };
         stream.play().map_err(|e| e.to_string())?;
         let seen = (0, Instant::now());
-        Ok(Recorder { monitor, shared, _stream: Some(stream), device_name: name, sample_rate: config.sample_rate, channels, writer: None, seen })
+        let (stream, sample_rate) = (Some(stream), config.sample_rate);
+        Ok(Recorder { monitor, shared, _stream: stream, bus: None, device_name: name, sample_rate, channels, writer: None, seen })
+    }
+
+    /// A recorder for a take of `bus` as a track of `format` hears it, at the session's rate. It has no device: once
+    /// armed, [`crate::Player::record_busses`] makes the output callback feed it.
+    pub fn of_bus(bus: BusId, format: ChannelFormat, sample_rate: u32) -> Recorder {
+        let channels = format.channels().clamp(1, MAX_CHANNELS);
+        Recorder {
+            shared: Arc::new(Shared::new(ring_for(sample_rate, channels))),
+            monitor: InputRing::new(1, 0),
+            _stream: None,
+            bus: Some((bus, format)),
+            device_name: String::new(),
+            sample_rate,
+            channels,
+            writer: None,
+            seen: (0, Instant::now()),
+        }
+    }
+
+    /// What the output callback needs to feed the take of a bus that starts at `start` (see [`BusTap::start`]).
+    pub(crate) fn tap(&self, start: Option<Samples>) -> Option<BusTap> {
+        let (bus, format) = self.bus?;
+        let (shared, played) = (Arc::clone(&self.shared), AtomicI64::new(BusTap::UNSET));
+        Some(BusTap { bus, format, start, shared, played, held: AtomicI64::new(0), owed: AtomicUsize::new(0) })
     }
 
     /// The input latency the audio backend reports: from when an input callback's first frame was
@@ -343,6 +438,10 @@ impl Recorder {
     pub fn trouble(&mut self) -> Option<Trouble> {
         if let Some(e) = self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
             return Some(Trouble::Disk(e));
+        }
+        if self.bus.is_some() {
+            // Fed by the output, whose trouble the player reports ([`crate::Player::trouble`]).
+            return None;
         }
         let name = &self.device_name;
         match self.shared.fault.load(Ordering::Relaxed) {
@@ -634,6 +733,7 @@ mod tests {
             shared: Arc::clone(shared),
             monitor: InputRing::new(1, 48_000),
             _stream: None,
+            bus: None,
             device_name: "Mic In".into(),
             sample_rate: 48_000,
             channels: 1,
@@ -665,6 +765,19 @@ mod tests {
         let gone = Arc::new(Shared::new(CaptureRing::new(64)));
         gone.fault.store(GONE, Ordering::Relaxed);
         assert_eq!(recorder(&gone).trouble(), Some(Trouble::Device("“Mic In” is unavailable".into())));
+    }
+
+    /// It has no device that could stop sending audio.
+    #[test]
+    fn only_the_disk_is_trouble_for_a_take_of_a_bus() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(64)));
+        let mut r = recorder(&shared);
+        r.bus = Some((BusId(1), ChannelFormat::Mono));
+        shared.armed.store(true, Ordering::Release);
+        r.seen.1 = Instant::now().checked_sub(STALL).unwrap();
+        assert_eq!(r.trouble(), None);
+        *shared.failed.lock().unwrap() = Some("Vox_01.wav: no space left".into());
+        assert_eq!(r.trouble(), Some(Trouble::Disk("Vox_01.wav: no space left".into())));
     }
 
     #[test]

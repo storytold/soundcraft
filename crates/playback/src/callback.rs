@@ -155,6 +155,10 @@ pub(crate) struct AudioState {
     recording: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
+    /// The takes of busses the recording fills ([`crate::Player::record_busses`]).
+    taps: Option<Arc<[record::BusTap]>>,
+    /// Scratch for them: a block of the widest bus, planar and interleaved.
+    tapped: (Vec<Vec<f32>>, Vec<f32>),
     midi: Option<Arc<midi::MidiFeed>>,
     /// Live MIDI events of this callback not played yet: frames (session rate) until each is due.
     midi_pending: Vec<(i64, LiveMidi)>,
@@ -265,6 +269,8 @@ impl AudioState {
             input_unread: false,
             recording: false,
             punch: None,
+            taps: None,
+            tapped: (vec![vec![0.0; BLOCK]; MAX_CHANNELS], vec![0.0; BLOCK * MAX_CHANNELS]),
             midi: None,
             midi_pending: Vec::with_capacity(MIDI_EVENTS),
             midi_delay: 0,
@@ -352,6 +358,8 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
+                // `Side` holds the ones that go, so that they are freed on the UI thread.
+                Cmd::Busses(taps) => self.taps = Some(taps),
                 Cmd::Session(s, instances) => {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
@@ -695,6 +703,19 @@ impl AudioState {
         self.midi_lost(lost);
     }
 
+    /// How far the busses the pass under way records are behind it, at most.
+    fn busses_behind(&self) -> Samples {
+        let taps = self.taps.as_ref().filter(|_| self.playing && self.recording);
+        taps.map_or(0, |taps| taps.iter().map(|tap| tap.behind(&self.mix)).max().unwrap_or(0))
+    }
+
+    /// Give the takes of busses the `n` frames just rendered.
+    fn record_busses(&mut self, n: usize) {
+        if let Some(taps) = self.taps.as_ref().filter(|_| self.playing && self.recording) {
+            taps.iter().for_each(|tap| tap.capture(&self.mix, self.pos, self.looped, n, &mut self.tapped));
+        }
+    }
+
     /// Render the next block at the session rate into `pending`.
     fn render_next(&mut self, quantum: usize) {
         let mut n = quantum.clamp(1, BLOCK);
@@ -710,7 +731,7 @@ impl AudioState {
         }
         if let Some(l) = self.looped {
             n = n.min(usize::try_from((l.end - self.pos).max(1)).unwrap_or(BLOCK));
-        } else if let Some(e) = self.end {
+        } else if let Some(e) = self.end.map(|e| e.saturating_add(self.busses_behind())) {
             if self.pos >= e {
                 // A record pass is not over yet: the UI ends it. What was played up to here
                 // still belongs to it.
@@ -751,6 +772,7 @@ impl AudioState {
         self.mix.recording = self.recording;
         self.mix.punch = self.punch;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
+        self.record_busses(n);
         self.send_garbage();
         self.pending_len = n;
         self.publish_meters();
@@ -1225,6 +1247,9 @@ pub(crate) struct Side {
     /// Slots `prepare` was to give a new instance of the plugin they already run but could not:
     /// the audio thread must stop playing the old one (see [`Side::take_failed`]).
     failed: Vec<(TrackId, usize)>,
+    /// The takes of busses the audio thread was given, kept until it is done with them, so that it
+    /// never frees any ([`Side::collect_garbage`]).
+    taps: Vec<Arc<[record::BusTap]>>,
 }
 
 impl Side {
@@ -1241,6 +1266,7 @@ impl Side {
             old_sessions: None,
             tracks: HashSet::new(),
             failed: Vec::new(),
+            taps: Vec::new(),
         }
     }
 
@@ -1252,8 +1278,8 @@ impl Side {
         gone
     }
 
-    /// Drops retired instances (closing their editors first, inside the plugin's drop) and
-    /// replaced session snapshots.
+    /// Drops retired instances (closing their editors first, inside the plugin's drop), replaced
+    /// session snapshots and the takes of busses the audio thread is done with.
     pub(crate) fn collect_garbage(&mut self) {
         while let Ok(g) = self.garbage.try_recv() {
             for p in g {
@@ -1264,6 +1290,13 @@ impl Side {
         if let Some(rx) = &self.old_sessions {
             rx.try_iter().for_each(drop);
         }
+        self.taps.retain(|taps| Arc::strong_count(taps) > 1);
+    }
+
+    /// Give the audio thread the takes of busses that a record pass fills.
+    pub(crate) fn give_busses(&mut self, tx: &Sender<Cmd>, taps: Arc<[record::BusTap]>) {
+        self.taps.push(Arc::clone(&taps));
+        let _ = tx.send(Cmd::Busses(taps));
     }
 
     pub(crate) fn return_old_sessions(&mut self, tx: &Sender<Cmd>) {

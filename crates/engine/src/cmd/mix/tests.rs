@@ -536,6 +536,24 @@ fn live_input_states_are_transient_and_survive_document_history() {
     assert!(mixer.record_arm && mixer.input_monitor);
 }
 
+/// Record Enable and Record both answer over the command line and MCP: a track that can't be recorded is named there.
+#[test]
+fn arming_and_recording_name_a_track_that_would_record_its_own_output() {
+    let mut e = Engine::default();
+    let tracks = json!([e.execute("track.new", &json!({"name": "Vox"})).unwrap()["tracks"][0]]);
+    e.execute("track.input", &json!({"tracks": tracks, "input": "Mix"})).unwrap();
+    let mut answers = |value: bool| {
+        let arm = e.execute("mix.record_arm", &json!({"tracks": tracks, "value": value})).unwrap();
+        let answers = [arm, e.execute("transport.record", &json!({})).unwrap()];
+        e.execute("track.output", &json!({"tracks": tracks, "output": "Mix"})).unwrap();
+        answers
+    };
+    assert_eq!(answers(true), [json!({"value": true}), json!({})]);
+    let why = json!(["“Vox” can't record “Mix”: its output or a send leads back into that bus"]);
+    assert_eq!(answers(true), [json!({"value": true, "warnings": why}), json!({"warnings": why})]);
+    assert_eq!(answers(false), [json!({"value": false}), json!({})]);
+}
+
 /// Returning to a saved point stays clean with independently enabled live flags on each track.
 #[test]
 fn live_input_states_keep_saved_history_points_clean() {

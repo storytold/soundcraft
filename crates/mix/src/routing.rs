@@ -3,10 +3,33 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Hash of everything `sync`/`processing_order` depend on (tracks, kinds, routing, plugins, sends).
-/// Whether a track takes a bus as its input: only aux and folder tracks read one in the mix (see
-/// `strip::process_strip`), whatever input another kind is given.
+/// Whether a track always plays the bus that is its input: aux and folder tracks do. An audio track plays one only while
+/// it hears its input (`strip::hears_bus`).
 pub fn reads_bus(t: &Track) -> bool {
     matches!(t.kind, TrackKind::Aux | TrackKind::Folder)
+}
+
+/// Whether a track plays the bus that is its input, always or while it hears its input.
+fn can_play_bus(t: &Track) -> bool {
+    reads_bus(t) || (t.kind == TrackKind::Audio && matches!(t.mixer.input, Route::Bus(_)))
+}
+
+/// Whether what `t` plays leads back into the bus that is its input: over its output or a send, and the tracks that can
+/// play the busses on the way.
+pub fn feeds_itself(s: &Session, t: &Track) -> bool {
+    let Route::Bus(input) = &t.mixer.input else { return false };
+    let mut seen = std::collections::HashSet::new();
+    let mut todo: Vec<BusId> = aux_output_busses(t).collect();
+    while let Some(bus) = todo.pop() {
+        if bus == *input {
+            return true;
+        }
+        if seen.insert(bus) {
+            let readers = s.tracks.iter().filter(|r| r.mixer.input == Route::Bus(bus) && can_play_bus(r));
+            todo.extend(readers.flat_map(aux_output_busses));
+        }
+    }
+    false
 }
 
 pub(crate) fn structure_fingerprint(s: &Session) -> usize {
@@ -44,21 +67,23 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
     h.finish() as usize
 }
 
-/// Audio/instrument tracks first, then auxes ordered so bus producers come before consumers.
+/// Audio/instrument tracks first, then auxes (and audio tracks that can play a bus) ordered so bus producers come before
+/// consumers.
 pub(crate) fn processing_order(s: &Session) -> Vec<usize> {
-    let mut order: Vec<usize> =
-        (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| !matches!(t.kind, TrackKind::Aux | TrackKind::Folder))).collect();
-    let mut auxes: Vec<usize> =
-        (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| matches!(t.kind, TrackKind::Aux | TrackKind::Folder))).collect();
-    if let Some(depths) = acyclic_aux_depths(s, &auxes) {
-        // Stable sorting preserves session order among auxes at the same longest-path depth.
-        auxes.sort_by_key(|&i| depths.get(i).copied().unwrap_or(0));
-    } else {
-        // A cycle keeps the existing bounded ordering for the entire graph, including any
-        // independent acyclic branches. Feedback does not have a finite longest-path depth.
-        let depths = bounded_aux_depths(s);
-        auxes.sort_by_key(|&i| depths.get(i).copied().unwrap_or(0));
+    let mut auxes: Vec<usize> = (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(can_play_bus)).collect();
+    let mut depths = acyclic_aux_depths(s, &auxes);
+    if depths.is_none() {
+        // An audio track that would hear itself closes a cycle only while it hears its input. It comes before the auxes,
+        // which so keep the order that they need while it plays its clips.
+        auxes.retain(|&i| s.tracks.get(i).is_some_and(|t| reads_bus(t) || !feeds_itself(s, t)));
+        depths = acyclic_aux_depths(s, &auxes);
     }
+    // A cycle keeps the existing bounded ordering for the entire graph, including any
+    // independent acyclic branches. Feedback does not have a finite longest-path depth.
+    let depths = depths.unwrap_or_else(|| bounded_aux_depths(s, &auxes));
+    let mut order: Vec<usize> = (0..s.tracks.len()).filter(|i| auxes.binary_search(i).is_err()).collect();
+    // Stable sorting preserves session order among auxes at the same longest-path depth.
+    auxes.sort_by_key(|&i| depths.get(i).copied().unwrap_or(0));
     order.extend(auxes);
     order
 }
@@ -134,15 +159,14 @@ const MAX_BOUNDED_DEPTH: usize = 8;
 /// writes), capped at [`MAX_BOUNDED_DEPTH`] hops. One pass per hop over the tracks and their bus
 /// writes, so the cost is linear in the routing, not a fresh feeder search per track per
 /// sort comparison.
-fn bounded_aux_depths(s: &Session) -> Vec<usize> {
-    let is_aux = |t: &Track| matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
-    // Tracks with a feeder chain of the current length ending at them (length 0: every aux).
-    let mut reached: Vec<bool> = s.tracks.iter().map(is_aux).collect();
+fn bounded_aux_depths(s: &Session, auxes: &[usize]) -> Vec<usize> {
+    // Tracks with a feeder chain of the current length ending at them (length 0: every track).
+    let mut reached = vec![true; s.tracks.len()];
     let mut depths = vec![0usize; s.tracks.len()];
     let mut fed = std::collections::HashSet::<BusId>::new();
     for hop in 1..=MAX_BOUNDED_DEPTH {
         fed.clear();
-        for (t, _) in s.tracks.iter().zip(&reached).filter(|(t, r)| **r && is_aux(t)) {
+        for t in auxes.iter().filter(|&&i| reached.get(i) == Some(&true)).filter_map(|&i| s.tracks.get(i)) {
             fed.extend(aux_output_busses(t));
         }
         let mut any = false;
@@ -248,6 +272,22 @@ mod processing_order_tests {
         assert_eq!(processing_order(&s), vec![9, 8, 7, 6, 5, 4, 3, 2, 0, 1, 10]);
     }
 
+    /// The audio track plays into `Second`, which an aux returns into `First`, the input of the audio track. The other aux
+    /// hears `First` as well, and comes before the return in the session.
+    #[test]
+    fn an_audio_track_that_would_hear_itself_leaves_the_auxes_in_order() {
+        let mut s = Session::default();
+        let [first, second] = ["First", "Second"].map(|name| s.add_bus(name, ChannelFormat::Stereo));
+        for (kind, input, output) in
+            [(TrackKind::Aux, first, Route::Main), (TrackKind::Aux, second, Route::Bus(first)), (TrackKind::Audio, first, Route::Bus(second))]
+        {
+            let t = s.add_track(kind, ChannelFormat::Stereo, None);
+            let mixer = &mut s.track_mut(t).unwrap().mixer;
+            (mixer.input, mixer.output) = (Route::Bus(input), output);
+        }
+        assert_eq!(processing_order(&s), [2, 1, 0]);
+    }
+
     /// The per-track feeder search `bounded_aux_depths` replaced, kept as its reference.
     fn reference_depth(s: &Session, i: usize) -> usize {
         let mut d = 0;
@@ -298,7 +338,8 @@ mod processing_order_tests {
                 t.mixer.sends[0] = Some(SendSlot::new(send));
             }
         }
-        let depths = bounded_aux_depths(&s);
+        let auxes: Vec<usize> = (0..s.tracks.len()).filter(|&i| reads_bus(&s.tracks[i])).collect();
+        let depths = bounded_aux_depths(&s, &auxes);
         for (i, (t, depth)) in s.tracks.iter().zip(&depths).enumerate() {
             if matches!(t.kind, TrackKind::Aux | TrackKind::Folder) {
                 assert_eq!(*depth, reference_depth(&s, i), "track {i}");

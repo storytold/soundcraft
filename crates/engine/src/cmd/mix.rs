@@ -48,15 +48,18 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({}))
         }),
-        cmd!(noundo "mix.record_arm", "Record Enable", [], Some("Shift+R"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
-            e,
-            p,
-            "mix.record_arm",
-            |s, t, v| set_grouped(s, t, "record", |tr| if tr.kind.has_playlist() {
-                tr.mixer.record_arm = v
-            }),
-            |tr| tr.mixer.record_arm
-        )),
+        cmd!(noundo "mix.record_arm", "Record Enable", [], Some("Shift+R"), "{tracks?, value?: bool}", has_selection, |e, p| {
+            let reply = toggle_runtime(
+                e,
+                p,
+                "mix.record_arm",
+                |s, t, v| set_grouped(s, t, "record", |tr| if tr.kind.has_playlist() {
+                    tr.mixer.record_arm = v
+                }),
+                |tr| tr.mixer.record_arm
+            )?;
+            Ok(if reply["value"] == true { with_refused_takes(e, reply) } else { reply })
+        }),
         cmd!(noundo "mix.input_monitor", "Input Monitoring", [], Some("Shift+I"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
             e,
             p,
@@ -408,6 +411,15 @@ fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, b
         set(s, *t, v);
     }
     Ok(json!({"value": v}))
+}
+
+/// `reply`, which names the record-enabled tracks that can't be recorded in its `warnings`, if there are any.
+pub(super) fn with_refused_takes(e: &Engine, mut reply: Value) -> Value {
+    let refused = crate::io::refused_takes(e.session());
+    if !refused.is_empty() {
+        reply["warnings"] = json!(refused);
+    }
+    reply
 }
 
 /// Toggle live input flags without marking the saved document as changed.

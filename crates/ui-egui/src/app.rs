@@ -45,6 +45,7 @@ impl SoundApp {
             engine,
             player: None,
             recorder: None,
+            bus_recorders: Vec::new(),
             record_start: 0,
             record_heard_lag: 0,
             punch: None,

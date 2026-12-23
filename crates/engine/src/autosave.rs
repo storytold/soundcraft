@@ -469,7 +469,9 @@ fn unfinished_takes(
                 known_run.push(path.clone());
             } else {
                 let folders = if in_media { &media } else { &folders };
-                match repair_take(&path, &file, folders, t.channels, plan.rate) {
+                // The input's rate or, for a take of a bus, the session's.
+                let repair = |rate| repair_take(&path, &file, folders, t.channels, rate);
+                match repair(plan.rate).or_else(|err| repair(s.sample_rate.hz()).map_err(|_| err)) {
                     Ok(frames) if frames > 0 => {
                         for done in known_run.drain(..) {
                             takes.push((t.track, done.clone()));
@@ -1114,6 +1116,30 @@ mod tests {
         recover(&mut again, &leftovers(&root)[0]).unwrap();
         assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 480)], 1), "placed once");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The plan holds the rate of the input, if one is open. A take of a bus is at the session's.
+    #[test]
+    fn a_take_of_a_bus_is_recovered_whatever_the_input_rate_was() {
+        use crate::io::Take;
+        for rate in [0, 44_100, 48_000] {
+            let dir = folder(&format!("autosave-bus-take-{rate}"));
+            let root = dir.join("Autosave");
+            let mut e = Engine::default();
+            let track = soundcraft_model::TrackId(e.execute("track.new", &json!({"format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+            let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
+            std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+            std::fs::write(&take, [take_header(1, 48_000, 100).unwrap(), vec![0; 4 * 480]].concat()).unwrap();
+            let plan = Recording { start: 48_000, pass: None, punch: None, rate, takes: vec![Take { track, path: take, channels: 1 }] };
+            let w = Autosaver::new(root.clone());
+            w.write(e.session_arc(), None, Some(plan));
+            drop(w);
+            let mut r = Engine::default();
+            recover(&mut r, &leftovers(&root)[0]).unwrap();
+            let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+            assert_eq!(clips, [(48_000, 480)], "with an input at {rate} Hz");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A take that went on in more files before the crash is placed whole: the full files as they
