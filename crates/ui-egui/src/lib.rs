@@ -403,9 +403,30 @@ pub(crate) struct WritePass {
     /// to it ends. Stop or the loop end cuts a glide still running, and a lane grabbed again
     /// returns to that same curve.
     pub(crate) returning: Vec<((TrackId, String), soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
+    /// Each send slot's `Engine::send_generation` as the pass last saw a send in it: a different one is another send.
+    pub(crate) send_gens: std::collections::HashMap<(TrackId, usize), u64>,
+    /// What the pass held for a send that another send took the slot of, by track, slot and the generation the send
+    /// had: Undo can bring that send back, and the pass then goes on with it.
+    pub(crate) parked: std::collections::HashMap<(TrackId, usize, u64), SendPass>,
     /// The pass has written a point: the pass and what is dragged during it stay one undo step
     /// until Stop, through rounds where nothing is touched.
     pub(crate) wrote: bool,
+}
+
+/// What an automation pass holds for one send: its entries in [`WritePass`] and whether Latch has it touched.
+#[derive(Default)]
+pub(crate) struct SendPass {
+    pub(crate) writing: Option<soundcraft_model::AutomationLane>,
+    pub(crate) level: Option<f32>,
+    pub(crate) began: Option<soundcraft_time::Samples>,
+    pub(crate) returning: Vec<(soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
+    pub(crate) touched: bool,
+}
+
+impl SendPass {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.writing.is_none() && self.level.is_none() && self.began.is_none() && self.returning.is_empty() && !self.touched
+    }
 }
 
 /// An in-progress mouse gesture in the Edit window.
