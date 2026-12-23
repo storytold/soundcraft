@@ -241,6 +241,27 @@ fn a_new_press_in_the_pass_of_a_release_starts_afresh() {
 }
 
 #[test]
+fn a_drag_whose_last_move_comes_with_its_release_and_the_next_press_is_one_undo_step() {
+    let mut h = harness(&[0, 1, 2, 3], &[], &[]);
+    let before = states(&h, 0);
+    let steps = undo_steps(&h);
+    let [a, b, d] = ["A", "B", "D"].map(|l| at(&h, &format!("Insert {l} for One")));
+    press(&mut h, a, CMD);
+    h.run_steps(1);
+    queue(&mut h, Event::PointerMoved(b));
+    h.run_steps(1);
+    release(&mut h, d, CMD);
+    press(&mut h, d, Modifiers::NONE);
+    h.run_steps(1);
+    release(&mut h, d, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(states(&h, 0)[..4], [Some(true); 4]);
+    assert_eq!(undo_steps(&h), steps + 1);
+    h.state_mut().engine.undo();
+    assert_eq!(states(&h, 0), before);
+}
+
+#[test]
 fn two_flip_drags_in_a_row_are_two_undo_steps() {
     let mut h = harness(&[0, 1, 2], &[], &[0]);
     let original = states(&h, 0);

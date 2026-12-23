@@ -16,12 +16,22 @@ fn cargo_bin() -> String {
     std::env::var("CARGO").unwrap_or_else(|_| "cargo".into())
 }
 
-fn cargo(args: &[&str]) -> Result<(), String> {
-    cargo_command(Command::new(cargo_bin()), args)
+fn cargo_child(args: &[&str]) -> Command {
+    let mut cmd = Command::new(cargo_bin());
+    cmd.args(args).current_dir(root());
+    if matches!(args, ["test", ..] | ["nextest", "run", ..]) {
+        cmd.env("SOUNDCRAFT_AU_APPLE_ONLY", "1");
+    }
+    cmd
 }
 
+fn cargo(args: &[&str]) -> Result<(), String> {
+    cargo_command(cargo_child(args), args)
+}
+
+/// `command` already has its arguments; `args` name them when it fails.
 fn cargo_command(mut command: Command, args: &[&str]) -> Result<(), String> {
-    let st = command.args(args).current_dir(root()).status().map_err(|e| e.to_string())?;
+    let st = command.status().map_err(|e| e.to_string())?;
     if st.success() { Ok(()) } else { Err(format!("cargo {} failed", args.join(" "))) }
 }
 
@@ -191,7 +201,7 @@ fn harness_false_tests(manifest: &str) -> Vec<String> {
 /// Keep Linux test playback away from the user's default audio output.
 /// An explicitly supplied ALSA configuration remains available for device testing.
 fn test_cargo(args: &[&str]) -> Result<(), String> {
-    let command = Command::new(cargo_bin());
+    let command = cargo_child(args);
     #[cfg(target_os = "linux")]
     let command = {
         let mut command = command;
@@ -293,5 +303,22 @@ mod tests {
     fn harness_false_tests_are_found_by_table() {
         let manifest = "[package]\nname = \"x\"\n\n[[test]]\nname = \"own_main\"\nharness = false\n\n[[test]]\nname = \"plain\"\n\n[[test]]\nharness = false\nname = \"second\"\n\n[dependencies]\nharness = false\n";
         assert_eq!(super::harness_false_tests(manifest), ["own_main", "second"]);
+    }
+}
+
+#[cfg(test)]
+mod test_child_policy {
+    use super::cargo_child;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn audio_unit_isolation_applies_only_to_test_children() {
+        let restriction =
+            |args: &[&str]| cargo_child(args).get_envs().any(|(name, value)| name == "SOUNDCRAFT_AU_APPLE_ONLY" && value == Some(OsStr::new("1")));
+        assert!(restriction(&["test", "--workspace"]));
+        assert!(restriction(&["test", "--workspace", "--doc"]));
+        assert!(restriction(&["nextest", "run", "--workspace"]));
+        assert!(!restriction(&["nextest", "--version"]));
+        assert!(!restriction(&["clippy", "--all-targets"]));
     }
 }

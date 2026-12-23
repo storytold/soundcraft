@@ -936,10 +936,13 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
             nt.automation.clear();
         }
         if !ins {
-            nt.mixer.inserts.iter_mut().for_each(|i| *i = None);
+            (0..nt.mixer.inserts.len()).for_each(|slot| super::mix::empty_insert_slot(&mut nt, slot));
         }
         if !snd {
-            nt.mixer.sends.iter_mut().for_each(|i| *i = None);
+            // A new track: no pass follows a send of it, so there is no slot to mark.
+            (0..nt.mixer.sends.len()).for_each(|slot| {
+                super::mix::empty_send_slot(&mut nt, slot);
+            });
         }
         out.push(nt.id);
         let midi = midi_settings_of_copy(&s.edit, t, nt.id, 1.0);
