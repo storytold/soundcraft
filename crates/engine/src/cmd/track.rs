@@ -942,13 +942,20 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The routing folders among `tracks`, each with the bus it sums its members on. One that only tracks outside it feed,
-/// such as a converted effect return, isn't among them: its copy hears them too, like the copy of an Aux Input.
+/// such as a converted effect return, isn't among them: its copy hears them too, like the copy of an Aux Input. Of the
+/// folders that hear one bus, the one that it has its name from comes first.
 pub(super) fn summing_folders(s: &Session, tracks: &[TrackId]) -> Vec<(TrackId, soundcraft_model::BusId)> {
     let feeds = |t: &Track, bus: &Route| t.mixer.output == *bus || t.mixer.sends.iter().flatten().any(|send| send.target == *bus);
     let sums = |folder: TrackId, bus: soundcraft_model::BusId| {
         s.tracks.iter().any(|t| feeds(t, &Route::Bus(bus)) && in_folder(s, t.id, folder)) || !bus_used_beyond_folder(s, bus, &[folder], folder)
     };
-    tracks.iter().filter_map(|t| Some((*t, owned_folder_bus(s, *t)?))).filter(|(folder, bus)| sums(*folder, *bus)).collect()
+    let names = |folder: TrackId, bus: soundcraft_model::BusId| {
+        s.track(folder).zip(s.bus(bus)).is_some_and(|(folder, bus)| bus_named_after(&bus.name, &folder.name))
+    };
+    let owned = tracks.iter().filter_map(|t| Some((*t, owned_folder_bus(s, *t)?)));
+    let mut folders: Vec<_> = owned.filter(|(folder, bus)| sums(*folder, *bus)).collect();
+    folders.sort_by_key(|(folder, bus)| !names(*folder, *bus));
+    folders
 }
 
 /// Gives the copy of each of `folders` a bus of its own, and puts the copies of its members into it: on the original's

@@ -296,13 +296,19 @@ fn copies_of_a_folders_members_go_into_the_copy_of_the_folder() {
     }
 }
 
-/// Here the inner folder hears the bus of the outer one, so the track plays through both.
-#[test]
-fn folders_that_hear_one_bus_still_do_in_their_copies() {
+/// `Folder 1` lies in `Outer` and hears its bus, which `T1` plays into.
+fn session_with_a_folder_on_the_bus_of_its_parent() -> Engine {
     let mut e = session();
     e.execute("track.move_to_new_folder", &json!({"tracks": ["Folder 1"], "name": "Outer"})).unwrap();
     e.execute("track.input", &json!({"tracks": ["Folder 1"], "input": "Outer Bus"})).unwrap();
     e.execute("track.output", &json!({"tracks": ["T1"], "output": "Outer Bus"})).unwrap();
+    e
+}
+
+/// Here the inner folder hears the bus of the outer one, so the track plays through both.
+#[test]
+fn folders_that_hear_one_bus_still_do_in_their_copies() {
+    let mut e = session_with_a_folder_on_the_bus_of_its_parent();
     e.execute("track.duplicate", &json!({"tracks": ["Outer", "Folder 1", "T1"]})).unwrap();
     assert_ne!(folder_bus(&e, "Outer.dup"), folder_bus(&e, "Outer"));
     assert_eq!(folder_bus(&e, "Folder 1.dup"), folder_bus(&e, "Outer.dup"));
@@ -468,6 +474,17 @@ fn two_folders_that_hear_one_bus_still_do_after_an_import() {
     import_from_a_twin(&mut e, &["Folder 1", "T1", "Folder 2", "T5"]);
     assert_eq!(folder_bus(&e, "Folder 1 1"), folder_bus(&e, "Folder 2 1"));
     assert_eq!(e.session().busses.len(), busses + 1, "no bus is left over");
+}
+
+/// Whichever of them a copy or an import takes first.
+#[test]
+fn the_new_bus_of_two_folders_is_named_after_the_one_that_the_old_bus_has_its_name_from() {
+    let (mut e, mut donor) = (session(), session_with_a_folder_on_the_bus_of_its_parent());
+    e.execute("track.new", &json!({"name": "Outer"})).unwrap();
+    import(&mut e, &donor, &["Folder 1", "Outer", "T1"]);
+    assert_eq!(folder_bus_name(&e, "Outer 1"), "Outer 1 Bus");
+    donor.execute("track.duplicate", &json!({"tracks": ["Folder 1", "Outer", "T1"]})).unwrap();
+    assert_eq!(folder_bus_name(&donor, "Outer.dup"), "Outer.dup Bus");
 }
 
 /// Like an imported Aux Input.
