@@ -633,6 +633,34 @@ fn a_media_folder_added_inside_one_whose_drive_is_away_is_away_too() {
     assert_eq!(run(&mut e, "media.refresh", json!({}))["files"].as_array().unwrap().len(), 1);
 }
 
+/// The outer folder was added by a path through a link and the inner one by where it really is, so
+/// their names don't show that one is inside the other.
+#[test]
+fn a_media_folder_inside_one_added_through_a_link_is_away_with_its_drive() {
+    let (_tmp, dir) = scratch();
+    let real = folder(&dir, "Volumes");
+    let inside = folder(&folder(&real, "Stage"), "Takes");
+    let link = dir.join("Linked");
+    #[cfg(windows)]
+    let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).output().is_ok_and(|o| o.status.success());
+    #[cfg(not(windows))]
+    let made = std::os::unix::fs::symlink(&real, &link).is_ok();
+    assert!(made, "the link to the folder");
+    let outer = link.join("Stage");
+    let mut e = engine(&dir, &[]);
+    e.media_catalog.mounts.insert(outer.clone(), fs::canonicalize(&outer).unwrap());
+    let settings = json!({"enabled": true, "folders": [outer, inside], "record_to": inside});
+    run(&mut e, "media.configure", settings.clone());
+    let refused = io::record_folder(&e).unwrap_err().to_string();
+    assert!(refused.contains(&format!("{}. Its drive is away", outer.display())), "it names the folder to add again: {refused}");
+    let found = run(&mut e, "media.refresh", json!({}));
+    assert_eq!(found["offline_folders"], json!([outer, inside]));
+    let mut now = settings;
+    now["forget_drives"] = json!([outer]);
+    run(&mut e, "media.configure", now);
+    assert_eq!(io::record_folder(&e).unwrap(), Some(inside));
+}
+
 /// A copy of the recording in the folder the drive left behind isn't the one on the drive: it is
 /// not listed and doesn't bring the recording back, also when a Media Folder around it is searched.
 /// The drive itself does.

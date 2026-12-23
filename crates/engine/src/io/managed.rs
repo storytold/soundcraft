@@ -89,9 +89,12 @@ impl Settings {
     }
 
     /// The Media Folder whose drive is away, `folder` or the innermost one around it that was seen on
-    /// a drive. That one is removed and added again to use what is there now.
+    /// a drive, by its name or by where a link leads. That one is removed and added again to use what is there now.
     fn away_at(&self, folder: &Path) -> Option<&PathBuf> {
-        let (at, mount) = self.mounts.iter().filter(|(f, _)| folder.starts_with(f)).max_by_key(|(f, _)| f.components().count())?;
+        let here = super::resolved(folder);
+        let around =
+            self.mounts.iter().map(|(f, mount)| (f, super::resolved(f), mount)).filter(|(f, at, _)| folder.starts_with(f) || here.starts_with(at));
+        let (at, _, mount) = around.max_by_key(|(f, at, _)| (at.components().count(), *f == folder))?;
         if super::mount_of(mount).as_ref() == Some(mount) {
             return None;
         }
