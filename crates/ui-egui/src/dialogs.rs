@@ -475,15 +475,16 @@ impl Dialogs {
     }
 
     /// Undo or Redo ran. They roll the session's id counter back, so a track, clip or group made afterwards can take the
-    /// id of one an open Delete Track question, rename form or group dialog (Create, Modify or Duplicate) names: close it
-    /// rather than let it delete, rename or change the wrong one, and drop an OK a host client gave the rename form
-    /// before this pass, which would otherwise still be applied.
+    /// id of one an open Delete Track or Clear question, rename form or group dialog (Create, Modify or Duplicate)
+    /// names: close it rather than let it delete, remove, rename or change the wrong one, and drop an OK a host client
+    /// gave the rename form before this pass, which would otherwise still be applied.
     pub(crate) fn history_moved(&mut self) {
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
         if matches!(
             self.open,
             Some(
                 Dialog::DeleteTracks { .. }
+                    | Dialog::ClearClips { .. }
                     | Dialog::Group { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
@@ -1274,18 +1275,26 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::RenamePath { bus, old, name, .. } => action = rename_path_action(ui, *bus, old, name, enter),
                 Dialog::ClearClips { clips, sources, message, shown } => {
                     ui.set_max_width(340.0);
-                    ui.label(message.as_str());
-                    if buttons(ui, "Remove", enter) {
+                    // A live region: the question can change while the keyboard focus stays on Remove.
+                    let question = ui.label(message.as_str());
+                    let _ = question.ctx.accesskit_node_builder(question.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                    // Only a fresh Enter or Space presses Remove: a held key's repeats must not answer the reworded question.
+                    if dialog_buttons(ui, "Remove", enter, true, false, true) {
                         // Remove answers the question the last pass drew. When a command reworded it since, or the
                         // session now brings down something else, nothing is removed: the new question is shown.
                         let current = clear_message(app.engine.session(), clips, sources);
+                        let refusal = crate::localization::text("The question changed since Clear was chosen; read it again. Nothing was removed.");
                         if *message == *shown && current.as_ref().is_none_or(|c| c == message) {
+                            // The refusal of an earlier Remove is answered now; any other status stays.
+                            if app.ui.status == refusal {
+                                app.ui.status.clear();
+                            }
                             action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
                         } else {
                             if let Some(c) = current {
                                 *message = c;
                             }
-                            app.ui.status = crate::localization::text("The question changed since Clear was chosen; read it again. Nothing was removed.").to_owned();
+                            app.ui.status = refusal.to_owned();
                             ctx.request_repaint();
                         }
                     }
@@ -2911,6 +2920,44 @@ mod tests {
         dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
         assert!(app.dialogs.open.is_none(), "{:?} {}", app.dialogs.open, app.ui.status);
         assert!(app.engine.session().source(kick).is_none(), "a Remove on the question as drawn removes the file");
+        assert!(!app.ui.status.contains("Nothing was removed"), "the refusal is answered: {}", app.ui.status);
+    }
+
+    /// Undo and Redo roll the id counter back, so a file or clip made afterwards can take an id the open Clear question
+    /// names: the question closes rather than remove the one that took it.
+    #[test]
+    fn undo_closes_an_open_clear_question() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let kick = app.engine.session().sources.iter().find(|f| f.name == "Kick").map(|f| f.id).unwrap();
+        assert!(app.dialogs.open_clear(&app.engine, Vec::new(), vec![kick]));
+        app.dialogs.history_moved();
+        assert!(app.dialogs.open.is_none());
+    }
+
+    /// A repeat of a held Enter does not press Remove once the keyboard focus is there; a fresh Enter does.
+    #[test]
+    fn a_held_enters_repeats_do_not_press_remove() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let kick = app.engine.session().sources.iter().find(|f| f.name == "Kick").map(|f| f.id).unwrap();
+        assert!(app.dialogs.open_clear(&app.engine, Vec::new(), vec![kick]));
+        // The Enter that chose Clear goes down in the frame the dialog opens, and is still held after.
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        // Tab: Cancel, then Remove.
+        for _ in 0..2 {
+            dialog_frame(&ctx, &mut app, vec![key(egui::Key::Tab, egui::Modifiers::NONE)]);
+            dialog_frame(&ctx, &mut app, vec![]);
+        }
+        let held = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        for _ in 0..3 {
+            dialog_frame(&ctx, &mut app, vec![held.clone()]);
+        }
+        assert!(app.engine.session().source(kick).is_some(), "a repeated Enter must not remove");
+        let release = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
+        dialog_frame(&ctx, &mut app, vec![release]);
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.engine.session().source(kick).is_none(), "a fresh Enter removes");
     }
 
     /// An Enter still held from the action that opened Delete Track repeats into the dialog; only a fresh press deletes.
