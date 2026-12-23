@@ -76,10 +76,14 @@ pub(crate) fn focused_list(app: &SoundApp, ctx: &egui::Context) -> Option<List> 
     (free && here && shown.saturating_add(1) >= ctx.cumulative_pass_nr()).then_some(list)
 }
 
-/// The character `key` types into a list, if it is a letter or a digit pressed alone or with Shift.
+/// The character `key` types into a list, if it is a letter, a digit or the hyphen (with Shift, the underscore) pressed
+/// alone or with Shift.
 pub(crate) fn typed(key: Key, mods: Modifiers) -> Option<char> {
     if mods.command || mods.ctrl || mods.alt {
         return None;
+    }
+    if key == Key::Minus {
+        return Some('-');
     }
     let mut name = key.symbol_or_name().chars();
     let c = name.next().filter(char::is_ascii_alphanumeric)?;
@@ -106,8 +110,13 @@ pub(crate) fn type_into(app: &mut SoundApp, ctx: &egui::Context, list: List, c: 
             let now = ctx.input(|i| i.time);
             let mut text =
                 ctx.data(|d| d.get_temp::<(String, f64)>(key)).filter(|(_, at)| now - at <= TYPING_GAP).map(|(s, _)| s).unwrap_or_default();
-            text.push(c);
-            if let Some(name) = super::clips::select_by_name(app, ctx, &text) {
+            // A separator in a name only says that the typing goes on: names are compared without theirs.
+            if c != '-' {
+                text.push(c);
+            }
+            if c != '-'
+                && let Some(name) = super::clips::select_by_name(app, ctx, &text)
+            {
                 app.ui.status = crate::localized_format!("Selected {name}", name = name);
                 app.ui.announce_status();
             }

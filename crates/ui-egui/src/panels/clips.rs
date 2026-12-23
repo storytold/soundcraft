@@ -72,8 +72,8 @@ fn clip_rows(s: &soundcraft_model::Session, needle: &str, numbers: &std::collect
     sources.chain(clips).collect()
 }
 
-/// Selects the first row of the list, as it is filtered now, whose name starts with `text` (lower case), scrolls
-/// to it and returns its name.
+/// Selects the first row of the list, as it is filtered now, whose name starts with `text` (lower case letters and
+/// digits; the name's other characters don't count), scrolls to it and returns its name.
 pub(super) fn select_by_name(app: &mut SoundApp, ctx: &egui::Context, text: &str) -> Option<String> {
     let filter: String = ctx.data(|d| d.get_temp(egui::Id::unique("clip_filter"))).unwrap_or_default();
     let s = app.engine.session();
@@ -83,7 +83,7 @@ pub(super) fn select_by_name(app: &mut SoundApp, ctx: &egui::Context, text: &str
             ClipRow::Source(at) => s.sources.get(at).map(|x| (&x.name, json!({"sources": [x.id.0]})))?,
             ClipRow::Clip { track, clip } => s.tracks.get(track)?.clips().get(clip).map(|c| (&c.name, json!({"clips": [c.id.0]})))?,
         };
-        name.to_lowercase().starts_with(text).then(|| (i, name.clone(), params))
+        name.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>().starts_with(text).then(|| (i, name.clone(), params))
     })?;
     app.run("edit.select", params).ok()?;
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clip_scroll_to_row"), row));

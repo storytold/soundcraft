@@ -247,3 +247,38 @@ fn a_group_letter_right_after_a_change_of_window_reaches_groups_opened_again_in_
     assert_eq!(h.state().ui.window, soundcraft_ui_egui::MainWindow::Mix);
     assert_eq!(drums(&h), !before);
 }
+
+/// The hyphen of a clip name is typed into the list too: it is no Nudge, and the number after it still counts.
+#[test]
+fn a_hyphen_in_a_clip_name_does_not_nudge_the_clip() {
+    let mut h = harness();
+    let id = {
+        let s = h.state_mut().engine.session_mut();
+        let mut c = s.track_by_name("Kick").unwrap().clips()[0].clone();
+        let id = s.new_clip_id();
+        (c.id, c.start, c.name) = (id, 10_000_000, "Zulu-2".into());
+        let last = s.tracks.iter().rposition(|t| t.kind == model_kind()).unwrap();
+        s.tracks[last].playlist_mut().unwrap().clips.push(c);
+        id
+    };
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, CLIPS).click();
+    h.run_steps(3);
+    press(&mut h, Key::Z);
+    assert_eq!(selected(&h), ["Zulu-2"]);
+    press(&mut h, Key::Minus);
+    let start = h.state().engine.session().find_clip(id).unwrap().1.start;
+    assert_eq!(start, 10_000_000, "the hyphen belongs to the name");
+    let names = |h: &mut Harness<'static, SoundApp>, name: &str| {
+        let s = h.state_mut().engine.session_mut();
+        let track = s.tracks.iter().position(|t| t.clips().iter().any(|c| c.id == id)).unwrap();
+        s.tracks[track].playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == id).unwrap().name = name.into();
+        h.run_steps(3);
+    };
+    names(&mut h, "Zulu-Two_3");
+    // The typing goes on from the Z and the hyphen above.
+    for key in [Key::U, Key::L, Key::U, Key::Minus, Key::T, Key::W, Key::O, Key::Minus, Key::Num3] {
+        press(&mut h, key);
+    }
+    assert_eq!(h.state().ui.status, "Selected Zulu-Two_3", "the last character found it again");
+}

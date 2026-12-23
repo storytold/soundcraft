@@ -283,6 +283,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             && !transport
             && !covered(app, ctx)
             && let Some(list) = crate::panels::list_focus::focused_list(app, ctx)
+            && (c != '-' || list == crate::panels::list_focus::List::Clips)
         {
             if !repeat {
                 crate::panels::list_focus::type_into(app, ctx, list, c);
