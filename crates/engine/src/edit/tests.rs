@@ -45,7 +45,7 @@ fn clips_to_the_end_of_their_files() -> Vec<(Clip, f64, Samples)> {
     let mut clips = Vec::new();
     for (all, (s, file, from)) in (30..50).flat_map(|all| converted_files(all).map(move |f| (all as Samples, f))) {
         let frames = s.source(file).unwrap().frames as f64;
-        for (offset, stretch) in [(0, 1.0), (7, 1.0), (0, 0.5), (7, 1.5), (0, 1.1)] {
+        for (offset, stretch) in [(0, 1.0), (7, 1.0), (0, 0.5), (7, 1.5), (0, 1.1), (18, 2.2)] {
             for start in 0..100 {
                 let mut c = Clip::audio(ClipId(1), "a", file, offset, start, ((all - offset) as f64 * stretch) as Samples);
                 c.stretch = stretch;

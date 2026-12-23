@@ -63,7 +63,7 @@ pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) {
     }
     let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
     // How far into its file the clip plays, as the mixer reads it.
-    let plays_to = |c: &Clip| c.source_offset().saturating_add((c.length.saturating_sub(1) as f64 / stretch) as Samples).saturating_add(1);
+    let plays_to = |c: &Clip| ((c.source_offset() as f64 + c.length.saturating_sub(1) as f64 / stretch) as Samples).saturating_add(1);
     let played_to = at_rate(plays_to(c), from, to);
     let end = at_rate(c.end(), from, to);
     c.start = at_rate(c.start, from, to);
