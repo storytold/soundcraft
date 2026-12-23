@@ -61,6 +61,74 @@ fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
     assert_eq!(app.engine.undo_history(), headless.undo_history());
 }
 
+/// Opening a session, or going back to the saved one, says how many of its files are missing or cut off, if any are
+/// (#2920).
+#[test]
+fn opening_a_session_that_lacks_audio_says_so() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let path = dir.join("Song.scraft");
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("session.save_as", json!({"path": path})).unwrap();
+    app.run("session.open", json!({"path": path})).unwrap();
+    assert_eq!(app.ui.status, "Opened Song");
+    let files: Vec<_> = app.engine.session().sources.iter().map(|src| dir.join(&src.path)).collect();
+    let whole = [0, 1].map(|i| std::fs::read(&files[i]).unwrap());
+    std::fs::remove_file(&files[0]).unwrap();
+    std::fs::File::options().write(true).open(&files[1]).unwrap().set_len(1_000).unwrap();
+    for (command, params) in [("session.open", json!({"path": path})), ("session.revert", json!({}))] {
+        app.ui.status.clear();
+        let before = app.ui.announcements;
+        app.run(command, params).unwrap();
+        assert_eq!(app.ui.status, "Opened Song (2 missing media)", "{command}");
+        assert!(app.ui.announcements > before && app.ui.announcement == app.ui.status, "{command}: heard as well as seen");
+    }
+    for (file, bytes) in files.iter().zip(whole) {
+        std::fs::write(file, bytes).unwrap();
+    }
+    let before = app.ui.announcements;
+    app.run("session.revert", json!({})).unwrap();
+    assert_eq!(app.ui.status, "Opened Song", "the files are back");
+    assert!(app.ui.announcements > before && app.ui.announcement == app.ui.status, "the files are back: heard as well as seen");
+    // As the browser opens it: a session file alone brings no audio.
+    let bytes = app.engine.session().to_json().unwrap().into_bytes();
+    let before = app.ui.announcements;
+    crate::dialogs::open_session_bytes(&mut app, "Song.scraft".into(), bytes);
+    assert_eq!(app.ui.status, format!("Opened Song.scraft ({} missing media)", files.len()));
+    assert!(app.ui.announcements > before && app.ui.announcement == app.ui.status, "read in the browser: heard as well as seen");
+}
+
+/// *Import Session Data* names such a file too, but there is no recording to find for it, also when the session lacks
+/// another one (#2920).
+#[cfg(any(unix, windows))]
+#[test]
+fn importing_a_file_that_was_cut_off_leaves_a_search_of_the_media_folders_alone() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    std::fs::create_dir_all(dir.join("Media")).unwrap();
+    let mut donor = soundcraft_engine::demo::demo_engine();
+    let path = dir.join("Donor.scraft").to_string_lossy().into_owned();
+    soundcraft_engine::io::save_session(&mut donor, &path).unwrap();
+    let kick = donor.session().track_by_name("Kick").unwrap().clips()[0].source().unwrap();
+    let wav = dir.join(&donor.session().source(kick).unwrap().path);
+    std::fs::File::options().write(true).open(&wav).unwrap().set_len(1_000).unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut away = donor.session().source(kick).unwrap().clone();
+    away.media_identity = Some(soundcraft_model::MediaIdentity::Mxf {
+        file_package_umid: [1; 32],
+        aaf_source_slot: None,
+        mxf_track_id: None,
+        material_package_umid: None,
+    });
+    away.reference.location = Some(Err("not connected".into()));
+    app.engine.session_mut().sources.push(away);
+    app.run("media.configure", json!({"enabled": true, "folders": [dir.join("Media")]})).unwrap();
+    crate::media_catalog::start(&mut app, &egui::Context::default());
+    let reply = app.run("file.import_session_data", json!({"path": path, "tracks": ["Kick"]})).unwrap();
+    assert_eq!(reply["missing"].as_array().unwrap().len(), 1, "{reply}");
+    assert!(app.media.scanning(), "the search goes on");
+}
+
 #[test]
 fn the_status_names_a_plugin_the_engine_took_out() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};

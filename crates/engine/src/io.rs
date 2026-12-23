@@ -40,15 +40,15 @@ pub use midi_take::{
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    Recording, Take, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder, take_file_samples,
-    take_header, take_into, take_part,
+    PlacedRecording, Recording, Take, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder,
+    take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, merge_to_stereo, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
-pub(crate) use session::{SourceReader, backup_original, linked, open_session_linked};
+pub(crate) use session::{SourceReader, backup_original, cut_short, frames_to_save, linked, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
@@ -319,6 +319,19 @@ pub fn stored_path(stored: &str, session: &Path) -> std::result::Result<PathBuf,
 /// Whether there is a file at `path` that the read roots allow to look at.
 fn is_file(path: &Path) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_file()
+}
+
+/// Whether the Media Folders in use hold a verified copy of the identified recording `src`, which is
+/// where reopening a session looks for it when its saved path can't be opened. False for a source
+/// without an identity, with the folders off, or where there are none (the browser).
+pub(crate) fn media_folders_hold(e: &Engine, src: &Source) -> bool {
+    #[cfg(any(unix, windows))]
+    return managed::Finder::holds(e, src);
+    #[cfg(not(any(unix, windows)))]
+    return {
+        let _ = (e, src);
+        false
+    };
 }
 
 /// Create `dir` and its parents, inside the automation write root when there is one. The browser
@@ -4534,7 +4547,11 @@ mod loudness_tests {
             let quiet = Arc::new(tone_session(0.05));
             let name = if louder.is_some() { "Louder.wav" } else { "Mix.wav" };
             let mut b = Bounce::new(quiet, &dir.join(name), Range::new(0, 96_000), &opts, None, false, false).unwrap().with_loudness(target);
-            while b.measuring {
+            // `step` clears `measuring` when the measuring pass ends.
+            loop {
+                if !b.measuring {
+                    break;
+                }
                 assert!(b.step(|| false).unwrap().is_none());
             }
             if let Some(amp) = louder {
