@@ -39,7 +39,7 @@ pub(crate) enum Level<'a> {
 }
 
 impl Level<'_> {
-    fn at(&self, pos: Samples) -> f32 {
+    pub(crate) fn at(&self, pos: Samples) -> f32 {
         match self {
             Level::Fixed(v) => *v,
             Level::Lane(l, default) => l.value_at(pos, *default),
@@ -212,7 +212,7 @@ pub(crate) fn copy_with_gain(levels: &[Level<'_>], pos: Samples, frames: usize, 
     });
 }
 
-fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
+pub(crate) fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
     let base = t.mixer.pan.get(idx).copied().unwrap_or(if idx == 0 { 0.0 } else { 1.0 });
     if t.mixer.automation_mode.reads()
         && let Some(l) = t.lane(&AutoParam::Pan(u8::try_from(idx).unwrap_or(0)))

@@ -5,12 +5,14 @@ pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
 }
 
 impl SoundApp {
-    /// Whether the meters are live: while playing, and while monitored inputs are heard (input-monitored
+    /// Whether the meters are live: while playing, scrubbing/shuttling, and while monitored inputs are heard (input-monitored
     /// tracks, and armed ones with Options > Monitor Input on Record-Enabled Tracks).
     pub(crate) fn meters_live(&self) -> bool {
         let s = self.engine.session();
         let armed_heard = soundcraft_mix::monitors_armed_input(s);
         self.engine.transport.playing
+            || matches!(self.gesture, Some(crate::Gesture::Scrub { .. }))
+            || self.player.as_ref().is_some_and(Player::is_scrubbing)
             || (self.recorder.is_some() && s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard)))
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
@@ -74,8 +76,16 @@ impl SoundApp {
             ),
         };
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
+        let scrubbing = matches!(self.gesture, Some(crate::Gesture::Scrub { .. })) || p.is_scrubbing();
         if recording || playing {
             self.stop_play_unasked();
+        } else if scrubbing {
+            if matches!(self.gesture, Some(crate::Gesture::Scrub { .. })) {
+                self.gesture = None;
+            }
+            if let Some(p) = &self.player {
+                p.stop();
+            }
         }
         self.ui.status = if recording {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)

@@ -2112,7 +2112,7 @@ fn a_drag_keeps_going_when_its_row_scrolls_away() {
 #[test]
 fn a_gesture_left_over_after_the_release_is_dropped() {
     let mut h = harness(1);
-    h.state_mut().gesture = Some(Gesture::Scrub { last: 0 });
+    h.state_mut().gesture = Some(Gesture::Scrub { track: TrackId(1), last: 0, shuttle_origin_x: None });
     h.step();
     assert!(h.state().gesture.is_none());
 }

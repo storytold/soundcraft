@@ -76,6 +76,7 @@ mod midi;
 mod offline;
 mod pan;
 mod routing;
+mod scrub;
 mod send_automation;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
@@ -106,6 +107,7 @@ pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 use routing::{any_solo, processing_order, structure_fingerprint};
 pub use routing::{reads_bus, solo_mutes};
+pub use scrub::{next_scrub_round, scrub_track_reaches_main, scrub_track_stereo, scrub_track_stereo_checked};
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_mono};
 pub use stream::{
