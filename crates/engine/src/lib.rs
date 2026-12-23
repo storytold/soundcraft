@@ -1005,6 +1005,7 @@ impl Engine {
         self.undo_name = None;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
         let messages_total = self.messages_total;
+        let rendered = io::begin_rendered();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         let result = match result {
             Ok(r) => r,
@@ -1015,6 +1016,7 @@ impl Engine {
                 self.dirty = dirty;
                 (self.clipboard, self.messages, self.transport_requests, self.last_selection) = side_effects;
                 self.messages_total = messages_total;
+                io::end_rendered(rendered, true);
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }
         };
@@ -1034,6 +1036,7 @@ impl Engine {
         }
         match result {
             Ok(v) => {
+                io::end_rendered(rendered, false);
                 // A command that adds or reorders tracks may leave a folder apart from its members
                 // (a new track inserted after a member, say): put the folder order back, in the same
                 // step.
@@ -1068,6 +1071,7 @@ impl Engine {
                     self.revision = self.revision.wrapping_add(1);
                     self.dirty = dirty;
                 }
+                io::end_rendered(rendered, true);
                 Err(e)
             }
         }

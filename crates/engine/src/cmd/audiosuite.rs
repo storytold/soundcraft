@@ -6,6 +6,7 @@ use crate::{Engine, Result, cmd};
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
 use soundcraft_dsp::offline::{SpeedRampChange, SpeedRampSelection};
+#[cfg(test)]
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, TrackKind};
 
@@ -165,8 +166,9 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let buf = AudioBuffer { sample_rate: sr.hz(), channels: out };
         let new_name = format!("{}-{}", clip.name, short(&name));
+        let folder = crate::io::LargeImport::for_session(e, None);
         let s = e.session_mut();
-        let src = crate::io::add_source(s, &new_name, buf, None, FileFormat::Wav);
+        let src = crate::io::add_rendered(s, folder.as_ref(), &new_name, buf);
         let mut nc: Clip = clip.clone();
         nc.name = new_name;
         nc.content = ClipContent::Audio { source: src, offset: 0 };
@@ -211,8 +213,9 @@ fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: 
         let clip_name = format!("{}-{}", t.name, short(name));
         let mut audio = vec![vec![0.0; frames]; channels];
         apply(name, params, &mut audio, sr.as_f64() as f32)?;
+        let folder = crate::io::LargeImport::for_session(e, None);
         let s = e.session_mut();
-        let src = crate::io::add_source(s, &clip_name, AudioBuffer { sample_rate: sr.hz(), channels: audio }, None, FileFormat::Wav);
+        let src = crate::io::add_rendered(s, folder.as_ref(), &clip_name, AudioBuffer { sample_rate: sr.hz(), channels: audio });
         let id = s.new_clip_id();
         crate::edit::place_clip(s, track, Clip::audio(id, &clip_name, src, 0, r.start, i64::try_from(frames).unwrap_or(0)));
         clips.push(id.0);

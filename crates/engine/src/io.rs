@@ -44,7 +44,7 @@ pub use record::{
     take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
-pub(crate) use render::render_track_checked;
+pub(crate) use render::{add_rendered, begin_rendered, end_rendered, render_track_checked};
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
@@ -1247,6 +1247,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     crate::file_access::check_write(&p).map_err(EngineError::Io)?;
     let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
     let audio_dir = dir.join("Audio Files");
+    // Takes and long renders are stored absolute, whichever way the session's own path is given.
+    let full_audio_dir = std::path::absolute(&audio_dir).unwrap_or_else(|_| audio_dir.clone());
     let mut s = session.clone();
     let from = s.folder.clone();
     let same_dir = from.as_deref().is_some_and(|f| same_path(f, &dir));
@@ -1287,7 +1289,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
         if exists_rel && !src.unsaved && !shared {
             continue;
         }
-        let in_folder = Path::new(&src.path).strip_prefix(&audio_dir).ok().and_then(Path::to_str).map(str::to_string);
+        let at = Path::new(&src.path);
+        let in_folder = at.strip_prefix(&audio_dir).or_else(|_| at.strip_prefix(&full_audio_dir)).ok().and_then(Path::to_str).map(str::to_string);
         if let Some(f) = in_folder.filter(|_| !src.unsaved && file_found(&src.path)) {
             src.path = format!("Audio Files/{f}");
             continue;

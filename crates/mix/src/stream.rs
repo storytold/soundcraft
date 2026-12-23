@@ -702,9 +702,7 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
                         continue;
                     }
                     let Some(st) = s.pool.get(source).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) else { continue };
-                    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
-                    let rel = pos.saturating_sub(c.start).max(0) as f64 / stretch;
-                    near.push((n, c.start > pos, st, (offset as f64 + rel).max(0.0) as u64));
+                    near.push((n, c.start > pos, st, clip_frame(c, offset, pos)));
                 }
             }
         }
@@ -729,6 +727,50 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
             let _ = st.load(at.saturating_add(k));
         }
     }
+}
+
+/// Reads what a playhead at `at` needs now or within a block, on this thread and for up to
+/// [`CUE_READ_BUDGET`] (the worker reads the rest). Called before a session changed during
+/// playback goes to the audio thread, so audio just rendered to disk under the playhead plays on
+/// without a gap. `loop_start` is where a loop starts again: a stream with a free cue slot keeps
+/// that place cached too. What is cached already costs a look-up.
+pub fn prime_streams(s: &soundcraft_model::Session, at: soundcraft_time::Samples, loop_start: Option<soundcraft_time::Samples>) {
+    // As in [`cue_streams`], the registry is let go of before any file is read.
+    let mut wanted: Vec<(Arc<StreamedAudio>, u64)> = Vec::new();
+    {
+        let Ok(streams) = STREAMS.read() else { return };
+        if streams.is_empty() {
+            return;
+        }
+        for (pos, looped) in std::iter::once((at, false)).chain(loop_start.map(|l| (l, true))) {
+            for c in s.tracks.iter().flat_map(|t| t.clips()).filter(|c| c.start < pos.saturating_add(STREAM_BLOCK as i64) && pos < c.end()) {
+                let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
+                let Some(st) = s.pool.get(source).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) else { continue };
+                let frame = clip_frame(c, offset, pos);
+                if !looped || st.cue(frame) {
+                    wanted.push((st, frame / STREAM_BLOCK as u64));
+                }
+            }
+        }
+    }
+    let start = std::time::Instant::now();
+    for k in 0..=1 {
+        for (st, block) in &wanted {
+            // Every read counts here, unlike before playback starts: an edit must not wait on a slow disk.
+            if start.elapsed() >= CUE_READ_BUDGET {
+                return;
+            }
+            let _ = st.load(block.saturating_add(k));
+        }
+    }
+}
+
+/// The frame of its source that `c`, which starts at `offset` in it, plays at `pos` (its first
+/// one before the clip starts).
+fn clip_frame(c: &soundcraft_model::Clip, offset: soundcraft_time::Samples, pos: soundcraft_time::Samples) -> u64 {
+    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+    let rel = pos.saturating_sub(c.start).max(0) as f64 / stretch;
+    (offset as f64 + rel).max(0.0) as u64
 }
 
 fn worker_step() {
@@ -1418,6 +1460,36 @@ mod tests {
         assert!(lock(&st.cache).find(block).is_some(), "the cue read the block before it returned");
         assert_eq!(live(disk), want, "a cue fetches blocks before playback asks");
         assert!(st.cached_bytes() <= bound(&st));
+    }
+
+    /// A session changed during playback can bring a stream that has read nothing yet under the
+    /// playhead: primed, it plays there at once, and a loop's start is kept for it too.
+    #[test]
+    fn a_new_stream_under_the_playhead_plays_at_once_when_primed() {
+        let _cues = cue_round();
+        let dir = Scratch::new("primed");
+        let (path, decoded) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let st = streamed(&stub).unwrap();
+        let _paused = lock(&st.gate);
+        let (disk, t) = session(Arc::clone(&stub));
+        let (full, _) = session(decoded);
+        let at = STREAM_BLOCK as i64 + 100;
+        let range = Range::new(at, at + 1024);
+        let live = |s: Session| on_audio_thread(move || render_clips(&s, t, range));
+        assert!(live(disk.clone()).iter().flatten().all(|&v| v == 0.0), "a new stream has nothing to play");
+        prime_streams(&disk, at, Some(4 * STREAM_BLOCK as i64));
+        assert_eq!(live(disk.clone()), render_clips(&full, t, range));
+        let looped = clip_frame(&disk.track(t).unwrap().clips()[1], 2 * STREAM_BLOCK as i64 - 50, 4 * STREAM_BLOCK as i64);
+        assert!(st.cues.iter().any(|c| c.load(Ordering::Relaxed) == looped), "the loop start stays cached");
+
+        // So does a clip the playhead is about to reach.
+        clear_cache(&st);
+        let soon = Range::new(3 * STREAM_BLOCK as i64 - 100, 3 * STREAM_BLOCK as i64 + 924);
+        prime_streams(&disk, soon.start, None);
+        let want = render_clips(&full, t, soon);
+        assert!(want[0].iter().any(|v| v.abs() > 0.1));
+        assert_eq!(on_audio_thread(move || render_clips(&disk, t, soon)), want);
     }
 
     /// The audio thread reads a stream's views while a publisher writes them back to back: a

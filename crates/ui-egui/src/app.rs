@@ -328,6 +328,10 @@ impl SoundApp {
             self.last_rev = self.engine.revision;
             self.last_gen_count = self.engine.state_generation_count();
             if let Some(p) = &self.player {
+                // A command during playback can put audio just rendered to disk under the playhead.
+                if self.engine.transport.playing {
+                    soundcraft_mix::prime_streams(self.engine.session(), self.engine.transport.position, self.play_loop.map(|l| l.start));
+                }
                 p.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }
