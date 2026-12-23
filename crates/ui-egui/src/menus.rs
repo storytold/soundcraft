@@ -940,10 +940,12 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
-/// The commands that are kept beside the window they act on: a plugin's window, and the Video window. `None` for
-/// any other id.
+/// The commands that are kept beside the window they act on: a plugin's window, the Video window, and Keyboard
+/// Shortcuts. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    crate::plugin_windows::command(app, id, p).or_else(|| crate::video_window::command(app, id, p))
+    crate::plugin_windows::command(app, id, p)
+        .or_else(|| crate::video_window::command(app, id, p))
+        .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
 }
 
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
@@ -1100,7 +1102,6 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             result
         }
         "window.io_setup" => toggle(&mut app.ui.show_io_setup),
-        "window.shortcuts" => toggle(&mut app.ui.show_shortcuts),
         "window.color_palette" => toggle(&mut app.ui.show_color_palette),
         "window.color_palette_hold" => {
             let was = app.ui.color_palette_hold;

@@ -876,17 +876,16 @@ fn keys_that_copy_given_to_another_command_do_not_copy_selected_text() {
     }
 }
 
-/// A key an agent sends goes to the open dialog like one the person presses. It gives no shortcut there: the person's
-/// next press of it would run a command with their own rights.
-#[test]
-fn a_key_an_agent_sends_to_the_dialog_changes_no_shortcut() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut h = dialog(demo().with_control(rx), "window.shortcuts");
-    edit(&mut h, "window.shortcuts");
+/// The answer to a request an agent sends by the channel `tx`, once the passes it takes have run.
+fn agent_sends(
+    h: &mut Harness<'_, SoundApp>,
+    tx: &std::sync::mpsc::Sender<ControlRequest>,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
     let (reply, answered) = std::sync::mpsc::channel();
     let scope = std::sync::Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
-    let key = json!({"key": "k", "cmd": true, "alt": true});
-    tx.send(ControlRequest::for_agent("ui.key".into(), key, reply, scope)).unwrap();
+    tx.send(ControlRequest::for_agent(method.into(), params, reply, scope)).unwrap();
     for _ in 0..20 {
         // (queued input comes in here in the desktop app)
         let (ctx, mut raw) = (h.ctx.clone(), std::mem::take(h.input_mut()));
@@ -894,7 +893,18 @@ fn a_key_an_agent_sends_to_the_dialog_changes_no_shortcut() {
         *h.input_mut() = raw;
         h.step();
     }
-    assert_eq!(answered.try_recv().expect("the key was sent")["ok"], true);
+    answered.try_recv().expect("the request was answered")
+}
+
+/// A key an agent sends goes to the open dialog like one the person presses. It gives no shortcut there: the person's
+/// next press of it would run a command with their own rights.
+#[test]
+fn a_key_an_agent_sends_to_the_dialog_changes_no_shortcut() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut h = dialog(demo().with_control(rx), "window.shortcuts");
+    edit(&mut h, "window.shortcuts");
+    let sent = agent_sends(&mut h, &tx, "ui.key", json!({"key": "k", "cmd": true, "alt": true}));
+    assert_eq!(sent["ok"], true);
     assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default(), "the agent's key gave no shortcut");
     assert!(h.state().ui.status.contains("Only you can change them"), "{}", h.state().ui.status);
 
@@ -904,6 +914,41 @@ fn a_key_an_agent_sends_to_the_dialog_changes_no_shortcut() {
     edit(&mut h, "window.shortcuts");
     press(&mut h, CMD_ALT, Key::K);
     assert_eq!(h.state().ui.shortcuts.shortcut_of("window.shortcuts").as_deref(), Some("Cmd+Alt+K"));
+}
+
+/// Once the person changed something in the dialog, the answer to it is theirs. An agent's Cancel would undo the change,
+/// and after its OK the person's own Cancel could not.
+#[test]
+fn an_agent_does_not_answer_the_dialog_for_the_person() {
+    let by_agent = |way: &str, edited: bool| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut h = dialog(demo().with_control(rx), "window.shortcuts");
+        if edited {
+            edit(&mut h, "window.shortcuts");
+            press(&mut h, CMD_ALT, Key::K);
+        }
+        let changed = h.state().ui.shortcuts.clone();
+        let answer = match way {
+            "Escape" => agent_sends(&mut h, &tx, "ui.key", json!({"key": "escape"})),
+            "Cancel" | "OK" => {
+                let at = h.get_by_role_and_label(Role::Button, way).rect().center();
+                agent_sends(&mut h, &tx, "ui.click", json!({"x": at.x, "y": at.y}))
+            }
+            method => agent_sends(&mut h, &tx, method, json!({"id": "window.shortcuts"})),
+        };
+        assert_eq!(h.state().ui.shortcuts, changed, "{way}: {answer}");
+        h
+    };
+    for way in ["Escape", "Cancel", "OK", "engine.execute", "ui.menu.invoke"] {
+        let mut h = by_agent(way, true);
+        assert!(h.state().ui.show_shortcuts, "{way}: the dialog stays");
+        click(&mut h, "Cancel");
+        assert!(!h.state().ui.show_shortcuts);
+        assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default(), "{way}: the person's Cancel undoes their change");
+    }
+    for way in ["Cancel", "OK", "engine.execute"] {
+        assert!(!by_agent(way, false).state().ui.show_shortcuts, "{way}: with nothing changed the dialog closes");
+    }
 }
 
 /// A control outside the dialogs that has the focus leaves the chords to the session (#2975): also the ones the person

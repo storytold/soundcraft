@@ -22,8 +22,9 @@ While SoundCraft lets agents in (*Let AI agents use this window* on *Preferences
 token there; requests are limited to 1 MiB). It takes the methods below, every request inside the
 agent folders; `agent.folders` returns them, and `ui.agent_settings`, `ui.set` and `ui.shortcut` are
 refused. `ui.set` can change paths that later UI frames read outside the agent folders, and
-`ui.shortcut` what the person's next key press runs. `soundcraft-cli mcp` is its only client; it is
-not a setup route, see [mcp.md](mcp.md) for that.
+`ui.shortcut` what the person's next key press runs. `window.shortcuts` is refused while it would
+close the Keyboard Shortcuts window after the person changed something there, which would undo it.
+`soundcraft-cli mcp` is its only client; it is not a setup route, see [mcp.md](mcp.md) for that.
 
 ## Isolated automation profiles
 

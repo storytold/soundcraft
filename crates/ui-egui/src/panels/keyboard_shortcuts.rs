@@ -8,6 +8,7 @@ use crate::{SoundApp, keymap, shortcuts};
 use craft_keymap::{Binding, CommandRef, Keymap};
 use craft_menu::shortcuts::{FixedRow, HostedShortcuts, Options, Outcome};
 use craft_ui::dialog::DialogResult;
+use serde_json::{Value, json};
 
 /// The size the dialog opens at, as far as the window has room for it.
 const SIZE: egui::Vec2 = egui::vec2(1080.0, 880.0);
@@ -69,20 +70,42 @@ fn by_agent() -> bool {
     soundcraft_engine::file_access::current().is_some_and(|roots| !roots.is_local())
 }
 
-/// Puts what was changed in the dialog in force, and takes its answer: right after the dialogs ran.
+/// Whether something was changed in the open dialog, which its Cancel would undo.
+fn edited(app: &SoundApp) -> bool {
+    app.ui.shortcut_edit.as_ref().is_some_and(|before| *before != app.ui.shortcuts)
+}
+
+/// `window.shortcuts`: opens the window, or closes it, as `value` says, else the other of the two. Closing it is the dialog's
+/// Cancel, which is not an agent's to give once the person changed something there ([`finish`]). `None` for any other id.
+pub(crate) fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id != "window.shortcuts" {
+        return None;
+    }
+    let show = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.show_shortcuts);
+    if !show && by_agent() && edited(app) {
+        return Some(Err("the person changed keyboard shortcuts in this window: only they can close it, with OK or Cancel".into()));
+    }
+    app.ui.show_shortcuts = show;
+    Some(Ok(json!({"value": show})))
+}
+
+/// Puts what was changed in the dialog in force, and takes its answer: right after the dialogs ran. An agent changes nothing
+/// there, and does not answer for a person who did: its Cancel would undo that, and after its OK theirs could not. The dialog
+/// then opens again, and still goes back to the shortcuts from before the person's changes.
 pub(crate) fn finish(app: &mut SoundApp) {
-    if let Some(dialog) = app.framework_dialogs.get_mut::<HostedShortcuts>()
-        && dialog.take_outcomes().iter().any(|o| matches!(o, Outcome::Changed))
-    {
-        if by_agent() {
-            open(app, keymap::on_mac(app));
-            app.ui.status = text("An agent tried to change a keyboard shortcut. Only you can change them.").to_owned();
-            return;
-        }
+    let dialog = app.framework_dialogs.get_mut::<HostedShortcuts>();
+    let changed = dialog.is_some_and(|d| d.take_outcomes().iter().any(|o| matches!(o, Outcome::Changed)));
+    let answer = app.framework_dialogs.take::<HostedShortcuts>();
+    if by_agent() && (changed || answer.is_some() && edited(app)) {
+        open(app, keymap::on_mac(app));
+        app.ui.status = text("An agent tried to change a keyboard shortcut. Only you can change them.").to_owned();
+        return;
+    }
+    if changed && let Some(dialog) = app.framework_dialogs.get_mut::<HostedShortcuts>() {
         app.ui.shortcuts.follow(dialog.keymap());
         keymap::sync(&app.ui.shortcuts);
     }
-    let Some(answer) = app.framework_dialogs.take::<HostedShortcuts>() else { return };
+    let Some(answer) = answer else { return };
     let before = app.ui.shortcut_edit.take();
     match (answer, before) {
         (DialogResult::Ok(answer), _) => app.ui.shortcuts.follow(&answer.keymap),
