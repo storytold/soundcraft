@@ -51,5 +51,15 @@ fn main() {
     let report = ed.idle().into_iter().find(|(id, _)| id == "13").map(|(_, v)| v);
     let Some(v) = report else { panic!("the posted message was never delivered") };
     assert!(v > 0.5, "delivery ran off the UI thread (the fixture reported {v})");
+
+    // From its second offline block the fixture rewrites one reusable host message and posts it
+    // twice before this idle. Both deliveries must observe the newest payload: deferred delivery
+    // preserves order and storage lifetime, but is not a send-time snapshot. The controller's
+    // report stays over the boolean threshold only when that pair arrives with the newest data.
+    p.process(&mut io, 256);
+    soundcraft_dsp::Plugin::idle(&mut p);
+    let repeated = ed.idle().into_iter().find(|(id, _)| id == "13").map(|(_, v)| v);
+    let Some(v) = repeated else { panic!("the rewritten messages were never delivered") };
+    assert!(v > 0.5, "a reused message did not deliver its newest contents (the fixture reported {v})");
     println!("conn_offline_main_thread: ok");
 }

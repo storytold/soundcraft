@@ -38,7 +38,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
-use vst3::{Class, ComPtr, ComRef, ComWrapper, uid};
+use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface, uid};
 
 const GAIN_CID: TUID = uid(0x5C0A1D00, 0x11112222, 0x33334444, 0x55556666);
 const GAIN_CTRL_CID: TUID = uid(0x5C0A1D01, 0x11112222, 0x33334444, 0x55556666);
@@ -130,21 +130,45 @@ extern "C" fn fixture_take_call_log(buf: *mut u8, cap: usize) -> usize {
 
 // ---- gain ----------------------------------------------------------------------------------
 
-/// The gain processor's own `IMessage`: real plugins often use the host's, but the interface
-/// is the plugin's to implement when it posts through its connection point.
-struct FixtureMessage;
-
-impl Class for FixtureMessage {
-    type Interfaces = (IMessage,);
+/// Asks the host for the reusable message this processor posts, as a content-driven plugin does.
+/// Using the host object (rather than a fixture-owned immutable message) exercises the storage
+/// lifetime and repeated-send semantics of the host's deferred connection delivery.
+fn host_message(context: *mut FUnknown) -> Option<ComPtr<IMessage>> {
+    let unknown = unsafe { ComRef::from_raw(context) }?;
+    let host = unknown.cast::<IHostApplication>()?;
+    let mut cid = IMessage::IID.map(|b| b as c_char);
+    let mut iid = IMessage::IID.map(|b| b as c_char);
+    let mut obj: *mut c_void = std::ptr::null_mut();
+    if unsafe { host.createInstance(&mut cid, &mut iid, &mut obj) } != kResultOk {
+        return None;
+    }
+    let message = unsafe { ComPtr::from_raw(obj.cast::<IMessage>()) }?;
+    unsafe { message.setMessageID(c"FixtureSync".as_ptr()) };
+    Some(message)
 }
 
-impl IMessageTrait for FixtureMessage {
-    unsafe fn getMessageID(&self) -> FIDString {
-        c"FixtureSync".as_ptr()
+/// Writes the message's one binary payload and posts it. The caller may rewrite and post the
+/// same object again before the host's delivery idle: deferred delivery is specified to carry
+/// the object's newest contents, not a send-time snapshot.
+fn post_fixture_sync(peer: &ComPtr<IConnectionPoint>, message: &ComPtr<IMessage>, payload: u32) {
+    unsafe {
+        let attrs = message.getAttributes();
+        if let Some(attrs) = ComRef::from_raw(attrs) {
+            let bytes = payload.to_le_bytes();
+            attrs.setBinary(c"payload".as_ptr(), bytes.as_ptr().cast(), bytes.len() as u32);
+        }
+        peer.notify(message.as_ptr());
     }
-    unsafe fn setMessageID(&self, _id: FIDString) {}
-    unsafe fn getAttributes(&self) -> *mut IAttributeList {
-        std::ptr::null_mut()
+}
+
+/// The first byte of a connection message's `payload` binary attribute.
+fn fixture_sync_payload(message: *mut IMessage) -> Option<u8> {
+    unsafe {
+        let message = ComRef::from_raw(message)?;
+        let attrs = ComRef::from_raw(message.getAttributes())?;
+        let (mut data, mut size): (*const c_void, u32) = (std::ptr::null(), 0);
+        (attrs.getBinary(c"payload".as_ptr(), &mut data, &mut size) == kResultOk && !data.is_null() && size >= 1)
+            .then(|| *data.cast::<u8>())
     }
 }
 
@@ -158,6 +182,10 @@ struct GainProcessor {
     /// processor does (NI instruments post once per `process` call — #1358). `connect` and
     /// `disconnect` run on the UI thread, `process` reads it on the render thread.
     conn: Mutex<Option<(ComPtr<IConnectionPoint>, ComPtr<IMessage>)>>,
+    /// The host-created reusable message, made in `initialize` before either half connects.
+    host_message: Mutex<Option<ComPtr<IMessage>>>,
+    /// Offline blocks already posted (drives the repeated-send fixture sequence).
+    message_block: AtomicU32,
     /// Optional 1-sample-from-previous-block memory (`f32` bits), cleared on `setActive(true)`.
     prev_sample: AtomicU32,
     _live: Live,
@@ -170,10 +198,13 @@ impl Class for GainProcessor {
 impl IPluginBaseTrait for GainProcessor {
     unsafe fn initialize(&self, context: *mut FUnknown) -> tresult {
         assert!(!context.is_null(), "host context");
+        let Some(message) = host_message(context) else { return kResultFalse };
+        *self.host_message.lock().unwrap() = Some(message);
         kResultOk
     }
     unsafe fn terminate(&self) -> tresult {
         *self.conn.lock().unwrap() = None;
+        *self.host_message.lock().unwrap() = None;
         kResultOk
     }
 }
@@ -181,7 +212,7 @@ impl IPluginBaseTrait for GainProcessor {
 impl IConnectionPointTrait for GainProcessor {
     unsafe fn connect(&self, other: *mut IConnectionPoint) -> tresult {
         let Some(peer) = (unsafe { ComRef::from_raw(other) }) else { return kInvalidArgument };
-        let Some(message) = ComWrapper::new(FixtureMessage).to_com_ptr::<IMessage>() else { return kOutOfMemory };
+        let Some(message) = self.host_message.lock().unwrap().clone() else { return kNotInitialized };
         *self.conn.lock().unwrap() = Some((peer.to_com_ptr(), message));
         kResultOk
     }
@@ -323,11 +354,20 @@ impl IAudioProcessorTrait for GainProcessor {
             }
         }
         // Offline renders have no UI idle loop of their own: post the sync message here, like
-        // NI's processors do every block, so the tests can check which thread delivers it.
+        // NI's processors do every block, so the tests can check which thread delivers it. From
+        // the second block, rewrite the reusable host message and post it twice before the idle:
+        // both deliveries are specified to observe the newest payload, not a send-time snapshot.
         if d.processMode == ProcessModes_::kOffline as i32
             && let Some((peer, message)) = &*self.conn.lock().unwrap()
         {
-            unsafe { peer.notify(message.as_ptr()) };
+            let block = self.message_block.fetch_add(1, Ordering::Relaxed) + 1;
+            if block == 1 {
+                post_fixture_sync(peer, message, 1);
+            } else {
+                let rewritten = block.saturating_mul(2);
+                post_fixture_sync(peer, message, rewritten);
+                post_fixture_sync(peer, message, rewritten.saturating_add(1));
+            }
         }
         if echo && let Some(last) = ins.first().and_then(|c| c.last()) {
             self.prev_sample.store(last.to_bits(), Ordering::Relaxed);
@@ -339,11 +379,21 @@ impl IAudioProcessorTrait for GainProcessor {
     }
 }
 
+/// Per-controller repeated-send observations. The first offline block posts once; every later
+/// block posts the same rewritten host message twice, so even-numbered deliveries start a pair
+/// and odd-numbered ones complete it.
+#[derive(Default)]
+struct ConnCheck {
+    deliveries: usize,
+    pair_payload: Option<u8>,
+}
+
 struct GainController {
     gain: AtomicU64,
     freq: AtomicU64,
     /// The host's component handler, kept so `notify` can report back as an edit.
     handler: Mutex<Option<ComPtr<IComponentHandler>>>,
+    conn_check: Mutex<ConnCheck>,
     _live: Live,
 }
 
@@ -427,13 +477,29 @@ impl IConnectionPointTrait for GainController {
     unsafe fn disconnect(&self, _other: *mut IConnectionPoint) -> tresult {
         kResultOk
     }
-    unsafe fn notify(&self, _message: *mut IMessage) -> tresult {
+    unsafe fn notify(&self, message: *mut IMessage) -> tresult {
         // `notify` is a UI-thread call in the VST3 contract. Report the thread it ran on as a
-        // Level edit the host's tests read back: 1.0 on the module's UI thread (the one its
-        // entry ran on), 0.0 anywhere else.
+        // Level edit the host's tests read back. The repeated-send pair must both contain the
+        // odd, newest payload: an even first payload would mean the host snapshotted it before
+        // the rewrite, which is not the deferred-delivery semantics.
         let on_ui_thread = os_thread() == ENTRY_THREAD.load(Ordering::SeqCst);
+        let payload = fixture_sync_payload(message);
+        let mut check = self.conn_check.lock().unwrap();
+        check.deliveries += 1;
+        let mut report = if on_ui_thread { 0.5 } else { 0.0 };
+        if check.deliveries == 1 {
+            report += 0.5;
+        } else if check.deliveries % 2 == 0 {
+            check.pair_payload = payload;
+        } else {
+            let repeated_newest = matches!((check.pair_payload.take(), payload), (Some(first), Some(last)) if first == last && last % 2 == 1);
+            if repeated_newest {
+                report += 0.5;
+            }
+        }
+        drop(check);
         if let Some(h) = &*self.handler.lock().unwrap() {
-            unsafe { h.performEdit(13, if on_ui_thread { 1.0 } else { 0.0 }) };
+            unsafe { h.performEdit(13, report) };
         }
         kResultOk
     }
@@ -1034,6 +1100,8 @@ impl IPluginFactoryTrait for Factory {
                 mode: AtomicU64::new(0f64.to_bits()),
                 arrangement: AtomicU64::new(SpeakerArr::kStereo),
                 conn: Mutex::new(None),
+                host_message: Mutex::new(None),
+                message_block: AtomicU32::new(0),
                 prev_sample: AtomicU32::new(0.0f32.to_bits()),
                 _live: Live::new(&OBJECTS),
             })
@@ -1043,6 +1111,7 @@ impl IPluginFactoryTrait for Factory {
                 gain: AtomicU64::new(0.5f64.to_bits()),
                 freq: AtomicU64::new(0.5f64.to_bits()),
                 handler: Mutex::new(None),
+                conn_check: Mutex::new(ConnCheck::default()),
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()

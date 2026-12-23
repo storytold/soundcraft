@@ -1,6 +1,6 @@
 use super::module::tuid_bytes;
 use super::{
-    AtomicBool, Class, ComPtr, ComRef, ComWrapper, EDIT_CAP, FUnknown, IComponentHandlerTrait, IConnectionPointTrait, IHostApplicationTrait,
+    Arc, AtomicBool, Class, ComPtr, ComRef, ComWrapper, EDIT_CAP, FUnknown, IComponentHandlerTrait, IConnectionPointTrait, IHostApplicationTrait,
     Interface, Mutex, Ordering, PoisonError, TryLockError, c_void, sb, sv, write_c16,
 };
 use std::collections::VecDeque;
@@ -116,19 +116,34 @@ const ATTR_STRING_MAX: usize = 1 << 20;
 /// Largest binary attribute kept.
 const ATTR_BINARY_MAX: usize = 256 << 20;
 
-/// One `IAttributeList` value. Strings and blobs live in their own allocation, so a pointer
-/// handed out by `getBinary` stays valid while the list holds the value.
+/// One `IAttributeList` value. Binary data is shared immutable storage: a pointer handed out by
+/// `getBinary` stays valid while that handout is retained, even when the sender replaces the
+/// attribute before the receiver finishes reading.
 enum Attr {
     Int(i64),
     Float(f64),
     Str(Box<[u16]>),
-    Bin(Box<[u8]>),
+    Bin(Arc<[u8]>),
+}
+
+/// An attribute value plus the binary handout most recently returned from `getBinary`. Keeping
+/// that one clone is the bounded deferred-delivery policy: no snapshot is made in `notify`, while
+/// a receiver's pointer survives a rewrite until the attribute is read again or the list is released.
+struct AttrEntry {
+    value: Attr,
+    lent_binary: Option<Arc<[u8]>>,
+}
+
+impl AttrEntry {
+    fn new(value: Attr) -> AttrEntry {
+        AttrEntry { value, lent_binary: None }
+    }
 }
 
 /// The host's `IAttributeList`: what a plugin puts in an `IMessage`.
 #[derive(Default)]
 pub(crate) struct HostAttributes {
-    values: Mutex<std::collections::HashMap<Vec<u8>, Attr>>,
+    values: Mutex<std::collections::HashMap<Vec<u8>, AttrEntry>>,
 }
 
 impl Class for HostAttributes {
@@ -142,13 +157,19 @@ fn attr_key(id: sv::IAttributeList_::AttrID) -> Option<Vec<u8>> {
 }
 
 impl HostAttributes {
-    fn values(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Vec<u8>, Attr>> {
+    fn values(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Vec<u8>, AttrEntry>> {
         self.values.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn set(&self, id: sv::IAttributeList_::AttrID, v: Attr) -> sb::tresult {
         let Some(k) = attr_key(id) else { return sb::kInvalidArgument };
-        self.values().insert(k, v);
+        let mut values = self.values();
+        match values.get_mut(&k) {
+            Some(entry) => entry.value = v,
+            None => {
+                values.insert(k, AttrEntry::new(v));
+            }
+        }
         sb::kResultOk
     }
 }
@@ -161,7 +182,7 @@ impl sv::IAttributeListTrait for HostAttributes {
     unsafe fn getInt(&self, id: sv::IAttributeList_::AttrID, value: *mut sb::int64) -> sb::tresult {
         // SAFETY: `value` is the caller's out-pointer (or null, handled).
         match (
-            attr_key(id).and_then(|k| match self.values().get(&k) {
+            attr_key(id).and_then(|k| match self.values().get(&k).map(|entry| &entry.value) {
                 Some(Attr::Int(v)) => Some(*v),
                 _ => None,
             }),
@@ -182,7 +203,7 @@ impl sv::IAttributeListTrait for HostAttributes {
     unsafe fn getFloat(&self, id: sv::IAttributeList_::AttrID, value: *mut f64) -> sb::tresult {
         // SAFETY: `value` is the caller's out-pointer (or null, handled).
         match (
-            attr_key(id).and_then(|k| match self.values().get(&k) {
+            attr_key(id).and_then(|k| match self.values().get(&k).map(|entry| &entry.value) {
                 Some(Attr::Float(v)) => Some(*v),
                 _ => None,
             }),
@@ -220,7 +241,8 @@ impl sv::IAttributeListTrait for HostAttributes {
         }
         let Some(k) = attr_key(id) else { return sb::kInvalidArgument };
         let values = self.values();
-        let Some(Attr::Str(s)) = values.get(&k) else { return sb::kResultFalse };
+        let Some(entry) = values.get(&k) else { return sb::kResultFalse };
+        let Attr::Str(s) = &entry.value else { return sb::kResultFalse };
         let n = s.len().min(units - 1);
         // SAFETY: the caller's buffer holds `units` UTF-16 units; `n + 1 <= units` are written.
         unsafe {
@@ -235,25 +257,36 @@ impl sv::IAttributeListTrait for HostAttributes {
         if n > ATTR_BINARY_MAX {
             return sb::kOutOfMemory;
         }
-        let bytes: Box<[u8]> = if n == 0 || data.is_null() {
-            Box::new([])
+        let bytes: Arc<[u8]> = if n == 0 || data.is_null() {
+            Arc::from(&[][..])
         } else {
             // SAFETY: the caller's `data` holds `n` readable bytes.
-            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), n) }.into()
+            Arc::from(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), n) })
         };
         self.set(id, Attr::Bin(bytes))
     }
 
     unsafe fn getBinary(&self, id: sv::IAttributeList_::AttrID, data: *mut *const c_void, size_in_bytes: *mut sb::uint32) -> sb::tresult {
         let Some(k) = attr_key(id) else { return sb::kInvalidArgument };
-        let values = self.values();
-        let Some(Attr::Bin(b)) = values.get(&k) else { return sb::kResultFalse };
-        // SAFETY: both are the caller's out-pointers (or null, handled). The pointer handed out
-        // stays valid until this attribute is replaced or the list is released (VST3 contract).
+        let mut values = self.values();
+        let Some(entry) = values.get_mut(&k) else { return sb::kResultFalse };
+        let (ptr, len, retained) = match &entry.value {
+            Attr::Bin(b) => {
+                let retained = b.clone();
+                (retained.as_ptr(), retained.len(), retained)
+            }
+            _ => return sb::kResultFalse,
+        };
+        // Keep the exact allocation this call hands out until this attribute is read again or the
+        // list is released. Rewriting the attribute replaces `value` but must not free this copy
+        // while the receiver is still using the pointer deferred delivery gave it.
+        entry.lent_binary = Some(retained);
+        // SAFETY: both are the caller's out-pointers (or null, handled). The pointer is stable
+        // because the Arc allocation is immutable and retained in `lent_binary`.
         match (unsafe { data.as_mut() }, unsafe { size_in_bytes.as_mut() }) {
             (Some(d), Some(sz)) => {
-                *d = b.as_ptr().cast::<c_void>();
-                *sz = u32::try_from(b.len()).unwrap_or(u32::MAX);
+                *d = ptr.cast::<c_void>();
+                *sz = u32::try_from(len).unwrap_or(u32::MAX);
                 sb::kResultOk
             }
             _ => sb::kInvalidArgument,
@@ -261,16 +294,30 @@ impl sv::IAttributeListTrait for HostAttributes {
     }
 }
 
+/// The current message id and the id most recently handed out. The bytes include their NUL
+/// terminator and are immutable; a receiver's pointer survives a later `setMessageID` until the
+/// id is read again or the message is released.
+struct MessageId {
+    current: Arc<[u8]>,
+    lent: Option<Arc<[u8]>>,
+}
+
+impl Default for MessageId {
+    fn default() -> MessageId {
+        MessageId { current: Arc::from(&[0u8][..]), lent: None }
+    }
+}
+
 /// The host's `IMessage`: an id and an attribute list, created for a plugin through
 /// `IHostApplication::createInstance`.
 pub(crate) struct HostMessage {
-    id: Mutex<std::ffi::CString>,
+    id: Mutex<MessageId>,
     attributes: ComWrapper<HostAttributes>,
 }
 
 impl Default for HostMessage {
     fn default() -> Self {
-        HostMessage { id: Mutex::new(std::ffi::CString::default()), attributes: ComWrapper::new(HostAttributes::default()) }
+        HostMessage { id: Mutex::new(MessageId::default()), attributes: ComWrapper::new(HostAttributes::default()) }
     }
 }
 
@@ -280,14 +327,18 @@ impl Class for HostMessage {
 
 impl sv::IMessageTrait for HostMessage {
     unsafe fn getMessageID(&self) -> sb::FIDString {
-        // The string's buffer lives until the next `setMessageID`, as the interface expects.
-        self.id.lock().unwrap_or_else(PoisonError::into_inner).as_ptr()
+        let mut id = self.id.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = id.current.clone();
+        let ptr = current.as_ptr();
+        id.lent = Some(current);
+        // The Arc allocation is immutable, includes the NUL terminator, and is retained above.
+        ptr.cast()
     }
 
     unsafe fn setMessageID(&self, id: sb::FIDString) {
         // SAFETY: a non-null id is a NUL-terminated C string owned by the caller.
-        let s = if id.is_null() { std::ffi::CString::default() } else { unsafe { std::ffi::CStr::from_ptr(id) }.to_owned() };
-        *self.id.lock().unwrap_or_else(PoisonError::into_inner) = s;
+        let bytes: &[u8] = if id.is_null() { &[0] } else { unsafe { std::ffi::CStr::from_ptr(id) }.to_bytes_with_nul() };
+        self.id.lock().unwrap_or_else(PoisonError::into_inner).current = Arc::from(bytes);
     }
 
     unsafe fn getAttributes(&self) -> *mut sv::IAttributeList {
@@ -307,6 +358,15 @@ pub(crate) const CONN_CAP: usize = 1024;
 /// work per block on the audio thread and pinned every core (#1358). Deferred delivery costs
 /// the sender the peer's return value: `notify` reports whether the message was accepted for
 /// dispatch, not whether the peer handled it; a peer's refusal surfaces in the delivery log.
+///
+/// The queue retains the message object, in order; it does not snapshot its contents in the
+/// sender's callback. Every queued reference observes the contents current at delivery, so a
+/// sender that reuses one message and rewrites it beforehand can deliver the newest contents more
+/// than once, not each earlier payload. Host-created messages
+/// keep the storage behind a returned binary pointer or message id alive until that attribute or
+/// id is read again (or the object is released), so such a rewrite cannot free storage while the
+/// receiver is reading it. Queue acceptance itself remains bounded and non-allocating: a full or
+/// busy queue refuses the message instead of waiting or growing in the audio callback.
 pub(crate) struct ConnProxy {
     /// The peer's connection point, registered by `connect`.
     target: Mutex<Option<ComPtr<sv::IConnectionPoint>>>,
@@ -356,13 +416,15 @@ impl ConnProxy {
         }
         let target = self.target.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let Some(t) = target else { return };
+        if self.queue.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
+            return;
+        }
+        // Allocate the replacement before taking the lock again: `notify` refuses while the lock
+        // is held, so the locked section stays as short as possible. The reserve means the
+        // sender's push itself never allocates.
+        let mut replacement = VecDeque::with_capacity(CONN_CAP);
         let queue = {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            if q.is_empty() {
-                return;
-            }
-            // Swap in a fresh queue with the same reserve so the sender's push never allocates.
-            let mut replacement = VecDeque::with_capacity(CONN_CAP);
             std::mem::swap(&mut replacement, &mut *q);
             replacement
         };
@@ -428,7 +490,7 @@ impl IConnectionPointTrait for ConnProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vst3::Steinberg::Vst::IConnectionPointTrait as _;
+    use vst3::Steinberg::Vst::{IAttributeListTrait as _, IConnectionPointTrait as _, IMessageTrait as _};
 
     /// Asks the host for an `IMessage` the way a plugin does.
     fn create_message(host: &ComWrapper<HostContext>) -> Option<ComPtr<sv::IMessage>> {
@@ -440,6 +502,51 @@ mod tests {
         let r = unsafe { app.createInstance(&mut cid, &mut iid, &mut obj) };
         // SAFETY: on success `obj` is an owned (add-ref'ed) `IMessage` pointer.
         (r == sb::kResultOk).then(|| unsafe { ComPtr::from_raw(obj.cast::<sv::IMessage>()) }).flatten()
+    }
+
+    #[test]
+    fn rewritten_host_message_contents_keep_the_storage_already_handed_out() {
+        // Deferred delivery can put a sender's rewrite between the receiver's read and the end of
+        // that read. The rewrite must install new storage, not free the storage already handed out.
+        let host = ComWrapper::new(HostContext::default());
+        let msg = create_message(&host).expect("IMessage");
+        // SAFETY: the host-created message, its attribute list, and the out-pointers are valid
+        // for the duration of the test; every pointer read is a pointer returned by that list or
+        // message whose documented handout lifetime is the behaviour under test.
+        unsafe {
+            msg.setMessageID(c"first-id".as_ptr());
+            let first_id = msg.getMessageID();
+            msg.setMessageID(c"second-id".as_ptr());
+            // Same reuse check as the binary handout below: if the rewrite freed the first id,
+            // these exact-size allocations are likely to overwrite it before the read.
+            let id_clobber: Vec<Box<[u8]>> = (0..4).map(|_| vec![0xAAu8; b"first-id\0".len()].into_boxed_slice()).collect();
+            assert_eq!(std::ffi::CStr::from_ptr(first_id).to_bytes(), b"first-id", "the rewrite freed the handed-out id");
+            drop(id_clobber);
+            assert_eq!(std::ffi::CStr::from_ptr(msg.getMessageID()).to_bytes(), b"second-id");
+
+            let attrs = ComRef::from_raw(msg.getAttributes()).expect("attribute list");
+            let first = [1u8, 2, 3];
+            assert_eq!(attrs.setBinary(c"payload".as_ptr(), first.as_ptr().cast(), first.len() as u32), sb::kResultOk);
+            let (mut first_ptr, mut first_len): (*const c_void, u32) = (std::ptr::null(), 0);
+            assert_eq!(attrs.getBinary(c"payload".as_ptr(), &mut first_ptr, &mut first_len), sb::kResultOk);
+            assert_eq!(std::slice::from_raw_parts(first_ptr.cast::<u8>(), first_len as usize), first);
+
+            let second = [9u8, 8, 7];
+            assert_eq!(attrs.setBinary(c"payload".as_ptr(), second.as_ptr().cast(), second.len() as u32), sb::kResultOk);
+            // Reuse the exact size class a broken implementation just freed. Kept alive until
+            // after the read, these allocations would overwrite the handout if the rewrite had
+            // released it.
+            let clobber: Vec<Box<[u8]>> = (0..4).map(|_| vec![0xAAu8; first.len()].into_boxed_slice()).collect();
+            assert_eq!(
+                std::slice::from_raw_parts(first_ptr.cast::<u8>(), first_len as usize),
+                first,
+                "the rewrite freed the handed-out binary storage"
+            );
+            drop(clobber);
+            let (mut second_ptr, mut second_len): (*const c_void, u32) = (std::ptr::null(), 0);
+            assert_eq!(attrs.getBinary(c"payload".as_ptr(), &mut second_ptr, &mut second_len), sb::kResultOk);
+            assert_eq!(std::slice::from_raw_parts(second_ptr.cast::<u8>(), second_len as usize), second);
+        }
     }
 
     #[test]
