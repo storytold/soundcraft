@@ -100,6 +100,16 @@ fn a_bus_is_recorded_without_an_audio_input() {
     assert!(bus.iter().all(|c| c.iter().any(|x| x.abs() > 0.2)));
 }
 
+/// Recovery after a crash goes by it.
+#[test]
+fn the_plan_of_a_pass_without_an_audio_input_holds_the_rate_of_its_takes() {
+    let mut t = Setup::new("bus-take-plan");
+    let print = t.track("Print", "Mix", "none");
+    t.arm(print);
+    let status = t.record();
+    assert_eq!(t.app.take_plan.as_ref().map(|plan| plan.rate), Some(48_000), "{status}");
+}
+
 #[test]
 fn a_track_that_would_record_its_own_output_is_named_and_the_others_are_recorded() {
     let mut t = Setup::new("bus-take-loop");

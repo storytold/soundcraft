@@ -17,8 +17,8 @@ pub struct Recording {
     pub start: Samples,
     pub pass: Option<Samples>,
     pub punch: Option<Range>,
-    /// The input's sample rate, which its take files are written at. One of a bus is written at the
-    /// session's.
+    /// The input's sample rate, which its take files are written at. Those of busses are written at
+    /// the session's, which this is when no input is open.
     pub rate: u32,
     pub takes: Vec<Take>,
 }

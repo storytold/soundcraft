@@ -248,7 +248,7 @@ impl SoundApp {
     /// Remember where the armed `takes` go (split into passes of `pass` when loop recording) and
     /// autosave that plan with the session.
     fn plan_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, pass: Option<Samples>) {
-        let rate = self.recorder.as_ref().map_or(0, |r| r.sample_rate);
+        let rate = self.recorder.as_ref().map_or(self.engine.session().sample_rate.hz(), |r| r.sample_rate);
         self.take_plan = Some(soundcraft_engine::io::Recording { start: self.record_start, pass, punch: self.punch, rate, takes });
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);

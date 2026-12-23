@@ -469,9 +469,7 @@ fn unfinished_takes(
                 known_run.push(path.clone());
             } else {
                 let folders = if in_media { &media } else { &folders };
-                // The input's rate or, for a take of a bus, the session's.
-                let repair = |rate| repair_take(&path, &file, folders, t.channels, rate);
-                match repair(plan.rate).or_else(|err| repair(s.sample_rate.hz()).map_err(|_| err)) {
+                match repair_take(&path, &file, folders, t.channels, [s.sample_rate.hz(), plan.rate]) {
                     Ok(frames) if frames > 0 => {
                         for done in known_run.drain(..) {
                             takes.push((t.track, done.clone()));
@@ -624,8 +622,8 @@ fn take_folders(left: &Leftover) -> Vec<PathBuf> {
 /// it, and cut the file to whole frames, dropping a partial last frame; returns its frames. The
 /// recorder rewrites the header only every second, so a crash leaves up to a second uncovered.
 /// Only a regular file in one of `folders` that starts with the header the recorder writes is
-/// touched.
-fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32) -> std::io::Result<u64> {
+/// touched, at one of `rates`: a take of a bus is at the session's, any other at the input's.
+fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rates: [u32; 2]) -> std::io::Result<u64> {
     let refuse = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
     if !std::fs::symlink_metadata(file)?.file_type().is_file() {
         return Err(refuse("not a regular file"));
@@ -636,23 +634,24 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     }
     // A WAV header holds no more channels than this: the plan is damaged.
     let channels = u16::try_from(channels).map_err(|_| refuse("not a take SoundCraft recorded"))?;
-    let header = |frames| take_header(path, rate, channels, frames);
+    let header = |rate, frames| take_header(path, rate, channels, frames);
     let block = u64::from(channels.max(1)) * 4;
-    let expected = header(0)?;
+    // As long at any rate.
+    let expected = header(rates[0], 0)?;
     let mut f = std::fs::OpenOptions::new().read(true).write(true).open(file)?;
     let mut head = vec![0u8; expected.len()];
     // A file cut short before its header was whole is no take; a read that failed (its drive went
     // away) says nothing about the file, so it stays a failure a later recovery may get past.
-    match std::io::Read::read_exact(&mut f, &mut head) {
-        Ok(()) if is_take_header(&head, block, header) => {}
-        Ok(()) => return Err(refuse("not a take SoundCraft recorded")),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(refuse("not a take SoundCraft recorded")),
+    let rate = match std::io::Read::read_exact(&mut f, &mut head) {
+        Ok(()) => rates.into_iter().find(|rate| is_take_header(&head, block, |frames| header(*rate, frames))),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
         Err(e) => return Err(e),
-    }
+    };
+    let rate = rate.ok_or_else(|| refuse("not a take SoundCraft recorded"))?;
     let audio = f.metadata()?.len().saturating_sub(expected.len() as u64);
     let frames = audio / block;
     std::io::Seek::rewind(&mut f)?;
-    f.write_all(&header(frames)?)?;
+    f.write_all(&header(rate, frames)?)?;
     // Without the start of a frame it ends in.
     f.set_len(expected.len() as u64 + frames * block)?;
     f.sync_all()?;
@@ -1118,26 +1117,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The plan holds the rate of the input, if one is open. A take of a bus is at the session's.
+    /// The plan holds the rate of the input. A take of a bus is at the session's.
     #[test]
-    fn a_take_of_a_bus_is_recovered_whatever_the_input_rate_was() {
+    fn a_take_of_the_input_and_one_of_a_bus_are_each_recovered_at_its_own_rate() {
         use crate::io::Take;
-        for rate in [0, 44_100, 48_000] {
-            let dir = folder(&format!("autosave-bus-take-{rate}"));
+        for (what, rate, frames) in [("the input", 44_100, 441), ("a bus", 48_000, 480)] {
+            let dir = folder(&format!("autosave-take-at-{rate}"));
             let root = dir.join("Autosave");
             let mut e = Engine::default();
             let track = soundcraft_model::TrackId(e.execute("track.new", &json!({"format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
             let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
             std::fs::create_dir_all(take.parent().unwrap()).unwrap();
-            std::fs::write(&take, [take_header(1, 48_000, 100).unwrap(), vec![0; 4 * 480]].concat()).unwrap();
-            let plan = Recording { start: 48_000, pass: None, punch: None, rate, takes: vec![Take { track, path: take, channels: 1 }] };
+            std::fs::write(&take, [take_header(1, rate, 100).unwrap(), vec![0; 4 * frames]].concat()).unwrap();
+            let plan = Recording { start: 48_000, pass: None, punch: None, rate: 44_100, takes: vec![Take { track, path: take, channels: 1 }] };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan));
             drop(w);
             let mut r = Engine::default();
             recover(&mut r, &leftovers(&root)[0]).unwrap();
             let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
-            assert_eq!(clips, [(48_000, 480)], "with an input at {rate} Hz");
+            assert_eq!(clips, [(48_000, 480)], "a take of {what}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
