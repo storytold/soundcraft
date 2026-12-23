@@ -315,18 +315,18 @@ impl SoundApp {
             if !value.is_finite() {
                 continue;
             }
+            // Made in the editor of an instance the slot has since been given a new one for (the
+            // player not yet told): the value belongs to the plugin that was there, not this one.
+            let live = self.player.as_ref().and_then(|p| p.state_generation(t, slot));
+            if live.is_some_and(|g| g != self.engine.state_generation(t, slot)) {
+                continue;
+            }
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 // The instrument's state carries its edits. A value the session holds as well (set
                 // by command) follows the editor when the state is stored, or it would undo the edit
                 // on top of the state when the session is opened again. A command that changes the
                 // stored value after the queue owns the parameter instead.
                 self.queue_editor_instrument_param(t, param, value);
-                continue;
-            }
-            // Made in the editor of an instance the slot has since been given a new one for (the
-            // player not yet told): the value belongs to the plugin that was there, not this one.
-            let live = self.player.as_ref().and_then(|p| p.state_generation(t, slot));
-            if live.is_some_and(|g| g != self.engine.state_generation(t, slot)) {
                 continue;
             }
             // A member's editor reporting a value a linked edit just gave it is that link's echo.
