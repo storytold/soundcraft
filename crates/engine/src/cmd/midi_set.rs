@@ -71,8 +71,8 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
     let idx: BTreeSet<usize> = p
         .get("indices")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_u64).filter_map(|x| usize::try_from(x).ok()).collect())
-        .unwrap_or_default();
+        .and_then(|a| a.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect())
+        .ok_or_else(|| bad(CMD, "`indices` must be a list of note numbers"))?;
     let pitch = within(p, "pitch", 0, 127, CMD)?;
     let length = within(p, "length_ticks", 1, i64::MAX, CMD)?;
     let length_add = within(p, "length_add", i64::MIN, i64::MAX, CMD)?;
@@ -118,7 +118,7 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
         // Velocity 0 would be a note-off, so a relative change stops at 1.
         let v = i64::from(n.velocity);
         let new_velocity = velocity.or(add.map(|a| v + a)).or(percent.map(|pc| (v * pc + 50) / 100)).or(ramped(n.start));
-        *n = Note {
+        let new = Note {
             pitch: pitch.map_or(n.pitch, |x| x as u8),
             // A relative change never shrinks a note away.
             length: length.or(length_add.map(|d| n.length.saturating_add(d).max(1))).unwrap_or(n.length),
@@ -127,7 +127,8 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
             channel: channel.map_or(n.channel, |x| x as u8),
             ..*n
         };
-        changed += 1;
+        changed += usize::from(new != *n);
+        *n = new;
     }
     let mut indices = sort_marked(&mut sequence, marked);
     if !store(e, id, sequence) {
@@ -213,10 +214,29 @@ mod tests {
     }
 
     #[test]
+    fn channel_and_release_velocity_are_set_on_the_named_notes_only() {
+        let (mut e, clip) = clip_with(&[40, 80]);
+        let r = e.execute("midi.notes_set", &json!({"clip": clip, "indices": [1], "channel": 5, "release_velocity": 9})).unwrap();
+        assert_eq!(r["changed"], 1);
+        let Some(ClipContent::Midi { sequence }) = e.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) else { panic!("not MIDI") };
+        let set: Vec<_> = sequence.notes.iter().map(|n| (n.velocity, n.channel == 5, n.release_velocity == 9)).collect();
+        assert_eq!(set, [(40, false, false), (80, true, true)]);
+    }
+
+    #[test]
+    fn changed_counts_only_the_notes_that_changed() {
+        let (mut e, clip) = clip_with(&[40, 80]);
+        let r = e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0, 1], "velocity": 80})).unwrap();
+        assert_eq!(r["changed"], 1);
+    }
+
+    #[test]
     fn values_out_of_range_change_nothing() {
         let (mut e, clip) = clip_with(&[40]);
         for p in [
             json!({"clip": clip, "indices": [0]}),
+            json!({"clip": clip, "velocity": 5}),
+            json!({"clip": clip, "indices": [0, "1"], "velocity": 5}),
             json!({"clip": clip, "indices": [0], "velocity": 0}),
             json!({"clip": clip, "indices": [0], "channel": 16}),
             json!({"clip": clip, "indices": [0], "length_ticks": 0}),
