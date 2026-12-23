@@ -575,6 +575,14 @@ fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
                 run = Some(Run::Velocity { label, add });
             }
         }
+        // The fretboard always names the notes on its neck.
+        if MidiEditorView::current(app.engine.session()) != MidiEditorView::Fretboard {
+            ui.separator();
+            let mut names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
+            if ui.checkbox(&mut names, text("Show Note Names")).changed() {
+                run = Some(Run::Set("midi.editor_note_names", json!({"value": names})));
+            }
+        }
         (run, first)
     };
     menu(ui, r, "actions", label, label, items).1

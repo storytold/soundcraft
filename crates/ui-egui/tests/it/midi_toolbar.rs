@@ -290,3 +290,33 @@ fn follow_track_selection_off_keeps_the_clip_shown() {
     press(&mut h, Key::Space);
     assert_eq!((on(&h), shown(&h)), (Some(Toggled::True), Some(b)));
 }
+
+/// The MIDI Keyboard has no such switch: what is played on it goes to the track that is selected.
+#[test]
+fn the_midi_keyboard_follows_the_track_selection_while_the_editor_does_not() {
+    let (h, [a, b]) = harness(1500.0, 320.0, "piano_roll");
+    let mut app = h.into_state();
+    app.run("midi.follow_track", json!({"on": false})).unwrap();
+    app.run("edit.select", json!({"tracks": ["B"], "start": 0})).unwrap();
+    assert_eq!(soundcraft_ui_egui::panels::midi_editor::target_clip(&app), Some(a));
+    app.ui.show_midi_keyboard = true;
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1000.0, 600.0))
+        .build_ui_state(|ui, app: &mut SoundApp| soundcraft_ui_egui::panels::windows::show(app, ui.ctx()), app);
+    h.run_steps(3);
+    // The keys are drawn just above this text.
+    let text = h.get_by_label_contains("Click keys to step-enter notes").rect();
+    let key = pos2(text.min.x + 8.0, text.min.y - 16.0);
+    h.hover_at(key);
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: key, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+    let notes = [a, b].map(|id| match &h.state().engine.session().find_clip(id).unwrap().1.content {
+        soundcraft_model::ClipContent::Midi { sequence } => sequence.notes.len(),
+        _ => panic!("not MIDI"),
+    });
+    assert_eq!(notes, [0, 1]);
+}

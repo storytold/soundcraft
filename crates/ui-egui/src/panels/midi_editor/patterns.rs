@@ -26,6 +26,8 @@ const MAP_MAX: f32 = 420.0;
 const TARGET: f32 = 24.0;
 /// The narrowest the current block is drawn.
 const CURRENT_MIN: f32 = 4.0;
+/// How wide any other block is painted at least.
+const BLOCK_MIN: f32 = 2.0;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PatternUi {
@@ -156,10 +158,12 @@ pub(super) fn menu(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> 
         node.set_expanded(open);
         node.set_description(keys.as_str());
     });
-    if was_open && !open && (picked.is_some() || ui.input(|i| i.key_pressed(Key::Escape))) {
+    // After a choice with the mouse the keyboard goes back to the session, as with the header's other menus.
+    let by_keyboard = picked.as_ref().is_some_and(|(_, pointer)| !pointer);
+    if was_open && !open && (by_keyboard || ui.input(|i| i.key_pressed(Key::Escape))) {
         resp.request_focus();
     }
-    if let Some(picked) = picked {
+    if let Some((picked, _)) = picked {
         pick(app, now, picked);
     }
     next
@@ -181,8 +185,9 @@ fn paint_button(ui: &Ui, r: Rect, now: &Pattern, lit: bool, focused: bool) {
     }
 }
 
-/// The open menu: every pattern on the track, then the actions.
-fn rows(app: &mut SoundApp, ui: &mut Ui, shown: &Shown) -> Option<Pick> {
+/// The open menu: every pattern on the track, then the actions. Returns what was picked, and whether
+/// the pointer did it rather than the keyboard or a screen reader.
+fn rows(app: &mut SoundApp, ui: &mut Ui, shown: &Shown) -> Option<(Pick, bool)> {
     let mut picked = None;
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.set_width(MENU_W);
@@ -200,17 +205,23 @@ fn rows(app: &mut SoundApp, ui: &mut Ui, shown: &Shown) -> Option<Pick> {
                 resp.scroll_to_me(None);
             }
             if resp.clicked() {
-                picked = Some(Pick::Edit(p.clip));
+                picked = Some((Pick::Edit(p.clip), by_pointer(&resp)));
             }
         }
     });
     ui.separator();
     for (label, action) in [(text("New"), Pick::New), (text("Duplicate"), Pick::Duplicate), (text("Rename..."), Pick::Rename)] {
-        if row(ui, None, label, "", label).clicked() {
-            picked = Some(action);
+        let resp = row(ui, None, label, "", label);
+        if resp.clicked() {
+            picked = Some((action, by_pointer(&resp)));
         }
     }
     picked
+}
+
+/// Whether a click came from the pointer: `clicked` is also true for Enter, Space and screen readers.
+fn by_pointer(resp: &egui::Response) -> bool {
+    resp.clicked_by(egui::PointerButton::Primary)
 }
 
 /// One line of the menu. `on` is given for a pattern, a radio item with a dot when it is current.
@@ -369,22 +380,39 @@ pub(super) fn map_to_edge(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f
 /// reaches past its edges into its neighbours, which give way in proportion to their own width.
 /// `blocks` are the drawn edges in timeline order; the zones never overlap. Where clips do (one placed
 /// over a time-locked clip), a block is clicked where it is seen, the `current` one being drawn on
-/// top. A block seen in several parts has its other parts in the second list, by its index.
+/// top. So is one so thin that it is painted wider than it is, over the start of the next ones.
+/// A block seen in several parts has its other parts in the second list, by its index.
 fn click_zones(blocks: &[(f32, f32)], current: usize, well: Rangef) -> (Vec<(f32, f32)>, Vec<(usize, (f32, f32))>) {
     let middle = |(a, b): (f32, f32)| (a + b) / 2.0;
     let reach = |(a, b): (f32, f32)| ((b - a) / 2.0).max(TARGET / 2.0);
+    let least = |i: usize| if i == current { CURRENT_MIN } else { BLOCK_MIN };
+    let thin = |i: usize, (a, b): (f32, f32)| b - a < least(i);
+    // Where block `i` gives way to the next. A thin one keeps what shows of it, whichever side it is on.
+    let split = |i: usize| {
+        let (a, b) = (*blocks.get(i)?, *blocks.get(i + 1)?);
+        let x = (middle(a) * reach(b) + middle(b) * reach(a)) / (reach(a) + reach(b));
+        let x = if thin(i, a) { x.max((a.0 + least(i)).min(b.0)) } else { x };
+        Some(if thin(i + 1, b) { x.min(b.0) } else { x })
+    };
+    // A thin current block is painted last, so over all the blocks that start under it.
+    let on_top = blocks.get(current).filter(|b| thin(current, **b)).map(|b| (b.0, b.0 + CURRENT_MIN));
     let zone = |i: usize, block: (f32, f32)| {
         let (c, h) = (middle(block), reach(block));
-        let split = |other: Option<&(f32, f32)>| other.map(|o| (c * reach(*o) + middle(*o) * h) / (h + reach(*o)));
-        let lo = split(i.checked_sub(1).and_then(|j| blocks.get(j))).map_or(c - h, |x| x.max(c - h));
-        let hi = split(blocks.get(i + 1)).map_or(c + h, |x| x.min(c + h));
-        (lo.min(c).max(well.min), hi.max(c).min(well.max))
+        let lo = i.checked_sub(1).and_then(split).map_or(c - h, |x| x.max(c - h)).min(c);
+        let hi = split(i).map_or(c + h, |x| x.min(c + h)).max(c);
+        let (lo, hi) = match on_top {
+            Some((a, b)) if i == current => (lo.min(a), hi.max(b)),
+            Some((a, _)) if i < current => (lo.min(a), hi.min(a)),
+            Some((_, b)) => (lo.max(b), hi.max(b)),
+            None => (lo, hi),
+        };
+        (lo.max(well.min).min(well.max), hi.min(well.max).max(well.min))
     };
     let zones: Vec<(f32, f32)> = blocks.iter().enumerate().map(|(i, b)| zone(i, *b)).collect();
     if blocks.iter().zip(blocks.iter().skip(1)).all(|(a, b)| a.1 <= b.0) {
         return (zones, Vec::new());
     }
-    let drawn = |i: usize, (a, b): (f32, f32)| (a.max(well.min), b.max(a + if i == current { CURRENT_MIN } else { 2.0 }).min(well.max));
+    let drawn = |i: usize, (a, b): (f32, f32)| (a.max(well.min), b.max(a + least(i)).min(well.max));
     let seen: Vec<(f32, f32)> = blocks.iter().enumerate().map(|(i, b)| drawn(i, *b)).collect();
     // In timeline order, so a block touches no other when all before it have ended and the next starts after it.
     let mut ended = f32::NEG_INFINITY;
@@ -404,7 +432,10 @@ fn click_zones(blocks: &[(f32, f32)], current: usize, well: Rangef) -> (Vec<(f32
     let picks = |x: f32| {
         let top = |at: &[(f32, f32)], of: &dyn Fn(usize) -> bool| at.iter().enumerate().rposition(|(i, z)| of(i) && over(*z, x));
         let free = |i: usize| alone.get(i) == Some(&true);
-        top(&seen, &|i| i == current && !free(i)).or_else(|| top(&zones, &free)).or_else(|| top(&seen, &|_| true)).or_else(|| top(&zones, &|_| true))
+        top(&seen, &|i| i == current && (!free(i) || on_top.is_some()))
+            .or_else(|| top(&zones, &free))
+            .or_else(|| top(&seen, &|_| true))
+            .or_else(|| top(&zones, &|_| true))
     };
     let mut edges: Vec<f32> = seen.iter().chain(&zones).flat_map(|z| [z.0, z.1]).collect();
     edges.sort_by(f32::total_cmp);
@@ -551,7 +582,7 @@ fn map_key(ui: &Ui) -> Option<Key> {
 fn paint_block(ui: &Ui, well: Rect, (a, b): (f32, f32), lit: bool) {
     let t = Tokens::current();
     // A point of space tells neighbours apart; the thinnest block is still seen.
-    let r = Rect::from_x_y_ranges(a..=(b - 1.0).max(a + 2.0), well.shrink2(vec2(0.0, 2.0)).y_range());
+    let r = Rect::from_x_y_ranges(a..=(b - 1.0).max(a + BLOCK_MIN), well.shrink2(vec2(0.0, 2.0)).y_range());
     let fill = if lit { t.accent } else { t.panel_bg2.lerp_to_gamma(t.accent, 0.4) };
     ui.painter().rect(r, 1.5, fill, Stroke::new(1.0, t.accent), StrokeKind::Inside);
 }
@@ -634,7 +665,53 @@ mod tests {
     fn a_crowded_map_shares_its_width_and_leaves_no_block_out() {
         let blocks: Vec<(f32, f32)> = (0u16..100).map(|i| (f32::from(i) * 2.0, f32::from(i) * 2.0 + 2.0)).collect();
         let (zones, _) = click_zones(&blocks, 0, Rangef::new(0.0, 200.0));
-        assert!(zones.iter().all(|z| z.1 - z.0 > 1.0), "{zones:?}");
+        // The current block is painted over the whole of the next one, which the keyboard and the menu still reach.
+        let hidden = |b: (f32, f32)| b.0 > 0.0 && b.1 <= CURRENT_MIN;
+        assert!(zones.iter().zip(&blocks).all(|(z, b)| hidden(*b) || z.1 - z.0 > 1.0), "{zones:?}");
+    }
+
+    /// Patterns next to each other, thinner on the map than a block is painted: a click picks the
+    /// block that shows there, the current one or else the one that starts last.
+    #[test]
+    fn a_click_among_blocks_thinner_than_they_are_painted_picks_the_one_that_shows() {
+        let widths = [0.3f32, 0.9, 0.5, 1.7, 0.6];
+        let mut blocks = Vec::new();
+        let mut x = 0.0;
+        while x < 160.0 {
+            let w = widths[blocks.len() % widths.len()];
+            blocks.push((x, x + w));
+            x += w;
+        }
+        let well = Rangef::new(0.0, x);
+        for current in [0, 1, 7, blocks.len() / 2, blocks.len() - 1] {
+            let (zones, more) = click_zones(&blocks, current, well);
+            let painted = |i: usize| (blocks[i].0, blocks[i].0 + if i == current { CURRENT_MIN } else { BLOCK_MIN });
+            let over = |(a, b): (f32, f32), x: f32| a < x && x < b;
+            for step in 0u16..1600 {
+                let x = f32::from(step) * 0.1 + 0.05;
+                let shows = if over(painted(current), x) { Some(current) } else { (0..blocks.len()).rfind(|i| over(painted(*i), x)) };
+                let edge = blocks.iter().any(|b| (b.0 - x).abs() < 0.01);
+                let hit: Vec<usize> = (0..blocks.len()).filter(|i| over(zones[*i], x)).collect();
+                assert!(more.is_empty() && (edge || hit == Vec::from_iter(shows)), "at {x} with {current} current: {hit:?}, {shows:?} shows");
+            }
+        }
+    }
+
+    /// The same with a wide neighbour, and next to clips that overlap elsewhere on the track.
+    #[test]
+    fn a_thin_current_block_is_clicked_all_over_what_is_painted_of_it() {
+        for overlapped in [false, true] {
+            let mut blocks = vec![(0.0, 40.0), (40.0, 40.4), (40.4, 41.0), (41.0, 90.0), (90.0, 120.0)];
+            if overlapped {
+                blocks.push((100.0, 110.0));
+            }
+            let (zones, more) = click_zones(&blocks, 1, Rangef::new(0.0, 120.0));
+            for x in [40.2, 40.7, 41.5, 43.9] {
+                let hit: Vec<usize> =
+                    zones.iter().copied().enumerate().chain(more.iter().copied()).filter(|(_, z)| z.0 < x && x < z.1).map(|(i, _)| i).collect();
+                assert_eq!(hit, [1], "at {x}: {zones:?} and {more:?}");
+            }
+        }
     }
 
     /// A clip placed over a time-locked one leaves both on the track.

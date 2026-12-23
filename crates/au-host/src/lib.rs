@@ -212,6 +212,9 @@ mod api {
     pub fn rescan() -> Vec<AuDescriptor> {
         registry::rescan()
     }
+    pub fn listings() -> u64 {
+        registry::listings()
+    }
     pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, AuError> {
         registry::instantiate(id)
     }
@@ -230,6 +233,9 @@ mod api {
     pub fn rescan() -> Vec<AuDescriptor> {
         Vec::new()
     }
+    pub fn listings() -> u64 {
+        0
+    }
     pub fn instantiate(_id: &str) -> Result<Box<dyn Plugin>, AuError> {
         Err(AuError::Unsupported)
     }
@@ -247,6 +253,12 @@ pub fn scan() -> Vec<AuDescriptor> {
 /// Forgets the cached scan (and remembered failures) and lists again.
 pub fn rescan() -> Vec<AuDescriptor> {
     api::rescan()
+}
+
+/// How many times the system's Audio Units have been listed since the process started: once for
+/// the first `scan`, once more for each `rescan`. Zero: no list has been made yet.
+pub fn listings() -> u64 {
+    api::listings()
 }
 
 /// Creates a plugin by `au:<type>:<subtype>:<manufacturer>`, prepared for 48 kHz stereo with

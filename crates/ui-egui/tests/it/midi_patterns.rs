@@ -128,6 +128,22 @@ fn the_menu_switches_by_keyboard_and_gives_the_focus_back() {
 }
 
 #[test]
+fn space_plays_after_a_pattern_is_chosen_with_the_mouse() {
+    for view in VIEWS {
+        let (mut h, ids) = harness_sized(700.0, view, &SONG);
+        menu(&h, "Intro, bars 1 to 8").click();
+        h.run_steps(3);
+        row(&h, "Intro, bars 1 to 8", "Fill, bar 25").unwrap().click();
+        h.run_steps(3);
+        assert_eq!(edited(&h), Some(ids[2]), "{view}");
+        assert!(!menu(&h, "Fill, bar 25").accesskit_node().is_focused(), "{view}: the button doesn't keep the keyboard");
+        press(&mut h, Key::Space);
+        assert!(row(&h, "Fill, bar 25", "Intro, bars 1 to 8").is_none(), "{view}: Space leaves the menu closed");
+        assert!(h.state().is_playing(), "{view}: Space plays");
+    }
+}
+
+#[test]
 fn a_new_pattern_opens_its_name_to_type_over() {
     let (mut h, ids) = harness("step_grid");
     let name = |h: &Harness<'_, SoundApp>| {
