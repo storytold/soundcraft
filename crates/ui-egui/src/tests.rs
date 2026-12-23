@@ -2766,6 +2766,34 @@ fn stop_after_a_send_was_moved_onto_a_ridden_one_writes_nothing_for_the_replaced
     assert!(lane.is_none_or(|l| l.points.is_empty()), "the ride of the send it replaced is not written over what the moved send brought");
 }
 
+/// A send put into a slot during the pass, then ridden, plays the level it was set to before the ride and steps back to it
+/// at Stop, not the ridden level.
+#[test]
+fn a_send_added_during_the_pass_keeps_its_own_level_before_and_after_its_ride() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let sec = i64::from(app.engine.session().sample_rate.hz());
+    let bus = app.engine.session().busses[0].name.clone();
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "latch"})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    app.run("mix.send", json!({"track": "Lead", "slot": 1, "bus": bus, "level_db": -6.0})).unwrap();
+    play_frames(&mut app, 2);
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 1 });
+    app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 1, "db": -20.0}), &format!("send:{}:1", lead.0)).unwrap();
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    play_frames(&mut app, 2);
+    let stop = stop_pass(&mut app);
+    let value = |at| app.engine.session().track(lead).unwrap().lane(&AutoParam::SendLevel(1)).map(|l| l.value_at(at, 0.0));
+    let (before, after) = (value(2 * sec), value(stop + sec / 10));
+    assert!(before.is_some_and(|v| (v - -6.0).abs() < 0.5), "before the ride the level it was set to plays ({before:?})");
+    assert!(after.is_some_and(|v| (v - -6.0).abs() < 0.5), "after the stop point it plays that level again ({after:?})");
+}
+
 /// Another send taking the slot of a ridden one, by a drag onto it or by a removal and a new send, does not end the
 /// ride for good: Undo brings the ridden send back, and the pass goes on with it, so Stop steps its ride back.
 #[test]
