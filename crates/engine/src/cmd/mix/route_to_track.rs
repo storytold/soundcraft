@@ -86,6 +86,17 @@ pub(super) fn route_to_track(e: &mut Engine, p: &Value) -> Result<Value> {
     if slot.is_none() && s.track(source).is_some_and(|t| matches!(t.kind, TrackKind::Master | TrackKind::Vca)) {
         return Err(bad(id, "this track has no output to route"));
     }
+    // Already routed there: change nothing, so it is no edit (no undo step, no lost redo, no unsaved mark).
+    if let Some(Route::Bus(bus)) = s.track(destination).map(|t| &t.mixer.input)
+        && let Some(found) = s.bus(*bus)
+        && let Some(t) = s.track(source)
+        && match slot {
+            None => t.mixer.output == Route::Bus(*bus),
+            Some(slot) => t.mixer.sends.get(slot).and_then(Option::as_ref).is_some_and(|x| x.target == Route::Bus(*bus)),
+        }
+    {
+        return Ok(json!({"bus": found.name, "created": false, "destination": destination.0, "slot": slot}));
+    }
     let s = e.session_mut();
     let (bus, created) = match s.track(destination).map(|t| (t.mixer.input.clone(), t.name.clone(), t.format)) {
         Some((Route::Bus(bus), ..)) => (bus, false),
@@ -246,6 +257,31 @@ mod tests {
         e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": aux.0})).unwrap();
         e.execute("track.input", &json!({"tracks": [synth.0], "input": "MIDI:*:Keys"})).unwrap();
         assert_eq!(e.session().track(synth).unwrap().mixer.input, Route::Hardware("MIDI:*:Keys".to_string()));
+    }
+
+    /// Picking where the output (or a send) already goes is no edit: the undo history, the redo
+    /// of an undone edit and the unsaved mark are left alone.
+    #[test]
+    fn routing_where_it_already_goes_is_no_edit() {
+        let mut e = engine();
+        let (gtr, keys, room) = (id(&e, "Gtr"), id(&e, "Keys"), id(&e, "Room"));
+        for slot in [None, Some(1)] {
+            let mut p = json!({"track": gtr.0, "destination": room.0});
+            if let Some(slot) = slot {
+                p["slot"] = json!(slot);
+            }
+            e.execute("track.route_to_track", &p).unwrap();
+            e.execute("mix.mute", &json!({"tracks": [keys.0], "value": true})).unwrap();
+            assert!(e.undo());
+            assert!(e.can_redo());
+            let (undo, revision) = (e.undo_history(), e.revision);
+            let r = e.execute("track.route_to_track", &p).unwrap();
+            assert_eq!((r["bus"].as_str(), r["created"].as_bool()), (Some("Room Bus"), Some(false)), "{slot:?}");
+            assert!(e.can_redo(), "the undone edit can still be redone ({slot:?})");
+            assert_eq!((e.undo_history(), e.revision), (undo, revision), "{slot:?}");
+            assert!(e.redo());
+            assert!(e.undo());
+        }
     }
 
     #[test]

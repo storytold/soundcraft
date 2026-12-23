@@ -415,15 +415,16 @@ fn the_output_menu_routes_into_an_aux_input_through_its_track_submenu() {
 fn the_output_search_finds_a_track_to_route_into() {
     let mut engine = vox();
     engine.execute("track.new", &json!({"name": "Verb", "kind": "aux"})).unwrap();
-    engine.execute("track.new", &json!({"name": "Hw", "kind": "aux"})).unwrap();
-    let hw = engine.session().track_by_name("Hw").unwrap().id.0;
+    // The refused one's name matches the query too, so only its eligibility keeps it out of the list.
+    engine.execute("track.new", &json!({"name": "Verb Hw", "kind": "aux"})).unwrap();
+    let hw = engine.session().track_by_name("Verb Hw").unwrap().id.0;
     engine.execute("track.input", &json!({"tracks": [hw], "input": "In 3-4"})).unwrap();
     let verb = engine.session().track_by_name("Verb").unwrap().id.0;
     engine.execute("track.input", &json!({"tracks": [verb], "input": "none"})).unwrap();
     let mut h = harness(engine);
     open(&mut h, "Output for Vox");
     type_text(&mut h, "v");
-    assert_eq!(h.query_all_by_label("Track: Hw").count(), 0, "a track on a hardware input is not offered");
+    assert_eq!(h.query_all_by_label("Track: Verb Hw").count(), 0, "a track on a hardware input is not offered");
     assert_eq!(h.query_all_by_label("Track: Verb").count(), 1, "the typing list has the track");
     press(&mut h, Key::Enter);
     let s = h.state().engine.session();
