@@ -282,9 +282,12 @@ impl BufferNote {
 /// its driver reports and the size the open stream runs at.
 pub fn buffer_note(want: Option<u32>, used: Option<u32>, range: Option<(u32, u32)>, running: Option<u32>) -> Option<BufferNote> {
     let want = want?;
+    if running == Some(want) {
+        return None;
+    }
     if let Some(used) = used {
         return match running {
-            Some(running) => (running != want).then_some(BufferNote::Rounded { want, running }),
+            Some(running) => Some(BufferNote::Rounded { want, running }),
             None => (used != want).then_some(BufferNote::Raised { want, used }),
         };
     }
@@ -532,6 +535,13 @@ mod tests {
         assert_eq!(note, BufferNote::Rounded { want: 64, running: 128 });
         let unconfirmed = buffer_note(Some(64), Some(128), None, None);
         assert_eq!(unconfirmed, Some(BufferNote::Raised { want: 64, used: 128 }), "not a size the stream did not report");
+    }
+
+    /// `ui.set` changes the choice without reopening a device that is open at its default buffer.
+    #[test]
+    fn a_device_that_runs_at_the_chosen_size_gets_no_note() {
+        assert_eq!(buffer_note(Some(480), None, None, Some(480)), None);
+        assert!(buffer_note(Some(256), None, None, Some(480)).is_some(), "another size still gets one");
     }
 
     #[test]
