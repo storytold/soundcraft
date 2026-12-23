@@ -8,13 +8,10 @@ use egui::{Rect, Ui, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{Route, Session, Track, TrackId, TrackKind};
 
-/// The height of the bar over the strips.
-const BAR_H: f32 = 28.0;
-/// The widest the field and the Spill button's text get.
-const FIELD_W: f32 = 210.0;
-const SPILL_TEXT_W: f32 = 200.0;
-/// The room the count takes; in a bar without it, the count is left out before anything you can click.
-const COUNT_W: f32 = 100.0;
+/// The heading's buttons, the room between them, and the least a spill's button takes beside the field.
+const BUTTON: egui::Vec2 = vec2(18.0, 18.0);
+const GAP: f32 = 3.0;
+const CHIP_W: f32 = 48.0;
 
 /// What the Mix window is narrowed to. Kept with the window, not the session.
 #[derive(Default)]
@@ -22,10 +19,16 @@ pub(crate) struct MixFind {
     /// Parts of names, split by commas.
     text: String,
     spill: Option<TrackId>,
+    /// The field is there though nothing is typed in it.
+    open: bool,
+    /// The panel with the field must come up.
+    pub(crate) reveal: bool,
     /// The field takes the keyboard when it is next drawn.
     focus: bool,
     /// Escape belonged to something else in the last pass, which egui has closed by the time this runs.
     escape_taken: bool,
+    /// The count last announced, while strips are left out.
+    said: Option<String>,
     /// The session's tracks when last looked at, while strips are left out: a new one is not left out with them.
     known: std::collections::HashSet<TrackId>,
 }
@@ -35,10 +38,20 @@ impl MixFind {
         self.spill.is_some() || !words(&self.text).is_empty()
     }
 
+    /// Whether the TRACKS heading shows the field or a spill in place of its words.
+    pub(crate) fn in_use(&self) -> bool {
+        self.active() || self.open
+    }
+
     /// Shows every strip again.
     pub(crate) fn clear(&mut self) {
-        self.text.clear();
+        self.close_field();
         self.spill = None;
+    }
+
+    fn close_field(&mut self) {
+        self.text.clear();
+        (self.open, self.focus) = (false, false);
     }
 
     /// Keeps up with the session after a command: a spill ends with its track, before an undo can hand its id to
@@ -68,10 +81,19 @@ pub(crate) fn command(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, 
         match p.get("text") {
             None => {
                 app.run("window.mix", json!({"value": true}))?;
-                app.mix_find.focus = true;
+                (app.mix_find.open, app.mix_find.focus) = (true, true);
+                reveal(app);
             }
-            Some(Value::String(find)) => app.mix_find.text.clone_from(find),
-            Some(Value::Null) => app.mix_find.text.clear(),
+            Some(Value::String(find)) => {
+                app.mix_find.text.clone_from(find);
+                // Once there the field stays while it is emptied to type something else.
+                app.mix_find.open = !find.is_empty();
+                if app.mix_find.open {
+                    reveal(app);
+                }
+                app.mix_find.follow(app.engine.session());
+            }
+            Some(Value::Null) => app.mix_find.close_field(),
             Some(_) => return Err("view.mix_find: `text` must be text, or null to stop finding".into()),
         }
         return Ok(json!({"text": app.mix_find.text}));
@@ -92,7 +114,15 @@ pub(crate) fn command(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, 
         app.run("window.mix", json!({"value": true}))?;
     }
     app.mix_find.spill = Some(into);
+    reveal(app);
+    app.mix_find.follow(app.engine.session());
     Ok(json!({"track": into.0}))
+}
+
+/// Brings up the Tracks panel, whose heading says what the Mix window is narrowed to.
+fn reveal(app: &mut SoundApp) {
+    app.ui.show_tracks_list = true;
+    app.mix_find.reveal = true;
 }
 
 fn words(find: &str) -> Vec<String> {
@@ -157,91 +187,126 @@ fn spill_name(t: &Track) -> String {
     }
 }
 
-/// The bar over the strips: the field, the spill's button and, while strips are left out, how many are shown.
-/// Returns the strips to draw.
-pub(super) fn bar(app: &mut SoundApp, ui: &mut Ui) -> Vec<TrackId> {
-    let t = Tokens::current();
+/// Settles what the Mix window is narrowed to before its strips are drawn, and returns those.
+pub(super) fn update(app: &mut SoundApp, ctx: &egui::Context) -> Vec<TrackId> {
     let session = app.engine.session_arc();
     app.mix_find.follow(&session);
     // Scroll Into View asks for one strip: one left out is shown by showing them all.
-    if app.mix_find.active()
-        && let Some(id) = app.mix_scroll_into_view
-        && !shown(&session, &app.mix_find).contains(&id)
-        && session.track(id).is_some_and(|track| in_mix(&session, track))
-    {
+    let asked = app.mix_scroll_into_view.filter(|id| session.track(*id).is_some_and(|track| in_mix(&session, track)));
+    let left_out = asked.is_some_and(|id| !shown(&session, &app.mix_find).contains(&id));
+    // Closing the panel that says strips are left out brings them back.
+    let unseen = !app.ui.show_tracks_list && !app.mix_find.reveal;
+    let escaped = !app.mix_find.escape_taken && crate::framework::escape_pressed(ctx);
+    if app.mix_find.in_use() && (left_out || unseen || escaped) {
         app.mix_find.clear();
+        ctx.memory_mut(|m| m.surrender_focus(field_id()));
+        // The heading may have been drawn already in this pass.
+        ctx.request_repaint();
     }
-    let field_id = egui::Id::unique("mix_find");
-    if app.mix_find.active() && !app.mix_find.escape_taken && crate::framework::escape_pressed(ui.ctx()) {
-        app.mix_find.clear();
-        ui.memory_mut(|m| m.surrender_focus(field_id));
-    }
-
-    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H), egui::Sense::hover());
-    ui.painter().rect_filled(bar, 0.0, t.toolbar_bg);
-    ui.painter().hline(bar.x_range(), bar.max.y - 0.5, egui::Stroke::new(1.0, t.border));
-    let inner = Rect::from_min_max(bar.min + vec2(6.0, 3.0), bar.max - vec2(6.0, 4.0));
-    let layout = egui::Layout::left_to_right(egui::Align::Center);
-    // A child of its own, so it doesn't move the strips up under the bar.
-    let ids = {
-        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(layout));
-        ui.set_clip_rect(ui.clip_rect().intersect(bar));
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let hint = text("🔍 Find strips");
-        let width = FIELD_W.min(ui.available_width() * 0.4);
-        let show_all = text("Show All");
-        let font = egui::TextStyle::Button.resolve(ui.style());
-        let show_all_w = ui.painter().layout_no_wrap(show_all.to_owned(), font, t.text).size().x + 2.0 * ui.spacing().button_padding.x;
-        let field = ui.add(egui::TextEdit::singleline(&mut app.mix_find.text).id(field_id).hint_text(hint).desired_width(width));
-        // Its edge, bolder while it has the keyboard or keeps strips out: the theme's fields have none.
-        let (width, colour) = if field.has_focus() || !words(&app.mix_find.text).is_empty() { (1.5, t.accent) } else { (1.0, t.text_dim) };
-        ui.painter().rect_stroke(field.rect, 3.0, egui::Stroke::new(width, colour), egui::StrokeKind::Inside);
-        let field = crate::widgets::named_text_field(field, hint.strip_prefix('🔍').unwrap_or(hint).trim_start());
-        // Not under the palette that asked for it, which gives the focus back as it closes.
-        if app.mix_find.focus && !crate::framework::overlay_open(app, ui.ctx()) {
-            app.mix_find.focus = false;
-            field.request_focus();
-        }
-        if let Some(into) = app.mix_find.spill.and_then(|id| session.track(id)) {
-            let name = spill_name(into);
-            let ink = t.text_on(t.accent);
-            let room = ui.available_width() - show_all_w - 2.0 * ui.spacing().button_padding.x - 40.0;
-            let fitted = crate::name_fit::fit_to(ui.painter(), &name, &crate::theme::bold(12.0), room.clamp(0.0, SPILL_TEXT_W));
-            let label = egui::RichText::new(format!("{fitted}  ×")).font(crate::theme::bold(12.0)).color(ink);
-            let button = ui.add(egui::Button::new(label).fill(t.accent));
-            button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("{}, stop spilling", name)));
-            if button.on_hover_text(text("Show the other strips again")).clicked() {
-                app.mix_find.spill = None;
-            }
-        }
-        // After the field, so a letter typed this pass counts.
-        let ids = shown(&session, &app.mix_find);
-        if app.mix_find.active() {
-            let all = session.tracks.iter().filter(|track| track.kind != TrackKind::Video && !track.hidden).count();
-            let count = crate::localized_format!("{shown} of {all} strips", shown = ids.len(), all = all);
-            if field.changed() {
-                app.ui.announcement.clone_from(&count);
-                app.ui.announcements += 1;
-            }
-            if ui.available_width() > COUNT_W + show_all_w + 16.0 {
-                ui.label(egui::RichText::new(count).color(t.text_dim));
-            }
-            if ui.button(show_all).on_hover_text(text("Show every strip (Esc)")).clicked() {
-                app.mix_find.clear();
-            }
-        }
-        ids
-    };
-    let ctx = ui.ctx();
-    let other_field = ctx.text_edit_focused() && ctx.memory(egui::Memory::focused) != Some(field_id);
+    let other_field = ctx.text_edit_focused() && ctx.memory(egui::Memory::focused) != Some(field_id());
     app.mix_find.escape_taken = other_field
         || crate::framework::overlay_open(app, ctx)
         || ctx.input(|i| i.pointer.any_down())
-        || app.ui.send_window.is_some()
-        || app.ui.output_window.is_some()
+        // Drawn over the main window: a Mix window of its own has its own Escape.
+        || (ctx.viewport_id() == egui::ViewportId::ROOT && (app.ui.send_window.is_some() || app.ui.output_window.is_some()))
         || (app.ui.show_plugin_slot && app.plugin_slot.item_focused)
         || (app.ui.show_plugin_browser && app.plugin_browser.line_focused);
+    let ids = shown(&session, &app.mix_find);
+    say(app, ctx, &session, ids.len());
     ids
+}
+
+/// "2 of 8 strips".
+fn count(s: &Session, shown: usize) -> String {
+    let all = s.tracks.iter().filter(|track| track.kind != TrackKind::Video && !track.hidden).count();
+    crate::localized_format!("{shown} of {all} strips", shown = shown, all = all)
+}
+
+/// Tells a screen reader how many strips are left when that changes, and when they are all back.
+fn say(app: &mut SoundApp, ctx: &egui::Context, s: &Session, shown: usize) {
+    let now = app.mix_find.active().then(|| count(s, shown));
+    if now != app.mix_find.said {
+        let line = now.as_deref().unwrap_or(text("Every strip is shown"));
+        craft_ui::runtime::access::announce(ctx, line, craft_ui::runtime::access::Politeness::Polite);
+        app.mix_find.said = now;
+    }
+}
+
+fn field_id() -> egui::Id {
+    egui::Id::unique("mix_find")
+}
+
+/// The controls in the Mix window's TRACKS heading, in `room`: a magnifier that turns the heading into the field,
+/// and what is spilled.
+pub(crate) fn heading(app: &mut SoundApp, ui: &mut Ui, room: Rect) {
+    app.mix_find.reveal = false;
+    let session = app.engine.session_arc();
+    let spilled = app.mix_find.spill.and_then(|id| session.track(id));
+    let finding = app.mix_find.open || !app.mix_find.text.is_empty();
+    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    ui.set_clip_rect(ui.clip_rect().intersect(room));
+    let spacing = ui.spacing_mut();
+    (spacing.item_spacing.x, spacing.interact_size.y, spacing.button_padding) = (GAP, BUTTON.y, vec2(5.0, 0.0));
+    if finding {
+        let end = crate::widgets::icon_button(ui, BUTTON, "close", false, "Stop finding strips");
+        let chip = if spilled.is_some() { CHIP_W + GAP } else { 0.0 };
+        field(app, ui, &session, ui.available_width() - chip);
+        if end.clicked() {
+            app.mix_find.close_field();
+        }
+    } else if crate::widgets::icon_button(ui, BUTTON, "search", false, "Find strips").clicked() {
+        (app.mix_find.open, app.mix_find.focus) = (true, true);
+        ui.ctx().request_repaint();
+    }
+    if let Some(into) = spilled {
+        // Beside the field there is only room for the strip's own name.
+        let (name, short) = (spill_name(into), finding.then_some(into.name.as_str()));
+        spill_chip(app, ui, &name, short.unwrap_or(&name));
+    }
+}
+
+fn field(app: &mut SoundApp, ui: &mut Ui, session: &Session, width: f32) {
+    let t = Tokens::current();
+    let hint = text("Find strips");
+    let edit =
+        egui::TextEdit::singleline(&mut app.mix_find.text).id(field_id()).hint_text(hint).font(crate::theme::regular(11.5)).margin(vec2(4.0, 1.0));
+    let field = ui.add_sized(vec2(width, BUTTON.y), edit);
+    // Its edge, bolder while it has the keyboard or keeps strips out: the theme's fields have none.
+    let (width, colour) = if field.has_focus() || app.mix_find.active() { (1.5, t.accent) } else { (1.0, t.text_dim) };
+    ui.painter().rect_stroke(field.rect, 3.0, egui::Stroke::new(width, colour), egui::StrokeKind::Inside);
+    let field = crate::widgets::named_text_field(field, hint);
+    // Not under the palette that asked for it, which gives the focus back as it closes.
+    if app.mix_find.focus && !crate::framework::overlay_open(app, ui.ctx()) {
+        app.mix_find.focus = false;
+        field.request_focus();
+    } else if field.lost_focus() && app.mix_find.text.is_empty() {
+        app.mix_find.open = false;
+    }
+    let count = count(session, shown(session, &app.mix_find).len());
+    if field.changed() {
+        // The strips may have been drawn already in this pass.
+        ui.ctx().request_repaint();
+    }
+    field.on_hover_text(format!("{count}\n{}", text("Part of a name, or several with commas between. Esc shows every strip.")));
+}
+
+/// The button that ends the spill, in the room left: `label` is what it shows, `name` what it says in full.
+fn spill_chip(app: &mut SoundApp, ui: &mut Ui, name: &str, label: &str) {
+    let t = Tokens::current();
+    let font = crate::theme::bold(11.5);
+    // A tight one: beside the field every letter counts.
+    let padding = std::mem::replace(&mut ui.spacing_mut().button_padding.x, 3.0);
+    let cross = ui.painter().layout_no_wrap(" ×".into(), font.clone(), t.accent).size().x.ceil();
+    let room = ui.available_width() - 2.0 * ui.spacing().button_padding.x - cross;
+    let fitted = crate::name_fit::fit_to(ui.painter(), label, &font, room.max(0.0));
+    let label = egui::RichText::new(format!("{fitted} ×")).font(font).color(t.text_on(t.accent));
+    let button = ui.add_sized(vec2(ui.available_width(), BUTTON.y), egui::Button::new(label).fill(t.accent));
+    ui.spacing_mut().button_padding.x = padding;
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("{}, stop spilling", name)));
+    if button.on_hover_text(format!("{name}\n{}", text("Show the other strips again (Esc)"))).clicked() {
+        app.mix_find.spill = None;
+        ui.ctx().request_repaint();
+    }
 }
 
 /// The Spill item at the top of a strip's name menu, on the strips other tracks can go into.
@@ -253,6 +318,9 @@ pub(super) fn spill_item(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let label = text(if on { "Stop Spilling" } else { "Spill" });
     if ui.button(label).on_hover_text(text("Show only this strip, the tracks that go into it and the master")).clicked() {
         app.mix_find.spill = (!on).then_some(id);
+        if !on {
+            reveal(app);
+        }
         ui.close();
     }
     ui.separator();

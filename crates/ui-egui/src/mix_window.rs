@@ -23,7 +23,7 @@ mod send_drag;
 mod sends;
 mod slots;
 
-pub(crate) use find::{MixFind, command as find_command};
+pub(crate) use find::{MixFind, command as find_command, heading as find_heading};
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{SCAN_REFRESH, in_process_scan_note, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
@@ -175,12 +175,11 @@ fn enclosing_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
     chain
 }
 
-/// Draw the find bar, then the horizontal Mix window strips for visible non-video tracks, or those of them it keeps, with a frame round each folder's own strip
+/// Draw the horizontal Mix window strips for visible non-video tracks, or those of them it keeps, with a frame round each folder's own strip
 /// and its members (a closed or empty folder's frame holds only its strip), scroll one requested strip into view and open New Tracks when the space past the last strip is
 /// double-clicked.
 pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let ids = find::bar(app, ui);
+    let ids = find::update(app, ui.ctx());
     let s = app.engine.session();
     let chains: Vec<Vec<TrackId>> = ids.iter().map(|id| enclosing_folders(s, *id)).collect();
     let folders: Vec<bool> = ids.iter().map(|id| s.track(*id).is_some_and(Track::is_folder)).collect();

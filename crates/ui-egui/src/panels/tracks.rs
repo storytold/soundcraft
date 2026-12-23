@@ -59,8 +59,13 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(full.with_max_x(gutter.min.x)));
     let total = ui.available_height();
     let header = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 22.0));
-    panel_header(ui, "TRACKS");
     let plus = Rect::from_center_size(pos2(header.max.x - 13.0, header.center().y), vec2(18.0, 18.0));
+    // The Mix window's search is up here so that it takes no height from the strips.
+    let finds = window == crate::MainWindow::Mix;
+    panel_header(ui, if finds && app.mix_find.in_use() { "" } else { "TRACKS" });
+    if finds {
+        crate::mix_window::find_heading(app, ui, Rect::from_min_max(header.min + vec2(4.0, 1.0), pos2(plus.min.x - 3.0, header.max.y - 1.0)));
+    }
     let tip = crate::localized_format!("New Tracks… ({})", crate::shortcuts::display_shortcut("Cmd+Shift+N", ui.ctx().os().is_mac()));
     if crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip).clicked() {
         let _ = app.dialogs.open_for_command(&app.engine, "track.new");

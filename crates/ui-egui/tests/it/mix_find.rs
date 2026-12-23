@@ -1,6 +1,6 @@
 //! Finding strips in the Mix window by name, and spilling a folder, VCA or aux strip (#3099).
 
-use egui::accesskit::Role;
+use egui::accesskit::{Live, Role};
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -50,6 +50,11 @@ fn strips(h: &Harness<'_, SoundApp>) -> Vec<String> {
     names
 }
 
+/// How far down Kick's fader starts.
+fn fader_top(h: &Harness<'_, SoundApp>) -> f32 {
+    h.get_by_role_and_label(Role::Slider, "Kick level").rect().min.y
+}
+
 fn run(h: &mut Harness<'_, SoundApp>, id: &str, params: serde_json::Value) {
     h.state_mut().run(id, params).unwrap();
     h.run_steps(3);
@@ -70,16 +75,32 @@ fn typing_names_keeps_only_those_strips_and_escape_brings_back_the_rest() {
     let mut h = mix();
     assert_eq!(strips(&h), ALL);
     let before = h.state().engine.revision;
-    h.get_by_role_and_label(Role::TextInput, "Find strips").click();
-    h.run_steps(3);
+    let top = fader_top(&h);
+    h.get_by_role_and_label(Role::Button, "Find strips").click();
+    h.run_steps(4);
     h.event(Event::Text("KI, eys".into()));
-    h.run_steps(3);
+    // An announcement lasts a quarter of a second: each step is checked.
+    let said = (0..3).any(|_| {
+        h.step();
+        h.query_by_role_and_label(Role::Status, "2 of 8 strips").is_some_and(|n| n.accesskit_node().data().live() == Some(Live::Polite))
+    });
+    assert!(said, "a screen reader hears that strips are left out");
     assert_eq!(strips(&h), ["Keys", "Kick"]);
-    assert!(h.query_by_label("2 of 8 strips").is_some(), "it says strips are left out");
+    assert_eq!(fader_top(&h), top, "the search takes no height from the strips");
     key(&mut h, Key::Escape);
     assert_eq!(strips(&h), ALL);
-    assert!(h.query_by_label("2 of 8 strips").is_none());
+    assert!(h.query_by_role_and_label(Role::TextInput, "Find strips").is_none(), "the heading is back");
     assert_eq!(h.state().engine.revision, before, "the session wasn't touched");
+    // The cross ends it too, and so does leaving the field empty.
+    run(&mut h, "view.mix_find", json!({"text": "bass"}));
+    h.get_by_role_and_label(Role::Button, "Stop finding strips").click();
+    h.run_steps(3);
+    assert_eq!(strips(&h), ALL);
+    h.get_by_role_and_label(Role::Button, "Find strips").click();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Keys track name").click();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::TextInput, "Find strips").is_none());
 }
 
 #[test]
@@ -197,16 +218,66 @@ fn a_folder_spill_leaves_out_what_a_vca_inside_it_controls_elsewhere() {
 }
 
 #[test]
-fn a_narrow_window_keeps_both_ways_out_in_reach() {
+fn a_long_name_keeps_both_ways_out_in_reach() {
     let mut h = mix_sized(520.0);
     run(&mut h, "track.rename", json!({"track": "Verb", "name": "A very long name for a reverb return"}));
     run(&mut h, "view.mix_spill", json!({"track": "A very long name for a reverb return"}));
     let spill = h.get_by_role_and_label(Role::Button, "Feeding A very long name for a reverb return, stop spilling").rect();
-    let all = h.get_by_role_and_label(Role::Button, "Show All").rect();
-    assert!(spill.max.x < all.min.x && all.max.x <= 520.0, "{spill:?} {all:?}");
-    h.get_by_role_and_label(Role::Button, "Show All").click();
+    let find = h.get_by_role_and_label(Role::Button, "Find strips").rect();
+    assert!(spill.min.x >= 0.0 && spill.max.x < find.min.x, "{spill:?} {find:?}");
+    // Finding inside the spill, both can still be ended.
+    run(&mut h, "view.mix_find", json!({"text": "keys"}));
+    let label = "Feeding A very long name for a reverb return, stop spilling";
+    let (spill, field) = (h.get_by_role_and_label(Role::Button, label).rect(), h.get_by_role_and_label(Role::TextInput, "Find strips").rect());
+    let end = h.get_by_role_and_label(Role::Button, "Stop finding strips").rect();
+    assert!(spill.width() > 20.0 && spill.max.x < field.min.x && field.width() > 50.0 && field.max.x < end.min.x, "{spill:?} {field:?} {end:?}");
+    h.get_by_role_and_label(Role::Button, label).click();
     h.run_steps(3);
-    assert!(h.query_by_role_and_label(Role::Button, "Show All").is_none());
+    assert_eq!(strips(&h), ["Keys"]);
+}
+
+#[test]
+fn a_field_filled_by_a_script_stays_while_it_is_emptied() {
+    let mut h = mix();
+    run(&mut h, "view.mix_find", json!({"text": "b"}));
+    h.get_by_role_and_label(Role::TextInput, "Find strips").click();
+    h.run_steps(3);
+    key(&mut h, Key::End);
+    key(&mut h, Key::Backspace);
+    assert_eq!(strips(&h), ALL);
+    h.event(Event::Text("keys".into()));
+    h.run_steps(3);
+    assert_eq!(strips(&h), ["Keys"]);
+}
+
+#[test]
+fn narrowed_from_the_edit_window_the_mix_still_says_so_or_shows_every_strip() {
+    let mut h = mix();
+    run(&mut h, "window.edit", json!({}));
+    h.state_mut().run("view.mix_find", json!({"text": "gui"})).unwrap();
+    h.state_mut().run("track.new", json!({"name": "Organ"})).unwrap();
+    run(&mut h, "window.mix", json!({}));
+    assert_eq!(strips(&h).len(), ALL.len() + 1, "a track just made is shown, even before the search was drawn");
+    run(&mut h, "window.edit", json!({}));
+    run(&mut h, "view.mix_spill", json!({"track": "Drums"}));
+    run(&mut h, "window.track_list", json!({}));
+    run(&mut h, "window.mix", json!({}));
+    assert_eq!(strips(&h).len(), ALL.len() + 1, "its panel was closed again");
+    run(&mut h, "view.mix_find", json!({"text": ""}));
+    assert!(!h.state().ui.show_tracks_list, "ending a search opens nothing");
+}
+
+#[test]
+fn a_closed_tracks_panel_opens_for_a_search_and_closing_it_shows_every_strip() {
+    let mut h = mix();
+    h.state_mut().ui.show_tracks_list = false;
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, "Find strips").is_none());
+    run(&mut h, "view.mix_spill", json!({"track": "Drums"}));
+    assert_eq!(strips(&h), ["Drums", "Kick", "Main", "Snare"]);
+    assert!(h.query_by_role_and_label(Role::Button, "In Drums, stop spilling").is_some());
+    run(&mut h, "window.track_list", json!({}));
+    assert_eq!(strips(&h), ALL);
 }
 
 #[test]
