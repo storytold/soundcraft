@@ -78,7 +78,8 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
     let changes: Vec<(&EqBand, &NodeOutput, Change)> =
         view.bands.iter().zip(&shown.nodes).filter_map(|(band, out)| change(info, band, &params, out).map(|change| (band, out, change))).collect();
     for (band, out, change) in changes {
-        // A change that sets nothing (a drag held at a band's end) is no edit: it only closes the step.
+        // A change that sets nothing (a drag held at a band's end) is no edit: it only closes this node's
+        // own step. A step held by something else (an automation pass) goes on.
         // Escape cancels only this node's move gesture. Check it even when the node returned to
         // its starting value, since the still-open gesture can own a no-op Undo step.
         let run = if change.what == "q" { wheeled } else { 0 };
