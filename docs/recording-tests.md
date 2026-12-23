@@ -116,8 +116,10 @@ on, and each later round has its own. Pick a playlist, click at bar 4, play, and
 
 After [#1939](https://github.com/storytold/soundcraft/pull/1939), the last round is on the track and
 there are no new playlists. Every round is in the **Clips** list on the right, so check that all three
-are there, play the one on the track, and stop. You should hear only "third". For step 5, look
-outside bars 4 and 5 on the track itself.
+are there, play the one on the track, and stop. You should hear only "third". To hear the first two
+as well, turn on **Setup › Preferences › Operation › Create New Playlists when Loop Recording** and
+record the three rounds again: "first" and "second" then get a playlist each, to play as above. For
+step 5, look outside bars 4 and 5 on the track's own playlist.
 
 **Waits on [#1770](https://github.com/storytold/soundcraft/pull/1770)**, with **Pre/Post-Roll** on: the
 pre-roll should play once, before the first round. Until then it doesn't play. Also after #1770, a last
