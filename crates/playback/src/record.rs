@@ -272,6 +272,9 @@ impl Recorder {
                 "the chosen input ({chosen}) is not on {host_name}, the audio system in use. Choose an input in Setup › Playback Engine"
             ));
         }
+        if input.is_none() && crate::host::default_ports(crate::host::Direction::Input, &host) == Some(0) {
+            return Err(format!("{host_name} has no default input, so this would record silence. Choose an input in Setup › Playback Engine"));
+        }
         let device = crate::devices::device(&host, input.as_deref(), false).ok_or("no audio input device")?;
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
         // At the chosen rate when the device offers it, so input and output run together: the

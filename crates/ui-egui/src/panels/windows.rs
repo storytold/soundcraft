@@ -511,9 +511,19 @@ fn default_route(sys: Option<&AudioSystem>, output: bool) -> Option<String> {
     Some(crate::localization::text(if sys.id == "jack" { "system ports" } else { "system default" }).to_string())
 }
 
-/// The device a config means (by id, else the system default).
-fn chosen_device<'a>(devices: &'a [DeviceInfo], id: Option<&str>) -> Option<&'a DeviceInfo> {
-    id.and_then(|n| devices.iter().find(|d| d.id == n)).or_else(|| devices.iter().find(|d| d.is_default))
+/// What the Default entry of a device picker opens. Not always on the system whose devices are
+/// listed: a chosen device opens on its own system, and without it the saved one counts.
+fn default_entry(systems: &[AudioSystem], draft: &AudioConfig, output: bool) -> String {
+    let mut cleared = draft.clone();
+    *(if output { &mut cleared.output } else { &mut cleared.input }) = None;
+    let sys = chosen_system(systems, &cleared, output);
+    let listed = sys.and_then(|s| if output { &s.outputs } else { &s.inputs }.iter().find(|d| d.is_default)).map(|d| d.name.clone());
+    listed.or_else(|| default_route(sys, output)).unwrap_or_else(|| crate::localization::text("none").to_string())
+}
+
+/// The device a config means (by id or name, else the system default).
+fn chosen_device<'a>(devices: &'a [DeviceInfo], want: Option<&str>) -> Option<&'a DeviceInfo> {
+    want.and_then(|want| soundcraft_playback::devices::listed_as(devices, want)).or_else(|| devices.iter().find(|d| d.is_default))
 }
 
 /// The output whose rates and buffer sizes the pickers offer. A JACK server runs everything at one
@@ -523,14 +533,13 @@ fn offering<'a>(sys: &'a AudioSystem, output: Option<&str>) -> Option<&'a Device
 }
 
 /// Device picker with a Default entry and what tells the devices apart, labelled for accessibility.
-/// `route` is what Default opens when it is not one of `devices` (see [`default_route`]).
-fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<String>, devices: &[DeviceInfo], route: Option<String>) {
-    let listed = devices.iter().find(|d| d.is_default).map(|d| d.name.clone());
-    let default = listed.or(route).unwrap_or_else(|| crate::localization::text("none").to_string());
+/// `default` is what Default opens (see [`default_entry`]).
+fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<String>, devices: &[DeviceInfo], default: &str) {
     // A remembered device that is gone stays visible.
     let shown = match value.as_deref() {
         None => crate::localized_format!("Default ({default})", default = default),
-        Some(v) => devices.iter().find(|d| d.id == v).map_or_else(|| crate::localized_format!("{name} (unavailable)", name = v), |d| d.name.clone()),
+        Some(v) => soundcraft_playback::devices::listed_as(devices, v)
+            .map_or_else(|| crate::localized_format!("{name} (unavailable)", name = v), |d| d.name.clone()),
     };
     let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
         ui.selectable_value(value, None, crate::localized_format!("Default ({default})", default = default));
@@ -721,10 +730,12 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.end_row();
             let (sys, sys_in) = (chosen_system(&systems, &draft, true), chosen_system(&systems, &draft, false));
             ui.label(crate::localization::text("Output device"));
-            device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs), default_route(sys, true));
+            let default = default_entry(&systems, &draft, true);
+            device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs), &default);
             ui.end_row();
             ui.label(crate::localization::text("Input device"));
-            device_combo(ui, "pe-in", "Input device", &mut draft.input, sys_in.map_or(&[][..], |s| &s.inputs), default_route(sys_in, false));
+            let default = default_entry(&systems, &draft, false);
+            device_combo(ui, "pe-in", "Input device", &mut draft.input, sys_in.map_or(&[][..], |s| &s.inputs), &default);
             ui.end_row();
             let out = sys.and_then(|s| offering(s, draft.output.as_deref()));
             ui.label(crate::localization::text("Sample rate"));
@@ -1294,6 +1305,11 @@ mod playback_engine_tests {
         assert_eq!(default_route(Some(&pipewire), false), None);
         assert_eq!(default_route(Some(&system("jack", (false, false), (false, false), Vec::new())), true), None);
         assert_eq!(default_route(None, true), None);
+        // A JACK output with ALSA saved: Default goes back to ALSA, though JACK's outputs are listed.
+        let systems = [system("jack", (true, true), (true, true), Vec::new()), system("alsa", (true, true), (true, true), Vec::new())];
+        let split = AudioConfig { system: Some("alsa".into()), output: Some("jack-ports:Scarlett".into()), ..Default::default() };
+        assert_eq!(chosen_system(&systems, &split, true).map(|s| s.id.as_str()), Some("jack"));
+        assert_eq!(default_entry(&systems, &split, true), "system default");
     }
 
     #[test]

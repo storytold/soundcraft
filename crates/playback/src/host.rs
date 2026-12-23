@@ -194,7 +194,12 @@ pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host
 pub(crate) fn has_default(host: &cpal::Host, direction: Direction, automatic: bool) -> bool {
     use cpal::traits::{DeviceTrait, HostTrait};
     match direction {
-        Direction::Input => host.default_input_device().is_some(),
+        // cpal always has a JACK input: without the ports Default connects to, and with no
+        // interface to choose, it would record silence.
+        Direction::Input => {
+            host.default_input_device().is_some()
+                && (default_ports(direction, host).is_none_or(|ports| ports > 0) || !listed(host, direction).is_empty())
+        }
         Direction::Output if host.default_output_device().is_none() => false,
         Direction::Output if !automatic => true,
         Direction::Output => match host.id().to_string().as_str() {
