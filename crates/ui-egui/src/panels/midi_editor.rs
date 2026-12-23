@@ -1045,6 +1045,14 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
                 op = Some((label, id, params));
             }
         }
+        // The fretboard always names the notes on its neck.
+        if MidiEditorView::current(app.engine.session()) != MidiEditorView::Fretboard {
+            ui.separator();
+            let mut names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
+            if ui.checkbox(&mut names, crate::localization::text("Show Note Names")).changed() {
+                let _ = app.run("midi.editor_note_names", json!({"value": names}));
+            }
+        }
     });
     widths.push(actions.response.rect.width());
     widths.push(grid_menu(app, &mut tb));
@@ -1247,6 +1255,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
     let Roll { sequence, grid_ticks, .. } = *g;
     // Notes.
     let drag = app.midi.drag.clone();
+    let names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
     for (i, n) in sequence.notes.iter().enumerate() {
         let (mut st, mut ln, mut p) = (n.start, n.length, i32::from(n.pitch));
         if let Some(d) = &drag
@@ -1269,6 +1278,35 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
             Color32::from_rgb((f32::from(base.r()) * k) as u8, (f32::from(base.g()) * k) as u8, (f32::from(base.b()) * k) as u8)
         };
         painter.rect(r, 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+        if names && let Ok(pitch) = u8::try_from(p) {
+            draw_note_name(painter, r, pitch, fill);
+        }
+    }
+}
+
+/// Smallest text of a note's name, in points, and the space at each end of it.
+const NAME_SIZE: f32 = 8.0;
+const NAME_PAD: f32 = 3.0;
+
+/// The text size of a note's name, or `None` for a note too low for one. A whole row has exactly the room, which a
+/// scrolled position can round down by a hair.
+fn name_size(note: Rect) -> Option<f32> {
+    let size = note.height() + 1.0;
+    (size > NAME_SIZE - 0.01).then_some(size.clamp(NAME_SIZE, 12.0))
+}
+
+/// The pitch name of a note at the left of what is seen of it, in black or white, whichever reads on
+/// `fill`. A note too low or too narrow for the whole name shows none, so close notes stay clear.
+fn draw_note_name(painter: &egui::Painter, note: Rect, pitch: u8, fill: Color32) {
+    let Some(size) = name_size(note) else { return };
+    let seen = note.intersect(painter.clip_rect());
+    if seen.width() < NAME_PAD * 2.0 || !seen.is_positive() {
+        return;
+    }
+    let ink = crate::mix_window::ink_on(fill);
+    let name = painter.layout_no_wrap(soundcraft_midi::note_name(pitch), regular(size), ink);
+    if name.size().x + NAME_PAD * 2.0 <= seen.width() {
+        painter.with_clip_rect(seen).galley(pos2(seen.min.x + NAME_PAD, note.center().y - name.size().y / 2.0), name, ink);
     }
 }
 
@@ -1310,6 +1348,10 @@ fn note_pointer(
         } else {
             app.midi.band = Some(p);
         }
+    }
+    // A drag that ended while the editor was hidden was never released here.
+    if app.midi.drag.is_some() && !resp.dragged() && !resp.drag_stopped() {
+        app.midi.drag = None;
     }
     // Rubber-band selection on empty space.
     if let (Some(a), Some(b)) = (app.midi.band, ui.ctx().pointer_latest_pos()) {
@@ -1652,7 +1694,8 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         } else {
             0
         };
-        if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() {
+        // The held drag names its note by index, which a nudge or a Delete would shift to another note (#2849).
+        if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() && app.midi.drag.is_none() {
             let moved = app.run_note_edit("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi}));
             // The engine re-sorts the notes: follow the moved ones to their new indices, so the
             // selection never points at other notes and the arrows can keep nudging it.
@@ -1660,6 +1703,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         }
     }
     if !app.midi.selected.is_empty()
+        && app.midi.drag.is_none()
         && !crate::framework::widget_has_keyboard(ui.ctx())
         && ui.input(|i| {
             // Plain Delete or Backspace only: Shift+Delete is Windows' Cut chord (#1473).
@@ -1897,7 +1941,7 @@ fn velocity_drag_step(drag: &mut VelocityDrag, notes: &[soundcraft_midi::Note], 
 impl MidiEditorState {
     /// Follows the notes a `midi.notes_velocity` reply says changed places (a velocity edit
     /// re-sorts notes that differ only in velocity), so the selection and the drag keep their notes.
-    fn follow_moves(&mut self, reply: &serde_json::Value) {
+    pub(super) fn follow_moves(&mut self, reply: &serde_json::Value) {
         let Ok(mut moved) = serde_json::from_value::<Vec<[usize; 2]>>(reply["moved"].clone()) else { return };
         if moved.is_empty() {
             return;
@@ -1944,6 +1988,14 @@ fn velocity_targets(grab: usize, selected: &[usize]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row keeps its names wherever a smooth scroll leaves it.
+    #[test]
+    fn a_whole_row_has_room_for_names_at_any_scroll_position() {
+        let row = |y: f32, height: f32| Rect::from_min_max(pos2(0.0, y), pos2(100.0, y + height)).shrink2(vec2(0.0, 1.0));
+        assert!((0..100_000).all(|i| name_size(row(i as f32 * 0.0137, ROW_H)).is_some()));
+        assert_eq!(name_size(row(0.0, ROW_H - 1.0)), None, "a lower one has not");
+    }
 
     #[test]
     fn notes_at_one_tick_get_their_keys_in_one_pass() {

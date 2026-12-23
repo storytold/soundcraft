@@ -23,7 +23,7 @@ mod sends;
 mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
-pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, scanning_text};
+pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{input_name, route_name, route_popup};
@@ -235,7 +235,7 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
             if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
-                let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+                let _ = crate::dialogs::open_or_refuse(app, "track.new");
             }
             drawn
         });
@@ -463,9 +463,9 @@ fn contrast(a: Color32, b: Color32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// The text colour for a folder's colour fill: black or white, whichever reads better. One of the two always
+/// The text colour for a folder's or a MIDI note's colour fill: black or white, whichever reads better. One of the two always
 /// reaches 4.5:1 on any fill (at worst about 4.58:1, on a mid grey), which the theme's near-black text doesn't.
-fn ink_on(fill: Color32) -> Color32 {
+pub(crate) fn ink_on(fill: Color32) -> Color32 {
     if contrast(fill, Color32::BLACK) >= contrast(fill, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE }
 }
 
@@ -726,12 +726,11 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
                     crate::localization::text("Input Trim"),
                     track.name
                 ));
+            let step = format!("trim:{}", id.0);
             if resp.changed() {
-                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &format!("trim:{}", id.0));
+                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &step);
             }
-            if resp.drag_stopped() || resp.lost_focus() {
-                app.engine.end_merge();
-            }
+            crate::widgets::end_value_edit(&mut app.engine, &resp, &step);
         } else if track.mixer.trim_db != 0.0 && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) {
             // No input to trim, but a trim saved on this track (by an older session) still sets its
             // level: show it, and let it go back to 0 dB, rather than change the mix unseen. The
@@ -784,29 +783,51 @@ fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y:
     if cx.shows("instruments") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
         inset(ui.painter(), sec, t.strip_section);
-        let slot = track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)));
-        let hosts = matches!(track.kind, TrackKind::Instrument | TrackKind::Midi) || slot.is_some();
-        if hosts {
+        if instrument_row(app, ui, track, Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0))) {
             section_label(ui, sec, "INSTRUMENT", narrow);
-            let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
-            // Instrument and MIDI tracks pick the track's own instrument here; a MIDI track whose
-            // only instrument sits in an insert slot (and any other strip with one) shows that insert.
-            let own = track.kind == TrackKind::Instrument || (track.kind == TrackKind::Midi && (track.instrument.is_some() || slot.is_none()));
-            match slot {
-                _ if own => instrument_slot(app, ui, track, sr),
-                // The insert also shows in its Inserts row: this copy gets its own id scope so the two
-                // don't share egui's interaction and focus state.
-                Some(k) => {
-                    // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
-                    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(sr));
-                    insert_slot(app, &mut child, track, k, sr);
-                }
-                None => {}
-            }
         }
         y = sec.max.y + 4.0;
     }
     y
+}
+
+/// A track's instrument in `r`, here and in the Edit window's Instruments column. False, with nothing drawn, on a
+/// track that has none and can't pick one.
+pub(crate) fn instrument_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) -> bool {
+    let slot = instrument_insert(track);
+    // Instrument and MIDI tracks pick the track's own instrument here; a MIDI track whose
+    // only instrument sits in an insert slot (and any other strip with one) shows that insert.
+    let own = track.kind == TrackKind::Instrument || (track.kind == TrackKind::Midi && (track.instrument.is_some() || slot.is_none()));
+    match slot {
+        _ if own => instrument_slot(app, ui, track, r),
+        // The insert also shows in its Inserts row: this copy gets its own id scope so the two
+        // don't share egui's interaction and focus state.
+        Some(k) => {
+            // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
+            let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(r));
+            insert_slot(app, &mut child, track, k, r);
+        }
+        None => return false,
+    }
+    true
+}
+
+/// The first insert of `track` that holds an instrument plugin.
+fn instrument_insert(track: &Track) -> Option<usize> {
+    track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)))
+}
+
+/// The insert that [`instrument_row`] shows as the instrument of a MIDI track with none of its own, a session
+/// saved with its instrument in an insert. The Track menu's Instrument entry only names that instrument, and the
+/// native menu bar refuses a pick made before the track got into this state.
+pub(crate) fn midi_instrument_insert(track: &Track) -> Option<usize> {
+    if track.kind == TrackKind::Midi && track.instrument.is_none() { instrument_insert(track) } else { None }
+}
+
+/// The name of the instrument that [`midi_instrument_insert`] finds in `track`, as the plugin list names it.
+pub(crate) fn midi_instrument_insert_name(track: &Track) -> Option<String> {
+    let held = track.mixer.inserts[midi_instrument_insert(track)?].as_ref()?;
+    Some(plugin_info(&held.plugin).map_or(held.plugin.as_str(), |p| p.name).to_string())
 }
 
 /// The insert and send sections.
@@ -1215,13 +1236,14 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     if track.kind.has_playlist() {
         let input_label = crate::localized_format!("Input monitoring for {}", track.name);
         let input = text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, &input_label);
-        if input.on_hover_text(crate::solo_mute::record_input_hint()).clicked() {
+        let video = track.kind == TrackKind::Video;
+        if input.on_hover_text(crate::solo_mute::record_input_hint(video)).clicked() {
             let mods = row.input(|i| i.modifiers);
             crate::solo_mute::record_input_click(app, id, mods, "mix.input_monitor", track.mixer.input_monitor);
         }
         let record_label = crate::localized_format!("Record enable for {}", track.name);
         let record = rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label);
-        if record.on_hover_text(crate::solo_mute::record_input_hint()).clicked() {
+        if record.on_hover_text(crate::solo_mute::record_input_hint(video)).clicked() {
             let mods = row.input(|i| i.modifiers);
             crate::solo_mute::record_input_click(app, id, mods, "mix.record_arm", track.mixer.record_arm);
         }
