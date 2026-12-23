@@ -32,7 +32,7 @@ pub struct AuPlugin {
     known: Vec<bool>,
     /// Whether each of `values` was set by the host since the unit was made or its state was last
     /// loaded. The others are the unit's own, and what it shows is not always what it plays, so
-    /// they are never sent back to it.
+    /// they are never sent back to it, unless the unit itself changed one in `prepare`.
     host_set: Vec<bool>,
     /// Pending MIDI, kept sorted by time. Never grows past `EVENT_CAP`.
     events: Vec<MidiEvent>,
@@ -139,6 +139,7 @@ impl Plugin for AuPlugin {
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         self.channels = channels.clamp(1, MAX_CHANNELS);
+        let had: Vec<Option<f32>> = self.ids.iter().map(|&id| self.inst.get_param(id)).collect();
         match self.inst.configure(sr, max_block, self.channels) {
             Ok(_) => {
                 self.latency = self.inst.latency();
@@ -156,6 +157,14 @@ impl Plugin for AuPlugin {
             if !*k && let Some(v) = self.inst.get_param(id) {
                 *slot = p.clamp(v);
                 *k = true;
+            }
+        }
+        // A unit may lose a value of its state while it is initialized: AUPitch turns its Full
+        // Frequency switch on again. Its own readings are compared, so one that shows another value
+        // than it plays is left alone.
+        for (&id, had) in self.ids.iter().zip(had) {
+            if let Some(v) = had.filter(|_| self.inst.get_param(id) != had) {
+                self.inst.set_param(id, v);
             }
         }
         for (id, v) in self.host_values() {

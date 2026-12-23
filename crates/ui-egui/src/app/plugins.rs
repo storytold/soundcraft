@@ -428,6 +428,30 @@ impl SoundApp {
         }
     }
 
+    /// Undo and Redo change what the session holds. A plugin whose editor and processor share their
+    /// values has the one from before already, while the mixer believes it has the one that is back
+    /// and doesn't send it. So every stored value that differs from `before` goes to the plugin's editor.
+    pub(crate) fn show_restored_values(&mut self, before: &soundcraft_model::Session) {
+        let mut restored = Vec::new();
+        for track in &self.engine.session().tracks {
+            let Some(old) = before.track(track.id) else { continue };
+            let inserts = track.mixer.inserts.iter().zip(&old.mixer.inserts).enumerate();
+            let instrument = (soundcraft_mix::INSTRUMENT_SLOT, (&track.instrument, &old.instrument));
+            for (slot, (now, old)) in inserts.chain([instrument]) {
+                let (Some(now), Some(old)) = (now, old) else { continue };
+                if now.plugin == old.plugin {
+                    let changed = now.params.iter().filter(|&(id, v)| old.params.get(id) != Some(v));
+                    restored.extend(changed.map(|(id, v)| (track.id, slot, id.clone(), *v)));
+                }
+            }
+        }
+        for (track, slot, param, held) in restored {
+            // A report of a value linked before this is the user's again (see [`LinkEchoes`]).
+            self.linked_echoes.0.remove(&(track, slot, param.clone()));
+            self.show_linked_value(track, slot, &param, held);
+        }
+    }
+
     /// Setting a plugin's value doesn't reach a VST3 editor's controls by itself. Its report of
     /// the value we show it is an echo, including when Escape restores a scrubbed parameter.
     fn show_linked_value(&mut self, t: TrackId, slot: usize, param: &str, held: f32) {
@@ -681,5 +705,101 @@ mod tests {
         app.run("window.plugin_close", json!({"track": t, "slot": 0})).unwrap();
         app.open_inserted();
         assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "no editor opens without its window");
+    }
+
+    /// A drag in SoundCraft's own sliders and a knob in an instrument's window both reach the plugin
+    /// before the next block, so Undo and Redo have to as well.
+    #[test]
+    fn undo_and_redo_show_the_value_that_is_back_to_the_plugin() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "instrument": "subtractive_synth"})).unwrap();
+        app.run("mix.insert", json!({"track": "Keys", "slot": 0, "plugin": "gain", "params": {"gain": -3.0}})).unwrap();
+        app.run("mix.instrument_param", json!({"track": "Keys", "param": "cutoff", "value": 40.0})).unwrap();
+        let (track, instrument) = (app.engine.session().tracks[0].id, soundcraft_mix::INSTRUMENT_SLOT);
+        app.edit_insert_param(track, 0, "gain", -9.0, "drag", true).unwrap();
+        app.engine.end_merge();
+        app.run("mix.instrument_param", json!({"track": "Keys", "param": "cutoff", "value": 60.0})).unwrap();
+        for (command, slot, param, back) in [
+            ("edit.undo", instrument, "cutoff", 40.0),
+            ("edit.undo", 0, "gain", -3.0),
+            ("edit.redo", 0, "gain", -9.0),
+            ("edit.redo", instrument, "cutoff", 60.0),
+        ] {
+            app.editor_corrections = Some(Vec::new());
+            app.run(command, json!({})).unwrap();
+            assert_eq!(app.editor_corrections.as_deref(), Some(&[(track, slot, param.to_string(), back)][..]), "{command}: only {param}");
+        }
+    }
+
+    /// A saved and reopened song with Apple's unit `id` in insert A, which played with `value` stored for `param`.
+    #[cfg(target_os = "macos")]
+    fn reopened_with_apple_unit(dir: &std::path::Path, id: &str, param: &str, value: f32) -> crate::SoundApp {
+        let mut e = soundcraft_engine::Engine::default();
+        e.execute("track.new", &json!({"name": "A", "format": "stereo"})).unwrap();
+        e.execute("mix.insert", &json!({"track": "A", "slot": "a", "plugin": id, "params": {param: value}})).unwrap();
+        e.execute("session.save_as", &json!({"path": dir.join("song.scraft").to_string_lossy()})).unwrap();
+        let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+        let mut app = crate::SoundApp::new(e, Some(player), crate::Services::default());
+        play_save_reopen(&mut app, dir);
+        app
+    }
+
+    #[cfg(target_os = "macos")]
+    fn play_a_moment(app: &crate::SoundApp) {
+        let p = app.player.as_ref().unwrap();
+        p.update_session(app.engine.session_arc(), app.engine.state_generations());
+        p.play(0, None, None);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        p.stop();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn play_save_reopen(app: &mut crate::SoundApp, dir: &std::path::Path) {
+        play_a_moment(app);
+        app.run("session.save", json!({})).unwrap();
+        app.run("session.open", json!({"path": dir.join("song.scraft").to_string_lossy()})).unwrap();
+        app.player.as_ref().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
+    }
+
+    /// The value the playing unit has, read from its settings.
+    #[cfg(target_os = "macos")]
+    fn unit_has(app: &crate::SoundApp, id: &str, param: &str) -> f32 {
+        let mut unit = soundcraft_au_host::create(id).unwrap();
+        assert!(unit.load_state(&app.player.as_ref().unwrap().capture_states()[0].2));
+        unit.editor().unwrap().param(param).unwrap().round()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_value_an_apple_unit_resets_is_back_after_opening() {
+        let (id, param, dir) = ("au:aufx:tmpt:appl", "24", tempfile::tempdir().unwrap());
+        let app = reopened_with_apple_unit(dir.path(), id, param, 0.0);
+        play_a_moment(&app);
+        assert_eq!(unit_has(&app, id, param), 0.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn undo_while_stopped_reaches_an_apple_unit() {
+        let (id, param) = ("au:aufx:lpas:appl", "0");
+        let seen = [false, true].map(|played_first| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = reopened_with_apple_unit(dir.path(), id, param, 500.0);
+            if played_first {
+                play_a_moment(&app);
+            }
+            let track = app.engine.session().tracks[0].id;
+            app.edit_insert_param(track, 0, param, 5000.0, "drag", true).unwrap();
+            app.engine.end_merge();
+            app.run("edit.undo", json!({})).unwrap();
+            play_a_moment(&app);
+            let after_undo = unit_has(&app, id, param);
+            play_save_reopen(&mut app, dir.path());
+            play_a_moment(&app);
+            assert_eq!(app.engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params[param], 500.0);
+            (played_first, after_undo, unit_has(&app, id, param))
+        });
+        assert_eq!(seen, [(false, 500.0, 500.0), (true, 500.0, 500.0)], "(played first, after Undo and Play, after opening again)");
     }
 }

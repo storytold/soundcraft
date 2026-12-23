@@ -224,6 +224,7 @@ impl SoundApp {
                     && v[result] == true
                 {
                     self.queue_restored_send_pre_fader(&before);
+                    self.show_restored_values(&before);
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
