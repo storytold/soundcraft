@@ -45,7 +45,8 @@ pub use record::{
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
 pub(crate) use render::render_track_checked;
-pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
+pub use render::{FailedPlugin, commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
+pub(crate) use render::{note_failed_plugins, report_failed_plugins};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::{SourceReader, linked, open_session_linked};
@@ -582,6 +583,8 @@ pub struct Bounce {
     integer: bool,
     enc: Option<craft_audio::FileEncoder<Out>>,
     reads: Vec<(soundcraft_model::SourceId, u64)>,
+    /// The plugins that dropped out in a pass already done.
+    failed_plugins: Vec<FailedPlugin>,
     /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
     /// missing the block that failed.
     failed: Option<EngineError>,
@@ -637,7 +640,7 @@ const CEILING_TOLERANCE_DB: f32 = 0.001;
 pub const LOUDNESS_TOLERANCE_LU: f32 = 0.5;
 
 /// A finished bounce: the size of its file and its levels (`lufs` and `true_peak_db` as written).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bounced {
     pub bytes: u64,
     pub peak_db: f32,
@@ -647,6 +650,8 @@ pub struct Bounced {
     pub gain_db: f32,
     /// Set when the bounce was normalized to a loudness.
     pub loudness: Option<LoudnessOutcome>,
+    /// The plugins missing from part of it.
+    pub failed_plugins: Vec<FailedPlugin>,
 }
 
 /// Settings for the delivered mix; rendering and plugins stay at the session rate.
@@ -748,6 +753,7 @@ impl Bounce {
             enc: Some(enc),
             integer: opts.bit_depth != craft_audio::BitDepth::Float32,
             reads,
+            failed_plugins: Vec::new(),
             failed: None,
         })
     }
@@ -829,6 +835,7 @@ impl Bounce {
                             return Err(bounce_error("resampler did not deliver the planned frame count"));
                         }
                     }
+                    note_failed_plugins(&mut self.failed_plugins, &self.session, &self.render.failed_plugins(&self.session));
                     if !self.measuring {
                         return self.finish().map(Some);
                     }
@@ -965,6 +972,7 @@ impl Bounce {
             true_peak_db: true_peak,
             gain_db: self.gain_db,
             loudness: self.outcome,
+            failed_plugins: std::mem::take(&mut self.failed_plugins),
         })
     }
 }
@@ -1118,18 +1126,19 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
 /// into `dir`. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
-    bounce_stems_with(e, dir, r, opts, false)
+    bounce_stems_with(e, dir, r, opts, false).map(|(files, _)| files)
 }
 
-/// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`.
-pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Vec<String>> {
+/// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`. Also names the
+/// plugins missing from part of a stem.
+pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<(Vec<String>, Vec<FailedPlugin>)> {
     let s = e.session();
     if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
         return Err(EngineError::BadParams("file.bounce_stems".into(), "bounces are limited to 4 hours".into()));
     }
     make_dir(dir)?;
     let ext = opts.format.extension();
-    let mut out = Vec::new();
+    let (mut out, mut failed) = (Vec::new(), Vec::new());
     let stems: Vec<(TrackId, String)> = s
         .tracks
         .iter()
@@ -1162,10 +1171,14 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
         let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), sanitize_name(&name)));
-        Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.run()?;
+        let done = Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.run()?;
+        failed.extend(done.failed_plugins);
         out.push(path.to_string_lossy().into_owned());
     }
-    Ok(out)
+    // (an aux is in every stem that feeds it)
+    let mut seen = std::collections::HashSet::new();
+    failed.retain(|f: &FailedPlugin| seen.insert((f.plugin.clone(), f.track.clone())));
+    Ok((out, failed))
 }
 
 impl From<StripNames> for soundcraft_model::AutoName {

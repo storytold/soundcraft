@@ -592,6 +592,22 @@ impl MixEngine {
         }
     }
 
+    /// The plugins of `s` that are out of the signal path since they put out NaN or infinity, each
+    /// as its track and slot (an insert index or [`INSTRUMENT_SLOT`]), in track order. Those of a
+    /// muted or soloed-out track that sends nothing before its fader aren't heard, so not named.
+    pub fn failed_plugins(&self, s: &Session) -> Vec<(TrackId, usize)> {
+        let heard = |t: &&Track, strip: &Strip| !strip.muted || t.mixer.sends.iter().flatten().any(|x| x.pre_fader);
+        let mut out = Vec::new();
+        for t in &s.tracks {
+            let Some(strip) = self.strips.get(&t.id).filter(|strip| heard(&t, strip)) else { continue };
+            if strip.instrument.as_ref().is_some_and(|i| i.failed) {
+                out.push((t.id, INSTRUMENT_SLOT));
+            }
+            out.extend(strip.plugins.iter().enumerate().filter(|(_, p)| p.as_ref().is_some_and(|p| p.failed)).map(|(i, _)| (t.id, i)));
+        }
+        out
+    }
+
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.
     fn armed_input(&self, pos: Samples, frames: usize) -> ArmedInput {
         ArmedInput::of_block(self.recording, self.punch, pos, frames)

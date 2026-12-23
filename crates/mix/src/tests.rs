@@ -1224,6 +1224,16 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     assert_eq!(render_block(&mut eng, &s, 512), 0.0);
     assert_eq!(eng.meters[&m].plugin_failures, PluginFailures { count: 1, last: 0 });
     assert_eq!(render_block(&mut eng, &s, 1024), only_b);
+    assert_eq!(eng.failed_plugins(&s), [(synth, INSTRUMENT_SLOT), (m, 0)]);
+    // Muted, the synth is heard only by a send before its fader.
+    s.track_mut(synth).unwrap().mixer.mute = true;
+    render_block(&mut eng, &s, 1536);
+    assert_eq!(eng.failed_plugins(&s), [(m, 0)]);
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.track_mut(synth).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap().pre_fader = true;
+    render_block(&mut eng, &s, 2048);
+    assert_eq!(eng.failed_plugins(&s), [(synth, INSTRUMENT_SLOT), (m, 0)]);
 }
 
 #[test]

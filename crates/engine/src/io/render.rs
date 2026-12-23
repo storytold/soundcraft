@@ -9,7 +9,7 @@ pub(crate) fn render_track_checked(
     track: TrackId,
     range: Range,
     label: &str,
-    render: fn(&Session, TrackId, Range) -> Vec<Vec<f32>>,
+    render: impl FnOnce(&Session, TrackId, Range) -> Vec<Vec<f32>>,
 ) -> Result<Vec<Vec<f32>>> {
     let before = soundcraft_mix::track_read_failures(s, track, range);
     let audio = render(s, track, range);
@@ -17,6 +17,46 @@ pub(crate) fn render_track_checked(
         return Err(EngineError::Io(format!("{label}: a streamed source could not be read")));
     }
     Ok(audio)
+}
+
+/// A plugin that put out NaN or infinity while it was rendered: the mixer silences that block and
+/// leaves the plugin out of the rest.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FailedPlugin {
+    pub plugin: String,
+    pub track: String,
+}
+
+/// Adds the plugins `slots` names in `s` to `failed`, each once.
+pub(crate) fn note_failed_plugins(failed: &mut Vec<FailedPlugin>, s: &Session, slots: &[(TrackId, usize)]) {
+    for (track, slot) in slots {
+        let Some(t) = s.track(*track) else { continue };
+        let insert =
+            if *slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(*slot).and_then(Option::as_ref) };
+        let Some(insert) = insert else { continue };
+        let plugin = crate::cmd::clap::plugin_info(&insert.plugin).map_or(insert.plugin.as_str(), |p| p.name);
+        let one = FailedPlugin { plugin: plugin.into(), track: t.name.clone() };
+        if !failed.contains(&one) {
+            failed.push(one);
+        }
+    }
+}
+
+/// Puts `failed` in a command's answer, by name and as a sentence in `warning` (after one already there).
+pub(crate) fn report_failed_plugins(reply: &mut serde_json::Value, failed: &[FailedPlugin]) {
+    let text = match failed {
+        [] => return,
+        [one] => format!("{} on {} put out invalid audio, so the rest was rendered without it", one.plugin, one.track),
+        many => {
+            let names: Vec<String> = many.iter().map(|f| format!("{} on {}", f.plugin, f.track)).collect();
+            format!("{} plugins put out invalid audio, so the rest was rendered without them: {}", many.len(), names.join(", "))
+        }
+    };
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(other) => format!("{other}; {text}").into(),
+        None => text.into(),
+    };
+    reply["failed_plugins"] = serde_json::json!(failed);
 }
 
 /// Consolidate `r` on an audio playlist into a clip backed by a rendered source. The clip covers
@@ -95,8 +135,9 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId)
     Ok(true)
 }
 
-/// Commit a track's inserts into a new audio track (Track › Commit).
-pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
+/// Commit a track's inserts into a new audio track (Track › Commit). Plugins that drop out of the
+/// render are added to `failed`.
+pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
     if !tr.kind.is_audio_path() || tr.kind == TrackKind::Master {
@@ -122,7 +163,13 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         return Err(too_long());
     }
     let range = Range::new(0, end);
-    let audio = render_track_checked(s, t, range, &tr.name, soundcraft_mix::render_track_pre_fader)?;
+    let mut slots = Vec::new();
+    let audio = render_track_checked(s, t, range, &tr.name, |s, t, range| {
+        let (audio, failed) = soundcraft_mix::render_track_pre_fader(s, t, range);
+        slots = failed;
+        audio
+    })?;
+    note_failed_plugins(failed, s, &slots);
     if audio.len() != fmt.channels() || audio.iter().any(|channel| channel.len() != frames) {
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }

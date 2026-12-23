@@ -1639,13 +1639,15 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
-    let mut out = Vec::new();
+    let (mut out, mut failed) = (Vec::new(), Vec::new());
     for t in tracks {
-        if let Some(id) = crate::io::commit_track(e, t)? {
+        if let Some(id) = crate::io::commit_track(e, t, &mut failed)? {
             out.push(id);
         }
     }
-    Ok(json!({"tracks": out}))
+    let mut reply = json!({"tracks": out});
+    crate::io::report_failed_plugins(&mut reply, &failed);
+    Ok(reply)
 }
 
 fn bypass_inserts(e: &mut Engine, p: &Value) -> Result<Value> {

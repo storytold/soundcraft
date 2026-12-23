@@ -11,17 +11,18 @@ pub const MAX_RENDER_SAMPLES: usize = 1 << 29;
 /// order). The mix's delay-compensation latency is removed, so the result lines up with the
 /// timeline.
 pub fn render_range(s: &Session, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, None, range, block)
+    render_in_memory(s, None, range, block).0
 }
 
 /// Offline render of one bus over `range` (planar, the bus format's channel count).
 /// The compensation delay written onto the bus is removed (track inserts, and the aux returns
 /// when an aux returns onto it), so the bus lines up with the timeline. An unknown bus is silent.
 pub fn render_bus(s: &Session, bus: BusId, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, Some(bus), range, block)
+    render_in_memory(s, Some(bus), range, block).0
 }
 
-fn render_in_memory(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Vec<Vec<f32>> {
+/// The audio, and the plugins that dropped out of it ([`MixEngine::failed_plugins`]).
+fn render_in_memory(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> (Vec<Vec<f32>>, Vec<(TrackId, usize)>) {
     let nch = source_channels(s, bus);
     let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / nch.max(1));
     let mut out: Vec<Vec<f32>> = (0..nch).map(|_| Vec::with_capacity(len)).collect();
@@ -31,7 +32,7 @@ fn render_in_memory(s: &Session, bus: Option<BusId>, range: Range, block: usize)
             o.extend_from_slice(c.get(..n).unwrap_or_default());
         }
     }
-    out
+    (out, render.failed_plugins(s))
 }
 
 /// Channels of the main mix, or of `bus` (none for an unknown bus).
@@ -61,6 +62,11 @@ impl RangeRender {
     /// clip read so far overlaps it.
     pub fn rendered(&self) -> Range {
         Range::new(self.start, self.start.saturating_add(i64::try_from(self.done).unwrap_or(i64::MAX)))
+    }
+
+    /// The plugins that dropped out of the render so far ([`MixEngine::failed_plugins`]).
+    pub fn failed_plugins(&self, s: &Session) -> Vec<(TrackId, usize)> {
+        self.eng.failed_plugins(s)
     }
 
     /// Renders the main mix over `range`, or `bus` when one is named.
@@ -254,8 +260,9 @@ pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> 
     out
 }
 
-/// Render one track through its inserts (pre-fader) — Commit / Freeze.
-pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> {
+/// Render one track through its inserts (pre-fader) — Commit / Freeze. Also names its plugins that
+/// dropped out ([`MixEngine::failed_plugins`]).
+pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> (Vec<Vec<f32>>, Vec<(TrackId, usize)>) {
     let mut solo = s.clone();
     // Multichannel tracks render into a main mix of their own format (straight through).
     let fmt = s.track(track).map_or(ChannelFormat::Stereo, |t| if t.channels() > 2 { t.format } else { ChannelFormat::Stereo });
@@ -277,7 +284,7 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> Vec<
             t.inactive = true;
         }
     }
-    let mut out = render_range(&solo, range, 1024);
+    let (mut out, failed) = render_in_memory(&solo, None, range, 1024);
     // Mono tracks: fold back to one channel (undo the centre pan law).
     if s.track(track).is_some_and(|t| t.channels() == 1)
         && let Some(l) = out.first().cloned()
@@ -285,5 +292,5 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> Vec<
         let g = std::f32::consts::SQRT_2;
         out = vec![l.iter().map(|x| x * g).collect()];
     }
-    out
+    (out, failed)
 }
