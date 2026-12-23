@@ -263,6 +263,40 @@ impl Tokens {
         best
     }
 
+    /// The thumb of a scroll bar drawn on `bg`: `bg` mixed toward the text colour just far enough to read as a
+    /// control (3:1), and further (4.5:1) while the pointer is on the bar or drags it (`active`). When custom colours
+    /// leave the text too close to `bg`, it mixes toward the better of the theme's light and dark selection edges, or
+    /// of black and white when neither of those is far enough. Both states mix toward the same colour.
+    pub fn scroll_thumb(&self, bg: Color32, active: bool) -> Color32 {
+        const REST: f32 = 3.0;
+        const ACTIVE: f32 = 4.5;
+        let mut ink = self.text;
+        for pair in [[self.selection_edge, self.selection_edge_inner], [Color32::BLACK, Color32::WHITE]] {
+            // Whatever the state is, so that hovering never switches the colour.
+            if contrast_ratio(ink, bg) >= ACTIVE {
+                break;
+            }
+            for c in pair {
+                if contrast_ratio(c, bg) > contrast_ratio(ink, bg) {
+                    ink = c;
+                }
+            }
+        }
+        let target = if active { ACTIVE } else { REST };
+        // Halve toward the least mix that reaches the target.
+        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+        for _ in 0..8 {
+            let mid = (lo + hi) / 2.0;
+            if contrast_ratio(bg.lerp_to_gamma(ink, mid), bg) >= target { hi = mid } else { lo = mid }
+        }
+        bg.lerp_to_gamma(ink, hi)
+    }
+
+    /// The scroll gutter beside the Tracks and Groups lists: a step off the panel, toward the dim text.
+    pub fn list_gutter(&self) -> Color32 {
+        self.panel_bg.lerp_to_gamma(self.text_dim, 0.15)
+    }
+
     pub const DARK: Tokens = Tokens {
         window_bg: Color32::from_rgb(30, 30, 30),
         panel_bg: Color32::from_rgb(37, 37, 38),
@@ -784,6 +818,25 @@ mod tests {
         drop(app);
         // Other tests compete for the lock too, and some hold it for seconds: allow for a queue.
         assert!(rx.recv_timeout(std::time::Duration::from_secs(120)).is_ok(), "the palette lock must be released when every holder drops it");
+    }
+
+    #[test]
+    fn scroll_thumbs_stand_out_from_their_bar_in_every_palette() {
+        // Custom colours: a panel and text of any brightness, close to each other or the same too.
+        let grays = || (0..=255).step_by(15).map(Color32::from_gray);
+        let custom = grays()
+            .flat_map(|panel_bg| grays().flat_map(move |text| [Tokens::DARK, Tokens::LIGHT].map(|t| Tokens { panel_bg, text, text_dim: text, ..t })));
+        let brightness = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
+        for t in [Tokens::DARK, Tokens::LIGHT].into_iter().chain(custom) {
+            for bg in [t.panel_bg, t.list_gutter()] {
+                let (rest, active) = (t.scroll_thumb(bg, false), t.scroll_thumb(bg, true));
+                assert!(contrast_ratio(rest, bg) >= 3.0, "{rest:?} on {bg:?}");
+                assert!(contrast_ratio(active, bg) >= 4.5, "{active:?} on {bg:?}");
+                assert!(contrast_ratio(active, bg) > contrast_ratio(rest, bg), "{active:?} must stand out more than {rest:?} on {bg:?}");
+                let lighter = |c| brightness(c) > brightness(bg);
+                assert_eq!(lighter(rest), lighter(active), "hovering turns {rest:?} into {active:?} on {bg:?}");
+            }
+        }
     }
 
     #[test]

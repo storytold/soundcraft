@@ -60,6 +60,7 @@ User report #152: a saved instrument level does not reach the bounce.
 |---|---|---|
 | 2026-12-23 | trivial | Playback follows a VST3 plugin's latency change it never announces, and the audio thread no longer asks the plugin for it |
 | 2026-12-23 | trivial | Playback follows a CLAP plugin's latency change, and the other tracks stay lined up through a latency change, without a gap up to 4,095 samples (a jump past that starts with a short silence, and makes a longer line on the audio thread) |
+| 2026-12-22 | minor | Offline renders run hosted instruments on silence for a quarter of a second first, then wait as long in real time, so a note at the very start keeps its attack and is not cut off (#2958) |
 | 2026-12-22 | trivial | Audio Units are told when they render offline, as VST3 and CLAP plugins are |
 | 2026-12-22 | trivial | In the app, `mix.plugin_params` with `probe` no longer loads a hosted plugin that isn't running in its slot; `track.view` stores a plugin parameter given by name under its id, so the lane on show is the one edits write to |
 | 2026-12-21 | minor | Reverb: IR Reverb (`ir_reverb`) plays an impulse response from an audio file (#1118); 29 processors + 3 instruments |

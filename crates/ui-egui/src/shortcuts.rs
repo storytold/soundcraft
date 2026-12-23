@@ -879,7 +879,10 @@ mod label_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{Clip, clipboard_chord, clipboard_keys, command_for, mods_match, parse, search_chord};
+    use super::{
+        Clip, PC_CTRL_CHORDS, clipboard_chord, clipboard_keys, command_for, legacy_clipboard_command, mods_match, parse, search_chord,
+        shortcut_label, ui_command_for,
+    };
     use egui::{Key, Modifiers};
 
     /// Ctrl held on Windows or Linux, as egui reports it.
@@ -1145,6 +1148,112 @@ mod tests {
         assert_eq!(command_for(Key::K, Modifiers { shift: true, ..MAC_CMD }, true), Some("file.export_clips"));
         assert_eq!(command_for(Key::K, Modifiers { shift: true, ..PC_CTRL }, false), Some("file.export_clips"));
         assert!(crate::dialogs::takes_path("file.export_clips"));
+    }
+
+    /// The keys that a menu shows run the command they stand beside, and not one that shows the same keys, on macOS and
+    /// off it. Space and Cmd+= are shared on purpose: they switch between the commands that show them. A Mac-only Control
+    /// chord runs neither its command nor any that needs Control off macOS.
+    #[test]
+    fn the_keys_of_a_command_run_that_command() {
+        // The texts that stand for several keys; those have code of their own.
+        const SEVERAL_KEYS: [&str; 9] = [
+            "F1-F4, Alt+1-4, `",
+            "Cmd+Alt+0-5",
+            "Cmd+Ctrl+1-5",
+            "Cmd+Alt+[ / ]",
+            "Shift+=/-",
+            "Alt+Shift+=/-",
+            "Plus/Minus",
+            "F5-F9, F6+F7, F7+F8, Cmd+6-7",
+            "Period + n + Period",
+        ];
+        // None for one of those. Any other text has to name a key.
+        let parse = |shortcut| {
+            let keys = parse(shortcut);
+            assert!(keys.is_some() || SEVERAL_KEYS.contains(&shortcut), "{shortcut:?} names no key");
+            keys
+        };
+        // What egui reports as held: off macOS Ctrl, which stands for Cmd, is both `ctrl` and `command`.
+        let held = |want: Modifiers, mac: bool| {
+            if !mac && (want.command || want.ctrl) { Modifiers { ctrl: true, command: true, ..want } } else { want }
+        };
+        // Whether the command with this id has a shortcut without Ctrl, the Mac Control key.
+        let without_ctrl = |id: &str| {
+            let shortcut = soundcraft_engine::command_specs()
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.shortcut)
+                .or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3));
+            shortcut.and_then(parse).is_some_and(|(m, _)| !m.ctrl)
+        };
+        for mac in [true, false] {
+            let shown = |shortcut: &&str| !shortcut_label(shortcut, mac).is_empty();
+            for command in soundcraft_engine::command_specs() {
+                let Some(shortcut) = command.shortcut else { continue };
+                let Some((want, key)) = parse(shortcut).filter(|keys| *keys != (Modifiers::NONE, Key::Space)) else { continue };
+                let modifiers = held(want, mac);
+                if !shown(&shortcut) {
+                    // A Mac-only Control chord has no key off macOS: the same keys are the chord's Cmd, and run
+                    // what that is, never this command, and no command that needs Control either.
+                    let found = command_for(key, modifiers, mac);
+                    assert_ne!(found, Some(command.id), "{shortcut:?}, mac: {mac}");
+                    assert!(found.is_none_or(without_ctrl), "{shortcut:?} ran {found:?}, mac: {mac}");
+                    let mut app = app_with_selection();
+                    app.engine.journal.clear();
+                    super::fixed(&mut app, key, modifiers, mac);
+                    assert_ne!(app.engine.journal.back().map(|(id, _)| id.as_str()), Some(command.id), "{shortcut:?}, mac: {mac}");
+                    continue;
+                }
+                // Off macOS a shortcut's Ctrl matches nothing in the list, so only code of its own can run these.
+                let not_from_list = !mac && PC_CTRL_CHORDS.contains(&shortcut);
+                if !not_from_list {
+                    assert_eq!(command_for(key, modifiers, mac), Some(command.id), "{shortcut:?}, mac: {mac}");
+                }
+                // Keys with code of their own are asked first, Windows' older clipboard chords before the rest.
+                // (Enter opens the window of a new memory location.)
+                assert!(mac || legacy_clipboard_command(key, modifiers, true).is_none_or(|id| id == command.id), "{shortcut:?}");
+                let mut app = app_with_selection();
+                app.engine.journal.clear();
+                let taken = super::fixed(&mut app, key, modifiers, mac);
+                assert!(taken || !not_from_list, "{shortcut:?}, mac: {mac}");
+                if let Some(opened) = &app.dialogs.open {
+                    // The dialog is the one the command's own menu item opens.
+                    let mut asked = app_with_selection();
+                    assert!(crate::menus::invoke_shortcut_dialog(&mut asked, command.id), "{shortcut:?}, mac: {mac}");
+                    let asked = asked.dialogs.open.as_ref().map(std::mem::discriminant);
+                    assert_eq!(Some(std::mem::discriminant(opened)), asked, "{shortcut:?} opened {opened:?}, mac: {mac}");
+                } else if taken {
+                    assert_eq!(app.engine.journal.back().map(|(id, _)| id.as_str()), Some(command.id), "{shortcut:?}, mac: {mac}");
+                }
+            }
+            for (id, _, _, shortcut) in crate::menus::UI_COMMANDS {
+                let Some(shortcut) = shortcut.filter(|s| *s != "Cmd+=") else { continue };
+                let Some((want, key)) = parse(shortcut) else { continue };
+                let modifiers = held(want, mac);
+                let found = command_for(key, modifiers, mac).or_else(|| ui_command_for(key, modifiers, mac));
+                if !shown(&shortcut) {
+                    // As for the engine's commands: no key of its own off macOS, and none that needs Control.
+                    assert_ne!(found, Some(*id), "{shortcut:?}, mac: {mac}");
+                    assert!(found.is_none_or(without_ctrl), "{shortcut:?} ran {found:?}, mac: {mac}");
+                    if *id == "window.search" {
+                        let mut app = app_with_selection();
+                        super::fixed(&mut app, key, modifiers, mac);
+                        assert!(!app.ui.show_search, "{shortcut:?}, mac: {mac}");
+                    }
+                    continue;
+                }
+                assert_eq!(found, Some(*id), "{shortcut:?}, mac: {mac}");
+                assert!(mac || legacy_clipboard_command(key, modifiers, true).is_none(), "{shortcut:?}");
+                let mut app = app_with_selection();
+                let taken = super::fixed(&mut app, key, modifiers, mac);
+                if *id == "window.search" {
+                    // Search is the one window command run by code of its own: it shows the Search window.
+                    assert!(taken && app.ui.show_search, "{shortcut:?}, mac: {mac}");
+                } else {
+                    assert!(!taken, "{shortcut:?}, mac: {mac}");
+                }
+            }
+        }
     }
 
     fn app_with_selection() -> crate::SoundApp {
