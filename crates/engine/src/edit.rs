@@ -55,7 +55,7 @@ pub(crate) fn times_at_rate<'a>(times: impl Iterator<Item = &'a mut Samples>, fr
 }
 
 /// Gives a clip from a session at `from` Hz the same place, length and fades in `s`, which has its file already. Clips
-/// that touch still do.
+/// that touch still do, unless the converted file of the first ends a sample too early for that.
 pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) {
     let to = s.sample_rate.hz();
     if from == to {
@@ -75,7 +75,12 @@ pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) {
     if let Some(file) = c.source().and_then(|id| s.source(id)) {
         let frames = at_rate(Samples::try_from(file.frames).unwrap_or(MAX_POSITION), file.sample_rate, to);
         if played_to <= frames && plays_to(c) > frames {
-            c.length = ((frames.saturating_sub(c.source_offset()) as f64 * stretch) as Samples).max(1);
+            // The longest that fits: a clip that is stretched can still have a part of a sample left.
+            let whole = (frames.saturating_sub(c.source_offset()) as f64 * stretch) as Samples;
+            c.length = whole.saturating_add(1);
+            if plays_to(c) > frames {
+                c.length = whole.max(1);
+            }
         }
     }
     for at in [&mut c.fade_in.len, &mut c.fade_out.len, &mut c.sync_point] {

@@ -39,18 +39,39 @@ fn converted_files(frames: usize) -> impl Iterator<Item = (Session, SourceId, u3
     })
 }
 
+/// Clips that played their file to its end, at another sample rate now: each with the length of the file there, and with
+/// the end that its times alone would give it.
+fn clips_to_the_end_of_their_files() -> Vec<(Clip, f64, Samples)> {
+    let mut clips = Vec::new();
+    for (all, (s, file, from)) in (30..50).flat_map(|all| converted_files(all).map(move |f| (all as Samples, f))) {
+        let frames = s.source(file).unwrap().frames as f64;
+        for (offset, stretch) in [(0, 1.0), (7, 1.0), (0, 0.5), (7, 1.5), (0, 1.1)] {
+            for start in 0..100 {
+                let mut c = Clip::audio(ClipId(1), "a", file, offset, start, ((all - offset) as f64 * stretch) as Samples);
+                c.stretch = stretch;
+                let end = at_rate(c.end(), from, s.sample_rate.hz());
+                clip_at_rate(&mut c, from, &s);
+                clips.push((c, frames, end));
+            }
+        }
+    }
+    clips
+}
+
 /// Its start and its end are rounded, and so is the length of the file.
 #[test]
 fn a_clip_at_another_sample_rate_plays_no_further_than_its_file() {
-    for (all, (s, file, from)) in (30..50).flat_map(|all| converted_files(all).map(move |f| (all as Samples, f))) {
-        let (frames, to) = (s.source(file).unwrap().frames, s.sample_rate.hz());
-        for (start, offset, stretch) in (0..100).flat_map(|start| [(start, 0, 1.0), (start, 7, 1.0), (start, 0, 0.5), (start, 7, 1.5)]) {
-            let mut c = Clip::audio(ClipId(1), "a", file, offset, start, ((all - offset) as f64 * stretch) as Samples);
-            c.stretch = stretch;
-            clip_at_rate(&mut c, from, &s);
-            let last = c.source_offset() as f64 + (c.length - 1) as f64 / stretch;
-            assert!(last < frames as f64, "{all} samples at {from} Hz, from {offset} at {start}, x{stretch}: {last} of {frames} at {to} Hz");
-        }
+    for (c, frames, _) in clips_to_the_end_of_their_files() {
+        let last = c.source_offset() as f64 + (c.length - 1) as f64 / c.stretch;
+        assert!(last < frames, "{last} of {frames}: {c:?}");
+    }
+}
+
+#[test]
+fn a_clip_at_another_sample_rate_gives_up_no_sample_that_its_file_has() {
+    for (c, frames, end) in clips_to_the_end_of_their_files() {
+        let next = c.source_offset() as f64 + c.length as f64 / c.stretch;
+        assert!(c.end() == end || next >= frames, "its next sample would be {next} of {frames}: {c:?}");
     }
 }
 
