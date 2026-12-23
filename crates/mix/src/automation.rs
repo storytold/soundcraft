@@ -65,6 +65,35 @@ impl Level<'_> {
     }
 }
 
+/// What the faders that act on a strip, its own and its VCA master's, left its level at when a block ended.
+#[derive(Clone, Copy)]
+pub(crate) struct FaderEnd {
+    /// The level of each in dB. `None` while automation drives it.
+    set: [Option<f32>; 2],
+    /// Where the block was, and the level of both together there. A stopped transport stays at that place.
+    here: (Samples, f32),
+    /// The level of both together on the frame after it, had nobody moved them.
+    next: f32,
+}
+
+/// What goes on top of `faders` in the block of `frames` at `pos`. When a static fader moved since the previous block
+/// (a fader drag during playback), the level doesn't step at the block boundary: it goes on from what the faders stood
+/// at before the move, linearly in dB, and is back at the faders at the end of this one. A fresh strip (every offline
+/// bounce) has no previous level and renders as before.
+pub(crate) fn fader_ramp(before: &mut Option<FaderEnd>, faders: [Level<'_>; 2], pos: Samples, frames: usize) -> Level<'static> {
+    // An empty block renders nothing, so it must not consume a pending ramp.
+    let Some(last) = frames.checked_sub(1) else { return Level::Fixed(0.0) };
+    let to = pos.saturating_add(i64::try_from(last).unwrap_or(i64::MAX));
+    let db = |at: Samples| faders.iter().map(|l| l.at(at)).sum::<f32>();
+    let set = faders.map(|l| if let Level::Fixed(db) = l { Some(db) } else { None });
+    let Some(end) = before.replace(FaderEnd { set, here: (pos, db(pos)), next: db(to.saturating_add(1)) }) else { return Level::Fixed(0.0) };
+    let moved = end.set.iter().zip(&set).any(|(was, is)| was.is_some() && is.is_some() && was != is);
+    let was = if end.here.0 == pos { end.here.1 } else { end.next };
+    let start = was - db(pos);
+    // A one-frame block has no room for a ramp, so the new level applies at once.
+    if moved && last > 0 && start.is_finite() { Level::Ramp { from: pos, to, start, end: 0.0 } } else { Level::Fixed(0.0) }
+}
+
 /// A track's volume: its automation lane when the mode reads it, else the fader.
 pub(crate) fn volume_level(t: &Track) -> Level<'_> {
     if t.mixer.automation_mode.reads()

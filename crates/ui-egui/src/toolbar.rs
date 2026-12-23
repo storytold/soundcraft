@@ -23,27 +23,20 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, t.toolbar_bg);
-    ui.add_space(4.0);
-    // Solid bar: it takes its own strip under the groups instead of floating over their bottom row.
-    // ponytail: HEIGHT (4 + 64 + the 10 pt bar) is sized for it by hand; taller groups would clip it.
-    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-    egui::ScrollArea::horizontal()
-        .id_salt("edit_toolbar_scroll")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                edit_modes(app, ui);
-                zoom_group(app, ui);
-                tools(app, ui);
-                counters(app, ui);
-                grid_nudge(app, ui);
-                transport(app, ui);
-                tempo_meter(app, ui);
-                output_meter(app, ui);
-            });
-        });
+    // craft-ui's tool bar: the toolbar role and name, and a row too long for the window scrolls under an overlay bar.
+    use craft_ui::bars::{Bar, BarKind};
+    use craft_ui::contract::ShowContainer as _;
+    Bar::new(crate::localization::text("Edit toolbar"), BarKind::Tool).show(ui, |ui, _| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        edit_modes(app, ui);
+        zoom_group(app, ui);
+        tools(app, ui);
+        counters(app, ui);
+        grid_nudge(app, ui);
+        transport(app, ui);
+        tempo_meter(app, ui);
+        output_meter(app, ui);
+    });
 }
 
 struct ModeCellState {
@@ -821,7 +814,9 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
 fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     let t = Tokens::current();
     let w = ui.painter().layout_no_wrap(format!("{bpm:.4}"), mono(11.0), t.counter_text).size().x;
-    let rect = Rect::from_min_max(pos2(right - w - 4.0, y - 8.0), pos2(right + 4.0, y + 8.0));
+    // Up to the group's edge: craft-ui's bar takes a press just beside a field, which egui alone would give to the field,
+    // and a selection often starts right of the last digit.
+    let rect = Rect::from_min_max(pos2(right - w - 8.0, y - 8.0), pos2(right + 8.0, y + 8.0));
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     c.style_mut().override_font_id = Some(mono(11.0));
     let v = c.visuals_mut();
