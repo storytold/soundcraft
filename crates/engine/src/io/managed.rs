@@ -199,6 +199,14 @@ impl Finder {
         self.settings.enabled
     }
 
+    /// Whether the Media Folders hold a verified copy of the identified recording `src`: the lookup
+    /// that opening a session makes when the saved path fails. Unlike [`Finder::new`], it isn't put
+    /// off for a host that searches in the background after opening.
+    pub(crate) fn holds(e: &Engine, src: &Source) -> bool {
+        let mut finder = Self::base(e);
+        finder.enabled() && src.media_identity.as_ref().is_some_and(|identity| finder.find(identity, src.reference.digest).is_ok())
+    }
+
     /// A verified copy of the recording, and its digest. With `expected`, only those exact bytes
     /// count; without it, every copy must hold the same bytes.
     pub(crate) fn find(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>) -> Result<(PathBuf, [u8; 32])> {
