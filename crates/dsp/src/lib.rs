@@ -273,6 +273,16 @@ pub trait Plugin: Send {
     fn reset(&mut self);
     /// Sets a parameter (clamped into range; NaN becomes the default). `false` if `id` is unknown.
     fn set_param(&mut self, id: &str, value: f32) -> bool;
+    /// Whether the plugin has every value given to `set_param`: a hosted one gets them with the
+    /// next block it processes. Called on the audio thread.
+    fn has_params_set(&self) -> bool {
+        true
+    }
+    /// Whether a MIDI controller moved the parameter at `index` of [`PluginInfo::params`] since
+    /// `set_param` or a state last gave it a value. Called on the audio thread.
+    fn moved_by_midi(&self, _index: usize) -> bool {
+        false
+    }
     fn param(&self, id: &str) -> Option<f32>;
     /// The plugin's own text for a parameter value (SoundCraft units); `None` means format it
     /// with [`ParamInfo::format`]. Call it on the main thread, as the plugin formats expect:

@@ -38,6 +38,8 @@ pub struct ClapPlugin {
     known: Vec<bool>,
     /// Pending events, kept sorted by time (stable for equal times). Never grows past `EVENT_CAP`.
     queue: Vec<Event>,
+    /// A parameter value did not reach the plugin: the queue was full, or it failed to process.
+    param_lost: bool,
     inputs: PortBuffers,
     outputs: PortBuffers,
     in_main: Option<usize>,
@@ -68,6 +70,7 @@ impl ClapPlugin {
             values,
             known,
             queue: Vec::with_capacity(EVENT_CAP),
+            param_lost: false,
             inputs: PortBuffers::new(&[], 0),
             outputs: PortBuffers::new(&[], 0),
             in_main: None,
@@ -94,11 +97,15 @@ impl ClapPlugin {
         }
         // Pending changes from before the load would undo it.
         self.queue.retain(|e| !matches!(e, Event::Param { .. }));
+        self.param_lost = false;
     }
 
     /// Queues an event other than a note release; see [`push_event`].
     fn push(&mut self, e: Event) {
-        push_event(&mut self.queue, e, false);
+        let param = matches!(e, Event::Param { .. });
+        if !push_event(&mut self.queue, e, false) {
+            self.param_lost |= param;
+        }
     }
 }
 
@@ -327,6 +334,10 @@ impl Plugin for ClapPlugin {
         true
     }
 
+    fn has_params_set(&self) -> bool {
+        !self.param_lost && !self.queue.iter().any(|e| matches!(e, Event::Param { .. }))
+    }
+
     fn param(&self, id: &str) -> Option<f32> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
         self.known.get(i).copied().unwrap_or(false).then(|| self.values.get(i).copied()).flatten()
@@ -380,7 +391,8 @@ impl Plugin for ClapPlugin {
                 offset,
                 transport: self.transport.as_ref(),
             });
-            self.queue.drain(..k);
+            let params = self.queue.drain(..k).filter(|e| matches!(e, Event::Param { .. })).count();
+            self.param_lost |= r.is_err() && params > 0;
             self.steady = self.steady.saturating_add(i64::try_from(n).unwrap_or(0));
             match (r, self.out_main) {
                 (Ok(_), Some(p)) => {

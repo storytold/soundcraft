@@ -41,9 +41,16 @@ pub struct Vst3Plugin {
     /// set by us). One the plugin could not report holds the reported default for display, and
     /// `param` does not pass it off as the plugin's own value.
     known: Vec<bool>,
+    /// Whether each of `values` was set by the host since the plugin was made or its state was last
+    /// loaded. The others are the plugin's own: it has them already, and what it shows is not
+    /// always what it plays, so they are never sent back to it. That includes one changed in its editor
+    /// that the session does not store.
+    host_set: Vec<bool>,
     /// Values waiting for the next block: (param id, normalized value, call order). Coalesced per
     /// id; bounded.
     pending: Vec<(u32, f64, u64)>,
+    /// A value did not reach the plugin: there was no room for it, or it failed to process.
+    param_lost: bool,
     /// Host-set normalized values the controller has not seen yet (same order as `ids`; the bits
     /// of an `f64`, or [`SYNCED`]). `set_param` may run on the audio thread, so it never calls the
     /// controller; the state reader, which already does, hands them over first.
@@ -55,6 +62,8 @@ pub struct Vst3Plugin {
     notes: Vec<NoteEvent>,
     /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
     midi_map: Vec<Option<u32>>,
+    /// Whether one of them moved each param (same order as `ids`) since the host last set it.
+    midi_moved: Vec<bool>,
     /// Controller points for the next block: (time, param id, normalized value, call order).
     /// Bounded.
     controls: Vec<(u32, u32, f64, u64)>,
@@ -105,11 +114,14 @@ impl Vst3Plugin {
             info,
             values: Vec::with_capacity(ids.len()),
             known: Vec::with_capacity(ids.len()),
+            host_set: vec![false; ids.len()],
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
+            param_lost: false,
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
             written: vec![0; ids.len()],
             notes: Vec::with_capacity(EVENT_CAP),
             midi_map: Vec::new(),
+            midi_moved: vec![false; ids.len()],
             controls: Vec::with_capacity(EVENT_CAP),
             calls: 0,
             inputs: BusBuffers::new(&[], 0),
@@ -145,7 +157,7 @@ impl Vst3Plugin {
     /// block starts as if no audio had passed through it. Stops processing (only if it had
     /// started), runs `setActive(false)` then `setActive(true)`, and resumes processing if it was
     /// on; otherwise the next block starts it. The bus layout and the setup from `prepare` are
-    /// kept, and every parameter value is sent again with the next block, because a plugin may
+    /// kept, and every value the host set is sent again with the next block, because a plugin may
     /// reset its parameters while activating.
     ///
     /// Not realtime-safe: plugins free and allocate memory in `setActive`, and some take locks.
@@ -161,7 +173,7 @@ impl Vst3Plugin {
             return Err(Vst3Error::Process("not prepared".into()));
         }
         self.inst.reactivate()?;
-        self.requeue_all_values();
+        self.requeue_host_values();
         Ok(())
     }
 
@@ -220,7 +232,11 @@ impl Vst3Plugin {
                 *k = read.is_some();
             }
         }
+        // From here on the values are the plugin's own again.
+        self.host_set.fill(false);
+        self.midi_moved.fill(false);
         self.pending.clear();
+        self.param_lost = false;
         // A controller point queued before the load would overwrite the loaded value.
         self.controls.clear();
         // The loaded state is the latest write of every value.
@@ -231,15 +247,16 @@ impl Vst3Plugin {
         }
     }
 
-    /// Queues every parameter value for the next block, so a re-activated plugin matches the
+    /// Queues every value the host set for the next block, so a re-activated plugin matches the
     /// session even when it reset its parameters while activating. Each keeps the call order of
     /// its last write, so a controller point that came in after that write still wins at a shared
-    /// sample. One the plugin could never report is left out: there is only its reported default,
-    /// and sending that would overwrite the plugin's own value.
-    fn requeue_all_values(&mut self) {
+    /// sample. The plugin's own values are left out (see `host_set`), so a plugin that forgets a
+    /// loaded state while activating is not helped.
+    fn requeue_host_values(&mut self) {
         self.pending.clear();
+        self.param_lost = false;
         for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
-            if !self.known.get(i).copied().unwrap_or(false) {
+            if !self.host_set.get(i).copied().unwrap_or(false) {
                 continue;
             }
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
@@ -393,7 +410,7 @@ impl Plugin for Vst3Plugin {
                 self.latency = 0;
             }
         }
-        self.requeue_all_values();
+        self.requeue_host_values();
     }
 
     fn set_offline(&mut self, offline: bool) {
@@ -424,7 +441,16 @@ impl Plugin for Vst3Plugin {
         if let Some(k) = self.known.get_mut(i) {
             *k = true;
         }
-        let Some(n) = self.normalized_from_plain(i, v) else { return true };
+        if let Some(h) = self.host_set.get_mut(i) {
+            *h = true;
+        }
+        if let Some(m) = self.midi_moved.get_mut(i) {
+            *m = false;
+        }
+        let Some(n) = self.normalized_from_plain(i, v) else {
+            self.param_lost = true;
+            return true;
+        };
         if let Some(u) = self.unsynced.get(i) {
             u.store(n.to_bits(), Ordering::Relaxed);
         }
@@ -436,8 +462,18 @@ impl Plugin for Vst3Plugin {
             (e.1, e.2) = (n, order);
         } else if self.pending.len() < self.pending.capacity() {
             self.pending.push((vid, n, order));
+        } else {
+            self.param_lost = true;
         }
         true
+    }
+
+    fn has_params_set(&self) -> bool {
+        !self.param_lost && self.pending.is_empty()
+    }
+
+    fn moved_by_midi(&self, index: usize) -> bool {
+        self.midi_moved.get(index).copied().unwrap_or(false)
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -516,6 +552,7 @@ impl Plugin for Vst3Plugin {
                 project_time: self.position,
                 transport: self.transport.as_ref(),
             });
+            self.param_lost |= r.is_err() && !self.pending.is_empty();
             self.pending.clear();
             self.notes.drain(..k);
             self.position = self.position.saturating_add(i64::try_from(n).unwrap_or(0));
@@ -592,6 +629,9 @@ impl Plugin for Vst3Plugin {
         {
             let order = self.next_call();
             self.controls.push((time, id, value, order));
+            if let Some(moved) = self.ids.iter().position(|i| *i == id).and_then(|i| self.midi_moved.get_mut(i)) {
+                *moved = true;
+            }
         }
     }
 

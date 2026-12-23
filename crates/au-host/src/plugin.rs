@@ -30,6 +30,10 @@ pub struct AuPlugin {
     /// set by us). One the plugin could not report holds the reported default for display, and
     /// `param` does not pass it off as the plugin's own value.
     known: Vec<bool>,
+    /// Whether each of `values` was set by the host since the unit was made or its state was last
+    /// loaded. The others are the unit's own, and what it shows is not always what it plays, so
+    /// they are never sent back to it.
+    host_set: Vec<bool>,
     /// Pending MIDI, kept sorted by time. Never grows past `EVENT_CAP`.
     events: Vec<MidiEvent>,
     held: [bool; 128],
@@ -60,6 +64,7 @@ impl AuPlugin {
         AuPlugin {
             inst,
             info,
+            host_set: vec![false; ids.len()],
             ids,
             values,
             known,
@@ -106,13 +111,13 @@ impl AuPlugin {
                 *k = true;
             }
         }
+        self.host_set.fill(false);
     }
 
-    /// What `prepare` sends again, so a re-initialized unit matches the session: every value but
-    /// those the unit could never report. For these there is only the reported default, and
-    /// sending it would overwrite the unit's own value.
-    fn known_values(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
-        self.ids.iter().zip(&self.values).zip(&self.known).filter(|&(_, &known)| known).map(|((&id, &v), _)| (id, v))
+    /// What `prepare` sends again, so a re-initialized unit matches the session: every value the
+    /// host set (see `host_set`).
+    fn host_values(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.ids.iter().zip(&self.values).zip(&self.host_set).filter(|&(_, &set)| set).map(|((&id, &v), _)| (id, v))
     }
 
     /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
@@ -146,14 +151,14 @@ impl Plugin for AuPlugin {
             }
         }
         // A unit may only report its values once initialized: read the ones it could not report
-        // at creation, so the re-send below does not push reported defaults onto it.
+        // at creation.
         for (((slot, k), p), &id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
             if !*k && let Some(v) = self.inst.get_param(id) {
                 *slot = p.clamp(v);
                 *k = true;
             }
         }
-        for (id, v) in self.known_values() {
+        for (id, v) in self.host_values() {
             self.inst.set_param(id, v);
         }
     }
@@ -178,6 +183,9 @@ impl Plugin for AuPlugin {
         }
         if let Some(k) = self.known.get_mut(i) {
             *k = true;
+        }
+        if let Some(h) = self.host_set.get_mut(i) {
+            *h = true;
         }
         self.inst.set_param(aid, v);
         true
@@ -438,10 +446,10 @@ mod tests {
     use super::*;
     use soundcraft_dsp::{Category, ParamInfo, Taper, Unit};
 
-    /// A parameter the unit can't report, also once initialized, is not sent its reported default
-    /// by `prepare`; once the session sets it, it is.
+    /// `prepare` sends the values the session set, and none the unit has of its own: not one it
+    /// reports, nor the reported default of one it can't, nor one from a state it loaded.
     #[test]
-    fn prepare_sends_no_default_for_a_parameter_the_unit_cannot_report() {
+    fn prepare_sends_only_the_values_the_session_set() {
         let four = |c: &[u8; 4]| u32::from_be_bytes(*c);
         let Ok(inst) = Instance::new(four(b"aufx"), four(b"lpas"), four(b"appl"), true) else {
             eprintln!("AULowpass not installed; skipping");
@@ -473,9 +481,12 @@ mod tests {
         };
         let mut p = AuPlugin::new(inst, &INFO, true, false);
         p.prepare(48_000.0, 512, 2);
-        let sent = |p: &AuPlugin| p.known_values().map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(sent(&p), [0], "only the parameter the unit reports");
+        let sent = |p: &AuPlugin| p.host_values().map(|(id, _)| id).collect::<Vec<_>>();
+        assert!(sent(&p).is_empty(), "{:?}", sent(&p));
         assert!(p.set_param("4242", 700.0));
-        assert_eq!(sent(&p), [0, 4242], "a value the session set is sent again");
+        assert_eq!(sent(&p), [4242], "a value the session set is sent again");
+        let state = p.save_state().unwrap();
+        assert!(p.load_state(&state));
+        assert!(sent(&p).is_empty(), "a loaded state replaces what was set before");
     }
 }

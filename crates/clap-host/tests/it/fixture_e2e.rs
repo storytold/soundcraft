@@ -106,6 +106,22 @@ fn gain_processes_audio_and_follows_params() {
     p.process(&mut io, 8);
 }
 
+/// A value counts as the plugin's once a block took it there, not while it waits for one, also when
+/// playback starts elsewhere meanwhile.
+#[test]
+fn a_value_is_set_once_a_block_took_it_to_the_plugin() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    assert!(p.has_params_set(), "none was given");
+    p.prepare(44_100.0, 256, 2);
+    let mut io = vec![vec![0.5f32; 64], vec![0.5f32; 64]];
+    p.set_param("7", 2.0);
+    p.reset();
+    assert!(!p.has_params_set());
+    p.process(&mut io, 64);
+    assert!(p.has_params_set() && io[0][63] == 1.0, "{}", io[0][63]);
+}
+
 #[test]
 fn a_new_latency_counts_after_the_restart_the_plugin_asks_for() {
     fixture_dir();

@@ -231,6 +231,7 @@ fn hosted_processing_keeps_the_callers_blocks_and_unmuted_pcm() {
             id: "clap:test.mute-cadence".into(),
             ch: 2,
             plugin: Box::new(Counted { inner: plugin, calls: Arc::clone(&calls), instrument }),
+            values: None,
         }]);
         let mut output = vec![Vec::new(); 2];
         for (pos, frames) in [(0, 256), (256, 128), (384, 256), (640, 128)] {

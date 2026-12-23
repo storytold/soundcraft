@@ -86,6 +86,12 @@ fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
     None
 }
 
+/// The values and flags that can belong to a clip. What is noted about plugin states never does.
+fn metadata_count(s: &Session) -> usize {
+    let flags = s.edit.flags.iter().filter(|f| !f.starts_with(soundcraft_mix::SETTLED_FLAG)).count();
+    s.edit.values.len().saturating_add(flags)
+}
+
 fn metadata_owner(key: &str) -> Option<u64> {
     for prefix in ["clip_fx.bypass.", "clip.bpm.", "clip.len0.", "clip.pitch."] {
         if let Some(rest) = key.strip_prefix(prefix) {
@@ -739,7 +745,7 @@ fn map_metadata(s: &Session, plan: &mut Plan) -> Result<()> {
             plan.performances.push((new.0, sequence.clone()));
         }
     }
-    if plan.values.len().saturating_add(plan.flags.len()).saturating_add(s.edit.values.len()).saturating_add(s.edit.flags.len()) > MAX_METADATA {
+    if plan.values.len().saturating_add(plan.flags.len()).saturating_add(metadata_count(s)) > MAX_METADATA {
         return Err(unsupported("resulting clip metadata exceeds 65536 entries"));
     }
     Ok(())
@@ -768,7 +774,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
     if targets.is_empty() {
         return Err(unsupported("no selected track is of a kind that holds clips"));
     }
-    if targets.len() > MAX_TRACKS || s.edit.values.len().saturating_add(s.edit.flags.len()) > MAX_METADATA {
+    if targets.len() > MAX_TRACKS || metadata_count(s) > MAX_METADATA {
         return Err(unsupported("target or metadata limit exceeded"));
     }
     let Inventory { all_ids, first_id } = inventory(s)?;
@@ -777,11 +783,11 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         .filter_map(|id| s.track(*id))
         .map(|t| t.clips().len())
         .try_fold(0usize, |a, n| a.checked_add(n))
-        .and_then(|n| n.checked_mul(s.edit.values.len().saturating_add(s.edit.flags.len())));
+        .and_then(|n| n.checked_mul(metadata_count(s)));
     if scans.is_none_or(|n| n > 2_000_000) {
         return Err(unsupported("clip metadata scan exceeds the work limit"));
     }
-    let mut budget = Budget { metadata: s.edit.values.len() + s.edit.flags.len(), ..Budget::default() };
+    let mut budget = Budget { metadata: metadata_count(s), ..Budget::default() };
     let mut shuffle_limits = BTreeMap::new();
     // Cost the entire plan before cloning clip sequences, envelopes or metadata.
     for id in &targets {
@@ -799,7 +805,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
             }
         }
     }
-    if budget.clips.checked_mul(s.edit.values.len().saturating_add(s.edit.flags.len())).is_none_or(|n| n > 2_000_000) {
+    if budget.clips.checked_mul(metadata_count(s)).is_none_or(|n| n > 2_000_000) {
         return Err(unsupported("resulting metadata scan exceeds the work limit"));
     }
     first_id

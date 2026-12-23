@@ -1356,6 +1356,13 @@ pub(crate) struct Side {
     /// Instances that refused their stored state: saves keep that state until the plugin's editor
     /// is opened.
     pub(crate) refused: HashSet<(TrackId, usize)>,
+    /// Which stored values the live instances have.
+    values: HashMap<(TrackId, usize), Arc<soundcraft_mix::LiveValues>>,
+    /// What each of those said right before its state was last read.
+    captured: HashMap<(TrackId, usize), Vec<(&'static str, f32)>>,
+    /// The values of instances that went, until the audio thread let go of them too: it must not
+    /// be the one to free them.
+    old_values: Vec<Arc<soundcraft_mix::LiveValues>>,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<Receiver<Arc<Session>>>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
@@ -1395,6 +1402,9 @@ impl Side {
             heard: HashMap::new(),
             states: BTreeMap::new(),
             refused: HashSet::new(),
+            values: HashMap::new(),
+            captured: HashMap::new(),
+            old_values: Vec::new(),
             garbage,
             old_sessions: None,
             tracks: HashSet::new(),
@@ -1419,6 +1429,7 @@ impl Side {
                 drop(p);
             }
         }
+        self.old_values.retain(|v| Arc::strong_count(v) > 1);
         if let Some(rx) = &self.old_sessions {
             rx.try_iter().for_each(drop);
         }
@@ -1437,6 +1448,8 @@ impl Side {
         self.states.remove(&key);
         self.refused.remove(&key);
         self.heard.remove(&key);
+        self.old_values.extend(self.values.remove(&key));
+        self.captured.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
             e.close();
         }
@@ -1464,6 +1477,21 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
     out.loudness = source.shown_loudness();
 }
 
+/// Reads a plugin's state, and into `captured` the stored values it holds: those the plugin had
+/// played with before and still has after, as it may be given others meanwhile.
+fn read_state(
+    r: &mut dyn PluginStateReader,
+    values: Option<&Arc<soundcraft_mix::LiveValues>>,
+    captured: &mut Vec<(&'static str, f32)>,
+) -> Option<Vec<u8>> {
+    let played = || values.map(|v| v.played()).unwrap_or_default();
+    *captured = played();
+    let data = r.save_state();
+    let after: HashMap<_, _> = played().into_iter().collect();
+    captured.retain(|(id, v)| after.get(id) == Some(v));
+    data
+}
+
 impl Side {
     pub(crate) fn capture_states(&mut self) -> PluginStates {
         self.capture_states_checked().0
@@ -1472,10 +1500,10 @@ impl Side {
     /// Every live instance's state, and the slots whose instance failed to give one.
     pub(crate) fn capture_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
         let (mut read, mut failed) = (Vec::new(), Vec::new());
-        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)) {
-            match r.save_state() {
-                Some(data) => read.push((t, slot, data)),
-                None => failed.push((t, slot)),
+        for (&key, r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)) {
+            match read_state(r.as_mut(), self.values.get(&key), self.captured.entry(key).or_default()) {
+                Some(data) => read.push((key.0, key.1, data)),
+                None => failed.push(key),
             }
         }
         (read, failed)
@@ -1506,6 +1534,10 @@ impl Side {
         out
     }
 
+    pub(crate) fn captured_values(&self, key: (TrackId, usize)) -> Vec<(&'static str, f32)> {
+        self.captured.get(&key).cloned().unwrap_or_default()
+    }
+
     pub(crate) fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
         self.editors.iter_mut().filter_map(|(k, e)| e.state_changed().then_some(*k)).collect()
     }
@@ -1514,7 +1546,10 @@ impl Side {
         self.states
             .iter_mut()
             .filter(|(k, _)| !self.refused.contains(*k) && slots.contains(k))
-            .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
+            .filter_map(|(&key, r)| {
+                let data = read_state(r.as_mut(), self.values.get(&key), self.captured.entry(key).or_default())?;
+                Some((key.0, key.1, data))
+            })
             .collect()
     }
 
@@ -1647,7 +1682,7 @@ impl Side {
             }
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
             self.shadow.insert(key, (spec.id.clone(), spec.ch, made.is_some()));
-            if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {
+            if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state, values }) = made {
                 if let Some(e) = plugin.editor() {
                     self.add_editor(key, e);
                 }
@@ -1657,7 +1692,8 @@ impl Side {
                 if refused_state {
                     self.refused.insert(key);
                 }
-                out.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin });
+                self.old_values.extend(self.values.insert(key, Arc::clone(&values)));
+                out.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin, values: Some(values) });
             }
         }
         out

@@ -102,6 +102,10 @@ impl SoundApp {
             let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
             let slot = if instrument { json!("instrument") } else { json!(slot) };
             let mut params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data), "generation": generation});
+            if let Some(p) = &self.player {
+                params["values"] =
+                    p.captured_values(key.0, key.1).into_iter().map(|(id, v)| (id.to_string(), json!(v))).collect::<serde_json::Map<_, _>>().into();
+            }
             let mut edited = Vec::new();
             if instrument {
                 edited = self.take_track_instrument_params(t);

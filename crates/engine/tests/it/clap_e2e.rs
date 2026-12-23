@@ -168,7 +168,7 @@ fn clap_state_is_captured_stored_and_restored_before_the_first_block() {
     let mut io = vec![vec![0.0f32; 64]];
     p.process(&mut io, 64);
     let mut reader = p.state_reader().unwrap();
-    eng.adopt(vec![soundcraft_mix::PreparedInstance { track: t, slot: 0, id: gain.into(), ch: 1, plugin: p }]);
+    eng.adopt(vec![soundcraft_mix::PreparedInstance { track: t, slot: 0, id: gain.into(), ch: 1, plugin: p, values: None }]);
     eng.ensure_synced(e.session());
     let blob = reader.save_state().unwrap();
     e.execute("mix.insert_state", &json!({"track": t.0, "slot": 0, "state": soundcraft_model::b64::encode(&blob)})).unwrap();
@@ -273,6 +273,84 @@ fn undoing_the_first_param_edit_is_heard_on_the_same_engine() {
     let restored = live_tail(&mut eng, e.session());
     assert!((restored - factory).abs() < factory.abs() * 0.05, "restored {restored} factory {factory} silenced {silenced}");
     assert!((restored - silenced).abs() > factory.abs() * 0.5, "undo left the silenced value");
+}
+
+/// A plugin that saves a setting another way than it takes it (the fixture's mode B) sounds the same
+/// after the session is opened again: a stored value its state already holds is not sent on top.
+/// One changed since is, and so is an automated one.
+#[test]
+fn values_a_saved_state_holds_are_not_sent_on_top_of_it() {
+    install_fixture();
+    let gain = "clap:org.soundcraft.test.gain";
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(81), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(81), 0, 0, 4800));
+    let at = |s: &soundcraft_model::Session| soundcraft_mix::render_range(s, Range::new(0, 4800), 512)[0][2000];
+    let dry = at(e.session());
+    let near = |s: &soundcraft_model::Session, want: f32| {
+        let got = at(s) / dry;
+        assert!((got - want).abs() < 1e-3, "{got}, not {want}");
+    };
+    e.execute("mix.insert", &json!({"track": t.0, "plugin": gain, "params": {"7": 0.5, "3": 1.0}})).unwrap();
+    near(e.session(), 0.5);
+
+    // As the app does: a live instance plays, and its state is stored with what it said it had.
+    let mut eng = soundcraft_mix::MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let start = |eng: &mut soundcraft_mix::MixEngine, e: &Engine| {
+        let spec = soundcraft_mix::instance_specs(e.session()).remove(0);
+        let mut made = soundcraft_mix::create_spec_instance(&spec, e.session(), 48_000.0, 512).unwrap();
+        let live = (made.plugin.state_reader().unwrap(), Arc::clone(&made.values));
+        let (plugin, values) = (made.plugin, Some(made.values));
+        eng.adopt(vec![soundcraft_mix::PreparedInstance { track: t, slot: 0, id: spec.id, ch: spec.ch, plugin, values }]);
+        live
+    };
+    let store = |e: &mut Engine, live: &mut (Box<dyn soundcraft_dsp::PluginStateReader>, Arc<soundcraft_mix::LiveValues>)| {
+        let values: serde_json::Map<_, _> = live.1.played().into_iter().map(|(id, v)| (id.to_string(), json!(v))).collect();
+        let state = soundcraft_model::b64::encode(&live.0.save_state().unwrap());
+        let generation = e.state_generation(t, 0);
+        e.execute("mix.insert_state", &json!({"track": t.0, "slot": 0, "state": state, "generation": generation, "values": values})).unwrap();
+    };
+    let edit = |e: &mut Engine, v: f32| e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "7", "value": v})).unwrap();
+    let mut live = start(&mut eng, &e);
+    live_tail(&mut eng, e.session());
+    store(&mut e, &mut live);
+    near(e.session(), 0.5);
+    let path = std::env::temp_dir().join(format!("soundcraft-settled-{}.scraft", std::process::id()));
+    std::fs::write(&path, e.session().to_json().unwrap()).unwrap();
+    let reopened = soundcraft_model::Session::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(!reopened.edit.flags.is_empty());
+
+    // The instance made from the state plays on alike, and storing its state again changes nothing.
+    let mut live = start(&mut eng, &e);
+    assert!((live_tail(&mut eng, e.session()) / dry - 0.5).abs() < 1e-3);
+    store(&mut e, &mut live);
+    near(e.session(), 0.5);
+
+    // Another value changed while nothing plays brings nothing else back.
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "3", "value": 0.0})).unwrap();
+    store(&mut e, &mut live);
+    assert_eq!(soundcraft_mix::settled_values(e.session(), t, 0), [("7".to_string(), 0.5)]);
+    assert!(e.undo());
+
+    // Changed while nothing plays: the state read then lacks it, so it is sent on top.
+    edit(&mut e, 0.75);
+    store(&mut e, &mut live);
+    near(e.session(), 1.5);
+    // Undone, the values are again those the state holds.
+    assert!(e.undo());
+    near(e.session(), 0.5);
+
+    // A lane is sent, whatever the state holds, and so is the stored value once it is gone.
+    let mut automated = e.session().clone();
+    let mut lane = soundcraft_model::AutomationLane::new(soundcraft_model::AutoParam::Plugin { slot: 0, param: "7".into() });
+    lane.set_point(0, 0.5);
+    automated.track_mut(t).unwrap().automation = vec![lane];
+    near(&automated, 1.0);
 }
 
 /// Automation into a hosted plugin through the commands a user runs: a lane addressed by the

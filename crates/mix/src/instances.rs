@@ -1,3 +1,4 @@
+use super::settled::{LiveValues, settled_values};
 use super::strip::strip_channels;
 use super::{Plugin, SampleSource, Session, TrackId, main_channels};
 use soundcraft_model::{Insert, SourceId};
@@ -56,6 +57,8 @@ pub struct PreparedInstance {
     pub id: String,
     pub ch: usize,
     pub plugin: Box<dyn Plugin>,
+    /// From [`NewInstance::values`]. `None` sends it every stored value.
+    pub values: Option<Arc<LiveValues>>,
 }
 
 /// Every slot of a session whose instance is made off the audio thread in realtime use (hosted
@@ -98,6 +101,18 @@ pub struct NewInstance {
     pub plugin: Box<dyn Plugin>,
     /// The plugin refused the stored state and starts from its defaults.
     pub refused_state: bool,
+    /// Which of the values stored for its slot it has (see [`create_spec_instance`]).
+    pub values: Arc<LiveValues>,
+}
+
+impl NewInstance {
+    /// Notes which of the values stored for this slot of `s` the plugin has from the state stored
+    /// there, which it was made from.
+    pub(crate) fn settle(&mut self, s: &Session, track: TrackId, slot: usize) {
+        if !self.refused_state {
+            self.values = Arc::new(LiveValues::new(self.plugin.info().params, settled_values(s, track, slot)));
+        }
+    }
 }
 
 /// Creates a plugin (built-in or hosted), restores `state` (if any) and prepares it. Expensive
@@ -113,6 +128,9 @@ pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, 
     if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
         let response = super::midi::PoolSample(Arc::clone(audio));
         made.plugin.load_impulse(Some(&response as &dyn SampleSource));
+    }
+    if spec.state.is_some() {
+        made.settle(s, spec.track, spec.slot);
     }
     Some(made)
 }
@@ -136,7 +154,8 @@ pub(crate) fn create_instance_for(
         log::warn!("{id}: the plugin did not accept its stored state");
     }
     plugin.prepare(sample_rate, max_block, ch);
-    Some(NewInstance { plugin, refused_state })
+    let values = Arc::new(LiveValues::new(plugin.info().params, Vec::new()));
+    Some(NewInstance { plugin, refused_state, values })
 }
 
 /// How often a strip's plugins were taken out of the signal path for putting out NaN or infinity.

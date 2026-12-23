@@ -28,6 +28,10 @@ fn main() {
     ] {
         reports_while_loading_leave_the_stored_value(id, kind, param);
     }
+    // (a VST3 plugin's settings hold the knob's place, from 0 to 1, not its value)
+    for (id, held) in [(gain.as_str(), 0.125f64), ("clap:org.soundcraft.test.gain", 0.25)] {
+        a_knob_turned_while_stopped_is_still_turned_after_opening(id, "7", held);
+    }
     println!("plugin_reports: ok");
 }
 
@@ -70,6 +74,51 @@ fn reports_while_loading_leave_the_stored_value(id: &str, kind: &str, param: &st
     assert_eq!(running(&h), 2, "{id}: the copy's plugin is loaded too");
     assert!(h.state().player().unwrap().position() > played, "it plays on");
     assert_eq!(values(&h, param), vec![Some(0.5); 2], "{id}: a duplicated track keeps it too");
+}
+
+/// Saved without playing in between, so that the plugin's own settings may still hold the value before.
+fn a_knob_turned_while_stopped_is_still_turned_after_opening(id: &str, param: &str, held: f64) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = json!({"path": dir.path().join("song.scraft").to_string_lossy()});
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"name": "A", "kind": "audio", "format": "stereo"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "A", "slot": "a", "plugin": id})).unwrap();
+    e.execute("mix.insert_param", &json!({"track": "A", "slot": "a", "param": param, "value": 0.5})).unwrap();
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.raw_input_hook(&ui.ctx().clone(), &mut egui::RawInput::default());
+            app.logic(&ui.ctx().clone());
+        },
+        SoundApp::new(e, Some(player), Services::default()),
+    );
+    h.state().player().unwrap().play(0, None, None);
+    settle(&mut h);
+    h.state().player().unwrap().stop();
+    settle(&mut h);
+    assert!(h.state().player().unwrap().position() > 0, "{id}: it played");
+    h.state_mut().run("session.save_as", path.clone()).unwrap();
+    let noted = |h: &Harness<'_, SoundApp>| {
+        let s = h.state().engine.session();
+        soundcraft_mix::settled_values(s, s.tracks[0].id, 0)
+    };
+    assert_eq!(noted(&h), vec![(param.to_owned(), 0.5)], "{id}: the plugin's own settings hold the value it played with");
+    h.state_mut().run("mix.insert_param", json!({"track": "A", "slot": "a", "param": param, "value": 0.25})).unwrap();
+    settle(&mut h);
+    h.state_mut().run("session.save", json!({})).unwrap();
+    assert_eq!(noted(&h), vec![], "{id}: it hasn't played with the new one");
+    for _ in 0..2 {
+        h.state_mut().run("session.open", path.clone()).unwrap();
+        settle(&mut h);
+        assert_eq!(values(&h, param), vec![Some(0.25)], "{id}: the song keeps the new value");
+        h.state().player().unwrap().play(0, None, None);
+        settle(&mut h);
+        h.state().player().unwrap().stop();
+        assert_eq!(values(&h, param), vec![Some(0.25)], "{id}: also once it played");
+        let state = h.state().player().unwrap().capture_states().remove(0).2;
+        assert!(state.windows(8).any(|part| part == held.to_le_bytes()), "{id}: and the plugin plays with it");
+        h.state_mut().run("session.save", json!({})).unwrap();
+    }
 }
 
 fn settle(h: &mut Harness<'_, SoundApp>) {

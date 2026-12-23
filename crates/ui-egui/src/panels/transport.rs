@@ -12,7 +12,8 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         .resizable(false)
         .default_pos(pos2(400.0, 500.0))
         .show(ctx, |ui| {
-            let flags = app.engine.session().edit.flags.clone();
+            let flags = &app.engine.session().edit.flags;
+            let flags: std::collections::BTreeSet<String> = flags.iter().filter(|f| !f.starts_with(soundcraft_mix::SETTLED_FLAG)).cloned().collect();
             let expanded = flags.contains("view.transport.expanded");
             ui.horizontal(|ui| {
                 for (icon, cmd) in [
