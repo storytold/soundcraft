@@ -1364,9 +1364,11 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
         let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), sanitize_name(&name)));
-        // Bounce Stems retains its existing replacement behavior; the opt-in applies to Mix.
-        preflight_bounce_destination(e, &path, true)?;
-        Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(true).run()?;
+        // Keep repeat-stem exports compatible, but publish new stems exclusively. A fresh
+        // destination does not require the stronger checks needed to replace existing media.
+        let replace = writable_entry_found(&path);
+        preflight_bounce_destination(e, &path, replace)?;
+        Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).run()?;
         out.push(path.to_string_lossy().into_owned());
     }
     Ok(out)
