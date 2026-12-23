@@ -163,3 +163,16 @@ fn notes_show_their_names_until_the_menu_hides_them() {
     h.run_steps(2);
     assert!(painted(&h, "C#3"), "edit.redo leaves them shown");
 }
+
+/// The fretboard always names its notes, so its Actions menu doesn't offer to hide them.
+#[test]
+fn the_fretboard_does_not_offer_to_hide_note_names() {
+    let (mut h, _) = harness(480);
+    for (view, offered) in [("fretboard", false), ("piano_roll", true)] {
+        h.state_mut().run("midi.editor_view", json!({"view": view})).unwrap();
+        h.run_steps(3);
+        open(&mut h, "Actions");
+        assert_eq!(h.query_by_role_and_label(Role::CheckBox, "Show Note Names").is_some(), offered, "{view}");
+        press(&mut h, Key::Escape);
+    }
+}

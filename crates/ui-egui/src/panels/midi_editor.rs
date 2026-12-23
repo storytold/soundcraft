@@ -959,10 +959,13 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
                 op = Some((label, id, params));
             }
         }
-        ui.separator();
-        let mut names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
-        if ui.checkbox(&mut names, crate::localization::text("Show Note Names")).changed() {
-            let _ = app.run("midi.editor_note_names", json!({"value": names}));
+        // The fretboard always names the notes on its neck.
+        if MidiEditorView::current(app.engine.session()) != MidiEditorView::Fretboard {
+            ui.separator();
+            let mut names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
+            if ui.checkbox(&mut names, crate::localization::text("Show Note Names")).changed() {
+                let _ = app.run("midi.editor_note_names", json!({"value": names}));
+            }
         }
     });
     widths.push(actions.response.rect.width());
@@ -1200,16 +1203,23 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
 const NAME_SIZE: f32 = 8.0;
 const NAME_PAD: f32 = 3.0;
 
+/// The text size of a note's name, or `None` for a note too low for one. A whole row has exactly the room, which a
+/// scrolled position can round down by a hair.
+fn name_size(note: Rect) -> Option<f32> {
+    let size = note.height() + 1.0;
+    (size > NAME_SIZE - 0.01).then_some(size.clamp(NAME_SIZE, 12.0))
+}
+
 /// The pitch name of a note at the left of what is seen of it, in black or white, whichever reads on
 /// `fill`. A note too low or too narrow for the whole name shows none, so close notes stay clear.
 fn draw_note_name(painter: &egui::Painter, note: Rect, pitch: u8, fill: Color32) {
-    let size = note.height() + 1.0;
+    let Some(size) = name_size(note) else { return };
     let seen = note.intersect(painter.clip_rect());
-    if size < NAME_SIZE || seen.width() < NAME_PAD * 2.0 || !seen.is_positive() {
+    if seen.width() < NAME_PAD * 2.0 || !seen.is_positive() {
         return;
     }
     let ink = crate::mix_window::ink_on(fill);
-    let name = painter.layout_no_wrap(soundcraft_midi::note_name(pitch), regular(size.min(12.0)), ink);
+    let name = painter.layout_no_wrap(soundcraft_midi::note_name(pitch), regular(size), ink);
     if name.size().x + NAME_PAD * 2.0 <= seen.width() {
         painter.with_clip_rect(seen).galley(pos2(seen.min.x + NAME_PAD, note.center().y - name.size().y / 2.0), name, ink);
     }
@@ -1837,6 +1847,14 @@ fn velocity_targets(grab: usize, selected: &[usize]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row keeps its names wherever a smooth scroll leaves it.
+    #[test]
+    fn a_whole_row_has_room_for_names_at_any_scroll_position() {
+        let row = |y: f32, height: f32| Rect::from_min_max(pos2(0.0, y), pos2(100.0, y + height)).shrink2(vec2(0.0, 1.0));
+        assert!((0..100_000).all(|i| name_size(row(i as f32 * 0.0137, ROW_H)).is_some()));
+        assert_eq!(name_size(row(0.0, ROW_H - 1.0)), None, "a lower one has not");
+    }
 
     #[test]
     fn notes_at_one_tick_get_their_keys_in_one_pass() {
