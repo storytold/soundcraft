@@ -54,11 +54,20 @@ impl Level<'_> {
         }
     }
 
-    /// The lane's first breakpoint after `pos`. Up to it, the level is linear in time.
+    /// The first frame after `pos` where the level may stop being linear in time: the lane's next
+    /// breakpoint. The lane holds its first value up to its first breakpoint's frame, and reads that
+    /// value there even when a second breakpoint shares the timestamp, so the frame after the first
+    /// breakpoint also starts a new stretch.
     fn next_point(&self, pos: Samples) -> Option<Samples> {
         match self {
             Level::Fixed(_) => None,
-            Level::Lane(l, _) => l.points.get(l.points.partition_point(|p| p.at <= pos)).map(|p| p.at),
+            Level::Lane(l, _) => {
+                let first = l.points.first()?;
+                if pos <= first.at {
+                    return Some(first.at.saturating_add(1));
+                }
+                l.points.get(l.points.partition_point(|p| p.at <= pos)).map(|p| p.at)
+            }
             Level::Ramp { to, .. } => (*to > pos).then_some(*to),
         }
     }
@@ -78,9 +87,10 @@ pub(crate) fn volume_level(t: &Track) -> Level<'_> {
 
 /// Calls `f(i, j, d0, d1)` for each stretch `i..=j` of the block at `pos` over which the sum of
 /// `levels` is linear in dB, with its values at `i` and `j`. Lanes are linear between breakpoints,
-/// so a stretch ends at the frame before the next breakpoint, or at the block's last frame. The
-/// breakpoint's frame starts the next stretch: two breakpoints at one timestamp make the lane jump
-/// there, and the frames before it hold the earlier value instead of ramping to the later one.
+/// so a stretch ends at the frame before the next breakpoint (see [`Level::next_point`]), or at the
+/// block's last frame. The breakpoint's frame starts the next stretch: two breakpoints at one
+/// timestamp make the lane jump there, and the frames before it hold the earlier value instead of
+/// ramping to the later one. That holds at the lane's first timestamp too.
 fn for_each_segment(levels: &[Level<'_>], pos: Samples, frames: usize, mut f: impl FnMut(usize, usize, f32, f32)) {
     let db = |at: Samples| levels.iter().map(|l| l.at(at)).sum::<f32>();
     let last = frames.saturating_sub(1);

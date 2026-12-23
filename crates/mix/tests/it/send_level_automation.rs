@@ -92,19 +92,22 @@ fn a_send_steps_at_two_breakpoints_on_one_timestamp() {
     let (mut s, t) = session(Send::Mono);
     let whole = Range::new(0, LEN);
     let unity = render_range(&s, whole, 256);
-    let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::SendLevel(0));
-    lane.points = points(&[(0, -24.0), (100, -24.0), (100, 0.0), (1000, 0.0)]);
-    let lane = lane.clone();
-    for block in [16, 100, 512, 1024] {
-        let out = render_range(&s, whole, block);
-        for (i, (heard, unity)) in out[0].iter().zip(&unity[0]).enumerate() {
-            let drawn = unity * 10f32.powf(lane.value_at(i as i64, 0.0) / 20.0);
-            assert!((heard - drawn).abs() < 1e-4, "blocks of {block}, sample {i}: {heard}, not {drawn}");
+    // The duplicates after another breakpoint, and at the lane's first timestamp.
+    for knots in [[(0, -24.0), (100, -24.0), (100, 0.0), (1000, 0.0)], [(100, -24.0), (100, 0.0), (1000, 0.0), (2000, -12.0)]] {
+        let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::SendLevel(0));
+        lane.points = points(&knots);
+        let lane = lane.clone();
+        for block in [16, 100, 101, 512, 1024] {
+            let out = render_range(&s, whole, block);
+            for (i, (heard, unity)) in out[0].iter().zip(&unity[0]).enumerate() {
+                let drawn = unity * 10f32.powf(lane.value_at(i as i64, 0.0) / 20.0);
+                assert!((heard - drawn).abs() < 1e-4, "{knots:?}, blocks of {block}, sample {i}: {heard}, not {drawn}");
+            }
         }
+        let out = render_range(&s, whole, 512);
+        let held = unity[0][50] * 10f32.powf(-24.0 / 20.0);
+        assert!((out[0][50] - held).abs() < 1e-4, "{knots:?}: {} before the step, not {held}", out[0][50]);
     }
-    let out = render_range(&s, whole, 512);
-    let held = unity[0][50] * 10f32.powf(-24.0 / 20.0);
-    assert!((out[0][50] - held).abs() < 1e-4, "{} before the step, not {held}", out[0][50]);
 }
 
 #[test]
