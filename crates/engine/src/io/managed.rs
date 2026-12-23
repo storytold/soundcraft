@@ -114,9 +114,31 @@ impl Settings {
     }
 
     /// [`Settings::holds`] for a path that is already real (links followed): it isn't checked
-    /// again as text, where a mapped drive's real path names its share.
+    /// again as text, where a mapped drive's real path names its share. What is in the folder a
+    /// drive that is away left behind isn't in the Media Folder, nor in one around it.
     fn holds_resolved(&self, resolved: &Path) -> bool {
-        self.enabled && self.folders.iter().any(|f| super::canonical_path(f).is_ok_and(|f| resolved.starts_with(f)))
+        self.enabled && self.around(resolved).is_some_and(|f| !self.drive_away(f))
+    }
+
+    /// The innermost Media Folder around `resolved`, a real path.
+    fn around(&self, resolved: &Path) -> Option<&PathBuf> {
+        self.folders
+            .iter()
+            .filter_map(|f| super::canonical_path(f).ok().filter(|real| resolved.starts_with(real)).map(|real| (real, f)))
+            .max_by_key(|(real, _)| real.components().count())
+            .map(|(_, f)| f)
+    }
+
+    /// Whether `path` is in the folder left at a Media Folder's path by its drive, which is away.
+    pub(crate) fn left_behind(&self, path: &Path) -> bool {
+        self.enabled
+            && !self.mounts.is_empty()
+            && super::canonical_path(path).ok().and_then(|path| self.around(&path)).is_some_and(|f| self.drive_away(f))
+    }
+
+    /// The Media Folder the catalog lists the file at `path` under: the innermost one around it.
+    fn folder_of(&self, path: &Path) -> Option<&PathBuf> {
+        self.folders.iter().filter(|f| path.starts_with(f)).max_by_key(|f| f.components().count())
     }
 }
 
@@ -339,7 +361,10 @@ impl Finder {
         let candidates = catalog.lookup(key(identity)).map_err(error)?.candidates;
         // A folder removed since the last search is out of it at once.
         let listed = |root: &Path| self.settings.folders.iter().any(|f| f.components().eq(root.components()));
-        let candidates: Vec<_> = candidates.into_iter().filter(|c| listed(&c.root) && c.media.kind == MediaKind::Audio).collect();
+        // What a drive that is away left at its path was searched too, but isn't the Media Folder's.
+        // A copy last seen on the drive itself is offline, and stays known.
+        let left_behind = |c: &Candidate| c.availability != Availability::Offline && self.settings.drive_away(&c.root);
+        let candidates: Vec<_> = candidates.into_iter().filter(|c| listed(&c.root) && c.media.kind == MediaKind::Audio && !left_behind(c)).collect();
         if unverified && let Some(copy) = candidates.iter().find(|c| matches!(c.availability, Availability::Stale | Availability::Unavailable(_))) {
             return Err(error(format!("conflict: {} could not be verified. Scan the Media Folders again", copy.path.display())));
         }
@@ -589,10 +614,13 @@ impl Refresh {
 
     fn scan(self, mut cancelled: impl FnMut() -> bool) -> Result<Refreshed> {
         let (mut catalog, _) = open_catalog(self.index.as_deref())?;
+        // Every Media Folder is given, also one whose drive is away: the catalog forgets the others.
         let report = catalog.scan(&self.settings.folders, ScanMode::Incremental, &mut cancelled).map_err(error)?;
-        let files = catalog.inventory().map_err(error)?;
+        let mut files = catalog.inventory().map_err(error)?;
         let mut offline = report.offline_roots;
+        // These were searched as they are now: what was found is what the drive left behind.
         let away: Vec<_> = self.settings.folders.iter().filter(|f| self.settings.drive_away(f) && !offline.contains(f)).cloned().collect();
+        files.retain(|(_, path, _)| !self.settings.folder_of(path).is_some_and(|f| away.contains(f)));
         offline.extend(away);
         let files = files.into_iter().map(|(_, path, m)| MediaFile { path, audio: m.kind == MediaKind::Audio, codec: m.codec }).collect();
         let mut finder = Finder { settings: self.settings, index: self.index, catalog: Some(Ok(catalog)), scanned: true, import_root: None };

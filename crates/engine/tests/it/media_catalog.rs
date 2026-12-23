@@ -610,6 +610,48 @@ fn nothing_goes_into_the_folder_a_drive_that_is_away_left_behind() {
     assert_eq!(io::record_folder(&e).unwrap(), Some(media));
 }
 
+/// A copy of the recording in the folder the drive left behind isn't the one on the drive: it is
+/// not listed and doesn't bring the recording back, also when a Media Folder around it is searched.
+/// The drive itself does.
+#[test]
+fn a_recording_is_not_taken_from_the_folder_a_drive_that_is_away_left_behind() {
+    for around in [false, true] {
+        let (_tmp, dir) = scratch();
+        let volumes = folder(&dir, "Volumes");
+        let media = folder(&volumes, "Stage");
+        let take = media.join("take.mxf");
+        fs::write(&take, mxf("boom", 1)).unwrap();
+        let folders = if around { vec![&volumes, &media] } else { vec![&media] };
+        let session = dir.join("mix.scraft");
+        let mut e = engine(&dir, &folders);
+        run(&mut e, "media.refresh", json!({}));
+        link(&mut e, &take);
+        run(&mut e, "session.save", json!({"path": session}));
+
+        let drive = dir.join("drive");
+        fs::rename(&media, &drive).unwrap();
+        fs::create_dir(&media).unwrap();
+        fs::copy(drive.join("take.mxf"), &take).unwrap();
+        fs::write(media.join("other.mxf"), mxf("lav", 1)).unwrap();
+        let mut e = engine(&dir, &folders);
+        // A test can't mount a drive: what SoundCraft remembered of it is put in by hand.
+        e.media_catalog.mounts.insert(media.clone(), media.clone());
+        run(&mut e, "session.open", json!({"path": session}));
+        assert!(!online(&e), "opened from the folder left behind");
+        let found = run(&mut e, "media.refresh", json!({}));
+        assert_eq!((&found["files"], &found["brought_online"]), (&json!([]), &json!([])));
+        assert_eq!(found["offline_folders"], json!([media]));
+        assert!(!online(&e));
+
+        fs::remove_dir_all(&media).unwrap();
+        fs::rename(&drive, &media).unwrap();
+        e.media_catalog.mounts.clear();
+        let found = run(&mut e, "media.refresh", json!({}));
+        assert_eq!(found["files"].as_array().unwrap().len(), 1);
+        assert!(online(&e), "the drive is back");
+    }
+}
+
 /// The folder a drive left behind can hold files (a desktop's own, say): the take isn't there
 /// because the drive is away, not because it was deleted, so its plan is kept.
 #[test]

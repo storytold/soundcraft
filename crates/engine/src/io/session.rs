@@ -110,6 +110,9 @@ pub(crate) struct SourceReader {
     files: DecodedFiles,
     #[cfg(any(unix, windows))]
     finder: super::managed::Finder,
+    /// This computer's Media Folders, also where `finder` leaves the search for later.
+    #[cfg(any(unix, windows))]
+    folders: super::managed::Settings,
     /// The verified recordings read so far, by the path and digest saved for them.
     #[cfg(any(unix, windows))]
     recordings: std::collections::HashMap<(String, Option<[u8; 32]>), Vec<(Source, Found)>>,
@@ -127,6 +130,8 @@ impl SourceReader {
             files: DecodedFiles::new(),
             #[cfg(any(unix, windows))]
             finder: super::managed::Finder::new(e),
+            #[cfg(any(unix, windows))]
+            folders: e.media_catalog.clone(),
             #[cfg(any(unix, windows))]
             recordings: Default::default(),
         }
@@ -176,6 +181,8 @@ impl SourceReader {
             return Err("unverified MXF recording: scan Media Folders to resolve it".into());
         }
         let why = match &saved {
+            // The session's own audio beside it is used wherever it is; a linked recording was on the drive.
+            Ok(path) if linked(src) && self.folders.left_behind(path) => format!("{}: its drive isn't connected", path.display()),
             Ok(path) => match if unresolved {
                 self.finder.load_candidate(src, path, None, self.rate, whole)
             } else {
