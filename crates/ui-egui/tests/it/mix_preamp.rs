@@ -1,6 +1,10 @@
 //! The Mix window's PREAMP row is the input trim: only audio tracks have an input to trim.
 
-use egui_kittest::kittest::{NodeT, Queryable};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, accesskit::Role, pos2};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_model::TrackKind;
 use soundcraft_ui_egui::{Services, SoundApp};
@@ -198,4 +202,47 @@ fn a_saved_trim_shows_its_amount_in_a_narrow_strip() {
             .any(|l| painted.iter().any(|p| p.contains("-12.0") && l.starts_with(p.as_str())) && l.contains("reset"));
         assert!(named, "{name}'s reset is named starting with its painted amount");
     }
+}
+
+#[test]
+fn an_input_trim_typed_in_the_mix_window_is_one_undo_step_also_with_digits_selected_with_the_mouse() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Gtr"})).unwrap();
+    app.run("window.mix", json!({})).unwrap();
+    app.run("view.mix_section", json!({"section": "mic_preamps"})).unwrap();
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let trim = |h: &Harness<'_, SoundApp>| h.state().engine.session().track_by_name("Gtr").unwrap().mixer.trim_db;
+    let press = |h: &mut Harness<'_, SoundApp>, along: &[Pos2]| {
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.event(Event::PointerMoved(along[0]));
+        h.event(button(along[0], true));
+        for at in &along[1..] {
+            h.event(Event::PointerMoved(*at));
+        }
+        h.event(button(along[along.len() - 1], false));
+        h.run_steps(2);
+    };
+    let field = h.get_by_role_and_label(Role::SpinButton, "PREAMP, Input Trim, Gtr (dB)").rect();
+    // A click opens the field, with its text selected.
+    press(&mut h, &[field.center()]);
+    h.event(Event::Text("-6".into()));
+    h.run_steps(2);
+    assert_eq!(trim(&h), -6.0);
+    press(&mut h, &[0.95, 0.75, 0.5, 0.25, 0.05].map(|x: f32| pos2(egui::lerp(field.x_range(), x), field.center().y)));
+    h.event(Event::Text("-9".into()));
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(trim(&h), -9.0, "the text that was selected is replaced");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(trim(&h), 0.0);
 }

@@ -200,7 +200,8 @@ impl SoundApp {
 
     fn open_editor_now(&mut self, at: Slot) {
         let Some(p) = &self.player else { return };
-        if !p.has_editor(at.0, at.1) {
+        // Opening it would let a save replace a stored state the plugin refused: that waits for the user to ask.
+        if !p.has_editor(at.0, at.1) || p.state_refused(at.0, at.1) {
             return;
         }
         let Err(e) = p.open_editor(at.0, at.1) else { return };
@@ -293,9 +294,7 @@ impl SoundApp {
         if focus.holder == Some(at) {
             focus.holder = None;
         }
-        if let Some(p) = &self.player
-            && p.editor_open(at.0, at.1)
-        {
+        if let Some(p) = &self.player {
             p.close_editor(at.0, at.1);
         }
     }

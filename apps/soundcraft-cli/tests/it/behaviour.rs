@@ -307,6 +307,23 @@ fn run_value_flags_take_a_separate_or_inline_value() {
 }
 
 #[test]
+fn bounce_output_is_only_replaced_with_explicit_permission() {
+    let dir = sandbox("bounce-replace");
+    let path = dir.join("Mix.wav");
+    std::fs::write(&path, b"previous mix").unwrap();
+    let mut args = vec!["run", "--demo", "--bounce", "Mix.wav", "--start", "0", "--end", "0.1"];
+    let refused = invoke(&dir, &args);
+    assert_ne!(refused.code, 0, "{}", refused.stdout);
+    assert_eq!(std::fs::read(&path).unwrap(), b"previous mix");
+    args.push("--replace");
+    let replaced = invoke(&dir, &args);
+    assert_eq!(replaced.code, 0, "{}", replaced.stderr);
+    assert!(replaced.stdout.contains(r#""path":"Mix.wav""#), "{}", replaced.stdout);
+    assert_ne!(std::fs::read(&path).unwrap(), b"previous mix");
+    assert_usage_error(&invoke(&dir, &["run", "--replace"]), "the following required arguments were not provided:\n  --bounce <OUT>");
+}
+
+#[test]
 fn a_saved_template_starts_a_new_session_headless() {
     let dir = sandbox("template");
     let saved = invoke(&dir, &["run", "--demo", "--cmd", r#"session.save_template={"path":"band.scraft"}"#]);
@@ -328,6 +345,27 @@ fn a_saved_template_starts_a_new_session_headless() {
     let missing = invoke(&dir, &["run", "--cmd", r#"session.new={"template":"gone.scraft"}"#]);
     assert_eq!(missing.code, 1);
     assert!(missing.stderr.contains("cannot use the template"), "{}", missing.stderr);
+}
+
+/// Opened by a relative path or by its bare name while its audio is away, and saved into another folder, a session still
+/// names the file it had, so it finds it once it is back.
+#[test]
+fn a_session_saved_elsewhere_finds_audio_that_was_missing_then() {
+    let dir = sandbox("save-elsewhere");
+    let import = r#"file.import_audio={"path":"in.wav"}"#;
+    let ok = |folder: &str, args: &[&str]| {
+        let got = invoke(&dir.join(folder), args);
+        assert_eq!(got.code, 0, "{args:?}: {}", got.stderr);
+        got
+    };
+    ok("", &["run", "--cmd", "track.new", "--cmd", import, "--save", "a/s.scraft"]);
+    let (audio, away) = (dir.join("a/Audio Files"), dir.join("away"));
+    for (folder, old, new) in [("", "a/s.scraft", "b/s.scraft"), ("a", "s.scraft", "../c/s.scraft")] {
+        std::fs::rename(&audio, &away).unwrap();
+        assert!(ok(folder, &["run", "--in", old, "--save", new]).stderr.contains("missing"));
+        std::fs::rename(&away, &audio).unwrap();
+        assert_eq!(ok(folder, &["run", "--in", new, "--inspect"]).stderr, "", "{new}");
+    }
 }
 
 #[test]
@@ -374,8 +412,8 @@ fn run_cmd_repeats_and_runs_every_occurrence_in_order() {
 fn negative_times_are_values_but_other_dash_words_are_not() {
     let dir = sandbox("negative-time");
     // The engine counts a position before 0, so the bounce starts a second ahead of the session.
-    for args in [&["--start", "-1"][..], &["--start=-1"]] {
-        let mut full = vec!["run", "--demo", "--end", "0.1", "--bounce", "b.wav"];
+    for (path, args) in [("spaced.wav", &["--start", "-1"][..]), ("inline.wav", &["--start=-1"][..])] {
+        let mut full = vec!["run", "--demo", "--end", "0.1", "--bounce", path];
         full.extend(args);
         let got = invoke(&dir, &full);
         assert_eq!(got.code, 0, "{}", got.stderr);
@@ -520,6 +558,33 @@ fn an_output_that_is_an_input_is_refused_before_any_work() {
     );
 }
 
+/// `--save s` writes `s.scraft`, so that is the file that may not be the session.
+#[test]
+fn a_save_without_its_extension_is_refused_too_when_it_would_replace_the_session() {
+    let dir = sandbox_with_session("out-is-in-short");
+    let session = std::fs::read(dir.join("s.scraft")).unwrap();
+    for (args, out) in [
+        (&["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "s"][..], "s.scraft"),
+        (&["script", "s.txt", "--in", "./s.scraft", "--save", "./s"], "./s.scraft"),
+    ] {
+        assert_usage_error(&invoke(&dir, args), &format!("--save {out} is the --in session"));
+    }
+    assert_eq!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
+}
+
+/// The bounce makes a file `mix`, and then `--save mix` would write that one instead of `mix.scraft`.
+#[test]
+fn a_bounce_and_a_save_with_the_same_name_are_refused_without_an_extension_too() {
+    let dir = sandbox_with_session("one-name-for-both");
+    for (args, name) in [
+        (&["run", "--demo", "--cmd", "track.new", "--bounce", "mix", "--save", "./mix"][..], "./mix"),
+        (&["script", "s.txt", "--bounce", "mix.scraft", "--save", "mix"], "mix.scraft"),
+    ] {
+        assert_usage_error(&invoke(&dir, args), &format!("--bounce and --save both name {name}"));
+    }
+    assert!(!dir.join("mix").exists() && !dir.join("mix.scraft").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn an_output_linked_to_the_input_is_refused() {
@@ -589,8 +654,10 @@ fn in_place_through_a_link_replaces_the_linked_input() {
     assert_eq!(rate_of(&dir, "in.wav"), 44_100);
     let got = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "link.scraft", "--in-place"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
-    // s.scraft holds that track, so the next one is the second.
-    assert_eq!(invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new"]).stdout, "track.new: {\"tracks\":[2]}\n");
+    // s.scraft holds that track, so the next one is the second. The save adds the extension that is left out here.
+    let got = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "link", "--in-place"]);
+    assert_eq!(got.stdout.lines().next(), Some("track.new: {\"tracks\":[2]}"), "{}", got.stderr);
+    assert_eq!(invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new"]).stdout, "track.new: {\"tracks\":[3]}\n");
     for link in ["link.wav", "link.scraft"] {
         assert!(dir.join(link).symlink_metadata().unwrap().file_type().is_symlink(), "{link}");
     }
