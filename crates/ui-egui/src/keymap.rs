@@ -144,6 +144,17 @@ fn not_a_chord(text: &str) -> String {
     format!("`{text}` is not a shortcut: write it like Cmd+Shift+X")
 }
 
+/// The chord `text` names, in the form a change of `id` is kept in on this system. Refused is a string that is no chord,
+/// and one that cannot be pressed here, unless it is the command's own default.
+fn chord_here(id: &str, text: &str, mac: bool) -> Result<String, String> {
+    let (mods, key) = parse(text).ok_or_else(|| not_a_chord(text))?;
+    let chord = chord_text(written(mods, key, mac), key);
+    if crate::shortcuts::shortcut_label(&chord, mac).is_empty() && !default_of(id).is_some_and(|d| same_chord(d, &chord)) {
+        return Err(format!("`{chord}` cannot be pressed here: Ctrl in a shortcut is the Mac's Control key. Write Cmd for the Ctrl key"));
+    }
+    Ok(chord)
+}
+
 /// The id as the registry holds it, for a command that exists.
 fn known(id: &str) -> Option<&'static str> {
     soundcraft_engine::find_command(id).map(|c| c.id).or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.0))
@@ -239,15 +250,22 @@ impl Rebinds {
         Ok(())
     }
 
-    /// Whether every change here is one [`Rebinds::set`] would make: no key for a command that keeps its own, and only
-    /// strings that are chords. A change of a command this build does not know is kept, as in a saved state.
-    pub fn check(&self) -> Result<(), String> {
-        for (id, chords) in self.0.iter().filter(|(id, _)| known(id).is_some()) {
+    /// Writes these changes as `ui.shortcut` keeps them on this system. Refused are the ones it refuses, and keys given to
+    /// two commands, as they would run one of them only. A change of a command this build does not know is kept as it is,
+    /// as in a saved state.
+    pub fn check(&mut self, mac: bool) -> Result<(), String> {
+        for (id, chords) in &mut self.0 {
+            let Some(id) = known(id) else { continue };
             if !takes_keys(id) {
                 return Err(fixed_keys(id));
             }
-            if let Some(chord) = chords.iter().find(|c| parse(c).is_none()) {
-                return Err(not_a_chord(chord));
+            for chord in chords {
+                *chord = chord_here(id, chord, mac)?;
+            }
+        }
+        for (id, chords) in self.0.iter().filter(|(id, _)| known(id).is_some()) {
+            if let Some((chord, other)) = chords.iter().find_map(|c| Some((c, self.taker_of(c, id)?))) {
+                return Err(format!("`{chord}` is given to both `{id}` and `{other}`: a shortcut runs one command"));
             }
         }
         Ok(())
@@ -537,15 +555,11 @@ pub fn command(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde
         Value::String(s) => Some(s.as_str()),
         _ => return Err("`shortcut` must be a chord such as \"Cmd+Shift+X\", or null for none".into()),
     };
-    let mac = on_mac(app);
-    let chord = chord.map(|c| parse(c).map_or_else(|| c.to_owned(), |(mods, key)| chord_text(written(mods, key, mac), key)));
-    let chord = chord.as_deref();
-    if let Some(c) = chord
-        && crate::shortcuts::shortcut_label(c, mac).is_empty()
-        && !default_of(id).is_some_and(|d| same_chord(d, c))
-    {
-        return Err(format!("`{c}` cannot be pressed here: Ctrl in a shortcut is the Mac's Control key. Write Cmd for the Ctrl key"));
+    if !takes_keys(id) {
+        return Err(fixed_keys(id));
     }
+    let chord = chord.map(|c| chord_here(id, c, on_mac(app))).transpose()?;
+    let chord = chord.as_deref();
     let replaced = change(app, |r| {
         let holder = chord.and_then(|c| r.holder_of(c, id));
         r.set(id, chord).map(|()| holder)

@@ -1290,13 +1290,13 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                     }
                 }
                 match serde_json::from_value::<crate::UiState>(cur) {
-                    Ok(ns) => {
+                    Ok(mut ns) => {
                         if let Err(error) = crate::docking::validate(&ns.docking).and_then(|()| crate::docking::validate_mix(&ns.mix_docking)) {
                             return Some(Err(error));
                         }
-                        // As `ui.shortcut` refuses them. Without `shortcuts` in the patch they are the ones there already.
+                        // As `ui.shortcut` takes them. Without `shortcuts` in the patch they are the ones there already.
                         if p.get("shortcuts").is_some()
-                            && let Err(error) = ns.shortcuts.check()
+                            && let Err(error) = ns.shortcuts.check(crate::keymap::on_mac(app))
                         {
                             return Some(Err(error));
                         }

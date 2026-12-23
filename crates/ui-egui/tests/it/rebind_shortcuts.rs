@@ -327,6 +327,22 @@ fn the_ui_state_takes_no_shortcut_that_the_command_refuses() {
     assert_eq!(serde_json::to_value(&app.ui.shortcuts).unwrap(), good);
 }
 
+/// Nor the same keys for two commands: they would run one of them only. Commands that have them by default both keep them.
+#[test]
+fn the_ui_state_gives_no_keys_to_two_commands() {
+    let mut app = demo();
+    for twice in [
+        json!({"session.save": ["F9"], "window.shortcuts": ["Cmd+Alt+K", "F9"]}),
+        json!({"transport.play": ["Space", "Cmd+Alt+K"], "window.shortcuts": ["Space"]}),
+    ] {
+        app.run("ui.set", json!({"shortcuts": twice})).unwrap_err();
+        assert!(app.ui.shortcuts.0.is_empty(), "{twice}");
+    }
+    let shared = json!({"transport.play": ["Space", "Cmd+Alt+K"], "transport.stop": ["Space", "F9"], "a.later_command": ["F9"]});
+    app.run("ui.set", json!({"shortcuts": shared})).unwrap();
+    assert_eq!(serde_json::to_value(&app.ui.shortcuts).unwrap(), shared);
+}
+
 /// Shortcuts set by `ui.set` while the dialog is open are what it goes on with: its OK does not take them back.
 #[test]
 fn ok_keeps_the_shortcuts_the_ui_state_was_set_to_while_the_dialog_was_open() {
@@ -473,6 +489,27 @@ fn a_mac_control_chord_is_refused_where_it_cannot_be_pressed() {
         app.run("ui.shortcut", json!({"command": "track.height_up", "shortcut": null})).unwrap();
         app.run("ui.shortcut", json!({"command": "track.height_up", "shortcut": height})).unwrap();
         assert!(!app.ui.shortcuts.is_changed("track.height_up"), "{os:?}");
+    }
+}
+
+/// `ui.set` goes by the same rules: it refuses that chord there too, and keeps Ctrl with an arrow as the command does, so
+/// that it is found to be the one Track Height has.
+#[test]
+fn the_ui_state_takes_shortcuts_as_this_system_has_them() {
+    for os in SYSTEMS {
+        let mac = os == OperatingSystem::Mac;
+        let mut h = harness(demo());
+        h.ctx.set_os(os);
+        let app = h.state_mut();
+        let set = app.run("ui.set", json!({"shortcuts": {"window.shortcuts": ["Ctrl+K"]}}));
+        assert_eq!(set.is_ok(), mac, "{os:?}: {set:?}");
+        // The default a command has with it can stay beside other keys.
+        app.run("ui.set", json!({"shortcuts": {"window.search": ["Cmd+Ctrl+S", "Cmd+Alt+K"]}})).unwrap();
+
+        app.run("ui.set", json!({"shortcuts": {"window.shortcuts": ["Cmd+Up"]}})).unwrap();
+        assert_eq!(app.ui.shortcuts.shortcut_of("track.height_up").is_some(), mac, "{os:?}");
+        app.run("ui.shortcut", json!({"command": "track.height_up", "reset": true})).unwrap();
+        assert_eq!(app.ui.shortcuts.shortcut_of("window.shortcuts").is_some(), mac, "{os:?}: they are Track Height's again");
     }
 }
 
