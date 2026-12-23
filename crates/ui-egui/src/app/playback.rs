@@ -1875,6 +1875,12 @@ mod tests {
         app.stop_play();
         assert!(app.take_tail.is_some());
         let _ = app.run("session.new", json!({}));
+        // The replaced session's autosave is let go of on the autosave thread: wait for it, as a
+        // later launch would find the folder only after that (a scan during the deletion can see
+        // the folder unlocked, and on Windows keep it from being deleted at all).
+        if let Some(w) = &app.autosaver {
+            let _ = w.flush();
+        }
         let left = soundcraft_engine::autosave::leftovers(&root);
         let _ = std::fs::remove_dir_all(&root);
         assert!(app.take_tail.is_none() && app.take_plan.is_none());
