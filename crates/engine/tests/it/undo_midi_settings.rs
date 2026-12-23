@@ -136,3 +136,48 @@ fn a_track_that_comes_back_has_its_settings_after_a_reset() {
     undo(&mut e);
     assert_eq!(settings(&e, t), (100.0, 5.0));
 }
+
+/// What the MIDI input, beat clock and click windows show.
+fn setup(e: &mut Engine) -> Vec<Value> {
+    [
+        "event.input_quantize",
+        "setup.midi_input_filter",
+        "setup.midi_input_devices",
+        "setup.midi_beat_clock",
+        "setup.midi_studio",
+        "setup.click_countoff",
+    ]
+    .map(|id| run(e, id, json!({})))
+    .to_vec()
+}
+
+#[test]
+fn undo_and_redo_of_another_edit_leave_the_midi_and_click_setup_alone() {
+    let mut e = Engine::default();
+    let t = new_track(&mut e);
+    run(&mut e, "setup.midi_beat_clock", json!({"enabled": true, "destination": "Synth"}));
+    run(&mut e, "setup.midi_input_filter", json!({"mode": "all_except", "kinds": ["sysex"]}));
+    let first = setup(&mut e);
+    run(&mut e, "track.rename", json!({"track": t, "name": "Lead"}));
+    run(&mut e, "event.input_quantize", json!({"enabled": true, "grid": "1/8", "strength": 80, "swing": 20}));
+    run(&mut e, "setup.midi_input_filter", json!({"mode": "only", "kinds": ["notes", "cc"]}));
+    run(&mut e, "setup.midi_input_devices", json!({"enable": ["Keys"]}));
+    run(&mut e, "setup.midi_beat_clock", json!({"enabled": false, "offset": 120, "destination": "Drums"}));
+    run(&mut e, "setup.midi_studio", json!({"devices": ["Keys", "Drums"]}));
+    run(&mut e, "setup.click_countoff", json!({"volume_db": -12.0, "note_value": 8, "only_during_record": true, "countoff_bars": 4}));
+    let set = setup(&mut e);
+    for (id, (a, b)) in first.iter().zip(&set).enumerate() {
+        assert_ne!(a, b, "setting {id} was changed");
+    }
+
+    undo(&mut e);
+    assert_ne!(e.session().tracks[0].name, "Lead");
+    assert_eq!(setup(&mut e), set, "Undo");
+
+    run(&mut e, "event.input_quantize", json!({"enabled": false}));
+    run(&mut e, "setup.click_countoff", json!({"note_value": null}));
+    let set = setup(&mut e);
+    redo(&mut e);
+    assert_eq!(e.session().tracks[0].name, "Lead");
+    assert_eq!(setup(&mut e), set, "Redo");
+}
