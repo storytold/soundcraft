@@ -6,7 +6,7 @@ use soundcraft_ui_egui::{Services, SoundApp, dialogs, menus};
 
 fn harness() -> Harness<'static, SoundApp> {
     let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -64,6 +64,104 @@ fn closing_a_modified_session_asks_first() {
     assert!(!h.state().quit_requested);
     click(&mut h, "Don't Save");
     assert!(h.state().quit_requested);
+}
+
+#[test]
+fn document_command_status_clears_only_when_the_replacement_commits() {
+    let mut h = harness();
+    h.state_mut().run("track.view", json!({"track": "Kick", "view": "nonsense"})).unwrap_err();
+    let old_status = h.state().ui.status.clone();
+    assert!(old_status.contains("unknown view"), "{old_status}");
+    let old_name = h.state().engine.session().name.clone();
+
+    h.state_mut().run("track.rename", json!({"track": "Kick", "name": "Renamed"})).unwrap();
+    assert_eq!(h.state().ui.status, old_status);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().engine.session().track_by_name("Kick").is_some());
+    assert_eq!(h.state().ui.status, old_status);
+    mute_kick(&mut h);
+
+    let params = json!({"name": "Fresh Session"});
+    dialogs::run_or_ask(h.state_mut(), "session.new", params.clone()).unwrap();
+    steps(&mut h);
+    assert_eq!(h.state().dialogs.open_name(), Some("save_changes"));
+    click(&mut h, "Cancel");
+    assert!(h.state().dialogs.open.is_none());
+    assert_eq!(h.state().engine.session().name, old_name);
+    assert_eq!(h.state().ui.status, old_status);
+
+    dialogs::run_or_ask(h.state_mut(), "session.new", params).unwrap();
+    steps(&mut h);
+    click(&mut h, "Don't Save");
+    assert_eq!(h.state().engine.session().name, "Fresh Session");
+    assert!(h.state().ui.status.is_empty());
+
+    h.state_mut().run("session.open", json!({})).unwrap_err();
+    assert_eq!(h.state().engine.session().name, "Fresh Session");
+    assert!(h.state().ui.status.contains("`path` required"), "{}", h.state().ui.status);
+    open_bytes(&mut h);
+    assert_eq!(h.state().ui.status, "Opened Other.scraft");
+}
+
+#[test]
+fn localized_duplicate_track_rename_status_clears_on_committed_new() {
+    let mut h = harness();
+    let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::Spanish;
+    h.state_mut().dialogs.open_rename_track(track, "Kick");
+    steps(&mut h);
+    h.event(egui::Event::Text("Keys".into()));
+    h.step();
+    h.key_press(egui::Key::Enter);
+    steps(&mut h);
+
+    assert!(h.state().dialogs.open.is_none());
+    assert_eq!(h.state().engine.session().track(track).unwrap().name, "Kick");
+    let status = &h.state().ui.status;
+    assert!(status.contains("ya existe una pista llamada `Keys`"), "{status}");
+
+    dialogs::run_or_ask(h.state_mut(), "session.new", json!({"name": "Fresh Session"})).unwrap();
+    steps(&mut h);
+    assert_eq!(h.state().engine.session().name, "Fresh Session");
+    assert!(h.state().ui.status.is_empty());
+}
+
+#[test]
+fn localized_empty_clip_rename_status_clears_on_committed_new() {
+    let mut h = harness();
+    let clip = h.state().engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::Spanish;
+    h.state_mut().dialogs.open_rename_clip(clip, "");
+    steps(&mut h);
+    h.key_press(egui::Key::Enter);
+    steps(&mut h);
+
+    assert!(h.state().dialogs.open.is_none());
+    assert!(!h.state().ui.status.is_empty());
+
+    dialogs::run_or_ask(h.state_mut(), "session.new", json!({"name": "Fresh Session"})).unwrap();
+    steps(&mut h);
+    assert_eq!(h.state().engine.session().name, "Fresh Session");
+    let status = &h.state().ui.status;
+    assert!(status.is_empty(), "{status}");
+}
+
+#[test]
+fn replacement_preserves_a_newer_device_warning_or_explicit_status() {
+    let mut h = harness();
+    h.state_mut().run("track.view", json!({"track": "Kick", "view": "nonsense"})).unwrap_err();
+    // Stand in for watch_output without opening an audio device.
+    let warning = "Audio output: Test Device is unavailable. Use Reconnect audio device.";
+    h.state_mut().ui.status = warning.into();
+    h.state_mut().run("session.new", json!({"template": "demo"})).unwrap();
+    assert_eq!(h.state().ui.status, warning);
+
+    h.state_mut().run("track.view", json!({"track": "Kick", "view": "nonsense"})).unwrap_err();
+    let explicit_status = h.state().ui.status.clone();
+    let state = h.state_mut().run("ui.set", json!({"status": explicit_status})).unwrap();
+    assert_eq!(state["ui"]["status"].as_str(), Some(explicit_status.as_str()));
+    h.state_mut().run("session.new", json!({})).unwrap();
+    assert_eq!(h.state().ui.status, explicit_status);
 }
 
 #[test]
