@@ -355,3 +355,204 @@ fn f4_pressed_before_f1_leaves_the_kind_of_grid_alone() {
     let ed = &app.engine.session().edit;
     assert_eq!((ed.edit_mode, ed.flag(SNAP_TO_GRID), ed.flag(RELATIVE_GRID)), (EditMode::Shuffle, true, false));
 }
+
+fn frame_with_hook(ctx: &egui::Context, app: &mut SoundApp, mut events: Vec<Event>, modifiers: Modifiers) {
+    events.insert(0, Event::ModifiersChanged(modifiers));
+    let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
+    app.raw_input_hook(ctx, &mut raw);
+    app.before_input(ctx, &raw);
+    ctx.run_ui(raw, |ui| {
+        app.logic(ui.ctx());
+        app.ui(ui);
+    })
+    .textures_delta
+    .clear();
+}
+
+#[test]
+fn macos_ctrl_click_on_top_half_of_clip_scrubs_without_opening_context_menu() {
+    let (mut app, ctx, track_id, _) = app("slip", "smart", &[(SEC, 6 * SEC)]);
+    ctx.set_os(egui::os::OperatingSystem::Mac);
+    frame_with_hook(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+
+    let row = app.edit_layout.rows.iter().find(|(i, _)| *i == track_id.0).unwrap().1;
+    let tl = edit_window::rect(app.edit_layout.timeline);
+    let top_y = row[1] + (row[3] - row[1]) * 0.25;
+    let start_x = edit_window::x_of(app.engine.session(), tl, 3 * SEC);
+    let start_pos = pos2(start_x, top_y);
+    let right_pos = pos2(edit_window::x_of(app.engine.session(), tl, 4 * SEC), top_y);
+    let left_pos = pos2(edit_window::x_of(app.engine.session(), tl, 2 * SEC), top_y);
+    let ctrl = Modifiers { ctrl: true, ..Modifiers::NONE };
+
+    // Test both Secondary+ctrl (AppKit synthesized right-click) and Primary+ctrl.
+    for btn in [PointerButton::Secondary, PointerButton::Primary] {
+        frame_with_hook(&ctx, &mut app, vec![Event::PointerMoved(start_pos)], ctrl);
+        frame_with_hook(&ctx, &mut app, vec![Event::PointerButton { pos: start_pos, button: btn, pressed: true, modifiers: ctrl }], ctrl);
+        assert!(
+            matches!(app.gesture, Some(soundcraft_ui_egui::Gesture::Scrub { track, .. }) if track == track_id),
+            "{btn:?}+ctrl on top half of clip should enter Scrub"
+        );
+        assert!(!egui::Popup::is_any_open(&ctx), "{btn:?}+ctrl must not open context menu");
+
+        // Drag forward then backward, even after releasing Control mid-drag.
+        frame_with_hook(&ctx, &mut app, vec![Event::PointerMoved(right_pos)], Modifiers::NONE);
+        let pos_fwd = app.engine.transport.position;
+        assert!(pos_fwd > 3 * SEC, "dragging right while scrubbing should advance playhead: {pos_fwd}");
+
+        frame_with_hook(&ctx, &mut app, vec![Event::PointerMoved(left_pos)], Modifiers::NONE);
+        let pos_rev = app.engine.transport.position;
+        assert!(pos_rev < pos_fwd, "dragging left while scrubbing should move playhead backward: {pos_rev} vs {pos_fwd}");
+
+        frame_with_hook(
+            &ctx,
+            &mut app,
+            vec![Event::PointerButton { pos: left_pos, button: btn, pressed: false, modifiers: Modifiers::NONE }],
+            Modifiers::NONE,
+        );
+        frame_with_hook(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+        assert!(app.gesture.is_none(), "releasing button should end scrub");
+        assert!(!egui::Popup::is_any_open(&ctx), "releasing {btn:?}+ctrl must not open context menu");
+    }
+
+    // Bottom half of clip with Smart Tool + Ctrl should NOT enter scrub.
+    let bot_y = row[1] + (row[3] - row[1]) * 0.75;
+    let bot_pos = pos2(start_x, bot_y);
+    frame_with_hook(&ctx, &mut app, vec![Event::PointerMoved(bot_pos)], ctrl);
+    frame_with_hook(
+        &ctx,
+        &mut app,
+        vec![Event::PointerButton { pos: bot_pos, button: PointerButton::Primary, pressed: true, modifiers: ctrl }],
+        ctrl,
+    );
+    assert!(!matches!(app.gesture, Some(soundcraft_ui_egui::Gesture::Scrub { .. })), "bottom half of clip should not scrub");
+    frame_with_hook(
+        &ctx,
+        &mut app,
+        vec![Event::PointerButton { pos: bot_pos, button: PointerButton::Primary, pressed: false, modifiers: ctrl }],
+        Modifiers::NONE,
+    );
+    frame_with_hook(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+
+    // Genuine right-click (no Control) still opens the clip context menu.
+    frame_with_hook(&ctx, &mut app, vec![Event::PointerMoved(start_pos)], Modifiers::NONE);
+    frame_with_hook(
+        &ctx,
+        &mut app,
+        vec![Event::PointerButton { pos: start_pos, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }],
+        Modifiers::NONE,
+    );
+    frame_with_hook(
+        &ctx,
+        &mut app,
+        vec![Event::PointerButton { pos: start_pos, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }],
+        Modifiers::NONE,
+    );
+    frame_with_hook(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    assert!(egui::Popup::is_any_open(&ctx), "genuine right-click should still open the clip context menu");
+}
+
+#[test]
+fn macos_ctrl_option_click_drag_shuttles_forward_and_backward() {
+    let (mut app, ctx, track_id, _) = app("slip", "smart", &[(SEC, 6 * SEC)]);
+    ctx.set_os(egui::os::OperatingSystem::Mac);
+    frame_with_hook(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+
+    let row = app.edit_layout.rows.iter().find(|(i, _)| *i == track_id.0).unwrap().1;
+    let tl = edit_window::rect(app.edit_layout.timeline);
+    let x_of = |at: i64| edit_window::x_of(app.engine.session(), tl, at);
+    let top_y = row[1] + (row[3] - row[1]) * 0.25;
+    let start_pos = pos2(x_of(3 * SEC), top_y);
+    let ctrl_opt = Modifiers { ctrl: true, alt: true, ..Modifiers::NONE };
+
+    frame_with_hook(&ctx, &mut app, vec![Event::PointerMoved(start_pos)], ctrl_opt);
+    frame_with_hook(
+        &ctx,
+        &mut app,
+        vec![Event::PointerButton { pos: start_pos, button: PointerButton::Secondary, pressed: true, modifiers: ctrl_opt }],
+        ctrl_opt,
+    );
+    assert!(matches!(
+        app.gesture,
+        Some(soundcraft_ui_egui::Gesture::Scrub { track, shuttle_origin_x: Some(_), .. }) if track == track_id
+    ));
+    assert!(!egui::Popup::is_any_open(&ctx));
+
+    let before = app.engine.transport.position;
+    let right = pos2(start_pos.x + 120.0, top_y);
+    frame_with_hook(&ctx, &mut app, vec![Event::PointerMoved(right)], ctrl_opt);
+    frame_with_hook(&ctx, &mut app, Vec::new(), ctrl_opt);
+    let after_fwd = app.engine.transport.position;
+    assert!(after_fwd > before, "shuttling right should advance playhead continuously: {before} -> {after_fwd}");
+
+    let left = pos2(start_pos.x - 120.0, top_y);
+    frame_with_hook(&ctx, &mut app, vec![Event::PointerMoved(left)], ctrl_opt);
+    frame_with_hook(&ctx, &mut app, Vec::new(), ctrl_opt);
+    let after_rev = app.engine.transport.position;
+    assert!(after_rev < after_fwd, "shuttling left should reverse playhead continuously: {after_fwd} -> {after_rev}");
+
+    frame_with_hook(
+        &ctx,
+        &mut app,
+        vec![Event::PointerButton { pos: left, button: PointerButton::Secondary, pressed: false, modifiers: ctrl_opt }],
+        Modifiers::NONE,
+    );
+    frame_with_hook(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    assert!(app.gesture.is_none());
+}
+
+#[test]
+fn macos_ctrl_drag_scrub_survives_synthesized_secondary_release() {
+    let (mut app, ctx, track_id, _) = app("slip", "smart", &[(SEC, 6 * SEC)]);
+    ctx.set_os(egui::os::OperatingSystem::Mac);
+    frame_with_hook(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+
+    let row = app.edit_layout.rows.iter().find(|(i, _)| *i == track_id.0).unwrap().1;
+    let tl = edit_window::rect(app.edit_layout.timeline);
+    let top_y = row[1] + (row[3] - row[1]) * 0.25;
+    let start_pos = pos2(edit_window::x_of(app.engine.session(), tl, 3 * SEC), top_y);
+    let right_pos = pos2(edit_window::x_of(app.engine.session(), tl, 4 * SEC), top_y);
+    let left_pos = pos2(edit_window::x_of(app.engine.session(), tl, 2 * SEC), top_y);
+    let ctrl = Modifiers { ctrl: true, ..Modifiers::NONE };
+
+    // Physical Control + Primary press: craft-ui remaps it to Secondary inside ctx.run_ui.
+    frame_with_hook(&ctx, &mut app, vec![Event::PointerMoved(start_pos)], ctrl);
+    frame_with_hook(
+        &ctx,
+        &mut app,
+        vec![Event::PointerButton { pos: start_pos, button: PointerButton::Primary, pressed: true, modifiers: ctrl }],
+        ctrl,
+    );
+    assert!(matches!(app.gesture, Some(soundcraft_ui_egui::Gesture::Scrub { track, .. }) if track == track_id));
+
+    // Simulate craft-ui's windows::input_hook synthesizing a Secondary release on the first drag
+    // frame (because the OS reports physical Primary down, not Secondary).
+    frame_with_hook(
+        &ctx,
+        &mut app,
+        vec![
+            Event::PointerMoved(right_pos),
+            Event::PointerButton { pos: right_pos, button: PointerButton::Secondary, pressed: false, modifiers: ctrl },
+        ],
+        ctrl,
+    );
+    assert!(matches!(app.gesture, Some(soundcraft_ui_egui::Gesture::Scrub { .. })), "scrub must survive early Secondary release");
+    let pos_fwd = app.engine.transport.position;
+    assert!(pos_fwd > 3 * SEC, "dragging right after early Secondary release must still scrub forward: {pos_fwd}");
+
+    // Continuing to drag left with no egui button down must still scrub backward.
+    frame_with_hook(&ctx, &mut app, vec![Event::PointerMoved(left_pos)], Modifiers::NONE);
+    let pos_rev = app.engine.transport.position;
+    assert!(pos_rev < pos_fwd, "dragging left must still scrub backward: {pos_rev} vs {pos_fwd}");
+    assert!(!egui::Popup::is_any_open(&ctx));
+
+    // Physical Primary release finally ends the scrub.
+    frame_with_hook(
+        &ctx,
+        &mut app,
+        vec![Event::PointerButton { pos: left_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        Modifiers::NONE,
+    );
+    frame_with_hook(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    assert!(app.gesture.is_none(), "physical Primary release must end scrub");
+    assert!(!egui::Popup::is_any_open(&ctx));
+}

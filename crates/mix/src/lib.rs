@@ -87,6 +87,7 @@ mod parts;
 #[cfg(target_os = "linux")]
 mod priority;
 mod routing;
+mod scrub;
 mod send_automation;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
@@ -116,6 +117,7 @@ pub use offline::{
     Alignment, MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range,
     render_track_pre_fader, source_channels,
 };
+pub use scrub::{next_scrub_round, scrub_track_reaches_main, scrub_track_stereo, scrub_track_stereo_checked};
 #[cfg(not(target_arch = "wasm32"))]
 pub use overview::{BuiltOverview, Keep, OverviewStore};
 use pan::{PanSpec, apply_matrix_span, build_matrix};

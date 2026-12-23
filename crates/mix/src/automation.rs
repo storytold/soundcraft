@@ -259,7 +259,7 @@ pub(crate) fn copy_with_gain(levels: &[Level<'_>], clock: Clock, span: std::ops:
     });
 }
 
-fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
+pub(crate) fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
     let base = t.mixer.pan.get(idx).copied().unwrap_or(if idx == 0 { 0.0 } else { 1.0 });
     if t.mixer.automation_mode.reads()
         && let Some(l) = t.lane(&AutoParam::Pan(u8::try_from(idx).unwrap_or(0)))

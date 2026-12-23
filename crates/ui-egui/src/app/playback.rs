@@ -206,6 +206,72 @@ impl SoundApp {
         self.note_pass_at(self.engine.transport.position);
     }
 
+    /// Audition-solo `track` by scrubbing smoothly toward `at` (forward or backward).
+    pub fn scrub(&mut self, track: TrackId, at: Samples) {
+        if self.engine.transport.recording {
+            return;
+        }
+        if self.is_playing() {
+            self.stop_transport();
+        }
+        let at = at.max(0);
+        soundcraft_mix::cue_streams(self.engine.session(), &[at]);
+        self.engine.transport.position = at;
+        if let Some(p) = &self.player {
+            p.scrub(track, at);
+        }
+    }
+
+    /// Begin a new audition-solo shuttle gesture on `track` starting at `at`.
+    pub fn start_shuttle(&mut self, track: TrackId, at: Samples) -> Samples {
+        if self.engine.transport.recording {
+            return self.position();
+        }
+        if self.is_playing() {
+            self.stop_transport();
+        }
+        let at = at.max(0);
+        soundcraft_mix::cue_streams(self.engine.session(), &[at]);
+        self.engine.transport.position = at;
+        if let Some(p) = &self.player {
+            p.shuttle(track, Some(at), 0.0);
+        }
+        at
+    }
+
+    /// Audition-solo `track` by shuttling continuously at `speed` (`-4.0..=4.0`, 0 pauses).
+    /// Returns the live playback position so the UI playhead follows the shuttled audio.
+    pub fn shuttle(&mut self, track: TrackId, at: Samples, speed: f32, dt: f32) -> Samples {
+        if self.engine.transport.recording {
+            return self.position();
+        }
+        if self.is_playing() {
+            self.stop_transport();
+        }
+        let at = at.max(0);
+        if let Some(p) = &self.player {
+            p.shuttle(track, None, speed);
+            let pos = p.position().max(0);
+            soundcraft_mix::cue_streams(self.engine.session(), &[pos]);
+            self.engine.transport.position = pos;
+            pos
+        } else {
+            let sr = self.engine.session().sample_rate.as_f64();
+            let dt = if dt.is_finite() { f64::from(dt.clamp(0.0, 0.25)) } else { 0.0 };
+            let step = (f64::from(speed) * sr * dt).round() as i64;
+            let pos = at.saturating_add(step).clamp(0, soundcraft_time::MAX_POSITION);
+            self.engine.transport.position = pos;
+            pos
+        }
+    }
+
+    /// Fade out and end an active scrub or shuttle gesture.
+    pub fn end_scrub(&mut self) {
+        if let Some(p) = &self.player {
+            p.scrub_end();
+        }
+    }
+
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         // Before anything of a start: a refused one leaves the session's pass state alone.
         if self.player.as_ref().is_some_and(soundcraft_playback::Player::lost) {
@@ -221,6 +287,10 @@ impl SoundApp {
         if self.engine.transport.playing {
             self.note_pass_leaving();
             self.leave_pass(self.engine.transport.position);
+        }
+        if matches!(self.gesture, Some(Gesture::Scrub { .. })) {
+            self.gesture = None;
+            self.scrub_press_cancelled = true;
         }
         // Play Edit or Half-Speed Playback while recording start the pass again from elsewhere,
         // like a jump. A new record pass starts afresh (`plan_recording`).
@@ -279,6 +349,14 @@ impl SoundApp {
     }
 
     pub(crate) fn stop_play(&mut self) {
+        if matches!(self.gesture, Some(Gesture::Scrub { .. })) {
+            self.gesture = None;
+            self.scrub_press_cancelled = true;
+        }
+        self.stop_transport();
+    }
+
+    pub(crate) fn stop_transport(&mut self) {
         let speed = self.pass_speed();
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
@@ -2057,6 +2135,7 @@ impl SoundApp {
                     self.take_tail = None;
                     if let Some(p) = &self.player {
                         p.stop();
+                        p.scrub_end();
                         p.set_recording(false);
                         p.set_speed(1.0);
                         p.locate(self.engine.transport.position);
