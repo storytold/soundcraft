@@ -189,7 +189,17 @@ impl SoundApp {
     }
 
     /// Run a command; errors go to the status line. Returns the result.
-    pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
+    pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.run_following(id, params, true)
+    }
+
+    /// Run one of the MIDI Editor's own note edits. The editor knows what its edit did to the
+    /// notes and moves its selection itself, so [`Self::run`]'s general follow-up is left out.
+    pub(crate) fn run_note_edit(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.run_following(id, params, false)
+    }
+
+    fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
@@ -225,13 +235,13 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
-        // The piano roll selects notes by index: undo, redo, a fret write and a step edit (from
-        // their view or an agent) can move them.
-        let notes_move = matches!(id, "edit.undo" | "edit.redo" | "midi.fret_write" | "midi.step_set");
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
-        let before_history = (notes_move && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
+        // The MIDI Editor's selection and gestures name notes by index. Whatever the command is
+        // and wherever it came from (a menu, a shortcut, another client), the editor has to
+        // follow the notes if the command changes them (#2836).
+        let notes_before = follow_notes.then(|| midi_editor::notes_in_use(self)).flatten();
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
@@ -275,10 +285,8 @@ impl SoundApp {
                     self.midi.drag = None;
                     self.midi.band = None;
                 }
-                if let Some(before) = before_history
-                    && (v["undone"] == true || v["redone"] == true || matches!(id, "midi.fret_write" | "midi.step_set"))
-                {
-                    midi_editor::reconcile_note_history(self, &before);
+                if let Some((clip, before)) = notes_before {
+                    midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                 }
                 self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {

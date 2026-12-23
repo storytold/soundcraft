@@ -408,14 +408,13 @@ fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &m
         return;
     }
     let p = json!({"clip": l.clip, "indices": [index], "values": [v]});
+    let in_use = super::midi_editor::notes_in_use(app);
     match app.engine.execute_merged("midi.notes_velocity", &p, VELOCITY_GESTURE) {
         Ok(reply) => {
             // The piano roll selects notes by index, and notes at the same place are sorted by velocity: the reply
             // says where each went, so the selection holds even while two of them are equal.
-            if app.midi.clip == Some(ClipId(l.clip)) {
-                app.midi.follow_moves(&reply);
-            } else {
-                super::midi_editor::reconcile_note_history(app, &before);
+            if let Some((clip, notes)) = in_use {
+                super::midi_editor::follow_notes(app, clip, notes.as_deref(), &reply);
             }
             // The reply says where the written note went; without it the note is no longer known.
             match reply["indices"][0].as_u64().and_then(|i| usize::try_from(i).ok()) {
