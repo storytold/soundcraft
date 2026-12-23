@@ -976,3 +976,61 @@ fn long_converted_bounce_can_start_without_allocating_the_whole_mix() {
     drop(bounce);
     assert_eq!(folder.path().read_dir().unwrap().count(), 0);
 }
+
+/// Muting a track keeps its pre-fader sends playing, so its reverb is in the mix. It gets a stem with just that; a
+/// muted track that the mix plays nothing of gets none.
+#[test]
+fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
+    let mut e = soundcraft_engine::Engine::default();
+    let sr = e.session().sample_rate.hz();
+    let frames = sr as usize / 4;
+    let tone = |hz: f32| {
+        let samples: Vec<f32> = (0..frames).map(|i| 0.4 * (std::f32::consts::TAU * hz * i as f32 / sr as f32).sin()).collect();
+        craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] }
+    };
+    let s = e.session_mut();
+    let verb = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
+    let nowhere = s.add_bus("Nowhere", soundcraft_model::ChannelFormat::Stereo);
+    let ret = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(ret).unwrap().mixer.input = soundcraft_model::Route::Bus(verb);
+    // Name, whether it is muted, and its send: the bus, pre-fader, the send's own mute, and its level.
+    let tracks = [
+        ("Drums", false, None),
+        ("Vocal", true, Some((verb, true, false, -6.0))),
+        ("Post", true, Some((verb, false, false, -6.0))),
+        ("Off", true, Some((verb, true, true, -6.0))),
+        ("Down", true, Some((verb, true, false, -144.0))),
+        ("Unheard", true, Some((nowhere, true, false, -6.0))),
+        ("Plain", true, None),
+    ];
+    for (i, (name, mute, send)) in tracks.into_iter().enumerate() {
+        let source = soundcraft_engine::io::add_source(s, name, tone(220.0 * (i + 1) as f32), None, FileFormat::Wav);
+        let id = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, frames as i64);
+        soundcraft_engine::edit::place_clip(s, id, clip);
+        let mixer = &mut s.track_mut(id).unwrap().mixer;
+        mixer.mute = mute;
+        mixer.sends[0] = send.map(|(bus, pre_fader, mute, level_db)| {
+            let mut send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(bus));
+            send.level_db = level_db;
+            send.pre_fader = pre_fader;
+            send.mute = mute;
+            send
+        });
+    }
+    let dir = scratch("bounce-stems-muted");
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    let range = Range::new(0, frames as i64);
+    let files = bounce_stems(&e, &dir.to_string_lossy(), range, &opts).unwrap();
+    let names: Vec<&str> = files.iter().filter_map(|f| f.rsplit(" - ").next()).collect();
+    assert_eq!(names, ["Drums.wav", "Vocal.wav"]);
+
+    let read = |path: &str| craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.channels.swap_remove(0);
+    let mix = dir.join("Mix.wav").to_string_lossy().into_owned();
+    Bounce::new(e.session_arc(), std::path::Path::new(&mix), range, &opts, None, false, false).unwrap().run().unwrap();
+    let (drums, vocal) = (read(&files[0]), read(&files[1]));
+    assert!(vocal.iter().any(|v| v.abs() > 0.01), "the muted track's send is in its stem");
+    let off = read(&mix).iter().zip(drums.iter().zip(&vocal)).map(|(m, (d, v))| (m - d - v).abs()).fold(0.0, f32::max);
+    assert!(off < 1e-4, "the stems add up to the mix, off by {off}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
