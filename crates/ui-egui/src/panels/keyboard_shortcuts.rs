@@ -88,10 +88,10 @@ fn options(mac: bool) -> Options {
         // One press runs one command, so keys are taken from the command that has them or left there.
         o.allow_keep = false;
         o.summary = false;
-        o.visible = Some(|c| !c.paths.is_empty() || !c.defaults.is_empty());
+        o.visible = Some(keymap::listed);
         o.fixed = fixed(mac);
-        o.accept = Some(Box::new(move |_, binding| accept(binding, mac)));
-        o.after_edit = Some(Box::new(take_back));
+        o.accept = Some(Box::new(move |command, binding| accept(&command.command.id, binding, mac)));
+        o.after_edit = Some(Box::new(after_edit));
         o.instructions = Some(text("Choose a command's shortcut and press the new keys. Esc leaves it as it is.").to_owned());
     })
 }
@@ -100,18 +100,40 @@ fn options(mac: bool) -> Options {
 fn fixed(mac: bool) -> Vec<FixedRow> {
     keymap::commands()
         .filter(|(id, ..)| !keymap::takes_keys(id))
-        .filter_map(|(_, label, menu, default)| {
-            let keys = shortcuts::display_shortcut(default?, mac);
+        .filter_map(|(id, label, menu, _)| {
+            let keys = keymap::shown(id, mac);
             let group = menu.split(" > ").next().map(text).unwrap_or_default();
             (!keys.is_empty()).then(|| FixedRow::new(group, text(label), keys))
         })
         .collect()
 }
 
-/// Refuses keys that SoundCraft could not tell a press of.
-fn accept(binding: &Binding, mac: bool) -> Result<(), String> {
+/// Refuses keys that SoundCraft could not tell a press of, and any for a command that keeps its own.
+fn accept(id: &str, binding: &Binding, mac: bool) -> Result<(), String> {
+    if !keymap::takes_keys(id) {
+        return Err(keymap::fixed_keys(id));
+    }
     let chord = keymap::registry_chord(&binding.trigger.chord, mac);
     if shortcuts::parse(&chord).is_some() { Ok(()) } else { Err(crate::localized_format!("{keys} cannot be a shortcut here.", keys = chord)) }
+}
+
+/// What an edit of one command's keys does to the others.
+fn after_edit(keymap: &mut Keymap, command: &CommandRef, before: &Keymap) {
+    take_back(keymap, command, before);
+    keep_fixed(keymap);
+}
+
+/// The commands that keep their keys have each of them that no other command was given, whatever the edit did.
+fn keep_fixed(keymap: &mut Keymap) {
+    let fixed: Vec<CommandRef> = keymap.catalog().iter().map(|c| &c.command).filter(|c| !keymap::takes_keys(&c.id)).cloned().collect();
+    for command in fixed {
+        keymap.reset(&command);
+        for binding in keymap.default_bindings(&command) {
+            if keymap.holders(&binding.trigger.chord).iter().any(|holder| *holder != command) {
+                keymap.remove(&command, &binding);
+            }
+        }
+    }
 }
 
 /// A command that is given its default keys back takes them from the one they were given to.

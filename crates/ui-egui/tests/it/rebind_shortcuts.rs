@@ -655,6 +655,55 @@ fn a_command_that_needs_a_value_is_refused() {
     }
 }
 
+/// Some commands have several keys by default, one for each choice. One of those can be given to another command, which
+/// is said, and comes back when that command lets it go or the one that had it is reset.
+#[test]
+fn a_key_of_a_command_with_several_is_taken_from_it_and_comes_back() {
+    for (id, key, left) in [
+        ("edit.tool", "F8", "F5, F6, F7, F9, Cmd+6, Cmd+7"),
+        ("edit.mode", "`", "F1, F2, F3, F4, Alt+1, Alt+2, Alt+3, Alt+4"),
+        ("clip.rating", "Cmd+Alt+0", "Cmd+Alt+1, Cmd+Alt+2, Cmd+Alt+3, Cmd+Alt+4, Cmd+Alt+5"),
+    ] {
+        let mut app = demo();
+        let mut run = |p: serde_json::Value| app.run("ui.shortcut", p).unwrap();
+        let default = run(json!({"command": id}))["shortcut"].clone();
+        for back in [json!({"command": "window.shortcuts", "shortcut": null}), json!({"command": id, "reset": true})] {
+            let taken = run(json!({"command": "window.shortcuts", "shortcut": key}));
+            assert_eq!(taken["replaced"], id, "{key}");
+            assert_eq!(run(json!({"command": id}))["shortcut"], left, "{id} without {key}");
+            let replaced = run(back.clone())["replaced"].clone();
+            assert_eq!(replaced, if back["reset"] == true { json!("window.shortcuts") } else { json!(null) }, "{back}");
+            assert_eq!(run(json!({"command": id}))["shortcut"], default, "{id} after {back}");
+            assert_eq!(run(json!({"command": "window.shortcuts"}))["shortcut"], json!(null), "after {back}");
+        }
+    }
+}
+
+/// The dialog asks before it takes such a key as well, each time.
+#[test]
+fn the_dialog_asks_before_it_takes_a_key_from_a_command_with_several() {
+    let mut h = dialog(demo(), "window.shortcuts");
+    for time in ["first", "second"] {
+        edit(&mut h, "window.shortcuts");
+        press(&mut h, Modifiers::NONE, Key::F8);
+        assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default(), "the {time} time: nothing changed yet");
+        click(&mut h, "Take It");
+        assert_eq!(serde_json::to_value(&h.state().ui.shortcuts).unwrap(), json!({"window.shortcuts": ["F8"]}), "the {time} time");
+        if time == "first" {
+            click(&mut h, &format!("Restore the default for {}", keymap::label_of("window.shortcuts")));
+        }
+    }
+    // Opened again with the change, the dialog finds the key where it is now.
+    click(&mut h, "OK");
+    press(&mut h, Modifiers::NONE, Key::F8);
+    assert!(h.state().ui.show_shortcuts, "F8 opens the window it was given to");
+    search(&mut h, "session.save");
+    edit(&mut h, "session.save");
+    press(&mut h, Modifiers::NONE, Key::F8);
+    click(&mut h, "Take It");
+    assert_eq!(serde_json::to_value(&h.state().ui.shortcuts).unwrap(), json!({"session.save": ["F8"]}));
+}
+
 /// Play, Stop and Play/Stop have Space by default. One of them given other keys, as well as Space or instead of it,
 /// leaves Space playing and stopping for the others.
 #[test]
@@ -711,6 +760,22 @@ fn tooltips_name_the_keys_a_command_has_now() {
     h.ctx.set_os(OperatingSystem::Windows);
     h.run_steps(3);
     assert!(has(&h, "New Tracks… (Ctrl+G)"), "with the keys as this system calls them");
+}
+
+#[test]
+fn the_tooltip_of_a_tool_does_not_name_a_key_that_was_given_away() {
+    let mut h = harness(demo());
+    h.ctx.set_os(OperatingSystem::Mac);
+    h.run_steps(3);
+    let has = |h: &Harness<'_, SoundApp>, name: &str| h.query_by_label(name).is_some();
+    assert!(has(&h, "Grabber (F8)") && has(&h, "Waveform zoom in (Cmd+Alt+])"));
+    for (command, key) in [("window.shortcuts", "F8"), ("window.about", "Cmd+Alt+]")] {
+        h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": key})).unwrap();
+    }
+    h.run_steps(3);
+    for name in ["Grabber", "Selector (F7)", "Smart Tool", "Waveform zoom in"] {
+        assert!(has(&h, name), "{name}");
+    }
 }
 
 /// Cmd+C copies selected text of the window as well as clips. Given to another command, the keys that copy run that

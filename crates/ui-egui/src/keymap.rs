@@ -8,6 +8,10 @@
 //! them, not what `shortcuts` does with them by itself (it answers Cmd+= itself, for one). So are
 //! the second keys `shortcuts` gives some commands, such as F12 for Record.
 //!
+//! A command with a key for each of its choices (F5-F9 for the Edit tools) cannot be given others, but one of its keys
+//! can be given to another command like any other. No change is kept for the command that lost it: it has the key again
+//! as soon as no other command does.
+//!
 //! The changes live in the saved UI state ([`crate::UiState::shortcuts`]), so `ui.set` and
 //! `ui.inspect` reach them. Drawing code that has only a command id asks [`shortcut_of`], which
 //! reads the copy [`sync`] keeps for this thread.
@@ -64,6 +68,24 @@ fn window_menu(id: &str) -> String {
 /// The shortcut a command has before any change.
 pub fn default_of(id: &str) -> Option<&'static str> {
     soundcraft_engine::find_command(id).map_or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
+}
+
+/// The defaults that stand for several keys, which [`parse`] cannot read, and those keys. "Period + n + Period" is not
+/// here: it is typed, one key after the other.
+const FAMILIES: [(&str, &[&str]); 8] = [
+    ("F1-F4, Alt+1-4, `", &["F1", "F2", "F3", "F4", "Alt+1", "Alt+2", "Alt+3", "Alt+4", "`"]),
+    ("F5-F9, F6+F7, F7+F8, Cmd+6-7", &["F5", "F6", "F7", "F8", "F9", "Cmd+6", "Cmd+7"]),
+    ("Cmd+Alt+0-5", &["Cmd+Alt+0", "Cmd+Alt+1", "Cmd+Alt+2", "Cmd+Alt+3", "Cmd+Alt+4", "Cmd+Alt+5"]),
+    ("Cmd+Ctrl+1-5", &["Cmd+Ctrl+1", "Cmd+Ctrl+2", "Cmd+Ctrl+3", "Cmd+Ctrl+4", "Cmd+Ctrl+5"]),
+    ("Cmd+Alt+[ / ]", &["Cmd+Alt+[", "Cmd+Alt+]"]),
+    ("Shift+=/-", &["Shift+=", "Shift+Plus", "Shift+Minus"]),
+    ("Alt+Shift+=/-", &["Alt+Shift+=", "Alt+Shift+Plus", "Alt+Shift+Minus"]),
+    ("Plus/Minus", &["Plus", "=", "Minus"]),
+];
+
+/// The keys of a default shortcut: itself, or each of a family's ([`FAMILIES`]).
+fn keys_in(default: &'static str) -> Vec<&'static str> {
+    FAMILIES.iter().find(|(family, _)| *family == default).map_or_else(|| vec![default], |(_, keys)| keys.to_vec())
 }
 
 /// Whether one shortcut can run `id`. It cannot run a command that needs a choice: one whose default keys are a
@@ -134,12 +156,22 @@ pub fn same_chord(a: &str, b: &str) -> bool {
 
 impl Rebinds {
     /// The first shortcut `id` has now: its changed one, or its default unless another command
-    /// was given those keys.
+    /// was given those keys. Of a default with several keys, the ones it has left.
     pub fn shortcut_of(&self, id: &str) -> Option<String> {
         if let Some(chords) = self.0.get(id) {
             return chords.first().cloned();
         }
-        default_of(id).filter(|d| self.taker_of(d, id).is_none()).map(str::to_owned)
+        let default = default_of(id)?;
+        let Some(left) = self.keys_left(id, default) else { return Some(default.to_owned()) };
+        (!left.is_empty()).then(|| left.join(", "))
+    }
+
+    /// The keys of its default that `id` has left once another command was given one of them. `None` while it has all.
+    fn keys_left(&self, id: &str, default: &'static str) -> Option<Vec<&'static str>> {
+        let mut keys = keys_in(default);
+        let all = keys.len();
+        keys.retain(|k| self.taker_of(k, id).is_none());
+        (keys.len() < all).then_some(keys)
     }
 
     /// The chords given to a command by a change, with the command. Its own default, kept beside another chord, was not
@@ -166,12 +198,13 @@ impl Rebinds {
     }
 
     /// The command, other than `but`, that `chord` runs now: one that was given it, else the one
-    /// whose default it is and that still has it.
+    /// whose default it is, or is one key of, and that still has it.
     pub fn holder_of(&self, chord: &str, but: &str) -> Option<&'static str> {
         if let Some(id) = self.taker_of(chord, but) {
             return Some(id);
         }
-        commands().find(|(id, _, _, default)| *id != but && self.has_default(id) && default.is_some_and(|d| same_chord(d, chord))).map(|c| c.0)
+        let default_is = |default: Option<&'static str>| default.is_some_and(|d| keys_in(d).iter().any(|k| same_chord(k, chord)));
+        commands().find(|(id, _, _, default)| *id != but && default_is(*default) && self.has_default(id)).map(|c| c.0)
     }
 
     /// Give `id` the shortcut `chord`, or none. The command that had those keys, by a change or by default, has none
@@ -233,9 +266,11 @@ impl Rebinds {
             return None;
         };
         self.0.remove(id);
-        let default = default_of(id)?;
-        let holder = self.taker_of(default, id);
-        self.take(default, id);
+        let keys = keys_in(default_of(id)?);
+        let holder = keys.iter().find_map(|k| self.taker_of(k, id));
+        for key in keys {
+            self.take(key, id);
+        }
         holder
     }
 
@@ -245,16 +280,18 @@ impl Rebinds {
     }
 
     /// The changes as the shared keymap's overrides. A command whose default keys another one was
-    /// given has none there, as it has none here.
+    /// given does not have them there, as it does not here.
     fn overrides(&self, mac: bool) -> Overrides {
         let mut overrides = Overrides::new();
         for (id, _, _, default) in commands() {
-            let chords = match self.0.get(id) {
-                Some(chords) => chords.as_slice(),
-                None if default.is_some_and(|d| self.taker_of(d, id).is_some()) => &[],
-                None => continue,
+            let chords: Vec<&str> = match self.0.get(id) {
+                Some(chords) => chords.iter().map(String::as_str).collect(),
+                None => match default.and_then(|d| self.keys_left(id, d)) {
+                    Some(left) => left,
+                    None => continue,
+                },
             };
-            overrides.insert(id, chords.iter().filter_map(|c| shared_binding(c, mac)).map(|b| b.to_string()).collect());
+            overrides.insert(id, chords.into_iter().filter_map(|c| shared_binding(c, mac)).map(|b| b.to_string()).collect());
         }
         overrides
     }
@@ -267,10 +304,11 @@ impl Rebinds {
 
     /// Take over what was changed in `keymap`, which [`Rebinds::shared`] made. A command with no shortcut there has none
     /// here either, until it is given some or reset: one that was cleared, and one whose default keys another was given.
+    /// A command that keeps its keys is only there for them to be found, and has no change here.
     pub fn follow(&mut self, keymap: &Keymap) {
         let mac = keymap.platform().is_mac();
         let (was, now) = (self.overrides(mac), keymap.overrides());
-        for id in keymap.catalog().iter().map(|c| c.command.id.as_ref()) {
+        for id in keymap.catalog().iter().map(|c| c.command.id.as_ref()).filter(|id| takes_keys(id)) {
             let Some(chords) = now.get(id) else {
                 if was.get(id).is_some() {
                     self.0.remove(id);
@@ -308,9 +346,26 @@ pub fn tip(text: &'static str, id: &str, mac: bool) -> std::borrow::Cow<'static,
     if shortcut_of(id).as_deref() == default_of(id) {
         return text.into();
     }
-    let name = text.rfind(['(', '（']).and_then(|at| text.get(..at)).unwrap_or(text).trim_end();
+    let name = without_keys(text);
     let keys = shown(id, mac);
     if keys.is_empty() { name.into() } else { format!("{name} ({keys})").into() }
+}
+
+/// The tooltip of a button that does what `keys` do, of a command with several. They are in brackets at the end of
+/// `text`, and the brackets go once one of them was given to another command.
+pub fn tip_of_keys(text: &'static str, keys: &[&str]) -> &'static str {
+    let text = crate::localization::text(text);
+    if keys.iter().any(|k| given_away(k)) { without_keys(text) } else { text }
+}
+
+/// A tooltip without the keys in brackets at its end.
+fn without_keys(text: &str) -> &str {
+    text.rfind(['(', '（']).and_then(|at| text.get(..at)).unwrap_or(text).trim_end()
+}
+
+/// Whether `key`, one of a command with several, was given to another command.
+pub fn given_away(key: &str) -> bool {
+    current().taker_of(key, "").is_some()
 }
 
 /// The shortcut `id` has now as it is shown, empty when it has none that this system can press.
@@ -389,12 +444,19 @@ pub(crate) fn registry_chord(chord: &Chord, mac: bool) -> String {
     chord_text(written(Modifiers { alt: m.alt, ctrl: m.ctrl, shift: m.shift, mac_cmd: false, command: m.cmd }, key, mac), key)
 }
 
+/// Whether the shared dialog lists a command of the [`catalog`] for its keys to be changed: one that is in a menu or
+/// has keys by default.
+pub(crate) fn listed(command: &CommandDef) -> bool {
+    (!command.paths.is_empty() || !command.defaults.is_empty()) && takes_keys(&command.command.id)
+}
+
 /// The commands that can be given a shortcut, for the shared dialog: named and filed in the
-/// interface language, found by their English name too.
+/// interface language, found by their English name too. Those that keep their keys are there as well, not [`listed`],
+/// so that the dialog knows whose a key is.
 fn catalog(mac: bool) -> Vec<CommandDef> {
     let mut seen = std::collections::HashSet::new();
     commands()
-        .filter(|(id, ..)| takes_keys(id) && seen.insert(*id))
+        .filter(|(id, _, _, default)| (default.is_some() || takes_keys(id)) && seen.insert(*id))
         .map(|(id, label, menu, default)| {
             let name = text(label);
             let mut def = CommandDef::new(id, name, Scope::app());
@@ -404,10 +466,8 @@ fn catalog(mac: bool) -> Vec<CommandDef> {
             if name != label {
                 def = def.with_alias(label);
             }
-            match default.and_then(|s| shared_binding(s, mac)) {
-                Some(binding) => def.with_default(binding),
-                None => def,
-            }
+            let keys = default.map(keys_in).unwrap_or_default();
+            keys.into_iter().filter_map(|k| shared_binding(k, mac)).fold(def, CommandDef::with_default)
         })
         .collect()
 }
@@ -693,8 +753,19 @@ mod tests {
     #[test]
     fn a_command_that_needs_a_choice_is_not_offered_keys() {
         let shared = Rebinds::default().shared(true);
-        assert!(shared.bindable(&"edit.tool".into()).is_none());
-        assert!(shared.bindable(&"session.save".into()).is_some());
+        let offered = |id: &str| shared.bindable(&id.into()).is_some_and(listed);
+        assert!(!offered("edit.tool") && !offered("view.ruler"));
+        assert!(offered("session.save"));
+    }
+
+    /// A default that no key can be read from would be given away with nothing said.
+    #[test]
+    fn every_default_names_its_keys() {
+        for (id, _, _, default) in commands().filter(|c| c.0 != "markers.recall") {
+            for key in default.map(keys_in).unwrap_or_default() {
+                assert!(parse(key).is_some(), "{id}: {key}");
+            }
+        }
     }
 
     #[test]

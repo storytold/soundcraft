@@ -1,6 +1,6 @@
 //! The Edit window toolbar.
 
-use crate::keymap::tip;
+use crate::keymap::{given_away, tip, tip_of_keys};
 use crate::theme::{Tokens, bold, mono, regular};
 use crate::widgets::{icon_button, key, key_fill};
 use crate::{SoundApp, icons};
@@ -90,10 +90,10 @@ fn edit_modes(app: &mut SoundApp, ui: &mut Ui) {
     let state = ModeCellState { cur: ed.edit_mode, snap: ed.flag(SNAP_TO_GRID), locked: ed.flag(SHUFFLE_LOCK) };
     let cmd = crate::shortcuts::shortcut_label("Cmd", ui.ctx().os() == egui::os::OperatingSystem::Mac);
     let modes = [
-        (EditMode::Shuffle, 0, 0, "SHUFFLE", "F1"),
-        (EditMode::Spot, 1, 0, "SPOT", "F3"),
-        (EditMode::Slip, 0, 1, "SLIP", "F2"),
-        (EditMode::Grid, 1, 1, "GRID", "F4"),
+        (EditMode::Shuffle, 0, 0, "SHUFFLE", ["F1", "Alt+1"]),
+        (EditMode::Spot, 1, 0, "SPOT", ["F3", "Alt+3"]),
+        (EditMode::Slip, 0, 1, "SLIP", ["F2", "Alt+2"]),
+        (EditMode::Grid, 1, 1, "GRID", ["F4", "Alt+4"]),
     ];
     let widest = modes
         .iter()
@@ -105,7 +105,7 @@ fn edit_modes(app: &mut SoundApp, ui: &mut Ui) {
         let inner = r.shrink(6.0);
         let cw = inner.width() / 2.0;
         let ch = inner.height() / 2.0;
-        for (m, cx, cy, label, fkey) in modes {
+        for (m, cx, cy, label, keys) in modes {
             let cell = Rect::from_min_size(pos2(inner.min.x + cw * cx as f32, inner.min.y + ch * cy as f32), vec2(cw, ch)).shrink(1.0);
             let resp = ui.interact(cell, ui.scope_id().with(("mode", label)), Sense::click());
             draw_mode_cell(ui.painter(), cell, &resp, &t, m, &state, label);
@@ -114,7 +114,9 @@ fn edit_modes(app: &mut SoundApp, ui: &mut Ui) {
             if resp.clicked() {
                 mode_click(app, m, ui.input(|i| i.modifiers));
             }
-            resp.on_hover_text(edit_mode_tooltip(m, state.locked, &cmd, fkey));
+            // The first of its keys that was not given to another command, or a dash.
+            let key = keys.into_iter().find(|k| !given_away(k)).unwrap_or("–");
+            resp.on_hover_text(edit_mode_tooltip(m, state.locked, &cmd, key));
         }
     });
 }
@@ -148,7 +150,7 @@ fn zoom_group(app: &mut SoundApp, ui: &mut Ui) {
                 if icon_button(ui, vec2(28.0, 22.0), "minus", false, &tip("Zoom out (Cmd+[)", "view.zoom_out", mac)).clicked() {
                     let _ = app.run("view.zoom_out", json!({}));
                 }
-                if icon_button(ui, vec2(30.0, 22.0), "wave", false, &tip("Waveform zoom in (Cmd+Alt+])", "view.waveform_zoom", mac)).clicked() {
+                if icon_button(ui, vec2(30.0, 22.0), "wave", false, tip_of_keys("Waveform zoom in (Cmd+Alt+])", &["Cmd+Alt+]"])).clicked() {
                     let _ = app.run("view.waveform_zoom", json!({"factor": 2.0}));
                 }
                 if icon_button(ui, vec2(28.0, 22.0), "plus", false, &tip("Zoom in (Cmd+])", "view.zoom_in", mac)).clicked() {
@@ -219,7 +221,7 @@ fn tools(app: &mut SoundApp, ui: &mut Ui) {
             let bracket = Rect::from_min_max(pos2(bx0 - 2.0, r.min.y + 1.0), pos2(bx1 + 2.0, r.min.y + 5.0));
             let resp = ui.interact(bracket.expand2(vec2(0.0, 2.0)), ui.scope_id().with("smart"), Sense::click());
             ui.painter().rect_filled(bracket, 1.0, if cur == Tool::Smart { t.accent } else { t.tool_bracket_off });
-            if resp.on_hover_text(crate::localization::text("Smart Tool (F6+F7 / F7+F8)")).clicked() {
+            if resp.on_hover_text(tip_of_keys("Smart Tool (F6+F7 / F7+F8)", &["F6", "F7", "F8"])).clicked() {
                 let _ = app.run("edit.tool", json!({"tool": "smart"}));
             }
             ui.horizontal(|ui| {

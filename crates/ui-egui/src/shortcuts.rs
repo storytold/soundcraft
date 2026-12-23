@@ -761,12 +761,13 @@ fn tool_key(app: &SoundApp, pressed: Key) -> &'static str {
 }
 
 /// The key shown after an Edit tool's name: its function key, or Cmd+6 for Pencil, which has none (F10 is the
-/// menu bar's, #2164).
+/// menu bar's, #2164). None once that key was given to another command.
 pub fn tool_shortcut(tool: soundcraft_model::Tool) -> Option<&'static str> {
-    match tool {
+    let key = match tool {
         soundcraft_model::Tool::Pencil => Some("Cmd+6"),
         _ => tool.fkey(),
-    }
+    };
+    key.filter(|key| !crate::keymap::given_away(key))
 }
 
 /// What choosing Grid picks: in Grid the other Grid mode, from another mode the one used last.
@@ -926,6 +927,10 @@ fn digit(key: Key) -> u8 {
 /// Shortcut text for display. The registry stores macOS-style strings ("Cmd+N"); off macOS the Cmd
 /// modifier is the Ctrl key. Mac-only Control chords ("Cmd+Ctrl+S") have no key there, so they show nothing.
 pub fn shortcut_label(s: &str, mac: bool) -> String {
+    if s.contains(", ") {
+        // The keys of a command with several, each as it is by itself.
+        return s.split(", ").map(|keys| shortcut_label(keys, mac)).filter(|keys| !keys.is_empty()).collect::<Vec<_>>().join(", ");
+    }
     let has = |m: &str| s.split('+').any(|p| p == m);
     if mac || (!has("Cmd") && !has("Ctrl")) || parse(s).is_some_and(|(m, k)| ctrl_arrow(m, k)) {
         return s.to_string();
@@ -939,15 +944,13 @@ pub fn shortcut_label(s: &str, mac: bool) -> String {
 /// The label shown for a shortcut: the key names are translated, so "Space" can read as the
 /// local name of that key.
 pub fn display_shortcut(s: &str, mac: bool) -> String {
-    shortcut_label(s, mac)
-        .split('+')
-        .map(|part| {
-            let key = format!("key:{part}");
-            let translated = crate::localization::text(&key);
-            if translated == key { part.to_owned() } else { translated.to_owned() }
-        })
-        .collect::<Vec<_>>()
-        .join("+")
+    let shown = |part: &str| {
+        let key = format!("key:{part}");
+        let translated = crate::localization::text(&key);
+        if translated == key { part.to_owned() } else { translated.to_owned() }
+    };
+    let keys = |keys: &str| keys.split('+').map(shown).collect::<Vec<_>>().join("+");
+    shortcut_label(s, mac).split(", ").map(keys).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]
