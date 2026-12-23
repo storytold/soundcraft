@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim Folder Block",
             [],
             None,
-            "{track: folder, at: position inside the block, start?: position, end?: position, clips?: the clip ids the block must still have, or it is refused} — moves an edge of the block (see edit.move_block) by trimming the clips that reach it, all to the same place and no further than each of them can go. Refused in Shuffle, and when one of those is locked",
+            "{track: folder, at: position inside the block, start?: position, end?: position, clips?: [[id, start, end]] (the clips the block must still have, where they must still be, or it is refused)} — moves an edge of the block (see edit.move_block) by trimming the clips that reach it, all to the same place and no further than each of them can go. Refused in Shuffle, and when one of those is locked",
             has_tracks,
             trim_block
         ),
@@ -162,8 +162,9 @@ fn trim_block(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "pass `start` and/or `end`"));
     }
     if let Some(expected) = p.get("clips") {
-        let ids: HashSet<u64> = expected.as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-        if ids != block.clips.iter().map(|c| c.0).collect() {
+        let expected: HashSet<&Value> = expected.as_array().into_iter().flatten().collect();
+        let now: Vec<Value> = clips_in(e.session(), &block).iter().map(|(_, c)| json!([c.id, c.start, c.end()])).collect();
+        if expected != now.iter().collect() {
             return Err(bad(CMD, "the folder's clips have changed since: try again"));
         }
     }
@@ -314,13 +315,19 @@ mod tests {
         e.session_mut().track_mut(snare).unwrap().playlist_mut().unwrap().clips.push(over);
         let room = e.session().track_by_name("Room").unwrap().id;
         e.session_mut().track_mut(room).unwrap().playlist_mut().unwrap().clips.clear();
-        let ids = blocks(e.session(), drums)[0].clips.clone();
-        let v = e.execute("edit.trim_block", &json!({"track": drums, "at": 12_000, "end": 26_000, "clips": ids})).unwrap();
+        let places = |e: &Engine| {
+            clips_in(e.session(), &blocks(e.session(), drums)[0]).iter().map(|(_, c)| json!([c.id, c.start, c.end()])).collect::<Vec<_>>()
+        };
+        let before = places(&e);
+        let v = e.execute("edit.trim_block", &json!({"track": drums, "at": 12_000, "end": 26_000, "clips": before})).unwrap();
         assert_eq!((&v["trimmed"], &v["end"]), (&json!(2), &json!(26_000)));
         assert!(e.session().track(snare).unwrap().clips().iter().all(|c| c.end() == 26_000));
-        // Asked for a block that isn't there any more.
-        let refused = e.execute("edit.trim_block", &json!({"track": drums, "at": 65_000, "end": 66_000, "clips": ids}));
-        assert!(refused.is_err());
+        // Asked for a block that isn't there any more, and for one with the same clips in other places.
+        let (now, session) = (places(&e), e.session().clone());
+        for (at, end, clips) in [(65_000, 66_000, &now), (12_000, 27_000, &before)] {
+            assert!(e.execute("edit.trim_block", &json!({"track": drums, "at": at, "end": end, "clips": clips})).is_err());
+        }
+        assert!(*e.session() == session);
     }
 
     #[test]
