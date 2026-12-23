@@ -616,6 +616,8 @@ pub struct SoundApp {
     synthetic_batch: Option<Vec<egui::Event>>,
     /// A scripted press was injected and its release has not been applied by a UI pass yet.
     synthetic_pointer_active: bool,
+    synthetic_modifiers: Option<egui::Modifiers>,
+    host_modifiers: egui::Modifiers,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
     /// `ui.key` requests waiting for the framework's injected input to run.
