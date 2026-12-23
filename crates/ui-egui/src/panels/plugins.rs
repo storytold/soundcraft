@@ -126,8 +126,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                 }
                 if soundcraft_mix::is_third_party(&ins.plugin) {
-                    let open = app.player.as_ref().is_some_and(|p| p.editor_open(tid, slot));
-                    let available = app.player.as_ref().is_some_and(|p| p.has_editor(tid, slot));
+                    let open = app.player().is_some_and(|p| p.editor_open(tid, slot));
+                    let available = app.player().is_some_and(|p| p.has_editor(tid, slot));
                     let label = crate::localization::text(if open { "Close Plugin Editor" } else { "Open Plugin Editor" });
                     let resp = ui.add_enabled(available, egui::Button::new(label));
                     let resp = if available {
@@ -136,7 +136,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         resp.on_disabled_hover_text(crate::localization::text("This plugin has no editor of its own, or it is not loaded"))
                     };
                     if resp.clicked()
-                        && let Some(p) = &app.player
+                        && let Some(p) = app.player()
                     {
                         if open {
                             p.close_editor(tid, slot);
@@ -156,6 +156,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             }
             if instrument && ins.plugin == crate::sampler_window::SAMPLER {
                 crate::sampler_window::sample_strip(app, ui, tid, &ins);
+                ui.add_space(4.0);
+            }
+            if !instrument && ins.plugin == super::impulse_window::REVERB {
+                super::impulse_window::impulse_strip(app, ui, tid, slot, &ins);
                 ui.add_space(4.0);
             }
             if !instrument
@@ -225,6 +229,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             }
                             if p.taper == soundcraft_dsp::Taper::Log && p.min > 0.0 {
                                 sl = sl.logarithmic(true);
+                            }
+                            if matches!(p.taper, soundcraft_dsp::Taper::Curve(_)) {
+                                sl = sl.curve(p);
                             }
                             let r = sl.show(ui);
                             x = wide as f32;
@@ -319,7 +326,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             }
                         }
                         // A drag's frames move by more than a rounding error; a typed value moves however it was typed.
-                        let moved = fence || (x - v).abs() > f32::EPSILON;
+                        // Near the foot of a hosted plugin's curve a step may be smaller than that, and is still a step.
+                        let curve = matches!(p.taper, soundcraft_dsp::Taper::Curve(_));
+                        let moved = fence || (x - v).abs() > f32::EPSILON || (curve && x != v);
                         if moved {
                             let applied = if instrument {
                                 app.engine
@@ -352,7 +361,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             let shown = if instrument {
                                 crate::sampler_window::format_param(&ins.plugin, p, x)
                             } else {
-                                app.player.as_ref().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
+                                app.player().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
                             };
                             ui.label(egui::RichText::new(shown).font(mono(11.0)));
                         }
@@ -361,13 +370,15 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 });
             });
         });
+        super::escape::window(ctx, &shown, &mut open);
         // Focus moved only if the window's body was drawn; otherwise the next frame tries again.
         let body_drawn = shown.as_ref().is_some_and(|w| w.inner.is_some());
-        if let Some(w) = shown
-            && instrument
-            && ins.plugin == crate::sampler_window::SAMPLER
-        {
-            crate::sampler_window::drop_target(app, ctx, w.response.rect, tid);
+        if let Some(w) = shown {
+            if instrument && ins.plugin == crate::sampler_window::SAMPLER {
+                crate::sampler_window::drop_target(app, ctx, w.response.layer_id, w.response.rect, tid);
+            } else if !instrument && ins.plugin == super::impulse_window::REVERB {
+                super::impulse_window::drop_target(app, ctx, w.response.layer_id, w.response.rect, tid, slot);
+            }
         }
         if focus_into && body_drawn {
             app.ui.plugin_window_focus.into = None;
