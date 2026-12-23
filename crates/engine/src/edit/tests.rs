@@ -121,6 +121,40 @@ fn the_pieces_of_a_clip_go_on_in_its_file_at_another_sample_rate() {
     }
 }
 
+/// Clips shorter than a sample at the new rate, with a neighbour that touches them, can't all keep a sample of their own.
+#[test]
+fn clips_of_less_than_a_sample_do_not_overlap_their_neighbour_at_another_sample_rate() {
+    let mut s = Session { sample_rate: SampleRate::new(48_000).unwrap(), ..Session::default() };
+    let audio = craft_audio::AudioBuffer { sample_rate: 96_000, channels: vec![vec![0.5; 1_000]] };
+    let file = crate::io::add_source(&mut s, "a", audio, None, soundcraft_model::FileFormat::Wav);
+    for lengths in [vec![1, 1, 1, 1], vec![1, 5, 1, 7, 1, 1], vec![3, 1, 1, 1, 9], vec![1, 1]] {
+        for first in 0..4 {
+            let mut at = first;
+            let mut all = Vec::new();
+            for (i, length) in lengths.iter().enumerate() {
+                all.push(Clip::audio(ClipId(i as u64 + 1), "a", file, at, at, *length));
+                at += length;
+            }
+            drop_collapsed_at_rate(&mut all, 96_000, 48_000);
+            all.iter_mut().for_each(|c| {
+                clip_at_rate(c, 96_000, &s);
+            });
+            assert!(!all.is_empty());
+            for pair in all.windows(2) {
+                assert!(pair[0].end() <= pair[1].start, "{lengths:?} from {first}: {pair:?}");
+            }
+        }
+    }
+    // Clips that overlapped before, over a crossfade, stay.
+    let mut over = vec![Clip::audio(ClipId(1), "a", file, 0, 10, 1), Clip::audio(ClipId(2), "b", file, 0, 10, 20)];
+    drop_collapsed_at_rate(&mut over, 96_000, 48_000);
+    assert_eq!(over.len(), 2);
+    // Between sessions at one rate nothing is dropped.
+    let mut same = vec![Clip::audio(ClipId(1), "a", file, 0, 1, 1), Clip::audio(ClipId(2), "b", file, 0, 2, 1)];
+    drop_collapsed_at_rate(&mut same, 48_000, 48_000);
+    assert_eq!(same.len(), 2);
+}
+
 /// Curves with a point on every sample, as one drawn at full zoom has, at another sample rate now: the two rates, and the
 /// time of each point that is left, now and before.
 fn dense_curves() -> impl Iterator<Item = (u32, u32, Vec<(Samples, Samples)>)> {

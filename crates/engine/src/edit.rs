@@ -58,9 +58,39 @@ pub(crate) fn curve_at_rate<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut 
     }
 }
 
+/// Drops the clips of one playlist or lane, at `from` Hz, that [`clip_at_rate`] could not give a place at `to` Hz: one
+/// shorter than a sample there, followed by a clip that begins on its sample or before it. The one sample that
+/// [`clip_at_rate`] gives such a clip would lie under the next clip, which the model does not allow. Clips that overlapped
+/// before, as over a crossfade, are not counted as followers. Call it before the clips are converted.
+pub(crate) fn drop_collapsed_at_rate(clips: &mut Vec<Clip>, from: u32, to: u32) {
+    if from == to {
+        return;
+    }
+    let mut order: Vec<usize> = (0..clips.len()).collect();
+    order.sort_by_key(|&i| clips[i].start);
+    let mut dropped = HashSet::new();
+    for (n, &i) in order.iter().enumerate() {
+        let c = &clips[i];
+        let start = at_rate(c.start, from, to);
+        if at_rate(c.end(), from, to) > start {
+            continue;
+        }
+        let next = order[n + 1..].iter().map(|&j| &clips[j]).find(|d| d.start >= c.end());
+        if next.is_some_and(|d| at_rate(d.start, from, to) <= start) {
+            dropped.insert(i);
+        }
+    }
+    let mut i = 0;
+    clips.retain(|_| {
+        i += 1;
+        !dropped.contains(&(i - 1))
+    });
+}
+
 /// Gives a clip from a session at `from` Hz the same place, length and fades in `s`, which has its file already. Clips
-/// that touch still do, unless the converted file of the first ends a sample too early for that. Returns where the clip
-/// ends if its file is long enough.
+/// that touch still do, unless the converted file of the first ends a sample too early for that, or the first is shorter
+/// than a sample at the new rate (see [`drop_collapsed_at_rate`], to call first). Returns where the clip ends if its file
+/// is long enough.
 pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) -> Samples {
     let to = s.sample_rate.hz();
     if from == to {

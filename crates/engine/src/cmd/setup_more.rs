@@ -705,6 +705,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.mixer.vca = None;
         tr.automation.iter_mut().for_each(|lane| crate::edit::curve_at_rate(&mut lane.points, |p| &mut p.at, from, sr));
         for pl in &mut tr.playlists {
+            crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
             for c in &mut pl.clips {
                 c.id = s.new_clip_id();
                 if let ClipContent::Audio { source, .. } = &mut c.content

@@ -172,6 +172,8 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
         };
         let mut prepared = Vec::new();
         let mut replaced = Vec::new();
+        let mut lane = lane;
+        crate::edit::drop_collapsed_at_rate(&mut lane, file.sample_rate, s.sample_rate.hz());
         for mut c in lane {
             if let ClipContent::Audio { source, .. } = &mut c.content {
                 let Some(n) = map.get(&source.0) else { continue };
