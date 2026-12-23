@@ -31,6 +31,8 @@ struct Registry {
     /// number of distinct installed plugins).
     /// Each is kept with the copy it was learned from, which the id is made from for the rest of the run.
     infos: HashMap<String, (ClapDescriptor, &'static PluginInfo)>,
+    /// Ids in `infos` whose plugin makes stereo from mono.
+    mono_to_stereo: HashSet<String>,
     /// Ids that failed to instantiate (not retried every UI frame), with the file that failed: another copy is tried.
     failed: HashMap<String, PathBuf>,
     /// Each file the last scan read, with its modified time and the plugins in it, so a scan for new plugins reads
@@ -226,6 +228,9 @@ fn helper_error(path: &Path, why: String) -> ClapError {
 /// which aborts) takes the app down before any error can be logged. The log file is written
 /// unbuffered, so the last `scanning` line then names the plugin that did it.
 fn read_in_process(bundles: &[PathBuf]) -> Vec<Result<Vec<ClapDescriptor>, ClapError>> {
+    // A test may have just stored a progress value in these same counters.
+    #[cfg(test)]
+    let _hold = crate::isolated::hold_progress();
     let started = Instant::now();
     crate::isolated::start_progress(bundles.len());
     let mut failed = 0usize;
@@ -763,6 +768,24 @@ pub fn scan_in_background() -> crate::ScanState {
     crate::ScanState::Scanning { done, total }
 }
 
+/// A scan is running or queued on the background thread. Cheap: copies no list.
+pub fn scan_running() -> bool {
+    let r = lock();
+    r.scanning || r.background
+}
+
+/// How far a scan that is already running got. `None` when none is running, including after one
+/// ended without a list. Never starts a scan: a menu refresh can read this and stay idle.
+pub fn scan_progress() -> Option<(usize, usize)> {
+    let r = lock();
+    (r.scanning || r.background).then(crate::isolated::progress)
+}
+
+/// Whether a scan has stored its list. Copies nothing and never starts a scan.
+pub fn is_scanned() -> bool {
+    lock().scanned.is_some()
+}
+
 /// Clears the background-scan flag when the background scan ends, also if it unwinds.
 struct BackgroundDone;
 
@@ -901,6 +924,11 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
                 None => {
                     let i = build_info(&desc, &inst);
                     r.infos.insert(id.to_string(), (desc.clone(), i));
+                    if inst.mono_to_stereo() {
+                        r.mono_to_stereo.insert(id.to_string());
+                    } else {
+                        r.mono_to_stereo.remove(id);
+                    }
                     i
                 }
             };
@@ -935,9 +963,47 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     instantiate_raw(id).ok().map(|(_, info)| info)
 }
 
+pub fn mono_to_stereo(id: &str) -> bool {
+    plugin_info(id).is_some() && lock().mono_to_stereo.contains(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clears a `background` flag this test set, including when an assertion fails.
+    struct BackgroundGuard;
+    impl Drop for BackgroundGuard {
+        fn drop(&mut self) {
+            lock().background = false;
+        }
+    }
+
+    #[test]
+    fn reading_progress_does_not_start_a_scan_and_reports_one_already_queued() {
+        // Every other test that scans or marks the registry as scanning holds this too, so the registry stays idle
+        // between the checks below.
+        let _registry = crate::registry_test_guard();
+        let had_list = {
+            let r = lock();
+            assert!(!r.scanning && !r.background, "no scan runs while the registry is held by this test");
+            r.scanned.is_some()
+        };
+        assert!(scan_progress().is_none(), "an idle registry has no progress");
+        assert_eq!(is_scanned(), had_list, "asking whether a list is stored does not scan");
+        {
+            let mut r = lock();
+            assert!(!r.scanning && !r.background);
+            assert_eq!(r.scanned.is_some(), had_list, "reading progress does not scan");
+            r.background = true;
+        }
+        let _guard = BackgroundGuard;
+        // Scans in this process reset the same counters.
+        let _hold = crate::isolated::hold_progress();
+        crate::isolated::start_progress(3);
+        crate::isolated::step_progress();
+        assert_eq!(scan_progress(), Some((1, 3)));
+    }
 
     /// The folders are walked and their files stat-ed with the registry unlocked, so its other callers (the plugin
     /// menu asks every frame) don't wait for a slow folder, while another scan does.
