@@ -183,6 +183,10 @@ fn publishing_refuses_link_import_and_competing_export_until_the_worker_is_joine
     let screenshot = request(app, "ui.screenshot", json!({"path": path}));
     assert_eq!(screenshot["ok"], false, "{screenshot}");
     assert!(screenshot["error"].as_str().unwrap().contains("finish publishing"));
+    let quit = request(app, "app.quit", json!({}));
+    assert_eq!(quit["ok"], false, "{quit}");
+    assert!(quit["error"].as_str().unwrap().contains("finish publishing"));
+    assert!(!app.quit_requested);
     assert_eq!(request(app, "session.inspect", json!({}))["ok"], true);
     assert_eq!(app.engine.session().sources.len(), source_count);
     soundcraft_ui_egui::import::start(app, json!({"path": path, "link": true}));
@@ -231,7 +235,10 @@ fn bounce_does_not_publish_when_recording_is_queued_in_the_same_frame() {
     let app = h.state_mut();
     soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
     assert!(app.bounce.is_some());
-    app.run("transport.record", json!({})).unwrap();
+    assert!(app.run("transport.record", json!({})).unwrap_err().contains("before recording"));
+    assert!(app.bounce.is_some());
+    // Model a request already enqueued before the bounce's command gate could refuse it.
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record);
     soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
     assert!(app.bounce.is_none());
     assert!(!path.exists());
@@ -250,17 +257,26 @@ fn quit_during_publication_reissues_close_without_approving_unsaved_changes() {
     assert!(app.engine.is_dirty());
     soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
     enter_publication(app);
-    assert_eq!(app.run("app.quit", json!({})).unwrap()["waiting"], "bounce");
+    assert!(app.run("app.quit", json!({})).unwrap_err().contains("finish publishing"));
     assert!(!app.quit_requested);
     let ctx = h.ctx.clone();
+    // A native close, unlike a scripted quit, is deferred to the ordinary save decision.
+    let mut raw = egui::RawInput::default();
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    let output = ctx.run_logic(&raw, |ctx| h.state_mut().close_path(ctx));
+    assert!(
+        output.viewport_commands.get(&egui::ViewportId::ROOT).is_some_and(|v| v.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose)))
+    );
     let mut closed = false;
-    for _ in 0..MAX_FRAMES {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
         let output = ctx.run_logic(&egui::RawInput::default(), |ctx| soundcraft_ui_egui::bounce::step(h.state_mut(), ctx));
         closed |=
             output.viewport_commands.get(&egui::ViewportId::ROOT).is_some_and(|v| v.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::Close)));
         if h.state().bounce.is_none() {
             break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(closed, "publication did not reissue the deferred close");
     assert!(!h.state().quit_requested, "must go through normal unsaved-changes decision");
@@ -505,4 +521,21 @@ fn dragging_from_normalize_onto_dither_ticks_both_unless_dither_is_disabled() {
     let (_, dither, disabled) = drag_normalize_onto_dither("32f");
     assert!(disabled, "the tree says Dither is disabled at 32-bit float");
     assert!(!dither, "a disabled Dither keeps its value");
+}
+
+#[test]
+fn record_shortcuts_do_not_discard_a_rendering_bounce() {
+    for (name, modifiers, key) in [("command-space", egui::Modifiers::COMMAND, egui::Key::Space), ("f12", egui::Modifiers::NONE, egui::Key::F12)] {
+        let dir = scratch(name);
+        let path = dir.join("Mix.wav");
+        let mut h = harness();
+        assert!(h.state().engine.session().tracks.iter().all(|track| !track.mixer.record_arm));
+        bounce_from_dialog(&mut h, &path);
+        h.key_press_modifiers(modifiers, key);
+        h.run_steps(2);
+        finish_bounce(&mut h);
+        assert!(path.exists(), "{name} lost the mix: {}", h.state().ui.status);
+        assert!(!h.state().engine.transport.recording);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

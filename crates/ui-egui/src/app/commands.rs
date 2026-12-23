@@ -128,7 +128,10 @@ impl SoundApp {
         let _language = crate::localization::enter(self.ui.language);
         // Every direct control command takes this path. Do not let one adopt media or open
         // another writer onto the reserved destination while the modal's worker is publishing.
-        if let Some(result) = bounce::publication_command(self, id) {
+        // Releasing a sounding MIDI note is not a document edit or a file write. A timed
+        // audition can expire while publication is holding the rest of the commands.
+        let releasing_audition = id == "midi.audition" && params.get("on").and_then(Value::as_bool) == Some(false);
+        if !releasing_audition && let Some(result) = bounce::publication_command(self, id) {
             return result;
         }
         self.add_timeline_width(id, &mut params);

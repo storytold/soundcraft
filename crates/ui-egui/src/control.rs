@@ -762,8 +762,10 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             Err(e) => err(e),
         },
         "app.quit" => {
-            if crate::bounce::defer_close(app) {
-                ok(json!({"waiting": "bounce"}))
+            // The caller receives a terminal refusal, not an accepted quit that may never
+            // close the window. It can inspect the publication and retry explicitly.
+            if crate::bounce::refuse_during_publication(app) {
+                err(app.ui.status.clone())
             } else {
                 app.quit_requested = true;
                 ok(json!({}))

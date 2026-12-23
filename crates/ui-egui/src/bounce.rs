@@ -96,10 +96,16 @@ pub(crate) fn defer_close(app: &mut SoundApp) -> bool {
 
 /// Apply the same publication hold to programmatic commands and menu invocations.
 pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result<Value, String>> {
-    if id == "app.quit" && defer_close(app) {
-        return Some(Ok(serde_json::json!({"waiting": "bounce"})));
+    if refuse_during_publication(app) {
+        return Some(Err(app.ui.status.clone()));
     }
-    refuse_during_publication(app).then(|| Err(app.ui.status.clone()))
+    // Refuse a new recording request while rendering, before it can enter the transport queue.
+    // A request already in the queue is still protected by the check in `step`.
+    if id == "transport.record" && app.bounce.is_some() {
+        app.ui.say(crate::localization::text("Finish or cancel the bounce before recording").to_owned());
+        return Some(Err(app.ui.status.clone()));
+    }
+    None
 }
 
 /// Refuses to replace the session while a bounce holds its own copy: two large sessions could run
