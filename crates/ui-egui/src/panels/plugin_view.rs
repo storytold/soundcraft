@@ -72,22 +72,24 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
     for (band, out) in view.bands.iter().zip(&shown.nodes) {
         if out.edit.events.began() {
             let id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
-            ui.data_mut(|d| d.remove::<(bool, bool)>(id));
+            ui.data_mut(|d| d.remove::<MoveState>(id));
         }
     }
     let changes: Vec<(&EqBand, &NodeOutput, Change)> =
         view.bands.iter().zip(&shown.nodes).filter_map(|(band, out)| change(info, band, &params, out).map(|change| (band, out, change))).collect();
     for (band, out, change) in changes {
         // A change that sets nothing (a drag held at a band's end) is no edit: it only closes the step.
-        // Escape cancels only this node's move gesture. Check it even when the node returned to
-        // its starting value, since the still-open gesture can own a no-op Undo step.
+        // Escape cancels only this node's move gesture, and so does letting go where the drag began.
+        // Check both even when this pass sets nothing, since the still-open gesture can own a no-op Undo step.
         let run = if change.what == "q" { wheeled } else { 0 };
         let merge = format!("eq_node:{}:{slot}:{}:{}:{run}", tid.0, band.freq, change.what);
         let escaped = change.what == "move" && matches!(out.edit.events.ended(), Some(EditEvent::Cancel { reason: CancelReason::Escape, .. }));
         let move_id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
-        let (mut wrote_move, mut split_move) = ui.data(|d| d.get_temp::<(bool, bool)>(move_id)).unwrap_or_default();
-        split_move |= change.what == "move" && wrote_move && app.engine.merge_key() != Some(merge.as_str());
-        if escaped && !split_move {
+        let mut moving = ui.data(|d| d.get_temp::<MoveState>(move_id)).unwrap_or_default();
+        moving.split |= change.what == "move" && moving.start.is_some() && app.engine.merge_key() != Some(merge.as_str());
+        let stored = [Some(band.freq), band.gain].map(|id| id.map_or(0.0, &value));
+        let returned = change.what == "move" && change.ends && moving.start.is_some_and(|start| change.lands_at(band, stored, start));
+        if (escaped || returned) && !moving.split {
             let selection = app.engine.session().edit.selection;
             let zoom = app.engine.session().edit.zoom;
             if app.engine.cancel_merge(&merge) {
@@ -99,23 +101,23 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
                 if app.engine.session().edit.zoom != zoom {
                     *app.engine.zoom_mut() = zoom;
                 }
-                ui.data_mut(|d| d.remove::<(bool, bool)>(move_id));
+                ui.data_mut(|d| d.remove::<MoveState>(move_id));
                 continue;
             }
         }
         if !change.params.is_empty() {
             // If the engine no longer owns the merge, keep the plotted restoration as an ordinary change.
             match app.engine.execute_merged("mix.insert_params", &json!({"track": tid.0, "slot": slot, "params": change.params}), &merge) {
-                Ok(_) if change.what == "move" => wrote_move = true,
+                Ok(_) if change.what == "move" => moving.start = moving.start.or(Some(stored)),
                 Err(e) => app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())),
                 _ => {}
             }
         }
         if change.what == "move" {
             if escaped || change.ends {
-                ui.data_mut(|d| d.remove::<(bool, bool)>(move_id));
-            } else if wrote_move {
-                ui.data_mut(|d| d.insert_temp(move_id, (wrote_move, split_move)));
+                ui.data_mut(|d| d.remove::<MoveState>(move_id));
+            } else if moving.start.is_some() {
+                ui.data_mut(|d| d.insert_temp(move_id, moving));
             }
         }
         if change.ends {
@@ -142,12 +144,31 @@ fn wheel_run(ui: &Ui, key: (TrackId, usize), view: &EqView, nodes: &[NodeOutput]
     run
 }
 
+/// A node's move while it goes on.
+#[derive(Clone, Copy, Default)]
+struct MoveState {
+    /// The band's stored frequency and gain before the move's first edit; `None` until it makes one.
+    start: Option<[f32; 2]>,
+    /// Another edit came between the move's own, so it no longer owns one undo step.
+    split: bool,
+}
+
 /// The parameters one node changes in one pass, and whether that ends its undo step.
 struct Change {
     params: Map<String, Value>,
     /// What the change edits ("move", "q", "on"): steps of different kinds stay apart.
     what: &'static str,
     ends: bool,
+}
+
+impl Change {
+    /// Whether this change leaves `band`, whose frequency and gain are `stored`, at `start`.
+    fn lands_at(&self, band: &EqBand, stored: [f32; 2], start: [f32; 2]) -> bool {
+        let set = |id: Option<&str>| id.and_then(|id| self.params.get(id)).and_then(Value::as_f64).map(|v| v as f32);
+        let to = [set(Some(band.freq)).unwrap_or(stored[0]), set(band.gain).unwrap_or(stored[1])];
+        // Reading a frequency back off the plot can round its last digit.
+        to.iter().zip(start).all(|(to, start)| (to - start).abs() <= (start.abs() * 1e-6).max(f32::EPSILON))
+    }
 }
 
 /// What `band`'s node did this pass, as the band's parameters: a drag or key move sets its frequency
