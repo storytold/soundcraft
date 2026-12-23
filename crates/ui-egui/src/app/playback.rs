@@ -1876,8 +1876,9 @@ mod tests {
         assert!(app.take_tail.is_some());
         let _ = app.run("session.new", json!({}));
         // The replaced session's autosave is let go of on the autosave thread: wait for it, as a
-        // later launch would find the folder only after that (a scan during the deletion can see
-        // the folder unlocked, and on Windows keep it from being deleted at all).
+        // later launch would find the folder only after that (a scan while it is being deleted
+        // sees it unlocked). Then only a plan kept as a waiting take leaves a folder: the replace
+        // clears `take_plan` either way, so the leftovers are what tells.
         if let Some(w) = &app.autosaver {
             let _ = w.flush();
         }
