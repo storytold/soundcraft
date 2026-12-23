@@ -177,11 +177,12 @@ fn open_dialog(name: &str, extensions: &[&str]) -> rfd::FileDialog {
 
 fn services() -> Services {
     Services {
-        pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
+        pick_open: Some(Box::new(|purpose: &str, exts: &[&str]| {
             let d = match purpose {
                 "session.open" | "session.new" => open_dialog("SoundCraft Session", &["scraft"]),
                 "file.import_aaf" => open_dialog("AAF session data", &["aaf"]),
                 "file.import_midi" => open_dialog("MIDI", &["mid", "midi", "smf"]),
+                "mix.load_plugin_preset" => open_dialog("Plugin Preset", exts),
                 _ => open_dialog("Audio", craft_audio::DECODE_EXTENSIONS),
             };
             d.pick_file()

@@ -621,7 +621,7 @@ pub(super) fn track_plugin_slot(e: &Engine, p: &Value, cmd: &str) -> Result<(Tra
     track_slot(e, p, cmd, INSERT_SLOTS).map(|(t, i)| (t, PluginSlot::Insert(i)))
 }
 
-fn plugin_mut<'a>(s: &'a mut Session, t: TrackId, slot: PluginSlot, cmd: &str) -> Result<&'a mut Insert> {
+pub(super) fn plugin_mut<'a>(s: &'a mut Session, t: TrackId, slot: PluginSlot, cmd: &str) -> Result<&'a mut Insert> {
     let tr = s.track_mut(t).ok_or_else(|| bad(cmd, "no track"))?;
     match slot {
         PluginSlot::Insert(i) => tr.mixer.inserts.get_mut(i).and_then(Option::as_mut).ok_or_else(|| bad(cmd, "empty slot")),
@@ -629,7 +629,7 @@ fn plugin_mut<'a>(s: &'a mut Session, t: TrackId, slot: PluginSlot, cmd: &str) -
     }
 }
 
-fn plugin_ref<'a>(s: &'a Session, t: TrackId, slot: PluginSlot, cmd: &str) -> Result<&'a Insert> {
+pub(super) fn plugin_ref<'a>(s: &'a Session, t: TrackId, slot: PluginSlot, cmd: &str) -> Result<&'a Insert> {
     let tr = s.track(t).ok_or_else(|| bad(cmd, "no track"))?;
     match slot {
         PluginSlot::Insert(i) => tr.mixer.inserts.get(i).and_then(Option::as_ref).ok_or_else(|| bad(cmd, "empty slot")),
@@ -1503,25 +1503,28 @@ fn link_plugin_controls(
     values: &[(String, f32)],
     preset: Option<&str>,
 ) -> (Vec<TrackId>, usize) {
-    let (mut linked, mut skipped) = (Vec::new(), 0);
-    for id in grouped_ids(s, t, &slot_attribute("insert", slot, "controls")) {
-        if id == t {
-            continue;
-        }
-        match s.track_mut(id).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut) {
-            Some(i) if i.plugin == plugin => {
-                for (k, v) in values {
-                    i.params.insert(k.clone(), *v);
-                }
-                if let Some(p) = preset {
-                    i.preset = p.to_string();
-                }
-                linked.push(id);
+    let (linked, skipped) = linked_plugin_tracks(s, t, slot, plugin);
+    for &id in &linked {
+        if let Some(i) = s.track_mut(id).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut) {
+            for (k, v) in values {
+                i.params.insert(k.clone(), *v);
             }
-            _ => skipped += 1,
+            if let Some(p) = preset {
+                i.preset = p.to_string();
+            }
         }
     }
     (linked, skipped)
+}
+
+/// The tracks whose insert follows the controls of `plugin` in `slot` of `t`, and how many linked ones hold another.
+pub(super) fn linked_plugin_tracks(s: &Session, t: TrackId, slot: usize, plugin: &str) -> (Vec<TrackId>, usize) {
+    let mut others = grouped_ids(s, t, &slot_attribute("insert", slot, "controls"));
+    others.retain(|&id| id != t);
+    let all = others.len();
+    others.retain(|&id| s.track(id).and_then(|tr| tr.mixer.inserts.get(slot)?.as_ref()).is_some_and(|i| i.plugin == plugin));
+    let skipped = all - others.len();
+    (others, skipped)
 }
 
 /// Apply many parameters at once (preset recall); values are clamped. Unknown keys and
@@ -1568,6 +1571,14 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
 /// so it must be stored first too. A move the command would refuse names none.
 pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let slots = match id {
+        "mix.load_plugin_preset" => match track_plugin_slot(e, p, id) {
+            Ok((t, PluginSlot::Insert(slot))) => {
+                let plugin = plugin_ref(e.session(), t, PluginSlot::Insert(slot), id).map(|i| i.plugin.as_str()).unwrap_or_default();
+                std::iter::once(t).chain(linked_plugin_tracks(e.session(), t, slot, plugin).0).map(|t| (t, slot)).collect()
+            }
+            Ok((t, PluginSlot::Instrument)) => vec![(t, soundcraft_mix::INSTRUMENT_SLOT)],
+            Err(_) => Vec::new(),
+        },
         "mix.insert_transfer" => insert_transfer_checked(e, p).map(|(src, dst, _)| vec![src, dst]).unwrap_or_default(),
         "mix.insert_move" => {
             match (tracks_required(e, id, p).ok().and_then(|t| t.first().copied()), slot_of(p, "from", INSERT_SLOTS), slot_of(p, "to", INSERT_SLOTS))
