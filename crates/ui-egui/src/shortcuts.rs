@@ -240,16 +240,18 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    // Read here, not while the input is changed below, which holds the context.
+    let text = ctx.text_edit_focused();
+    let passes = |key, mods| transport_key(key, mods, mac, text) || (note_grid && history_key(key, mods, mac));
     if transport_only {
         // A Space chord that runs a command here is taken out of the input (with its auto-repeats), so the focused
-        // button doesn't also take it as a press. Any other Space chord, such as Alt+Space, stays the control's.
-        ctx.input_mut(|i| {
-            i.events
-                .retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if space_runs_a_command(*modifiers, mac)))
-        });
+        // button doesn't also take it as a press. Any other Space chord, such as Alt+Space or one given to a command
+        // that doesn't run from here, stays the control's.
+        let taken = |mods| passes(Key::Space, mods) && space_runs_a_command(mods, mac);
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if taken(*modifiers))));
     }
     let focused = floating && crate::framework::widget_has_keyboard(ctx);
-    let typing = in_window && ctx.text_edit_focused();
+    let typing = in_window && text;
     for (key, physical, mods, repeat) in events {
         // A shortcut that opened a dialog holding back the shortcuts (Ctrl+S asking where to save
         // a new session) ends the pass: the keys after it belong to that dialog, not to the session
@@ -257,7 +259,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        if transport_only && !transport_key(ctx, key, mods, mac) && !(note_grid && history_key(key, mods, mac)) {
+        if transport_only && !passes(key, mods) {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
@@ -403,10 +405,10 @@ const TRANSPORT: [&str; 5] = ["transport.toggle", "transport.play", "transport.s
 
 /// Whether a press reaches the session from a plugin window or the Step Sequencer: the Space chords, or the keys
 /// the person gave play, stop, half speed or record instead. A key without Cmd, Ctrl or Alt that was given to one of them
-/// stays text while a text field is typed in.
-fn transport_key(ctx: &egui::Context, key: Key, mods: Modifiers, mac: bool) -> bool {
+/// stays text while a text field is typed in (`text`).
+fn transport_key(key: Key, mods: Modifiers, mac: bool, text: bool) -> bool {
     match rebound_for(key, mods, mac) {
-        Some(id) => TRANSPORT.contains(&id) && (mods.command || mods.ctrl || mods.alt || !ctx.text_edit_focused()),
+        Some(id) => TRANSPORT.contains(&id) && (mods.command || mods.ctrl || mods.alt || !text),
         None => key == Key::Space,
     }
 }

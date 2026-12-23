@@ -199,6 +199,17 @@ fn a_key_given_to_undo_works_from_a_focused_cell() {
     assert!(focused_label(&h).is_some(), "the cell keeps the focus");
 }
 
+/// Space given to a command that doesn't run from the grid is the cell's again: it sets the step, as on any focused
+/// control, and is not lost.
+#[test]
+fn space_given_to_another_command_sets_the_focused_step() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "Space"})).unwrap();
+    press(&mut h, Key::Space);
+    assert_eq!(notes(&h).len(), 1);
+    assert!(!h.state().ui.show_shortcuts && !h.state().is_playing());
+}
+
 /// The frame right after a click on another cell already gives Space to Play/Stop: it never toggles the clicked cell back.
 #[test]
 fn space_in_the_frame_after_a_click_on_another_cell_plays() {
