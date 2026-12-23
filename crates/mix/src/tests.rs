@@ -699,6 +699,16 @@ fn send_level_automation_is_capped_at_the_fader_top() {
 }
 
 #[test]
+fn a_block_that_reaches_a_breakpoint_at_the_last_timestamp_ends() {
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Volume);
+    lane.points = [(i64::MAX, -6.0), (i64::MAX, 0.0)].iter().map(|&(at, value)| soundcraft_model::AutomationPoint { at, value }).collect();
+    let mut buf = vec![vec![1.0; 8]];
+    apply_gain(&[Level::Lane(&lane, 0.0)], i64::MAX - 5, 8, f32::INFINITY, &mut buf);
+    let gain = db_to_gain(-6.0);
+    assert!(buf[0].iter().all(|x| (x - gain).abs() < 1e-5), "{:?}", buf[0]);
+}
+
+#[test]
 fn a_send_held_silent_by_breakpoints_is_left_out_like_one_without_automation() {
     for at in [vec![0], vec![0, 100, 200]] {
         let (mut s, t) = session_with_dc(0.5, 4800);

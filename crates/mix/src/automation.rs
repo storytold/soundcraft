@@ -65,7 +65,8 @@ impl Level<'_> {
             Level::Lane(l, _) => {
                 let first = l.points.first()?;
                 if pos <= first.at {
-                    return Some(first.at.saturating_add(1));
+                    // Nothing follows the last frame there is.
+                    return first.at.checked_add(1);
                 }
                 l.points.get(l.points.partition_point(|p| p.at <= pos)).map(|p| p.at)
             }
