@@ -190,6 +190,70 @@ pub struct Clipboard {
     pub automation_only: bool,
     /// The Auto Rename schemes of the copied clips, keyed as in their `auto_name`.
     pub auto_names: std::collections::BTreeMap<u64, soundcraft_model::AutoName>,
+    /// The audio sources of the copied clips, as the session they came from held them.
+    pub sources: Vec<CopiedSource>,
+    /// The sample rate of the session the audio clips were copied from, which their positions count in.
+    pub source_rate: Option<u32>,
+}
+
+/// A source of a copied clip: its entry in the session and its audio, if it was loaded.
+#[derive(Debug, Clone)]
+pub struct CopiedSource {
+    pub source: soundcraft_model::Source,
+    pub audio: Option<soundcraft_model::PoolAudio>,
+}
+
+/// Whether both are the same decoded audio (not just equal-looking).
+fn same_audio(a: &soundcraft_model::PoolAudio, b: &soundcraft_model::PoolAudio) -> bool {
+    use soundcraft_model::PoolAudio::{Paged, Resident};
+    match (a, b) {
+        (Resident(x), Resident(y)) => Arc::ptr_eq(x, y),
+        (Paged(x), Paged(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+/// Whether `s` already holds the copied source under its number: the very same audio, or, offline,
+/// the same recording at the same path.
+fn held_in(copied: &CopiedSource, s: &Session) -> bool {
+    let old = copied.source.id;
+    s.source(old).is_some_and(|h| match &copied.audio {
+        Some(audio) => s.pool.media(old).is_some_and(|a| same_audio(a, audio)),
+        None => {
+            let c = &copied.source;
+            h.name == c.name
+                && h.channels == c.channels
+                && h.frames == c.frames
+                && h.media_identity == c.media_identity
+                && h.reference.digest == c.reference.digest
+                && anchored(h, s).path == c.path
+        }
+    })
+}
+
+impl PartialEq for CopiedSource {
+    fn eq(&self, other: &Self) -> bool {
+        let audio = match (&self.audio, &other.audio) {
+            (Some(a), Some(b)) => same_audio(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.source == other.source && audio
+    }
+}
+
+/// `src` of `s` as the clipboard keeps it. A saved source's relative path means `s`'s folder, not
+/// the folder of the session a paste goes into, so it is made absolute, loaded or not.
+fn anchored(src: &soundcraft_model::Source, s: &Session) -> soundcraft_model::Source {
+    let mut source = src.clone();
+    if std::path::Path::new(&source.path).is_relative()
+        && let Some(folder) = &s.folder
+    {
+        // The folder itself is relative when the session was opened by a relative path.
+        let joined = folder.join(&source.path);
+        source.path = std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned();
+    }
+    source
 }
 
 impl Clipboard {
@@ -215,6 +279,125 @@ impl Clipboard {
     /// Keep a copy of the Auto Rename schemes that the copied clips use, as `s` holds them.
     pub fn keep_auto_names(&mut self, s: &Session) {
         self.auto_names = self.tracks.iter().flatten().filter_map(|c| c.auto_name).filter_map(|k| Some((k, s.auto_names.get(&k)?.clone()))).collect();
+    }
+
+    /// Keep a copy of the audio sources that the copied audio clips play, as `s` holds them, loaded
+    /// or offline, and the sample rate of `s`.
+    pub fn keep_sources(&mut self, s: &Session) {
+        self.sources.clear();
+        self.source_rate = self.tracks.iter().flatten().any(|c| c.source().is_some()).then(|| s.sample_rate.hz());
+        for id in self.tracks.iter().flatten().filter_map(Clip::source) {
+            if self.sources.iter().any(|c| c.source.id == id) {
+                continue;
+            }
+            let Some(src) = s.source(id) else { continue };
+            let audio = s.pool.media(id).cloned();
+            self.sources.push(CopiedSource { source: anchored(src, s), audio });
+        }
+    }
+
+    /// The numbers of the copied sources whose audio `s` holds as it is ([`held_in`]).
+    pub(crate) fn held_sources(&self, s: &Session) -> Vec<soundcraft_model::SourceId> {
+        self.sources.iter().filter(|c| c.audio.is_some() && held_in(c, s)).map(|c| c.source.id).collect()
+    }
+
+    /// Keep the audio of the copied sources `held` (from [`Clipboard::held_sources`]) as `s` holds
+    /// it now, after it replaced the audio handles (a save that moved streamed audio), so a paste
+    /// into the session still finds them held.
+    pub(crate) fn rehold(&mut self, s: &Session, held: &[soundcraft_model::SourceId]) {
+        for c in self.sources.iter_mut().filter(|c| held.contains(&c.source.id)) {
+            if let Some(audio) = s.pool.media(c.source.id) {
+                c.audio = Some(audio.clone());
+            }
+        }
+    }
+
+    /// The clipboard tracks that a paste onto `dest` tracks places clips from: the destination
+    /// tracks take them in turn, starting over when there are more of them.
+    fn placed_tracks(&self, dest: usize) -> std::collections::BTreeSet<usize> {
+        let n = self.tracks.len();
+        if n == 0 { Default::default() } else { (0..dest).map(|i| i % n).collect() }
+    }
+
+    /// The sources of the audio clips that a paste onto `dest` tracks places, of those that start
+    /// less than `until` after the paste point.
+    fn placed_sources(&self, dest: usize, until: Samples) -> std::collections::BTreeSet<soundcraft_model::SourceId> {
+        self.placed_tracks(dest).into_iter().flat_map(|i| self.tracks[i].iter().filter(|c| c.start < until).filter_map(Clip::source)).collect()
+    }
+
+    /// Why the audio that a paste onto `dest` tracks places can't go into `s`, the session of the
+    /// file `file`: it was copied at another sample rate (positions count samples, and a paste
+    /// doesn't convert them or the audio), or it is a linked file whose stored path `s` would
+    /// refuse to open again ([`crate::io::stored_path`]) and that reopening couldn't find another
+    /// way: a recording with an identity is looked for in the Media Folders then, which `in_folders`
+    /// says whether they hold; one without an identity has no other way. Audio on tracks that the
+    /// paste doesn't reach, clips that start `until` or later, and sources `s` already holds don't
+    /// count.
+    pub fn paste_refusal(
+        &self,
+        s: &Session,
+        file: Option<&str>,
+        dest: usize,
+        until: Samples,
+        in_folders: &dyn Fn(&soundcraft_model::Source) -> bool,
+    ) -> Option<String> {
+        let placed = self.placed_sources(dest, until);
+        if placed.is_empty() {
+            return None;
+        }
+        let rate = s.sample_rate.hz();
+        if let Some(from) = self.source_rate.filter(|from| *from != rate) {
+            return Some(format!("the audio was copied at {from} Hz and this session is at {rate} Hz"));
+        }
+        self.sources.iter().filter(|c| placed.contains(&c.source.id) && c.audio.is_some() && !held_in(c, s)).find_map(|c| {
+            if !crate::io::linked(&c.source) {
+                return None;
+            }
+            let why = crate::io::stored_path(&c.source.path, std::path::Path::new(file.unwrap_or_default())).err()?;
+            if c.source.media_identity.is_none() {
+                return Some(format!("this session couldn't open {} again ({why}): import it instead of pasting it", c.source.path));
+            }
+            (!in_folders(&c.source)).then(|| {
+                format!(
+                    "this session couldn't open {} again ({why}) and the Media Folders don't hold it: import it instead of pasting it",
+                    c.source.path
+                )
+            })
+        })
+    }
+
+    /// Before a paste onto `dest` tracks into `s`: point the copied audio clips at sources that `s`
+    /// holds. A source numbered the same in `s` that has the very same audio (or, offline, names the
+    /// same recording) is used as it is; any other goes into `s` under a new number, because a
+    /// number only means something in the session it came from. Only the sources of clips that the
+    /// paste places (those starting less than `until` after the paste point) go into `s`; the other
+    /// clips get numbers `s` doesn't hold, so a later paste of them adds their sources then. A clip
+    /// whose source had no entry to copy gets such a number too, and stays silent.
+    pub fn adopt_sources(&mut self, s: &mut Session, dest: usize, until: Samples) {
+        let placed = self.placed_sources(dest, until);
+        let mut ids = std::collections::BTreeMap::new();
+        for copied in &mut self.sources {
+            let old = copied.source.id;
+            if !held_in(copied, s) {
+                let id = soundcraft_model::SourceId(s.alloc());
+                copied.source.id = id;
+                if placed.contains(&old) {
+                    let mut src = copied.source.clone();
+                    // A linked file stays linked; other loaded audio is copied into this session on Save.
+                    src.unsaved = copied.audio.is_some() && !crate::io::linked(&src);
+                    s.sources.push(src);
+                    if let Some(audio) = &copied.audio {
+                        s.pool.insert(id, audio.clone());
+                    }
+                }
+            }
+            ids.insert(old, copied.source.id);
+        }
+        for c in self.tracks.iter_mut().flatten() {
+            if let soundcraft_model::ClipContent::Audio { source, .. } = &mut c.content {
+                *source = *ids.entry(*source).or_insert_with(|| soundcraft_model::SourceId(s.alloc()));
+            }
+        }
     }
 
     /// Before a paste into `s`: point the copied clips at schemes that `s` holds. A scheme that `s`
@@ -804,7 +987,7 @@ impl Engine {
         self.next_state_gen
     }
 
-    /// The plugin slots whose plugins command `id` would move, copy or replace with `params`, so a
+    /// The plugin slots whose plugins command `id` would move, copy, replace or make again at another width with `params`, so a
     /// host can store their live state first and refuse the command when it can't (a replaced
     /// plugin's state is what Undo brings back): empty for any other command, or for params the
     /// command itself would refuse.
