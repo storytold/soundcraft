@@ -9,7 +9,7 @@ use super::more_util::toggle_flag;
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipId, EditMode, Fade, FadeShape, Session, TrackId};
+use soundcraft_model::{Clip, ClipId, EditMode, Fade, FadeShape, Session, TrackId, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -122,7 +122,8 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("edit.trim_to_file_boundaries", "To File Boundaries", ["Edit", "Trim"], None, "{clips?}", has_selection, trim_to_file),
         cmd!("edit.trim_to_fill_selection", "To Fill Selection", ["Edit", "Trim"], None, "{}", has_range, trim_to_fill),
-        cmd!("edit.mute_clips", "Mute", ["Edit"], Some("Cmd+M"), "{clips?}", has_selection, mute_clips),
+        cmd!("edit.mute_clips", "Mute", ["Edit"], None, "{clips?}", has_selection, mute_clips),
+        cmd!("edit.invert_clip_mute", "Invert Clip Mute", ["Edit"], Some("Cmd+M"), "{clips?}", has_selection, invert_clip_mute),
         cmd!(
             "edit.copy_to_new_playlist",
             "New Playlist",
@@ -710,10 +711,7 @@ fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn heal(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.heal", p)?;
-    let mut r = range_param(e, "edit.heal", p)?;
-    if r.is_empty() {
-        r = soundcraft_time::Range::new(r.start.saturating_sub(1), r.start.saturating_add(1));
-    }
+    let r = ops::heal_range(range_param(e, "edit.heal", p)?);
     let plan = ops::plan_heal(e.session(), &tracks, r);
     let result = json!(plan.report);
     if plan.report.healed > 0 {
@@ -805,6 +803,22 @@ fn mute_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"muted": any_unmuted, "clips": ids.len()}))
+}
+
+/// Invert each clip independently so a second invocation restores a mixed selection.
+fn invert_clip_mute(e: &mut Engine, p: &Value) -> Result<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<_> = clip_ids_param(e, p).into_iter().filter(|id| seen.insert(*id) && e.session().find_clip(*id).is_some()).collect();
+    if ids.is_empty() {
+        return Ok(json!({"clips": 0}));
+    }
+    let s = e.session_mut();
+    for id in &ids {
+        if let Some(c) = s.find_clip_mut(*id) {
+            c.muted = !c.muted;
+        }
+    }
+    Ok(json!({"clips": ids.len()}))
 }
 
 fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1073,11 +1087,12 @@ fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn consolidate(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "edit.consolidate", p)?;
+    let mut tracks = tracks_required(e, "edit.consolidate", p)?;
     let r = range_param(e, "edit.consolidate", p)?;
     if r.is_empty() {
         return Err(bad("edit.consolidate", "selection is empty"));
     }
+    tracks.retain(|&id| e.session().track(id).is_some_and(|track| track.kind != TrackKind::Video));
     if tracks.iter().any(|&t| ops::holds_locked(e.session(), t, r)) {
         return Err(bad("edit.consolidate", ops::LOCKED_IN_RANGE));
     }

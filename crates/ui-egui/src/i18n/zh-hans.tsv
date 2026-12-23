@@ -1212,7 +1212,7 @@ automation	trim	微调
 	Send {which}	发送 {which}
 	Send {which} · Choose destination	发送 {which} · 选择目标
 	Send {which} · {name}	发送 {which} · {name}
-	Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options	发送 {which} 至 {name}：{db} dB\n点击打开发送推子 · 垂直拖动调整 · Shift 拖动微调 · Alt 点击归零 · 右键打开选项
+	Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options	发送 {which} 至 {name}：{db} dB\n点击打开发送推子 · 垂直拖动调整 · {fine_drag} 或 Shift 拖动微调 · Alt 点击归零 · {mute_key} 点击静音 · 右键打开选项
 	Send {which} for {name}	发送 {which}（{name}）
 	Send {which} level for {name}	发送 {which} 电平（{name}）
 	Type	类型
@@ -1347,6 +1347,7 @@ automation	trim	微调
 	“{}” already exists. Do you want to replace it?	“{}”已存在。要替换吗？
 	Opened {name}	已打开 {name}
 	Opened {name} ({missing} missing media)	已打开 {name}（缺少 {missing} 个媒体文件）
+	{name} ({n})	{name}（{n}）
 	Could not open {path}: {e}	无法打开 {path}：{e}
 	{path}\nnot found	{path}\n未找到
 	{}  (missing)	{}  （缺失）
@@ -1436,6 +1437,10 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+	Audio load: {} of {:.1} ms	音频负载：{}（缓冲 {:.1} ms）
+	Audio load: not measured ({why})	音频负载：未测量（{why}）
+	peak {}	峰值 {}
+	Late callbacks (dropouts): {} · worst {}	延迟回调（音频中断）：{} · 最差 {}
 	AI Agents	AI 代理
 	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
