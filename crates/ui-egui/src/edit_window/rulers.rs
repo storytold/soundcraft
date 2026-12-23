@@ -92,13 +92,15 @@ const MARKER_SLIDE: f32 = 3.0;
 /// Dragging a marker on its ruler: a line shows where it lands (snapped to the grid), and the
 /// release moves it there with `markers.edit`. The marker keeps its offset from the pointer, so
 /// grabbing it off-centre does not jump it. The press picks the marker a click there would, by its
-/// flag or its name. Only the primary button drags a marker.
+/// flag or its name, but only a marker whose pin was drawn in view (even in part, or cut short by a
+/// neighbour) is grabbed: a name held at the view's edge may stand for one scrolled out of sight. Only the primary button drags a marker.
 fn marker_drag(app: &mut SoundApp, ui: &mut Ui, s: &Session, shown: &MarkerRow, place: &RulerRow, ruler: &str, resp: &egui::Response) {
     let RulerRow { tl, row, .. } = *place;
     let key = ui.scope_id().with(("marker_drag", ruler));
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         && let Some(m) = shown.label_at(origin)
+        && shown.stops.iter().position(|stop| stop.markers.iter().any(|l| l.id == m.id)).is_some_and(|i| shown.pins[i].is_some())
     {
         let grab = MarkerGrab { id: m.id.0, start: m.start, from: sample_at(s, tl, origin.x), origin_x: origin.x, slid: false, at: m.start };
         ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
@@ -934,6 +936,14 @@ struct RulerRow {
     bottom: bool,
 }
 
+/// The first ruler bar at or before `first` that lies on the grid of bars `1, 1 + every, ...`; at the
+/// lowest bar number, where that bar has no number, the first one after it.
+pub(super) fn first_ruler_bar(first: i64, every: i64) -> i64 {
+    let aligned = i128::from(first) - (i128::from(first) - 1).rem_euclid(i128::from(every));
+    let aligned = if aligned < i128::from(i64::MIN) { aligned + i128::from(every) } else { aligned };
+    i64::try_from(aligned).unwrap_or(first)
+}
+
 fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: TimeFormat, rate: soundcraft_time::FrameRate) {
     let RulerRow { tl, row, view, bottom } = *place;
     let t = Tokens::current();
@@ -949,7 +959,8 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
             };
             let every = [1i64, 2, 4, 8, 16, 32, 64, 128].into_iter().find(|n| bar_px * *n as f64 >= 60.0).unwrap_or(256);
             let first = s.tempo.bar_beat_at(view.start.max(0), sr).bar;
-            let mut bar = first - (first - 1).rem_euclid(every);
+            // A session can number its first bar anything, up to the ends of the range.
+            let mut bar = first_ruler_bar(first, every);
             let mut guard = 0;
             loop {
                 let at = s.tempo.samples_at_bar_beat(soundcraft_time::BarBeat { bar, beat: 1, tick: 0 }, sr);
@@ -963,7 +974,8 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
                         marks.push((s.tempo.samples_at_bar_beat(soundcraft_time::BarBeat { bar, beat, tick: 0 }, sr), false));
                     }
                 }
-                bar += every;
+                let Some(next) = bar.checked_add(every) else { break };
+                bar = next;
                 guard += 1;
             }
         }
