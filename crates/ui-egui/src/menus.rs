@@ -411,11 +411,17 @@ fn scrolling<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::ScrollArea::vertical().max_height(max_h).show(ui, add).inner
 }
 
-/// Track › Instrument: the instrument picker for the selected instrument track (#374).
+/// Track › Instrument: the instrument picker for the selected instrument track (#374), or MIDI track. A MIDI track
+/// with no instrument of its own whose instrument sits in an insert gets that insert's menu, as its instrument
+/// row does, rather than a second instrument.
 fn instrument_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
     match instrument_track(app.engine.session()) {
         Some(id) => {
-            ui.menu_button(crate::localization::text("Instrument"), |ui| crate::mix_window::instrument_menu(app, ui, id));
+            let insert = app.engine.session().track(id).and_then(crate::mix_window::midi_instrument_insert);
+            ui.menu_button(crate::localization::text("Instrument"), |ui| match insert {
+                Some(slot) => crate::mix_window::plugin_menu(app, ui, id, slot, true),
+                None => crate::mix_window::instrument_menu(app, ui, id),
+            });
         }
         None => {
             ui.add_enabled(false, egui::Button::new(crate::localization::text("Instrument")))

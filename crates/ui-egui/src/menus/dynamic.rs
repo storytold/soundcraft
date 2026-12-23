@@ -178,13 +178,20 @@ fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>,
     }
 }
 
-/// Track › Instrument for the selected instrument track: its instrument's name (and, for a
+/// Track › Instrument for the selected instrument track, or MIDI track: its instrument's name (and, for a
 /// built-in one, its parameters), then the built-in and hosted instruments, the current one
-/// checked. Disabled and empty with no instrument track selected.
+/// checked. Disabled and empty with neither selected. For a MIDI track with no instrument of its own whose
+/// instrument sits in an insert, only that instrument's name: it is changed in the insert, as its instrument row
+/// does, and nothing here would add a second instrument beside it.
 fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
     let Some(track) = super::instrument_track(app.engine.session()) else {
         return (false, Vec::new());
     };
+    let held = app.engine.session().track(track).and_then(|t| crate::mix_window::midi_instrument_insert(t).and_then(|k| t.mixer.inserts[k].as_ref()));
+    if let Some(held) = held {
+        let name = crate::mix_window::plugin_info(&held.plugin).map_or(held.plugin.as_str(), |p| p.name);
+        return (true, vec![Entry::disabled(name)]);
+    }
     let document = app.doc_epoch;
     let current = app.engine.session().track(track).and_then(|t| t.instrument.as_ref()).map(|i| i.plugin.clone());
     let mut out = Vec::new();
@@ -340,6 +347,25 @@ mod tests {
         let [_, Contents { entries, .. }] = submenus(&mut app);
         let now: Vec<_> = picks(&entries).into_iter().filter(|p| p.1).map(|p| p.0).collect();
         assert_eq!(now, ["Sampler"], "the check follows the pick");
+    }
+
+    /// A MIDI track whose instrument sits in an insert (an older session) shows that instrument, as its instrument
+    /// row does, and offers no pick that would add a second one beside it. With an instrument of its own, it picks.
+    #[test]
+    fn a_midi_tracks_instrument_in_an_insert_is_shown_not_picked() {
+        let mut app = app();
+        let midi = app.run("track.new", json!({"kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("edit.select", json!({"tracks": [midi]})).unwrap();
+        let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+        // `mix.insert` refuses an instrument now; a session saved before it did can still hold one.
+        app.engine.session_mut().track_mut(TrackId(midi)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+        let [_, Contents { enabled, entries, .. }] = submenus(&mut app);
+        assert!(enabled);
+        assert!(picks(&entries).is_empty());
+        assert!(matches!(entries.as_slice(), [Entry::Item { label, enabled: false, action: None, .. }] if label == instrument.name), "{entries:?}");
+        app.run("mix.instrument", json!({"track": midi, "plugin": "sampler"})).unwrap();
+        let [_, Contents { entries, .. }] = submenus(&mut app);
+        assert!(!picks(&entries).is_empty(), "with an instrument of its own, the menu picks again");
     }
 
     #[test]

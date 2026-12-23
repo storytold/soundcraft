@@ -795,7 +795,7 @@ fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y:
 /// A track's instrument in `r`, here and in the Edit window's Instruments column. False, with nothing drawn, on a
 /// track that has none and can't pick one.
 pub(crate) fn instrument_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) -> bool {
-    let slot = track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)));
+    let slot = instrument_insert(track);
     // Instrument and MIDI tracks pick the track's own instrument here; a MIDI track whose
     // only instrument sits in an insert slot (and any other strip with one) shows that insert.
     let own = track.kind == TrackKind::Instrument || (track.kind == TrackKind::Midi && (track.instrument.is_some() || slot.is_none()));
@@ -811,6 +811,17 @@ pub(crate) fn instrument_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: 
         None => return false,
     }
     true
+}
+
+/// The first insert of `track` that holds an instrument plugin.
+fn instrument_insert(track: &Track) -> Option<usize> {
+    track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)))
+}
+
+/// The insert that [`instrument_row`] shows as the instrument of a MIDI track with none of its own, a session
+/// saved with its instrument in an insert. The Track menu's Instrument entry works on that insert too.
+pub(crate) fn midi_instrument_insert(track: &Track) -> Option<usize> {
+    if track.kind == TrackKind::Midi && track.instrument.is_none() { instrument_insert(track) } else { None }
 }
 
 /// The insert and send sections.
