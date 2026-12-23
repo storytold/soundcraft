@@ -85,6 +85,20 @@ fn a_record_that_cannot_start_keeps_the_redo_list() {
     assert_eq!(h.state().engine.session().tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Guitar"]);
 }
 
+/// Undo can leave the session empty while a take is still being recorded: the hint's Record then refuses and adds no
+/// track, rather than keeping a track the running take doesn't belong to.
+#[test]
+fn a_record_while_a_take_is_running_adds_no_track() {
+    let mut h = harness(Engine::default());
+    h.state_mut().engine.transport.recording = true;
+    h.run_steps(3);
+    click_record(&mut h);
+    assert!(h.state().engine.session().tracks.is_empty(), "no track is added under a running take");
+    assert!(!h.state().engine.can_undo(), "and no undo step: {:?}", h.state().engine.undo_label());
+    assert!(h.state().ui.status.starts_with("Cannot record"), "the status gives the reason: {}", h.state().ui.status);
+    assert!(h.query_by_role_and_label(Role::Button, STARTS[2]).is_some(), "the hint stays");
+}
+
 /// With the Undo history full, the attempt pushes the oldest step out, and taking it back brings that step back.
 #[test]
 fn a_record_that_cannot_start_keeps_the_oldest_undo_step() {

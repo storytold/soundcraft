@@ -107,9 +107,14 @@ fn run(app: &mut SoundApp, action: Start) {
 /// rather than through the transport queue, so a pass that can't start (no input device, or none ready) is known at
 /// once: the new track is then taken back as a cancelled gesture, so the session and its history are as they were
 /// (the Redo list, and an entry the new step pushed past the history limit, come back), the hint stays and the status
-/// keeps the reason.
+/// keeps the reason. While a take is already being recorded nothing is made: the pass is refused up front.
 fn record_on_new_track(app: &mut SoundApp) -> Result<(), String> {
     const GESTURE: &str = "start_hint.record_on_new_track";
+    // Undo can take the only track away while its take is still being recorded: the hint shows again, but a new pass
+    // can't start under that one, and the running take must not count as this track's. Refused before anything changes.
+    if app.engine.transport.recording {
+        return Err(crate::localization::text("Cannot record: a take is already being recorded. Stop it first.").to_string());
+    }
     let made = {
         let _language = crate::localization::enter(app.ui.language);
         app.engine.execute_merged("track.new", &json!({}), GESTURE).map_err(|e| e.to_string())?
