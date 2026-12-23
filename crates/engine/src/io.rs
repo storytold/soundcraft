@@ -1919,6 +1919,10 @@ fn replace_resolved(
         // old file's permissions before anything is written to it.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        // On Windows it has the folder's access list until the swap: nobody else opens it while it
+        // is written.
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
         let mut f = match options.open(&tmp) {
             Ok(f) => f,
             Err(err) if matches!(err.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied) && tmp.exists() => continue,
@@ -3675,6 +3679,25 @@ mod export_replacement_tests {
         assert_eq!(bytes, b"old contents");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
         let _ = std::fs::remove_dir_all(dir);
+    }
+    /// Windows: the file an export is written through has the folder's access list, which may let in
+    /// people the old file's doesn't. Nobody opens it while it is written.
+    #[cfg(windows)]
+    #[test]
+    fn the_file_an_export_is_written_through_is_not_open_to_others() {
+        let dir = scratch("not-shared");
+        let path = dir.join("existing.mid");
+        std::fs::write(&path, b"old").unwrap();
+        let found = std::fs::metadata(&path).unwrap();
+        let through = temp_names(&path).next().unwrap();
+        replace_resolved(&path, Some(&found), b"new", false, |file, bytes| {
+            std::io::Write::write_all(file, bytes)?;
+            assert!(through.exists() && std::fs::File::open(&through).is_err(), "the new file can be read while it is written");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
     }
     /// Linux: a folder's default access-control list is handed down to the temporary file. The
     /// old file has none, so the file that takes its place has none either. Skipped where the
