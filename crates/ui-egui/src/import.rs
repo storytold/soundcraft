@@ -297,7 +297,13 @@ fn place(app: &mut SoundApp, job: Queued, name: &str) {
 fn keep_warnings(app: &mut SoundApp) {
     let session = app.engine.session_serial();
     app.imports.warnings.retain(|(s, _)| *s == session);
-    let earlier: Vec<&str> = app.imports.warnings.iter().map(|(_, w)| w.as_str()).filter(|w| !app.ui.status.contains(w)).collect();
+    // (compared whole: the name of one file can end like another's)
+    let mut earlier: Vec<&str> = Vec::new();
+    for (_, w) in &app.imports.warnings {
+        if *w != app.ui.status && !earlier.contains(&w.as_str()) {
+            earlier.push(w);
+        }
+    }
     if !earlier.is_empty() {
         // A status line just announced is announced as it now reads: another text would silence it.
         let announced = app.ui.announcement == app.ui.status;
@@ -490,17 +496,17 @@ mod tests {
     fn every_file_of_the_queue_that_warns_is_named() {
         let ctx = egui::Context::default();
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-        let (a, b) = (tone_wav("warned-a.wav"), tone_wav("warned-b.wav"));
-        for (path, name) in [(&a, "warned-a.wav"), (&b, "warned-b.wav")] {
+        let (a, b) = (tone_wav("Rain.wav"), tone_wav("Heavy Rain.wav"));
+        for (path, name) in [(&a, "Rain.wav"), (&b, "Heavy Rain.wav")] {
             app.ui.say(format!("{name} couldn't be copied."));
             app.imports.warnings.push((app.engine.session_serial(), app.ui.status.clone()));
             app.imports.queue.push_back(Queued::new(json!({"path": path})));
             keep_warnings(&mut app);
         }
-        assert_eq!(app.ui.status, "warned-b.wav couldn't be copied. · warned-a.wav couldn't be copied.");
+        assert_eq!(app.ui.status, "Heavy Rain.wav couldn't be copied. · Rain.wav couldn't be copied.");
         assert_eq!(app.ui.announcement, app.ui.status);
         settle(&mut app, &ctx);
-        assert!(app.ui.status.starts_with("Imported warned-b.wav · "), "{}", app.ui.status);
+        assert!(app.ui.status.starts_with("Imported Heavy Rain.wav · "), "{}", app.ui.status);
     }
 
     /// Issue #1089: several files picked in one Browse go to the queue, one entry each.
