@@ -147,7 +147,7 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
                     n.start = n.start.saturating_add(base);
                     // No longer than the time between two events of a MIDI file can be.
                     n.length = n.length.min(last.saturating_sub(n.start)).clamp(1, 0x0FFF_FFFF);
-                    notes.push((n, clip_end));
+                    notes.push(crate::edit::ClipNote { note: n, clip: c.id, clip_end, muted: c.muted });
                 }
                 let mut kept: Vec<soundcraft_midi::CtrlEvent> = Vec::new();
                 for ev in sequence.ctrls.iter().filter(|ev| ev.tick.saturating_add(base) < clip_end) {
@@ -176,7 +176,7 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
             }
         }
         crate::edit::end_overlong_notes(&mut notes);
-        seq.notes = notes.into_iter().map(|(n, _)| n).collect();
+        seq.notes = notes.into_iter().map(|n| n.note).collect();
         seq.sort();
         smf.tracks.push(soundcraft_midi::SmfTrack { name: t.name.clone(), sequence: seq });
     }

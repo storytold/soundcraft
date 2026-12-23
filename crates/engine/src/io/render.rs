@@ -161,7 +161,13 @@ pub(crate) fn last_ring_tick(s: &Session, clip: &Clip) -> i64 {
 /// The end of the last clip of `t`, or of its last note if that is later. 0 without clips.
 fn track_end(s: &Session, t: &soundcraft_model::Track) -> Samples {
     let end = t.clips().iter().map(Clip::end).max().unwrap_or(0);
-    end.max(soundcraft_mix::notes_end(s, t).min(end.saturating_add(s.sample_rate.samples(MOST_RING_SECS))))
+    end.max(soundcraft_mix::notes_end(s, t, s.sample_rate.samples(MOST_RING_SECS)))
+}
+
+/// Whether anything of `t` can reach the mix: it isn't muted, or it has a send before the fader, which
+/// plays on under a mute.
+fn may_be_heard(t: &soundcraft_model::Track) -> bool {
+    !t.mixer.mute || t.mixer.sends.iter().flatten().any(|send| send.pre_fader)
 }
 
 /// Where the session stops sounding: the end of the last clip, or of the last note, which can be
@@ -169,7 +175,7 @@ fn track_end(s: &Session, t: &soundcraft_model::Track) -> Samples {
 /// longer than a bounce can be.
 pub fn sounding_end(s: &Session) -> Samples {
     let end = s.content_end();
-    let notes = s.tracks.iter().filter(|t| t.instrument.is_some() && !t.inactive).map(|t| track_end(s, t)).max().unwrap_or(0);
+    let notes = s.tracks.iter().filter(|t| t.instrument.is_some() && !t.inactive && may_be_heard(t)).map(|t| track_end(s, t)).max().unwrap_or(0);
     end.max(notes.min(s.sample_rate.samples(super::MAX_BOUNCE_SECS)))
 }
 

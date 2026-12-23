@@ -398,6 +398,36 @@ mod tests {
     }
 
     #[test]
+    fn a_take_after_a_clip_ends_the_note_still_ringing_from_it() {
+        for locked in [false, true] {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 1000})).unwrap();
+            let c = e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap();
+            (c.length, c.edit_locked) = (12_000, locked);
+            let end = |e: &Engine| soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap(), 48_000 * 600);
+            let before = end(&e);
+            crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 12_000, 24_000, Sequence::default()));
+            assert_eq!(end(&e), if locked { before } else { 12_000 });
+        }
+    }
+
+    #[test]
+    fn a_take_leaves_a_note_alone_that_another_clip_already_ended() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        for (start, length) in [(0, 9600), (24_000, 240)] {
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": start, "end": start + 24_000})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": length})).unwrap();
+        }
+        let first = |e: &Engine| e.session().track(t).unwrap().clips()[0].content.clone();
+        let before = first(&e);
+        crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 72_000, 24_000, Sequence::default()));
+        assert!(first(&e) == before);
+    }
+
+    #[test]
     fn a_take_ends_a_held_note_that_real_time_properties_stretch() {
         for (properties, length) in
             [(json!({"duration": 200}), 3000), (json!({"duration": 200}), 1500), (json!({"duration": 50, "delay": 300}), 5000)]
@@ -409,9 +439,9 @@ mod tests {
             for (k, v) in properties.as_object().unwrap() {
                 e.session_mut().edit.values.insert(format!("rtp.{}.{k}", t.0), v.as_f64().unwrap());
             }
-            assert!(soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap()) > 48_000);
+            assert!(soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap(), 48_000 * 600) > 48_000);
             crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 48_000, 24_000, Sequence::default()));
-            let end = soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap());
+            let end = soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap(), 48_000 * 600);
             assert!((47_900..=48_000).contains(&end), "{properties}, {length} ticks: ends at {end}");
         }
         // With a negative delay a note after the take can play before it. It isn't the take's to change.

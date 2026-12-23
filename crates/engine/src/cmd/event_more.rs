@@ -613,12 +613,12 @@ fn midi_tick_notes(s: &Session, tracks: &[TrackId]) -> Vec<(i64, i64, u8)> {
             for n in &sequence.notes {
                 let start = base.saturating_add(n.start);
                 if start < end && n.length > 0 {
-                    held.push((soundcraft_midi::Note { start, ..*n }, end));
+                    held.push(crate::edit::ClipNote { note: soundcraft_midi::Note { start, ..*n }, clip: c.id, clip_end: end, muted: c.muted });
                 }
             }
         }
         crate::edit::end_overlong_notes(&mut held);
-        notes.extend(held.iter().map(|(n, _)| (n.start, n.start.saturating_add(n.length), n.pitch)));
+        notes.extend(held.iter().map(|n| n.note).map(|n| (n.start, n.start.saturating_add(n.length), n.pitch)));
     }
     notes.sort_unstable_by_key(|n| n.0);
     notes
@@ -649,7 +649,7 @@ fn extract_chords(e: &mut Engine, p: &Value) -> Result<Value> {
     if tracks.is_empty() {
         tracks = s.tracks.iter().filter(|t| t.kind.is_midi()).map(|t| t.id).collect();
     }
-    // Absolute (tick) notes from every MIDI clip on those tracks, cut to their clip.
+    // Absolute (tick) notes from every MIDI clip on those tracks, as long as they sound.
     let notes = midi_tick_notes(s, &tracks);
     let mut bar = s.tempo.bar_beat_at_tick(t0).bar;
     let mut sounding: Vec<(i64, i64, u8)> = Vec::new();

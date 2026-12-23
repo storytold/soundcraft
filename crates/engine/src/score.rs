@@ -85,14 +85,15 @@ pub fn layout(s: &Session, tracks: &[TrackId]) -> Vec<Part> {
                 if st < base || st >= end || n.length <= 0 {
                     continue;
                 }
-                held.push((soundcraft_midi::Note { start: st, length: n.length.min(last - st), ..*n }, end));
+                let note = soundcraft_midi::Note { start: st, length: n.length.min(last - st), ..*n };
+                held.push(crate::edit::ClipNote { note, clip: c.id, clip_end: end, muted: false });
             }
         }
         // A note longer than its clip is written as long as it sounds.
         crate::edit::end_overlong_notes(&mut held);
         let notes = held
             .iter()
-            .map(|(n, _)| {
+            .map(|crate::edit::ClipNote { note: n, .. }| {
                 let a = quantize(n.start);
                 (a, quantize(n.start.saturating_add(n.length)).max(a + 1), n.pitch)
             })

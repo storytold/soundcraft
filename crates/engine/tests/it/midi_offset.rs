@@ -184,3 +184,36 @@ fn a_score_writes_a_note_longer_than_its_clip_in_full() {
     let written: Vec<_> = part.measures.iter().flat_map(|m| &m.items).filter(|n| !n.pitches.is_empty()).map(|n| n.units).collect();
     assert_eq!(written, [16], "a whole note, in sixteenths");
 }
+
+#[test]
+fn a_note_is_written_only_until_an_overlapping_clip_takes_over() {
+    let mut e = Engine::default();
+    let track = e.execute("track.new", &json!({"kind": "instrument", "instrument": "subtractive_synth"})).unwrap()["tracks"][0].as_u64().unwrap();
+    let t = soundcraft_model::TrackId(track);
+    let s = e.session_mut();
+    // The second clip starts inside the first, whose note is longer than its clip.
+    for (start, length) in [(0, 3840), (24_000, 240)] {
+        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length };
+        let clip =
+            soundcraft_model::Clip::midi(s.new_clip_id(), "m", start, 48_000, soundcraft_midi::Sequence { notes: vec![note], ..Default::default() });
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+    }
+    let part = &soundcraft_engine::score::layout(e.session(), &[])[0];
+    let written: Vec<_> = part.measures.iter().flat_map(|m| &m.items).filter(|n| !n.pitches.is_empty()).map(|n| n.units).collect();
+    assert_eq!(written, [4, 1], "a quarter note, then a sixteenth");
+}
+
+#[test]
+fn a_muted_track_makes_a_bounce_longer_only_through_a_send_before_its_fader() {
+    let mut e = Engine::default();
+    let (track, _) = note_past_its_clip(&mut e, 15_360);
+    let t = soundcraft_model::TrackId(track);
+    let ringing = soundcraft_engine::io::sounding_end(e.session());
+    e.session_mut().track_mut(t).unwrap().mixer.mute = true;
+    let muted = soundcraft_engine::io::sounding_end(e.session());
+    assert!(muted < ringing);
+    let mut send = soundcraft_model::SendSlot::new(soundcraft_model::Route::None);
+    send.pre_fader = true;
+    e.session_mut().track_mut(t).unwrap().mixer.sends[0] = Some(send);
+    assert_eq!(soundcraft_engine::io::sounding_end(e.session()), ringing);
+}

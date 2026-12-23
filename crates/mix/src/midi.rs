@@ -41,11 +41,28 @@ const PITCHES: usize = 128;
 #[derive(Clone, Copy)]
 struct NoteEnd {
     clip: ClipId,
-    /// In ticks from the session start.
+    /// Where the note began and where it ends, in ticks from the session start.
+    start: i64,
     tick: i64,
     /// The note is longer than its clip, so it goes on over whatever follows the clip.
     past_clip: bool,
 }
+
+/// A note of a clip that starts (with a velocity) or ends in the block.
+#[derive(Clone, Copy)]
+struct NoteEvent {
+    at: usize,
+    /// Where the event is, in ticks from the session start.
+    tick: i64,
+    pitch: u8,
+    on: Option<(u8, NoteEnd)>,
+    /// The order it was found in, for events at one tick.
+    seq: usize,
+}
+
+/// How many note events of a block are put in order at once. More than that in one block still
+/// play, in this many at a time.
+const EVENTS: usize = 512;
 
 /// The notes a track's clips hold on its instrument, by pitch (instruments end notes by pitch), and
 /// when each one ends. A note can end long after its clip, when the clip itself is no longer looked
@@ -53,11 +70,13 @@ struct NoteEnd {
 pub(crate) struct ClipNotes {
     pitches: Vec<u8>,
     ends: [Option<NoteEnd>; PITCHES],
+    /// The note events of the block being played, empty between blocks.
+    events: Vec<NoteEvent>,
 }
 
 impl ClipNotes {
     pub(crate) fn new() -> Self {
-        Self { pitches: Vec::with_capacity(PITCHES), ends: [None; PITCHES] }
+        Self { pitches: Vec::with_capacity(PITCHES), ends: [None; PITCHES], events: Vec::with_capacity(EVENTS) }
     }
 
     pub(crate) fn pitches(&self) -> &[u8] {
@@ -114,6 +133,12 @@ impl RealTime {
         }
     }
 
+    /// Whether `n` can still sound `tick` ticks after its clip starts: quick, and never wrongly no.
+    fn may_reach(&self, n: &Note, tick: i64) -> bool {
+        let length = if self.duration > 1.0 { n.length.saturating_mul(10) } else { n.length };
+        n.start.saturating_add(self.delay.max(0)).max(0).saturating_add(length.max(1)) >= tick
+    }
+
     /// `n` as it plays.
     fn play(&self, n: &Note) -> Note {
         let mut n = *n;
@@ -125,18 +150,43 @@ impl RealTime {
     }
 }
 
+/// Whether the tick `start` plays before the sample `edge`, which is at about `edge_tick`. Only a tick
+/// right at the edge is converted, so that going over a long sequence costs a comparison per note.
+fn starts_before(s: &Session, start: i64, edge_tick: i64, edge: Samples) -> bool {
+    let apart = start.saturating_sub(edge_tick);
+    apart < -1 || (apart <= 1 && s.tempo.tick_to_samples(start, s.sample_rate) < edge)
+}
+
 /// Where the last note of the track's clips ends, which can be after the last clip. 0 without notes.
-pub fn notes_end(s: &Session, t: &Track) -> Samples {
+/// A note counts as ending no later than `most_ring` samples after its own clip.
+pub fn notes_end(s: &Session, t: &Track, most_ring: Samples) -> Samples {
+    let sr = s.sample_rate;
     let props = RealTime::of(s, t);
-    let mut last: Samples = 0;
+    // Pitch, start and end of each note, and whether it outlasts its clip.
+    let mut notes: Vec<(u8, i64, i64, bool)> = Vec::new();
     for clip in t.clips().iter().filter(|c| !c.muted) {
         let ClipContent::Midi { sequence } = &clip.content else { continue };
-        let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
-        let len = s.tempo.samples_to_ticks(clip.end(), s.sample_rate).saturating_sub(base);
-        let end = sequence.notes.iter().map(|n| props.play(n)).filter(|n| n.start < len).map(|n| n.start.saturating_add(n.length)).max();
-        last = last.max(end.map_or(0, |e| s.tempo.tick_to_samples(base.saturating_add(e), s.sample_rate)));
+        let base = s.tempo.samples_to_ticks(clip.start, sr);
+        let clip_end = s.tempo.samples_to_ticks(clip.end(), sr);
+        let latest = s.tempo.samples_to_ticks(clip.end().saturating_add(most_ring), sr);
+        for n in sequence.notes.iter().map(|n| props.play(n)) {
+            let start = base.saturating_add(n.start);
+            if starts_before(s, start, clip_end, clip.end()) {
+                let end = start.saturating_add(n.length).min(latest);
+                notes.push((n.pitch, start, end, end > clip_end));
+            }
+        }
     }
-    if last > 0 { last.saturating_add(midi_offset(s, t)).max(0) } else { 0 }
+    notes.sort_by_key(|n| (n.0, n.1));
+    let mut last = 0;
+    for (i, &(pitch, _, end, past_clip)) in notes.iter().enumerate() {
+        // The next note of its pitch ends a note that outlasts its clip, and lasts longer itself.
+        let replaced = past_clip && notes.get(i + 1).is_some_and(|next| next.0 == pitch && next.1 < end);
+        if !replaced {
+            last = last.max(end);
+        }
+    }
+    if last > 0 { s.tempo.tick_to_samples(last, sr).saturating_add(midi_offset(s, t)).max(0) } else { 0 }
 }
 
 /// Shorten `n`, a note of a clip on `t`, so that it plays no further than `tick` (both in ticks from
@@ -159,41 +209,170 @@ fn release_note(inst: &mut PluginSlot, notes: &mut ClipNotes, live: &mut LiveNot
     notes.release(pitch);
 }
 
-/// Strike the notes that still sound at `pos` although their clip ended there or before, unless a
-/// later note of the same pitch took over.
-fn chase_past_clips(s: &Session, t: &Track, pos: Samples, props: RealTime, inst: &mut PluginSlot, notes: &mut ClipNotes) {
+/// The last note of each pitch that starts before `pos` in the clips, over by then or not: its velocity,
+/// its end, and if its clip is over at `pos`. By where it starts: a clip that starts first can hold the
+/// later note. Only the `wanted` pitches, and nothing from clips that are over by `since`.
+fn last_started(
+    s: &Session,
+    t: &Track,
+    pos: Samples,
+    since: Samples,
+    props: RealTime,
+    wanted: impl Fn(u8) -> bool,
+) -> [Option<(u8, NoteEnd, bool)>; PITCHES] {
     let sr = s.sample_rate;
     let pos_tick = s.tempo.samples_to_ticks(pos, sr);
-    let mut ringing: [Option<(u8, NoteEnd)>; PITCHES] = [None; PITCHES];
-    for clip in t.clips().iter().filter(|c| !c.muted && c.start <= pos) {
+    let mut latest: [Option<(u8, NoteEnd, bool)>; PITCHES] = [None; PITCHES];
+    for clip in t.clips().iter().filter(|c| !c.muted && c.start < pos && c.end() > since) {
         let ClipContent::Midi { sequence } = &clip.content else { continue };
         let base = s.tempo.samples_to_ticks(clip.start, sr);
+        let clip_end = s.tempo.samples_to_ticks(clip.end(), sr);
         for n in &sequence.notes {
             let n = props.play(n);
             let start = base.saturating_add(n.start);
+            let Some(slot) = latest.get_mut(usize::from(n.pitch)).filter(|l| l.is_none_or(|(_, e, _)| e.start <= start)) else { continue };
+            if !wanted(n.pitch) || !starts_before(s, start, pos_tick, pos) || !starts_before(s, start, clip_end, clip.end()) {
+                continue;
+            }
             let tick = start.saturating_add(n.length);
-            // By tick first, one tick wider so rounding never drops a note: of all the notes before
-            // `pos`, only one that may still sound, or may have taken over from one, is converted.
-            let taken = ringing.get(usize::from(n.pitch)).is_some_and(Option::is_some);
-            if start > pos_tick.saturating_add(1) || (tick < pos_tick && !taken) {
-                continue;
-            }
-            let on = s.tempo.tick_to_samples(start, sr);
-            if on > pos || on >= clip.end() {
-                continue;
-            }
-            let past = clip.end() <= pos && on < pos && s.tempo.tick_to_samples(tick, sr) > pos;
-            if let Some(r) = ringing.get_mut(usize::from(n.pitch)) {
-                *r = past.then_some((n.velocity, NoteEnd { clip: clip.id, tick, past_clip: true }));
-            }
+            let past_clip = tick > clip_end || s.tempo.tick_to_samples(tick, sr) > clip.end();
+            *slot = Some((n.velocity, NoteEnd { clip: clip.id, start, tick, past_clip }, clip.end() < pos));
         }
     }
-    for (pitch, r) in (0u8..).zip(ringing) {
-        if let Some((velocity, end)) = r {
+    latest
+}
+
+/// The notes that still sound at `pos` although their clip ended there or before, by pitch, with their
+/// velocity. Not one that a later note of the same pitch took over from.
+fn ringing_past_clips(s: &Session, t: &Track, pos: Samples, props: RealTime) -> [Option<(u8, NoteEnd)>; PITCHES] {
+    let sr = s.sample_rate;
+    let mut ringing = [None; PITCHES];
+    // Most songs have none, and a note that is over is quickly passed: so first which pitches may
+    // ring, and since when, and then only those, from the clips since then.
+    let pos_tick = s.tempo.samples_to_ticks(pos, sr);
+    let mut pitches = [false; PITCHES];
+    let mut since: Option<i64> = None;
+    for clip in t.clips().iter().filter(|c| !c.muted && c.end() <= pos) {
+        let ClipContent::Midi { sequence } = &clip.content else { continue };
+        let left = pos_tick.saturating_sub(s.tempo.samples_to_ticks(clip.start, sr)).saturating_sub(1);
+        for n in sequence.notes.iter().filter(|n| props.may_reach(n, left)) {
+            let n = props.play(n);
+            if let Some(p) = pitches.get_mut(usize::from(n.pitch)) {
+                *p = true;
+            }
+            since = Some(since.map_or(clip.start, |x| x.min(clip.start)));
+        }
+    }
+    let Some(since) = since else { return ringing };
+    // A note that starts right at `pos` takes over too.
+    let latest = last_started(s, t, pos.saturating_add(1), since, props, |p| pitches.get(usize::from(p)).is_some_and(|x| *x));
+    for (r, note) in ringing.iter_mut().zip(latest) {
+        *r = note
+            .filter(|(_, e, clip_over)| *clip_over && s.tempo.tick_to_samples(e.start, sr) < pos && s.tempo.tick_to_samples(e.tick, sr) > pos)
+            .map(|(velocity, e, _)| (velocity, NoteEnd { past_clip: true, ..e }));
+    }
+    ringing
+}
+
+/// The notes that still sound at `pos` after their clip has ended: each one's clip, and its place in the
+/// clip's sequence.
+pub fn notes_ringing_at(s: &Session, t: &Track, pos: Samples) -> Vec<(ClipId, usize)> {
+    let props = RealTime::of(s, t);
+    let find = |(pitch, r): (u8, Option<(u8, NoteEnd)>)| {
+        let (_, end) = r?;
+        let clip = t.clips().iter().find(|c| c.id == end.clip)?;
+        let ClipContent::Midi { sequence } = &clip.content else { return None };
+        let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+        let same = |n: &Note| {
+            let n = props.play(n);
+            n.pitch == pitch && base.saturating_add(n.start) == end.start
+        };
+        let at = sequence.notes.iter().rposition(same)?;
+        Some((clip.id, at))
+    };
+    (0u8..).zip(ringing_past_clips(s, t, pos, props)).filter_map(find).collect()
+}
+
+/// Strike the notes that still sound at `pos` although their clip ended there or before.
+fn chase_past_clips(s: &Session, t: &Track, pos: Samples, props: RealTime, inst: &mut PluginSlot, notes: &mut ClipNotes) {
+    for (pitch, note) in (0u8..).zip(ringing_past_clips(s, t, pos, props)) {
+        if let Some((velocity, end)) = note {
             inst.plugin.note_on(0, pitch, velocity);
             notes.hold(pitch, end);
         }
     }
+}
+
+/// Bring the held notes in line with the clips, which may have been edited since the notes began. A
+/// note that is now longer or shorter gets its new end, also when it moved to another clip (a
+/// consolidate). One that was deleted or muted, or that is over by now, ends here.
+fn follow_edits(s: &Session, t: &Track, pos: Samples, props: RealTime, inst: &mut PluginSlot, notes: &mut ClipNotes, live: &mut LiveNotes) {
+    if notes.pitches().is_empty() {
+        return;
+    }
+    let sr = s.sample_rate;
+    let mut found: [Option<NoteEnd>; PITCHES] = [None; PITCHES];
+    for clip in t.clips().iter().filter(|c| !c.muted && notes.pitches().iter().any(|p| notes.end(*p).is_some_and(|e| e.clip == c.id))) {
+        let ClipContent::Midi { sequence } = &clip.content else { continue };
+        let base = s.tempo.samples_to_ticks(clip.start, sr);
+        let clip_end = s.tempo.samples_to_ticks(clip.end(), sr);
+        for n in &sequence.notes {
+            let n = props.play(n);
+            let start = base.saturating_add(n.start);
+            if !notes.end(n.pitch).is_some_and(|e| e.clip == clip.id && e.start == start) || !starts_before(s, start, clip_end, clip.end()) {
+                continue;
+            }
+            let tick = start.saturating_add(n.length);
+            if let Some(slot) = found.get_mut(usize::from(n.pitch)) {
+                *slot = Some(NoteEnd { clip: clip.id, start, tick, past_clip: s.tempo.tick_to_samples(tick, sr) > clip.end() });
+            }
+        }
+    }
+    let lost = |found: &[Option<NoteEnd>; PITCHES], p: u8| found.get(usize::from(p)).is_some_and(Option::is_none);
+    // Only after an edit: a held note that is no longer where it was.
+    if notes.pitches().iter().any(|p| lost(&found, *p)) {
+        let latest = last_started(s, t, pos, Samples::MIN, props, |p| notes.end(p).is_some() && lost(&found, p));
+        for (slot, note) in found.iter_mut().zip(latest) {
+            *slot = slot.or(note.map(|(_, e, _)| e));
+        }
+    }
+    for (pitch, found) in (0u8..).zip(found) {
+        if notes.end(pitch).is_none() {
+            continue;
+        }
+        match found.filter(|e| s.tempo.tick_to_samples(e.tick, sr) >= pos) {
+            Some(end) => notes.hold(pitch, end),
+            None => release_note(inst, notes, live, pitch, 0),
+        }
+    }
+}
+
+/// Send the collected note events in the order they happen, whatever clips they come from: the last
+/// note to start is the one that goes on.
+fn play_events(s: &Session, pos: Samples, chase: bool, inst: &mut PluginSlot, notes: &mut ClipNotes, live: &mut LiveNotes) {
+    let mut events = std::mem::take(&mut notes.events);
+    // At one tick, ends come before starts. Sorted in place, so nothing allocates.
+    events.sort_unstable_by_key(|e| (e.tick, e.on.is_some(), e.seq));
+    for e in &events {
+        let Some((velocity, end)) = e.on else {
+            release_note(inst, notes, live, e.pitch, e.at);
+            continue;
+        };
+        // A note still ringing past the end of another clip stops here, so that its own end can't
+        // cut this one.
+        if let Some(old) = notes.end(e.pitch).filter(|o| o.past_clip && o.clip != end.clip) {
+            // Starting inside both, the later one already sounds.
+            if chase && old.start > end.start {
+                continue;
+            }
+            let old_off = s.tempo.tick_to_samples(old.tick, s.sample_rate).saturating_sub(pos);
+            release_note(inst, notes, live, e.pitch, e.at.min(usize::try_from(old_off).unwrap_or(0)));
+        }
+        inst.plugin.note_on(e.at, e.pitch, velocity);
+        notes.hold(e.pitch, end);
+    }
+    events.clear();
+    notes.events = events;
 }
 
 /// Send note on/offs and controllers for MIDI clips overlapping the block. With `chase` (the
@@ -229,6 +408,8 @@ pub(crate) fn schedule_notes(
     let props = RealTime::of(s, t);
     if chase {
         chase_past_clips(s, t, pos, props, inst, notes);
+    } else {
+        follow_edits(s, t, pos, props, inst, notes, live);
     }
     for clip in t.clips() {
         if clip.muted {
@@ -257,25 +438,35 @@ pub(crate) fn schedule_notes(
             if on >= clip.end() {
                 continue;
             }
-            let note_end = NoteEnd { clip: clip.id, tick, past_clip: off > clip.end() };
+            let ending = NoteEnd { clip: clip.id, start: base.saturating_add(n.start), tick, past_clip: off > clip.end() };
+            if notes.events.len() + 2 > EVENTS {
+                play_events(s, pos, chase, inst, notes, live);
+            }
             if (on >= pos && on < end) || (chase && on < pos && off > pos && clip.end() > pos) {
                 let at = usize::try_from(on - pos).unwrap_or(0);
-                // A note still ringing past the end of another clip stops here, so that its own end
-                // can't cut this one.
-                if let Some(old) = notes.end(n.pitch).filter(|e| e.past_clip && e.clip != clip.id) {
-                    let old_off = s.tempo.tick_to_samples(old.tick, sr).saturating_sub(pos);
-                    release_note(inst, notes, live, n.pitch, at.min(usize::try_from(old_off).unwrap_or(0)));
-                }
-                inst.plugin.note_on(at, n.pitch, n.velocity);
-                notes.hold(n.pitch, note_end);
-            } else if on < pos && off > pos && notes.end(n.pitch).is_some_and(|e| e.clip == clip.id) {
-                // The clip or the note may have been edited since the note began.
-                notes.hold(n.pitch, note_end);
+                notes.events.push(NoteEvent { at, tick: ending.start, pitch: n.pitch, on: Some((n.velocity, ending)), seq: notes.events.len() });
             }
-            if !note_end.past_clip && off >= pos && off < end {
-                release_note(inst, notes, live, n.pitch, usize::try_from(off - pos).unwrap_or(0));
+            if !ending.past_clip && off >= pos && off < end {
+                notes.events.push(NoteEvent { at: usize::try_from(off - pos).unwrap_or(0), tick, pitch: n.pitch, on: None, seq: notes.events.len() });
             }
         }
+    }
+    play_events(s, pos, chase, inst, notes, live);
+    // The notes that outlast their clips. By tick first: only the ones ending about now are converted.
+    let last = s.tempo.samples_to_ticks(end, sr).saturating_add(1);
+    for pitch in 0..PITCHES as u8 {
+        let Some(e) = notes.end(pitch).filter(|e| e.tick <= last) else { continue };
+        let off = s.tempo.tick_to_samples(e.tick, sr);
+        if off < end {
+            release_note(inst, notes, live, pitch, usize::try_from(off - pos).unwrap_or(0));
+        }
+    }
+    // The controllers come after the notes: a pedal that goes down as a note ends doesn't catch it.
+    for clip in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&Range { start: pos, end })) {
+        let ClipContent::Midi { sequence } = &clip.content else { continue };
+        let base = s.tempo.samples_to_ticks(clip.start, sr);
+        let near = s.tempo.samples_to_ticks(pos, sr).saturating_sub(base).saturating_sub(1)
+            ..=s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_add(1);
         // Events before tick 0 are what a start trim hid: they don't play.
         for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
             let tick = delayed_tick(c.tick, props.delay);
@@ -286,15 +477,6 @@ pub(crate) fn schedule_notes(
             if at >= pos && at < end && at < clip.end() {
                 inst.plugin.midi(usize::try_from(at - pos).unwrap_or(0), ctrl_message(c.kind, c.value, props.transpose));
             }
-        }
-    }
-    // The notes that outlast their clips. By tick first: only the ones ending about now are converted.
-    let last = s.tempo.samples_to_ticks(end, sr).saturating_add(1);
-    for pitch in 0..PITCHES as u8 {
-        let Some(e) = notes.end(pitch).filter(|e| e.tick <= last) else { continue };
-        let off = s.tempo.tick_to_samples(e.tick, sr);
-        if off < end {
-            release_note(inst, notes, live, pitch, usize::try_from(off - pos).unwrap_or(0));
         }
     }
 }

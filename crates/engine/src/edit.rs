@@ -311,24 +311,38 @@ pub fn take_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
     copy_range(s, track, range).into_iter().filter(|c| !locked(c)).collect()
 }
 
+/// A note on its way into one sequence with the notes of other clips.
+pub(crate) struct ClipNote {
+    pub note: soundcraft_midi::Note,
+    pub clip: ClipId,
+    /// The tick its clip ends at, on the same time line as the note.
+    pub clip_end: i64,
+    /// Its clip is muted: the note is kept, but it doesn't end another one.
+    pub muted: bool,
+}
+
 /// End the notes that are longer than their clip where they stop sounding once clips are put together
-/// in one sequence: at the next note of the same pitch from another clip. `notes` holds each note
-/// with the tick its clip ends at, on one time line.
-pub(crate) fn end_overlong_notes(notes: &mut [(soundcraft_midi::Note, i64)]) {
-    notes.sort_by_key(|(n, _)| n.start);
-    // The start of the nearest later note of each pitch, going backwards. A note that starts before
-    // the clip end is from the same clip, and those overlap as they always did.
-    let mut starts: std::collections::HashMap<u8, Vec<i64>> = std::collections::HashMap::new();
-    for (n, clip_end) in notes.iter_mut().rev() {
-        let later = starts.entry(n.pitch).or_default();
-        if n.start.saturating_add(n.length) > *clip_end {
-            // `later` runs from the last start to the first.
-            let at = later.partition_point(|s| *s >= *clip_end);
-            if let Some(next) = at.checked_sub(1).and_then(|i| later.get(i)) {
-                n.length = n.length.min(next.saturating_sub(n.start)).max(1);
-            }
+/// in one sequence: at the next note of the same pitch from another clip. Notes of one clip overlap as
+/// they always did.
+pub(crate) fn end_overlong_notes(notes: &mut [ClipNote]) {
+    notes.sort_by_key(|n| n.note.start);
+    // Going backwards, for each pitch: the nearest later note, and the nearest one from another clip
+    // than that.
+    let mut later: std::collections::HashMap<u8, [Option<(i64, ClipId)>; 2]> = std::collections::HashMap::new();
+    for ClipNote { note: n, clip, clip_end, muted } in notes.iter_mut().rev() {
+        let near = later.entry(n.pitch).or_default();
+        if n.start.saturating_add(n.length) > *clip_end
+            && let Some((next, _)) = near.iter().flatten().find(|(_, c)| c != clip)
+        {
+            n.length = n.length.min(next.saturating_sub(n.start)).max(1);
         }
-        later.push(n.start);
+        if *muted {
+            continue;
+        }
+        if near[0].is_some_and(|(_, c)| c != *clip) {
+            near[1] = near[0];
+        }
+        near[0] = Some((n.start, *clip));
     }
 }
 
@@ -347,7 +361,7 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
             let ClipContent::Midi { sequence } = part.content else { continue };
             for mut n in sequence.notes.into_iter().filter(|n| (0..len).contains(&n.start)) {
                 n.start += at;
-                notes.push((n, at + len));
+                notes.push(ClipNote { note: n, clip: part.id, clip_end: at + len, muted: false });
             }
             for mut c in sequence.ctrls.into_iter().filter(|c| (0..len).contains(&c.tick)) {
                 c.tick += at;
@@ -360,7 +374,7 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
         }
     }
     end_overlong_notes(&mut notes);
-    merged.notes = notes.into_iter().map(|(n, _)| n).collect();
+    merged.notes = notes.into_iter().map(|n| n.note).collect();
     merged.sort();
     let id = s.new_clip_id();
     place_clip(s, track, Clip::midi(id, name, range.start, range.len(), merged));
@@ -398,22 +412,33 @@ pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
     }
 }
 
-/// Place a recorded MIDI take. A note of the clip it cuts into that is still held where the take
-/// begins ends there, rather than ringing over what was just played.
+/// Place a recorded MIDI take. A note that is still held where the take begins ends there, rather
+/// than ringing over what was just played, whether the take cuts into its clip or comes after it.
+/// Locked clips stay as they are.
 pub fn place_midi_take(s: &mut Session, track: TrackId, take: Clip) {
     let at = take.start;
-    let ends: Vec<(ClipId, i64)> = {
+    let mut ended: Vec<(ClipId, usize, soundcraft_midi::Note)> = Vec::new();
+    if let Some(tr) = s.track(track) {
         let t = TimeCtx::of(s);
-        let clips = s.track(track).map(|x| x.clips()).unwrap_or_default();
-        clips.iter().filter(|c| !locked(c) && c.start < at && at < c.end()).map(|c| (c.id, t.ticks(at).saturating_sub(t.ticks(c.start)))).collect()
-    };
-    for (id, end) in ends {
-        let Some(ClipContent::Midi { mut sequence }) = s.find_clip(id).map(|(_, c)| c.content.clone()) else { continue };
-        if let Some(t) = s.track(track) {
-            sequence.notes.iter_mut().filter(|n| n.start < end).for_each(|n| soundcraft_mix::end_note_at(s, t, n, end));
+        let ringing = soundcraft_mix::notes_ringing_at(s, tr, at);
+        for c in tr.clips().iter().filter(|c| !locked(c) && c.start < at) {
+            let ClipContent::Midi { sequence } = &c.content else { continue };
+            let end = t.ticks(at).saturating_sub(t.ticks(c.start));
+            let cut = at < c.end();
+            for (i, n) in sequence.notes.iter().enumerate().filter(|(i, n)| n.start < end && (cut || ringing.contains(&(c.id, *i)))) {
+                let mut short = *n;
+                soundcraft_mix::end_note_at(s, tr, &mut short, end);
+                if short.length != n.length {
+                    ended.push((c.id, i, short));
+                }
+            }
         }
-        if let Some(c) = s.find_clip_mut(id) {
-            c.content = ClipContent::Midi { sequence };
+    }
+    for (id, i, note) in ended {
+        if let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(id).map(|c| &mut c.content)
+            && let Some(n) = sequence.notes.get_mut(i)
+        {
+            *n = note;
         }
     }
     place_clip(s, track, take);

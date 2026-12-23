@@ -79,8 +79,8 @@ program changes. What a pass records is settled when it starts: a track put in r
 runs is recorded from the next pass, and one taken out of record keeps what it recorded. A track
 that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
-from the start of the range. A note of the clip that the take cuts into, still held where the take
-begins, ends there.
+from the start of the range. An earlier note that still sounds where the take begins ends there,
+unless its clip is locked.
 One **Undo** removes the take.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of

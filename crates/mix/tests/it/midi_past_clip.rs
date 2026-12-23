@@ -218,3 +218,97 @@ fn a_clip_cut_inside_a_held_note_sounds_as_it_did() {
     assert!(loud > 0.01, "the synth sounds: {loud}");
     assert!(apart < loud * 1e-4, "{apart} of {loud}");
 }
+
+#[test]
+fn a_ringing_note_follows_edits_to_its_clip() {
+    let tail = || {
+        let mut rig = Rig::new(&[(0, Q, &[(60, 480, 9600)])]);
+        assert_eq!(rig.play(0, 2 * Q), [(Q / 2, 60, true)]);
+        rig
+    };
+    let off = |heard: Heard| match heard[..] {
+        [(at, 60, false)] => at,
+        _ => panic!("one end: {heard:?}"),
+    };
+    // Its clip deleted or muted, or the note itself deleted: it ends at once.
+    let edits: [fn(&mut Vec<Clip>); 3] =
+        [Vec::clear, |c| c[0].muted = true, |c| c[0].content = soundcraft_model::ClipContent::Midi { sequence: sequence(&[]) }];
+    for edit in edits {
+        let mut rig = tail();
+        let now = rig.ran;
+        edit(rig.clips());
+        assert_eq!(off(rig.play_on(4 * Q)), now);
+    }
+    // Made shorter: it ends at its new end, or at once if that is over.
+    for (length, end) in [(2400, Some(3 * Q)), (960, None)] {
+        let mut rig = tail();
+        let now = rig.ran;
+        rig.clips()[0].content = soundcraft_model::ClipContent::Midi { sequence: sequence(&[(60, 480, length)]) };
+        assert_eq!(off(rig.play_on(4 * Q)), end.unwrap_or(now));
+    }
+    // It never takes the end of an older note that it had replaced.
+    let mut rig = Rig::new(&[(0, Q, &[(60, 0, 9600)]), (Q, 4 * Q, &[(60, 0, 1920)])]);
+    rig.play(0, 2 * Q);
+    let now = rig.ran;
+    rig.clips()[1].content = soundcraft_model::ClipContent::Midi { sequence: sequence(&[(60, 0, 480)]) };
+    assert_eq!(off(rig.play_on(12 * Q)), now);
+    // Of two notes in a clip that is split between them, the one that sounds keeps its end.
+    let mut rig = Rig::new(&[(0, Q, &[(60, 0, 4800), (60, 480, 1440)])]);
+    rig.play(0, Q + Q / 4);
+    let id = rig.s.new_clip_id();
+    rig.clips()[0].trim_end_to(Q / 4);
+    rig.clips().push(Clip::midi(id, "right", Q / 4, Q * 3 / 4, sequence(&[(60, 240, 1440)])));
+    assert_eq!(off(rig.play_on(6 * Q)), 2 * Q);
+    // The same note in a new clip, as after a consolidate, plays on.
+    let mut rig = tail();
+    let id = rig.s.new_clip_id();
+    *rig.clips() = vec![Clip::midi(id, "new", 0, 8 * Q, sequence(&[(60, 480, 2400)]))];
+    assert_eq!(off(rig.play_on(4 * Q)), 3 * Q);
+}
+
+#[test]
+fn the_note_that_starts_last_goes_on_whatever_clip_comes_first() {
+    // The first clip holds the later note: from inside its tail it is the one that sounds.
+    let clips: &[(i64, i64, &[(u8, i64, i64)])] = &[(0, 2 * Q, &[(60, 1440, 2400)]), (Q, Q + Q / 2, &[(60, 0, 960)])];
+    let end = 4 * Q;
+    assert_eq!(Rig::new(clips).play(2 * Q + Q / 2, 5 * Q), [(2 * Q + Q / 2, 60, true), (end, 60, false)]);
+    assert_eq!(Rig::new(clips).play(0, 5 * Q).last(), Some(&(end, 60, false)));
+    // Both start in one block (512 samples from 12,288).
+    let mut rig = Rig::new(&[(0, Q, &[(60, 510, 1920)]), (Q / 2, Q + 1000, &[(60, 20, 960)])]);
+    let heard = rig.play(0, 4 * Q);
+    assert_eq!(heard.iter().filter(|h| h.2).count(), 2);
+    assert_eq!(heard.last(), Some(&((510 + 1920) * 25, 60, false)));
+}
+
+#[test]
+fn the_last_note_ends_where_playback_ends_it() {
+    let long = 48_000 * 600;
+    // The next clip's short note takes over from a long one.
+    let mut rig = Rig::new(&[(0, Q, &[(60, 0, 9600)]), (Q, 2 * Q, &[(60, 0, 480)])]);
+    let last = rig.play(0, 11 * Q).last().unwrap().0;
+    assert_eq!(soundcraft_mix::notes_end(&rig.s, rig.s.track(rig.t).unwrap(), long), last);
+    // A note that starts right before an end between two ticks counts as well.
+    let mut rig = Rig::new(&[(0, Q + 12, &[(60, 960, 3840)])]);
+    let last = rig.play(0, 6 * Q).last().unwrap().0;
+    assert_eq!(soundcraft_mix::notes_end(&rig.s, rig.s.track(rig.t).unwrap(), long), last);
+    // The limit counts from each note's own clip.
+    let rig = Rig::new(&[(0, Q, &[(60, 0, i64::MAX)]), (20 * Q, 21 * Q, &[(64, 0, 480)])]);
+    assert_eq!(soundcraft_mix::notes_end(&rig.s, rig.s.track(rig.t).unwrap(), 30 * Q), 31 * Q);
+}
+
+#[test]
+fn a_pedal_pressed_as_a_ringing_note_ends_does_not_catch_it() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("subtractive_synth"));
+    let pedal = soundcraft_midi::CtrlEvent { channel: 0, tick: 960, kind: soundcraft_midi::CtrlKind::Cc(64), value: 127 };
+    let right = Sequence { ctrls: vec![pedal], ..Default::default() };
+    let (a, b) = (s.new_clip_id(), s.new_clip_id());
+    let clips = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips;
+    clips.push(Clip::midi(a, "l", 0, Q, sequence(&[(60, 0, 1920)])));
+    clips.push(Clip::midi(b, "r", Q, 7 * Q, right));
+    let peak = |from: i64| render_range(&s, Range::new(from, from + Q), BLOCK)[0].iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    let whole = render_range(&s, Range::new(0, 7 * Q), BLOCK);
+    assert!(peak(Q / 2) > 0.01, "the note sounds");
+    assert!(whole[0][5 * Q as usize..].iter().all(|x| x.abs() < 1e-4), "and is over after its end");
+}

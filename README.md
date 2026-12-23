@@ -186,7 +186,8 @@ field you click. A new row starts with its count focused and selected; Enter cre
    SoundCraft creates instrument tracks with built-in synths. Play the session to check the sound.
 2. To capture a synth's release or an effect tail, use the **Selector** tool in the Edit window to
    drag a time selection from the start to a point past the last note, leaving enough time for the
-   sound to decay. Without a time selection, the bounce ends with the session content.
+   sound to decay. Without a time selection, the bounce ends with the last clip or, if it is later,
+   the last note.
 3. Choose **File › Bounce Mix…**, choose the output file with **Browse…**, then check that the format
    is **WAV** and click **Bounce**.
 
