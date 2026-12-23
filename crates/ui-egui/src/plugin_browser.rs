@@ -721,7 +721,8 @@ pub(crate) fn follow_scan(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let _language = crate::localization::enter(app.ui.language);
     let b = &mut app.plugin_browser;
-    let drawn = std::mem::take(&mut b.drawn);
+    // It may have closed since it was drawn.
+    let drawn = std::mem::take(&mut b.drawn) && app.ui.show_plugin_browser;
     if let Some(result) = now.last.filter(|_| now.finished != before.finished) {
         let said = with_warnings(scan_result(result), &std::mem::take(&mut b.scan_warnings));
         // Read before the live region counts the matches, also when nothing new was found.
@@ -954,7 +955,8 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             note.push(' ');
             note.push_str(&w);
         }
-        app.plugin_browser.note = note;
+        let b = &mut app.plugin_browser;
+        b.note = if scan_said { format!("{}. {note}", b.note) } else { note };
     } else if scan_said && !app.plugin_browser.search.trim().is_empty() {
         let n = lines(&app.plugin_browser).len();
         let b = &mut app.plugin_browser;

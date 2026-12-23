@@ -96,6 +96,11 @@ impl Job {
         };
         Self { ask: Box::new(ask), progress, answer: Answer::Running, done: 0, total: 0 }
     }
+
+    /// The part of a host that got no thread for its scan: over, without a result.
+    fn lost() -> Self {
+        Self { ask: Box::new(|| Answer::Lost), progress: || None, answer: Answer::Lost, done: 0, total: 0 }
+    }
 }
 
 /// The background scan and what the last one read.
@@ -109,8 +114,8 @@ pub struct PluginScan {
 
 impl PluginScan {
     /// Starts the hosts' background scans for new and changed files. `false`, with nothing started, where a scan loads
-    /// plugins in this process: that stays on the thread that asks. An error when a host got no thread for its scan;
-    /// one the other host started runs on, but isn't followed.
+    /// plugins in this process: that stays on the thread that asks. An error when no host got a thread for its scan;
+    /// with one that did, the scan runs and ends `incomplete`.
     pub(crate) fn start(&mut self, clap_on: bool, vst3_on: bool) -> Result<bool, &'static str> {
         if (clap_on && clap::scans_in_process()) || (vst3_on && vst3::scans_in_process()) {
             return Ok(false);
@@ -119,9 +124,17 @@ impl PluginScan {
             clap_on.then(|| clap::scan_new_in_background().map(|told| Job::new(told, |r| (r.files, r.plugins, r.failures), clap::scan_progress)));
         let vst3 =
             vst3_on.then(|| vst3::scan_new_in_background().map(|told| Job::new(told, |r| (r.files, r.plugins, r.failures), vst3::scan_progress)));
-        let jobs: Option<Vec<Job>> = [clap, vst3].into_iter().flatten().collect();
-        self.jobs = jobs.ok_or("the plugin scan couldn't start: the system gave it no thread")?;
+        self.follow([clap, vst3].into_iter().flatten().collect())?;
         Ok(true)
+    }
+
+    /// Follows the hosts asked to scan; `None` is one that couldn't start.
+    fn follow(&mut self, hosts: Vec<Option<Job>>) -> Result<(), &'static str> {
+        if hosts.iter().all(Option::is_none) {
+            return Err("the plugin scan couldn't start: the system gave it no thread");
+        }
+        self.jobs = hosts.into_iter().map(|job| job.unwrap_or_else(Job::lost)).collect();
+        Ok(())
     }
 
     /// Takes the result of a scan that is over.
@@ -189,6 +202,22 @@ mod tests {
         assert!(!now.running && last.incomplete, "{last:?}");
         assert_eq!((last.files, last.scanned, last.failures), (4, 7, 1));
         assert_eq!(scan.status().finished, now.finished, "and finishes once");
+    }
+
+    /// A host that couldn't start doesn't hide the scan of the one that did: it is followed to its end, which says that
+    /// it isn't the whole result. With neither started, there is no scan.
+    #[test]
+    fn a_host_that_cant_start_leaves_the_other_ones_scan_followed() {
+        let (host, told) = channel();
+        let mut scan = PluginScan::default();
+        scan.follow(vec![Some(Job::new(told, |r| r, || Some((1, 4)))), None]).unwrap();
+        assert!(scan.status().running);
+        host.send((4, 7, 1)).unwrap();
+        let now = scan.status();
+        let last = now.last.expect("it is over");
+        assert!(!now.running && last.incomplete && last.scanned == 7, "{last:?}");
+        assert!(scan.follow(vec![None, None]).is_err());
+        assert!(!scan.status().running);
     }
 
     /// A scan or a removed folder would wait for the running scan, and the window with it: refused until it ends.

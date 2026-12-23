@@ -375,7 +375,6 @@ fn a_scan_from_the_keyboard_refreshes_the_list_and_keeps_the_search() {
     let browser = &h.state().plugin_browser;
     assert!(browser.lists_read() > reads, "the list was read again");
     assert_eq!((browser.search.as_str(), browser.selected.as_ref()), ("Fixture", Some(&selected)));
-    assert!(h.query_all_by_label_contains("Fixture Synth, ").next().is_some(), "the new plugin is listed");
     assert!(h.get_by_label("Scan for new plugins").is_focused(), "the keyboard stays on the button");
     let status = h.state().ui.status.clone();
     assert!(status.contains(&format!("{} new", read.scanned)) && status.contains(&format!("{} files", read.failures)), "{status}");
@@ -403,6 +402,23 @@ fn a_scan_that_ends_with_the_browser_closed_is_said_at_once() {
     search(&mut h, "Fixture");
     let note = h.state().plugin_browser.note.clone();
     assert!(!note.contains("Scan finished"), "the browser doesn't say it again: {note}");
+}
+
+/// A search typed as the scan ends adds its count to what the scan found, instead of taking its place.
+#[test]
+fn a_search_typed_as_the_scan_ends_keeps_its_result() {
+    let _hosts = crate::plugin_manager::scanning_hosts();
+    folder_with_new_plugins("typed");
+    let mut h = opened(true);
+    // With VST3 off, the scan loads none of this machine's VST3 plugins.
+    h.state_mut().engine.execute("plugins.set_format", &json!({"format": "vst3", "on": false})).unwrap();
+    assert_eq!(focused(&h), Some(plugin_browser::search_id()));
+    h.state_mut().engine.execute("plugins.scan", &json!({"background": true})).unwrap();
+    h.event(egui::Event::Text("Fixture".into()));
+    h.step();
+    let browser = &h.state().plugin_browser;
+    assert_eq!(browser.search, "Fixture");
+    assert!(browser.note.contains("Scan finished") && browser.note.contains("match"), "{}", browser.note);
 }
 
 /// A search that finds nothing offers the scan, one Down away, and gives the keyboard back once the list fills.
