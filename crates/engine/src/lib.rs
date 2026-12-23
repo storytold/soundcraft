@@ -456,12 +456,14 @@ impl Default for Engine {
 }
 
 /// View settings a new session starts with on top of the session format's defaults: Clip Gain
-/// Info is on, so every audio clip shows its clip gain fader from the start. A saved session
-/// keeps the flags it was saved with (except Monitor Input on Record-Enabled Tracks, which starts
-/// off on open: see `open_with_armed_input_monitoring_off`), so this is only for sessions made
-/// here, never ones opened.
+/// Info is on, so every audio clip shows its clip gain fader from the start, and so is the
+/// Transport window's counter. A saved session keeps the flags it was saved with (except Monitor
+/// Input on Record-Enabled Tracks, which starts off on open: see
+/// `open_with_armed_input_monitoring_off`), so this is only for sessions made here, never ones
+/// opened.
 pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.clip.gain_info", true);
+    s.edit.set_flag("view.transport.counters", true);
 }
 
 impl Engine {
@@ -705,7 +707,7 @@ impl Engine {
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
         self.redo.clear();
-        self.state_gens = Arc::default();
+        self.renew_state_generations();
         self.merge_key = None;
         self.merge_start = None;
         self.last_selection = None;
@@ -717,6 +719,19 @@ impl Engine {
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
         self.serial = next_session_serial();
+    }
+
+    /// Gives each plugin slot of a document that takes the place of another a generation not used before: an instance
+    /// that the last document had in the same slot doesn't hold the state stored there now.
+    pub(crate) fn renew_state_generations(&mut self) {
+        self.state_gens = Arc::default();
+        let doc = Arc::clone(&self.doc);
+        for t in &doc.tracks {
+            let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, ins)| ins.is_some().then_some(slot));
+            for slot in inserts.chain(t.instrument.is_some().then_some(soundcraft_mix::INSTRUMENT_SLOT)) {
+                self.replace_plugin_state(t.id, slot);
+            }
+        }
     }
 
     /// A number that changes whenever another session is opened or a new one started (and only
@@ -763,10 +778,10 @@ impl Engine {
 
     /// Which plugin state each slot's live instance should hold. A captured state stored back on
     /// its insert keeps the slot's generation; a state given to a slot on purpose (a copied or
-    /// moved insert, a new plugin, a state stored by a caller) gets a new one, and Undo and Redo
-    /// bring back the generation that went with the document they restore. The player makes a
-    /// new instance from the stored state when its generation is not the one its instance was
-    /// made for, even if those bytes were seen before.
+    /// moved insert, a new plugin, a state stored by a caller, a session opened) gets a new one,
+    /// and Undo and Redo bring back the generation that went with the document they restore. The
+    /// player makes a new instance from the stored state when its generation is not the one its
+    /// instance was made for, even if those bytes were seen before.
     pub fn state_generations(&self) -> &StateGenerations {
         &self.state_gens
     }

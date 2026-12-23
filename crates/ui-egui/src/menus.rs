@@ -185,6 +185,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.playlist_delete_unused",
     "markers.add",
     "track.new",
     "file.bounce_mix",
@@ -312,6 +313,12 @@ pub fn tree() -> Vec<MenuNode> {
         let label = "Monitor Input on Record-Enabled Tracks";
         let at = options.children.iter().position(|n| n.path == "Options > Low Latency Monitoring").map_or(options.children.len(), |i| i + 1);
         options.children.insert(at, MenuNode { label: label.into(), path: format!("Options > {label}"), children: Vec::new() });
+    }
+    // Not in the observed catalog (#864): the way back from Split into Mono, right under it.
+    if let Some(track) = roots.iter_mut().find(|n| n.path == "Track") {
+        let label = "Merge into Stereo";
+        let at = track.children.iter().position(|n| n.path == "Track > Split into Mono").map_or(track.children.len(), |i| i + 1);
+        track.children.insert(at, MenuNode { label: label.into(), path: format!("Track > {label}"), children: Vec::new() });
     }
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
@@ -646,6 +653,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
+    if id == "track.playlist_delete_unused" {
+        crate::dialogs::delete_playlists::say_none(app);
+        return;
+    }
     // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
     if id == "ui.new_tracks_dialog" {
         let _ = app.dialogs.open_for_command(&app.engine, "track.new");
@@ -671,7 +682,14 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
     }
-    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || crate::dialogs::ask_to_save(app, id, &json!({}))
+    if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
+        return true;
+    }
+    if id == "track.playlist_delete_unused" {
+        crate::dialogs::delete_playlists::say_none(app);
+        return true;
+    }
+    crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
@@ -1256,6 +1274,22 @@ mod tests {
             assert!(error.starts_with("bad ui state"), "{bad}: {error}");
             assert_eq!((app.ui.recent_sessions.clone(), app.ui.undo_levels), (recent_paths(3), 7), "{bad} changed the state");
         }
+    }
+
+    /// #864: in the Track menu, greyed out until two mono audio tracks are selected.
+    #[test]
+    fn the_track_menu_merges_two_selected_mono_tracks() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let track = tree().into_iter().find(|n| n.path == "Track").unwrap();
+        let item = track.children.iter().find(|n| n.label == "Merge into Stereo").expect("the menu lists it");
+        let id = command_for_path(&item.path, &[]).expect("it runs a command");
+        for (tracks, on) in [(vec!["Kick"], false), (vec!["Kick", "Pad"], false), (vec!["Kick", "Snare"], true)] {
+            app.engine.execute("edit.select", &json!({"tracks": tracks})).unwrap();
+            assert_eq!(item_state(&app, &item.path, Some(&id)).0, on, "{tracks:?}");
+        }
+        let before = app.engine.session().tracks.len();
+        invoke_menu(&mut app, &id, &item.path);
+        assert_eq!(app.engine.session().tracks.len(), before + 1);
     }
 
     #[test]

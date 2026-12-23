@@ -460,10 +460,8 @@ pub fn dispatch(app: &mut SoundApp, command: &CommandRef) {
         }
         "clear_recent" => crate::dialogs::recent::clear(app),
         "instrument_pick" => {
-            if let (Some(track), Some(plugin)) = (track(), p.get("plugin").and_then(Value::as_str))
-                && let Err(e) = app.run("mix.instrument", json!({ "track": track.0, "plugin": plugin }))
-            {
-                app.ui.status = e;
+            if let (Some(track), Some(plugin)) = (track(), p.get("plugin").and_then(Value::as_str)) {
+                crate::mix_window::pick_instrument(app, track, plugin);
             }
         }
         "instrument_params" => {
@@ -656,6 +654,20 @@ mod tests {
 
     /// Idle frames keep the bar's model and its revision, so the shared bar can reuse its drawing; a session change
     /// shows on the next frame, and the periodic rebuild replaces the model only when it changed.
+    /// The instrument a track already has, picked again, keeps its settings, as in the Mix window's picker.
+    #[test]
+    fn picking_the_current_instrument_again_changes_nothing() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({ "kind": "instrument" })).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let row = CommandRef::with_params(APP_ROW, json!({ "row": "instrument_pick", "track": track.0, "plugin": "sampler" }));
+        dispatch(&mut app, &row);
+        assert_eq!(app.engine.session().tracks[0].instrument.as_ref().map(|i| i.plugin.as_str()), Some("sampler"));
+        let revision = app.engine.revision;
+        dispatch(&mut app, &row);
+        assert_eq!(app.engine.revision, revision);
+    }
+
     #[test]
     fn idle_frames_keep_the_menu_model() {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
