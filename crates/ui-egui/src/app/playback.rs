@@ -1034,6 +1034,12 @@ impl SoundApp {
         }
         let Some(path) = self.workspace.previewing.take() else { return };
         if let Some(e) = self.player.as_ref().and_then(soundcraft_playback::Player::take_preview_error) {
+            // Auto Play passing over a file is no failure.
+            #[cfg(not(target_arch = "wasm32"))]
+            if soundcraft_engine::io::PreviewSource::left_online(&e) {
+                let skipped = "Skipped: this file is kept online. Preview or import it to download it.";
+                return self.ui.say(crate::localization::text(skipped).to_owned());
+            }
             self.ui.say(crate::localized_format!("Preview failed: {error}", error = e));
         } else {
             self.say_after_preview(&path, crate::localization::text("Preview ended"));
