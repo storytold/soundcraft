@@ -274,7 +274,7 @@ pub fn add_midi_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent]
 }
 
 /// Input and message kinds selected for a track at the start of a MIDI record pass.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MidiRecordInput {
     track: TrackId,
     route: Route,
@@ -338,6 +338,32 @@ pub fn add_midi_recording_from(
         e.push_undo("Record", before);
     }
     out
+}
+
+/// Where a MIDI record pass goes, settled when it starts: what a recovery needs to turn the events
+/// played before a crash into the clips Stop would have made.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MidiRecording {
+    pub start: Samples,
+    pub punch: Option<Range>,
+    /// The loop the pass goes round.
+    pub looped: Option<Range>,
+    /// The device names, by [`MidiTakeEvent::device`].
+    pub devices: Vec<String>,
+    pub inputs: Vec<MidiRecordInput>,
+}
+
+/// Make the clips of a pass that a crash cut off when the playhead was at `playhead`; keys still
+/// down end there. `same_pass` as in [`add_midi_recording`].
+pub fn place_midi_recording(e: &mut Engine, plan: &MidiRecording, events: &[MidiTakeEvent], playhead: Samples, same_pass: bool) -> MidiTake {
+    // The playhead is noted now and then, so the last events can be past it; the range takes them in.
+    let stopped = events.iter().map(|ev| ev.at.saturating_add(1)).fold(playhead, Samples::max);
+    let (range, pass) = match (plan.looped, plan.punch) {
+        (Some(l), _) => (l, MidiPass::Loop { stopped: Some(playhead), marked: true }),
+        (None, Some(p)) => (Range { start: p.start, end: p.end.min(stopped) }, MidiPass::Linear),
+        (None, None) => (Range { start: plan.start, end: stopped }, MidiPass::Linear),
+    };
+    add_midi_recording_from(e, range, pass, events, &plan.devices, &plan.inputs, same_pass)
 }
 
 #[cfg(test)]

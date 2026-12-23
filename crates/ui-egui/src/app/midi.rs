@@ -2,8 +2,8 @@
 //! record pass into MIDI clips.
 
 use super::{Range, Samples, SoundApp, json};
-use soundcraft_engine::io::{MidiPass, MidiTakeEvent};
-use soundcraft_playback::midi::MidiInputs;
+use soundcraft_engine::io::{MidiPass, MidiRecording, MidiTakeEvent};
+use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
 
 impl SoundApp {
     /// Whether a MIDI input port is open.
@@ -99,30 +99,31 @@ impl SoundApp {
         // Events the audio thread could not hand over (this thread fell behind).
         let uncollected = self.midi_take_lost.saturating_add(u64::from(feed.take_recorded_lost()));
         self.midi_take_lost = 0;
-        let events: Vec<MidiTakeEvent> = self
-            .midi_take
-            .drain(..)
-            .map(|e| MidiTakeEvent {
-                at: e.at,
-                device: e.port,
-                status: if e.is_lost() {
-                    MidiTakeEvent::LOST
-                } else if e.is_wrap() {
-                    MidiTakeEvent::WRAP
-                } else {
-                    e.status
-                },
-                data1: e.data1,
-                data2: e.data2,
-            })
-            .collect();
-        let devices: Vec<String> = (0..soundcraft_mix::MAX_MIDI_PORTS)
-            .map(|i| u8::try_from(i).ok().and_then(|i| feed.ports().name(i)).unwrap_or_default().to_string())
-            .collect();
+        let events: Vec<MidiTakeEvent> = self.midi_take.drain(..).map(|e| take_event(&e)).collect();
+        let devices = device_names(m);
         let pass = pass_with_known_stop(pass, uncollected);
         let inputs = std::mem::take(&mut self.midi_take_inputs);
         let take = soundcraft_engine::io::add_midi_recording_from(&mut self.engine, range, pass, &events, &devices, &inputs, with_audio);
+        if let Some(w) = &self.autosaver {
+            w.midi_placed();
+        }
         (take.clips.len(), midi_take_problem(take.gaps, uncollected, confirmed))
+    }
+
+    /// Keep what is played in the pass that just started beside the autosave, where a recovery
+    /// finds it after a crash: until Stop it is in no clip.
+    pub(crate) fn autosave_midi_take(&self, pass: Option<Samples>) {
+        let (Some(w), Some(m)) = (&self.autosaver, &self.midi_inputs) else { return };
+        if self.autosave_dir.is_none() || self.midi_take_inputs.is_empty() {
+            return;
+        }
+        w.begin_midi(MidiRecording {
+            start: self.record_start.saturating_sub(self.record_heard_lag).max(0),
+            punch: self.punch,
+            looped: pass.map(|len| Range::new(self.record_start, self.record_start.saturating_add(len))).or(self.play_loop),
+            devices: device_names(m),
+            inputs: self.midi_take_inputs.clone(),
+        });
     }
 
     /// Open the MIDI inputs once, hand them to the audio engine, and keep following devices that
@@ -142,7 +143,11 @@ impl SoundApp {
                     m.rescan();
                 }
                 if self.engine.transport.recording {
+                    let (playhead, known) = (p.position(), self.midi_take.len());
                     m.feed().take_recorded(&mut self.midi_take);
+                    if let Some(w) = self.autosaver.as_ref().filter(|_| !self.midi_take_inputs.is_empty()) {
+                        w.midi_played(self.midi_take.iter().skip(known).map(take_event).collect(), playhead);
+                    }
                     self.midi_take_lost = self.midi_take_lost.saturating_add(u64::from(m.feed().take_recorded_lost()));
                     // A take longer than the engine keeps: say so instead of growing without end.
                     let most = soundcraft_engine::io::MAX_MIDI_TAKE_EVENTS;
@@ -210,6 +215,23 @@ fn pass_with_known_stop(pass: MidiPass, uncollected: u64) -> MidiPass {
         MidiPass::Loop { marked, .. } if uncollected > 0 => MidiPass::Loop { stopped: None, marked },
         pass => pass,
     }
+}
+
+/// What the audio engine wrote down, as the engine crate takes it.
+fn take_event(e: &RecordedMidi) -> MidiTakeEvent {
+    let status = if e.is_lost() {
+        MidiTakeEvent::LOST
+    } else if e.is_wrap() {
+        MidiTakeEvent::WRAP
+    } else {
+        e.status
+    };
+    MidiTakeEvent { at: e.at, device: e.port, status, data1: e.data1, data2: e.data2 }
+}
+
+/// The names of the MIDI devices by port.
+fn device_names(m: &MidiInputs) -> Vec<String> {
+    (0..soundcraft_mix::MAX_MIDI_PORTS).map(|i| u8::try_from(i).ok().and_then(|i| m.feed().ports().name(i)).unwrap_or_default().to_string()).collect()
 }
 
 /// Where the MIDI of a record pass goes and how the pass ran over that range. `looped` is the
