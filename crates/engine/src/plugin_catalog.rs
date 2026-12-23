@@ -19,6 +19,8 @@ pub(crate) const LOCK_FILE: &str = "plugins.json.lock";
 pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The longest a waiting save sleeps before it tries for the lock again.
 const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long one engine saves without a break before it gives way to another: see [`PluginMarks::take_turn`].
+const LOCK_BUSY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Where a plugin comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -391,8 +393,10 @@ pub struct PluginMarks {
     /// Counts the changes made through this engine (marks, settings, recent inserts, scans), so a window can tell
     /// that a command from elsewhere changed what it shows.
     changes: u64,
-    /// When this engine last finished writing the file: see [`Self::take_turn`].
+    /// When this engine last finished writing the file, and since when it has been saving without a break: see
+    /// [`Self::take_turn`].
     last_write: Option<std::time::Instant>,
+    busy_since: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -852,16 +856,22 @@ impl PluginMarks {
         SetOutcome::Done { value, saved }
     }
 
-    /// The save lock, giving way to another program first. A save that waits for the lock looks for it at most
-    /// [`LOCK_PAUSE`] apart, so an engine that saves again and again would take it back each time before the other
-    /// one looked, until that one gave up. Right after a write this waits out the rest of that pause.
-    fn take_turn(&self, dir: &Path) -> Result<SaveLock, String> {
-        // A little longer than the pause, so the other save has woken up by then.
+    /// The save lock, giving way to another program after half a second of saving without a break. A save that waits
+    /// for the lock looks for it at most [`LOCK_PAUSE`] apart, so an engine that saves again and again would take it
+    /// back each time before the other one looked, until that one gave up. The break is a little longer than that.
+    fn take_turn(&mut self, dir: &Path) -> Result<SaveLock, String> {
         let turn = LOCK_PAUSE + std::time::Duration::from_millis(10);
-        if let Some(rest) = self.last_write.and_then(|at| turn.checked_sub(at.elapsed())) {
+        if self.busy_since.is_some_and(|since| since.elapsed() >= LOCK_BUSY)
+            && let Some(rest) = self.last_write.and_then(|at| turn.checked_sub(at.elapsed()))
+        {
             std::thread::sleep(rest);
         }
-        SaveLock::take(dir)
+        let lock = SaveLock::take(dir)?;
+        // Anything longer since the last write was a break, also one spent waiting for the lock.
+        if self.last_write.is_none_or(|at| at.elapsed() >= turn) {
+            self.busy_since = Some(std::time::Instant::now());
+        }
+        Ok(lock)
     }
 
     fn write_through(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool, temp: Option<&Path>) -> Result<bool, Refusal> {
@@ -1182,6 +1192,28 @@ mod retry_order_tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         saver.join().unwrap();
         assert_eq!(waited, Ok(()), "the other save got in between");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The break comes after real saves too, of one mark and of several, and only once they went on for long enough.
+    #[test]
+    fn a_busy_engine_gives_way_after_its_own_saves() {
+        let dir = settings_dir("own-saves");
+        let mut marks = PluginMarks::new(&dir);
+        let one = |marks: &mut PluginMarks| {
+            assert!(matches!(marks.set(Mark::Favorite, "compressor", None, true), SetOutcome::Done { saved: Ok(()), .. }));
+        };
+        let several = |marks: &mut PluginMarks| marks.set_each(Mark::Hidden, &["compressor".into()], true).unwrap();
+        for save in [&one as &dyn Fn(&mut PluginMarks), &several] {
+            save(&mut marks);
+            let before = marks.last_write.expect("a save notes when it wrote");
+            // As if it had been saving for a second.
+            marks.busy_since = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
+            save(&mut marks);
+            let after = marks.last_write.expect("a save notes when it wrote");
+            assert!(after - before >= LOCK_PAUSE, "it gave way: {:?}", after - before);
+            assert!(marks.busy_since.is_some_and(|since| since > before), "and counts anew");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
