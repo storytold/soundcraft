@@ -1,7 +1,10 @@
 #[cfg(test)]
 use super::FileFormat;
-use super::import::RenderFolder;
-pub(crate) use super::import::{RENDER_BLOCK, Render, RenderOut, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, render_audio};
+pub(crate) use super::import::{
+    RENDER_BLOCK, Render, RenderOut, RenderedFiles, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, go_on, render_audio,
+    take_rendered,
+};
+use super::import::{RenderFolder, collect_blocks};
 #[cfg(test)]
 use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi_bytes};
 #[cfg(test)]
@@ -34,6 +37,12 @@ pub(crate) fn render_clips_to(s: &Session, track: TrackId, range: Range, label: 
         }
         Ok(())
     })
+}
+
+/// All of what [`render_clips_to`] hands over, in memory.
+pub(crate) fn render_clips_whole(s: &Session, track: TrackId, range: Range, label: &str) -> Result<Vec<Vec<f32>>> {
+    let channels = s.track(track).map_or(1, |t| t.channels().max(1));
+    collect_blocks(channels, usize::try_from(range.len()).unwrap_or(0), |out| render_clips_to(s, track, range, label, out))
 }
 
 fn checked_blocks(s: &Session, track: TrackId, range: Range, label: &str, render: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -779,5 +788,165 @@ mod long_render_tests {
             assert!(e.execute(command, &params).is_err(), "{command}");
             assert_eq!((e.session().sources.len(), dir.audio_files("Song").len()), before, "{command}");
         }
+    }
+
+    fn offered(e: &mut Engine, command: &str, params: &Value) {
+        let done = e.work(command, params).unwrap().run().unwrap();
+        assert!(e.offer_work(done), "{command}");
+    }
+
+    type Call = (&'static str, fn(u64, u64) -> Value);
+
+    /// What can run on a worker thread: one of each kind.
+    const APART: [Call; 6] = [
+        ("edit.consolidate", |t, _| json!({"tracks": [t], "start": 0, "end": LEN})),
+        ("audiosuite.process", |_, c| json!({"process": "gain", "params": {"db": 3.0}, "clips": [c]})),
+        ("audiosuite.process", |_, c| json!({"process": "maximizer", "clips": [c]})),
+        ("audiosuite.process", |_, c| json!({"process": "normalize", "clips": [c]})),
+        ("audiosuite.process", |_, c| json!({"process": "pitch_shift", "params": {"semitones": 3.0}, "clips": [c]})),
+        ("audiosuite.process", |t, _| json!({"process": "signal_generator", "tracks": [t], "start": 0, "end": LEN})),
+    ];
+
+    /// Run on a worker thread, a command does what it does run at once: the same document and audio,
+    /// one step with the same name, the same answer. The session's own audio is shared, not copied.
+    #[test]
+    fn a_command_run_apart_does_the_same() {
+        let dir = Dir::new("apart");
+        for (n, (command, params)) in APART.into_iter().enumerate() {
+            for saved in [false, true] {
+                let what = format!("{command} ({n}, saved: {saved})");
+                let make = |name: &str| {
+                    let (mut e, t, c) = session_with_a_clip();
+                    if saved {
+                        save_session(&mut e, &dir.session(name)).unwrap();
+                    }
+                    (e, params(t, c))
+                };
+                let (mut at_once, p) = make(&format!("A{n}"));
+                let (mut e, _) = make(&format!("B{n}"));
+                let _threshold = StreamThreshold::set(1_000);
+                let answer = at_once.execute(command, &p).unwrap();
+
+                let before = e.session_arc();
+                let work = e.work(command, &p).unwrap();
+                let follow = work.follow();
+                let done = std::thread::scope(|s| {
+                    let run = || {
+                        let _threshold = StreamThreshold::set(1_000);
+                        work.run()
+                    };
+                    s.spawn(run).join().unwrap().unwrap()
+                });
+                assert!(Arc::ptr_eq(&before, &e.session_arc()), "{what}: the session changed before the result was used");
+                assert!(follow.progress() > 0.9, "{what}: {}", follow.progress());
+                assert!(e.offer_work(done), "{what}");
+                assert_eq!(e.execute(command, &p).unwrap(), answer, "{what}");
+
+                assert_eq!(e.session().tracks, at_once.session().tracks, "{what}");
+                assert_eq!(e.undo_history(), at_once.undo_history(), "{what}");
+                assert_eq!(e.journal, at_once.journal, "{what}");
+                assert!(mix(&e) == mix(&at_once), "{what}: it sounds different");
+                let first = e.session().sources[0].id;
+                assert!(Arc::ptr_eq(&audio(&e, first), before.pool.get(first).unwrap()), "{what}: the audio was copied");
+                let made = e.session().sources.last().unwrap().id;
+                assert_eq!(soundcraft_mix::streamed(&audio(&e, made)).is_some(), saved, "{what}");
+                let after = e.session_arc();
+                assert!(e.undo() && e.session().tracks == before.tracks && e.redo() && e.session().tracks == after.tracks, "{what}");
+            }
+        }
+    }
+
+    /// Cancelled, failed, never used, or no longer fitting: the session stays as it was, and the files
+    /// it wrote are gone.
+    #[test]
+    fn a_command_run_apart_and_not_used_leaves_nothing() {
+        let dir = Dir::new("unused");
+        for (n, (command, params)) in APART.into_iter().enumerate() {
+            let what = format!("{command} ({n})");
+            let (mut e, t, c) = session_with_a_clip();
+            let name = format!("Song{n}");
+            save_session(&mut e, &dir.session(&name)).unwrap();
+            let (files, p) = (dir.audio_files(&name), params(t, c));
+            let _threshold = StreamThreshold::set(1_000);
+            let before = e.session_arc();
+
+            let work = e.work(command, &p).unwrap();
+            work.follow().cancel();
+            assert!(work.run().is_err(), "{what}");
+            assert_eq!(dir.audio_files(&name), files, "{what}: cancelled");
+
+            let done = e.work(command, &p).unwrap().run().unwrap();
+            assert!(dir.audio_files(&name).len() > files.len(), "{what}");
+            drop(done);
+            assert_eq!(dir.audio_files(&name), files, "{what}: dropped");
+            assert!(Arc::ptr_eq(&before, &e.session_arc()) && !e.can_undo(), "{what}");
+
+            let done = e.work(command, &p).unwrap().run().unwrap();
+            e.execute("clip.gain", &json!({"clips": [c], "db": -9.0})).unwrap();
+            let (edited, steps) = (e.session_arc(), e.undo_history());
+            assert!(!e.offer_work(done), "{what}: the clip changed");
+            assert_eq!(dir.audio_files(&name), files, "{what}: the clip changed");
+
+            // One offered and then not asked for does not answer another call.
+            offered(&mut e, command, &p);
+            e.execute("transport.stop", &json!({})).unwrap();
+            assert_eq!(dir.audio_files(&name), files, "{what}: another command ran");
+            assert!(e.session().tracks == edited.tracks && e.undo_history() == steps, "{what}");
+        }
+        let (e, t, _) = session_with_a_clip();
+        assert!(e.work("edit.consolidate", &json!({"tracks": [t], "start": 5, "end": 5})).unwrap().run().is_err());
+        assert!(e.work("track.commit", &json!({"tracks": [t]})).is_err(), "it may run hosted plugins");
+    }
+
+    /// What a plugin's window, playback or a scroll changes meanwhile is kept, and Undo takes back
+    /// the command alone.
+    #[test]
+    fn a_command_run_apart_keeps_mixer_automation_and_view_changes() {
+        let (mut e, t, c) = session_with_a_clip();
+        let p = json!({"process": "reverse", "clips": [c]});
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        e.execute("mix.volume", &json!({"track": t, "db": -7.0})).unwrap();
+        e.execute("automation.set_point", &json!({"track": t, "param": "volume", "at": 100, "value": -3.0})).unwrap();
+        e.execute("edit.select", &json!({"start": 10, "end": 20})).unwrap();
+        e.execute("view.scroll", &json!({"to": 500})).unwrap();
+        let now = e.session_arc();
+        assert!(e.offer_work(done));
+        e.execute("audiosuite.process", &p).unwrap();
+        let (was, is) = (&now.tracks[0], &e.session().tracks[0]);
+        assert!(is.mixer == was.mixer && is.automation == was.automation && e.session().edit == now.edit);
+        assert!(is.playlists != was.playlists);
+        assert!(e.undo() && e.session().tracks == now.tracks);
+    }
+
+    /// Moving the playhead during the run takes away the selection the command began with. It is
+    /// used all the same.
+    #[test]
+    fn a_command_run_apart_outlives_its_selection() {
+        let (mut e, t, _) = session_with_a_clip();
+        e.execute("edit.select", &json!({"tracks": [t], "start": 0, "end": LEN})).unwrap();
+        e.session_mut().edit.selected_clips.clear();
+        let none = json!({});
+        let done = e.work("edit.consolidate", &none).unwrap().run().unwrap();
+        e.execute("transport.locate", &json!({"at": 2 * LEN})).unwrap();
+        assert!(e.work("edit.consolidate", &none).is_err(), "nothing is selected any more");
+        assert!(e.offer_work(done));
+        assert_eq!(e.execute("edit.consolidate", &none).unwrap(), json!({"consolidated": 1}));
+    }
+
+    /// A file only Redo still uses keeps its name.
+    #[test]
+    fn a_command_run_apart_leaves_the_files_of_undo_and_redo() {
+        let dir = Dir::new("names");
+        let (mut e, t, c) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        let p = APART[0].1(t, c);
+        e.execute("edit.consolidate", &p).unwrap();
+        let redone = std::path::PathBuf::from(&e.session().sources.last().unwrap().path);
+        assert!(e.undo());
+        std::fs::remove_file(&redone).unwrap();
+        offered(&mut e, "edit.consolidate", &p);
+        e.execute("edit.consolidate", &p).unwrap();
+        assert_ne!(std::path::PathBuf::from(&e.session().sources.last().unwrap().path), redone);
     }
 }

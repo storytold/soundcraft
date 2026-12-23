@@ -9,6 +9,7 @@ use super::more_util::toggle_flag;
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::follow::part;
 use soundcraft_model::{Clip, ClipId, EditMode, Fade, FadeShape, Session, TrackId, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -1097,9 +1098,9 @@ fn consolidate(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("edit.consolidate", ops::LOCKED_IN_RANGE));
     }
     let midi = tracks.iter().filter(|&&t| crate::edit::consolidate_midi(e.session_mut(), t, r)).count();
-    let mut n = 0;
-    for t in tracks {
-        if crate::io::consolidate(e, "edit.consolidate", t, r)? {
+    let (mut n, all) = (0, tracks.len() as f32);
+    for (i, t) in tracks.into_iter().enumerate() {
+        if part(i as f32 / all, (i + 1) as f32 / all, || crate::io::consolidate(e, "edit.consolidate", t, r))? {
             n += 1;
         }
     }

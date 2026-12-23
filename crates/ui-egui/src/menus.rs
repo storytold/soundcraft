@@ -697,6 +697,9 @@ pub(crate) fn invoke_clip_gain_dialog(app: &mut SoundApp) -> Result<(), &'static
 
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    if crate::work::refuses(app, id) {
+        return;
+    }
     if let Some((item, why)) = unavailable_parts(id, path) {
         app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why));
         return;
@@ -748,6 +751,9 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
 /// Keyboard shortcut for a dialog command, or one that would close a modified session: open its
 /// dialog. Returns true when handled.
 pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
+    if crate::work::refuses(app, id) {
+        return true;
+    }
     if id == "file.import_aaf" {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;

@@ -212,16 +212,42 @@ pub(crate) fn begin_rendered() -> usize {
 /// back, leaves nothing that plays what it rendered: those files are removed. One that worked
 /// keeps its files, unless a command it ran inside fails later.
 pub(crate) fn end_rendered(mark: usize, failed: bool) {
-    let files = RENDERED.with_borrow_mut(|r| {
+    let mut files = take_rendered(mark);
+    if !failed {
+        // The command this one ran in, if any, answers for them now.
+        RENDERED.with_borrow_mut(|r| {
+            if r.running > 0 {
+                r.files.append(&mut files.0);
+            }
+        });
+        files.keep();
+    }
+}
+
+/// Ends the command that began at `mark`, giving the files it wrote.
+pub(crate) fn take_rendered(mark: usize) -> RenderedFiles {
+    RenderedFiles(RENDERED.with_borrow_mut(|r| {
         r.running = r.running.saturating_sub(1);
-        let mark = if failed { mark.min(r.files.len()) } else { r.files.len() };
-        let files = r.files.split_off(mark);
-        if r.running == 0 {
-            r.files.clear();
-        }
-        files
-    });
-    files.iter().for_each(|f| super::remove_written(f));
+        r.files.split_off(mark.min(r.files.len()))
+    }))
+}
+
+/// Files rendered for a session that doesn't use them yet: removed when this is dropped, unless
+/// they are kept.
+#[derive(Debug)]
+pub(crate) struct RenderedFiles(Vec<PathBuf>);
+
+impl RenderedFiles {
+    /// The session uses them now.
+    pub(crate) fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for RenderedFiles {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|f| super::remove_written(f));
+    }
 }
 
 /// Audio a command renders for the session, at the session's rate.
@@ -253,17 +279,30 @@ pub(crate) fn render_audio(s: &Session, folder: Option<&RenderFolder>, r: &Rende
     if let Some(audio) = render_to_file(s, folder, r)? {
         return Ok(audio);
     }
-    let mut channels: Vec<Vec<f32>> = (0..r.channels).map(|_| Vec::with_capacity(r.frames)).collect();
-    (r.run)(&mut |block, n| {
-        for (c, b) in channels.iter_mut().zip(block) {
-            c.extend_from_slice(b.get(..n).unwrap_or(b));
-        }
-        Ok(())
-    })?;
+    let channels = collect_blocks(r.channels, r.frames, r.run)?;
     if channels.iter().any(|c| c.len() != r.frames) {
         return Err(wrong_length(r));
     }
     Ok(RenderedAudio::Memory(AudioBuffer { sample_rate: s.sample_rate.hz(), channels }))
+}
+
+/// All the audio `run` hands over, in memory.
+pub(super) fn collect_blocks(channels: usize, frames: usize, run: impl FnOnce(&mut RenderOut) -> Result<()>) -> Result<Vec<Vec<f32>>> {
+    let mut all: Vec<Vec<f32>> = (0..channels).map(|_| Vec::with_capacity(frames)).collect();
+    let mut done = 0usize;
+    run(&mut |block, n| {
+        for (c, b) in all.iter_mut().zip(block) {
+            c.extend_from_slice(b.get(..n).unwrap_or(b));
+        }
+        done = done.saturating_add(n);
+        go_on(done, frames)
+    })?;
+    Ok(all)
+}
+
+/// Says that `done` of `all` frames are rendered, and stops the render when it was cancelled.
+pub(crate) fn go_on(done: usize, all: usize) -> Result<()> {
+    if soundcraft_dsp::follow::at(done, all) { Ok(()) } else { Err(EngineError::Io("cancelled".into())) }
 }
 
 /// [`render_audio`] when the result belongs in a file. `None` when it doesn't, or when the file
@@ -384,7 +423,8 @@ fn store_rendered(
         sink.write(block, n).map_err(|why| {
             full = Some(why.clone());
             EngineError::Io(why)
-        })
+        })?;
+        go_on(frames, r.frames)
     });
     if let Some(why) = full {
         return Err(io(why));

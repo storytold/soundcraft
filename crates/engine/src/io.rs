@@ -46,8 +46,8 @@ pub use record::{
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
 pub(crate) use render::{
-    RENDER_BLOCK, Render, RenderOut, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, render_audio, render_clips_to,
-    render_track_checked,
+    RENDER_BLOCK, Render, RenderOut, RenderedFiles, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, go_on, render_audio,
+    render_clips_to, render_clips_whole, render_track_checked, take_rendered,
 };
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 #[cfg(test)]

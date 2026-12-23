@@ -41,9 +41,12 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.bounce = None;
 }
 
-/// Refuses to replace the session while a bounce holds its own copy: two large sessions could run
-/// out of memory. True when refused; the status line says why.
+/// Refuses to replace the session while a bounce, or a command running in the background, holds its
+/// own copy: two large sessions could run out of memory. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
+    if crate::work::refuses(app, "session.open") {
+        return true;
+    }
     if app.bounce.is_some() {
         app.ui.status = crate::localization::text("Finish or cancel the bounce first").into();
     }
