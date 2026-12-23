@@ -107,9 +107,10 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
     let p = ctx.pointer_latest_pos();
-    if !ctx.input(|i| i.pointer.any_down()) {
+    // A button may be down again since the release, pressed in the same input.
+    let released = released_at(ctx);
+    if released.is_some() || !ctx.input(|i| i.pointer.any_down()) {
         // The pointer may have moved in the same input as the release: before it, and on after it.
-        let released = released_at(ctx);
         let p = released.or(p);
         // A move, or an Alt press or let-go, in the same input as the release still decides the
         // drop: where it lands, on which track, and whether it copies. If the document changed
@@ -122,25 +123,44 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             steer_released_clips(drag, ctx, &s, app.engine.revision, to_track, tl, p);
         } else if let Some(p) = released {
             // Every other drag ends where the button was let go too, in the same undo step.
-            follow_pointer(app, ctx, p);
+            follow_pointer(app, ctx, p, false);
         }
         finish_drag(app, &s, tl, p);
+        // What a press in the same input begins is an undo step of its own.
+        app.end_idle_merge();
         return;
     }
     if let Some(p) = p {
-        follow_pointer(app, ctx, p);
+        follow_pointer(app, ctx, p, true);
     }
 }
 
-/// Where the button was let go, if that is in this input.
+/// Where the first release that left no button down was, if that is in this input. A drag goes on while any button is down,
+/// so another one may have been clicked before, and any of them pressed after.
 fn released_at(ctx: &egui::Context) -> Option<Pos2> {
+    use egui::PointerButton::{Extra1, Extra2, Middle, Primary, Secondary};
     ctx.input(|i| {
-        i.events.iter().find_map(|event| if let egui::Event::PointerButton { pos, pressed: false, .. } = event { Some(*pos) } else { None })
+        // Back from the end of the input, with how many buttons are down there.
+        let mut down = [Primary, Secondary, Middle, Extra1, Extra2].into_iter().filter(|b| i.pointer.button_down(*b)).count();
+        let mut at = None;
+        for event in i.events.iter().rev() {
+            match event {
+                egui::Event::PointerButton { pressed: true, .. } => down = down.saturating_sub(1),
+                egui::Event::PointerButton { pos, .. } => {
+                    if down == 0 {
+                        at = Some(*pos);
+                    }
+                    down += 1;
+                }
+                _ => {}
+            }
+        }
+        at
     })
 }
 
-/// Take the gesture to where the pointer is, or was let go: `p`.
-fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2) {
+/// Take the gesture to where the pointer is, or was let go: `p`. Held past the edge of the timeline, it scrolls.
+fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) {
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
     let at = sample_at(&s, tl, p.x).max(0);
     if super::gain_line::drive(app, &s, tl, p, at) || super::input::drive_clip_gain(app, ctx, &s, p) {
@@ -255,7 +275,6 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2) {
         }
     }
     let out = p - inside;
-    let held = ctx.input(|i| i.pointer.any_down());
     if held && out != egui::Vec2::ZERO && matches!(app.gesture, Some(Gesture::Select { .. } | Gesture::MoveClips(_))) {
         let k = 12.0 * ctx.input(|i| i.stable_dt).min(0.1);
         if out.x != 0.0 {

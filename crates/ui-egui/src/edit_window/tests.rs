@@ -963,38 +963,84 @@ fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
     }
 }
 
-/// The button let go, for the input of a frame that gets more than that.
-fn release(pos: Pos2) -> egui::Event {
-    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }
+/// A button pressed or let go, for the input of a frame that gets more than that.
+fn button(pos: Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
 }
 
-/// What a drag for `what` makes of the session. A slow frame gets the last movement, the release and what the pointer does
-/// afterwards at once.
-fn dragged(what: &str, slow: bool) -> std::sync::Arc<Session> {
+fn release(pos: Pos2) -> egui::Event {
+    button(pos, egui::PointerButton::Primary, false)
+}
+
+/// What a drag for `what` makes of the session. Halfway, `rest` makes the rest of its input from where the pointer is and
+/// where the drag goes. A frame gets one event of it or, in a `slow` window, all of it.
+fn dragged(what: &str, rest: impl Fn(Pos2, Pos2) -> Vec<egui::Event>, slow: bool) -> std::sync::Arc<Session> {
     let (mut h, from, to) = drag_for(what);
-    let before = h.state().engine.session_arc();
+    let (before, halfway) = (h.state().engine.session_arc(), from.lerp(to, 0.5));
     h.hover_at(from);
     h.drag_at(from);
-    h.hover_at(from.lerp(to, 0.5));
-    if slow {
-        h.step();
-        h.input_mut().events.extend([egui::Event::PointerMoved(to), release(to), egui::Event::PointerMoved(to + vec2(30.0, 30.0))]);
-    } else {
-        h.hover_at(to);
-        h.drop_at(to);
-    }
+    h.hover_at(halfway);
     h.step();
+    let events = rest(halfway, to);
+    // What follows a press in the input of one frame gets to the window in the next one.
+    let frames = events.len();
+    if slow {
+        h.input_mut().events.extend(events);
+    } else {
+        events.into_iter().for_each(|event| h.event(event));
+    }
+    h.run_steps(frames);
     let after = h.state().engine.session_arc();
     assert!(slow || after != before, "{what} does something");
     after
 }
 
+/// The end of a drag that nothing comes between.
+fn straight(_: Pos2, to: Pos2) -> Vec<egui::Event> {
+    vec![egui::Event::PointerMoved(to), release(to)]
+}
+
 #[test]
 fn a_drag_ends_where_the_button_is_let_go_in_a_slow_frame_too() {
+    let and_on = |at, to| [straight(at, to), vec![egui::Event::PointerMoved(to + vec2(30.0, 30.0))]].concat();
     let mut drags = vec!["a selection", "a zoom", "a new MIDI clip", "a breakpoint", "a pencil stroke"];
     drags.extend(["a clip's start", "a clip's end", "a clip", "a fade", "a clip's gain"]);
-    drags.retain(|what| dragged(what, true) != dragged(what, false));
+    drags.retain(|what| dragged(what, and_on, true) != dragged(what, straight, false));
     assert_eq!(drags, [""; 0], "these end elsewhere");
+}
+
+#[test]
+fn a_drag_goes_on_while_any_button_is_down_in_a_slow_frame_too() {
+    let middle = |at, pressed| button(at, egui::PointerButton::Middle, pressed);
+    let clicked = |at, to| vec![middle(at, true), middle(at, false), egui::Event::PointerMoved(to), release(to)];
+    let let_go_last = |at, to| vec![middle(at, true), release(at), egui::Event::PointerMoved(to), middle(to, false)];
+    let expected = dragged("a clip", straight, false).tracks.clone();
+    for slow in [false, true] {
+        assert_eq!(dragged("a clip", clicked, slow).tracks, expected, "another button is clicked, in a slow frame: {slow}");
+        assert_eq!(dragged("a clip", let_go_last, slow).tracks, expected, "another button is let go last, in a slow frame: {slow}");
+    }
+}
+
+#[test]
+fn a_click_after_a_drag_does_not_move_its_end_in_a_slow_frame() {
+    let press = |at| button(at, egui::PointerButton::Primary, true);
+    let and_click = |at, to| [straight(at, to), vec![egui::Event::PointerMoved(at), press(at), release(at)]].concat();
+    assert_eq!(dragged("a clip", and_click, true).tracks, dragged("a clip", straight, false).tracks);
+}
+
+#[test]
+fn a_drag_from_a_press_in_the_frame_that_ends_another_is_an_undo_step_of_its_own() {
+    let (mut h, from, to) = drag_for("a clip's gain");
+    start_drag(&mut h, from);
+    h.input_mut().events.extend([release(to), button(from, egui::PointerButton::Primary, true)]);
+    h.step();
+    let first = h.state().engine.session().tracks.clone();
+    h.hover_at(to);
+    h.drop_at(to);
+    h.step();
+    assert_ne!(h.state().engine.session().tracks, first, "the second drag does something");
+    assert!(h.state_mut().engine.undo());
+    assert_eq!(h.state().engine.session().tracks, first);
 }
 
 /// Where a clip drag or trim gesture would put the edge it moves, and whether that lands on the grid.
@@ -2061,17 +2107,20 @@ fn dragging_past_the_right_edge_scrolls_the_timeline() {
 
 #[test]
 fn letting_go_past_the_edge_scrolls_the_timeline_no_further() {
-    let mut h = harness(20);
     let scroll = |h: &Harness<SoundApp>| (h.state().engine.session().edit.zoom.scroll, h.state().edit_layout.scroll_y);
-    let (a, out) = (lane_point(&h, 0), timeline(&h).max + vec2(40.0, 40.0));
-    start_drag(&mut h, a);
-    h.hover_at(out);
-    h.step();
-    let before = scroll(&h);
-    assert!(before.0 > 0 && before.1 > 0.0, "it scrolls while the button is held: {before:?}");
-    h.input_mut().events.push(release(out));
-    h.step();
-    assert_eq!(scroll(&h), before);
+    for pressed_again in [false, true] {
+        let mut h = harness(20);
+        let (a, out) = (lane_point(&h, 0), timeline(&h).max + vec2(40.0, 40.0));
+        start_drag(&mut h, a);
+        h.hover_at(out);
+        h.step();
+        let before = scroll(&h);
+        assert!(before.0 > 0 && before.1 > 0.0, "it scrolls while the button is held: {before:?}");
+        let press = pressed_again.then(|| button(a, egui::PointerButton::Primary, true));
+        h.input_mut().events.extend([release(out)].into_iter().chain(press));
+        h.step();
+        assert_eq!(scroll(&h), before, "pressed again: {pressed_again}");
+    }
 }
 
 /// A pass redrawn by egui must still contribute one frame-time sample, measured from the host clock rather than
