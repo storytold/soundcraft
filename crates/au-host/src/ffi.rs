@@ -1,5 +1,5 @@
-//! The only module with `unsafe`: hand-written AudioToolbox / CoreFoundation declarations and a
-//! thin safe wrapper over one Audio Unit instance.
+//! The only module with `unsafe`: hand-written AudioToolbox / CoreFoundation declarations, a
+//! thin safe wrapper over one Audio Unit instance, and the host window of its Cocoa view (objc2).
 //!
 //! Every pointer handed to the Audio Unit points into memory this module owns for at least as
 //! long as the unit can use it: the input state the render callback reads and the host time the
@@ -31,6 +31,10 @@ const MAX_VALUE_STRINGS: CFIndex = 256;
 const MAX_STATE: usize = 64 << 20;
 /// Longest CFString converted (bytes).
 const MAX_STRING: CFIndex = 4096;
+/// Most parameter edits queued between two editor idles (extra edits are dropped).
+const EDIT_CAP: usize = 1024;
+/// Most view classes read from `kAudioUnitProperty_CocoaUI`.
+const MAX_VIEW_CLASSES: usize = 16;
 
 const K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC: u32 = 8;
 
@@ -44,6 +48,10 @@ const PROP_PARAMETER_VALUE_STRINGS: u32 = 16;
 const PROP_TAIL_TIME: u32 = 20;
 const PROP_SET_RENDER_CALLBACK: u32 = 23;
 const PROP_HOST_CALLBACKS: u32 = 27;
+const PROP_OFFLINE_RENDER: u32 = 37;
+const PROP_PARAMETER_STRING_FROM_VALUE: u32 = 33;
+const PROP_PARAMETER_VALUE_FROM_STRING: u32 = 38;
+const PROP_COCOA_UI: u32 = 31;
 
 const SCOPE_GLOBAL: u32 = 0;
 const SCOPE_INPUT: u32 = 1;
@@ -66,6 +74,7 @@ pub const PARAM_FLAG_DISPLAY_LOG: u32 = 1 << 22;
 pub const PARAM_FLAG_READABLE: u32 = 1 << 30;
 pub const PARAM_FLAG_WRITABLE: u32 = 1 << 31;
 pub const PARAM_FLAG_METER_READ_ONLY: u32 = 1 << 15;
+pub const PARAM_FLAG_NON_REAL_TIME: u32 = 1 << 24;
 
 pub const UNIT_INDEXED: u32 = 1;
 pub const UNIT_CUSTOM: u32 = 26;
@@ -319,6 +328,132 @@ struct AudioUnitParameterInfo {
     flags: u32,
 }
 
+#[repr(C)]
+struct AudioUnitParameterStringFromValue {
+    in_param_id: u32,
+    in_value: *const f32,
+    out_string: CFTypeRef,
+}
+
+#[repr(C)]
+struct AudioUnitParameterValueFromString {
+    in_param_id: u32,
+    in_string: CFTypeRef,
+    out_value: f32,
+}
+
+/// `AudioUnitParameter`: one parameter of one unit, as parameter listeners name it.
+#[repr(C)]
+struct AudioUnitParameter {
+    unit: AudioUnit,
+    id: u32,
+    scope: u32,
+    element: u32,
+}
+
+type ParamListenerProc = unsafe extern "C" fn(user: *mut c_void, object: *mut c_void, param: *const AudioUnitParameter, value: f32);
+
+// These values follow the LP64 declarations in CoreAudioTypes.h, AudioComponent.h,
+// and AudioUnitProperties.h. The macOS targets supported by this host (x86_64 and
+// arm64) share these layouts. Keep this compile-time check beside the FFI types
+// so a Rust layout that differs from this recorded ABI fails every macOS build,
+// not only its tests.
+macro_rules! assert_ffi_layout {
+    ($ty:ty, size = $size:expr, align = $align:expr, { $($field:ident = $offset:expr),+ $(,)? }) => {
+        const _: () = {
+            assert!(std::mem::size_of::<$ty>() == $size);
+            assert!(std::mem::align_of::<$ty>() == $align);
+            $(assert!(std::mem::offset_of!($ty, $field) == $offset);)+
+        };
+    };
+}
+
+assert_ffi_layout!(AudioComponentDescription, size = 20, align = 4, {
+    component_type = 0,
+    component_sub_type = 4,
+    component_manufacturer = 8,
+    component_flags = 12,
+    component_flags_mask = 16,
+});
+assert_ffi_layout!(AudioStreamBasicDescription, size = 40, align = 8, {
+    sample_rate = 0,
+    format_id = 8,
+    format_flags = 12,
+    bytes_per_packet = 16,
+    frames_per_packet = 20,
+    bytes_per_frame = 24,
+    channels_per_frame = 28,
+    bits_per_channel = 32,
+    reserved = 36,
+});
+assert_ffi_layout!(SmpteTime, size = 24, align = 4, {
+    subframes = 0,
+    subframe_divisor = 2,
+    counter = 4,
+    smpte_type = 8,
+    flags = 12,
+    hours = 16,
+    minutes = 18,
+    seconds = 20,
+    frames = 22,
+});
+assert_ffi_layout!(AudioTimeStamp, size = 64, align = 8, {
+    sample_time = 0,
+    host_time = 8,
+    rate_scalar = 16,
+    word_clock_time = 24,
+    smpte_time = 32,
+    flags = 56,
+    reserved = 60,
+});
+assert_ffi_layout!(AudioBuffer, size = 16, align = 8, {
+    number_channels = 0,
+    data_byte_size = 4,
+    data = 8,
+});
+// The owned list is a fixed-capacity backing store (header plus eight buffers).
+// The Audio Unit's variable-length list prefix is asserted separately below.
+assert_ffi_layout!(AudioBufferList, size = 136, align = 8, {
+    number_buffers = 0,
+    buffers = 8,
+});
+assert_ffi_layout!(AudioBufferListHeader, size = 24, align = 8, {
+    number_buffers = 0,
+    first = 8,
+});
+assert_ffi_layout!(HostCallbackInfo, size = 40, align = 8, {
+    host_user_data = 0,
+    beat_and_tempo = 8,
+    musical_time_location = 16,
+    transport_state = 24,
+    transport_state2 = 32,
+});
+assert_ffi_layout!(AuRenderCallbackStruct, size = 16, align = 8, {
+    input_proc = 0,
+    input_proc_ref_con = 8,
+});
+assert_ffi_layout!(AudioUnitParameterInfo, size = 104, align = 8, {
+    name = 0,
+    unit_name = 56,
+    clump_id = 64,
+    cf_name_string = 72,
+    unit = 80,
+    min_value = 84,
+    max_value = 88,
+    default_value = 92,
+    flags = 96,
+});
+assert_ffi_layout!(AudioUnitParameterStringFromValue, size = 24, align = 8, {
+    in_param_id = 0,
+    in_value = 8,
+    out_string = 16,
+});
+assert_ffi_layout!(AudioUnitParameterValueFromString, size = 24, align = 8, {
+    in_param_id = 0,
+    in_string = 8,
+    out_value = 16,
+});
+
 #[link(name = "AudioToolbox", kind = "framework")]
 unsafe extern "C" {
     fn AudioComponentFindNext(component: AudioComponent, desc: *const AudioComponentDescription) -> AudioComponent;
@@ -344,6 +479,17 @@ unsafe extern "C" {
     ) -> OSStatus;
     fn AudioUnitReset(unit: AudioUnit, scope: u32, element: u32) -> OSStatus;
     fn MusicDeviceMIDIEvent(unit: AudioUnit, status: u32, data1: u32, data2: u32, offset: u32) -> OSStatus;
+    fn AUListenerCreate(
+        proc_: ParamListenerProc,
+        user: *mut c_void,
+        run_loop: CFTypeRef,
+        mode: CFTypeRef,
+        interval: f32,
+        listener: *mut *mut c_void,
+    ) -> OSStatus;
+    fn AUListenerDispose(listener: *mut c_void) -> OSStatus;
+    fn AUListenerAddParameter(listener: *mut c_void, object: *mut c_void, param: *const AudioUnitParameter) -> OSStatus;
+    fn AUParameterSet(sender: *mut c_void, object: *mut c_void, param: *const AudioUnitParameter, value: f32, offset: u32) -> OSStatus;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -355,6 +501,7 @@ unsafe extern "C" {
     fn CFStringGetLength(s: CFTypeRef) -> CFIndex;
     fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
     fn CFStringGetCString(s: CFTypeRef, buffer: *mut c_char, size: CFIndex, encoding: u32) -> u8;
+    fn CFStringCreateWithBytes(alloc: CFTypeRef, bytes: *const u8, count: CFIndex, encoding: u32, is_external_representation: u8) -> CFTypeRef;
     fn CFArrayGetCount(a: CFTypeRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(a: CFTypeRef, i: CFIndex) -> CFTypeRef;
     fn CFDataCreate(alloc: CFTypeRef, bytes: *const u8, length: CFIndex) -> CFTypeRef;
@@ -518,6 +665,9 @@ pub struct Instance {
     abl: AudioBufferList,
     has_input: bool,
     initialized: bool,
+    /// What the unit was last told about rendering offline; `None` until it is told, so playback
+    /// never writes the property.
+    offline: Option<bool>,
     channels: usize,
     max_frames: usize,
     sample_rate: f64,
@@ -530,6 +680,13 @@ pub struct Instance {
 // contract keeps on one thread at a time. The input state and host time are owned exclusively by
 // it (the host time is all atomics).
 unsafe impl Send for Instance {}
+
+/// Whether parameter text may go to the unit: not empty, no embedded NUL (as CLAP and VST3
+/// refuse), and at most 256 Unicode scalars, counted only as far as the 257th so a huge string
+/// is not scanned to the end.
+fn param_text_fits(text: &str) -> bool {
+    !text.is_empty() && !text.contains('\0') && text.chars().nth(256).is_none()
+}
 
 impl Instance {
     /// Creates (but does not initialize) the component `(ty, subtype, manufacturer)`.
@@ -562,8 +719,9 @@ impl Instance {
             outputs: Vec::new(),
             abl: AudioBufferList { number_buffers: 0, buffers: [empty; MAX_AU_CHANNELS] },
             has_input,
-            link: std::sync::Arc::new(StateLink(std::sync::Mutex::new(LinkedUnit(Some(unit))))),
+            link: std::sync::Arc::new(StateLink::new(unit)),
             initialized: false,
+            offline: None,
             channels: 0,
             max_frames: 0,
             sample_rate: 48_000.0,
@@ -620,6 +778,19 @@ impl Instance {
         self.set_property(PROP_STREAM_FORMAT, scope, 0, &asbd)
     }
 
+    /// Tells the unit whether it renders offline (a bounce) or in realtime, now and again each
+    /// time `configure` has uninitialized it (a unit may refuse the write while initialized).
+    /// False when the unit refuses it now, or has no such setting; it then renders the same way
+    /// either way.
+    pub fn set_offline(&mut self, offline: bool) -> bool {
+        self.offline = Some(offline);
+        self.write_offline(offline)
+    }
+
+    fn write_offline(&self, offline: bool) -> bool {
+        self.set_property(PROP_OFFLINE_RENDER, SCOPE_GLOBAL, 0, &u32::from(offline)) == 0
+    }
+
     /// (Re)configures and initializes the unit for `sample_rate`, `max_frames`-frame slices and
     /// (preferably) `channels` channels on its main input and output buses. Returns the channel
     /// count it accepted. Not realtime-safe (allocates the buffers).
@@ -628,6 +799,9 @@ impl Instance {
             // SAFETY: the unit is live and initialized.
             unsafe { AudioUnitUninitialize(self.unit) };
             self.initialized = false;
+        }
+        if let Some(offline) = self.offline {
+            let _ = self.write_offline(offline);
         }
         self.max_frames = 0;
         let mf = max_frames.clamp(1, MAX_SLICE);
@@ -766,15 +940,20 @@ impl Instance {
     }
 
     pub fn get_param(&self, id: u32) -> Option<f32> {
-        let mut v = 0f32;
-        // SAFETY: the unit is live; `v` is a local `f32`.
-        let st = unsafe { AudioUnitGetParameter(self.unit, id, SCOPE_GLOBAL, 0, &mut v) };
-        (st == 0 && v.is_finite()).then_some(v)
+        unit_param(self.unit, id)
     }
 
     pub fn set_param(&self, id: u32, value: f32) -> bool {
         // SAFETY: the unit is live; the call only takes plain values.
         unsafe { AudioUnitSetParameter(self.unit, id, SCOPE_GLOBAL, 0, value, 0) == 0 }
+    }
+
+    pub fn value_text(&self, id: u32, value: f32) -> Option<String> {
+        unit_value_text(self.unit, id, value)
+    }
+
+    pub fn value_from_text(&self, id: u32, text: &str) -> Option<f32> {
+        unit_value_from_text(self.unit, id, text)
     }
 
     /// The global-scope parameters.
@@ -889,18 +1068,232 @@ impl Instance {
     }
 }
 
-struct LinkedUnit(Option<AudioUnit>);
+/// Current global-scope value. `unit` must still be alive for the call: an [`Instance`] uses its
+/// own unit, and [`StateLink`] holds its mutex until this returns.
+fn unit_param(unit: AudioUnit, id: u32) -> Option<f32> {
+    let mut v = 0f32;
+    // SAFETY: `unit` stays live for this call. The instance calls this on its own unit. A state
+    // link holds the mutex `Instance::drop` takes before it disposes the unit, so the pointer
+    // cannot be disposed under this call. `v` is a local `f32`.
+    let st = unsafe { AudioUnitGetParameter(unit, id, SCOPE_GLOBAL, 0, &mut v) };
+    (st == 0 && v.is_finite()).then_some(v)
+}
 
-// SAFETY: the pointer is only used under the link's mutex, while the instance keeps the unit alive.
+/// The unit's own text for a value. `unit` must still be alive for the call (see [`unit_param`]).
+fn unit_value_text(unit: AudioUnit, id: u32, value: f32) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    let mut request = AudioUnitParameterStringFromValue { in_param_id: id, in_value: &value, out_string: ptr::null() };
+    let mut size = std::mem::size_of::<AudioUnitParameterStringFromValue>() as u32;
+    // SAFETY: the property uses the SDK-documented struct layout; `request` and `size` are
+    // writable locals. `unit` stays live for the same reason as [`unit_param`]. A non-null
+    // `out_string` is an owned CFString even when the status is an error, and is released below.
+    let status = unsafe {
+        AudioUnitGetProperty(
+            unit,
+            PROP_PARAMETER_STRING_FROM_VALUE,
+            SCOPE_GLOBAL,
+            0,
+            (&mut request as *mut AudioUnitParameterStringFromValue).cast(),
+            &mut size,
+        )
+    };
+    let string = request.out_string;
+    let text = if status == 0 { cf_string(string) } else { String::new() };
+    release(string);
+    (status == 0 && !text.is_empty()).then_some(text)
+}
+
+/// Parses the unit's own text. Text longer than 256 scalars never reaches the unit. `unit` must
+/// still be alive for the call (see [`unit_param`]).
+fn unit_value_from_text(unit: AudioUnit, id: u32, text: &str) -> Option<f32> {
+    if !param_text_fits(text) {
+        return None;
+    }
+    // SAFETY: CoreFoundation copies the live UTF-8 byte slice into a new CFString.
+    let string = unsafe { CFStringCreateWithBytes(ptr::null(), text.as_ptr(), text.len() as CFIndex, CF_STRING_ENCODING_UTF8, 0) };
+    if string.is_null() {
+        return None;
+    }
+    let mut request = AudioUnitParameterValueFromString { in_param_id: id, in_string: string, out_value: 0.0 };
+    let mut size = std::mem::size_of::<AudioUnitParameterValueFromString>() as u32;
+    // SAFETY: the property uses the SDK-documented struct layout; `request` and `size` are
+    // writable locals and `in_string` stays live through the call. `unit` stays live for the
+    // same reason as [`unit_param`].
+    let status = unsafe {
+        AudioUnitGetProperty(
+            unit,
+            PROP_PARAMETER_VALUE_FROM_STRING,
+            SCOPE_GLOBAL,
+            0,
+            (&mut request as *mut AudioUnitParameterValueFromString).cast(),
+            &mut size,
+        )
+    };
+    release(string);
+    (status == 0 && request.out_value.is_finite()).then_some(request.out_value)
+}
+
+/// The parameter edits a listener heard, until the editor's next `idle`. Bounded: once full, an
+/// edit of a parameter already queued replaces that parameter's newest entry, and an edit of any
+/// other parameter is dropped. The queue has its whole room from the start and `push` never
+/// waits, so a unit that reports a change from its render callback does not allocate or block
+/// on the audio thread.
+struct Edits {
+    queue: std::sync::Mutex<Vec<(u32, f32)>>,
+    /// The newest edit that arrived while the queue was held (`NO_EDIT` when none): parameter
+    /// id in the high half, the value's bits in the low half.
+    missed: std::sync::atomic::AtomicU64,
+}
+
+/// No finite value has these bits, so no edit packs to this.
+const NO_EDIT: u64 = u64::MAX;
+
+impl Default for Edits {
+    fn default() -> Self {
+        Edits { queue: std::sync::Mutex::new(Vec::with_capacity(EDIT_CAP)), missed: std::sync::atomic::AtomicU64::new(NO_EDIT) }
+    }
+}
+
+impl Edits {
+    fn queue(&self) -> std::sync::MutexGuard<'_, Vec<(u32, f32)>> {
+        self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Adds an edit to a queue that is held. When the queue is full, the newest value still
+    /// wins for a parameter that is already in it; an edit of any other parameter is dropped.
+    fn add(q: &mut Vec<(u32, f32)>, id: u32, value: f32) {
+        if q.len() < EDIT_CAP {
+            q.push((id, value));
+        } else if let Some(last) = q.iter_mut().rev().find(|e| e.0 == id) {
+            last.1 = value;
+        }
+    }
+
+    /// Moves the edit kept aside, if any, to the end of a queue that is held: it is older than
+    /// anything added from now on.
+    fn settle(&self, q: &mut Vec<(u32, f32)>) {
+        let missed = self.missed.swap(NO_EDIT, std::sync::atomic::Ordering::AcqRel);
+        if missed != NO_EDIT {
+            Self::add(q, (missed >> 32) as u32, f32::from_bits(missed as u32));
+        }
+    }
+
+    /// Never waits. An edit that arrives while the queue is held is kept aside (the newest one
+    /// only) and takes its place in the queue before any later edit.
+    fn push(&self, id: u32, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let mut q = match self.queue.try_lock() {
+            Ok(q) => q,
+            Err(std::sync::TryLockError::Poisoned(q)) => q.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.missed.store(u64::from(id) << 32 | u64::from(value.to_bits()), std::sync::atomic::Ordering::Release);
+                return;
+            }
+        };
+        self.settle(&mut q);
+        Self::add(&mut q, id, value);
+    }
+
+    /// The edits so far, oldest first; the queue keeps its room.
+    fn take(&self) -> Vec<(u32, f32)> {
+        let mut q = self.queue();
+        self.settle(&mut q);
+        q.drain(..).collect()
+    }
+
+    /// Forgets what was heard for one parameter: the host is about to write it, and an older
+    /// edit must not come back over the newer value.
+    fn forget(&self, id: u32) {
+        let mut q = self.queue();
+        self.settle(&mut q);
+        q.retain(|&(i, _)| i != id);
+    }
+}
+
+/// Called by the listener, on the thread that changed the parameter: the main thread for a view,
+/// the audio thread for a unit that reports a change while it renders.
+unsafe extern "C" fn param_changed(user: *mut c_void, _object: *mut c_void, param: *const AudioUnitParameter, value: f32) {
+    // SAFETY: `user` is the `Edits` the listener was created with, freed only after the listener
+    // is disposed; `param` is null or valid for this call.
+    let (edits, param) = unsafe { (user.cast::<Edits>().cast_const().as_ref(), param.as_ref()) };
+    if let (Some(edits), Some(p)) = (edits, param) {
+        edits.push(p.id, value);
+    }
+}
+
+/// A parameter listener on every parameter of one unit, hearing the edits made through
+/// `AUParameterSet` (what Cocoa views use) by anyone but itself.
+struct Listener {
+    raw: *mut c_void,
+    /// Leaked `Box<Edits>` the callback writes; freed in `dispose`.
+    edits: *mut Edits,
+}
+
+impl Listener {
+    fn new(unit: AudioUnit, ids: &[u32]) -> Option<Listener> {
+        let edits = Box::into_raw(Box::<Edits>::default());
+        let mut raw: *mut c_void = ptr::null_mut();
+        // SAFETY: `edits` lives until `dispose` (after `AUListenerDispose`) or is leaked with the
+        // listener. An interval of 0 calls back on the changing thread, without a run loop.
+        let st = unsafe { AUListenerCreate(param_changed, edits.cast(), ptr::null(), ptr::null(), 0.0, &mut raw) };
+        if st != 0 || raw.is_null() {
+            // SAFETY: no listener holds `edits`.
+            drop(unsafe { Box::from_raw(edits) });
+            return None;
+        }
+        for &id in ids {
+            let p = AudioUnitParameter { unit, id, scope: SCOPE_GLOBAL, element: 0 };
+            // SAFETY: live listener and unit; `p` is a local.
+            unsafe { AUListenerAddParameter(raw, ptr::null_mut(), &p) };
+        }
+        Some(Listener { raw, edits })
+    }
+
+    fn edits(&self) -> &Edits {
+        // SAFETY: `edits` is the box leaked in `new`, freed only in `dispose`.
+        unsafe { &*self.edits }
+    }
+
+    /// Without this call the listener and its queue are leaked (`Listener` has no destructor).
+    fn dispose(self) {
+        // SAFETY: a live listener; once disposed it no longer calls back, so `edits` can go.
+        unsafe {
+            AUListenerDispose(self.raw);
+            drop(Box::from_raw(self.edits));
+        }
+    }
+}
+
+struct LinkedUnit {
+    /// `None` once the instance is gone.
+    unit: Option<AudioUnit>,
+    /// Created by the first editor handle, disposed with the instance.
+    listener: Option<Listener>,
+    /// The open (or user-closed) view and its window.
+    editor: Option<window::Editor>,
+}
+
+// SAFETY: the unit and listener pointers are only used under the link's mutex, while the instance
+// keeps the unit alive; the editor is `Send` on its own terms (main-thread use only).
 unsafe impl Send for LinkedUnit {}
 
-/// The link between an instance and its state handles: the unit's state is read on the main
-/// thread while the instance renders on the audio thread (hosts make property calls from other
-/// threads during rendering). The instance clears the link under its lock before it disposes of
-/// the unit, so a handle never reads a dead unit.
+/// The link between an instance and its state and editor handles: the unit's state is read and
+/// its Cocoa view driven on the main thread while the instance renders on the audio thread (hosts
+/// make property and parameter calls from other threads during rendering). The audio thread never
+/// takes this lock. The instance closes the view and clears the link under its lock before it
+/// disposes of the unit, so a handle never reaches a dead unit.
+/// Every property call holds that same lock for the whole call, so a handle never reads a disposed unit.
 pub(crate) struct StateLink(std::sync::Mutex<LinkedUnit>);
 
 impl StateLink {
+    fn new(unit: AudioUnit) -> StateLink {
+        StateLink(std::sync::Mutex::new(LinkedUnit { unit: Some(unit), listener: None, editor: None }))
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, LinkedUnit> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -908,7 +1301,7 @@ impl StateLink {
     /// The unit's `ClassInfo` as a binary property list (`None` once the instance is gone).
     pub fn save_state(&self) -> Option<Vec<u8>> {
         let g = self.lock();
-        let unit = g.0?;
+        let unit = g.unit?;
         let mut plist: CFTypeRef = ptr::null();
         let mut size = std::mem::size_of::<CFTypeRef>() as u32;
         // SAFETY: the unit is live while the link holds it (see the type); the property is a
@@ -936,17 +1329,232 @@ impl StateLink {
         out
     }
 
-    fn kill(&self) {
-        self.lock().0 = None;
+    /// The current global-scope value (`None` once the instance is gone).
+    ///
+    /// The lock is held for the whole property call, as in [`Self::save_state`].
+    /// [`Instance::drop`] clears this link and then disposes the unit; dropping the guard
+    /// before `AudioUnitGetParameter` would let that dispose run while the call still uses
+    /// the pointer.
+    pub fn param_value(&self, id: u32) -> Option<f32> {
+        let g = self.lock();
+        let unit = g.unit?;
+        unit_param(unit, id)
     }
+
+    /// The unit's own text for a value (`None` once the instance is gone). The lock is held for
+    /// the whole property call (see [`Self::param_value`]).
+    pub fn value_text(&self, id: u32, value: f32) -> Option<String> {
+        let g = self.lock();
+        let unit = g.unit?;
+        unit_value_text(unit, id, value)
+    }
+
+    /// Parses the unit's own text (`None` once the instance is gone). The lock is held for the
+    /// whole property call (see [`Self::param_value`]).
+    pub fn value_from_text(&self, id: u32, text: &str) -> Option<f32> {
+        let g = self.lock();
+        let unit = g.unit?;
+        unit_value_from_text(unit, id, text)
+    }
+
+    /// True when the unit names a Cocoa view (`kAudioUnitProperty_CocoaUI`). Loads nothing.
+    pub fn has_view(&self) -> bool {
+        let g = self.lock();
+        let Some(unit) = g.unit else { return false };
+        let (mut size, mut writable) = (0u32, 0u8);
+        // SAFETY: the unit is live while the link holds it; out pointers are locals.
+        let st = unsafe { AudioUnitGetPropertyInfo(unit, PROP_COCOA_UI, SCOPE_GLOBAL, 0, &mut size, &mut writable) };
+        st == 0 && size as usize >= 2 * std::mem::size_of::<CFTypeRef>()
+    }
+
+    /// Starts hearing edits of the parameters `ids` (once; later calls do nothing). False when
+    /// the system gave no listener: edits made in the view would not be heard.
+    pub fn listen(&self, ids: &[u32]) -> bool {
+        let mut g = self.lock();
+        if let (Some(unit), None) = (g.unit, &g.listener) {
+            g.listener = Listener::new(unit, ids);
+        }
+        g.listener.is_some()
+    }
+
+    /// The parameter edits made by others (the view) since the last call, as `(id, value)`.
+    pub fn take_edits(&self) -> Vec<(u32, f32)> {
+        self.lock().listener.as_ref().map_or_else(Vec::new, |l| l.edits().take())
+    }
+
+    /// Sets a parameter and tells the unit's other listeners (the view), but not ours, so the
+    /// change is not reported back as an edit.
+    pub fn set_param(&self, id: u32, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let g = self.lock();
+        let Some(unit) = g.unit else { return };
+        let sender = g.listener.as_ref().map_or(ptr::null_mut(), |l| l.raw);
+        if let Some(l) = g.listener.as_ref() {
+            l.edits().forget(id);
+        }
+        let p = AudioUnitParameter { unit, id, scope: SCOPE_GLOBAL, element: 0 };
+        // SAFETY: the unit is live while the link holds it; `sender` is null or our live
+        // listener; `p` is a local.
+        unsafe { AUParameterSet(sender, ptr::null_mut(), &p, value, 0) };
+    }
+
+    /// Creates the unit's view inside a host window that is not shown yet.
+    fn make_editor(unit: AudioUnit, title: &str) -> Result<window::Editor, String> {
+        let (url, class) = cocoa_view(unit)?;
+        let made = window::Editor::new(title, unit, url, &class);
+        release(url);
+        made
+    }
+
+    /// Opens (or raises) the view in a host window. Main thread only.
+    pub fn open(&self, title: &str) -> Result<(), String> {
+        if !window::on_main_thread() {
+            return Err("plug-in editors must be opened on the main thread".into());
+        }
+        let mut g = self.lock();
+        if let Some(e) = &g.editor {
+            if e.is_visible() {
+                e.raise();
+                return Ok(());
+            }
+            // The user closed the window: start over.
+            if let Some(e) = g.editor.take() {
+                objc2::rc::autoreleasepool(|_| e.close());
+            }
+        }
+        let unit = g.unit.ok_or_else(|| "the plug-in is gone".to_string())?;
+        let editor = objc2::rc::autoreleasepool(|_| StateLink::make_editor(unit, title))?;
+        editor.raise();
+        g.editor = Some(editor);
+        // What the view reported while it was being made is not an edit.
+        if let Some(l) = &g.listener {
+            let _ = l.edits().take();
+        }
+        Ok(())
+    }
+
+    /// The view's size in points without showing it: the open view's, or a view made inside a
+    /// hidden window and torn down again. Main thread only.
+    pub fn probe(&self) -> Result<(u32, u32), String> {
+        if !window::on_main_thread() {
+            return Err("plug-in editors must be opened on the main thread".into());
+        }
+        let g = self.lock();
+        if let Some(e) = &g.editor {
+            return Ok(e.size());
+        }
+        let unit = g.unit.ok_or_else(|| "the plug-in is gone".to_string())?;
+        objc2::rc::autoreleasepool(|_| {
+            let e = StateLink::make_editor(unit, "")?;
+            let size = e.size();
+            e.close();
+            Ok(size)
+        })
+    }
+
+    /// Closes the view. Main thread only (no-op elsewhere).
+    pub fn close(&self) {
+        if window::on_main_thread()
+            && let Some(e) = self.lock().editor.take()
+        {
+            objc2::rc::autoreleasepool(|_| e.close());
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        let g = self.lock();
+        match &g.editor {
+            Some(e) if window::on_main_thread() => e.is_visible(),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Main-thread housekeeping: tears the view down when the user closed its window, otherwise
+    /// makes the window follow the view's size.
+    pub fn idle(&self) {
+        if !window::on_main_thread() {
+            return;
+        }
+        let mut g = self.lock();
+        objc2::rc::autoreleasepool(|_| {
+            if g.editor.as_ref().is_some_and(|e| !e.is_visible()) {
+                if let Some(e) = g.editor.take() {
+                    e.close();
+                }
+            } else if let Some(e) = &g.editor {
+                e.fit();
+            }
+        });
+    }
+
+    /// Called by the instance before it disposes of the unit: closes the view and cuts the
+    /// handles off. Returns true when the view was open off the main thread and had to be leaked:
+    /// it may still call into the unit, which must then stay alive too.
+    fn kill(&self) -> bool {
+        let mut g = self.lock();
+        let mut leaked = false;
+        if let Some(e) = g.editor.take() {
+            if window::on_main_thread() {
+                // The pool drains here, before the unit is disposed.
+                objc2::rc::autoreleasepool(|_| e.close());
+            } else {
+                log::warn!("au: editor still open while its plug-in is destroyed off the main thread");
+                e.leak();
+                leaked = true;
+            }
+        }
+        // A leaked view keeps listening through its own listener; ours (and its queue) is left
+        // alive with it.
+        if let Some(l) = g.listener.take()
+            && !leaked
+        {
+            l.dispose();
+        }
+        g.unit = None;
+        leaked
+    }
+}
+
+/// The bundle URL (owned: the caller releases it) and the first class name of the unit's Cocoa
+/// view, from `kAudioUnitProperty_CocoaUI`.
+fn cocoa_view(unit: AudioUnit) -> Result<(CFTypeRef, String), String> {
+    let ptr_size = std::mem::size_of::<CFTypeRef>();
+    let (mut size, mut writable) = (0u32, 0u8);
+    // SAFETY: the unit is live (callers hold the link); out pointers are locals.
+    let st = unsafe { AudioUnitGetPropertyInfo(unit, PROP_COCOA_UI, SCOPE_GLOBAL, 0, &mut size, &mut writable) };
+    if st != 0 || (size as usize) < 2 * ptr_size {
+        return Err("this plug-in has no editor".into());
+    }
+    let n = (size as usize / ptr_size).min(1 + MAX_VIEW_CLASSES);
+    let mut refs: Vec<CFTypeRef> = vec![ptr::null(); n];
+    let mut size = (n * ptr_size) as u32;
+    // SAFETY: `refs` has room for `size` bytes: a `CFURLRef` then `CFStringRef`s, each returned +1.
+    let st = unsafe { AudioUnitGetProperty(unit, PROP_COCOA_UI, SCOPE_GLOBAL, 0, refs.as_mut_ptr().cast(), &mut size) };
+    let class = if st == 0 { refs.get(1).map_or_else(String::new, |&c| cf_string(c)) } else { String::new() };
+    for &r in refs.iter().skip(1) {
+        release(r);
+    }
+    let url = refs.first().copied().unwrap_or(ptr::null());
+    if st != 0 || url.is_null() || class.is_empty() {
+        release(url);
+        return Err("the plug-in's editor could not be loaded".into());
+    }
+    Ok((url, class))
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        self.link.kill();
-        // SAFETY: the unit is live (disposed only here); after disposal nothing can call the
-        // input callback or the host callbacks, so the leaked input state and host time can be
-        // freed.
+        if self.link.kill() {
+            // A leaked view may still call into the unit: leave it, and what its callbacks read,
+            // alive.
+            return;
+        }
+        // SAFETY: the unit is live (disposed only here) and no view of it is left; after disposal
+        // nothing can call the input callback or the host callbacks, so the leaked input state and
+        // host time can be freed.
         unsafe {
             if self.initialized {
                 AudioUnitUninitialize(self.unit);
@@ -958,9 +1566,209 @@ impl Drop for Instance {
     }
 }
 
+/// The host window of a unit's Cocoa view.
+mod window {
+    use super::AudioUnit;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Sel};
+    use objc2::{MainThreadMarker, MainThreadOnly, msg_send, sel};
+    use objc2_app_kit::{NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask};
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use std::ffi::c_void;
+
+    /// Largest window side, in points.
+    const MAX_SIDE: f64 = 16_384.0;
+
+    /// `uiViewForAudioUnit:withSize:` of `AUCocoaUIBase`.
+    type UiViewFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, AudioUnit, NSSize) -> *mut AnyObject;
+
+    pub fn on_main_thread() -> bool {
+        MainThreadMarker::new().is_some()
+    }
+
+    fn clamp(s: NSSize) -> NSSize {
+        let side = |v: f64| if v.is_finite() { v.clamp(1.0, MAX_SIDE) } else { 1.0 };
+        NSSize::new(side(s.width), side(s.height))
+    }
+
+    /// A unit's Cocoa view inside its host `NSWindow` (titled and closable, floating above the
+    /// app, not minimizable: as the VST3 host's). A view only ever lives inside this window: a
+    /// view left outside one can call into its unit after the unit is gone. Holds one retain of
+    /// the window, the view and the factory that made it; main thread only.
+    pub struct Editor {
+        window: *mut NSWindow,
+        view: *mut NSView,
+        factory: *mut AnyObject,
+    }
+
+    // SAFETY: the pointers are only dereferenced on the main thread (every method checks
+    // `MainThreadMarker`); the struct merely carries the retains between threads' locks.
+    unsafe impl Send for Editor {}
+
+    impl Editor {
+        /// Makes the view of `unit` (class `class` of the bundle at `url`) inside a new host
+        /// window sized to it and not shown yet.
+        pub fn new(title: &str, unit: AudioUnit, url: *const c_void, class: &str) -> Result<Editor, String> {
+            let mtm = MainThreadMarker::new().ok_or_else(|| "not on the main thread".to_string())?;
+            let failed = || "the plug-in's editor could not be loaded".to_string();
+            let bundle_class = AnyClass::get(c"NSBundle").ok_or_else(failed)?;
+            // SAFETY: `url` is a live CFURL, toll-free bridged to NSURL; the result is retained.
+            let bundle: Option<Retained<AnyObject>> = unsafe { msg_send![bundle_class, bundleWithURL: url.cast::<AnyObject>()] };
+            let bundle = bundle.ok_or_else(failed)?;
+            let name = NSString::from_str(class);
+            // SAFETY: `classNamed:` takes an NSString and returns a class or nil (loading the bundle).
+            let factory_class: *const AnyClass = unsafe { msg_send![&*bundle, classNamed: &*name] };
+            // SAFETY: a class pointer from the runtime, or null.
+            let factory_class = unsafe { factory_class.as_ref() }.ok_or_else(failed)?;
+            // SAFETY: `new` on a class returns a +1 instance or nil.
+            let factory: Option<Retained<AnyObject>> = unsafe { msg_send![factory_class, new] };
+            let factory = factory.ok_or_else(failed)?;
+            let make = sel!(uiViewForAudioUnit:withSize:);
+            // SAFETY: `respondsToSelector:` is NSObject's.
+            let responds: bool = unsafe { msg_send![&*factory, respondsToSelector: make] };
+            if !responds {
+                return Err(failed());
+            }
+
+            let _app = NSApplication::sharedApplication(mtm);
+            let rect = NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(400.0, 300.0));
+            let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+            // SAFETY: a freshly allocated window on the main thread; valid rect and style.
+            let window = unsafe {
+                NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false)
+            };
+            // SAFETY: we keep our own retain and release it in `close`, so AppKit must not
+            // release the window when the user closes it.
+            unsafe { window.setReleasedWhenClosed(false) };
+            window.setTitle(&NSString::from_str(title));
+            window.setLevel(NSFloatingWindowLevel);
+            window.setHidesOnDeactivate(true);
+            window.setExcludedFromWindowsMenu(true);
+            window.setCollectionBehavior(NSWindowCollectionBehavior::Transient | NSWindowCollectionBehavior::IgnoresCycle);
+            let Some(content) = window.contentView() else {
+                window.close();
+                return Err(failed());
+            };
+
+            // The unit argument's declared type differs between plug-ins (and so its encoding),
+            // which `msg_send!` would check: call `objc_msgSend` with the protocol's signature.
+            // SAFETY: `objc_msgSend` takes the receiver, selector and arguments of the method.
+            let send = unsafe { std::mem::transmute::<unsafe extern "C-unwind" fn(), UiViewFn>(objc2::ffi::objc_msgSend) };
+            // SAFETY: the factory responds to `uiViewForAudioUnit:withSize:` (checked above); the
+            // unit is live; the view comes back autoreleased (+0) and is retained right away.
+            let view = unsafe { Retained::retain(send(Retained::as_ptr(&factory).cast_mut(), make, unit, NSSize::new(0.0, 0.0))) };
+            let Some(view) = view.and_then(|v| v.downcast::<NSView>().ok()) else {
+                window.close();
+                return Err(failed());
+            };
+            // The window follows the view, never the other way round: many views have a sizable
+            // autoresizing mask, and resizing them with the window would feed back into `fit`.
+            content.setAutoresizesSubviews(false);
+            view.setFrameOrigin(NSPoint::new(0.0, 0.0));
+            content.addSubview(&view);
+            window.setContentSize(clamp(view.frame().size));
+            window.center();
+            Ok(Editor { window: Retained::into_raw(window), view: Retained::into_raw(view), factory: Retained::into_raw(factory) })
+        }
+
+        fn get(&self) -> Option<(&NSWindow, &NSView)> {
+            MainThreadMarker::new()?;
+            // SAFETY: we hold a retain of both until `close`.
+            unsafe { Some((self.window.as_ref()?, self.view.as_ref()?)) }
+        }
+
+        /// The view's size in points.
+        pub fn size(&self) -> (u32, u32) {
+            let s = self.get().map_or(NSSize::new(1.0, 1.0), |(_, v)| clamp(v.frame().size));
+            (s.width.round() as u32, s.height.round() as u32)
+        }
+
+        /// Makes the window's content follow the view when the view changed its own size.
+        pub fn fit(&self) {
+            let Some((w, v)) = self.get() else { return };
+            let want = clamp(v.frame().size);
+            let have = w.contentView().map(|c| c.frame().size);
+            if have.is_some_and(|h| (h.width - want.width).abs() >= 0.5 || (h.height - want.height).abs() >= 0.5) {
+                w.setContentSize(want);
+            }
+        }
+
+        pub fn raise(&self) {
+            if let Some((w, _)) = self.get() {
+                w.makeKeyAndOrderFront(None);
+            }
+        }
+
+        pub fn is_visible(&self) -> bool {
+            self.get().is_some_and(|(w, _)| w.isVisible())
+        }
+
+        /// Takes the view out of the window and releases view, factory and window. Callers drain
+        /// an autorelease pool around it, before the unit is disposed.
+        pub fn close(self) {
+            let Some((w, v)) = self.get() else { return self.leak() };
+            v.removeFromSuperview();
+            w.orderOut(None);
+            w.close();
+            // SAFETY: balances the retains taken in `new`; nothing uses the pointers after this.
+            unsafe {
+                drop(Retained::from_raw(self.view));
+                drop(Retained::from_raw(self.factory));
+                drop(Retained::from_raw(self.window));
+            }
+        }
+
+        /// Leaves window, view and factory alive (off the main thread, where they can't be
+        /// closed). `Editor` has no destructor: this only documents the intent.
+        pub fn leak(self) {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parameter_text_is_refused_when_empty_with_a_nul_or_past_256_scalars() {
+        assert!(param_text_fits("12.5 ms"));
+        assert!(param_text_fits(&"é".repeat(256)), "256 scalars still fit, whatever their byte length");
+        assert!(!param_text_fits(&"é".repeat(257)));
+        assert!(!param_text_fits(""));
+        assert!(!param_text_fits("1\0"));
+    }
+
     use super::*;
+
+    /// The unit keeps the setting through initialization, and takes the other one back.
+    #[test]
+    fn a_unit_is_told_whether_it_renders_offline() {
+        let code = u32::from_be_bytes;
+        let offline = |i: &Instance| {
+            let (mut v, mut size) = (u32::MAX, std::mem::size_of::<u32>() as u32);
+            // SAFETY: the property is a `UInt32`; `v`/`size` are locals of the right types.
+            let st = unsafe { AudioUnitGetProperty(i.unit, PROP_OFFLINE_RENDER, SCOPE_GLOBAL, 0, (&mut v as *mut u32).cast(), &mut size) };
+            (st == 0).then_some(v)
+        };
+        let mut sampler = Instance::new(code(*b"aumu"), code(*b"samp"), code(*b"appl"), false).expect("AUSampler ships with macOS");
+        assert_eq!(offline(&sampler), Some(0));
+        assert!(sampler.set_offline(true));
+        sampler.configure(48_000.0, 512, 2).unwrap();
+        assert_eq!(offline(&sampler), Some(1));
+        sampler.configure(44_100.0, 256, 2).unwrap();
+        assert_eq!(offline(&sampler), Some(1), "told again when the unit is re-initialized");
+        assert!(sampler.set_offline(false));
+        assert_eq!(offline(&sampler), Some(0));
+    }
+
+    #[test]
+    fn a_cleared_state_link_answers_none_without_a_unit() {
+        let link = StateLink(std::sync::Mutex::new(LinkedUnit { unit: None, listener: None, editor: None }));
+        assert_eq!(link.param_value(1), None);
+        assert_eq!(link.value_text(1, 0.5), None);
+        assert_eq!(link.value_from_text(1, "0.5"), None);
+        link.kill();
+        assert_eq!(link.param_value(1), None);
+        assert_eq!(link.value_text(1, 0.0), None);
+        assert_eq!(link.value_from_text(1, "1"), None);
+    }
 
     #[test]
     fn host_callbacks_report_the_transport() {
@@ -1002,5 +1810,124 @@ mod tests {
         assert_eq!(std::mem::offset_of!(AudioUnitParameterInfo, cf_name_string), 72);
         assert_eq!(std::mem::offset_of!(AudioUnitParameterInfo, flags), 96);
         assert_eq!(std::mem::size_of::<AudioUnitParameterInfo>(), 104);
+        assert_eq!(std::mem::offset_of!(AudioUnitParameterStringFromValue, in_value), 8);
+        assert_eq!(std::mem::offset_of!(AudioUnitParameterStringFromValue, out_string), 16);
+        assert_eq!(std::mem::size_of::<AudioUnitParameterStringFromValue>(), 24);
+        assert_eq!(std::mem::offset_of!(AudioUnitParameterValueFromString, in_string), 8);
+        assert_eq!(std::mem::offset_of!(AudioUnitParameterValueFromString, out_value), 16);
+        assert_eq!(std::mem::size_of::<AudioUnitParameterValueFromString>(), 24);
+        assert_eq!(std::mem::size_of::<AudioUnitParameter>(), 24);
+    }
+
+    #[test]
+    fn the_listener_hears_the_view_but_not_the_host() {
+        let code = |c: &[u8; 4]| u32::from_be_bytes(*c);
+        let Ok(inst) = Instance::new(code(b"aufx"), code(b"dely"), code(b"appl"), true) else {
+            eprintln!("AUDelay not installed; skipping");
+            return;
+        };
+        let link = inst.state_link();
+        assert!(link.has_view());
+        link.listen(&[0, 1, 2, 3]);
+        link.listen(&[0, 1, 2, 3]);
+        assert!(link.take_edits().is_empty());
+        // What a Cocoa view does: `AUParameterSet` from a sender that is not ours.
+        let wet = AudioUnitParameter { unit: inst.unit, id: 0, scope: SCOPE_GLOBAL, element: 0 };
+        // SAFETY: the unit is live; a null sender stands for the view's own listener.
+        assert_eq!(unsafe { AUParameterSet(ptr::null_mut(), ptr::null_mut(), &wet, 25.0, 0) }, 0);
+        assert_eq!(link.take_edits(), vec![(0, 25.0)]);
+        assert!(link.take_edits().is_empty(), "taken once");
+        // The host's own changes reach the unit (and the view) but are not edits.
+        link.set_param(1, 0.4);
+        assert_eq!(inst.get_param(1), Some(0.4));
+        assert!(link.take_edits().is_empty());
+        drop(inst);
+        assert!(!link.has_view());
+        assert!(link.take_edits().is_empty());
+        link.set_param(1, 0.5);
+    }
+
+    #[test]
+    fn edits_are_bounded() {
+        let e = Edits::default();
+        for i in 0..EDIT_CAP + 10 {
+            e.push(i as u32, 1.0);
+        }
+        e.push(0, f32::NAN);
+        let got = e.take();
+        assert_eq!(got.len(), EDIT_CAP);
+        assert_eq!(got.last(), Some(&((EDIT_CAP - 1) as u32, 1.0)));
+        assert!(e.take().is_empty());
+    }
+
+    #[test]
+    fn an_edit_never_waits_or_grows_the_queue() {
+        let e = Edits::default();
+        let room = e.queue().capacity();
+        assert!(room >= EDIT_CAP);
+        for i in 0..EDIT_CAP {
+            e.push(i as u32, 1.0);
+        }
+        assert_eq!(e.take().len(), EDIT_CAP);
+        assert_eq!(e.queue().capacity(), room, "taking keeps the room");
+    }
+
+    #[test]
+    fn the_newest_edit_that_arrives_while_the_queue_is_held_comes_with_the_next_take() {
+        let e = Edits::default();
+        e.push(7, 0.1);
+        {
+            let _held = e.queue();
+            e.push(1, 0.25); // returns at once
+            e.push(2, 0.5);
+        }
+        assert_eq!(e.take(), vec![(7, 0.1), (2, 0.5)]);
+        assert!(e.take().is_empty());
+    }
+
+    #[test]
+    fn an_edit_kept_aside_comes_before_a_later_edit_of_the_same_parameter() {
+        let e = Edits::default();
+        {
+            let _held = e.queue(); // a host write to another parameter, say
+            e.push(0, 0.25);
+        }
+        e.push(0, 0.5);
+        assert_eq!(e.take(), vec![(0, 0.25), (0, 0.5)], "the session ends on the newer value");
+    }
+
+    #[test]
+    fn a_full_queue_still_takes_the_newest_value_of_a_parameter_it_holds() {
+        let e = Edits::default();
+        for i in 0..EDIT_CAP {
+            e.push(i as u32, 1.0);
+        }
+        e.push(5, 0.3);
+        e.push(EDIT_CAP as u32 + 1, 0.3); // not in the queue: dropped
+        let got = e.take();
+        assert_eq!(got.len(), EDIT_CAP);
+        assert_eq!(got.get(5), Some(&(5, 0.3)));
+        assert!(got.iter().all(|e| e.0 != EDIT_CAP as u32 + 1));
+    }
+
+    #[test]
+    fn a_host_write_forgets_the_older_edits_of_that_parameter_only() {
+        let e = Edits::default();
+        e.push(0, 0.25);
+        e.push(3, 0.75);
+        e.forget(0);
+        assert_eq!(e.take(), vec![(3, 0.75)]);
+        {
+            let _held = e.queue();
+            e.push(0, 0.25);
+        }
+        e.forget(0);
+        assert!(e.take().is_empty());
+        {
+            let _held = e.queue();
+            e.push(3, 0.5);
+        }
+        e.forget(0);
+        assert_eq!(e.take(), vec![(3, 0.5)]);
     }
 }
