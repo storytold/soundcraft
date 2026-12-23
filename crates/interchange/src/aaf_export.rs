@@ -35,6 +35,9 @@ pub struct Export {
     pub media: Vec<Media>,
     /// What did not carry over, or carried over only approximately.
     pub notes: Vec<String>,
+    /// A further note when the audio is linked: the clips named otherwise than their recording.
+    /// The file has their names, but importers, ours included, show the recording's.
+    pub renamed: Vec<String>,
     /// Session tracks and clips exported. One stereo track is two AAF tracks, and overlapping
     /// clips add more, so these are not the document's counts.
     pub tracks: usize,
@@ -112,6 +115,7 @@ struct Builder<'a> {
     /// Stretched renders by clip and source channel: a mono clip on a stereo track is rendered once.
     rendered: HashMap<(ClipId, usize), usize>,
     notes: Notes,
+    renamed: Notes,
     tracks: usize,
     clips: usize,
     /// Set when a time reached the writer's limit, where it would be moved.
@@ -246,6 +250,10 @@ impl<'a> Builder<'a> {
         Some(Placed { clip, start, length, offset, skip, fade_in, fade_out, stretched })
     }
 
+    fn source_name(&self, source: SourceId) -> Option<&'a str> {
+        self.session.sources.iter().find(|s| s.id == source).map(|s| s.name.as_str())
+    }
+
     /// The media index and the first sample to read for one channel of a placed clip.
     fn essence(&mut self, p: &Placed<'_>, channel: usize) -> Option<(usize, i64)> {
         let ClipContent::Audio { source, .. } = p.clip.content else { return None };
@@ -270,10 +278,13 @@ impl<'a> Builder<'a> {
             self.rendered.insert((p.clip.id, channel), index);
             return Some((index, 0));
         }
+        if self.source_name(source).is_some_and(|name| name != p.clip.name) {
+            self.renamed.add("Clip names can come back as their recording's name when the audio is in separate files", &p.clip.name);
+        }
         if let Some(index) = self.by_channel.get(&(source, channel)) {
             return Some((*index, p.offset));
         }
-        let name = self.session.sources.iter().find(|s| s.id == source).map_or(p.clip.name.as_str(), |s| s.name.as_str());
+        let name = self.source_name(source).unwrap_or(&p.clip.name);
         let name = suffixed(name, channel, count);
         let start_tc = self.start_tc(source, &name);
         // Each channel is its own mono media item.
@@ -468,6 +479,7 @@ pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_fra
         by_channel: HashMap::new(),
         rendered: HashMap::new(),
         notes: Notes::default(),
+        renamed: Notes::default(),
         tracks: 0,
         clips: 0,
         too_far: Cell::new(false),
@@ -522,6 +534,7 @@ pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_fra
         document: Document { compositions: vec![composition], sources: b.sources, nested: Vec::new() },
         media: b.media,
         notes,
+        renamed: b.renamed.lines(),
         tracks: counts.0,
         clips: counts.1,
         markers: counts.2,

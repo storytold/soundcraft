@@ -143,6 +143,19 @@ fn pcm(wav: &[u8]) -> Option<&[u8]> {
     }
 }
 
+/// Text no other export has. The writer makes each media ID from the session's name and the source
+/// keys, which say nothing about the audio or the edit: two sessions, or two states of one, would
+/// share IDs, and a program that finds media by ID could play the wrong recording.
+fn export_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // The browser seeds the hashes alike every time, so the clock and a counter go in too.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    format!("{now:x}-{count:x}-{:016x}{:016x}", random(), random())
+}
+
 /// `file.export_aaf`. `audio` is `files` (mono WAV files in a folder beside the AAF, the default)
 /// or `embedded` (the default in the browser, which can only hand over one file).
 pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &Value) -> Result<Value> {
@@ -164,8 +177,13 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
         return Err(bad(format!("nothing to export: no audio clips or markers on the chosen tracks{why}")));
     }
     let bits = bits_param(session, p, &mut export.notes)?;
+    let id = export_id();
     for source in &mut export.document.sources {
         source.bits = bits;
+        source.key = format!("{id}:{}", source.key);
+    }
+    if !embedded {
+        export.notes.append(&mut export.renamed);
     }
     // Sized before anything is rendered: stretched clips are rendered one at a time below.
     let total = export.media.iter().fold(0u64, |sum, m| sum.saturating_add((frames(session, m) as u64).saturating_mul(u64::from(bits / 8))));
@@ -176,11 +194,15 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
             "too much audio to embed in one AAF: export with audio files instead"
         }));
     }
-    if let Some(media) = export.media.iter().find(|media| frames(session, media) > MAX_CHANNEL_FRAMES) {
+    let mut sources = export.document.sources.iter().zip(&export.media);
+    if let Some((source, media)) = sources.find(|(_, media)| frames(session, media) > MAX_CHANNEL_FRAMES) {
+        let name = &source.name;
         return Err(bad(if matches!(media, Media::Stretched { .. }) {
-            "a time-stretched clip is too long to encode in memory. Split it into shorter clips"
+            format!("“{name}”: this time-stretched clip is too long to encode in memory. Split it into shorter clips")
         } else {
-            "an audio channel is too long to encode in memory. Both modes use the full recording, even for a short edit, so splitting a clip does not help. Consolidate the clip, or use a shorter recording"
+            format!(
+                "“{name}”: this recording is too long to encode in memory. Both modes use the full recording, even for a short edit, so splitting a clip does not help. Consolidate the clip, or use a shorter recording"
+            )
         }));
     }
     let mut written = Written::default();

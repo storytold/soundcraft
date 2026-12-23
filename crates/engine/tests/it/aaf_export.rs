@@ -184,6 +184,41 @@ fn audio_files_travel_with_the_aaf_and_are_never_overwritten() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The master and file package IDs of an AAF's media, as its reader names them.
+fn media_ids(document: &Document) -> std::collections::BTreeSet<String> {
+    document.sources.iter().map(|s| s.key.clone()).collect()
+}
+
+/// A program that finds media by its ID would otherwise play an earlier export's audio.
+#[test]
+fn no_two_exports_share_media_ids() {
+    let dir = scratch("ids");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    for audio in ["embedded", "files"] {
+        let (_, first) = export(&mut e, &dir.join(format!("{audio} 1.aaf")), json!({"audio": audio}));
+        clips_of(&mut e)[0].start += 500;
+        let (_, second) = export(&mut e, &dir.join(format!("{audio} 2.aaf")), json!({"audio": audio}));
+        assert!(!media_ids(&first).is_empty());
+        assert!(media_ids(&first).is_disjoint(&media_ids(&second)), "{audio}");
+        assert_ne!(first.compositions[0].aaf_mob_id, second.compositions[0].aaf_mob_id, "{audio}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn linked_audio_names_the_clips_an_importer_may_rename() {
+    let dir = scratch("renamed");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0), (2_000, 1_000, 0)]);
+    clips_of(&mut e)[0].name = "Door slam".into();
+    clips_of(&mut e)[1].name = "ramp".into();
+    let (linked, _) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "files"}));
+    let named: Vec<&str> = linked["notes"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|n| n.contains("Door slam")).collect();
+    assert!(matches!(named[..], [note] if !note.contains("ramp")), "{linked}");
+    let (embedded, _) = export(&mut e, &dir.join("b.aaf"), json!({"audio": "embedded"}));
+    assert!(!notes(&embedded).contains("Door slam"), "{embedded}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn nothing_to_export_says_why_the_clips_were_left_out() {
     let dir = scratch("nothing");
