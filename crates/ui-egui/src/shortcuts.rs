@@ -225,9 +225,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Space, Shift+Space and Cmd+Space play, stop and record from a control in a plugin window as from the session
     // (#2007), besides the chords below. Enter still presses a focused button. A Step
     // Sequencer cell and a fret do the same, so Space plays and stops while notes are written and Enter toggles the step
-    // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo.
+    // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo. So does a
+    // surround panner, where they take back what its arrow keys did.
     let note_grid = wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx));
-    let transport = note_grid || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
+    let panner = wants_keys && crate::widgets::surround_panner_has_keyboard(ctx);
+    let transport = note_grid || panner || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     // Every focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
     // key) to the session (#2975). A text field, and anything [`covered`] finds over the window, keeps them all.
     let chords = wants_keys && !text_has_keyboard(ctx) && !covered(app, ctx);
@@ -293,7 +295,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             }
             break;
         }
-        let history = note_grid && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
+        let history = (note_grid || panner) && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
         let chord = passes_focus(key, mods);
         let passes = chord && chords && !covered(app, ctx) || transport && key == Key::Space || history;
         let fields = (mods.command || mods.ctrl || mods.alt) && key != Key::Space || clipboard_chord(key, mods, windows).is_some();
