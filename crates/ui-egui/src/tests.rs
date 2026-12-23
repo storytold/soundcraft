@@ -3159,3 +3159,22 @@ fn assert_held_parameter_undo(app: &SoundApp, held: &[String], undo: usize, jour
     assert_eq!(app.engine.undo_history().len(), undo);
     assert_eq!(&app.engine.journal, journal, "plugin-state blobs are not journaled");
 }
+
+/// An export of tracks as a session holds what was last set in a plugin's own window, as a save does.
+#[test]
+fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+    push_queued_param(&mut app, keys, "cutoff", 440.0);
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-export-tracks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("Part.scraft");
+    app.run("file.export_selected_tracks_as_session", json!({"path": path, "tracks": [keys.0]})).unwrap();
+    let mut part = soundcraft_engine::Engine::default();
+    soundcraft_engine::io::open_session(&mut part, &path).unwrap();
+    let cutoff =
+        |e: &soundcraft_engine::Engine| e.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
+    assert_eq!(cutoff(&part), Some(440.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

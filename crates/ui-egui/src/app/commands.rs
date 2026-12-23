@@ -158,7 +158,10 @@ impl SoundApp {
                 self.ui.status = crate::localization::text(why).to_string();
                 return Err(why.to_string());
             }
-        } else if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset" {
+        } else if id.starts_with("session.save")
+            || id.starts_with("file.bounce")
+            || ["file.export_selected_tracks_as_session", "track.save_preset"].contains(&id)
+        {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved however the command was reached.
             self.capture_plugin_states();
