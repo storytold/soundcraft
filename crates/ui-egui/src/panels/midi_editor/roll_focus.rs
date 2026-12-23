@@ -66,9 +66,9 @@ impl MidiEditorState {
     }
 }
 
-/// Where note `at` of `old` is in `new`. A note whose value changed is matched by its place among the changed notes, which
-/// a move, or taking one back, leaves in order. When notes were only removed or added it is the note itself or, if it is
-/// gone, the one after it.
+/// Where note `at` of `old` is in `new`. A note whose value changed is matched by its place among the changed notes that
+/// have in common what the change left alone: Quantize leaves the pitch, Transpose the start. When notes were only removed
+/// or added it is the note itself or, if it is gone, the one after it.
 fn followed(old: &[Note], new: &[Note], at: usize) -> usize {
     let key = |n: &Note| (n.start, n.pitch, n.length, n.velocity, n.channel, n.release_velocity);
     let Some(note) = old.get(at) else { return at };
@@ -92,7 +92,23 @@ fn followed(old: &[Note], new: &[Note], at: usize) -> usize {
     };
     let (removed, added) = (missing(old, new), missing(new, old));
     let place = removed.iter().filter(|&&i| i < at).count();
-    if removed.len() == added.len() { added.get(place).copied().unwrap_or(at) } else { at - place }
+    if removed.len() != added.len() {
+        return at - place;
+    }
+    let kept: [fn(&Note, &Note) -> bool; 3] = [|a, b| alike(a, b) && a.pitch == b.pitch, |a, b| alike(a, b) && a.start == b.start, alike];
+    let same_place = |kept: fn(&Note, &Note) -> bool| {
+        let of = |notes: &[Note], changed: &[usize]| -> Vec<usize> { changed.iter().copied().filter(|&i| kept(note, &notes[i])).collect() };
+        let (before, after) = (of(old, &removed), of(new, &added));
+        let place = before.iter().position(|&i| i == at)?;
+        (before.len() == after.len()).then(|| after.get(place).copied()).flatten()
+    };
+    kept.into_iter().find_map(same_place).or_else(|| added.get(place).copied()).unwrap_or(at)
+}
+
+/// Whether two notes differ at most in where they are: what moving notes leaves alone. Alike notes that move together
+/// stay in order, others may not: at one place the shorter is first.
+fn alike(a: &Note, b: &Note) -> bool {
+    (a.length, a.velocity, a.channel, a.release_velocity) == (b.length, b.velocity, b.channel, b.release_velocity)
 }
 
 /// Settle which widget is the roll's Tab stop this frame, and keep the focus on it when the note it was on moved to
@@ -153,9 +169,10 @@ pub(super) fn key_help(ctx: &egui::Context) -> String {
     let mac = ctx.os().is_mac();
     let key = |k| crate::shortcuts::display_shortcut(k, mac);
     crate::localized_format!(
-        "{left} / {right}: go to a note, Shift: select more · arrows: move · Delete: remove",
+        "{left} / {right} / Home / End: go to a note, Shift: select more · {all}: select all · arrows: move · Delete: remove",
         left = key("Cmd+Left"),
-        right = key("Cmd+Right")
+        right = key("Cmd+Right"),
+        all = key("Cmd+A")
     )
 }
 
@@ -195,27 +212,23 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, clip: ClipId, 
             let id = note_id(ui, clip, i);
             ui.ctx().register_accesskit_parent(id, list);
             let words = note_words(&s, base_tick, n);
-            let seen = rect_of(n).intersect(g.roll);
             ui.ctx().accesskit_node_builder(id, |node| {
                 node.set_role(egui::accesskit::Role::ListBoxOption);
                 node.set_label(words);
                 node.set_selected(on);
-                node.set_position_in_set(i + 1);
+                // Counted from zero: the screen reader's side adds the one.
+                node.set_position_in_set(i);
                 node.add_action(Action::Focus);
                 node.add_action(Action::Click);
-                // A note scrolled out of the roll has no place on screen.
-                if seen.is_positive() {
-                    let (min, max) = (seen.min, seen.max);
-                    node.set_bounds(accesskit::Rect { x0: min.x.into(), y0: min.y.into(), x1: max.x.into(), y1: max.y.into() });
-                } else {
-                    node.clear_bounds();
-                }
+                set_place(node, rect_of(n), g.roll);
             });
         }
     }
     // The one Tab stop. It takes no pointer input: the roll under it does.
     let n = &notes[current];
     let resp = child.interact(rect_of(n), note_id(ui, clip, current), Sense::focusable_noninteractive());
+    // `interact` gave its node the whole rectangle.
+    ui.ctx().accesskit_node_builder(resp.id, |node| set_place(node, resp.rect, g.roll));
     // Also when another note took the focused one's place, or its pitch changed.
     let revealed = resp.has_focus().then_some(n.pitch);
     if resp.gained_focus() || (revealed.is_some() && revealed != app.midi.revealed) {
@@ -225,6 +238,17 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, clip: ClipId, 
     app.midi.revealed = revealed;
     if resp.has_focus() {
         outline(child.painter(), resp.rect);
+    }
+}
+
+/// Where a note is on screen, for assistive technology: what shows of it, and nowhere when it is scrolled out of `roll`.
+fn set_place(node: &mut accesskit::Node, note: Rect, roll: Rect) {
+    let seen = note.intersect(roll);
+    if seen.is_positive() {
+        let (min, max) = (seen.min, seen.max);
+        node.set_bounds(accesskit::Rect { x0: min.x.into(), y0: min.y.into(), x1: max.x.into(), y1: max.y.into() });
+    } else {
+        node.clear_bounds();
     }
 }
 
@@ -267,6 +291,8 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
     if let Some((next, extend)) = step(ui, current, notes.len() - 1) {
         if !extend {
             app.midi.selected.clear();
+        } else if app.midi.selected.is_empty() {
+            app.midi.selected.push(current);
         }
         if !app.midi.selected.contains(&next) {
             app.midi.selected.push(next);
@@ -282,16 +308,19 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
     }
     if let Some((ticks, semitones)) = super::nudge_pressed(ui, g.grid_ticks) {
         let edited = app.midi.edited_notes(notes.len());
-        // Notes that move together keep their order, so the current one keeps its place among them.
-        let place = edited.iter().position(|&i| i == current).unwrap_or(0);
+        // The current one keeps its place among those of the moved notes that are like it.
+        let like = |all: &[Note], of: &[usize]| -> Vec<usize> {
+            of.iter().copied().filter(|&i| all.get(i).is_some_and(|n| alike(n, &notes[current]))).collect()
+        };
+        let place = like(notes, &edited).iter().position(|&i| i == current).unwrap_or(0);
         if let Err(e) = super::move_notes(app, clip, &edited, ticks, semitones) {
             announce(app, e);
             return;
         }
-        if let Some(&at) = app.midi.selected.get(place) {
+        app.midi.seen_notes = super::clip_notes(app.engine.session(), clip).unwrap_or_default().to_vec();
+        if let Some(&at) = like(&app.midi.seen_notes, &app.midi.selected).get(place) {
             app.midi.note_cursor = at;
         }
-        app.midi.seen_notes = super::clip_notes(app.engine.session(), clip).unwrap_or_default().to_vec();
         let words = {
             let s = app.engine.session();
             super::clip_notes(s, clip).and_then(|now| now.get(app.midi.note_cursor)).map(|n| {

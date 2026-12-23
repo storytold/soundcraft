@@ -652,7 +652,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             notes = notes
         ),
         // A note has the keyboard: its keys, whatever the tool, and first, as a narrow header cuts the end off.
-        _ if roll_focus::has_keyboard(ui.ctx()) => crate::localized_format!(
+        _ if notes > 0 && roll_focus::has_keyboard(ui.ctx()) => crate::localized_format!(
             "{keys} · {name} · {notes} notes · {selected} selected",
             keys = roll_focus::key_help(ui.ctx()),
             name = name,

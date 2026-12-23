@@ -171,6 +171,14 @@ fn the_notes_are_in_a_list_and_any_of_them_takes_the_focus() {
     h.get_by_role_and_label(Role::ListBoxOption, &last).focus();
     h.run_steps(2);
     assert_eq!(focused(&h), Some(last));
+    // Places count from zero, up to one less than the list's size.
+    let list = h.query_all_by_role(Role::ListBox).find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Notes, "))).expect("the list");
+    let places: Vec<_> = h
+        .query_all_by_role(Role::ListBoxOption)
+        .filter(|n| n.accesskit_node().label().is_some_and(|l| l.contains("velocity")))
+        .map(|n| n.accesskit_node().data().position_in_set())
+        .collect();
+    assert_eq!(places, (0..list.accesskit_node().data().size_of_set().unwrap()).map(Some).collect::<Vec<_>>());
     press_with(&mut h, Key::Tab, Modifiers::SHIFT);
     assert!(focused(&h).is_none(), "Shift+Tab leaves the roll");
 }
@@ -219,6 +227,71 @@ fn shift_extends_the_selection_and_delete_leaves_the_focus_on_a_note_left() {
     press(&mut h, Key::Delete);
     assert!(notes(&h, clip).is_empty());
     assert!(h.query_all_by_role(Role::Canvas).any(|n| n.accesskit_node().is_focused()), "the empty roll has the focus");
+}
+
+/// From a note that is only focused, Shift selects it along with the one it goes to.
+#[test]
+fn shift_with_nothing_selected_takes_the_focused_note_along() {
+    let (mut h, clip) = harness(&[60, 62, 64]);
+    focus_roll(&mut h);
+    press_with(&mut h, Key::ArrowRight, Modifiers::COMMAND | Modifiers::SHIFT);
+    press(&mut h, Key::Delete);
+    let pitches: Vec<u8> = notes(&h, clip).iter().map(|n| n.pitch).collect();
+    assert_eq!(pitches, [64]);
+}
+
+/// Notes can trade places when they are moved together: at one start and pitch the shorter is first.
+#[test]
+fn the_focus_keeps_its_note_when_the_ones_changed_with_it_trade_places() {
+    let long = |h: &Harness<'_, SoundApp>, clip: u64| notes(h, clip).iter().position(|n| n.length == STEP).unwrap();
+    for by_key in [true, false] {
+        let (mut h, clip) = harness(&[]);
+        for (pitch, length) in [(1, STEP), (2, STEP / 4)] {
+            h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": pitch, "start_ticks": 0, "length_ticks": length})).unwrap();
+        }
+        h.state_mut().midi.selected.clear();
+        h.run_steps(2);
+        focus_roll(&mut h);
+        let name = focused(&h).unwrap();
+        assert_eq!(long(&h, clip), 0, "the focus starts on the long note, the lower one: {name}");
+        if by_key {
+            press_with(&mut h, Key::A, Modifiers::COMMAND);
+            press_with(&mut h, Key::ArrowDown, Modifiers::SHIFT);
+        } else {
+            h.state_mut().run("midi.notes_move", json!({"clip": clip, "indices": [0, 1], "ticks": 0, "semitones": -12})).unwrap();
+            h.run_steps(2);
+        }
+        assert_eq!(long(&h, clip), 1, "they traded places");
+        let length = |name: &str| name.split("length ").nth(1).unwrap().split(',').next().unwrap().to_owned();
+        assert_eq!(length(&focused(&h).unwrap()), length(&name), "by key: {by_key}");
+    }
+    // Quantize puts a high note and the low one just after it on one beat, the low one first.
+    let (mut h, clip) = harness(&[]);
+    for (pitch, start) in [(64, STEP - 25), (60, STEP - 20)] {
+        h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": STEP / 2})).unwrap();
+    }
+    h.state_mut().midi.selected.clear();
+    h.run_steps(2);
+    focus_roll(&mut h);
+    let name = focused(&h).unwrap();
+    h.state_mut().run("event.quantize", json!({"clips": [clip], "grid": "1/4"})).unwrap();
+    h.run_steps(2);
+    assert_eq!(notes(&h, clip).iter().map(|n| (n.pitch, n.start)).collect::<Vec<_>>(), [(60, STEP), (64, STEP)]);
+    assert_eq!(focused(&h).unwrap().split(',').next(), name.split(',').next(), "after Quantize");
+}
+
+/// A focused note that is scrolled away isn't said to be somewhere outside the roll.
+#[test]
+fn a_focused_note_scrolled_out_of_the_roll_has_no_place_on_screen() {
+    let (mut h, _) = harness(&[10, 120]);
+    focus_roll(&mut h);
+    let placed = |h: &Harness<'_, SoundApp>| {
+        h.query_all_by_role(Role::ListBoxOption).find(|n| n.accesskit_node().is_focused()).unwrap().accesskit_node().data().bounds().is_some()
+    };
+    assert!(placed(&h));
+    h.state_mut().midi.scroll = 0.0;
+    h.run_steps(2);
+    assert!(!placed(&h));
 }
 
 #[test]
