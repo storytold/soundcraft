@@ -969,8 +969,12 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
     let step = value.step_samples(s.edit.selection.start, s.sample_rate, &s.tempo, s.frame_rate) * count * if dir == 0 { 1 } else { dir };
     let mut ids = clip_ids_param(e, p);
     let (step, runs) = if shuffle(e.session()) && !ids.is_empty() { shuffle_nudge_plan(e.session(), &mut ids, step) } else { (step, Vec::new()) };
+    if step == 0 {
+        // Nothing can move: no Undo step, and Redo stays.
+        return Ok(json!({"moved": 0, "by": 0}));
+    }
     let s = e.session_mut();
-    let n = if ids.is_empty() || step == 0 { 0 } else { ops::move_clips(s, &ids, step, &[]) };
+    let n = if ids.is_empty() { 0 } else { ops::move_clips(s, &ids, step, &[]) };
     if n > 0 {
         // With Automation Follows Edit the points go with the clips, as in a Shuffle move. Runs go
         // in the order the step points away from, latest first for a nudge forward, so a point a
@@ -1537,6 +1541,26 @@ mod tests {
         let r = e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
         assert_eq!(r["by"], 0, "the clip after it already meets the lock");
         assert_eq!(sorted_bounds(&e, t), [(10_000, 20_000), (20_000, 30_000), (30_000, 40_000), (60_000, 70_000)], "no clip covered");
+    }
+
+    /// A nudge that can't move anything, forward into a lock or back from 0, adds no Undo step
+    /// and keeps Redo.
+    #[test]
+    fn shuffle_nudge_by_nothing_keeps_redo() {
+        let (mut e, _, ids) =
+            locked_overlap_session(&[(0, 10_000, false), (10_000, 10_000, false), (20_000, 10_000, true), (60_000, 10_000, false)], 10_000);
+        e.execute("edit.select", &json!({"clips": [ids[3].0]})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert!(e.undo());
+        assert_eq!(e.redo_label(), Some("Nudge"));
+        e.execute("edit.select", &json!({"clips": [ids[0].0]})).unwrap();
+        let undo_label = e.undo_label().map(str::to_owned);
+        for direction in [1, -1] {
+            let r = e.execute("edit.nudge", &json!({"direction": direction})).unwrap();
+            assert_eq!((r["moved"].as_i64(), r["by"].as_i64()), (Some(0), Some(0)), "direction {direction}");
+            assert_eq!(e.redo_label(), Some("Nudge"), "Redo survives, direction {direction}");
+            assert_eq!(e.undo_label().map(str::to_owned), undo_label, "no Undo step, direction {direction}");
+        }
     }
 
     /// A selected clip placed at a locked clip's start, over it, nudges with its own later clips
