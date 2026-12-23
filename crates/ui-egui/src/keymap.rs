@@ -286,6 +286,10 @@ impl Rebinds {
         let default = |id: &str| default_of(id).is_some_and(|d| same_chord(d, chord));
         let shared = default(id);
         self.0.retain(|other, chords| {
+            // One this build does not know takes no keys, and its change is kept for a build that does.
+            if known(other).is_none() {
+                return true;
+            }
             if !(shared && default(other)) {
                 chords.retain(|c| !same_chord(c, chord));
             }
@@ -670,6 +674,18 @@ mod tests {
         r.0.insert("window.shortcuts".into(), vec![save.into()]);
         let (mods, key) = chord(save);
         assert_eq!(r.rebound_command(|m, k| (m, k) == (mods, key)), Some("window.shortcuts"));
+    }
+
+    #[test]
+    fn a_saved_change_of_an_unknown_command_stays_when_its_keys_are_given_or_reset() {
+        let save = default_of("session.save").unwrap();
+        let mut r = Rebinds::default();
+        r.0.insert("a.later_command".into(), vec![save.into()]);
+        r.set("window.shortcuts", Some(save)).unwrap();
+        assert_eq!(r.0.get("a.later_command").map(Vec::as_slice), Some(&[save.to_owned()][..]), "given to another command");
+        r.reset(Some("session.save"));
+        assert_eq!(r.0.get("a.later_command").map(Vec::as_slice), Some(&[save.to_owned()][..]), "reset");
+        assert_eq!(r.shortcut_of("session.save").as_deref(), Some(save));
     }
 
     #[test]
