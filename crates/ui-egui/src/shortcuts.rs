@@ -526,8 +526,8 @@ fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
 
 /// Keys with context-dependent meaning. Returns true when handled. A key that only runs a command which also has a
 /// shortcut (F12 records, as Cmd+Space does) goes with that shortcut: a command given other keys, or none, no longer
-/// runs by it. Delete and Backspace, T and R, and the single keys of Commands Keyboard Focus do more than the command
-/// they can end in, and stay.
+/// runs by it. Delete and Backspace, and the single keys of Commands Keyboard Focus, do more than the command they can
+/// end in, and stay.
 fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
     if key == Key::Space
         && let Some(id) = space_command(m, mac)
@@ -695,7 +695,10 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
 fn zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
-        Key::R | Key::T if plain => Some((if key == Key::T { "view.zoom_in" } else { "view.zoom_out" }, json!({}))),
+        Key::R | Key::T if plain => {
+            let id = if key == Key::T { "view.zoom_in" } else { "view.zoom_out" };
+            keeps_default(id).then(|| (id, json!({})))
+        }
         Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND | Modifiers::ALT, m, mac) => {
             Some(("view.waveform_zoom", json!({"factor": if key == Key::CloseBracket { 2.0 } else { 0.5 }})))
         }

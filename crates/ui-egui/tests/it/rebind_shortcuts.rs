@@ -469,6 +469,8 @@ fn a_cleared_command_does_not_run_by_its_second_keys_either() {
         (Mac, "transport.record", Key::F12, Key::F12, Modifiers::NONE),
         (Windows, "transport.record", Key::F12, Key::F12, Modifiers::NONE),
         (Mac, "transport.record", Key::Space, Key::Space, mac | Modifiers::SHIFT),
+        (Mac, "view.zoom_in", Key::T, Key::T, Modifiers::NONE),
+        (Windows, "view.zoom_out", Key::R, Key::R, Modifiers::NONE),
         (Mac, "transport.go_to_end", Key::Enter, Key::Enter, Modifiers::ALT),
         (Nix, "transport.go_to_end", Key::Enter, Key::Enter, pc),
         (Mac, "window.search", Key::S, Key::S, mac | ctrl_shift),
