@@ -180,3 +180,22 @@ fn the_toolbar_tempo_edits_the_tempo_change_in_effect_at_the_playhead() {
     r.type_into(field, "150");
     assert_eq!((r.bpm(0), r.bpm(bar5), r.app.engine.session().tempo.tempos().len()), (120.0, 150.0, 2));
 }
+
+/// A click that just misses a small key still presses it.
+#[test]
+fn a_click_just_beside_a_toolbar_key_still_presses_it() {
+    let mut r = Rig::new();
+    let countoff = |r: &Rig| r.app.engine.session().edit.countoff;
+    let at = r.drawn("Count Off").expect("the Count Off key");
+    let before = countoff(&r);
+    r.button(at, true);
+    r.button(at, false);
+    r.frames(2);
+    assert_eq!(countoff(&r), !before, "a click on the key toggles Count Off");
+    // The key is 15 pt high and its label is centred, so this is 2.5 pt above its top edge.
+    let near = at - vec2(0.0, 10.0);
+    r.button(near, true);
+    r.button(near, false);
+    r.frames(2);
+    assert_eq!(countoff(&r), before, "a click just above the key toggles it too");
+}
