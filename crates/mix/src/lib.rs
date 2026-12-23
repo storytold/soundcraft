@@ -85,7 +85,7 @@ mod stream;
 mod strip;
 mod threads;
 
-use automation::{copy_with_gain, pan_pair, pan_segment, send_level, transport_at, volume_level};
+use automation::{Level, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
     is_third_party, made_outside, param_text_on_this_thread,
@@ -879,7 +879,9 @@ impl MixEngine {
                     }
                 }
                 // Read at every sample, like track faders: a breakpoint acts on its own sample.
-                copy_with_gain(&[volume_level(t)], pos, frames, f32::INFINITY, &strip.buf, &mut self.main);
+                let level = volume_level(t);
+                let ramp = fader_ramp(&mut strip.fader_db, [level, Level::Fixed(0.0)], pos, frames);
+                copy_with_gain(&[level, ramp], pos, frames, f32::INFINITY, &strip.buf, &mut self.main);
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, 0.0);
                 m.plugin_failures = strip.failures;
