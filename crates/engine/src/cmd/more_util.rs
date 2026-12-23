@@ -9,12 +9,26 @@ use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, EditState, Session, SourceId, TrackId};
 use soundcraft_time::Samples;
 
-/// Toggle (or set from `value`) a flag in `edit.flags`; returns the new state.
+/// Toggle (or set from `value`) a flag in `edit.flags`; returns the new state. Toggles only when
+/// `value` is left out: any other non-boolean (`"false"`, `0`, `null`) is an error that changes nothing.
 pub fn toggle_flag(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
+    let on = match p.get("value") {
+        None => !e.session().edit.flag(id),
+        Some(v) => v.as_bool().ok_or_else(|| bad(id, "value must be true or false, or left out to toggle"))?,
+    };
     let s = e.session_mut();
-    let on = p.get("value").and_then(Value::as_bool).unwrap_or(!s.edit.flag(id));
     s.edit.set_flag(id, on);
     Ok(json!({"flag": id, "value": on}))
+}
+
+/// The reply of a command whose setting no code reads yet: stored with the session, and said to be
+/// all that happens.
+pub fn unused(mut reply: Value) -> Value {
+    if let Some(fields) = reply.as_object_mut() {
+        fields.insert("implemented".into(), json!(false));
+        fields.insert("note".into(), json!("nothing uses this setting yet: it is only saved with the session"));
+    }
+    reply
 }
 
 /// Turn `id` on and every other flag of `group` off (radio-style menu items).
@@ -77,6 +91,15 @@ pub fn store_value(edit: &mut EditState, p: &Value, key: &str, target: &str, lo:
 /// Key for a per-track value, e.g. `rtp.12.velocity`.
 pub fn track_key(prefix: &str, t: TrackId, name: &str) -> String {
     format!("{prefix}.{}.{name}", t.0)
+}
+
+/// What the edit state keeps by the number of track `t` and playback applies to its MIDI (Real-Time Properties and Track
+/// Offset), under the keys of track `copy`. `rate`: how many samples of the copy's session make one of the track's.
+pub fn midi_settings_of_copy(edit: &EditState, t: TrackId, copy: TrackId, rate: f64) -> Vec<(String, f64)> {
+    let offset = edit.values.get(&format!("midi.offset.{}", t.0)).map(|v| (format!("midi.offset.{}", copy.0), (v * rate).round()));
+    let of_track = track_key("rtp", t, "");
+    let properties = edit.values.iter().filter_map(|(k, v)| Some((track_key("rtp", copy, k.strip_prefix(&of_track)?), *v)));
+    offset.into_iter().chain(properties).collect()
 }
 
 /// The track's designated target playlist index, if valid.

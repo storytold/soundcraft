@@ -6,6 +6,8 @@ use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
+pub use track_paths::{PathRef, PathView, path_view, tracks_using_path};
+
 mod aaf;
 mod audio_midi;
 mod audiosuite;
@@ -20,27 +22,40 @@ mod event;
 mod event_more;
 mod file;
 mod health;
+pub(crate) mod impulse;
 mod instrument;
 mod midi;
 mod mix;
-mod more_util;
+pub(crate) mod more_util;
 mod options;
+mod param_key;
+mod plugin_params;
 mod plugin_state;
+mod plugins;
 mod query;
 mod room_tone;
 pub(crate) mod sampler;
 mod setup_more;
+mod steps;
 mod strip_silence;
 mod surround;
 mod tab;
 pub(crate) mod track;
-mod track_more;
+pub(crate) mod track_more;
+mod track_paths;
 mod transport;
 mod video;
 mod view;
 mod view_more;
 mod vst3;
 mod zoom_toggle;
+
+/// See [`Engine::plugin_slots_moved`].
+pub(crate) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    mix::plugin_slots_moved(e, id, p)
+}
+
+pub use mix::{send_level_target, send_slot_target};
 
 #[cfg(test)]
 mod panic_probe {
@@ -63,12 +78,22 @@ mod panic_probe {
     }
 }
 
+#[cfg(test)]
+pub(crate) use clap::leave_out_system_plugin_folders;
 pub use clip_more::is_looped;
+pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
+pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
+pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
+pub use midi::{
+    MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_note_names, midi_reference_tracks, scientific_note_name,
+};
+pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
+pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -151,8 +176,10 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(steps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
+        v.extend(track_paths::specs());
         v.extend(clip_more::specs());
         v.extend(clip_list::specs());
         v.extend(auto_rename::specs());
@@ -161,9 +188,12 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(clap::specs());
         v.extend(vst3::specs());
         v.extend(surround::specs());
+        v.extend(plugin_params::specs());
         v.extend(plugin_state::specs());
+        v.extend(plugins::specs());
         v.extend(instrument::specs());
         v.extend(sampler::specs());
+        v.extend(impulse::specs());
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());
@@ -176,6 +206,16 @@ pub fn command_specs() -> &'static [CommandSpec] {
 
 pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     command_specs().iter().find(|c| c.id == id)
+}
+
+/// Commands only the open desktop window runs, as it is their subject: this registry doesn't
+/// have them. The UI crate checks that it registers each one.
+pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
+
+/// Whether `id` is one of [`WINDOW_ONLY`]. A caller without the window (the CLI, headless MCP)
+/// says so instead of calling it an unknown command; any other unknown id stays unknown.
+pub fn needs_window(id: &str) -> bool {
+    WINDOW_ONLY.contains(&id)
 }
 
 // ---- enablement --------------------------------------------------------------------------
@@ -220,6 +260,24 @@ pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams(cmd.to_string(), msg.into())
 }
 
+pub(crate) fn validate_automation_target(e: &Engine, cmd: &str, tracks: &[TrackId], param: &soundcraft_model::AutoParam) -> Result<()> {
+    for t in tracks {
+        if let Some((plugin, id)) = e.session().track(*t).and_then(|tr| not_automatable(tr, param)) {
+            return Err(bad(cmd, format!("{plugin} parameter `{id}` is not automatable")));
+        }
+    }
+    Ok(())
+}
+
+/// The name of the plug-in in `param`'s slot on `track` and the parameter's id, when that plug-in
+/// marks the parameter as not automatable.
+pub(crate) fn not_automatable<'a>(track: &soundcraft_model::Track, param: &'a soundcraft_model::AutoParam) -> Option<(&'static str, &'a str)> {
+    let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return None };
+    let ins = soundcraft_model::TrackPlugins::plugin_at(track, *slot)?;
+    let info = clap::plugin_info(&ins.plugin)?;
+    (!info.param(param)?.automatable).then_some((info.name, param.as_str()))
+}
+
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d)
 }
@@ -236,8 +294,41 @@ pub fn bool_or(p: &Value, key: &str, d: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(d)
 }
 
+/// A yes-or-no parameter read strictly: absent or `false` is false, `true` is true, and anything
+/// else (a string such as `"true"`, a number, null) is refused, so a command can check it before
+/// changing anything rather than reading a malformed value as false.
+pub fn flag_param(p: &Value, cmd: &str, key: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
+    }
+}
+
 pub fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
     p.get(key).and_then(Value::as_str)
+}
+
+/// A plugin parameter id: a string, or a whole number in `u32` range (hosted plugins' ids are
+/// decimal `u32`s, such as an Audio Unit's `1575`).
+pub fn param_id(cmd: &str, p: &Value, key: &str) -> Result<String> {
+    let Some(v) = p.get(key) else { return Err(bad(cmd, format!("`{key}` required (an id, a whole number, or a name)"))) };
+    if let Some(s) = v.as_str() {
+        return Ok(s.to_string());
+    }
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .map(|n| n.to_string())
+        .ok_or_else(|| bad(cmd, format!("`{key}` must be a string or a whole number 0..={}, got {v}", u32::MAX)))
+}
+
+/// The `comments` in params. A longer text than a session keeps when it is opened is refused, so none is lost then.
+fn comments_param<'a>(cmd: &str, p: &'a Value) -> Result<Option<&'a str>> {
+    let max = soundcraft_model::MAX_COMMENT_CHARS;
+    match str_param(p, "comments") {
+        Some(c) if c.chars().count() > max => Err(bad(cmd, format!("`comments` must be at most {max} characters"))),
+        comments => Ok(comments),
+    }
 }
 
 /// Resolve a track from `track` (id number or name) params.
@@ -390,7 +481,41 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_comments_that_the_commands_take_are_whole_in_the_opened_session() {
+        let text = "é".repeat(soundcraft_model::MAX_COMMENT_CHARS);
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.comments", &serde_json::json!({"track": "Kick", "comments": text})).unwrap();
+        e.execute("markers.add", &serde_json::json!({"name": "Added", "at": 0, "comments": text})).unwrap();
+        e.execute("markers.add", &serde_json::json!({"name": "Edited", "at": 0})).unwrap();
+        e.execute("markers.edit", &serde_json::json!({"name": "Edited", "comments": text})).unwrap();
+        let opened = soundcraft_model::Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        assert_eq!(opened.track_by_name("Kick").unwrap().comments, text);
+        for name in ["Added", "Edited"] {
+            assert_eq!(opened.markers.iter().find(|m| m.name == name).unwrap().comments, text, "{name}");
+        }
+    }
+
+    #[test]
+    fn comments_that_an_opened_session_would_cut_are_refused() {
+        let text = "é".repeat(soundcraft_model::MAX_COMMENT_CHARS + 1);
+        let mut e = crate::demo::demo_engine();
+        e.execute("markers.add", &serde_json::json!({"name": "Verse", "at": 0})).unwrap();
+        let before = e.session_arc();
+        for (cmd, p) in [
+            ("track.comments", serde_json::json!({"track": "Kick", "comments": text})),
+            ("markers.add", serde_json::json!({"at": 0, "comments": text})),
+            ("markers.edit", serde_json::json!({"name": "Verse", "comments": text})),
+        ] {
+            let refused = e.execute(cmd, &p).unwrap_err().to_string();
+            assert!(refused.contains("`comments` must be at most 4096 characters"), "{cmd}: {refused}");
+        }
+        assert_eq!(e.session(), &*before);
+    }
+
+    #[test]
     fn every_command_survives_empty_params() {
+        // Some commands scan for plugins: never the machine's installed ones.
+        crate::cmd::clap::leave_out_system_plugin_folders();
         // No command may panic with `{}` params on an empty or demo session.
         for demo in [false, true] {
             for c in command_specs() {
