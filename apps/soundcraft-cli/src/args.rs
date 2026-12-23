@@ -14,6 +14,7 @@ use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, 
 use craft_audio::{DECODE_EXTENSIONS, ENCODE_EXTENSIONS};
 use serde_json::{Value, json};
 use soundcraft_automation::ControlTarget;
+use soundcraft_automation::agents::WhenAppClosed;
 use soundcraft_automation::args::{AutomationArgs, ControlClientArgs, blank_env_is_unset, control_target, long_version, name_env_vars};
 
 /// Help text that names the extensions in `list`, built once from craft-audio's
@@ -111,6 +112,9 @@ pub(crate) struct EngineArgs {
     /// Bounce the mix to this file at the end; without --start and --end, the whole session
     #[arg(long, value_name = "OUT")]
     pub(crate) bounce: Option<PathBuf>,
+    /// Explicitly replace the existing --bounce output
+    #[arg(long, requires = "bounce")]
+    pub(crate) replace: bool,
     /// Where the bounce starts: seconds (12.5) or a time string
     #[arg(long, value_name = "T", allow_negative_numbers = true, requires = "bounce", value_parser = time_arg)]
     pub(crate) start: Option<TimeArg>,
@@ -207,22 +211,47 @@ pub(crate) struct AppArgs {
 
 /// Serve MCP on stdin and stdout
 ///
+/// Plain `mcp` works in the open SoundCraft window while it lets agents in (Let AI agents use this window on
+/// Preferences › AI Agents; with the suite's AI-MCP flag, the ArtCraft Launcher's Settings › AI
+/// agents switch instead), and otherwise in an in-process engine (headless). While SoundCraft is
+/// closed and agents are let in, a call follows the choice on Preferences › AI Agents (start SoundCraft, work headless
+/// in the agent folders, or say SoundCraft isn't running) unless --when-closed overrides it. In the
+/// window, files stay inside the agent folders set on that page.
+///
 /// The automation roots confine every file the agent's commands read (open, import, presets) and
-/// write (save, bounce, export) to those folders, links followed. Each root flag may be given more
-/// than once, a path inside any of its folders being allowed, and a kind left out grants none of
-/// its access. The roots confine the in-process server, so they, like --demo, conflict with --connect.
+/// write (save, bounce, export) in the in-process engine to those folders, links followed, and
+/// imply --headless. Each root flag may be given more than once, a path inside any of its folders
+/// being allowed, and a kind left out grants none of its access. The roots, like --demo, --headless and --when-closed,
+/// conflict with --connect.
 #[derive(Args)]
 pub(crate) struct McpArgs {
-    /// Serve a running app's control channel at this port or host:port instead of an in-process
-    /// engine; conflicts with --demo, which starts only that engine
-    #[arg(long, value_name = "PORT", value_parser = control_target, conflicts_with_all = ["demo", "automation_read_root", "automation_write_root"])]
-    pub(crate) connect: Option<ControlTarget>,
-    /// Start the in-process engine from the demo session
+    /// Always serve an in-process engine, never the open window
     #[arg(long)]
+    pub(crate) headless: bool,
+    /// What a call does while SoundCraft is closed: launch (start it), headless or error; overrides
+    /// the choice on Preferences › AI Agents
+    #[arg(long, value_name = "WHAT", value_parser = when_closed, conflicts_with = "headless")]
+    pub(crate) when_closed: Option<WhenAppClosed>,
+    /// Deprecated, removed in a later release: serve a running app's --control channel at this port
+    /// or host:port. Plain `mcp` finds the open window itself
+    #[arg(long, value_name = "PORT", value_parser = control_target, conflicts_with_all = ["demo", "headless", "when_closed", "automation_read_root", "automation_write_root"])]
+    pub(crate) connect: Option<ControlTarget>,
+    /// Start the in-process engine from the demo session (implies --headless)
+    #[arg(long, conflicts_with = "when_closed")]
     pub(crate) demo: bool,
     #[command(flatten)]
     pub(crate) automation: AutomationArgs,
 }
+
+/// `launch`, `headless` or `error`, for `mcp --when-closed`.
+fn when_closed(s: &str) -> Result<WhenAppClosed, NotAWhenClosed> {
+    WhenAppClosed::parse(s.trim()).ok_or(NotAWhenClosed)
+}
+
+/// A `mcp --when-closed` value that is none of the three.
+#[derive(Debug, thiserror::Error)]
+#[error("expected launch, headless or error")]
+pub(crate) struct NotAWhenClosed;
 
 /// Print the parity report (markdown)
 #[derive(Args)]
@@ -265,14 +294,20 @@ impl ConvertArgs {
 
 impl EngineArgs {
     /// The file --save writes: its path, or the file it links to when it replaces --in in place.
-    pub(crate) fn save_path(&self) -> Option<Cow<'_, Path>> {
-        self.save.as_deref().map(|save| in_place_target(self.in_place, self.input.as_deref(), save))
+    pub(crate) fn save_path(&self) -> Option<PathBuf> {
+        self.save_file().map(|save| in_place_target(self.in_place, self.input.as_deref(), &save).into_owned())
+    }
+
+    /// `--save s` writes `s.scraft`: the engine adds the extension. A path that isn't Unicode never gets there.
+    fn save_file(&self) -> Option<PathBuf> {
+        self.save.as_ref().map(|save| save.to_str().map_or_else(|| save.clone(), soundcraft_engine::io::session_file))
     }
 
     /// `script` is the script file `script` runs, which no flag lets an output replace. --in-place
     /// lets only --save replace the --in session: a bounce would turn it into audio.
     fn check_outputs(&self, script: Option<&Path>) -> Result<(), OutputError> {
-        for (flag, path) in [("--bounce", &self.bounce), ("--save", &self.save)] {
+        let save = self.save_file();
+        for (flag, path) in [("--bounce", &self.bounce), ("--save", &save)] {
             let Some(path) = path else { continue };
             if script.is_some_and(|script| same_file(script, path)) {
                 return Err(OutputError::ReplacesScript { output: flag, path: path.clone() });
@@ -284,15 +319,17 @@ impl EngineArgs {
         {
             return Err(OutputError::BounceReplacesInput(bounce.clone()));
         }
-        if let Some(save) = &self.save
+        if let Some(save) = &save
             && !self.in_place
             && replaces_input(save)
         {
             return Err(OutputError::ReplacesInput { output: "--save", input: "--in session", path: save.clone() });
         }
-        match (&self.bounce, &self.save) {
-            (Some(bounce), Some(save)) if same_file(bounce, save) => Err(OutputError::SameOutputs(save.clone())),
-            _ => Ok(()),
+        // `--save x` writes the file `x` when there is one, which a bounce to `x` makes before the save.
+        let bounced = |save: &&PathBuf| self.bounce.as_ref().is_some_and(|bounce| same_file(bounce, save));
+        match [&save, &self.save].into_iter().flatten().find(bounced) {
+            Some(save) => Err(OutputError::SameOutputs(save.clone())),
+            None => Ok(()),
         }
     }
 }

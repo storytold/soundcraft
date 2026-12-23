@@ -1,6 +1,9 @@
 //! `ui.audio_device`: the audio device choice is kept only once the devices reopen with it.
-use egui::vec2;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui::{accesskit::Role, vec2};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
 
@@ -26,6 +29,16 @@ fn the_audio_device_choice_is_kept_only_when_it_is_applied() {
     assert_eq!(app.ui.audio.buffer_size, Some(256));
     assert_eq!(r["config"]["buffer_size"], 256);
     assert!(r["device"].is_object(), "{r}");
+}
+
+#[test]
+fn the_reported_latency_is_null_until_an_open_stream_reports_one() {
+    // No player and no recorder: nothing is open, so nothing is reported (never a made-up zero).
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let r = app.run("ui.audio_device", json!({})).unwrap();
+    assert_eq!(r["latency"], json!({"output": null, "input": null}), "{r}");
+    let r = app.run("setup.playback_engine", json!({})).unwrap();
+    assert_eq!(r["latency"], json!({"output": null, "input": null}), "{r}");
 }
 
 fn new_app() -> SoundApp {
@@ -81,10 +94,13 @@ fn playback_engine_applies_the_device_choice_and_reports_the_open_device() {
     assert!(!app.engine.session().edit.delay_compensation);
     assert!(!app.ui.show_playback_engine, "a programmatic call does not open the window");
     assert_eq!(r["delay_compensation"], false);
-    let player = app.player.as_ref().unwrap();
+    let player = app.player().unwrap();
     assert_eq!(r["applied"], !player.silent);
     assert_eq!(r["device"], json!(player.device_name));
-    assert_eq!(r["buffer_size"], json!(player.device_buffer));
+    // The buffer in use: the chosen size when the device took it, else (the device runs at its
+    // default, e.g. shared-mode WASAPI at its period) the size the stream runs at; null with no device.
+    assert_eq!(r["buffer_size"], json!(player.device_buffer.or(player.device_buffer_running)), "{r}");
+    assert_eq!(r["buffer_default"], json!(!player.silent && player.device_buffer.is_none()), "{r}");
     assert_eq!(r["sample_rate"], player.device_rate);
     assert_eq!(r["bit_depth"], json!(bit_depth));
 }
@@ -169,6 +185,14 @@ fn edit_buffer(h: &mut Harness<'_, SoundApp>, buffer: u32) {
     h.run_steps(2);
 }
 
+fn notice_counts(h: &Harness<'_, SoundApp>, note: &str) -> (usize, usize) {
+    let in_window = h
+        .query_by_role_and_label(Role::Window, "Playback Engine")
+        .map_or(0, |window| window.query_all_by_label(note).filter(|node| node.accesskit_node().role() == Role::Label).count());
+    let total = h.query_all_by_label(note).filter(|node| node.accesskit_node().role() == Role::Label).count();
+    (in_window, total - in_window)
+}
+
 /// Pro Tools' Playback Engine is a modal dialog, so nothing else changes the device while it has
 /// unapplied edits (Reference Guide p. 109). This window is not modal: when a command changes the
 /// choice under unapplied edits, the window takes the new choice and says the edits were replaced.
@@ -185,13 +209,13 @@ fn the_playback_engine_says_when_a_command_replaces_its_unapplied_edits() {
     h.state_mut().ui.audio.buffer_size = Some(1024);
     h.run_steps(3);
     assert!(shows(&h, "1024 samples"), "the window takes the current choice");
-    assert!(h.query_by_label(NOTE).is_some(), "and says the unapplied edit was replaced");
+    assert_eq!(notice_counts(&h, NOTE), (1, 1), "the window and the Edit status each expose the note");
     assert!(h.state().ui.status.contains(NOTE), "the status line says it too: {}", h.state().ui.status);
 
     // The next edit takes the note away.
     edit_buffer(&mut h, 512);
     h.run_steps(2);
-    assert!(h.query_by_label(NOTE).is_none(), "a new edit: the note goes");
+    assert_eq!(notice_counts(&h, NOTE), (0, 0), "a new edit clears both copies of the note");
     assert!(!h.state().ui.status.contains(NOTE), "and the status line too: {}", h.state().ui.status);
 
     // Closing also clears the status line.
@@ -203,10 +227,49 @@ fn the_playback_engine_says_when_a_command_replaces_its_unapplied_edits() {
     h.state_mut().ui.show_playback_engine = false;
     h.run_steps(2);
     assert!(!h.state().ui.status.contains(NOTE), "closing clears the status line: {}", h.state().ui.status);
+    assert_eq!(notice_counts(&h, NOTE), (0, 0), "closing clears both accessible copies");
 
     // A change made elsewhere with no unapplied edit replaces nothing, so nothing is said.
     let mut h = playback_engine_harness(256);
     h.state_mut().ui.audio.buffer_size = Some(1024);
     h.run_steps(3);
-    assert!(h.query_by_label(NOTE).is_none(), "no edit was replaced");
+    assert_eq!(notice_counts(&h, NOTE), (0, 0), "no edit was replaced");
+}
+
+/// With the buffer on Device default, the window, `setup.playback_engine` and `audio.health` name
+/// the size the device runs at, not just "default" (or null): on Core Audio a device-default
+/// stream can run at the last size this process set (#1779).
+#[test]
+fn a_device_default_buffer_is_reported_at_the_size_the_device_runs_at() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = new_app().with_control(rx);
+    app.run("ui.audio_device", json!({"buffer_size": null})).unwrap();
+    let player = app.player_mut().unwrap();
+    (player.silent, player.device_buffer, player.device_buffer_running) = (false, None, Some(512));
+
+    let r = app.run("setup.playback_engine", json!({})).unwrap();
+    assert_eq!((&r["buffer_size"], &r["buffer_default"]), (&json!(512), &json!(true)), "{r}");
+    let (req, reply) = soundcraft_ui_egui::ControlRequest::new("audio.health", json!({}));
+    tx.send(req).unwrap();
+    soundcraft_ui_egui::control::drain(&mut app, &egui::Context::default());
+    let health = reply.try_recv().unwrap();
+    assert_eq!((&health["result"]["buffer_frames"], &health["result"]["buffer_default"]), (&json!(512), &json!(true)), "{health}");
+
+    app.ui.show_playback_engine = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Device default (512 samples)").is_some(), "the Output row names the running size");
+
+    // A chosen size is reported as chosen, not as the device default.
+    let player = h.state_mut().player_mut().unwrap();
+    (player.device_buffer, player.device_buffer_running) = (Some(64), Some(64));
+    let r = h.state_mut().run("setup.playback_engine", json!({})).unwrap();
+    assert_eq!((&r["buffer_size"], &r["buffer_default"]), (&json!(64), &json!(false)), "{r}");
 }

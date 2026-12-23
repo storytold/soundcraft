@@ -42,6 +42,18 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
     }
 }
 
+/// How many times [`RangeRender`] renders its first block again while a plugin's latency changes.
+const FIRST_BLOCK_TRIES: usize = 4;
+
+/// How long hosted instruments run on silence before a render, in seconds. An Ample Sound guitar
+/// needs about 0.13 s before it plays at full level (#2958).
+const INSTRUMENT_WARM_UP_SECONDS: f64 = 0.25;
+
+/// How long a render then waits, in real time, for instruments that finish setting up in the
+/// background once they run. MODO BASS 2 cuts off the notes that sound when it does, some tens of
+/// milliseconds after its first block.
+const INSTRUMENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// [`render_range`] or [`render_bus`] of any length, a block at a time.
 pub struct RangeRender {
     eng: MixEngine,
@@ -54,6 +66,12 @@ pub struct RangeRender {
 }
 
 impl RangeRender {
+    /// The timeline span rendered so far, the latency flush past the range's end included: every
+    /// clip read so far overlaps it.
+    pub fn rendered(&self) -> Range {
+        Range::new(self.start, self.start.saturating_add(i64::try_from(self.done).unwrap_or(i64::MAX)))
+    }
+
     /// Renders the main mix over `range`, or `bus` when one is named.
     pub fn new(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Self {
         let nch = source_channels(s, bus);
@@ -62,6 +80,12 @@ impl RangeRender {
         let tmp = vec![vec![0.0f32; eng.max_block()]; nch];
         let len = if nch == 0 { 0 } else { usize::try_from(range.len().max(0)).unwrap_or(0) };
         RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0 }
+    }
+
+    /// The engine, for tests that hand it fake hosted plugins.
+    #[cfg(test)]
+    pub(crate) fn engine(&mut self) -> &mut MixEngine {
+        &mut self.eng
     }
 
     fn render(&mut self, s: &Session, pos: Samples, n: usize) {
@@ -82,7 +106,32 @@ impl RangeRender {
             return None;
         }
         let n = (self.total - self.done).min(self.eng.max_block());
+        if self.done == 0 {
+            self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+        }
         self.render(s, self.start + self.done as i64, n);
+        // Hosted plugins may only find their latency once they process, and apply it when they
+        // are restarted. If one did on the first block, start over from a clean state, so that
+        // block and the latency trimmed off it line up too. The head trim is the first block's:
+        // a later change (an automated lookahead) moves the alignment from that block on, as in
+        // playback, since the audio before it has already gone out.
+        if self.eng.idle_plugins() && self.done == 0 {
+            // A plugin may settle in more than one step: start over until none changes, a few
+            // times at most.
+            let mut settled = false;
+            for _ in 0..FIRST_BLOCK_TRIES {
+                self.eng.reset_and_reprepare();
+                self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+                self.render(s, self.start, n);
+                if !self.eng.idle_plugins() {
+                    settled = true;
+                    break;
+                }
+            }
+            if !settled {
+                log::warn!("a plugin's latency kept changing on the first block; the render may not line up with the timeline");
+            }
+        }
         if self.done == 0 {
             // The first block tells the mix's latency: render that much more and drop the head.
             self.latency = match self.bus {
@@ -148,6 +197,15 @@ const CLIP_FX_TAIL_FLOOR: f32 = 1e-9;
 
 /// Render only one track's clips (no mixer processing) — Consolidate.
 pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> {
+    render_selected_clips(s, track, range, None)
+}
+
+/// [`render_clips`] for one clip alone, without the clips that overlap it on its track — Export Clips.
+pub fn render_one_clip(s: &Session, track: TrackId, clip: soundcraft_model::ClipId, range: Range) -> Vec<Vec<f32>> {
+    render_selected_clips(s, track, range, Some(clip))
+}
+
+fn render_selected_clips(s: &Session, track: TrackId, range: Range, only: Option<soundcraft_model::ClipId>) -> Vec<Vec<f32>> {
     let Some(t) = s.track(track) else { return Vec::new() };
     let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / t.channels().max(1));
     let mut out = vec![vec![0.0f32; len]; t.channels().max(1)];
@@ -155,7 +213,7 @@ pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> 
     // One reusable block for every clip with effects.
     let mut block: Vec<Vec<f32>> = Vec::new();
     let max_tail = s.sample_rate.samples(MAX_CLIP_FX_TAIL_SECONDS).max(0);
-    for c in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&range)) {
+    for c in t.clips().iter().filter(|c| only.is_none_or(|id| c.id == id) && !c.muted && c.range().overlaps(&range)) {
         match clip_fx_params(s, c.id.0) {
             None => render_clip(s, c, range.start, len, &mut out, &mut scratch),
             Some(params) => {
