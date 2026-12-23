@@ -57,6 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             } else {
                 crate::io::replace_file(&file.with_extension("scraft.tmp"), &file, text.as_bytes())?;
             }
+            e.wrote_other_session(&file);
             Ok(json!({"path": file}))
         }),
         cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, _| {
@@ -168,6 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
             let mut tmp = crate::Engine::new(s);
             crate::io::save_session(&mut tmp, &path)?;
+            e.wrote_other_session(&crate::io::session_file(&path));
             Ok(json!({"path": path}))
         }),
         cmd!(noundo "file.export_sibelius", "MusicXML...", ["File", "Export"], None, "{path, tracks?, replace?: false} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {

@@ -1412,6 +1412,45 @@ fn a_file_too_long_to_hold_in_memory_is_refused_up_front_for_a_media_folder_copy
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Replacing the open session's own file with some of its tracks leaves the open session unsaved.
+#[test]
+fn an_export_over_the_open_session_leaves_it_with_unsaved_changes() {
+    let mut e = crate::demo::demo_engine();
+    let kick = e.session().track_by_name("Kick").unwrap().id;
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("Song.scraft");
+    e.execute("session.save_as", &json!({"path": own})).unwrap();
+    let export = |e: &mut Engine, params: serde_json::Value| e.execute("file.export_selected_tracks_as_session", &params);
+    let err = export(&mut e, json!({"path": own, "tracks": [kick.0]})).unwrap_err().to_string();
+    assert!(err.contains("already exists"), "{err}");
+    export(&mut e, json!({"path": dir.path().join("Part.scraft"), "tracks": [kick.0]})).unwrap();
+    assert!(!e.is_dirty(), "a file of its own changes nothing here");
+    export(&mut e, json!({"path": own, "tracks": [kick.0], "replace": true})).unwrap();
+    assert!(e.is_dirty(), "its file lacks the other tracks now");
+    e.execute("session.save", &json!({})).unwrap();
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &own).unwrap().is_empty());
+    assert_eq!(back.session().tracks.len(), e.session().tracks.len());
+}
+
+/// So does a template saved over it, which holds no clips or audio at all.
+#[test]
+fn a_template_over_the_open_session_leaves_it_with_unsaved_changes() {
+    let mut e = crate::demo::demo_engine();
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("Song.scraft");
+    e.execute("session.save_as", &json!({"path": own})).unwrap();
+    e.execute("session.save_template", &json!({"path": dir.path().join("Start.scraft")})).unwrap();
+    assert!(!e.is_dirty(), "a file of its own changes nothing here");
+    e.execute("session.save_template", &json!({"path": own, "replace": true})).unwrap();
+    assert!(e.is_dirty(), "its file has no clips now");
+    e.execute("session.save", &json!({})).unwrap();
+    assert!(!e.is_dirty(), "a save writes the whole session again");
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &own).unwrap().is_empty());
+    assert_eq!(back.session().all_clips().count(), e.session().all_clips().count());
+}
+
 #[test]
 fn selected_tracks_as_new_session_drops_the_markers_of_tracks_it_leaves_out() {
     let mut e = crate::demo::demo_engine();
