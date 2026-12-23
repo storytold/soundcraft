@@ -169,12 +169,11 @@ impl Change {
     fn lands_at(&self, band: &EqBand, stored: [f32; 2], start: [f32; 2]) -> bool {
         let set = |id: Option<&str>| id.and_then(|id| self.params.get(id)).and_then(Value::as_f64).map(|v| v as f32);
         let to = [set(Some(band.freq)).unwrap_or(stored[0]), set(band.gain).unwrap_or(stored[1])];
-        // A drag lands on the node's grid, so a start between two grid points is compared where it would land.
+        // A drag lands on the node's grid, so a start between two grid points comes back up to half a step off.
         // Reading a frequency back off the plot can round its last digit.
-        let near = |a: f32, b: f32| (a - b).abs() <= (b.abs() * 1e-6).max(f32::EPSILON);
         to.into_iter().zip(start).zip(NODE_STEP).all(|((to, start), step)| {
-            let landed = ((f64::from(start) / step).round() * step) as f32;
-            near(to, start) || near(to, landed)
+            let rounding = (f64::from(start.abs()) * 1e-6).max(f64::from(f32::EPSILON));
+            (f64::from(to) - f64::from(start)).abs() <= step / 2.0 + rounding
         })
     }
 }
