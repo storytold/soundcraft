@@ -388,6 +388,13 @@ pub fn command(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde
         Value::String(s) => Some(s.as_str()),
         _ => return Err("`shortcut` must be a chord such as \"Cmd+Shift+X\", or null for none".into()),
     };
+    if let Some(c) = chord
+        && !on_mac(app)
+        && parse(c).is_some_and(|(mods, _)| mods.ctrl)
+        && !default_of(id).is_some_and(|d| same_chord(d, c))
+    {
+        return Err(format!("`{c}` cannot be pressed here: Ctrl in a shortcut is the Mac's Control key. Write Cmd for the Ctrl key"));
+    }
     let replaced = change(app, |r| {
         let holder = chord.and_then(|c| r.holder_of(c, id));
         r.set(id, chord).map(|()| holder)

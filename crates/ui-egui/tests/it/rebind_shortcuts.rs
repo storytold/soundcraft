@@ -1,6 +1,7 @@
 //! Shortcuts a person changes (#2080): the keys run the command they were given, before the
 //! defaults and the keys with a meaning of their own, and a cleared shortcut runs nothing.
 
+use egui::os::OperatingSystem;
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
@@ -381,6 +382,25 @@ fn an_older_clipboard_chord_can_be_given_away_on_windows() {
     assert!(!app.engine.can_undo(), "and pastes nothing");
 }
 
+/// Ctrl in a shortcut is the Mac's Control key. Where there is none the chord is refused, not kept as one that never
+/// runs; the default a command has with it can still be given back.
+#[test]
+fn a_mac_control_chord_is_refused_where_it_cannot_be_pressed() {
+    for os in [OperatingSystem::Mac, OperatingSystem::Windows, OperatingSystem::Nix] {
+        let mut h = harness(demo());
+        h.ctx.set_os(os);
+        let app = h.state_mut();
+        let set = app.run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "Ctrl+K"}));
+        assert_eq!(set.is_ok(), os == OperatingSystem::Mac, "{os:?}: {set:?}");
+        assert_eq!(app.ui.shortcuts.is_changed("window.shortcuts"), set.is_ok(), "{os:?}");
+
+        let height = keymap::default_of("track.height_up").unwrap();
+        app.run("ui.shortcut", json!({"command": "track.height_up", "shortcut": null})).unwrap();
+        app.run("ui.shortcut", json!({"command": "track.height_up", "shortcut": height})).unwrap();
+        assert!(!app.ui.shortcuts.is_changed("track.height_up"), "{os:?}");
+    }
+}
+
 /// One press of the platform's own, as it reports it, straight to the shortcuts.
 fn host_press(ctx: &egui::Context, app: &mut SoundApp, key: Key, physical: Key, modifiers: Modifiers) {
     let keys = [true, false].map(|pressed| egui::Event::Key { key, physical_key: Some(physical), pressed, repeat: false, modifiers });
@@ -392,7 +412,7 @@ fn host_press(ctx: &egui::Context, app: &mut SoundApp, key: Key, physical: Key, 
 /// lost those as well.
 #[test]
 fn a_cleared_command_does_not_run_by_its_second_keys_either() {
-    use egui::os::OperatingSystem::{Mac, Nix, Windows};
+    use OperatingSystem::{Mac, Nix, Windows};
     let pc = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
     let mac = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
     let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
