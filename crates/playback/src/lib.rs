@@ -233,6 +233,9 @@ pub struct Player {
     /// That state once it has come back: the output is gone, nothing renders sessions any more.
     held: Mutex<Option<AudioState>>,
     pub device_name: String,
+    /// The open device's id in [`devices::DeviceInfo::id`]: another device can have the same name
+    /// (empty for the silent clock, and when the system gives none).
+    pub device_id: String,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
     pub device_channels: u16,
@@ -371,7 +374,7 @@ impl Player {
             },
         );
         match opened {
-            Ok((i, _, (_, format, name, buffer_range), (config, Opened { stream, tx, grx, fault, load, returned }))) => {
+            Ok((i, device, (_, format, name, buffer_range), (config, Opened { stream, tx, grx, fault, load, returned }))) => {
                 let rate = config.sample_rate;
                 let channels = usize::from(config.channels);
                 let buffer = match config.buffer_size {
@@ -401,6 +404,7 @@ impl Player {
                     returned,
                     held: Mutex::new(None),
                     device_name: name,
+                    device_id: devices::device_id(&device),
                     device_rate: rate,
                     device_channels: config.channels,
                     device_buffer: buffer,
@@ -494,6 +498,7 @@ impl Player {
             returned,
             held: Mutex::new(None),
             device_name: "No audio device (silent)".into(),
+            device_id: String::new(),
             device_rate: rate,
             device_channels: 0,
             device_buffer: None,
@@ -524,6 +529,7 @@ impl Player {
             returned: channel().1,
             held: Mutex::new(None),
             device_name: "No audio device".into(),
+            device_id: String::new(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
             device_buffer: None,
