@@ -1986,7 +1986,7 @@ mod tests {
         let fails = Arc::new(AtomicUsize::new(0));
         let left = Arc::clone(&fails);
         let samples = move |_, n| {
-            let busy = left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok();
+            let busy = left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok();
             if busy { Err("busy".to_string()) } else { Ok(vec![0.5; n]) }
         };
         let audio = open_streamed_mono(Path::new("busy.mxf"), 48_000, 40 * STREAM_BLOCK as u64, samples).unwrap();
