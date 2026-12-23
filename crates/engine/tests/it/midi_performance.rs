@@ -228,6 +228,19 @@ fn repeats_of_a_pitch_pair_up_in_order_when_quantized_halfway() {
 }
 
 #[test]
+fn a_fast_roll_on_one_key_still_pairs_up() {
+    // 1,500 hits on one key, each played just before where it is shown.
+    let shown: Vec<_> = (1..=1500).map(|i| (60, i * 5)).collect();
+    let played: Vec<_> = shown.iter().map(|&(pitch, tick)| (pitch, tick - 2)).collect();
+    let (mut e, track, _) = take(&played, &shown);
+    e.execute("edit.separate", &json!({"tracks": [track], "at": at(3500)})).unwrap();
+    let left = clip_ids(&e, track)[0];
+    restore(&mut e, &[left]);
+    let left: Vec<_> = heard(&e, track).into_iter().filter(|&(_, tick)| tick < 3500).collect();
+    assert_eq!(left.len(), 699, "the hit shown right after the cut was played before it, and stays with the piece after it");
+}
+
+#[test]
 fn a_note_quantized_to_a_far_bar_line_stays_with_the_piece_that_shows_it() {
     // On a one bar grid both notes are shown well over a beat from where they were played.
     let (mut e, track, id) = take(&[(60, 1500), (62, 2500)], &[(60, 0), (62, 3840)]);

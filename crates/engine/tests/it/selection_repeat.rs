@@ -1058,9 +1058,10 @@ fn a_hidden_event_of_the_performance_stays_hidden_in_every_copy() {
 /// start rounds.
 #[test]
 fn a_note_of_the_performance_stays_inside_the_copied_piece() {
-    for start in 40..100 {
+    for (start, delay) in (40..100).flat_map(|start| [-1, 0, 1].map(|delay| (start, delay))) {
         let (mut e, midi, id) = midi_fixture(44_100, 0, 20_000, &[50]);
         let s = e.session_mut();
+        s.edit.values.insert(format!("rtp.{}.delay", midi.0), delay as f64);
         let ClipContent::Midi { sequence } = &s.find_clip(id).unwrap().1.content else { panic!("not MIDI") };
         let mut played = sequence.clone();
         played.notes[0].start = 600;
@@ -1071,7 +1072,8 @@ fn a_note_of_the_performance_stays_inside_the_copied_piece() {
         let notes = &s.midi_originals[&copy.id.0].notes;
         assert_eq!(notes.len(), 1);
         let base = s.tempo.samples_to_ticks(copy.start, s.sample_rate);
-        assert!(s.tempo.tick_to_samples(base + notes[0].start, s.sample_rate) < copy.end(), "from {start}: the note is lost");
+        let plays = base + soundcraft_mix::delayed_tick(notes[0].start, delay);
+        assert!(s.tempo.tick_to_samples(plays, s.sample_rate) < copy.end(), "from {start}, delay {delay}: the note is lost");
     }
 }
 

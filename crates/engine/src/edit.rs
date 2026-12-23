@@ -128,55 +128,78 @@ pub(crate) fn shown_starts(played: &Sequence, shown: &Sequence, cuts: &[i64]) ->
 
 /// Pair played `notes` with the `places` they are shown at, both as sorted (start, index), without crossing any
 /// pairs. Of all such pairings this is the one with the least distance in total, where a pair further apart than
-/// [`MAX_QUANTIZE`] is worse than leaving both sides alone. Returns (note index, place) pairs. None pair up when
-/// one key has more notes around a cut than anyone plays, which would take too long.
+/// [`MAX_QUANTIZE`] is worse than leaving both sides alone. Returns (note index, place) pairs. Only places that near
+/// a note are looked at, so a long run of one key costs little. None pair up when one key has more notes at once
+/// than anyone plays, which would take too long.
 fn pair_in_order(notes: &[(i64, usize)], places: &[(i64, usize)]) -> Vec<(usize, i64)> {
-    const MOST_CELLS: usize = 1 << 18;
+    const MOST_CELLS: usize = 1 << 21;
     const ALONE: u64 = MAX_QUANTIZE.unsigned_abs() / 2;
+    /// The best way to have handled a note and the first so many places: whether the note got the last of those,
+    /// and how many places were handled before the note.
     #[derive(Clone, Copy)]
-    enum Step {
-        Pair,
-        SkipNote,
-        SkipPlace,
+    struct Step {
+        paired: bool,
+        before: usize,
     }
-    let width = places.len();
-    if notes.is_empty() || width == 0 || notes.len().saturating_mul(width) > MOST_CELLS {
-        return Vec::new();
-    }
-    // `above[j]` is the least cost of pairing the notes so far with the first `j` places.
-    let mut above: Vec<u64> = (0..=width as u64).map(|j| j * ALONE).collect();
-    let mut steps = Vec::with_capacity(notes.len() * width);
+    // The places `low..high` are near enough for a note: earlier ones are handled before it, later ones after.
+    let (mut low, mut high) = (0, 0);
+    let mut cells = 0usize;
+    let mut bands = Vec::with_capacity(notes.len());
     for &(note, _) in notes {
-        let mut left = above.first().copied().unwrap_or(0).saturating_add(ALONE);
-        let mut row = Vec::with_capacity(width + 1);
-        row.push(left);
-        for (&(place, _), up) in places.iter().zip(above.windows(2)) {
-            let &[diagonal, up] = up else { continue };
-            let pair = (diagonal.saturating_add(note.abs_diff(place)), Step::Pair);
-            let skip_note = (up.saturating_add(ALONE), Step::SkipNote);
-            let skip_place = (left.saturating_add(ALONE), Step::SkipPlace);
-            let (cost, step) = [skip_note, skip_place].into_iter().fold(pair, |best, next| if next.0 < best.0 { next } else { best });
-            steps.push(step);
-            row.push(cost);
-            left = cost;
+        while places.get(low).is_some_and(|p| p.0 < note.saturating_sub(MAX_QUANTIZE)) {
+            low += 1;
         }
-        above = row;
+        high = high.max(low);
+        while places.get(high).is_some_and(|p| p.0 <= note.saturating_add(MAX_QUANTIZE)) {
+            high += 1;
+        }
+        cells = cells.saturating_add(high - low + 1);
+        if cells > MOST_CELLS {
+            return Vec::new();
+        }
+        bands.push((low, high));
     }
-    let mut pairs = Vec::new();
-    let (mut i, mut j) = (notes.len(), width);
-    while i > 0 && j > 0 {
-        match steps.get((i - 1) * width + j - 1) {
-            Some(Step::Pair) => {
-                if let (Some(&(_, note)), Some(&(place, _))) = (notes.get(i - 1), places.get(j - 1)) {
-                    pairs.push((note, place));
-                }
-                i -= 1;
-                j -= 1;
+    // `above[k]` is the least cost of the notes so far with the first `from + k` places.
+    let (mut from, mut above) = (0, vec![0u64]);
+    let mut rows: Vec<(usize, Vec<Step>)> = Vec::with_capacity(notes.len());
+    for (&(note, _), &(low, high)) in notes.iter().zip(&bands) {
+        let mut row = Vec::with_capacity(high - low + 1);
+        let mut steps = Vec::with_capacity(high - low + 1);
+        // The least cost of having handled `j` places when the note comes, and how many the notes before it took part in.
+        let mut ready = (u64::MAX, from);
+        for j in from..=high {
+            let last = ready;
+            ready.0 = ready.0.saturating_add(ALONE);
+            if let Some(&cost) = j.checked_sub(from).and_then(|k| above.get(k))
+                && cost <= ready.0
+            {
+                ready = (cost, j);
             }
-            Some(Step::SkipNote) => i -= 1,
-            Some(Step::SkipPlace) => j -= 1,
-            None => break,
+            if j < low {
+                continue;
+            }
+            let alone = (ready.0.saturating_add(ALONE), Step { paired: false, before: ready.1 });
+            let place = j.checked_sub(1).filter(|&at| at >= low).and_then(|at| places.get(at));
+            let pair = place.map(|&(place, _)| (last.0.saturating_add(note.abs_diff(place)), Step { paired: true, before: last.1 }));
+            let (cost, step) = pair.filter(|pair| pair.0 <= alone.0).unwrap_or(alone);
+            row.push(cost);
+            steps.push(step);
         }
+        rows.push((low, steps));
+        (from, above) = (low, row);
+    }
+    let left = |j: usize| ((places.len() - j) as u64).saturating_mul(ALONE);
+    let best = above.iter().zip(from..).min_by_key(|&(cost, j)| cost.saturating_add(left(j)));
+    let mut j = best.map_or(0, |(_, j)| j);
+    let mut pairs = Vec::new();
+    for (&(_, note), (low, steps)) in notes.iter().zip(&rows).rev() {
+        let Some(step) = j.checked_sub(*low).and_then(|k| steps.get(k)) else { break };
+        if step.paired
+            && let Some(&(place, _)) = j.checked_sub(1).and_then(|at| places.get(at))
+        {
+            pairs.push((note, place));
+        }
+        j = step.before;
     }
     pairs
 }

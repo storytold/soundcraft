@@ -280,7 +280,7 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, delay: 
             if open {
                 keep_hidden(s, &mut piece, range, start, delay);
             } else {
-                // Likewise a note that belongs to the piece stays inside it.
+                // Likewise a note that belongs to the piece stays inside it, where the track's delay lets it play.
                 let (to, stop) = (s.tempo.samples_to_ticks(start, s.sample_rate), start.saturating_add(range.len()));
                 let mut last = s.tempo.samples_to_ticks(stop, s.sample_rate).saturating_sub(to);
                 for _ in 0..4 {
@@ -289,7 +289,7 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, delay: 
                     }
                     last = last.saturating_sub(1);
                 }
-                piece.notes.iter_mut().for_each(|n| n.start = n.start.min(last.max(0)));
+                piece.notes.iter_mut().for_each(|n| n.start = n.start.min(last.saturating_sub(delay).max(0)));
             }
             plan.performances.push((id.0, piece));
         }
@@ -862,10 +862,10 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         let track = s.track(id).ok_or_else(|| unsupported("target disappeared"))?;
         let limit = shuffle_limits.get(&id).copied().ok_or_else(|| unsupported("target insertion boundary disappeared"))?;
         let mut clips = Vec::new();
+        let span = Span { delay: soundcraft_mix::rtp_delay(s, id), ..span };
         for c in track.clips() {
             place_existing(s, c, span, limit, &mut ids, &mut plan, &mut clips)?;
         }
-        let span = Span { delay: soundcraft_mix::rtp_delay(s, id), ..span };
         for c in track.clips() {
             copied_ids.extend(place_copies(s, c, span, &positions, &mut ids, &mut plan, &mut clips)?);
         }
