@@ -805,11 +805,23 @@ pub fn surround_panner(
     slider_info(ui, &depth, &depth_name, puck.1, -1.0);
     let square_focus = resp.has_focus() || depth.has_focus();
     let keys = if square_focus { Keys::Square } else { Keys::Off };
-    if let Some(to) = slider_events(ui, puck, [resp.id, depth.id], -1.0, keys) {
-        edit.position = Some(to);
-    }
     let half = size * 0.5 - 6.0;
     let c = r.center();
+    let alt = ui.input(|i| i.modifiers.alt);
+    let mut pointer = None;
+    if resp.double_clicked() {
+        pointer = Some((0.0, 1.0));
+    } else if resp.dragged() && alt {
+        edit.divergence = Some((divergence - resp.drag_delta().y * 0.01).clamp(0.0, 1.0));
+    } else if (resp.dragged() || resp.clicked())
+        && !alt
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        pointer = Some((((p.x - c.x) / half).clamp(-1.0, 1.0), ((c.y - p.y) / half).clamp(-1.0, 1.0)));
+    }
+    if let Some(to) = slider_events(ui, puck, [resp.id, depth.id], -1.0, keys, pointer) {
+        edit.position = Some(to);
+    }
     let to_screen = |x: f32, y: f32| pos2(c.x + x * half, c.y - y * half);
     let painter = ui.painter_at(r.expand(1.0));
     painter.rect(r, CornerRadius::same(2), Color32::from_rgb(14, 18, 22), Stroke::new(1.0, Color32::from_rgb(70, 74, 80)), StrokeKind::Inside);
@@ -832,20 +844,6 @@ pub fn surround_panner(
             let lp = p + vec2(inward.x * 9.0, inward.y * 7.0);
             painter.text(lp, Align2::CENTER_CENTER, s.label, regular(7.5), t.text_dim);
         }
-    }
-    let alt = ui.input(|i| i.modifiers.alt);
-    if resp.double_clicked() {
-        edit.position = Some((0.0, 1.0));
-    } else if resp.dragged() && alt {
-        let d = (divergence - resp.drag_delta().y * 0.01).clamp(0.0, 1.0);
-        edit.divergence = Some(d);
-    } else if (resp.dragged() || resp.clicked())
-        && !alt
-        && let Some(p) = resp.interact_pointer_pos()
-    {
-        let x = ((p.x - c.x) / half).clamp(-1.0, 1.0);
-        let y = ((c.y - p.y) / half).clamp(-1.0, 1.0);
-        edit.position = Some((x, y));
     }
     let (px, py) = edit.position.unwrap_or(puck);
     let pp = to_screen(px, py);
@@ -874,10 +872,6 @@ pub fn surround_panner(
             // Close round the rail, clear of the label of the slider above.
             focus_ring(ui.painter(), sr.shrink2(vec2(2.0, 2.0)));
         }
-        let value = if kind == 0 { &mut edit.divergence } else { &mut edit.height };
-        if let Some((to, _)) = slider_events(ui, (v, 0.0), [sresp.id, sresp.id], 0.0, keys) {
-            *value = Some(to);
-        }
         let track = Rect::from_min_max(pos2(sr.min.x + 16.0, sr.center().y - 2.0), pos2(sr.max.x - 2.0, sr.center().y + 2.0));
         ui.painter().text(pos2(sr.min.x + 1.0, sr.center().y), Align2::LEFT_CENTER, label, regular(8.0), t.text_dim);
         ui.painter().rect_filled(track, 1.0, Color32::from_rgb(24, 26, 30));
@@ -886,14 +880,16 @@ pub fn surround_panner(
             1.0,
             t.counter_text,
         );
-        if (sresp.dragged() || sresp.clicked())
+        let mut pointer = None;
+        if sresp.double_clicked() {
+            pointer = Some((0.0, 0.0));
+        } else if (sresp.dragged() || sresp.clicked())
             && let Some(p) = sresp.interact_pointer_pos()
         {
-            let nv = ((p.x - track.min.x) / track.width().max(1.0)).clamp(0.0, 1.0);
-            *value = Some(nv);
+            pointer = Some((((p.x - track.min.x) / track.width().max(1.0)).clamp(0.0, 1.0), 0.0));
         }
-        if sresp.double_clicked() {
-            *value = Some(0.0);
+        if let Some((to, _)) = slider_events(ui, (v, 0.0), [sresp.id, sresp.id], 0.0, keys, pointer) {
+            *if kind == 0 { &mut edit.divergence } else { &mut edit.height } = Some(to);
         }
         let _ =
             sresp.on_hover_text(crate::localization::text(if kind == 0 { "Divergence (0 = point source)" } else { "Elevation (height speakers)" }));
@@ -901,9 +897,9 @@ pub fn surround_panner(
     (edit, gesture)
 }
 
-/// Whether a drag begins or ends on `resp`, it is clicked, or the focus comes to it.
+/// Whether a drag begins or ends on `resp`, it is clicked, or the focus comes to it or leaves it.
 fn gesture_boundary(resp: &Response) -> bool {
-    resp.drag_started() || resp.drag_stopped() || resp.clicked() || resp.gained_focus()
+    resp.drag_started() || resp.drag_stopped() || resp.clicked() || resp.gained_focus() || resp.lost_focus()
 }
 
 /// `v` moved by `presses` steps, landing on whole steps so that the centre can be reached from anywhere.
@@ -943,7 +939,15 @@ fn slider_info(ui: &Ui, resp: &Response, name: &str, v: f32, min: f32) {
     });
     if resp.has_focus() {
         let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false };
-        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
+        // The filter set on a focused control applies from the pass after next; the one a request carries, from the next,
+        // so an arrow key in the pass after the focus came is the control's too.
+        let gained = resp.gained_focus();
+        ui.memory_mut(|m| {
+            if gained {
+                m.request_focus_with_filter(resp.id, arrows);
+            }
+            m.set_focus_lock_filter(resp.id, arrows);
+        });
         ui.data_mut(|d| d.insert_temp(focused_panner_key(), resp.id));
     }
 }
@@ -960,43 +964,59 @@ enum Keys {
 }
 
 /// `start`, the two values of a control, after the requests from assistive technology for the nodes `ids` (the first
-/// and the second value; the same node for a slider with one) and the arrow keys (`keys`) of this pass. They apply
-/// in the order they came, so a value set after a step replaces it, and a step after a value set moves from it.
-/// Returns the values when they changed.
-fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], min: f32, keys: Keys) -> Option<(f32, f32)> {
+/// and the second value; the same node for a slider with one), the arrow keys (`keys`) and the edit of the pointer
+/// (`pointer`) of this pass. They apply in the order they came, so a value set after a step replaces it, and a step
+/// after a value set moves from it. The pointer counts at its last event of the pass, or first when it had none (a
+/// drag held still). Returns the values when they changed, or the pointer edited them.
+fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], min: f32, keys: Keys, pointer: Option<(f32, f32)>) -> Option<(f32, f32)> {
     use egui::accesskit::{Action, ActionData, TreeId};
     ui.input(|i| {
-        let to = i.events.iter().fold(start, |(x, y), e| match e {
-            egui::Event::AccessKitActionRequest(r) if r.target_tree == TreeId::ROOT => {
-                let Some(axis) = ids.iter().position(|id| r.target_node == id.accesskit_id()) else { return (x, y) };
-                let v = if axis == 0 { x } else { y };
-                let v = match (r.action, &r.data) {
-                    (Action::SetValue, Some(ActionData::NumericValue(p))) if p.is_finite() => (p / 100.0).clamp(f64::from(min), 1.0) as f32,
-                    (Action::Increment, _) => nudged(v, 1.0, 0.05, min),
-                    (Action::Decrement, _) => nudged(v, -1.0, 0.05, min),
-                    _ => v,
-                };
-                if axis == 0 { (v, y) } else { (x, v) }
-            }
-            // Each press has its own modifiers, as Ctrl may be let go in the same pass: Ctrl (Command on a Mac) makes
-            // the step a fifth of the usual one.
-            egui::Event::Key { key, pressed: true, modifiers, .. } if keys != Keys::Off => {
-                let (right, up) = match key {
-                    egui::Key::ArrowRight => (1.0, 0.0),
-                    egui::Key::ArrowLeft => (-1.0, 0.0),
-                    egui::Key::ArrowUp => (0.0, 1.0),
-                    egui::Key::ArrowDown => (0.0, -1.0),
-                    _ => return (x, y),
-                };
-                let step = if modifiers.command || modifiers.ctrl { 0.01 } else { 0.05 };
-                match keys {
-                    Keys::Slider => (nudged(x, right + up, step, min), y),
-                    _ => (nudged(x, right, step, min), nudged(y, up, step, min)),
+        let at =
+            i.events.iter().rposition(|e| matches!(e, egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) | egui::Event::Touch { .. }));
+        let mut now = if at.is_none() { pointer.unwrap_or(start) } else { start };
+        for (index, e) in i.events.iter().enumerate() {
+            let (x, y) = now;
+            now = match e {
+                egui::Event::AccessKitActionRequest(r) if r.target_tree == TreeId::ROOT => match ids
+                    .iter()
+                    .position(|id| r.target_node == id.accesskit_id())
+                {
+                    Some(axis) => {
+                        let v = if axis == 0 { x } else { y };
+                        let v = match (r.action, &r.data) {
+                            (Action::SetValue, Some(ActionData::NumericValue(p))) if p.is_finite() => (p / 100.0).clamp(f64::from(min), 1.0) as f32,
+                            (Action::Increment, _) => nudged(v, 1.0, 0.05, min),
+                            (Action::Decrement, _) => nudged(v, -1.0, 0.05, min),
+                            _ => v,
+                        };
+                        if axis == 0 { (v, y) } else { (x, v) }
+                    }
+                    None => (x, y),
+                },
+                // Each press has its own modifiers, as Ctrl may be let go in the same pass: Ctrl (Command on a Mac)
+                // makes the step a fifth of the usual one.
+                egui::Event::Key { key, pressed: true, modifiers, .. } if keys != Keys::Off => {
+                    let arrow = match key {
+                        egui::Key::ArrowRight => Some((1.0, 0.0)),
+                        egui::Key::ArrowLeft => Some((-1.0, 0.0)),
+                        egui::Key::ArrowUp => Some((0.0, 1.0)),
+                        egui::Key::ArrowDown => Some((0.0, -1.0)),
+                        _ => None,
+                    };
+                    let step = if modifiers.command || modifiers.ctrl { 0.01 } else { 0.05 };
+                    match (arrow, keys) {
+                        (Some((right, up)), Keys::Slider) => (nudged(x, right + up, step, min), y),
+                        (Some((right, up)), _) => (nudged(x, right, step, min), nudged(y, up, step, min)),
+                        (None, _) => (x, y),
+                    }
                 }
+                _ => (x, y),
+            };
+            if at == Some(index) {
+                now = pointer.unwrap_or(now);
             }
-            _ => (x, y),
-        });
-        (to != start).then_some(to)
+        }
+        (now != start || pointer.is_some()).then_some(now)
     })
 }
 

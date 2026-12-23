@@ -287,3 +287,69 @@ fn a_request_for_another_tree_leaves_the_panner_alone() {
     h.run_steps(2);
     assert_eq!(pan(&h).divergence, 0.0);
 }
+
+/// A click and a value set in the same pass apply in the order they came, on the square and on a small slider.
+#[test]
+fn a_click_and_a_value_set_in_one_pass_apply_in_the_order_they_came() {
+    // (control, the value that is set, a value read after)
+    type Read = fn(&SurroundPan) -> f32;
+    let cases: [(&str, f64, Read); 2] = [(ACROSS, -40.0, |p| p.x), (DIVERGENCE, 90.0, |p| p.divergence)];
+    for (name, value, read) in cases {
+        let after = |set_first: bool| {
+            let mut h = mix();
+            let rect = h.get_by_role_and_label(Role::Slider, name).rect();
+            let pos = rect.center() + (rect.right_center() - rect.center()) * 0.5;
+            let (target_node, target_tree) = h.get_by_role_and_label(Role::Slider, name).accesskit_node().locate();
+            let data = Some(ActionData::NumericValue(value));
+            let set = Event::AccessKitActionRequest(egui::accesskit::ActionRequest { action: Action::SetValue, target_node, target_tree, data });
+            let click =
+                [true, false].map(|pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            let events = &mut h.input_mut().events;
+            events.push(Event::PointerMoved(pos));
+            if set_first {
+                events.push(set.clone());
+            }
+            events.extend(click);
+            if !set_first {
+                events.push(set);
+            }
+            h.run_steps(2);
+            read(&pan(&h))
+        };
+        let want = (value / 100.0) as f32;
+        assert!((after(false) - want).abs() < 1e-3, "{name}: the value set last wins");
+        assert!((after(true) - want).abs() > 0.05, "{name}: the click after a value set wins");
+    }
+}
+
+/// An arrow key in the pass right after Tab brought the focus is the slider's, not a move of the focus.
+#[test]
+fn an_arrow_key_right_after_the_focus_came_stays_on_the_slider() {
+    let mut h = mix();
+    h.get_by_role_and_label(Role::Slider, DIVERGENCE).focus();
+    h.step();
+    assert!(focused(&h, DIVERGENCE));
+    let down = Event::Key { key: Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.push(down);
+    h.step();
+    h.run_steps(2);
+    assert!(focused(&h, DIVERGENCE), "the arrow key does not move the focus");
+}
+
+/// Leaving the panner for another control ends its undo step, though nothing else does while Mix is separate.
+#[test]
+fn a_value_set_after_the_focus_left_the_panner_is_an_undo_step_of_its_own() {
+    let mut h = mix_in(true);
+    h.get_by_role_and_label(Role::Slider, HEIGHT).focus();
+    h.run_steps(2);
+    let steps = h.state().engine.undo_history().len();
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+    press(&mut h, Key::Tab);
+    assert!(!focused(&h, HEIGHT));
+    let (target_node, target_tree) = h.get_by_role_and_label(Role::Slider, HEIGHT).accesskit_node().locate();
+    let data = Some(ActionData::NumericValue(20.0));
+    h.event(Event::AccessKitActionRequest(egui::accesskit::ActionRequest { action: Action::SetValue, target_node, target_tree, data }));
+    h.run_steps(2);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 2, "the visit is not joined by what follows it");
+}
