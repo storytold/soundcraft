@@ -3506,26 +3506,26 @@ mod export_replacement_tests {
     #[test]
     fn a_name_like_a_shortened_one_does_not_take_the_other_files_copy() {
         use std::os::unix::fs::MetadataExt as _;
-        let dir = scratch("shortened-name");
-        let long = dir.join(format!("{}.mid", "a".repeat(246)));
-        if std::fs::write(&long, b"cut sh").is_err() {
-            let _ = std::fs::remove_dir_all(dir);
-            return;
-        }
-        let kept = saving_backup(&long);
-        let name = kept.file_name().unwrap().to_str().unwrap().strip_suffix(".old-while-saving").unwrap().to_string();
-        let m = std::fs::metadata(&long).unwrap();
-        std::fs::write(&kept, encode_saving_copy(m.dev(), m.ino(), b"the old contents", b"cut short")).unwrap();
-        // The second is the same name to a disk that ignores case.
-        for name in [name.clone(), name.to_uppercase()] {
-            let other = dir.join(name);
+        // In capitals it is still the same name to a disk that ignores case.
+        for (scratch_name, capitals) in [("shortened-name", false), ("shortened-name-capitals", true)] {
+            let dir = scratch(scratch_name);
+            let long = dir.join(format!("{}.mid", "a".repeat(246)));
+            if std::fs::write(&long, b"cut sh").is_err() {
+                let _ = std::fs::remove_dir_all(dir);
+                return;
+            }
+            let kept = saving_backup(&long);
+            let shortened = kept.file_name().unwrap().to_str().unwrap().strip_suffix(".old-while-saving").unwrap();
+            let other = dir.join(if capitals { shortened.to_uppercase() } else { shortened.to_string() });
+            let m = std::fs::metadata(&long).unwrap();
+            std::fs::write(&kept, encode_saving_copy(m.dev(), m.ino(), b"the old contents", b"cut short")).unwrap();
             std::fs::write(&other, b"other").unwrap();
             write_in_place(&other, b"other, saved", std::io::Write::write_all).unwrap();
             assert_eq!(std::fs::read(&other).unwrap(), b"other, saved");
+            recover_interrupted_save(&long).unwrap();
+            assert_eq!(std::fs::read(&long).unwrap(), b"the old contents");
+            std::fs::remove_dir_all(dir).unwrap();
         }
-        recover_interrupted_save(&long).unwrap();
-        assert_eq!(std::fs::read(&long).unwrap(), b"the old contents");
-        std::fs::remove_dir_all(dir).unwrap();
     }
     /// Access taken away from the file while its export is being written is not given back by
     /// the new file, which was made with the mode the old one had: nothing is replaced. (Where a
