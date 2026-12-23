@@ -581,8 +581,9 @@ fn resampling_at_a_short_block_edge_does_not_mix_in_stale_frames() {
     }
 }
 
-/// How far `out` is from the steady tone of `hz` that fits it best, as a share of that tone.
-fn off_a_pure_tone(out: &[f32], hz: f64, rate: f64) -> f64 {
+/// How far `out` is from the steady tone of `hz` that fits it best, as a share of that tone, and the
+/// amplitude of that tone.
+fn off_a_pure_tone(out: &[f32], hz: f64, rate: f64) -> (f64, f64) {
     let wave = |n: usize| (std::f64::consts::TAU * hz / rate * n as f64).sin_cos();
     let (mut ss, mut cc, mut sc, mut ys, mut yc) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for (n, y) in out.iter().enumerate() {
@@ -596,7 +597,7 @@ fn off_a_pure_tone(out: &[f32], hz: f64, rate: f64) -> f64 {
     let det = ss * cc - sc * sc;
     let (a, b) = ((ys * cc - yc * sc) / det, (yc * ss - ys * sc) / det);
     let off: f64 = out.iter().enumerate().map(|(n, y)| (f64::from(*y) - a * wave(n).0 - b * wave(n).1).powi(2)).sum();
-    (off / (out.len() as f64 * (a * a + b * b) / 2.0)).sqrt()
+    ((off / (out.len() as f64 * (a * a + b * b) / 2.0)).sqrt(), (a * a + b * b).sqrt())
 }
 
 /// A session at one rate on a device at another, with `audio` at its start and a track that
@@ -632,8 +633,14 @@ fn a_tone_stays_pure_on_a_device_at_another_rate() {
             for callback in out.chunks_mut(512) {
                 st.fill(callback, 1);
             }
-            let off = off_a_pure_tone(&out[1024..], hz, f64::from(device_rate));
+            let (off, amplitude) = off_a_pure_tone(&out[1024..], hz, f64::from(device_rate));
             assert!(off < 1e-4, "{hz} Hz from {session_rate} to {device_rate} Hz: {:.1} dB off", 20.0 * off.log10());
+            // The level is that of the clip (0.5, centred under the -3 dB pan law), not what the output has.
+            let expected = 0.5 * f64::from(soundcraft_dsp::db_to_gain(-3.0));
+            assert!(
+                (amplitude - expected).abs() < 1e-3 * expected,
+                "{hz} Hz from {session_rate} to {device_rate} Hz: amplitude {amplitude}, not {expected}"
+            );
         }
     }
 }
@@ -667,7 +674,7 @@ fn playback_on_a_device_at_another_rate_goes_on_to_its_last_frame() {
     let level = 0.5 * soundcraft_dsp::db_to_gain(-3.0);
     let played = [level; 4800].into_iter().chain([0.0; BLOCK]).collect();
     let converted = soundcraft_dsp::offline::resample(&[played], 48_000, 44_100).remove(0);
-    for (n, (x, expected)) in out.iter().zip(&converted).enumerate().skip(4000) {
+    for (n, (x, expected)) in out.iter().zip(&converted).enumerate() {
         assert!((x - expected).abs() < 1e-4, "frame {n}: {x}, not {expected}");
     }
     assert!(out[converted.len()..].iter().all(|x| x.abs() < 1e-6), "the last frame heard is {:?}", out.iter().rposition(|x| x.abs() >= 1e-6));
@@ -691,7 +698,7 @@ fn playback_on_a_device_at_another_rate_is_as_long_as_a_converted_file() {
     // The clip of 0.5, centred under the -3 dB pan law.
     let level = 0.5 * soundcraft_dsp::db_to_gain(-3.0);
     let converted = soundcraft_dsp::offline::resample(&[vec![level; 4800]], 48_000, 44_100).remove(0);
-    for (n, (x, expected)) in out.iter().zip(&converted).enumerate().skip(4000) {
+    for (n, (x, expected)) in out.iter().zip(&converted).enumerate() {
         assert!((x - expected).abs() < 1e-4, "frame {n}: {x}, not {expected}");
     }
     assert!(out[converted.len()..].iter().all(|x| *x == 0.0), "the last frame heard is {:?}", out.iter().rposition(|x| *x != 0.0));
