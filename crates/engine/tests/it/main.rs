@@ -22,6 +22,7 @@ mod midi_offset;
 mod midi_settings_of_copies;
 mod min_secs_with_timecode_counter;
 mod mix_required_params;
+mod muted_clip_audio;
 mod new_track_rows;
 mod paste_tracks;
 mod processing_keeps_crossfades;
