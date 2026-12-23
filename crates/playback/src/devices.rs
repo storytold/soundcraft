@@ -83,6 +83,13 @@ fn ident(d: &cpal::Device) -> Option<Ident> {
     Some(Ident { name: device_name(d)?, id: d.id().map(|id| id.id().to_owned()).unwrap_or_default() })
 }
 
+impl Ident {
+    /// The name with the id added, for a device whose name another one has too.
+    fn with_id(&self) -> String {
+        format!("{} ({})", self.name, self.id)
+    }
+}
+
 /// Names the devices of a list so that each name means one device: the names they are shown,
 /// chosen and saved under. cpal's own names do not: ALSA gives the devices of one card the same
 /// name, and "Default Audio Device" is both its default (which a sound server may provide) and
@@ -103,10 +110,24 @@ impl ListNames {
     /// The name the next device of the list goes by.
     fn next(&mut self, device: Ident) -> String {
         let shared = !device.id.is_empty() && self.seen.iter().any(|d| d.name == device.name && d.id != device.id);
-        let name = if shared { format!("{} ({})", device.name, device.id) } else { device.name.clone() };
+        let name = if shared { device.with_id() } else { device.name.clone() };
         self.seen.push(device);
         name
     }
+}
+
+/// The device of `list` that goes by `want` beside `own_default` ([`ListNames`]). Else the one
+/// saved with its id added: it goes by its name alone while the other device of that name is gone.
+fn find_listed<D, L: Iterator<Item = D>>(
+    want: &str,
+    own_default: Option<Ident>,
+    list: impl Fn() -> Option<L>,
+    ident: impl Fn(&D) -> Option<Ident>,
+) -> Option<D> {
+    let mut names = ListNames::new(own_default);
+    list()?
+        .find(|d| ident(d).is_some_and(|d| names.next(d) == want))
+        .or_else(|| list()?.find(|d| ident(d).is_some_and(|d| !d.id.is_empty() && d.with_id() == want)))
 }
 
 /// The default output (or input) device of `host`.
@@ -243,9 +264,12 @@ pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Opt
     if own.as_ref().and_then(device_name).as_deref() == Some(want) {
         return own;
     }
-    let mut names = ListNames::new(own.as_ref().and_then(ident));
-    let found = if output { host.output_devices().ok() } else { host.input_devices().ok() }
-        .and_then(|mut ds| ds.find(|d| ident(d).is_some_and(|d| names.next(d) == want)));
+    let own = own.as_ref().and_then(ident);
+    let found = if output {
+        find_listed(want, own, || host.output_devices().ok(), ident)
+    } else {
+        find_listed(want, own, || host.input_devices().ok(), ident)
+    };
     if found.is_some() {
         return found;
     }
@@ -500,6 +524,21 @@ mod tests {
         let distinct: std::collections::HashSet<&String> = listed.iter().collect();
         assert_eq!(distinct.len(), listed.len(), "{listed:?}");
         assert_eq!(listed.first().map(String::as_str), Some("Scarlett"), "a saved name still opens the device it did");
+    }
+
+    /// A device saved with its id added goes by its name alone once the other device of that name
+    /// is gone. It was then not found, and the default opened instead.
+    #[test]
+    fn a_saved_device_is_found_when_the_other_of_its_name_is_gone() {
+        let find = |want: &str, devices: &[(&'static str, &'static str)]| {
+            let ident = |d: &(&str, &str)| Some(Ident { name: d.0.into(), id: d.1.into() });
+            find_listed(want, None, || Some(devices.iter().copied()), ident).map(|d| d.1)
+        };
+        let (a, b) = (("USB Audio", "a"), ("USB Audio", "b"));
+        let saved = names(None, &[a, b]).pop().unwrap();
+        assert_eq!(find(&saved, &[a, b]), Some("b"));
+        assert_eq!(find(&saved, &[b]), Some("b"), "still there, so it opens");
+        assert_eq!(find(&saved, &[a]), None, "gone: not the other device of its name");
     }
 
     #[test]
