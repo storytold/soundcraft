@@ -270,3 +270,30 @@ fn work_another_copy_only_started_to_recover_is_still_offered() {
     assert!(h.state().engine.session().track_by_name("Vocal").is_some() && h.state().leftovers.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Discard is pressed while the window still shows the first session, which another copy just recovered.
+#[test]
+fn discard_deletes_only_the_work_it_was_clicked_on() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-discard-swapped");
+    let root = dir.join("Autosave");
+    for name in ["Vocal", "Bass"] {
+        let mut crashed = launch(&root);
+        crashed.run("track.new", json!({"name": name})).unwrap();
+        crashed.close_autosave();
+    }
+    let mut other = launch(&root);
+    let mut h = window(&root);
+    h.run_steps(3);
+    let offered = h.state().leftovers.clone();
+    let pos = h.get_by_label("Discard").rect().center();
+    h.hover_at(pos);
+    h.run_steps(3);
+    other.recover(&offered[0]);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+    }
+    h.run_steps(1);
+    assert!(offered[1].dir.join("session.scraft").is_file(), "work the window never showed was deleted");
+    let _ = std::fs::remove_dir_all(&dir);
+}

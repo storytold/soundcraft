@@ -4,6 +4,9 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold};
 use egui::{Align2, vec2};
 
+/// How long the buttons wait when another session comes up, in seconds.
+const SETTLE: f64 = 0.5;
+
 /// Offer the newest leftover autosave, one at a time. One that another SoundCraft recovered or
 /// discarded since the launch is no longer offered.
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
@@ -11,7 +14,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         app.leftovers.remove(0);
     }
     let Some(left) = app.leftovers.first().cloned() else { return };
-    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    // A click meant for the work shown before must not land on this one, so its buttons wait a moment.
+    let (key, now) = (egui::Id::unique("Recovery offer"), ctx.input(|i| i.time));
+    let shown = ctx.data(|d| d.get_temp(key)).filter(|(dir, _): &(std::path::PathBuf, f64)| *dir == left.dir);
+    let since = shown.map_or(now, |(_, since)| since);
+    ctx.data_mut(|d| d.insert_temp(key, (left.dir.clone(), since)));
+    let ready = now - since >= SETTLE;
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(if ready { 1.0 } else { SETTLE }));
     let mut open = true;
     let mut recover = None;
     egui::Window::new(egui::RichText::new(crate::localization::text("Recover Unsaved Work")).font(bold(13.0)))
@@ -26,16 +35,17 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(crate::localization::text("Discard")).clicked() {
+                if ui.add_enabled(ready, egui::Button::new(crate::localization::text("Discard"))).clicked() {
                     recover = Some(false);
                 }
                 let recover_button =
                     egui::Button::new(egui::RichText::new(crate::localization::text("Recover")).strong()).fill(Tokens::current().accent);
-                if ui
-                    .add_enabled(!app.engine.transport.recording, recover_button)
-                    .on_disabled_hover_text(crate::localization::text("Stop recording first"))
-                    .clicked()
-                {
+                let recording = app.engine.transport.recording;
+                let mut button = ui.add_enabled(ready && !recording, recover_button);
+                if recording {
+                    button = button.on_disabled_hover_text(crate::localization::text("Stop recording first"));
+                }
+                if button.clicked() {
                     recover = Some(true);
                 }
             });
