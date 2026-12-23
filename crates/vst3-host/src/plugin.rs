@@ -196,17 +196,17 @@ impl Vst3Plugin {
     }
 
     /// Re-reads every parameter value from the controller (after a state load) and drops
-    /// changes still queued from before it.
+    /// changes still queued from before it. A value it doesn't report now is no longer known: the
+    /// one from before the load would overwrite what the state holds.
     fn refresh_values(&mut self) {
         for i in 0..self.ids.len() {
             let (Some(pi), Some(&id)) = (self.info.params.get(i), self.ids.get(i)) else { continue };
-            if let Some(v) = self.inst.normalized_value(id).and_then(|n| self.plain_from_normalized(i, n))
-                && let Some(slot) = self.values.get_mut(i)
-            {
+            let read = self.inst.normalized_value(id).and_then(|n| self.plain_from_normalized(i, n));
+            if let (Some(v), Some(slot)) = (read, self.values.get_mut(i)) {
                 *slot = pi.clamp(v);
-                if let Some(k) = self.known.get_mut(i) {
-                    *k = true;
-                }
+            }
+            if let Some(k) = self.known.get_mut(i) {
+                *k = read.is_some();
             }
         }
         self.pending.clear();
