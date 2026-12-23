@@ -288,7 +288,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(crate::localization::text("Identify Beat: selection is"));
+                ui.label(crate::localization::text("Identify Beat: selection (or up to the cursor) is"));
                 ui.add(egui::DragValue::new(&mut app.ops.identify_bars).range(1..=64))
                     .accessible_name(crate::localization::text("Identify beat bars"));
                 ui.label(crate::localization::text("bar(s)"));
