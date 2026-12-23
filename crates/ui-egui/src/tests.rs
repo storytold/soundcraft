@@ -261,6 +261,21 @@ fn play_selection_plays_on_from_an_insertion_point() {
     assert_eq!(app.sim, Some((12_000, Some(24_000), None)), "a range plays once to its end");
 }
 
+/// Play Timeline plays the timeline selection, or on from its insertion point, and not the edit selection while the two
+/// are not linked (#1925).
+#[test]
+fn play_timeline_plays_the_timeline_selection() {
+    for (timeline, end) in [(json!({"start": 48_000, "end": 96_000}), Some(96_000)), (json!({"start": 48_000}), None)] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("edit.select", timeline).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+        app.run("edit.select", json!({"start": 12_000, "end": 24_000})).unwrap();
+        app.run("edit.play_timeline", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert_eq!(app.sim, Some((48_000, end, None)));
+    }
+}
+
 #[test]
 fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -278,6 +293,20 @@ fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     assert_eq!(app.position(), selection.start);
     assert_eq!(app.engine.session().edit.zoom.scroll, 0);
     assert!(!app.engine.is_dirty());
+}
+
+/// Stop puts the insertion point where playback was, and the linked timeline selection with it (#1925).
+#[test]
+fn insertion_follows_playback_moves_the_linked_timeline_selection_too() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"start": 0, "end": 12_000})).unwrap();
+    app.run("transport.play", json!({"from": 48_000})).unwrap();
+    app.handle_transport(0.25);
+    app.stop_play();
+    let edit = &app.engine.session().edit;
+    assert!(edit.selection.is_empty() && edit.selection.start > 48_000, "{:?}", edit.selection);
+    assert_eq!(edit.timeline_selection, edit.selection);
 }
 
 #[test]
@@ -564,6 +593,7 @@ fn push_queued_param(app: &mut SoundApp, track: TrackId, param: &str, value: f32
         param: param.to_string(),
         value,
         session_at_queue: instrument_param(app, track, param),
+        generation: app.engine.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT),
     });
 }
 
@@ -745,6 +775,39 @@ fn a_queued_editor_value_does_not_follow_a_swapped_instrument() {
     }
 }
 
+/// The same instrument again with the same stored value: nothing in the session tells the two
+/// apart but the slot's state generation. An edit from the old one's editor reaches the new one
+/// neither from the queue nor when the report comes in after the swap.
+#[test]
+fn an_edit_from_a_replaced_instruments_editor_does_not_reach_the_new_one() {
+    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    for queued_first in [true, false] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+        let swap = json!({"track": keys.0, "plugin": "subtractive_synth", "params": {"cutoff": 1000}});
+        app.engine.execute("mix.instrument", &swap).unwrap();
+        app.live_generation_fixture = Some(app.engine.state_generation(keys, slot));
+        let report = vec![(keys, slot, "cutoff".to_string(), 440.0)];
+        if queued_first {
+            app.store_editor_changes(report.clone(), Vec::new());
+            assert_eq!(app.editor_instrument_params.len(), 1, "an edit of the live instrument waits for its state");
+        }
+        app.engine.execute("mix.instrument", &swap).unwrap();
+        if !queued_first {
+            app.store_editor_changes(report.clone(), Vec::new());
+        }
+        app.capture_plugin_states();
+        assert_eq!(instrument_param(&app, keys, "cutoff"), Some(1000.0), "queued first: {queued_first}");
+        assert!(app.editor_instrument_params.is_empty(), "nothing keeps the session unsaved");
+
+        // The new instance's own editor is heard.
+        app.live_generation_fixture = Some(app.engine.state_generation(keys, slot));
+        app.store_editor_changes(report, Vec::new());
+        app.capture_plugin_states();
+        assert_eq!(instrument_param(&app, keys, "cutoff"), Some(440.0));
+    }
+}
+
 #[test]
 fn queued_instrument_params_are_discarded_when_the_instrument_or_document_is_gone() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -787,7 +850,9 @@ fn a_failed_store_requeues_a_parameter_the_session_has_not_stored_yet() {
     if let Some(ins) = app.engine.session_mut().track_mut(lead).and_then(|t| t.instrument.as_mut()) {
         ins.params.remove("cutoff");
     }
-    let entry = |param: &str, value: f32| super::QueuedInstrumentParam { track: lead, param: param.to_string(), value, session_at_queue: None };
+    let generation = app.engine.state_generation(lead, soundcraft_mix::INSTRUMENT_SLOT);
+    let entry =
+        |param: &str, value: f32| super::QueuedInstrumentParam { track: lead, param: param.to_string(), value, session_at_queue: None, generation };
     app.requeue_held_instrument_params(vec![entry("cutoff", 70.0), entry("no_such_param", 1.0)]);
     let kept: Vec<_> = app.editor_instrument_params.iter().map(|e| (e.track, e.param.as_str(), e.value)).collect();
     assert_eq!(kept, vec![(lead, "cutoff", 70.0)], "the plugin's own parameter is retried");
