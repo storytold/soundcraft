@@ -69,7 +69,7 @@ mod sizer;
 pub(crate) use bundle::Bundle;
 #[cfg(test)]
 use events::transport_event;
-pub(crate) use events::{Event, Report};
+pub(crate) use events::{Event, HostSet, Report};
 pub(crate) use gui::GuiLink;
 pub(crate) use instance::{Instance, NotePort, PortBuffers, PortInfo, ProcessInput, RawParam};
 

@@ -1713,6 +1713,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.view = "volume".into();
     }
     e.replace_plugin_state(to_t, to);
+    e.note_lanes_moved(to_t, to);
     Ok(json!({"track": to_t, "slot": to}))
 }
 

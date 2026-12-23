@@ -381,6 +381,9 @@ fn a_plugin_window_slider_writes_automation_in_touch() {
     let rail = window_sliders(&h, Id::unique(("plugin", kick.0, 0usize)))[0];
     let input = slider_params("eq_7band")[0];
     drag(&mut h, rail, 30.0, Modifiers::NONE, &|h| insert_param(h, kick, 0, input));
+    // However fast the drag went, the pass is due once more after it.
+    h.state_mut().advance_test_clock(std::time::Duration::from_millis(100));
+    h.run_steps(2);
     let new: Vec<_> = lanes(&h).into_iter().filter(|l| !before.contains(l)).collect();
     assert_eq!(new.len(), 1, "{new:?}");
     assert_eq!(new[0].0, AutoParam::Plugin { slot: 0, param: input.id.into() });
@@ -397,6 +400,8 @@ fn a_value_the_plugin_window_rounds_writes_no_automation() {
     app.run("transport.play", json!({})).unwrap();
     let mut h = harness(app);
     h.state_mut().run("mix.instrument_param", json!({"track": t, "param": "root_note", "value": 60.4})).unwrap();
+    // The window rounds it, and then the pass is due.
+    h.run_steps(1);
     // Long enough for a pass to write what the window did.
     h.state_mut().advance_test_clock(std::time::Duration::from_millis(100));
     h.run_steps(8);

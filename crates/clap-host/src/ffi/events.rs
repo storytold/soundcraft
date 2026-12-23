@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::{
     CLAP_BEATTIME_FACTOR, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_GESTURE_BEGIN,
     CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_SECTIME_FACTOR, CLAP_TRANSPORT_HAS_BEATS_TIMELINE,
@@ -12,10 +14,51 @@ use super::{
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Report {
     Value(u32, f64),
-    /// Someone took hold of the parameter's control in the plugin's GUI.
-    Begin(u32),
+    /// Someone took hold of the parameter's control in the plugin's GUI. With the value the host had
+    /// given it by then, if it gave it one since the last look (see [`HostSet`]).
+    Begin(u32, Option<f64>),
     /// They let it go.
     End(u32),
+}
+
+/// The value the host last gave each parameter (by id; as `f64` bits, NaN for none) since the editor
+/// last looked or a gesture on it began: set on the audio thread, and taken there for a gesture the
+/// plugin reports, so a value given after the grab doesn't count as the one from before it.
+#[derive(Default)]
+pub(crate) struct HostSet(Box<[(u32, AtomicU64)]>);
+
+impl HostSet {
+    pub fn new(ids: &[u32]) -> HostSet {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        HostSet(ids.into_iter().map(|id| (id, AtomicU64::new(f64::NAN.to_bits()))).collect())
+    }
+
+    fn get(&self, id: u32) -> Option<&AtomicU64> {
+        let i = self.0.binary_search_by_key(&id, |v| v.0).ok()?;
+        self.0.get(i).map(|v| &v.1)
+    }
+
+    pub fn put(&self, id: u32, value: f64) {
+        if let Some(v) = self.get(id) {
+            v.store(value.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn take(&self, id: u32) -> Option<f64> {
+        let v = f64::from_bits(self.get(id)?.swap(f64::NAN.to_bits(), Ordering::Relaxed));
+        v.is_finite().then_some(v)
+    }
+
+    /// Gives each begin among `reports` the value its parameter had from the host.
+    pub(super) fn note_begins(&self, reports: &mut [Report]) {
+        for r in reports {
+            if let Report::Begin(id, host) = r {
+                *host = self.take(*id);
+            }
+        }
+    }
 }
 
 /// Room values leave in a queue of reports, so a begin or end still fits: a lost end would leave
@@ -27,9 +70,9 @@ const GESTURE_ROOM: usize = 64;
 pub(super) fn queue_report(queue: &mut Vec<Report>, report: Report) -> bool {
     let room = if matches!(report, Report::Value(..)) { GESTURE_ROOM } else { 0 };
     if matches!(report, Report::End(_)) && queue.len() >= queue.capacity() {
-        let ended = |&(i, r): &(usize, &Report)| matches!(*r, Report::Begin(id) if queue.iter().skip(i).any(|e| *e == Report::End(id)));
+        let ended = |&(i, r): &(usize, &Report)| matches!(*r, Report::Begin(id, _) if queue.iter().skip(i).any(|e| *e == Report::End(id)));
         // Bounded, as this runs on the audio thread: the first of them have ended if any has.
-        let begins = queue.iter().enumerate().filter(|(_, r)| matches!(r, Report::Begin(_))).take(GESTURE_ROOM);
+        let begins = queue.iter().enumerate().filter(|(_, r)| matches!(r, Report::Begin(..))).take(GESTURE_ROOM);
         if let Some((i, _)) = begins.into_iter().find(ended) {
             queue.remove(i);
         }
@@ -228,7 +271,7 @@ pub(super) unsafe extern "C" fn out_events_try_push(list: *const clap_output_eve
         CLAP_EVENT_PARAM_GESTURE_BEGIN | CLAP_EVENT_PARAM_GESTURE_END if h.size as usize >= size_of::<clap_event_param_gesture>() => {
             // SAFETY: the header says this is a complete `clap_event_param_gesture` (type and size checked).
             let id = unsafe { &*event.cast::<clap_event_param_gesture>() }.param_id;
-            if h.type_ == CLAP_EVENT_PARAM_GESTURE_BEGIN { Report::Begin(id) } else { Report::End(id) }
+            if h.type_ == CLAP_EVENT_PARAM_GESTURE_BEGIN { Report::Begin(id, None) } else { Report::End(id) }
         }
         _ => return true,
     };
@@ -291,11 +334,11 @@ mod tests {
         let mut id = 0;
         while queue.len() < queue.capacity() {
             id += 1;
-            queue_report(&mut queue, Report::Begin(id));
+            queue_report(&mut queue, Report::Begin(id, None));
             queue_report(&mut queue, Report::End(id));
         }
         let full = queue.capacity();
-        assert!(!queue_report(&mut queue, Report::Begin(1_000)), "a begin waits");
+        assert!(!queue_report(&mut queue, Report::Begin(1_000, None)), "a begin waits");
         assert!(queue_report(&mut queue, Report::End(1_001)), "held since before the preset");
         assert_eq!((queue.len(), queue.capacity()), (full, full));
         assert_eq!(queue.last(), Some(&Report::End(1_001)));
@@ -306,7 +349,7 @@ mod tests {
     fn a_begin_that_waits_for_room_is_not_overtaken_by_its_end() {
         let (mut reports, mut queue) = (Vec::with_capacity(1_000), Vec::with_capacity(200));
         for id in 0..150 {
-            reports.extend([Report::Begin(id), Report::Value(id, 0.5), Report::End(id)]);
+            reports.extend([Report::Begin(id, None), Report::Value(id, 0.5), Report::End(id)]);
         }
         let mut seen = Vec::new();
         for _ in 0..5 {
@@ -315,7 +358,7 @@ mod tests {
         }
         assert!(reports.is_empty());
         for id in 0..150 {
-            let last = seen.iter().rfind(|r| matches!(r, Report::Begin(i) | Report::End(i) if *i == id));
+            let last = seen.iter().rfind(|r| matches!(r, Report::Begin(i, _) | Report::End(i) if *i == id));
             assert_eq!(last, Some(&Report::End(id)));
         }
     }

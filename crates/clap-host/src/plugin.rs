@@ -1,10 +1,10 @@
 //! `ClapPlugin`: a loaded CLAP instance behind the safe `soundcraft_dsp::Plugin` trait.
 
-use crate::ffi::{EVENT_CAP, Event, GuiLink, Instance, NotePort, PortBuffers, ProcessInput, Report, mouse_down};
+use crate::ffi::{EVENT_CAP, Event, GuiLink, HostSet, Instance, NotePort, PortBuffers, ProcessInput, Report, mouse_down};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
 use soundcraft_dsp::{GestureTracker, ParamGesture, Plugin, PluginEditor, PluginInfo, RawGesture, Transport};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 /// Largest block we activate a plugin for.
 const MAX_BLOCK: usize = 1 << 16;
@@ -52,33 +52,14 @@ pub struct ClapPlugin {
     host_set: Arc<HostSet>,
 }
 
-/// The value the host last gave each parameter (in `ids` order; as `f64` bits, NaN for none) since the
-/// editor last looked: set on the audio thread, read where a gesture begins.
-struct HostSet(Box<[AtomicU64]>);
-
-impl HostSet {
-    fn new(params: usize) -> HostSet {
-        HostSet((0..params).map(|_| AtomicU64::new(f64::NAN.to_bits())).collect())
-    }
-
-    fn put(&self, param: usize, value: f64) {
-        if let Some(v) = self.0.get(param) {
-            v.store(value.to_bits(), Ordering::Relaxed);
-        }
-    }
-
-    fn take(&self, param: usize) -> Option<f64> {
-        let v = f64::from_bits(self.0.get(param)?.swap(f64::NAN.to_bits(), Ordering::Relaxed));
-        v.is_finite().then_some(v)
-    }
-}
-
 impl ClapPlugin {
-    pub(crate) fn new(inst: Instance, info: &'static PluginInfo) -> ClapPlugin {
+    pub(crate) fn new(mut inst: Instance, info: &'static PluginInfo) -> ClapPlugin {
         let ids: Vec<u32> = info.params.iter().map(|p| p.id.parse::<u32>().unwrap_or(u32::MAX)).collect();
         let values = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map_or(p.default, |v| p.clamp(v as f32))).collect();
+        let host_set = Arc::new(HostSet::new(&ids));
+        inst.host_set = host_set.clone();
         ClapPlugin {
-            host_set: Arc::new(HostSet::new(ids.len())),
+            host_set,
             inst,
             info,
             ids,
@@ -321,7 +302,7 @@ impl Plugin for ClapPlugin {
         if let Some(slot) = self.values.get_mut(i) {
             *slot = v;
         }
-        self.host_set.put(i, f64::from(v));
+        self.host_set.put(cid, f64::from(v));
         // Coalesce with a pending change of the same parameter.
         if let Some(Event::Param { value, .. }) = self.queue.iter_mut().find(|e| matches!(e, Event::Param { id, .. } if *id == cid)) {
             *value = f64::from(v);
@@ -510,9 +491,9 @@ struct ClapEditor {
 impl ClapEditor {
     /// Notes the plugin's values, so a gesture can tell what a parameter was before it.
     fn know_values(&mut self) {
-        for (i, &id) in self.ids.iter().enumerate() {
+        for &id in &self.ids {
             // Older than what the plugin says now.
-            self.host_set.take(i);
+            self.host_set.take(id);
             if let Some(v) = self.link.param_value(id) {
                 self.gestures.know(id, v);
             }
@@ -550,8 +531,8 @@ impl PluginEditor for ClapEditor {
         for report in raw {
             let (cid, v) = match report {
                 Report::Value(id, v) => (id, v),
-                Report::Begin(id) => {
-                    if let Some(v) = self.ids.iter().position(|&x| x == id).and_then(|i| self.host_set.take(i)) {
+                Report::Begin(id, host) => {
+                    if let Some(v) = host {
                         self.gestures.know(id, v);
                     }
                     self.gestures.begin(id, mouse_down());
@@ -592,7 +573,7 @@ impl PluginEditor for ClapEditor {
         let gesture = |g: RawGesture| {
             let p = self.info.params.get(self.ids.iter().position(|&x| x == g.id)?)?;
             let value = |v: f64| p.clamp(v as f32);
-            Some(ParamGesture { id: p.id.to_string(), value: value(g.value), before: g.before.map(value), held: g.held, regrabbed: g.regrabbed })
+            Some(ParamGesture { id: p.id.to_string(), value: value(g.value), before: g.before.map(value), held: g.held })
         };
         taken.into_iter().filter_map(gesture).collect()
     }

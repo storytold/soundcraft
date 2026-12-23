@@ -58,6 +58,8 @@ fn main() {
     // block and is reported (in SoundCraft units) by idle.
     let io = block(&mut p);
     assert!((io[0][10] - 0.25).abs() < 1e-6, "{}", io[0][10]);
+    // Automation reaches the clicked value before the editor is polled: the click still counts.
+    p.set_param("7", 0.25);
     // Only the main thread drives the editor, on every platform (#901). Another thread, named or
     // not, is refused: it neither takes the edit idle reports nor closes or reopens the editor.
     for name in [None, Some("soundcraft-ui")] {
@@ -79,7 +81,7 @@ fn main() {
         assert!(ed.is_open(), "{name:?}");
     }
     assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)]);
-    assert_eq!(ed.gestures(), vec![soundcraft_dsp::ParamGesture { id: "7".into(), value: 0.25, before: Some(1.5), held: false, regrabbed: false }]);
+    assert_eq!(ed.gestures(), vec![soundcraft_dsp::ParamGesture { id: "7".into(), value: 0.25, before: Some(1.5), held: false }]);
     assert!((ed.param("7").unwrap_or(-1.0) - 0.25).abs() < 1e-6, "the live value follows the edit");
     assert!(ed.idle().is_empty(), "drained");
     ed.close();

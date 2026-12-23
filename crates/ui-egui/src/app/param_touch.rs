@@ -37,6 +37,15 @@ fn lane_of(slot: usize, param: &str) -> Option<AutoParam> {
     Some(AutoParam::Plugin { slot, param: param.to_string() })
 }
 
+/// The slot of the plugin a lane is for, from the lane's id.
+pub(super) fn slot_of(id: &str) -> Option<usize> {
+    match soundcraft_model::parse_auto_param(id)? {
+        AutoParam::Plugin { slot: INSTRUMENT_AUTO_SLOT, .. } => Some(soundcraft_mix::INSTRUMENT_SLOT),
+        AutoParam::Plugin { slot, .. } => Some(usize::from(slot)),
+        _ => None,
+    }
+}
+
 impl SoundApp {
     /// Takes in what is held in the plugins' own editors. Call before the edits that came with it
     /// reach the session, while that still has each parameter's earlier value.
@@ -57,11 +66,6 @@ impl SoundApp {
             }
             if g.held {
                 held.insert(key.clone());
-            }
-            if g.regrabbed
-                && let Some(touch) = self.touched_params.get_mut(&key)
-            {
-                touch.let_go();
             }
             self.touch(key, (slot, &lane), (g.before, g.value), g.held, false);
         }
@@ -115,11 +119,6 @@ impl SoundApp {
     /// Ends the lanes of parameters whose plugin was taken out or replaced: the curve from before
     /// the pass plays on from `at`, and nothing the old plugin was given is written for the new one.
     pub(crate) fn drop_replaced_params(&mut self, at: soundcraft_time::Samples) {
-        let slot_of = |id: &str| match soundcraft_model::parse_auto_param(id)? {
-            AutoParam::Plugin { slot: INSTRUMENT_AUTO_SLOT, .. } => Some(soundcraft_mix::INSTRUMENT_SLOT),
-            AutoParam::Plugin { slot, .. } => Some(usize::from(slot)),
-            _ => None,
-        };
         let same = |(t, id): &(TrackId, String), p: &ParamTouch| slot_of(id).and_then(|s| self.plugin_in(*t, s)).is_some_and(|now| now == p.plugin);
         let gone: Vec<(TrackId, String)> = self.touched_params.iter().filter(|(k, p)| !same(k, p)).map(|(k, _)| k.clone()).collect();
         for key in gone {
@@ -257,7 +256,7 @@ mod tests {
 
     /// What one poll of a plugin's editor brings while a hand moves its threshold.
     fn turn(app: &mut SoundApp, t: TrackId, value: f32, held: bool) {
-        app.note_editor_gestures(vec![(t, 1, ParamGesture { id: "threshold".into(), value, before: None, held, regrabbed: false })]);
+        app.note_editor_gestures(vec![(t, 1, ParamGesture { id: "threshold".into(), value, before: None, held })]);
         app.store_editor_changes(vec![(t, 1, "threshold".into(), value)], Vec::new());
     }
 
@@ -362,7 +361,8 @@ mod tests {
         let wrapped = app.engine.transport.position;
         assert_eq!(at(&app, kick, wrapped - sec / 10), OLD);
         // Let go and grabbed again between two polls.
-        app.note_editor_gestures(vec![(kick, 1, ParamGesture { id: "threshold".into(), value: -12.0, before: None, held: true, regrabbed: true })]);
+        let gesture = |value, held| (kick, 1, ParamGesture { id: "threshold".into(), value, before: None, held });
+        app.note_editor_gestures(vec![gesture(-15.0, false), gesture(-12.0, true)]);
         app.store_editor_changes(vec![(kick, 1, "threshold".into(), -12.0)], Vec::new());
         frames(&mut app, 4);
         assert_eq!(at(&app, kick, app.engine.transport.position), -12.0, "grabbed again");
@@ -426,6 +426,70 @@ mod tests {
         }
     }
 
+    /// Its lane may even have a point where the pass wrote last.
+    #[test]
+    fn a_moved_plugins_lane_is_its_own_also_with_a_point_where_the_ride_was() {
+        for mode in ["touch", "latch"] {
+            let (mut app, kick, _) = playing(mode);
+            turn(&mut app, kick, -20.0, true);
+            frames(&mut app, 4);
+            app.run("mix.insert", json!({"track": kick.0, "slot": 3, "plugin": "compressor"})).unwrap();
+            let last = *app.write_pass.last.values().next().unwrap();
+            app.run("automation.set_point", json!({"track": kick.0, "param": "plugin:d:threshold", "at": last, "value": -5.0})).unwrap();
+            app.run("mix.insert_transfer", json!({"track": kick.0, "slot": 3, "to_track": kick.0, "to_slot": 1})).unwrap();
+            let moved = lane(&app, kick, THRESHOLD);
+            frames(&mut app, 4);
+            stop(&mut app);
+            assert_eq!(lane(&app, kick, THRESHOLD), moved, "{mode}");
+        }
+    }
+
+    /// The plugin is replaced and the loop wraps, or the playhead is moved, before the pass writes again.
+    #[test]
+    fn a_plugin_replaced_just_before_the_playhead_jumps_gets_nothing_of_the_ride() {
+        for mode in ["touch", "latch", "write"] {
+            for moved_in in [false, true] {
+                for jump in ["loop", "locate"] {
+                    let (mut app, kick, sec) = playing(mode);
+                    stop(&mut app);
+                    app.run("mix.insert", json!({"track": kick.0, "slot": 3, "plugin": "compressor"})).unwrap();
+                    app.run("automation.set_point", json!({"track": kick.0, "param": "plugin:d:threshold", "at": 0, "value": -5.0})).unwrap();
+                    app.run("edit.select", json!({"tracks": ["Kick"], "start": 2 * sec, "end": 4 * sec})).unwrap();
+                    app.run("options.loop_playback", json!({"value": true})).unwrap();
+                    app.run("transport.play", json!({})).unwrap();
+                    frames(&mut app, 30);
+                    turn(&mut app, kick, -20.0, true);
+                    while app.engine.transport.position < 4 * sec - sec / 12 {
+                        frames(&mut app, 1);
+                    }
+                    let ridden = app.engine.transport.position;
+                    if moved_in {
+                        app.run("mix.insert_transfer", json!({"track": kick.0, "slot": 3, "to_track": kick.0, "to_slot": 1})).unwrap();
+                    } else {
+                        app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor"})).unwrap();
+                    }
+                    let own = lane(&app, kick, THRESHOLD);
+                    if jump == "loop" {
+                        while app.engine.transport.position >= ridden {
+                            app.handle_transport(0.05);
+                        }
+                    } else {
+                        app.run("transport.locate", json!({"at": 3 * sec})).unwrap();
+                    }
+                    frames(&mut app, 2);
+                    let what = format!("{mode}, moved in: {moved_in}, {jump}");
+                    if moved_in {
+                        assert_eq!(lane(&app, kick, THRESHOLD), own, "{what}");
+                    } else {
+                        assert_eq!(at(&app, kick, ridden - sec / 5), -20.0, "{what}: the ride stays");
+                        assert_eq!(at(&app, kick, 4 * sec), OLD, "{what}");
+                        assert_ne!(at(&app, kick, 4 * sec - 1), -20.0, "{what}: the old plugin's value went to the new one");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_plugin_replaced_while_its_knob_glides_back_leaves_the_old_curve() {
         let (mut app, kick, sec) = playing("touch");
@@ -472,7 +536,7 @@ mod tests {
         app.run("mix.insert_param", json!({"track": kick.0, "slot": 1, "param": "threshold", "value": -5.0})).unwrap();
         let now = app.clock_now();
         app.linked_echoes.record((kick, 1, "threshold".into()), -5.0, now);
-        app.note_editor_gestures(vec![(kick, 1, ParamGesture { id: "threshold".into(), value: -5.0, before: None, held: false, regrabbed: false })]);
+        app.note_editor_gestures(vec![(kick, 1, ParamGesture { id: "threshold".into(), value: -5.0, before: None, held: false })]);
         frames(&mut app, 20);
         stop(&mut app);
         assert!(lane(&app, kick, THRESHOLD).unwrap().points.iter().all(|p| p.value != -5.0));
@@ -541,7 +605,7 @@ mod tests {
         let (mut app, kick, _) = playing("latch");
         let hand = Arc::new(Mutex::new(Hand {
             open: true,
-            gestures: vec![ParamGesture { id: "threshold".into(), value: -20.0, before: None, held: true, regrabbed: false }],
+            gestures: vec![ParamGesture { id: "threshold".into(), value: -20.0, before: None, held: true }],
         }));
         let player = soundcraft_playback::Player::new(Arc::new(app.engine.session().clone()));
         player.set_editor(kick, 1, Box::new(Editor(hand.clone())));

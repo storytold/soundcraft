@@ -578,10 +578,13 @@ impl SoundApp {
                 let cut = self.cut_glide(t, param, &lane, back, at);
                 (lane, cut)
             }
-            None => (
-                self.engine.session().track(t).and_then(|tr| tr.lane(&p)).cloned().unwrap_or_else(|| soundcraft_model::AutomationLane::new(p)),
-                false,
-            ),
+            None => {
+                self.write_pass.lanes_moved.insert(key.clone(), self.lanes_moved(t, param));
+                (
+                    self.engine.session().track(t).and_then(|tr| tr.lane(&p)).cloned().unwrap_or_else(|| soundcraft_model::AutomationLane::new(p)),
+                    false,
+                )
+            }
         };
         self.write_pass.began.insert(key.clone(), at);
         self.write_pass.writing.insert(key, lane);
@@ -600,7 +603,8 @@ impl SoundApp {
         let (t, param) = key;
         let last = self.write_pass.last.get(key).copied();
         let lane = soundcraft_model::parse_auto_param(param).and_then(|p| self.engine.session().track(*t)?.lane(&p));
-        let ours = lane.is_some_and(|l| l.points.iter().any(|p| Some(p.at) == last));
+        let ours = self.write_pass.lanes_moved.get(key) == Some(&self.lanes_moved(*t, param))
+            && lane.is_some_and(|l| l.points.iter().any(|p| Some(p.at) == last));
         if let Some(i) = self.write_pass.returning.iter().position(|r| r.0 == *key) {
             let (_, lane, back) = self.write_pass.returning.remove(i);
             if ours {
@@ -611,6 +615,11 @@ impl SoundApp {
         }
         self.write_pass.writing.remove(key);
         self.write_pass.levels.remove(key);
+    }
+
+    /// How often another plugin has brought its lanes to the slot of a plugin lane; 0 for others.
+    fn lanes_moved(&self, t: TrackId, param: &str) -> u64 {
+        super::param_touch::slot_of(param).map_or(0, |slot| self.engine.lanes_moved(t, slot))
     }
 
     /// The value a lane had at `at` before this pass wrote it.
@@ -710,6 +719,7 @@ impl SoundApp {
     fn end_round(&mut self, end: Samples, from: Samples) {
         use soundcraft_model::AutomationMode as M;
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
+        self.drop_replaced_params(end);
         self.cut_glides(end);
         let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();
         for (t, param) in keys {
@@ -745,6 +755,7 @@ impl SoundApp {
             self.end_round(round.end, from);
             from = i64::MIN;
         }
+        self.drop_replaced_params(at);
         self.cut_glides(at);
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
         let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();

@@ -722,13 +722,7 @@ impl PluginEditor for Vst3Editor {
         let gesture = |g: RawGesture| {
             let i = self.ids.iter().position(|&x| x == g.id)?;
             let before = g.before.and_then(|n| self.plain(i, n));
-            Some(ParamGesture {
-                id: self.info.params.get(i)?.id.to_string(),
-                value: self.plain(i, g.value)?,
-                before,
-                held: g.held,
-                regrabbed: g.regrabbed,
-            })
+            Some(ParamGesture { id: self.info.params.get(i)?.id.to_string(), value: self.plain(i, g.value)?, before, held: g.held })
         };
         taken.into_iter().filter_map(gesture).collect()
     }

@@ -1,6 +1,6 @@
 use super::bundle::Bundle;
 use super::events::{
-    Event, RawEvent, ReadCursor, Report, hand_over, in_events_get, in_events_size, istream_read, out_events_try_push, transport_event,
+    Event, HostSet, RawEvent, ReadCursor, Report, hand_over, in_events_get, in_events_size, istream_read, out_events_try_push, transport_event,
 };
 use super::gui::GuiLink;
 use super::host::HostState;
@@ -107,6 +107,8 @@ pub(crate) struct Instance {
     pub(super) raw: Vec<RawEvent>,
     /// Parameter values the plugin reported through output events in the current `process`.
     pub(super) out_params: Vec<Report>,
+    /// What the host set each parameter to, for the gestures among them.
+    pub(crate) host_set: Arc<HostSet>,
     pub(super) active: bool,
     pub(super) processing: bool,
     pub(super) max_frames: usize,
@@ -381,6 +383,7 @@ impl Instance {
             size: Some(in_events_size),
             get: Some(in_events_get),
         };
+        let waiting = self.out_params.len();
         let out_events = clap_output_events { ctx: (&mut self.out_params as *mut Vec<Report>).cast::<c_void>(), try_push: Some(out_events_try_push) };
         let transport = transport.map(transport_event);
         let p = clap_process {
@@ -399,6 +402,10 @@ impl Instance {
         // lists and their contexts and the transport live on this stack frame / in `self.raw`,
         // untouched until the call returns.
         let status = unsafe { process(self.plugin, &p) };
+        // Those that wait for room from an earlier block have theirs.
+        if let Some(new) = self.out_params.get_mut(waiting..) {
+            self.host_set.note_begins(new);
+        }
         if !self.out_params.is_empty()
             && let Ok(mut edits) = self.state.edits.try_lock()
         {

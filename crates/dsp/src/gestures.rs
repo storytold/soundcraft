@@ -4,7 +4,7 @@
 //! nobody turned (its own modulation, a preset it loaded, a value the host just gave it), and
 //! those must not end up in a lane.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// A parameter someone moved in the plugin's own editor (see [`crate::PluginEditor::gestures`]).
@@ -16,10 +16,9 @@ pub struct ParamGesture {
     pub value: f32,
     /// What the parameter was before the gesture, if the host knows.
     pub before: Option<f32>,
-    /// Still held. False when it was let go since the last call.
+    /// Still held. False when it was let go since the last call. One let go and grabbed again since
+    /// then is two gestures, in that order.
     pub held: bool,
-    /// It was let go and grabbed again since the last call.
-    pub regrabbed: bool,
 }
 
 /// A gesture in the plugin's own numbers (see [`GestureTracker::take`]).
@@ -29,7 +28,6 @@ pub struct RawGesture {
     pub value: f64,
     pub before: Option<f64>,
     pub held: bool,
-    pub regrabbed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -45,8 +43,6 @@ struct Open {
     pressed: bool,
     /// Grabbed since the last [`GestureTracker::take`].
     fresh: bool,
-    /// Let go and grabbed again since then.
-    regrabbed: bool,
 }
 
 /// Follows a plugin's begin, change and end calls for the plugin hosts, by the format's own
@@ -60,6 +56,8 @@ struct Open {
 #[derive(Debug, Default)]
 pub struct GestureTracker {
     open: Vec<Open>,
+    /// Let go and grabbed again since the last [`Self::take`]: at most one for each in `open`.
+    released: Vec<Open>,
     /// The last value known of each parameter given to [`Self::know`].
     known: HashMap<u32, f64>,
     /// How many more [`Self::take`] calls follow a [`Self::values_replaced`].
@@ -88,6 +86,7 @@ impl GestureTracker {
     /// and may never end it: what began on the way, or begins within [`Self::OPENING`], is not a hand.
     pub fn opened(&mut self) {
         self.open.clear();
+        self.released.clear();
         self.opening_until = Instant::now().checked_add(Self::OPENING);
     }
 
@@ -98,20 +97,20 @@ impl GestureTracker {
             return;
         }
         self.opening_until = None;
-        if let Some(g) = self.open.iter_mut().find(|g| g.id == id) {
-            g.regrabbed |= !g.held;
-            (g.held, g.hand, g.pressed) = (true, g.hand || pressed, pressed);
-        } else if self.open.len() < Self::MAX {
-            self.open.push(Open {
-                id,
-                before: self.known.get(&id).copied(),
-                value: None,
-                held: true,
-                hand: pressed,
-                pressed,
-                fresh: true,
-                regrabbed: false,
-            });
+        let grabbed = Open { id, before: self.known.get(&id).copied(), value: None, held: true, hand: pressed, pressed, fresh: true };
+        let room = self.open.len() < Self::MAX;
+        match self.open.iter_mut().find(|g| g.id == id) {
+            Some(g) if g.held => (g.hand, g.pressed) = (g.hand || pressed, pressed),
+            Some(g) => {
+                let last = std::mem::replace(g, grabbed);
+                // Clicked more than once between two calls: one gesture, up to the last release.
+                match self.released.iter_mut().find(|r| r.id == id) {
+                    Some(r) => (r.value, r.hand) = (last.value.or(r.value), r.hand || last.hand),
+                    None => self.released.push(last),
+                }
+            }
+            None if room => self.open.push(grabbed),
+            None => {}
         }
     }
 
@@ -149,41 +148,46 @@ impl GestureTracker {
     /// Forgets every gesture (the editor closed: nothing in it can be held any more).
     pub fn clear(&mut self) {
         self.open.clear();
+        self.released.clear();
         self.known.clear();
         self.replaced = 0;
         self.opening_until = None;
     }
 
     /// The gestures that moved a parameter. One let go is returned once; one still held is
-    /// returned by every call. `span` tells a parameter's range, from its lowest value to its
+    /// returned by every call, after the one of the same parameter let go before it. `span` tells a parameter's range, from its lowest value to its
     /// highest.
     pub fn take(&mut self, span: impl Fn(u32) -> f64) -> Vec<RawGesture> {
-        for g in &mut self.open {
+        let mut all = std::mem::take(&mut self.released);
+        all.append(&mut self.open);
+        for g in &mut all {
             let moved = |(value, before): (f64, f64)| (value - before).abs() > span(g.id) * Self::STILL;
             // One whose earlier value isn't known may well have moved.
             g.hand |= g.value.is_some_and(|value| g.before.is_none_or(|before| moved((value, before))));
         }
         if self.replaced > 0 {
             self.replaced -= 1;
-            let one = self.open.iter().filter(|g| g.fresh).count() == 1;
-            self.open.retain(|g| !g.fresh || (one && g.held && g.pressed));
+            let one = parameters(&all, |g| g.fresh) == 1;
+            all.retain(|g| !g.fresh || (one && g.held && g.pressed));
         }
         let instant = |g: &Open| g.fresh && !g.held && g.value.is_some();
-        if self.open.iter().filter(|g| instant(g)).count() > 1 {
-            self.open.retain(|g| !instant(g));
+        if parameters(&all, instant) > 1 {
+            all.retain(|g| !instant(g));
         }
-        let out = self
-            .open
-            .iter()
-            .filter(|g| g.hand)
-            .filter_map(|g| Some(RawGesture { id: g.id, value: g.value?, before: g.before, held: g.held, regrabbed: g.regrabbed }))
-            .collect();
-        self.open.retain(|g| g.held);
-        for g in &mut self.open {
-            (g.fresh, g.regrabbed) = (false, false);
+        let out =
+            all.iter().filter(|g| g.hand).filter_map(|g| Some(RawGesture { id: g.id, value: g.value?, before: g.before, held: g.held })).collect();
+        all.retain(|g| g.held);
+        for g in &mut all {
+            g.fresh = false;
         }
+        self.open = all;
         out
     }
+}
+
+/// How many different parameters the gestures that `which` picks are of.
+fn parameters(all: &[Open], which: impl Fn(&Open) -> bool) -> usize {
+    all.iter().filter(|g| which(g)).map(|g| g.id).collect::<HashSet<_>>().len()
 }
 
 #[cfg(test)]
@@ -191,7 +195,7 @@ mod tests {
     use super::{GestureTracker, RawGesture};
 
     fn raw(id: u32, value: f64, before: Option<f64>, held: bool) -> RawGesture {
-        RawGesture { id, value, before, held, regrabbed: false }
+        RawGesture { id, value, before, held }
     }
 
     #[test]
@@ -310,15 +314,28 @@ mod tests {
     }
 
     #[test]
-    fn a_control_let_go_and_grabbed_again_between_two_calls_says_so() {
+    fn a_control_let_go_and_grabbed_again_between_two_calls_is_two_gestures() {
         let mut t = GestureTracker::default();
+        t.know(1, 0.1);
         t.begin(1, true);
         t.change(1, 0.5);
         t.take(|_| 1.0);
+        // The hand's last move comes after that call, and the plugin moves it once it is let go.
+        t.change(1, 0.6);
+        t.end(1);
+        t.change(1, 0.9);
+        t.begin(1, true);
+        assert_eq!(t.take(|_| 1.0), vec![raw(1, 0.6, Some(0.1), false)], "grabbed again, not moved yet");
+        assert!(t.take(|_| 1.0).is_empty());
         t.end(1);
         t.begin(1, true);
-        t.change(1, 0.6);
-        assert_eq!(t.take(|_| 1.0), vec![RawGesture { regrabbed: true, ..raw(1, 0.6, None, true) }]);
-        assert_eq!(t.take(|_| 1.0), vec![raw(1, 0.6, None, true)], "once");
+        t.change(1, 0.7);
+        assert_eq!(t.take(|_| 1.0), vec![raw(1, 0.7, Some(0.9), true)]);
+        for value in [0.2, 0.3, 0.4] {
+            t.end(1);
+            t.begin(1, true);
+            t.change(1, value);
+        }
+        assert_eq!(t.take(|_| 1.0), vec![raw(1, 0.3, Some(0.9), false), raw(1, 0.4, Some(0.3), true)], "one control, however often clicked");
     }
 }

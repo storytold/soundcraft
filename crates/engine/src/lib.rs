@@ -300,6 +300,8 @@ pub struct Engine {
     state_gens: Arc<StateGenerations>,
     /// The generation the next intentional state change gets; never reused, even after Undo.
     next_state_gen: u64,
+    /// See [`Engine::lanes_moved`].
+    lanes_moved: HashMap<(TrackId, usize), u64>,
     pub history_limit: usize,
     pub clipboard: Clipboard,
     pub transport_requests: Vec<TransportRequest>,
@@ -487,6 +489,7 @@ impl Engine {
             redo: Vec::new(),
             state_gens: Arc::default(),
             next_state_gen: 1,
+            lanes_moved: HashMap::new(),
             history_limit: 200,
             clipboard: Clipboard::default(),
             transport_requests: Vec::new(),
@@ -789,6 +792,17 @@ impl Engine {
     /// The state generation of one plugin slot (0 when it was never replaced on purpose).
     pub fn state_generation(&self, track: TrackId, slot: usize) -> u64 {
         self.state_gens.get(&(track, slot)).copied().unwrap_or(0)
+    }
+
+    /// How many times a plugin moved or copied into an insert slot has brought its automation along
+    /// and replaced the slot's own. Never goes back, even after Undo.
+    pub fn lanes_moved(&self, track: TrackId, slot: usize) -> u64 {
+        self.lanes_moved.get(&(track, slot)).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn note_lanes_moved(&mut self, track: TrackId, slot: usize) {
+        let n = self.lanes_moved.entry((track, slot)).or_default();
+        *n = n.wrapping_add(1);
     }
 
     /// Marks the state now stored for a slot as given on purpose: its live instance must take it.

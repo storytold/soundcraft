@@ -200,6 +200,7 @@ impl Bundle {
             gui: Arc::new(GuiLink::default()),
             raw: Vec::with_capacity(EVENT_CAP),
             out_params: Vec::with_capacity(EVENT_CAP),
+            host_set: Arc::default(),
             active: false,
             processing: false,
             max_frames: 0,
