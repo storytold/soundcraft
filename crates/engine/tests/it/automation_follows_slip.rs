@@ -378,6 +378,91 @@ fn a_shuffle_paste_over_a_range_with_a_locked_clip_keeps_the_curve_under_it() {
     }
 }
 
+#[test]
+fn a_move_away_from_a_locked_clip_leaves_the_curve_under_it_alone() {
+    // A locked clip over [48k, 120k) and a clip over [96k, 144k) that overlaps its tail: the moved
+    // clip leaves only [120k, 144k) as a line, and the locked clip keeps what it hears.
+    for time in [true, false] {
+        let what = format!("{} lock", if time { "time" } else { "edit" });
+        let (mut e, t, ids) = setup_pair([0, 1]);
+        lock(&mut e, ids[0], time);
+        let under: Vec<(i64, f32)> = (PAIR[0].0..PAIR[0].1).step_by(4_000).chain([PAIR[0].1 - 1]).map(|at| (at, value(&e, t, at))).collect();
+        let kept: Vec<(i64, f32)> = points(&e, t).into_iter().filter(|(at, _)| (PAIR[0].0..PAIR[0].1).contains(at)).collect();
+        let edges = (value(&e, t, PAIR[0].1), value(&e, t, PAIR[1].1));
+        let heard = heard_by(&e, t, &ids[1..]);
+        let by = 480_000;
+        run(&mut e, "edit.move_clips", json!({"clips": [ids[1].0], "by": by}));
+        for (at, v) in &under {
+            assert!(close(value(&e, t, *at), *v), "{what}: under the locked clip, {at} reads {} instead of {v}", value(&e, t, *at));
+        }
+        for p in &kept {
+            assert!(points(&e, t).contains(p), "{what}: the point {p:?} under the locked clip went: {:?}", points(&e, t));
+        }
+        assert_flat(&e, t, (PAIR[0].1, PAIR[1].1), edges, &what);
+        assert!(same(&heard_by(&e, t, &ids[1..]), &heard), "{what}: the moved clip hears {:?}, it heard {heard:?}", heard_by(&e, t, &ids[1..]));
+    }
+}
+
+#[test]
+fn clearing_a_clip_by_id_leaves_the_curve_under_a_locked_clip_it_overlaps() {
+    for time in [true, false] {
+        let what = format!("{} lock", if time { "time" } else { "edit" });
+        let (mut e, t, ids) = setup_pair([0, 1]);
+        lock(&mut e, ids[0], time);
+        let under: Vec<(i64, f32)> = (PAIR[0].0..PAIR[0].1).step_by(4_000).chain([PAIR[0].1 - 1]).map(|at| (at, value(&e, t, at))).collect();
+        let edges = (value(&e, t, PAIR[0].1), value(&e, t, PAIR[1].1));
+        let out = e.execute("edit.clear", &json!({"clips": [ids[1].0], "tracks": [t.0], "start": 0})).unwrap();
+        assert_eq!(out["removed"], 1, "{what}");
+        for (at, v) in &under {
+            assert!(close(value(&e, t, *at), *v), "{what}: under the locked clip, {at} reads {} instead of {v}", value(&e, t, *at));
+        }
+        assert_flat(&e, t, (PAIR[0].1, PAIR[1].1), edges, &what);
+        // A locked clip that goes with the selection keeps nothing: its place becomes one line.
+        let (mut e, t, ids) = setup_pair([0, 1]);
+        lock(&mut e, ids[1], time);
+        let edges = (value(&e, t, PAIR[0].0), value(&e, t, PAIR[1].1));
+        run(&mut e, "edit.clear", json!({"clips": [ids[0].0, ids[1].0], "tracks": [t.0], "start": 0}));
+        assert_flat(&e, t, (PAIR[0].0, PAIR[1].1), edges, &format!("{what}, both removed"));
+    }
+}
+
+#[test]
+fn a_move_over_a_locked_clip_leaves_the_curve_under_it_alone() {
+    // A clip moved so that its tail lands on the start of a locked clip writes its curve only
+    // past the locked clip's end.
+    for time in [true, false] {
+        let what = format!("{} lock", if time { "time" } else { "edit" });
+        let (mut e, t, id) = setup(true);
+        let s = e.session_mut();
+        let other = s.new_clip_id();
+        s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.push(Clip::audio(other, "d", SourceId(8), 300_000, 200_000, 60_000));
+        for (at, v) in [(210_000, -5.0), (240_000, -15.0)] {
+            run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": at, "value": v}));
+        }
+        lock(&mut e, other, time);
+        let under: Vec<(i64, f32)> = (200_000..260_000).step_by(4_000).chain([259_999]).map(|at| (at, value(&e, t, at))).collect();
+        let kept: Vec<(i64, f32)> = points(&e, t).into_iter().filter(|(at, _)| (200_000..260_000).contains(at)).collect();
+        let edges = (value(&e, t, CLIP.0), value(&e, t, CLIP.1));
+        let heard: Vec<(i64, f32)> = (43_000..CLIP.1 - CLIP.0).step_by(1_000).map(|o| (o, value(&e, t, CLIP.0 + o))).collect();
+        let by = 170_000;
+        run(&mut e, "edit.move_clips", json!({"clips": [id.0], "by": by}));
+        assert!(e.session().find_clip(other).is_some_and(|(_, c)| (c.start, c.end()) == (200_000, 260_000)), "{what}: the locked clip stays whole");
+        for (at, v) in &under {
+            assert!(close(value(&e, t, *at), *v), "{what}: under the locked clip, {at} reads {} instead of {v}", value(&e, t, *at));
+        }
+        for p in &kept {
+            assert!(points(&e, t).contains(p), "{what}: the point {p:?} under the locked clip went: {:?}", points(&e, t));
+        }
+        for (o, h) in &heard {
+            let at = CLIP.0 + by + o;
+            assert!(close(value(&e, t, at), *h), "{what}: past the locked clip, {at} reads {} instead of {h}", value(&e, t, at));
+        }
+        assert_flat(&e, t, CLIP, edges, &what);
+        run(&mut e, "edit.undo", json!({}));
+        assert!(!points(&e, t).iter().any(|p| p.0 == 259_999), "{what}: one undo puts the curve back");
+    }
+}
+
 /// What each of `ids` hears at a few offsets from its start.
 fn heard_by(e: &Engine, t: TrackId, ids: &[ClipId]) -> Vec<Vec<f32>> {
     ids.iter()
@@ -413,4 +498,22 @@ fn snap_to_next_and_previous_carry_each_clip_its_own_curve() {
         let starts: Vec<i64> = ids.iter().map(|id| e.session().find_clip(*id).unwrap().1.start).collect();
         assert!(same(&heard_by(&e, t, &ids), &heard), "{cmd}: each clip hears {:?}, it heard {heard:?} (now at {starts:?})", heard_by(&e, t, &ids));
     }
+}
+
+#[test]
+fn quantize_to_grid_carries_each_clip_its_own_curve() {
+    // Two clips that overlap by 1,900 samples, each a little off the grid. Each snaps onto its line
+    // without touching the other, but the first one's old place covers part of the second's.
+    let (mut e, t, ids) = setup_pair([0, 1]);
+    for (id, start) in [(ids[0], 56_900), (ids[1], 103_000)] {
+        let c = e.session_mut().find_clip_mut(id).unwrap();
+        c.start = start;
+        c.length = 48_000;
+    }
+    let heard = heard_by(&e, t, &ids);
+    run(&mut e, "clip.quantize_to_grid", json!({"clips": [ids[0].0, ids[1].0]}));
+    let all: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.id.0, c.start, c.end())).collect();
+    let starts: Vec<i64> = ids.iter().map(|id| e.session().find_clip(*id).map(|c| c.1.start).unwrap_or(-1)).collect();
+    assert_eq!(starts, [54_000, 102_000], "both clips snap onto the grid: {all:?}");
+    assert!(same(&heard_by(&e, t, &ids), &heard), "each clip hears {:?}, it heard {heard:?}", heard_by(&e, t, &ids));
 }

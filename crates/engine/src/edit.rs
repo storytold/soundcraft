@@ -274,7 +274,7 @@ pub fn remove_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
         if !shuffle {
             let spans: Vec<(Samples, Samples)> =
                 s.track(track).map(|t| t.clips().iter().filter(|c| ids.contains(&c.id)).map(|c| (c.start, c.end())).collect()).unwrap_or_default();
-            flatten_spans(s, track, spans);
+            flatten_spans(s, track, spans, &ids);
         }
         if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
             let before = pl.clips.len();
@@ -524,9 +524,17 @@ pub fn flatten_automation(s: &mut Session, track: TrackId, start: Samples, end: 
 /// The parts of `[start, end)` on `track` that no time- or edit-locked clip covers, in order.
 /// [`clear_range`] leaves those clips whole where they are, so their automation stays with them.
 pub fn unlocked_spans(s: &Session, track: TrackId, start: Samples, end: Samples) -> Vec<(Samples, Samples)> {
+    spans_clear_of_locks(s, track, start, end, &HashSet::new())
+}
+
+/// [`unlocked_spans`] for an edit that also removes the clips `gone`: a locked clip among them
+/// does not stay, so it does not keep its automation.
+fn spans_clear_of_locks(s: &Session, track: TrackId, start: Samples, end: Samples, gone: &HashSet<ClipId>) -> Vec<(Samples, Samples)> {
     let mut locks: Vec<(Samples, Samples)> = s
         .track(track)
-        .map(|t| t.clips().iter().filter(|c| locked(c) && c.start < end && c.end() > start).map(|c| (c.start, c.end())).collect())
+        .map(|t| {
+            t.clips().iter().filter(|c| locked(c) && !gone.contains(&c.id) && c.start < end && c.end() > start).map(|c| (c.start, c.end())).collect()
+        })
         .unwrap_or_default();
     locks.sort_unstable();
     let mut out = Vec::new();
@@ -554,7 +562,9 @@ pub fn flatten_unlocked(s: &mut Session, track: TrackId, start: Samples, end: Sa
 /// [`flatten_automation`] over the spans that clips leave on `track`. Overlapping spans, as a
 /// crossfaded pair leaves, merge first and become one straight line over the place they cover, so
 /// every edge value comes from the curve before the edit and the result does not depend on order.
-fn flatten_spans(s: &mut Session, track: TrackId, mut spans: Vec<(Samples, Samples)>) {
+/// A time- or edit-locked clip that stays (one not in `gone`) keeps the automation under it, as in
+/// [`flatten_unlocked`]: only the parts of a span that no such clip covers become a line.
+fn flatten_spans(s: &mut Session, track: TrackId, mut spans: Vec<(Samples, Samples)>, gone: &HashSet<ClipId>) {
     spans.sort_unstable();
     let mut merged: Vec<(Samples, Samples)> = Vec::with_capacity(spans.len());
     for (start, end) in spans {
@@ -564,7 +574,27 @@ fn flatten_spans(s: &mut Session, track: TrackId, mut spans: Vec<(Samples, Sampl
         }
     }
     for (start, end) in merged {
-        flatten_automation(s, track, start, end);
+        for (from, to) in spans_clear_of_locks(s, track, start, end, gone) {
+            flatten_automation(s, track, from, to);
+        }
+    }
+}
+
+/// [`write_curve`] over the parts of `[at, at + len)` on `track` that no time- or edit-locked clip
+/// covers: a clip a move lands over stays whole, so it keeps the automation it had. Each part gets
+/// the curve's values over it.
+fn write_curve_unlocked(s: &mut Session, track: TrackId, param: &AutoParam, at: Samples, len: Samples, curve: &[AutomationPoint]) {
+    let end = at.saturating_add(len);
+    let parts = unlocked_spans(s, track, at, end);
+    let Some(tr) = s.track_mut(track) else { return };
+    if parts.as_slice() == [(at, end)] {
+        write_curve(tr, param, at, len, curve);
+        return;
+    }
+    let mut whole = AutomationLane::new(param.clone());
+    whole.points = curve.to_vec();
+    for (from, to) in parts {
+        write_curve(tr, param, from, to - from, &curve_over(&whole, from - at, to - at));
     }
 }
 
@@ -980,12 +1010,11 @@ pub fn move_clips_in_turn(s: &mut Session, order: &[ClipId], mut delta: impl FnM
     left.sort_unstable_by_key(|t| t.0);
     left.dedup();
     for t in left {
-        flatten_spans(s, t, moved_curves.iter().filter(|(b, _)| b.1 == t).map(|(b, _)| (b.2, b.3)).collect());
+        flatten_spans(s, t, moved_curves.iter().filter(|(b, _)| b.1 == t).map(|(b, _)| (b.2, b.3)).collect(), &HashSet::new());
     }
     for ((_, t, start, end, lanes), by) in moved_curves {
-        let Some(tr) = s.track_mut(*t) else { continue };
         for (param, curve) in lanes {
-            write_curve(tr, param, start.saturating_add(by), end.saturating_sub(*start), curve);
+            write_curve_unlocked(s, *t, param, start.saturating_add(by), end.saturating_sub(*start), curve);
         }
     }
     moved
@@ -1030,12 +1059,11 @@ fn move_clips_with(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tra
     let mut left: Vec<TrackId> = curves.iter().map(|(t, ..)| *t).collect();
     left.dedup();
     for t in left {
-        flatten_spans(s, t, curves.iter().filter(|(c, ..)| *c == t).map(|(_, start, end, _)| (*start, *end)).collect());
+        flatten_spans(s, t, curves.iter().filter(|(c, ..)| *c == t).map(|(_, start, end, _)| (*start, *end)).collect(), &HashSet::new());
     }
     for (t, start, end, lanes) in &curves {
-        let Some(tr) = s.track_mut(lands(dest, *t)) else { continue };
         for (param, curve) in lanes {
-            write_curve(tr, param, start.saturating_add(delta), end.saturating_sub(*start), curve);
+            write_curve_unlocked(s, lands(dest, *t), param, start.saturating_add(delta), end.saturating_sub(*start), curve);
         }
     }
     n
