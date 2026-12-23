@@ -387,7 +387,7 @@ fn a_take_recorded_into_a_media_folder_plays_from_there() {
         let (mut e, track) = recording_into(&dir, &media);
         let (plan, files) = recorded(&e, &dir, rate, &[&ramp(0, 1000), &ramp(1000, 1000), &ramp(2000, 300)]);
         assert_eq!(run(&mut e, "media.refresh", json!({}))["files"], json!([]), "a take isn't listed before it is whole");
-        assert_eq!(io::place_recording(&mut e, &plan, files).len(), 3);
+        assert_eq!(io::place_recording(&mut e, &plan, files).clips.len(), 3);
         let sources = e.session().sources.clone();
         for (n, src) in sources.iter().enumerate() {
             assert_eq!(location(src).unwrap().parent(), Some(media.as_path()));
@@ -425,7 +425,7 @@ fn a_take_its_media_folder_refuses_is_kept_with_the_session() {
     let mut bytes = fs::read(&files[0].1).unwrap();
     bytes.push(0);
     fs::write(&files[0].1, &bytes).unwrap();
-    assert_eq!(io::place_recording(&mut e, &plan, files.clone()).len(), 1);
+    assert_eq!(io::place_recording(&mut e, &plan, files.clone()).clips.len(), 1);
     assert_eq!(fs::read(&files[0].1).unwrap(), bytes);
     let expected = render(&e);
     let session = dir.join("mix.scraft");
@@ -595,6 +595,44 @@ fn a_search_that_ends_after_the_session_changed_touches_only_what_is_still_missi
 }
 
 #[test]
+fn recovered_media_remains_online_after_rolling_back_a_merged_zoom_cancel() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    let original = media.join("take.wav");
+    fs::write(&original, wave(Some([7; 16]), 0.25)).unwrap();
+    let session = dir.join("mix.scraft");
+    let mut e = engine(&dir, &[&media]);
+    link(&mut e, &original);
+    run(&mut e, "session.save", json!({"path": session}));
+    let hidden = dir.join("hidden.wav");
+    fs::rename(&original, &hidden).unwrap();
+    run(&mut e, "session.open", json!({"path": session}));
+    assert!(!online(&e));
+
+    let track = e.session().tracks[0].id;
+    let original_height = e.session().track(track).unwrap().height;
+    run(&mut e, "mix.pan", json!({"track": track.0, "pan": 0.5}));
+    run(&mut e, "edit.select", json!({"tracks": [track.0], "start": 0, "end": 3000}));
+    run(&mut e, "view.zoom_toggle", json!({"height_px": 400.0}));
+    e.execute_merged("mix.volume", &json!({"track": track.0, "db": -2.0}), "fader").unwrap();
+    e.execute_merged("view.zoom_toggle_cancel", &json!({}), "fader").unwrap();
+    assert_ne!(e.session().track(track).unwrap().height, original_height);
+
+    let recovered = media.join("recovered.wav");
+    fs::rename(&hidden, &recovered).unwrap();
+    let found = Refresh::new(&e).unwrap().run(|| false).unwrap();
+    assert_eq!(found.apply(&mut e).len(), 1);
+    assert!(online(&e));
+
+    assert!(e.cancel_merge("fader"));
+    assert_eq!(e.session().track(track).unwrap().height, original_height);
+    assert!(online(&e), "rolling back the gesture must keep the recording online");
+    assert_eq!(location(&e.session().sources[0]), Ok(recovered.as_path()));
+    assert!(e.undo());
+    assert!(online(&e), "the earlier Undo snapshot must keep the recording online too");
+}
+
+#[test]
 fn media_folders_are_checked_before_they_are_used() {
     let (_tmp, dir) = scratch();
     let mut e = Engine::default();
@@ -690,7 +728,7 @@ fn a_media_folder_path_a_session_cant_keep_is_not_linked() {
     let (mut e, _) = recording_into(&dir, &media);
     let audio = ramp(0, 1000);
     let (plan, files) = recorded(&e, &dir, 48_000, &[&audio]);
-    assert_eq!(io::place_recording(&mut e, &plan, files).len(), 1);
+    assert_eq!(io::place_recording(&mut e, &plan, files).clips.len(), 1);
     let src = &e.session().sources[0];
     assert!(src.unsaved && !src.reference.external, "{src:?}");
     assert_eq!(e.session().pool.get(src.id).unwrap().buffer.channels[0], audio);

@@ -1166,6 +1166,28 @@ fn menu_invoke_refuses_the_object_view_leaf_given_its_id() {
     assert_eq!(v["ok"], true, "a supported leaf still runs: {v}");
 }
 
+/// `ui.menu.invoke` refuses the Solo Mode leaves for AFL, PFL and Momentary, which the engine
+/// refuses too, instead of answering that it invoked them; SIP, Latch and X-OR still run.
+#[test]
+fn menu_invoke_refuses_the_unavailable_solo_modes() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp, leaf: &str| {
+        let params = json!({"id": "options.solo_mode", "path": format!("Options > Solo Mode > {leaf}")});
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params);
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    for leaf in ["AFL (After Fader Listen)", "PFL (Pre Fader Listen)", "Momentary"] {
+        let v = invoke(&mut app, leaf);
+        assert_eq!(v["ok"], false, "{leaf}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{leaf}: {v}");
+    }
+    for leaf in ["X-OR (Cancels Previous Solo)", "Latch", "SIP (Solo In Place)"] {
+        let v = invoke(&mut app, leaf);
+        assert_eq!(v["ok"], true, "{leaf}: {v}");
+    }
+}
+
 /// A request on the person's own channel may write anywhere on this computer, but a path on
 /// another computer is refused from its text before anything opens it: an export command's and a
 /// screenshot's alike. `127.0.0.1` is this computer, so the test reaches no other host.
