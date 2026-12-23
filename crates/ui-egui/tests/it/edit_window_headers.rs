@@ -784,12 +784,36 @@ fn a_track_on_a_surround_output_keeps_a_text_only_pan() {
     assert_eq!(undo_steps(&h), before);
 }
 
-/// The Instruments column has the MIDI input of an instrument track, the one its Input selector in the I/O column has (#1921).
+/// The Instruments column has a slot on the tracks whose strip has one in the Mix window: a MIDI track picks an
+/// instrument of its own there too, and one held by an insert shows as that insert.
 #[test]
-fn an_instrument_tracks_midi_input_is_picked_in_the_instruments_column() {
+fn the_instruments_column_has_a_slot_on_every_track_that_can_have_an_instrument() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    for (name, kind) in [("Keys", "instrument"), ("Seq", "midi"), ("Bass", "midi"), ("Vox", "audio")] {
+        app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
+    }
+    let bass = app.engine.session().track_by_name("Bass").unwrap().id;
+    let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+    // `mix.insert` refuses an instrument now; a session saved before it did can still hold one.
+    app.engine.session_mut().track_mut(bass).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+    let (h, ..) = header_harness(app, "Keys", "medium", "view.edit_instruments");
+    let slots = ["Instrument for Keys", "Instrument for Seq", "Instrument for Bass", "Insert A for Bass", "Instrument for Vox", "Insert A for Vox"];
+    let shown: Vec<_> = slots.into_iter().filter(|slot| h.query_by_label(slot).is_some()).collect();
+    assert_eq!(shown, ["Instrument for Keys", "Instrument for Seq", "Insert A for Bass"]);
+}
+
+/// The Instruments column has the MIDI input of an instrument or MIDI track, the one its Input selector in the I/O column has (#1921).
+#[test]
+fn a_tracks_midi_input_is_picked_in_the_instruments_column() {
+    for kind in ["instrument", "midi"] {
+        picks_the_midi_input(kind);
+    }
+}
+
+fn picks_the_midi_input(kind: &str) {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Pad".into()]));
-    for (name, kind) in [("Keys", "instrument"), ("Vox", "audio")] {
+    for (name, kind) in [("Keys", kind), ("Vox", "audio")] {
         app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
     }
     app.run("view.edit_io", json!({})).unwrap();
@@ -805,6 +829,6 @@ fn an_instrument_tracks_midi_input_is_picked_in_the_instruments_column() {
         click(&mut h, at);
     }
     for name in ["MIDI input for Keys", "Input for Keys"] {
-        assert_eq!(shown(&h, name).as_deref(), Some("Pad ch 10"), "{name}");
+        assert_eq!(shown(&h, name).as_deref(), Some("Pad ch 10"), "{kind}: {name}");
     }
 }

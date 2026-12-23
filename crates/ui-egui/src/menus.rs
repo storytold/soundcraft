@@ -424,22 +424,34 @@ fn scrolling<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::ScrollArea::vertical().max_height(max_h).show(ui, add).inner
 }
 
-/// Track › Instrument: the instrument picker for the selected instrument track (#374).
+/// Track › Instrument: the instrument picker for the selected instrument track (#374), or MIDI track. A MIDI track
+/// with no instrument of its own whose instrument sits in an insert gets only that instrument's name, greyed out, as
+/// in the native menu bar: it is changed in the insert, as its instrument row does, and nothing here would add a
+/// second instrument beside it.
 fn instrument_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
     match instrument_track(app.engine.session()) {
         Some(id) => {
-            ui.menu_button(crate::localization::text("Instrument"), |ui| crate::mix_window::instrument_menu(app, ui, id));
+            let held = app.engine.session().track(id).and_then(crate::mix_window::midi_instrument_insert_name);
+            ui.menu_button(crate::localization::text("Instrument"), |ui| match held {
+                Some(name) => {
+                    ui.add_enabled(false, egui::Button::new(name));
+                }
+                None => crate::mix_window::instrument_menu(app, ui, id),
+            });
         }
         None => {
             ui.add_enabled(false, egui::Button::new(crate::localization::text("Instrument")))
-                .on_disabled_hover_text(crate::localization::text("Select an instrument track"));
+                .on_disabled_hover_text(crate::localization::text("Select an instrument or MIDI track"));
         }
     }
 }
 
-/// The first selected instrument track, in track order.
+/// The first selected instrument track, in track order, or else the first selected MIDI track, which can have an
+/// instrument of its own too.
 fn instrument_track(s: &soundcraft_model::Session) -> Option<soundcraft_model::TrackId> {
-    s.tracks.iter().find(|t| t.kind == soundcraft_model::TrackKind::Instrument && s.edit.selected_tracks.contains(&t.id)).map(|t| t.id)
+    use soundcraft_model::TrackKind;
+    let first = |kind| s.tracks.iter().find(|t| t.kind == kind && s.edit.selected_tracks.contains(&t.id)).map(|t| t.id);
+    first(TrackKind::Instrument).or_else(|| first(TrackKind::Midi))
 }
 
 fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str, &str)]) {
@@ -1506,6 +1518,19 @@ mod tests {
         assert_eq!(instrument_track(e.session()), None, "an audio track has no instrument");
         e.execute("edit.select", &json!({"tracks": [audio, inst]})).unwrap();
         assert_eq!(instrument_track(e.session()).map(|t| t.0), Some(inst));
+    }
+
+    /// A MIDI track has an instrument of its own to pick, as in the Mix window. Selected together with an instrument
+    /// track it plays, the menu stays with that one, wherever the two are.
+    #[test]
+    fn track_instrument_menu_targets_a_midi_track_when_no_instrument_track_is_selected() {
+        let mut e = soundcraft_engine::Engine::default();
+        let [above, inst, below] =
+            ["midi", "instrument", "midi"].map(|kind| e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+        for (selected, target) in [(vec![above], above), (vec![below], below), (vec![above, below], above), (vec![above, inst, below], inst)] {
+            e.execute("edit.select", &json!({"tracks": selected})).unwrap();
+            assert_eq!(instrument_track(e.session()).map(|t| t.0), Some(target), "selected: {selected:?}");
+        }
     }
 
     #[test]
