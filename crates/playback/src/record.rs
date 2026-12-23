@@ -327,16 +327,13 @@ impl Recorder {
             Err(e) => return Err(e.to_string()),
         };
         // On JACK the stream opened on the system ports: wire it to the chosen interface. A
-        // stream that is not on it would record another input: no input, rather than that.
+        // stream that is not on it would record another input, and one on nothing silence: no
+        // input, rather than that.
         // Before it starts (its ports are there once it is built), so the monitor never hears
         // the system ports first.
         crate::host::wire_stream(crate::host::Direction::Input, &host, input.as_deref())?;
         // Named only now: an interface that was plugged in meanwhile is wired too.
-        let default_ports = crate::host::default_ports(crate::host::Direction::Input, &host);
-        if input.is_none() && default_ports == Some(0) {
-            return Err(format!("{host_name} has no default input, so this would record silence. Choose an input in Setup › Playback Engine"));
-        }
-        let name = crate::host::stream_name(name, input.as_deref(), default_ports);
+        let name = crate::host::stream_name(name, input.as_deref(), None);
         stream.play().map_err(|e| e.to_string())?;
         log::info!("audio input: {name} ({host_name}) @ {} Hz, {channels} ch, {format}", config.sample_rate);
         let seen = (0, Instant::now());

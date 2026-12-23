@@ -112,11 +112,15 @@ pub(super) fn port_count(direction: Direction, id: &str) -> Option<usize> {
 /// library answers it with the ports of the desktop's default device, though a list of all ports
 /// has none of that name.
 pub(super) fn default_ports(direction: Direction) -> usize {
+    client().map_or(0, |client| default_port_names(&client, direction).len())
+}
+
+fn default_port_names(client: &Client, direction: Direction) -> Vec<String> {
     let pattern = match direction {
         Direction::Input => "system:capture_.*",
         Direction::Output => "system:playback_.*",
     };
-    client().map_or(0, |client| client.ports(Some(pattern), None, PortFlags::empty()).len())
+    client.ports(Some(pattern), None, PortFlags::empty())
 }
 
 /// The channel a stream port carries: cpal names them `in_0`, `in_1`, … / `out_0`, `out_1`, ….
@@ -270,6 +274,42 @@ fn rewire(bay: &mut impl Patchbay, possible: &[Wire], wanted: &[Wire]) -> Result
     Ok(())
 }
 
+/// Make sure this process's new input stream, opened on Default, is connected. cpal connects it while
+/// it builds the stream, but asks for the ports only once and does not say when it was told of
+/// none: the stream would record silence. Finding none was seen once on PipeWire with the ports
+/// there, so it is only believed when it stays.
+pub(super) fn connect_default_input() -> Result<(), String> {
+    let mut left = 5;
+    loop {
+        let done = client().and_then(|mut client| {
+            let mine = own_ports(Direction::Input, std::process::id(), &client.ports(None, Some("audio"), PortFlags::IS_INPUT))?;
+            let system = default_port_names(&client, Direction::Input);
+            connect_in_order(&mut client, mine, &system)
+        });
+        left -= 1;
+        if done.is_ok() || left == 0 {
+            return done;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Connect the input stream's ports (`mine`) to the `system` ones in cpal's order, first to first.
+/// The ones that are connected already stay as they are; a surplus on either side is left alone.
+fn connect_in_order(bay: &mut impl Patchbay, mut mine: Vec<String>, system: &[String]) -> Result<(), String> {
+    if system.is_empty() {
+        return Err("there is no default input, so this would record silence. Choose an input in Setup › Playback Engine".into());
+    }
+    if mine.is_empty() {
+        return Err("the stream's JACK ports were not found".into());
+    }
+    mine.sort_by_key(|port| channel_index(port));
+    for (from, to) in system.iter().zip(&mine) {
+        bay.connect(from, to).map_err(|e| format!("connecting {from} to {to}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Connect `removed` again; returns the ones that could not be.
 fn put_back(bay: &mut impl Patchbay, removed: Vec<&Wire>) -> Vec<Wire> {
     removed.into_iter().filter(|r| bay.connect(&r.0, &r.1).is_err()).cloned().collect()
@@ -328,6 +368,21 @@ mod tests {
         assert_eq!(tidy_group("system"), "system");
         assert_eq!(group_of("Built-in Audio: Analog Stereo:capture_FL"), "Built-in Audio: Analog Stereo");
         assert_eq!(group_of("odd"), "odd");
+    }
+
+    /// cpal was told of no system ports, or of the first only: the input would record silence.
+    #[test]
+    fn a_default_input_gets_the_connections_cpal_missed() {
+        let (mine, system) = (names(&["c:in_1", "c:in_0", "c:in_2"]), names(&["system:capture_1", "system:capture_2"]));
+        let all = [("system:capture_1", "c:in_0"), ("system:capture_2", "c:in_1")];
+        for before in [&all[..0], &all[..1], &all[..]] {
+            let mut graph = Graph::new(before, &[]);
+            assert_eq!(connect_in_order(&mut graph, mine.clone(), &system), Ok(()));
+            assert_eq!(graph.sorted(), wires(&all));
+        }
+        // Nothing to connect, or a port that went away: no input, rather than silence.
+        assert!(connect_in_order(&mut Graph::new(&[], &[]), mine.clone(), &[]).is_err());
+        assert!(connect_in_order(&mut Graph::new(&[], &["system:capture_2"]), mine, &system).is_err());
     }
 
     /// What PipeWire's JACK library lists on a laptop with a USB interface.

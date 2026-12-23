@@ -427,15 +427,19 @@ pub(crate) fn group_ports(direction: Direction, host: &cpal::Host, device: Optio
 }
 
 /// After a stream of `direction` opened on `host`: on JACK, wire it to the interface `device`
-/// names (see `jack_ports`). Elsewhere, and with no interface chosen, the stream is already
-/// where it belongs. An error means the stream is not on the chosen interface: recording from
-/// it would capture another input, so the caller gives the stream up.
+/// names (see `jack_ports`), and make sure that a Default input is connected. Elsewhere the
+/// stream is already where it belongs, and a Default output may play to nothing. An error means
+/// the stream is not on the chosen interface: recording from it would capture another input, or
+/// silence, so the caller gives the stream up.
 pub(crate) fn wire_stream(direction: Direction, host: &cpal::Host, device: Option<&str>) -> Result<(), String> {
     #[cfg(all(feature = "jack", not(target_arch = "wasm32")))]
-    if host.id() == cpal::HostId::Jack
-        && let Some(id) = device
-    {
-        return jack_ports::patch(direction, id).map_err(|e| format!("JACK: {e}"));
+    if host.id() == cpal::HostId::Jack {
+        return match (device, direction) {
+            (Some(id), _) => jack_ports::patch(direction, id),
+            (None, Direction::Input) => jack_ports::connect_default_input(),
+            (None, Direction::Output) => Ok(()),
+        }
+        .map_err(|e| format!("JACK: {e}"));
     }
     let _ = (direction, host, device);
     Ok(())
