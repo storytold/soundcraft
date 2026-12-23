@@ -570,3 +570,41 @@ fn space_plays_and_stops_while_a_command_that_has_it_is_left() {
         }
     }
 }
+
+#[test]
+fn tooltips_name_the_keys_a_command_has_now() {
+    let has = |h: &Harness<'_, SoundApp>, name: &str| h.query_by_label(name).is_some();
+    let mut h = harness(demo());
+    h.ctx.set_os(OperatingSystem::Mac);
+    h.run_steps(3);
+    for name in [
+        "New Tracks… (Cmd+Shift+N)",
+        "New Group… (Cmd+G)",
+        "Zoom in (Cmd+])",
+        "Zoom Toggle (E)",
+        "Loop Playback (Cmd+Shift+L)",
+        "Return to Zero (Home)",
+    ] {
+        assert!(has(&h, name), "{name}");
+    }
+
+    // Given other keys, New Tracks takes them from New Group, which is left without any.
+    for (command, shortcut) in [
+        ("track.new", json!("Cmd+G")),
+        ("view.zoom_in", json!("Cmd+Alt+K")),
+        ("view.zoom_toggle", json!("Cmd+Alt+J")),
+        ("options.loop_playback", json!(null)),
+        ("transport.rtz", json!("Shift+Home")),
+    ] {
+        h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": shortcut})).unwrap();
+    }
+    h.run_steps(3);
+    for name in
+        ["New Tracks… (Cmd+G)", "New Group…", "Zoom in (Cmd+Alt+K)", "Zoom Toggle (Cmd+Alt+J)", "Loop Playback", "Return to Zero (Shift+Home)"]
+    {
+        assert!(has(&h, name), "{name}");
+    }
+    h.ctx.set_os(OperatingSystem::Windows);
+    h.run_steps(3);
+    assert!(has(&h, "New Tracks… (Ctrl+G)"), "with the keys as this system calls them");
+}

@@ -1,5 +1,6 @@
 //! The Edit window toolbar.
 
+use crate::keymap::tip;
 use crate::theme::{Tokens, bold, mono, regular};
 use crate::widgets::{icon_button, key, key_fill};
 use crate::{SoundApp, icons};
@@ -138,21 +139,22 @@ fn mode_click(app: &mut SoundApp, m: EditMode, mods: egui::Modifiers) {
 }
 
 fn zoom_group(app: &mut SoundApp, ui: &mut Ui) {
+    let mac = ui.ctx().os().is_mac();
     group(ui, 128.0, 52.0, |ui, _| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(2.0, 3.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if icon_button(ui, vec2(28.0, 22.0), "minus", false, "Zoom out (Cmd+[)").clicked() {
+                if icon_button(ui, vec2(28.0, 22.0), "minus", false, &tip("Zoom out (Cmd+[)", "view.zoom_out", mac)).clicked() {
                     let _ = app.run("view.zoom_out", json!({}));
                 }
-                if icon_button(ui, vec2(30.0, 22.0), "wave", false, "Waveform zoom in (Cmd+Alt+])").clicked() {
+                if icon_button(ui, vec2(30.0, 22.0), "wave", false, &tip("Waveform zoom in (Cmd+Alt+])", "view.waveform_zoom", mac)).clicked() {
                     let _ = app.run("view.waveform_zoom", json!({"factor": 2.0}));
                 }
-                if icon_button(ui, vec2(28.0, 22.0), "plus", false, "Zoom in (Cmd+])").clicked() {
+                if icon_button(ui, vec2(28.0, 22.0), "plus", false, &tip("Zoom in (Cmd+])", "view.zoom_in", mac)).clicked() {
                     let _ = app.run("view.zoom_in", json!({}));
                 }
-                if icon_button(ui, vec2(28.0, 22.0), "zoom", false, "Fill window with session (Alt+A)").clicked() {
+                if icon_button(ui, vec2(28.0, 22.0), "zoom", false, &tip("Fill window with session (Alt+A)", "view.zoom_fit", mac)).clicked() {
                     let w = ui.ctx().content_rect().width() - 420.0;
                     let _ = app.run("view.zoom_fit", json!({"width_px": w}));
                 }
@@ -189,7 +191,9 @@ fn tools(app: &mut SoundApp, ui: &mut Ui) {
             ui.spacing_mut().item_spacing = vec2(2.0, 3.0);
             let row = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if icon_button(ui, vec2(36.0, 26.0), "zoom_toggle", app.engine.session().edit.zoom_toggle.is_some(), "Zoom Toggle (E)").clicked() {
+                let toggled = app.engine.session().edit.zoom_toggle.is_some();
+                let name = tip("Zoom Toggle (E)", "view.zoom_toggle", ui.ctx().os().is_mac());
+                if icon_button(ui, vec2(36.0, 26.0), "zoom_toggle", toggled, &name).clicked() {
                     crate::edit_window::zoom_toggle(app);
                 }
                 for (tool, icon) in [
@@ -675,7 +679,7 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2) {
     }
     let mac = ui.ctx().os().is_mac();
     let resp = resp.on_hover_ui(|ui| {
-        ui.label(crate::localization::text("Play (Space)"));
+        ui.label(&*tip("Play (Space)", "transport.play", mac));
         ui.label(crate::localization::text("Shift-click for Half-Speed Playback when stopped"));
         if mac {
             ui.label(crate::localization::text("Control-click to toggle Loop Playback when stopped"));
@@ -725,19 +729,20 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
     let playing = app.is_playing();
     let recording = app.engine.transport.recording;
     let looped = app.engine.session().edit.loop_playback;
+    let mac = ui.ctx().os().is_mac();
     // 4 buttons of 38 + 3 gaps of 3 + the group's 2 x 5 padding (ponytail: hand-counted, as in `tools`).
     group(ui, 4.0 * 38.0 + 3.0 * 3.0 + 10.0, 64.0, |ui, g| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                if icon_button(ui, vec2(38.0, 28.0), "loop", looped, "Loop Playback (Cmd+Shift+L)").clicked() {
+                if icon_button(ui, vec2(38.0, 28.0), "loop", looped, &tip("Loop Playback (Cmd+Shift+L)", "options.loop_playback", mac)).clicked() {
                     let _ = app.run("options.loop_playback", json!({}));
                 }
                 let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
                 key(ui.painter(), r, &resp, key_fill(&resp));
                 icons::draw(ui.painter(), r.shrink(5.0), "stop", if playing { t.text } else { t.accent });
-                if resp.on_hover_text(crate::localization::text("Stop (Space)")).clicked() {
+                if resp.on_hover_text(&*tip("Stop (Space)", "transport.stop", mac)).clicked() {
                     let _ = app.run("transport.stop", json!({}));
                 }
                 play_button(app, ui, vec2(38.0, 28.0));
@@ -745,7 +750,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                 key(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
                 icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
                 // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-                let resp = resp.on_hover_text(crate::localization::text("Record (F12 or Cmd+Space)"));
+                let resp = resp.on_hover_text(&*tip("Record (F12 or Cmd+Space)", "transport.record", mac));
                 if let Some(why) = app.record_hint() {
                     // Below the whole group, so the hint covers none of its buttons.
                     let below = Rect::from_min_max(r.min, pos2(r.max.x, g.max.y));
@@ -757,13 +762,13 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
             });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                for (icon, cmd, tip) in [
+                for (icon, cmd, name) in [
                     ("rtz", "transport.rtz", "Return to Zero (Home)"),
                     ("rewind", "transport.rewind", "Rewind"),
                     ("ffwd", "transport.fast_forward", "Fast Forward"),
                     ("end", "transport.go_to_end", "Go to End (End)"),
                 ] {
-                    if icon_button(ui, vec2(38.0, 22.0), icon, false, tip).clicked() {
+                    if icon_button(ui, vec2(38.0, 22.0), icon, false, &tip(name, cmd, mac)).clicked() {
                         let _ = app.run(cmd, json!({}));
                     }
                 }

@@ -247,6 +247,23 @@ pub fn shortcut_of(id: &str) -> Option<String> {
     current().shortcut_of(id)
 }
 
+/// The tooltip of a button that runs `id`, in the interface language. `text` ends with the command's default keys in
+/// brackets; once it has others those are named, and with none left the brackets go.
+pub fn tip(text: &'static str, id: &str, mac: bool) -> std::borrow::Cow<'static, str> {
+    let text = crate::localization::text(text);
+    if shortcut_of(id).as_deref() == default_of(id) {
+        return text.into();
+    }
+    let name = text.rfind(['(', '（']).and_then(|at| text.get(..at)).unwrap_or(text).trim_end();
+    let keys = shown(id, mac);
+    if keys.is_empty() { name.into() } else { format!("{name} ({keys})").into() }
+}
+
+/// The shortcut `id` has now as it is shown, empty when it has none that this system can press.
+pub fn shown(id: &str, mac: bool) -> String {
+    shortcut_of(id).map(|s| crate::shortcuts::display_shortcut(&s, mac)).unwrap_or_default()
+}
+
 /// The command a changed chord runs for a key press that `matches` tells from a chord's keys.
 pub fn rebound_command(matches: impl Fn(Modifiers, Key) -> bool) -> Option<&'static str> {
     current().rebound_command(matches)
