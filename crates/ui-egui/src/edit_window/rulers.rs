@@ -167,7 +167,10 @@ fn locate_or_select(app: &mut SoundApp, ui: &Ui, s: &Session, tl: Rect, resp: &e
         if drag.slid {
             let (from, to) = (snap(s, drag.from), snap(s, at));
             let range = Range::new(from.min(to), from.max(to));
-            if range != timeline_selection(s) {
+            // While linked, the stored timeline range can lag behind the edit selection that the ruler shows (a command that
+            // moves the edit selection alone), so the range shown is not proof that both hold it.
+            let held = range == timeline_selection(s) && s.edit.timeline_selection == timeline_selection(s);
+            if !held {
                 let _ = app.run("edit.select", json!({"start": range.start, "end": range.end, "timeline": true}));
             }
         }
