@@ -26,8 +26,10 @@ pub(crate) mod impulse;
 mod instrument;
 mod midi;
 mod mix;
-mod more_util;
+pub(crate) mod more_util;
 mod options;
+mod param_key;
+mod plugin_params;
 mod plugin_state;
 mod plugins;
 mod query;
@@ -80,13 +82,14 @@ pub use clip_more::is_looped;
 pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
-pub use midi::{MidiEditorTool, MidiEditorView};
+pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
+pub use midi::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_reference_tracks, scientific_note_name};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
-pub use track::{duplicate_group_name, group_show_only_available, group_show_only_changes};
+pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -181,6 +184,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(clap::specs());
         v.extend(vst3::specs());
         v.extend(surround::specs());
+        v.extend(plugin_params::specs());
         v.extend(plugin_state::specs());
         v.extend(plugins::specs());
         v.extend(instrument::specs());
@@ -252,6 +256,20 @@ pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams(cmd.to_string(), msg.into())
 }
 
+pub(crate) fn validate_automation_target(e: &Engine, cmd: &str, tracks: &[TrackId], param: &soundcraft_model::AutoParam) -> Result<()> {
+    let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return Ok(()) };
+    for t in tracks {
+        let Some(tr) = e.session().track(*t) else { continue };
+        let Some(ins) = soundcraft_model::TrackPlugins::plugin_at(tr, *slot) else { continue };
+        let Some(info) = clap::plugin_info(&ins.plugin) else { continue };
+        let Some(pi) = info.param(param) else { continue };
+        if !pi.automatable {
+            return Err(bad(cmd, format!("{} parameter `{param}` is not automatable", info.name)));
+        }
+    }
+    Ok(())
+}
+
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d)
 }
@@ -281,6 +299,28 @@ pub fn flag_param(p: &Value, cmd: &str, key: &str) -> Result<bool> {
 
 pub fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
     p.get(key).and_then(Value::as_str)
+}
+
+/// A plugin parameter id: a string, or a whole number in `u32` range (hosted plugins' ids are
+/// decimal `u32`s, such as an Audio Unit's `1575`).
+pub fn param_id(cmd: &str, p: &Value, key: &str) -> Result<String> {
+    let Some(v) = p.get(key) else { return Err(bad(cmd, format!("`{key}` required (an id, a whole number, or a name)"))) };
+    if let Some(s) = v.as_str() {
+        return Ok(s.to_string());
+    }
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .map(|n| n.to_string())
+        .ok_or_else(|| bad(cmd, format!("`{key}` must be a string or a whole number 0..={}, got {v}", u32::MAX)))
+}
+
+/// The `comments` in params. A longer text than a session keeps when it is opened is refused, so none is lost then.
+fn comments_param<'a>(cmd: &str, p: &'a Value) -> Result<Option<&'a str>> {
+    let max = soundcraft_model::MAX_COMMENT_CHARS;
+    match str_param(p, "comments") {
+        Some(c) if c.chars().count() > max => Err(bad(cmd, format!("`comments` must be at most {max} characters"))),
+        comments => Ok(comments),
+    }
 }
 
 /// Resolve a track from `track` (id number or name) params.
@@ -430,6 +470,38 @@ mod tests {
             assert!(c.id.contains('.'), "ids are namespaced: {}", c.id);
         }
         assert!(command_specs().len() > 150, "only {} commands", command_specs().len());
+    }
+
+    #[test]
+    fn the_longest_comments_that_the_commands_take_are_whole_in_the_opened_session() {
+        let text = "é".repeat(soundcraft_model::MAX_COMMENT_CHARS);
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.comments", &serde_json::json!({"track": "Kick", "comments": text})).unwrap();
+        e.execute("markers.add", &serde_json::json!({"name": "Added", "at": 0, "comments": text})).unwrap();
+        e.execute("markers.add", &serde_json::json!({"name": "Edited", "at": 0})).unwrap();
+        e.execute("markers.edit", &serde_json::json!({"name": "Edited", "comments": text})).unwrap();
+        let opened = soundcraft_model::Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        assert_eq!(opened.track_by_name("Kick").unwrap().comments, text);
+        for name in ["Added", "Edited"] {
+            assert_eq!(opened.markers.iter().find(|m| m.name == name).unwrap().comments, text, "{name}");
+        }
+    }
+
+    #[test]
+    fn comments_that_an_opened_session_would_cut_are_refused() {
+        let text = "é".repeat(soundcraft_model::MAX_COMMENT_CHARS + 1);
+        let mut e = crate::demo::demo_engine();
+        e.execute("markers.add", &serde_json::json!({"name": "Verse", "at": 0})).unwrap();
+        let before = e.session_arc();
+        for (cmd, p) in [
+            ("track.comments", serde_json::json!({"track": "Kick", "comments": text})),
+            ("markers.add", serde_json::json!({"at": 0, "comments": text})),
+            ("markers.edit", serde_json::json!({"name": "Verse", "comments": text})),
+        ] {
+            let refused = e.execute(cmd, &p).unwrap_err().to_string();
+            assert!(refused.contains("`comments` must be at most 4096 characters"), "{cmd}: {refused}");
+        }
+        assert_eq!(e.session(), &*before);
     }
 
     #[test]
