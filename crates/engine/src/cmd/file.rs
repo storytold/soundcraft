@@ -371,7 +371,7 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
     let s = e.session();
     let row = |src: &soundcraft_model::Source| {
         let location = src.reference.location.as_ref();
-        json!({
+        let mut v = json!({
             "source": src.id,
             "name": src.name,
             "identity": src.media_identity,
@@ -380,7 +380,9 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
             "active_path": location.and_then(|r| r.as_ref().ok()),
             "offline_reason": location.and_then(|r| r.as_ref().err()),
             "loaded": s.pool.contains(src.id),
-        })
+        });
+        crate::inspect::add_playback(&mut v, s, src);
+        v
     };
     Ok(Value::Array(s.sources.iter().map(row).collect()))
 }
