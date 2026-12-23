@@ -31,6 +31,7 @@ pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
 pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
+pub(crate) use workspace::has_keyboard as workspace_list_has_keyboard;
 
 pub mod extra_windows;
 pub mod impulse_window;
@@ -39,6 +40,7 @@ pub mod sampler_window;
 pub mod score_editor;
 pub mod video_window;
 pub mod windows;
+pub mod workspace;
 
 fn panel_header(ui: &mut Ui, title: &str) {
     let t = Tokens::current();

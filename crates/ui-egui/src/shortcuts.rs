@@ -226,7 +226,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // (#2007), besides the chords below. Enter still presses a focused button. A Step
     // Sequencer cell and a fret do the same, so Space plays and stops while notes are written and Enter toggles the step
     // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo.
-    let note_grid = wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx));
+    // A click on a file in the Workspace window gives its list the keyboard: the same goes for it.
+    let note_grid = wants_keys
+        && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx) || crate::panels::workspace_list_has_keyboard(ctx));
     let transport = note_grid || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     // Every focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
     // key) to the session (#2975). A text field, and anything [`covered`] finds over the window, keeps them all.

@@ -236,6 +236,14 @@ pub struct UiState {
     pub video_fullscreen: bool,
     pub video_window_rect: Option<[f32; 4]>,
     pub workspace_dir: String,
+    /// The Workspace window's list: the column it is sorted by, and whether from the largest down.
+    pub workspace_sort: panels::workspace::Column,
+    pub workspace_descending: bool,
+    /// How files are listened to there: the level in dB, whether one starts over at its end, and
+    /// whether choosing one plays it.
+    pub workspace_volume: f64,
+    pub workspace_loop: bool,
+    pub workspace_auto_play: bool,
     pub configurations: Vec<(String, Value)>,
     /// Interface language (`ui.language`).
     pub language: localization::Language,
@@ -347,6 +355,11 @@ impl Default for UiState {
             video_fullscreen: false,
             video_window_rect: None,
             workspace_dir: String::new(),
+            workspace_sort: Default::default(),
+            workspace_descending: false,
+            workspace_volume: 0.0,
+            workspace_loop: false,
+            workspace_auto_play: false,
             configurations: Vec::new(),
             language: localization::Language::default(),
             theme: theme::ThemeMode::Dark,
@@ -571,6 +584,8 @@ pub struct SoundApp {
     /// The Plugin Browser's filters, cards and keyboard place.
     pub plugin_browser: plugin_browser::PluginBrowser,
     pub plugin_slot: plugin_slot::SlotPanel,
+    /// The Workspace window's chosen file and the one being listened to.
+    pub workspace: panels::workspace::WorkspacePanel,
     /// The session path as of the last frame, and whether the recent list changed since the host
     /// last saved it (see `recent`).
     recent_seen: Option<String>,

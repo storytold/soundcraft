@@ -361,6 +361,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
+    super::workspace::follow(app);
     let mut open = app.ui.show_workspace;
     if !open {
         return;
@@ -368,57 +369,23 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
     egui::Window::new(crate::localization::text("Workspace"))
         .id(egui::Id::unique("Workspace"))
         .open(&mut open)
-        .default_size(vec2(460.0, 420.0))
+        .default_size(vec2(760.0, 480.0))
+        .min_width(380.0)
         .show(ctx, |ui| {
-            let dir =
-                if app.ui.workspace_dir.is_empty() { std::env::var("HOME").unwrap_or_else(|_| ".".into()) } else { app.ui.workspace_dir.clone() };
-            ui.horizontal(|ui| {
-                if ui.button(crate::localization::text("⬆")).on_hover_text(crate::localization::text("Parent folder")).clicked()
+            let dir = if app.ui.workspace_dir.is_empty() { crate::dialogs::default_dir() } else { app.ui.workspace_dir.clone() };
+            super::workspace::line(ui, |ui| {
+                let up = ui.button(crate::localization::text("⬆")).on_hover_text(crate::localization::text("Parent folder"));
+                up.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("Parent folder")));
+                super::workspace::up_button(app, &up);
+                if up.clicked()
                     && let Some(p) = std::path::Path::new(&dir).parent()
                 {
-                    app.ui.workspace_dir = p.to_string_lossy().into_owned();
+                    super::workspace::go_to(app, p.to_string_lossy().into_owned());
                 }
-                ui.label(egui::RichText::new(&dir).small());
+                super::workspace::path_and_search(app, ui, &dir);
             });
-            ui.separator();
-            let found = workspace_entries(ctx, &dir, read_workspace);
-            match found.as_deref() {
-                None => {
-                    ui.label(egui::RichText::new(crate::localization::text("Reading the folder…")).small());
-                }
-                // A folder that is gone or may not be read is not an empty one.
-                Some(Err(_)) => {
-                    let message = crate::localization::text("The folder can't be read.");
-                    let said = ui.label(egui::RichText::new(message).small());
-                    ui.ctx().accesskit_node_builder(said.id, |node| {
-                        node.set_role(egui::accesskit::Role::Status);
-                        node.set_label(message);
-                        node.set_live(egui::accesskit::Live::Polite);
-                    });
-                }
-                Some(Ok(_)) => {}
-            }
-            let entries = found.as_deref().and_then(|found| found.as_ref().ok());
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for (path, name, is_dir) in entries.into_iter().flatten().take(2000) {
-                    let label = if *is_dir { format!("📁 {name}") } else { format!("🔊 {name}") };
-                    let r = ui.selectable_label(false, label);
-                    if r.double_clicked() {
-                        if *is_dir {
-                            // The folder is kept as text in the preferences.
-                            match crate::dialogs::unicode(path) {
-                                Ok(p) => app.ui.workspace_dir = p.to_owned(),
-                                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
-                            }
-                        } else {
-                            crate::dialogs::open_path(app, path);
-                        }
-                    }
-                }
-            });
-            ui.label(
-                egui::RichText::new(crate::localization::text("Double-click to import audio/MIDI at the insertion point or open a session.")).small(),
-            );
+            let listing = workspace_entries(ctx, &dir, read_workspace);
+            super::workspace::content(app, ui, &dir, listing);
         });
     app.ui.show_workspace = open;
 }
@@ -426,6 +393,17 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
 /// What the Workspace window lists of a folder: the path and the name of each entry, and whether it is a folder.
 /// Names stay paths: a name that is not valid Unicode is shown lossily, and opening it says so.
 type WorkspaceEntries = Vec<(std::path::PathBuf, String, bool)>;
+
+/// What one read of a folder found.
+#[derive(Clone)]
+pub(super) struct WorkspaceListing {
+    /// The same `Arc` as in the listing before, where nothing was added, renamed or taken away.
+    pub entries: Arc<WorkspaceEntries>,
+    /// Why the folder can't be read.
+    pub trouble: Option<String>,
+    /// When it came in (egui's input time), by which one listing is told from the next.
+    pub at: f64,
+}
 
 /// What a read of a folder found: its entries, or why it could not be read.
 type WorkspaceRead = std::io::Result<WorkspaceEntries>;
@@ -453,14 +431,17 @@ fn read_workspace(dir: &str) -> WorkspaceRead {
 /// How long the Workspace window shows a folder as it was read, in seconds, before it reads it again.
 const WORKSPACE_TTL: f64 = 2.0;
 
+/// The entries a read found, and why it found none if the folder can't be read.
+type FolderRead = (Arc<WorkspaceEntries>, Option<String>);
+
 /// The folder the Workspace window shows, kept between frames.
 #[derive(Clone, Default)]
 struct WorkspaceFolder {
     dir: String,
-    /// What its last read found, and when that came in (egui's input time).
-    read: Option<(Arc<WorkspaceRead>, f64)>,
+    /// What it held when it was last read.
+    read: Option<WorkspaceListing>,
     /// The reads that run, of this folder and of those shown before it. Each fills its slot when it is done.
-    reading: Vec<(String, Arc<OnceLock<Arc<WorkspaceRead>>>)>,
+    reading: Vec<(String, Arc<OnceLock<FolderRead>>)>,
     /// The number of the last frame that showed the window.
     frame: u64,
 }
@@ -469,11 +450,7 @@ struct WorkspaceFolder {
 /// the folder changes or the window opens, and again once [`WORKSPACE_TTL`] has passed since the last read came in, so that
 /// a slow drive or a large folder holds up no frame. A folder has one read at a time, however often the window comes back
 /// to it.
-fn workspace_entries(
-    ctx: &egui::Context,
-    dir: &str,
-    read: impl FnOnce(&str) -> WorkspaceRead + Clone + Send + 'static,
-) -> Option<Arc<WorkspaceRead>> {
+fn workspace_entries(ctx: &egui::Context, dir: &str, read: impl FnOnce(&str) -> WorkspaceRead + Clone + Send + 'static) -> Option<WorkspaceListing> {
     let id = egui::Id::unique("workspace_folder");
     let (now, frame) = (ctx.input(|i| i.time), ctx.cumulative_frame_nr());
     let mut folder = ctx.data(|d| d.get_temp::<WorkspaceFolder>(id)).unwrap_or_default();
@@ -486,17 +463,24 @@ fn workspace_entries(
     folder.reading.retain(|(of, slot)| {
         // Looked at once: a read that is done between two looks would be forgotten without being shown.
         let found = slot.get();
-        if let Some(entries) = found.filter(|_| of == dir) {
-            folder.read = Some((Arc::clone(entries), now));
+        if let Some((entries, trouble)) = found.filter(|_| of == dir) {
+            folder.read = Some(WorkspaceListing { entries: Arc::clone(entries), trouble: trouble.clone(), at: now });
         }
         found.is_none()
     });
-    let due = opened || folder.read.as_ref().is_none_or(|(_, at)| now - at > WORKSPACE_TTL);
+    let due = opened || folder.read.as_ref().is_none_or(|last| now - last.at > WORKSPACE_TTL);
     if due && folder.reading.iter().all(|(of, _)| of != dir) {
         let slot = Arc::new(OnceLock::new());
         let (filled, dir, repaint) = (Arc::clone(&slot), dir.to_owned(), ctx.clone());
+        let last = folder.read.as_ref().map(|last| Arc::clone(&last.entries));
         let work = move || {
-            let _ = filled.set(Arc::new(read(&dir)));
+            let (entries, trouble) = match read(&dir) {
+                Ok(entries) => (entries, None),
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            };
+            // Compared here, off the window's thread: a long list that stayed as it was isn't sorted again.
+            let entries = last.filter(|last| **last == entries).unwrap_or_else(|| Arc::new(entries));
+            let _ = filled.set((entries, trouble));
             repaint.request_repaint();
         };
         // Without a thread to spare (the browser has none) it is read on this one.
@@ -507,12 +491,12 @@ fn workspace_entries(
             let began = web_time::Instant::now();
             work();
             let came_in = now + began.elapsed().as_secs_f64();
-            folder.read = slot.get().map(|entries| (Arc::clone(entries), came_in));
+            folder.read = slot.get().cloned().map(|(entries, trouble)| WorkspaceListing { entries, trouble, at: came_in });
         }
     }
-    let entries = folder.read.as_ref().map(|(entries, _)| Arc::clone(entries));
+    let listing = folder.read.clone();
     ctx.data_mut(|d| d.insert_temp(id, folder));
-    entries
+    listing
 }
 
 /// Window Configurations window: capture the current UI state and restore a saved configuration after validating both
@@ -566,6 +550,10 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.show_frame_time = app.ui.show_frame_time;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
     st.sends_default = app.ui.sends_default;
+    // How the Workspace window plays files is a way of working, not part of a layout.
+    st.workspace_volume = app.ui.workspace_volume;
+    st.workspace_loop = app.ui.workspace_loop;
+    st.workspace_auto_play = app.ui.workspace_auto_play;
     // The palette's Hold and what it colours aren't saved with a configuration, so recalling one keeps them, as
     // `ui.set` does.
     st.color_palette_hold = app.ui.color_palette_hold;
@@ -1386,7 +1374,7 @@ mod workspace_tests {
             let input = egui::RawInput { time: Some(time), ..Default::default() };
             let mut output = self.ctx.run_ui(input, |ui| shown = workspace_entries(ui.ctx(), dir, read.clone()));
             output.textures_delta.clear();
-            shown.map(|found| found.as_ref().as_ref().unwrap()[0].1.clone())
+            shown.map(|listing| listing.entries[0].1.clone())
         }
 
         /// A frame at `time` in which the window is closed.
@@ -1432,6 +1420,41 @@ mod workspace_tests {
         frames.until(later, "a", &open, "a 2");
     }
 
+    /// A folder that stayed as it was keeps its list, so that a long one isn't sorted again and again, though its files
+    /// may have changed. One that went away says so.
+    #[test]
+    fn a_folder_that_did_not_change_keeps_its_list_and_one_that_went_away_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Samples");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("Bass.wav"), []).unwrap();
+        let (ctx, mut last) = (egui::Context::default(), 0.0);
+        let mut next = || {
+            let give_up = Instant::now() + Duration::from_secs(60);
+            let time = last + 2.0 * WORKSPACE_TTL;
+            loop {
+                assert!(Instant::now() < give_up, "the folder was not read again");
+                let mut shown = None;
+                let input = egui::RawInput { time: Some(time), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| shown = workspace_entries(ui.ctx(), path.to_str().unwrap(), read_workspace));
+                output.textures_delta.clear();
+                if let Some(listing) = shown.filter(|l| l.at > last) {
+                    last = time;
+                    return listing;
+                }
+                std::thread::yield_now();
+            }
+        };
+        let first = next();
+        let second = next();
+        assert!(second.at > first.at && Arc::ptr_eq(&first.entries, &second.entries));
+        std::fs::write(path.join("Drums.wav"), []).unwrap();
+        assert_eq!(next().entries.len(), 2);
+        std::fs::remove_dir_all(&path).unwrap();
+        let gone = next();
+        assert!(gone.entries.is_empty() && gone.trouble.is_some());
+    }
+
     /// What was found before the window closed may be out of date: it is shown, and the folder is read again at once.
     #[test]
     fn a_reopened_workspace_window_reads_its_folder_again() {
@@ -1468,15 +1491,15 @@ mod workspace_tests {
         }
         let h = window_showing(dir.path());
         let top = |label: &str| h.query_by_label(label).map(|entry| entry.rect().top());
-        assert!(top("📁 Takes").unwrap() < top("🔊 Bass.wav").unwrap());
-        assert_eq!(top("🔊 Notes.txt"), None);
+        assert!(top("Takes, folder").unwrap() < top("Bass.wav").unwrap());
+        assert_eq!(top("Notes.txt"), None);
     }
 
     /// A folder can go away while its row is still listed; opening it then must not show an empty folder.
     #[test]
     fn the_workspace_window_says_when_a_folder_cannot_be_read() {
         let dir = tempfile::tempdir().unwrap();
-        let said = |h: &Harness<'_, SoundApp>| h.query_by_label("The folder can't be read.").is_some();
+        let said = |h: &Harness<'_, SoundApp>| h.query_by_label_contains("This folder can't be read").is_some();
         assert!(!said(&window_showing(dir.path())), "an empty folder can be read");
         assert!(said(&window_showing(&dir.path().join("Gone"))));
     }

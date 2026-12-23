@@ -41,6 +41,11 @@ fn loop_take_not_placed(load_errors: &[String], in_pre_roll: bool) -> String {
     }
 }
 
+/// The status line while a file is listened to.
+fn previewing(path: &std::path::Path) -> String {
+    crate::localized_format!("Previewing {name}", name = crate::panels::workspace::file_name(path))
+}
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -988,6 +993,60 @@ impl SoundApp {
         p.audition(track, event)
     }
 
+    /// Plays the file `file.preview_audio` opened, unless playback began meanwhile.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_preview(&mut self, at: f64) {
+        let Some(source) = self.engine.take_preview() else { return };
+        let (path, downloads) = (source.path().to_owned(), source.downloads());
+        let Some(p) = self.player.as_ref().filter(|p| !p.is_playing()) else {
+            return self.ui.say(crate::localization::text("Stop playback to listen to a file.").to_owned());
+        };
+        match p.preview(at, move |wanted| source.decoder(wanted)) {
+            Ok(()) => {
+                self.ui.say(previewing(&path));
+                self.workspace.previewing = Some(path);
+                self.workspace.downloading = downloads;
+            }
+            Err(e) => self.ui.say(crate::localized_format!("Preview failed: {error}", error = e)),
+        }
+    }
+
+    /// The browser opens no files in place: `file.preview_audio` refuses before this.
+    #[cfg(target_arch = "wasm32")]
+    fn start_preview(&mut self, _: f64) {}
+
+    fn stop_preview(&mut self) {
+        if let Some(p) = &self.player {
+            p.stop_preview();
+        }
+        if let Some(path) = self.workspace.previewing.take() {
+            self.say_after_preview(&path, crate::localization::text("Preview stopped"));
+        }
+    }
+
+    /// Notices that the preview ended by itself: it played to its end, failed, or playback began.
+    fn follow_preview(&mut self) {
+        if let Some(p) = &self.player {
+            p.set_preview(crate::panels::workspace::gain(self.ui.workspace_volume), self.ui.workspace_loop);
+        }
+        if self.player.as_ref().is_some_and(|p| p.preview_status().is_some()) {
+            return;
+        }
+        let Some(path) = self.workspace.previewing.take() else { return };
+        if let Some(e) = self.player.as_ref().and_then(soundcraft_playback::Player::take_preview_error) {
+            self.ui.say(crate::localized_format!("Preview failed: {error}", error = e));
+        } else {
+            self.say_after_preview(&path, crate::localization::text("Preview ended"));
+        }
+    }
+
+    /// Says `message` in place of the line about the preview of `path`; a newer line stays.
+    fn say_after_preview(&mut self, path: &std::path::Path, message: &str) {
+        if self.ui.status == previewing(path) {
+            self.ui.say(message.to_owned());
+        }
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
@@ -1102,6 +1161,8 @@ impl SoundApp {
                 TransportRequest::Scrub(at) => self.engine.transport.position = at,
                 TransportRequest::AllNotesOff => {}
                 TransportRequest::Audition { track, note, velocity } => auditions.push(TransportRequest::Audition { track, note, velocity }),
+                TransportRequest::Preview { at, .. } => self.start_preview(at),
+                TransportRequest::PreviewStop => self.stop_preview(),
             }
             self.drop_cut_auditions(cuts, &mut auditions, reqs.as_slice());
             if moved_stopped {
@@ -1110,6 +1171,7 @@ impl SoundApp {
         }
         auditions.append(&mut self.engine.transport_requests);
         self.engine.transport_requests = auditions;
+        self.follow_preview();
         // Read back the position.
         if let Some(p) = &self.player {
             let playing = p.is_playing();

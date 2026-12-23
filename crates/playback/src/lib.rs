@@ -37,6 +37,7 @@ pub mod record;
 
 pub use devices::AudioConfig;
 pub use load::AudioLoad;
+pub use preview::{PreviewFile, PreviewStatus, Wanted};
 
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
 use soundcraft_mix::{Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
@@ -60,6 +61,7 @@ pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 mod audition;
 mod callback;
 mod line;
+mod preview;
 mod stream;
 
 use callback::{AudioState, Fault, Side, take_meter_snapshot};
@@ -198,6 +200,8 @@ struct Shared {
     output_latency: latency::ReportedLatency,
     /// Notes the editor auditions, for the callback ([`Player::audition`]).
     audition: audition::AuditionQueue,
+    /// The file being listened to ([`Player::preview`]).
+    preview: Arc<preview::PreviewRing>,
 }
 
 /// What stopped the audio output.
@@ -281,16 +285,23 @@ impl Player {
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or
-    /// stopped asking for audio while playing.
+    /// stopped asking for audio while playing. A preview it was playing ends.
     pub fn trouble(&self) -> Option<OutputTrouble> {
         #[cfg(not(target_arch = "wasm32"))]
         let stalled = {
-            let playing = self.is_playing() && !self.silent;
+            let playing = (self.is_playing() || self.preview_status().is_some()) && !self.silent;
             stalled(&mut self.watch.lock().unwrap_or_else(PoisonError::into_inner), self.fault.beats.load(Ordering::Relaxed), playing)
         };
         #[cfg(target_arch = "wasm32")]
         let stalled = false;
-        self.fault.trouble(stalled)
+        let trouble = self.fault.trouble(stalled);
+        if trouble.is_some() {
+            self.stop_preview();
+        } else if stalled || self.fault.failed.load(Ordering::Relaxed) || self.fault.gone.load(Ordering::Relaxed) {
+            // Told before; this preview was started since.
+            self.shared.preview.fail("the audio output stopped: use Reconnect audio device in Setup › Playback Engine");
+        }
+        trouble
     }
 
     /// How the realtime path has kept up since the output opened or the last
@@ -321,6 +332,7 @@ impl Player {
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: latency::ReportedLatency::default(),
             audition: audition::AuditionQueue::default(),
+            preview: Arc::default(),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -675,8 +687,9 @@ impl Player {
     }
 
     /// Start playback at `from`, stopping at `end`, or looping `looped`. Like [`Player::stop`], it
-    /// resets the instruments and cancels the auditions sent before it.
+    /// resets the instruments and cancels the auditions sent before it, and it ends a preview.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.stop_preview();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { from, end, looped });
     }
@@ -700,6 +713,36 @@ impl Player {
         self.shared.audition.push(soundcraft_mix::Audition { track, event })
     }
 
+    /// Listen to a file that is not in the session, from second `at` of it on: `open` opens it, on a thread of its own, and
+    /// gives up once [`Wanted`] says no. It is added to the device's output as it is, past the
+    /// session's mix, and replaces the preview under way. A Play or Stop ends it.
+    pub fn preview<F>(&self, at: f64, open: F) -> Result<(), String>
+    where
+        F: FnOnce(Wanted) -> Result<PreviewFile, String> + Send + 'static,
+    {
+        preview::start(&self.shared.preview, self.device_rate, at, open)
+    }
+
+    /// How previews sound from here on, also the one under way: their level, as a factor, and
+    /// whether a file starts over at its end.
+    pub fn set_preview(&self, gain: f32, looped: bool) {
+        self.shared.preview.set(gain, looped);
+    }
+
+    pub fn stop_preview(&self) {
+        self.shared.preview.stop();
+    }
+
+    /// How the preview stands: `None` without one, and once it was stopped or has played to its end.
+    pub fn preview_status(&self) -> Option<PreviewStatus> {
+        self.shared.preview.status()
+    }
+
+    /// Why the last preview could not be played, or not to its end; told once.
+    pub fn take_preview_error(&self) -> Option<String> {
+        self.shared.preview.take_error()
+    }
+
     pub fn set_recording(&self, on: bool) {
         let _ = self.tx.send(Cmd::Recording(on, 0));
     }
@@ -720,8 +763,9 @@ impl Player {
     }
 
     /// Stop. Auditions sent before this never sound after it, even when they reach the audio
-    /// thread in the same callback as the Stop.
+    /// thread in the same callback as the Stop. A preview ends too.
     pub fn stop(&self) {
+        self.stop_preview();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         self.asked.ask(&self.tx, Some(false), None, Cmd::Stop);
     }
@@ -893,6 +937,8 @@ impl Drop for Player {
     /// earlier (the device went away) has waited here until now, with its editors still usable.
     fn drop(&mut self) {
         self.close_editors();
+        // Its thread ends by itself, once it sees this.
+        self.stop_preview();
         // Stops the stream: the taken value is a temporary, dropped at the end of the statement.
         let mut had_output = self._stream.take().is_some();
         if let Some((stop, thread)) = self.clock.take() {

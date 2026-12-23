@@ -1488,3 +1488,65 @@ fn selected_tracks_as_new_session_drops_the_markers_of_tracks_it_leaves_out() {
     assert!(markers.iter().any(|m| m.name == "Kept" && m.track == Some(kept)), "a kept track's marker stays on it");
     assert!(markers.iter().any(|m| m.name == "Song" && m.track.is_none()), "ruler markers stay");
 }
+
+/// Listening to a file asks the host to play it and changes nothing else.
+#[test]
+fn previewing_a_file_leaves_the_session_and_undo_alone() {
+    let dir = fresh_dir("preview");
+    let flac = tone_flac(&dir, "tone.flac");
+    let mut e = Engine::default();
+    // Without an audio output (the CLI, headless MCP) the reply says that nothing plays.
+    let r = e.execute("file.preview_audio", &json!({"path": flac})).unwrap();
+    assert_eq!((&r["sent"], &r["reason"]), (&json!(false), &json!("no_audio_output")));
+    assert!(e.transport_requests.is_empty() && e.take_preview().is_none());
+
+    e.live_audio = true;
+    let (before, revision) = (e.session().clone(), e.revision);
+    e.execute("file.preview_audio", &json!({"path": flac})).unwrap();
+    for at in [json!(-1), json!("2")] {
+        assert!(e.execute("file.preview_audio", &json!({"path": flac, "at": at})).is_err());
+    }
+    let r = e.execute("file.preview_audio", &json!({"path": flac, "at": 0.25})).unwrap();
+    assert_eq!(r["sent"], true);
+    assert!(
+        matches!(e.transport_requests.as_slice(), [crate::TransportRequest::Preview { at: 0.25, .. }]),
+        "only the newest: {:?}",
+        e.transport_requests
+    );
+    let source = e.take_preview().unwrap();
+    assert!(source.decoder(|| true).unwrap().0.next_block().unwrap().is_some());
+    assert!(*e.session() == before && e.revision == revision && !e.can_undo() && !e.is_dirty());
+
+    // A long file that is no longer wanted isn't read on, also in the middle of one large read.
+    let long = dir.join("long.flac");
+    let mut bytes = std::fs::read(&flac).unwrap();
+    bytes.resize(8 << 20, 0);
+    std::fs::write(&long, bytes).unwrap();
+    e.execute("file.preview_audio", &json!({"path": long})).unwrap();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = std::sync::Arc::clone(&asked);
+    let opened = e.take_preview().unwrap().decoder(move || count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4);
+    assert!(opened.is_err_and(|e| e.contains("no longer wanted")));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 5, "nothing was read after the refusal");
+
+    // What isn't there is found out by the thread that opens it, and before that for automation.
+    let gone = json!({"path": dir.join("gone.wav")});
+    e.execute("file.preview_audio", &gone).unwrap();
+    assert!(e.take_preview().unwrap().decoder(|| true).is_err());
+    e.transport_requests.clear();
+    let roots = crate::file_access::AutomationRoots::new(&[&dir], &[]).unwrap();
+    assert!(crate::file_access::confine(roots.as_ref(), || e.execute("file.preview_audio", &gone)).is_err());
+    let outside = json!({"path": std::env::temp_dir().join("elsewhere.wav")});
+    assert!(crate::file_access::confine(roots.as_ref(), || e.execute("file.preview_audio", &outside)).is_err());
+    // A preview during playback is refused before anything is sent.
+    e.transport.playing = true;
+    assert!(e.execute("file.preview_audio", &json!({"path": flac})).unwrap_err().to_string().contains("stop playback"));
+    assert!(e.transport_requests.is_empty() && e.take_preview().is_none());
+    // What was asked of the transport just before counts, though the host has not done it yet.
+    e.execute("transport.stop", &json!({})).unwrap();
+    assert_eq!(e.execute("file.preview_audio", &json!({"path": flac})).unwrap()["sent"], true);
+    (e.transport_requests, e.transport.playing) = (Vec::new(), false);
+    e.execute("transport.play", &json!({})).unwrap();
+    assert!(e.execute("file.preview_audio", &json!({"path": flac})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

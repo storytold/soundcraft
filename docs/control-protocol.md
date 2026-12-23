@@ -214,6 +214,18 @@ insert opens both, and so does every click or `window.plugin` that puts its slot
 editor closes when the slot leaves the window (Hide All Floating
 Windows included) and comes forward with it.
 
+File preview: `file.preview_audio {"path":"/samples/kick.wav"}` plays an audio file that is not in
+the session, as the Workspace window's Preview button does. `at`, in seconds, starts it further in, as
+a click on the waveform there does; past the file's end nothing sounds. It goes straight to the output, past
+the session's mix, at the file's own level, and changes nothing in the session, its undo history or the
+transport. `file.preview_stop {}` ends it, and so do playback, Stop and another preview; it is
+refused while the transport runs. The reply is `{path, sent}`. Without an audio device, as in
+`soundcraft-cli run` and a headless MCP session, `sent` is false and `reason` is
+`no_audio_output`. The file is read after the reply, so a long one holds nothing up: when it
+turns out not to be audio, or damaged, the preview ends and the status line says why. A file kept
+online (OneDrive, iCloud) is downloaded by playing it; with `"download": false` it is left alone instead,
+as Auto Play does.
+
 Note audition: `midi.audition {"track":"Keys","note":60,"on":true}` plays one note on a MIDI or
 instrument track's instrument, as pressing a piano key, a fret or a note in the MIDI Editor does; the
 track needs no record-enable or input monitor. `note` is 0-127 and `velocity` 1-127 (default

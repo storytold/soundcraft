@@ -359,6 +359,132 @@ pub(crate) fn check_folder(dir: &Path) -> Result<()> {
 /// A file [`open_read`] or [`create_new_file`] opened.
 pub(crate) type OpenFile = std::fs::File;
 
+/// Whether a file's content is kept online (OneDrive, iCloud), so reading it would download it.
+#[cfg(windows)]
+pub fn kept_online(m: &std::fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    std::os::windows::fs::MetadataExt::file_attributes(m) & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
+}
+
+/// Whether a file's content is kept online (OneDrive, iCloud), so reading it would download it.
+#[cfg(target_os = "macos")]
+pub fn kept_online(m: &std::fs::Metadata) -> bool {
+    const SF_DATALESS: u32 = 0x4000_0000;
+    std::os::macos::fs::MetadataExt::st_flags(m) & SF_DATALESS != 0
+}
+
+/// Whether a file's content is kept online, so reading it would download it: not known here.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn kept_online(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// An audio file to be listened to without importing it (`file.preview_audio`). Nothing of it is
+/// read before [`PreviewSource::decoder`], which can take long: some formats are read from end to
+/// end to tell their length.
+#[derive(Debug)]
+pub struct PreviewSource {
+    /// `None` until the decoder opens it.
+    file: Option<std::fs::File>,
+    path: PathBuf,
+    /// The largest file of a format that is read whole, in bytes.
+    most: u64,
+    /// Whether one kept online may be downloaded.
+    download: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreviewSource {
+    /// Opens the file at `path`, once the read roots allow it.
+    pub fn open(path: &Path) -> Result<PreviewSource> {
+        Ok(PreviewSource { file: Some(open_read(path)?), path: path.to_owned(), most: u64::MAX, download: true })
+    }
+
+    /// The file at `path`, not looked at before the decoder opens it on whatever thread asks for
+    /// that: a sleeping drive takes seconds to answer. The read roots in force there apply, so this
+    /// is not for a path automation named.
+    pub fn later(path: &Path) -> PreviewSource {
+        PreviewSource { file: None, path: path.to_owned(), most: u64::MAX, download: true }
+    }
+
+    /// Refuses the file if it is larger than `bytes` and not of a format read a block at a time
+    /// (WAV, AIFF), for what is only looked into and not worth the memory.
+    #[must_use]
+    pub fn at_most(self, bytes: u64) -> PreviewSource {
+        PreviewSource { most: bytes, ..self }
+    }
+
+    /// Refuses the file if it is kept online and `download` is false.
+    #[must_use]
+    pub fn downloading(self, download: bool) -> PreviewSource {
+        PreviewSource { download, ..self }
+    }
+
+    pub fn downloads(&self) -> bool {
+        self.download
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads the file's headers. Returns its audio, from the start, and the speakers its channels
+    /// are for: those of the track an import would make. Reading fails once `wanted` says no.
+    pub fn decoder(
+        self,
+        wanted: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> std::result::Result<(craft_audio::Decoder<'static>, soundcraft_model::ChannelFormat), String> {
+        let ext = self.path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+        if !self.download && std::fs::metadata(&self.path).is_ok_and(|m| kept_online(&m)) {
+            return Err(format!("{}: this file is kept online", self.path.display()));
+        }
+        let file = match self.file {
+            Some(file) => file,
+            None => open_read(&self.path).map_err(|e| e.to_string())?,
+        };
+        // The others may have to be held in memory whole only to be opened.
+        let in_blocks = matches!(ext.as_deref(), Some("wav" | "wave" | "bwf" | "aif" | "aiff" | "aifc"));
+        if !in_blocks && craft_audio::ByteSource::len(&file) > self.most {
+            return Err(format!("{}: too large to look into", self.path.display()));
+        }
+        let source = WhileWanted { file, wanted };
+        let dec = craft_audio::Decoder::open(source, ext.as_deref(), &craft_audio::DecodeOptions::default())
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let format = import::new_track_format(usize::from(dec.info().channels));
+        Ok((dec, format))
+    }
+}
+
+/// A file that can be read only while `wanted` says yes, so reading a long one can be given up.
+#[cfg(not(target_arch = "wasm32"))]
+struct WhileWanted<F> {
+    file: std::fs::File,
+    wanted: F,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<F: Fn() -> bool> craft_audio::ByteSource for WhileWanted<F> {
+    fn len(&self) -> u64 {
+        craft_audio::ByteSource::len(&self.file)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        // Some formats are read whole in one call.
+        const PIECE: usize = 1 << 20;
+        let mut at = offset;
+        for piece in buf.chunks_mut(PIECE) {
+            if !(self.wanted)() {
+                return Err(std::io::Error::other("no longer wanted"));
+            }
+            self.file.read_at(at, piece)?;
+            at += piece.len() as u64;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// Opens the file at `path` for reading, once the read roots allow it: for reading it a block at a
 /// time. Only a regular file qualifies, as for [`read_file`]: the type is checked before the open

@@ -133,5 +133,6 @@ mod video_separate;
 mod waveform;
 mod window_configurations;
 mod window_shortcuts;
+mod workspace_preview;
 mod zoom_centre;
 mod zoom_toggle;

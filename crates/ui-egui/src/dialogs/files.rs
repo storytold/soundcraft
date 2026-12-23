@@ -173,7 +173,7 @@ pub(super) fn templates_folder(dir: &std::path::Path) -> Option<String> {
     Some(text)
 }
 
-pub(super) fn default_dir() -> String {
+pub(crate) fn default_dir() -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
         std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into())

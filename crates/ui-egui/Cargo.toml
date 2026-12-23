@@ -33,6 +33,7 @@ soundcraft-video.workspace = true
 # `FontDefinitions::default()`, and kittest never supplies fonts to this root.
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
 egui_extras = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
 web-time.workspace = true
 serde.workspace = true
 serde_json.workspace = true

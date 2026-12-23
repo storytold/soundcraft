@@ -261,7 +261,7 @@ varispeed, high-quality offline) plus Elastic Pitch and warp-marker editing dept
 ### G-16. Session management
 
 A session template browser (Save As Template and New from a saved template are in), track-preset
-recall UI and browser, workspace/sound browser with previews, batch rename (new in 2026.4),
+recall UI and browser, tags and a search across folders in the workspace browser (it sorts, searches and plays the files of one folder), batch rename (new in 2026.4),
 disk-usage and relink depth remain. Track-preset saves capture the current hosted-plugin state before
 writing (#661); recall UI, partial recall and preset browsing remain tracked in #639. ≈ 25–40 h.
 
