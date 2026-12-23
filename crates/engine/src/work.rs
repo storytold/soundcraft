@@ -159,10 +159,10 @@ impl Engine {
     }
 }
 
-/// `made` with what changed from `start` to `now` in each track's mixer, instrument and automation and
+/// `made` with what changed from `start` to `now` in each track's mixer, instrument, automation and comments and
 /// in the view and edit settings. `None` when anything else changed, or `made` changed the same thing.
-/// A plugin's own window stays usable while a command renders, and playback goes on: neither must
-/// cost the render.
+/// A plugin's own window and a separate Mix window stay usable while a command renders, and playback goes on: none of
+/// it must cost the render.
 fn carry_over(start: &Session, now: &Session, made: &Session) -> Option<Session> {
     /// Moves a change of `now` into `made`, and out of `rest`, which then holds what is left.
     fn carry<T: Clone + PartialEq>(start: &T, rest: &mut T, made: Option<&mut T>) -> Option<()> {
@@ -179,6 +179,7 @@ fn carry_over(start: &Session, now: &Session, made: &Session) -> Option<Session>
         carry(&was.mixer, &mut t.mixer, made.track_mut(t.id).map(|m| &mut m.mixer))?;
         carry(&was.instrument, &mut t.instrument, made.track_mut(t.id).map(|m| &mut m.instrument))?;
         carry(&was.automation, &mut t.automation, made.track_mut(t.id).map(|m| &mut m.automation))?;
+        carry(&was.comments, &mut t.comments, made.track_mut(t.id).map(|m| &mut m.comments))?;
     }
     same_document(start, &rest).then_some(made)
 }

@@ -1040,6 +1040,18 @@ mod long_render_tests {
         assert!(e.undo() && e.session().tracks == now.tracks);
     }
 
+    /// A comment typed in the separate Mix window during the run doesn't throw the result away.
+    #[test]
+    fn a_command_run_apart_keeps_a_comment_typed_meanwhile() {
+        let (mut e, t, c) = session_with_a_clip();
+        let p = json!({"process": "reverse", "clips": [c]});
+        let done = e.work("audiosuite.process", &p).unwrap().run().unwrap();
+        e.execute_merged("track.comments", &json!({"track": t, "comments": "louder in reel 2"}), "comments:1").unwrap();
+        assert!(e.offer_work(done), "the finished work was turned down because of a comment");
+        e.execute("audiosuite.process", &p).unwrap();
+        assert_eq!(e.session().tracks[0].comments, "louder in reel 2");
+    }
+
     /// Moving the playhead during the run takes away the selection the command began with. It is
     /// used all the same.
     #[test]
