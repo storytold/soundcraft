@@ -362,9 +362,15 @@ struct LaneDrag {
     /// The column and height the pointer was at.
     column: i64,
     y: f32,
-    /// By step, the note the drag writes there, as it last left it. A velocity edit re-sorts a step's notes,
-    /// so the first note read back may be another one.
-    written: HashMap<i64, Note>,
+    /// By step, the index and value of the note the drag writes there, as it last left it. A velocity edit re-sorts a
+    /// step's notes, so the first note read back may be another one; the index keeps the note apart from another one
+    /// that equals it in value.
+    written: HashMap<i64, (usize, Note)>,
+}
+
+/// The index of the drag's note of a step, while the sequence still holds that note there.
+fn written_index(notes: &[Note], written: Option<&(usize, Note)>) -> Option<(usize, Note)> {
+    written.copied().filter(|(i, n)| notes.get(*i) == Some(n))
 }
 
 /// The velocity of the pointer height `y` in a lane: the full bar height is 127, clamped to 1..127.
@@ -374,20 +380,26 @@ fn velocity_at(y: f32, bars: Rect) -> u8 {
 
 /// Sets the velocity of one note of `step` to `v`: the one this drag wrote there before, or else the step's first,
 /// which the lane shows. By index, so a second note in the step keeps its own.
-fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &mut HashMap<i64, Note>) {
+fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &mut HashMap<i64, (usize, Note)>) {
     let before = app.engine.session_arc();
     let Some(ClipContent::Midi { sequence }) = before.find_clip(ClipId(l.clip)).map(|(_, c)| &c.content) else { return };
     let window = step * STEP_TICKS..(step + 1) * STEP_TICKS;
-    let note = written.get(&step).copied().filter(|n| sequence.notes.contains(n)).or_else(|| {
+    let Some((index, note)) = written_index(&sequence.notes, written.get(&step)).or_else(|| {
         // The same pick as `midi.step_grid`: the earliest, the first of those that start together.
-        sequence.notes.iter().filter(|n| n.pitch == l.pitch && window.contains(&n.start)).min_by_key(|n| n.start).copied()
-    });
-    let Some(note) = note else { return };
+        sequence
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.pitch == l.pitch && window.contains(&n.start))
+            .min_by_key(|(_, n)| n.start)
+            .map(|(i, n)| (i, *n))
+    }) else {
+        return;
+    };
     // Only a real change goes to the engine: a call that changes nothing would still add an undo step.
     if note.velocity == v {
         return;
     }
-    let Some(index) = sequence.notes.iter().position(|n| *n == note) else { return };
     let p = json!({"clip": l.clip, "indices": [index], "values": [v]});
     match app.engine.execute_merged("midi.notes_velocity", &p, "step_velocity") {
         Ok(reply) => {
@@ -398,7 +410,11 @@ fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &m
             } else {
                 super::midi_editor::reconcile_note_history(app, &before);
             }
-            written.insert(step, Note { velocity: v, ..note });
+            // The reply says where the written note went; without it the note is no longer known.
+            match reply["indices"][0].as_u64().and_then(|i| usize::try_from(i).ok()) {
+                Some(i) => written.insert(step, (i, Note { velocity: v, ..note })),
+                None => written.remove(&step),
+            };
         }
         Err(e) => {
             app.show_command_error("midi.notes_velocity", &e);
@@ -458,7 +474,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
         if let Some((_, c)) = app.engine.session().find_clip(ClipId(l.clip))
             && let ClipContent::Midi { sequence } = &c.content
         {
-            shown.extend(drag.written.iter().filter(|(_, n)| sequence.notes.contains(n)).map(|(&step, n)| (step, n.velocity)));
+            shown.extend(drag.written.iter().filter_map(|(&step, w)| Some((step, written_index(&sequence.notes, Some(w))?.1.velocity))));
         }
         drag.column = here;
         drag.y = pos.y;
