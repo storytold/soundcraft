@@ -4022,6 +4022,48 @@ fn escape_during_a_drag_along_a_timebase_ruler_keeps_the_range_last_shown() {
     }
 }
 
+/// A move in the same input as the release does not move where the drag ends, and a drag over the range already selected
+/// still selects it: the clips selected before it are let go.
+#[test]
+fn a_drag_along_a_timebase_ruler_ends_where_the_button_came_up() {
+    let clip = soundcraft_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].id;
+    let mut h = harness_with_ruler("min_secs", &[]);
+    let [from, to, beyond] = [110.0, 430.0, 520.0].map(|dx| ruler_point(&h, dx));
+    let s = h.state().engine.session_arc();
+    let covered = Range::new(sample_at(&s, timeline(&h), from.x), sample_at(&s, timeline(&h), to.x));
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(to);
+    h.step();
+    assert_eq!(h.state().engine.session().edit.selection, covered, "the drag shows the range");
+    h.state_mut().engine.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+    let release = egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.extend([release, egui::Event::PointerMoved(beyond)]);
+    h.run_steps(2);
+    let edit = &h.state().engine.session().edit;
+    assert_eq!(edit.selection, covered, "the range ends where the button came up");
+    assert!(edit.selected_clips.is_empty(), "the range selection lets the clips go: {:?}", edit.selected_clips);
+}
+
+/// A session that replaces the one a drag began in ends the drag: its anchor is not a place in the new session.
+#[test]
+fn a_session_replaced_during_a_drag_along_a_timebase_ruler_ends_the_drag() {
+    let mut h = harness_with_ruler("min_secs", &[]);
+    let [from, to, beyond] = [110.0, 430.0, 520.0].map(|dx| ruler_point(&h, dx));
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(to);
+    h.step();
+    assert!(!h.state().engine.session().edit.selection.is_empty(), "the drag selects a range");
+    h.state_mut().doc_epoch += 1;
+    h.state_mut().engine.execute("edit.select", &json!({"start": 0})).unwrap();
+    h.hover_at(beyond);
+    h.step();
+    h.drop_at(beyond);
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(0), "the old anchor writes nothing in the new session");
+}
+
 /// Unlinked, a drag along a ruler leaves what is selected for editing alone, and the ruler marks the range it set (#1925).
 #[test]
 fn an_unlinked_drag_along_a_timebase_ruler_sets_only_the_timeline_selection() {

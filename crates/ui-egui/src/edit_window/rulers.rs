@@ -138,6 +138,8 @@ fn timeline_selection(s: &Session) -> Range {
 /// moved sideways enough to select a range.
 #[derive(Clone, Copy)]
 struct RulerDrag {
+    /// The document the press was on (`SoundApp::doc_epoch`): a drag does not go on in another session.
+    document: u64,
     from: Samples,
     origin_x: f32,
     slid: bool,
@@ -151,16 +153,23 @@ fn locate_or_select(app: &mut SoundApp, ui: &Ui, s: &Session, tl: Rect, resp: &e
     if resp.drag_started_by(primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
     {
-        let drag = RulerDrag { from: sample_at(s, tl, origin.x).max(0), origin_x: origin.x, slid: false };
+        let drag = RulerDrag { document: app.doc_epoch, from: sample_at(s, tl, origin.x).max(0), origin_x: origin.x, slid: false };
         ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, drag));
     }
     let drag = ui.ctx().memory(|mem| mem.data.get_temp::<RulerDrag>(key));
+    // A session that replaced the one pressed on ends the drag: its anchor is a place in the old one.
+    let replaced = drag.is_some_and(|d| d.document != app.doc_epoch);
+    if replaced {
+        ui.ctx().memory_mut(|mem| mem.data.remove::<RulerDrag>(key));
+    }
+    let drag = drag.filter(|_| !replaced);
     // Escape stops a drag too, but is not a release, not even in the frame of one: the range stays as it was last shown.
     let released = resp.drag_stopped_by(primary) && !ui.input(|i| i.key_pressed(egui::Key::Escape));
     if resp.drag_stopped() {
         ui.ctx().memory_mut(|mem| mem.data.remove::<RulerDrag>(key));
     }
-    let Some(p) = resp.interact_pointer_pos() else { return };
+    // A release is where the button came up, not where the pointer moved to after it in the same input.
+    let Some(p) = (if released { super::drag::released_at(ui.ctx()) } else { None }).or_else(|| resp.interact_pointer_pos()) else { return };
     let at = sample_at(s, tl, p.x).max(0);
     let mut click = resp.clicked();
     if let Some(mut drag) = drag
@@ -170,12 +179,10 @@ fn locate_or_select(app: &mut SoundApp, ui: &Ui, s: &Session, tl: Rect, resp: &e
         if drag.slid {
             let (from, to) = (snap(s, drag.from), snap(s, at));
             let range = Range::new(from.min(to), from.max(to));
-            // While linked, the stored timeline range can lag behind the edit selection that the ruler shows (a command that
-            // moves the edit selection alone), so the range shown is not proof that both hold it.
-            let held = range == timeline_selection(s) && s.edit.timeline_selection == timeline_selection(s);
-            if !held {
-                let _ = app.run("edit.select", json!({"start": range.start, "end": range.end, "timeline": true}));
-            }
+            // Always sent, also for the range shown: the command syncs the stored timeline range with the edit selection while
+            // they are linked, clears the selected clips and sources of a range selection, and starts the counters' stopped
+            // navigation again. It changes nothing in the document when the range is the same.
+            let _ = app.run("edit.select", json!({"start": range.start, "end": range.end, "timeline": true}));
         }
         click = released && !drag.slid;
         if !released {

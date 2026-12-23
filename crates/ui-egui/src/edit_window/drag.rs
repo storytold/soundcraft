@@ -163,7 +163,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Where the first release that left no button down was, if that is in this input. A drag goes on while any button is down,
 /// so another one may have been clicked before, and any of them pressed after.
-fn released_at(ctx: &egui::Context) -> Option<Pos2> {
+pub(super) fn released_at(ctx: &egui::Context) -> Option<Pos2> {
     use egui::PointerButton::{Extra1, Extra2, Middle, Primary, Secondary};
     ctx.input(|i| {
         // Back from the end of the input, with how many buttons are down there.
