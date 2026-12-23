@@ -1317,30 +1317,32 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
     }
 }
 
-/// Whether the mix still plays a send of the muted track `t` somewhere in `r`: one before the fader that is on and
-/// turned up, there or by automation, into a bus an aux or folder listens to.
+/// Whether the mix can still play a send of the muted track `t` somewhere in `r`: one before the fader that is on at
+/// some point and turned up at some point, there or by automation, into a bus an aux or folder listens to. The two are
+/// looked at apart, as the mixer reads the level once a block and the mute at every sample: a send that is on only
+/// while it is down can get a silent stem, but one that is heard is never left out.
 fn sends_while_muted(s: &Session, t: &soundcraft_model::Track, r: Range) -> bool {
-    use soundcraft_model::AutoParam;
+    use soundcraft_model::{AutoParam, Route};
     let lane = |param| t.lane(&param).filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty());
     t.mixer.sends.iter().zip(0u8..).any(|(send, slot)| {
-        send.as_ref().is_some_and(|send| {
-            let (mute, level) = (lane(AutoParam::SendMute(slot)), lane(AutoParam::SendLevel(slot)));
-            // Between two points a mute stays as it is and a level only rises or falls: the points in the range,
-            // its ends and the middles between those show whether the send is ever heard.
-            let last = (r.end - 1).max(r.start);
-            let mut at: Vec<_> =
-                mute.iter().chain(&level).flat_map(|l| l.points.iter().map(|p| p.at)).filter(|at| (r.start..last).contains(at)).collect();
-            at.extend([r.start, last]);
-            at.sort_unstable();
-            let middles: Vec<_> = at.iter().zip(at.iter().skip(1)).map(|(a, b)| a + (b - a) / 2).collect();
-            let on = at.into_iter().chain(middles).any(|at| {
-                !mute.map_or(send.mute, |l| l.value_at(at, 0.0) >= 0.5)
-                    && soundcraft_dsp::db_to_gain(level.map_or(send.level_db, |l| l.value_at(at, send.level_db))) > 0.0
-            });
-            let heard =
-                |o: &soundcraft_model::Track| matches!(o.kind, TrackKind::Aux | TrackKind::Folder) && !o.inactive && o.mixer.input == send.target;
-            send.pre_fader && on && matches!(send.target, soundcraft_model::Route::Bus(_)) && s.tracks.iter().any(heard)
-        })
+        let Some(send) = send.as_ref().filter(|send| send.pre_fader) else { return false };
+        let Route::Bus(bus) = send.target else { return false };
+        // The mixer doesn't follow a send's mute automation from or to an ambisonic format.
+        let ambisonic = t.format.is_ambisonic() || s.bus(bus).is_some_and(|b| b.format.is_ambisonic());
+        let mute = lane(AutoParam::SendMute(slot)).filter(|_| !ambisonic);
+        let level = lane(AutoParam::SendLevel(slot));
+        // Between two points a mute stays as it is and a level only rises or falls: the range's ends and the points
+        // in it show all there is.
+        let last = r.end.saturating_sub(1).max(r.start);
+        let ever = |l: &soundcraft_model::AutomationLane, base: f32, is: fn(f32) -> bool| {
+            let points = l.points.iter().map(|p| p.at).filter(|at| (r.start..last).contains(at));
+            points.chain([r.start, last]).any(|at| is(l.value_at(at, base)))
+        };
+        let up: fn(f32) -> bool = |db| soundcraft_dsp::db_to_gain(db) > 0.0;
+        let heard = |o: &soundcraft_model::Track| matches!(o.kind, TrackKind::Aux | TrackKind::Folder) && !o.inactive && o.mixer.input == send.target;
+        mute.map_or(!send.mute, |l| ever(l, 0.0, |v| v < 0.5))
+            && level.map_or_else(|| up(send.level_db), |l| ever(l, send.level_db, up))
+            && s.tracks.iter().any(heard)
     })
 }
 

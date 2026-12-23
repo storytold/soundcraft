@@ -993,6 +993,9 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
     let nowhere = s.add_bus("Nowhere", soundcraft_model::ChannelFormat::Stereo);
     let ret = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
     s.track_mut(ret).unwrap().mixer.input = soundcraft_model::Route::Bus(verb);
+    let dome = s.add_bus("Dome", soundcraft_model::ChannelFormat::Ambisonics(1));
+    let dome_ret = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Ambisonics(1), Some("Dome"));
+    s.track_mut(dome_ret).unwrap().mixer.input = soundcraft_model::Route::Bus(dome);
     // Name, whether it is muted, and its send: the bus, pre-fader, the send's own mute, and its level. "Lane" ones
     // get automation of the send below.
     let tracks = [
@@ -1006,6 +1009,9 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
         ("Lane down", true, Some((verb, true, false, -6.0))),
         ("Lane later", true, Some((verb, true, false, -6.0))),
         ("Lane rises", true, Some((verb, true, true, -6.0))),
+        ("Lane falls", true, Some((verb, true, true, -6.0))),
+        ("Lane unread", true, Some((dome, true, false, -6.0))),
+        ("Lane unread off", true, Some((dome, true, true, -6.0))),
         ("Plain", true, None),
     ];
     for (i, (name, mute, send)) in tracks.into_iter().enumerate() {
@@ -1032,6 +1038,12 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
         // Heard while the level rises, until the mute: neither point has it both on and turned up.
         ("Lane rises", soundcraft_model::AutoParam::SendMute(0), vec![(0, 0.0), (half, 1.0)]),
         ("Lane rises", soundcraft_model::AutoParam::SendLevel(0), vec![(0, -144.0), (half, 0.0)]),
+        // It is down by the time it is on, but the mixer keeps the level a block starts with.
+        ("Lane falls", soundcraft_model::AutoParam::SendMute(0), vec![(0, 1.0), (100, 0.0)]),
+        ("Lane falls", soundcraft_model::AutoParam::SendLevel(0), vec![(0, 0.0), (100, -144.0)]),
+        // The mixer doesn't follow mute automation of a send to an ambisonic bus, only its own mute.
+        ("Lane unread", soundcraft_model::AutoParam::SendMute(0), vec![(0, 1.0)]),
+        ("Lane unread off", soundcraft_model::AutoParam::SendMute(0), vec![(0, 0.0)]),
     ] {
         let track = s.tracks.iter_mut().find(|t| t.name == name).unwrap();
         let lane = track.lane_mut(&param);
@@ -1048,15 +1060,18 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
     let range = Range::new(0, frames as i64);
     let files = bounce_stems(&e, &dir.to_string_lossy(), range, &opts).unwrap();
     let names: Vec<&str> = files.iter().filter_map(|f| f.rsplit(" - ").next()).collect();
-    assert_eq!(names, ["Drums.wav", "Vocal.wav", "Lane rises.wav"]);
+    assert_eq!(names, ["Drums.wav", "Vocal.wav", "Lane rises.wav", "Lane falls.wav", "Lane unread.wav"]);
 
     let read = |path: &str| craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.channels.swap_remove(0);
     let mix = dir.join("Mix.wav").to_string_lossy().into_owned();
     Bounce::new(e.session_arc(), std::path::Path::new(&mix), range, &opts, None, false, false).unwrap().run().unwrap();
-    let (drums, vocal, rises) = (read(&files[0]), read(&files[1]), read(&files[2]));
-    assert!(vocal.iter().any(|v| v.abs() > 0.01), "the muted track's send is in its stem");
-    let stems = drums.iter().zip(&vocal).zip(&rises).map(|((d, v), r)| d + v + r);
-    let off = read(&mix).iter().zip(stems).map(|(m, sum)| (m - sum).abs()).fold(0.0, f32::max);
+    let mut left = read(&mix);
+    for file in &files {
+        let stem = read(file);
+        assert!(stem.iter().any(|v| v.abs() > 0.01), "{file} is silent");
+        left.iter_mut().zip(&stem).for_each(|(m, v)| *m -= v);
+    }
+    let off = left.iter().map(|m| m.abs()).fold(0.0, f32::max);
     assert!(off < 1e-4, "the stems add up to the mix, off by {off}");
     let _ = std::fs::remove_dir_all(&dir);
 }
