@@ -587,17 +587,21 @@ fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// Goes to the next (`dir` > 0) or previous marker, counted from the playhead while playing and
-/// from the insertion point while stopped.
+/// from the insertion point while stopped. Playback goes on from there, past the end of the
+/// selection or loop it started with. Refused while recording, where a jump would move the take.
 fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
+    if e.transport.recording {
+        let id = if dir > 0 { "markers.next" } else { "markers.previous" };
+        return Err(crate::EngineError::Disabled(id.to_string(), "stop recording first".into()));
+    }
     let s = e.session();
     let playing = e.transport.playing;
-    let cur = if playing {
-        // A jump the host hasn't made yet counts, so two quick steps go two markers on.
-        let pending = e.transport_requests.iter().rev().find_map(|r| if let crate::TransportRequest::Locate(at) = r { Some(*at) } else { None });
-        pending.unwrap_or(e.transport.position)
-    } else {
-        s.edit.selection.start
-    };
+    // A jump the host hasn't made yet counts, so two quick steps go two markers on.
+    let pending = e.transport_requests.iter().rev().find_map(|r| match r {
+        crate::TransportRequest::Locate(at) | crate::TransportRequest::PlayFrom(at) if playing => Some(*at),
+        _ => None,
+    });
+    let cur = pending.unwrap_or(if playing { e.transport.position } else { s.edit.selection.start });
     let starts = || s.markers.iter().map(|m| m.start);
     let before = |at: i64| starts().filter(|t| *t < at).max();
     let target = if dir > 0 {
@@ -605,14 +609,14 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
     } else {
         // Playback has moved on since the last step back: a marker only just passed is where that
         // step went, so go to the one before it when there is one.
-        let just_passed = if playing { s.sample_rate.samples(JUST_PASSED_SECS) } else { 0 };
-        before(cur.saturating_sub(just_passed)).or_else(|| before(cur))
+        let grace = if playing && pending.is_none() { s.sample_rate.samples(JUST_PASSED_SECS) } else { 0 };
+        before(cur).map(|near| if cur.saturating_sub(near) <= grace { before(near).unwrap_or(near) } else { near })
     };
     let Some(t) = target else { return Ok(json!({"moved": false})) };
     let s = e.session_mut();
     s.edit.selection = soundcraft_time::Range::point(t);
     s.edit.playhead = t;
-    e.transport_requests.push(crate::TransportRequest::Locate(t));
+    e.transport_requests.push(if playing { crate::TransportRequest::PlayFrom(t) } else { crate::TransportRequest::Locate(t) });
     Ok(json!({"at": t}))
 }
 
@@ -910,6 +914,26 @@ mod tests {
         e.transport.position = 0;
         e.execute("markers.next", &json!({})).unwrap();
         assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
+
+        // Two steps back too, with no marker skipped.
+        e.transport_requests.clear();
+        e.transport.position = 11 * second;
+        e.execute("markers.previous", &json!({})).unwrap();
+        assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
+
+        // Playback goes on from the marker, past the end of the selection or loop it started with.
+        assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::PlayFrom(6 * second)));
+
+        // Of two markers just passed, only the nearer one is skipped.
+        e.execute("markers.add", &json!({"at": 6 * second - second / 5})).unwrap();
+        e.transport_requests.clear();
+        e.transport.position = 6 * second + second / 5;
+        assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(6 * second - second / 5));
+
+        // A take isn't moved.
+        e.transport.recording = true;
+        assert!(e.execute("markers.next", &json!({})).is_err());
+        e.transport.recording = false;
 
         // Stopped, they count from the edit cursor as before, however close the marker is.
         e.transport.playing = false;

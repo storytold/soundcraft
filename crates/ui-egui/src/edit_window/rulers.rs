@@ -621,8 +621,10 @@ fn stop_name(stop: &MarkerStop) -> String {
 
 /// Recall marker `m`, and pick it for the Color Palette. The sample it went to, as the engine
 /// resolved the marker's id (it may have moved since `m` was read); `None` when the recall was refused.
-fn go_to(app: &mut SoundApp, m: &MemoryLocation) -> Option<Samples> {
-    let went = app.run("markers.recall", json!({"id": m.id.0})).ok()?;
+/// A marker `clicked` in the ruler keeps the view, see [`SoundApp::recall_clicked_marker`].
+fn go_to(app: &mut SoundApp, m: &MemoryLocation, clicked: bool) -> Option<Samples> {
+    let marker = json!({"id": m.id.0});
+    let went = if clicked { app.recall_clicked_marker(marker) } else { app.run("markers.recall", marker) }.ok()?;
     crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Markers, m.id.0);
     Some(went["at"].as_i64().unwrap_or(m.start))
 }
@@ -787,7 +789,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                 let _ = app.run("markers.delete", json!({"id": m.id.0}));
             } else {
                 // Only a recall picks the marker for the palette; a deleted one is nothing to colour.
-                go_to(app, m);
+                go_to(app, m, true);
             }
         }
     }
@@ -805,7 +807,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
 /// went (where the engine recalled it, not where `m` was painted), or, when the recall was refused
 /// (the marker is gone), the refusal the command put on the status line.
 pub(super) fn go_to_and_say(app: &mut SoundApp, s: &Session, m: &MemoryLocation) {
-    if let Some(at) = go_to(app, m) {
+    if let Some(at) = go_to(app, m, false) {
         app.ui.status = super::track_markers::position_line(s, &MemoryLocation { start: at, ..m.clone() });
     }
     app.ui.announce_status();
@@ -901,7 +903,7 @@ fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation,
         if by_key(&go) {
             go_to_and_say(app, s, m);
         } else {
-            go_to(app, m);
+            go_to(app, m, false);
         }
         ui.close();
     }

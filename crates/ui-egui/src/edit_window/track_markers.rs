@@ -153,8 +153,8 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
             if b.markers.len() > 1 {
                 open_picker(ui, pick_id, b, lane);
             } else {
-                let command = if modifiers.alt { "markers.delete" } else { "markers.recall" };
-                let _ = app.run(command, json!({"number": b.markers[0].number}));
+                let marker = json!({"number": b.markers[0].number});
+                let _ = if modifiers.alt { app.run("markers.delete", marker) } else { app.recall_clicked_marker(marker) };
             }
         }
     }

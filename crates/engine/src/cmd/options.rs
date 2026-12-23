@@ -28,7 +28,20 @@ pub fn specs() -> Vec<CommandSpec> {
         toggle!("options.tab_to_transient", "Tab to Transient", ["Options"], Some("Cmd+Alt+Tab"), tab_to_transient),
         toggle!("options.mirrored_midi", "Mirrored MIDI Editing", ["Options"], None, mirrored_midi),
         toggle!("options.automation_follows_edit", "Automation Follows Edit", ["Options"], None, automation_follows_edit),
-        toggle!("options.markers_follow_edit", "Markers Follow Edit", ["Options"], None, markers_follow_edit),
+        cmd!(
+            noundo "options.markers_follow_edit",
+            "Markers Follow Edit",
+            ["Options"],
+            None,
+            "{value?: bool} — stores the option, kept with the session. Edits don't move markers yet: it changes nothing else",
+            always,
+            |e, p| {
+                let s = e.session_mut();
+                let on = p.get("value").and_then(Value::as_bool).unwrap_or(!s.edit.markers_follow_edit);
+                s.edit.markers_follow_edit = on;
+                Ok(json!({"value": on, "implemented": false, "note": "edits don't move markers yet: the option is stored but changes nothing else"}))
+            }
+        ),
         toggle!("options.layered_editing", "Layered Editing", ["Options"], None, layered_editing),
         toggle!("options.click", "Click", ["Options"], None, click),
         toggle!("options.countoff", "Count Off", [], None, countoff),

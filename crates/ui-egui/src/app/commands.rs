@@ -207,12 +207,7 @@ impl SoundApp {
                 match id {
                     "edit.move_clips" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
-                    // Playback has its own way of following the playhead.
-                    "markers.recall" | "markers.next" | "markers.previous" if !self.is_playing() => {
-                        if let Some(at) = v["at"].as_i64() {
-                            self.scroll_into_view(at, 0.25);
-                        }
-                    }
+                    "markers.recall" | "markers.next" | "markers.previous" => self.show_marker_gone_to(&v),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     _ => {}
                 }
@@ -254,6 +249,27 @@ impl SoundApp {
                     self.pending_send_pre_fader.entry((track.id, slot)).or_insert(before.pre_fader);
                 }
             }
+        }
+    }
+
+    /// Recalls a marker clicked in the timeline. The view stays where it is, so the second press of
+    /// a double-click lands on the marker the first one did.
+    pub(crate) fn recall_clicked_marker(&mut self, params: Value) -> Result<Value, String> {
+        let scroll = self.engine.session().edit.zoom.scroll;
+        let went = self.run("markers.recall", params);
+        if self.engine.session().edit.zoom.scroll != scroll {
+            let _ = self.engine.execute("view.scroll", &serde_json::json!({ "to": scroll }));
+        }
+        went
+    }
+
+    /// Scrolls to the marker a command went to, if it is out of view. Playback has its own way of
+    /// following the playhead.
+    fn show_marker_gone_to(&mut self, result: &Value) {
+        if !self.is_playing()
+            && let Some(at) = result["at"].as_i64()
+        {
+            self.scroll_into_view(at, 0.25);
         }
     }
 

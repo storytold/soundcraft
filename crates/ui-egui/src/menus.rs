@@ -494,7 +494,11 @@ pub fn unavailable(id: &str, path: &str) -> Option<String> {
 /// The command or menu leaf [`unavailable`] refuses, and what is missing, in English.
 fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'static str)> {
     let command = NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| (id, *why));
-    command.or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
+    command.or_else(|| {
+        // `ui.menu.invoke` may name only the command. Mix Window Views share one, which works for the others.
+        let named = |leaf: &str| path.is_empty() && id != "view.mix_section" && catalog::implemented_by(leaf, &[]).as_deref() == Some(id);
+        NOT_AVAILABLE_YET.iter().find(|(leaf, _)| *leaf == path || named(leaf)).map(|(leaf, why)| (*leaf, *why))
+    })
 }
 
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
@@ -1620,10 +1624,12 @@ mod tests {
             assert_eq!(state(path), (false, false), "{path}");
             assert!(says_not_available_yet(path), "{path} says why on hover");
             assert!(unavailable(&id, path).is_some(), "`ui.menu.invoke` refuses {path}");
+            assert!(unavailable(&id, "").is_some(), "and by its command alone");
         }
         for path in ["View > Marker Displays > Track Lane", "View > Marker Displays > Track Lane Color"] {
             assert!(state(path).0, "{path} works, so it stays available");
         }
+        assert_eq!(unavailable("view.mix_section", ""), None, "the other Mix views work");
     }
 
     /// Views › All turns on every view the menu offers, leaves the unavailable ones off, and

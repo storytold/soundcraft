@@ -14,6 +14,18 @@ macro_rules! flag {
     };
 }
 
+/// A flag nothing draws yet: it is stored, and the result says that's all.
+macro_rules! stored_flag {
+    ($id:literal, $label:literal, [$($m:literal),*], $flag:literal) => {
+        cmd!(noundo $id, $label, [$($m),*], None, "{value?: bool} (toggles when omitted) — stored with the session; nothing shows it yet", always, |e, p| {
+            let mut result = toggle_flag(e, p, $flag)?;
+            result["implemented"] = json!(false);
+            result["note"] = json!("not implemented yet: the setting is stored but changes nothing you see");
+            Ok(result)
+        })
+    };
+}
+
 /// A radio item: turns its flag on and the rest of its group off.
 macro_rules! radio {
     ($id:literal, $label:literal, [$($m:literal),*], $flag:literal, $group:expr) => {
@@ -123,8 +135,8 @@ pub fn specs() -> Vec<CommandSpec> {
         // Marker displays.
         flag!("view.marker_track_lane", "Track Lane", ["View", "Marker Displays"], "view.marker.track_lane"),
         flag!("view.marker_ruler_lines", "Ruler Lines", ["View", "Marker Displays"], "view.marker.ruler_lines"),
-        flag!("view.marker_folder_lines", "Folder Lines", ["View", "Marker Displays"], "view.marker.folder_lines"),
-        flag!("view.marker_ruler_lane_color", "Ruler Lane Color", ["View", "Marker Displays"], "view.marker.ruler_lane_color"),
+        stored_flag!("view.marker_folder_lines", "Folder Lines", ["View", "Marker Displays"], "view.marker.folder_lines"),
+        stored_flag!("view.marker_ruler_lane_color", "Ruler Lane Color", ["View", "Marker Displays"], "view.marker.ruler_lane_color"),
         flag!("view.marker_track_lane_color", "Track Lane Color", ["View", "Marker Displays"], "view.marker.track_lane_color"),
         // Other displays.
         flag!("view.midi_input_display", "MIDI Input Display", ["View", "Other Displays"], "view.midi_input_display"),
