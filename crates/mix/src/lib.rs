@@ -454,7 +454,12 @@ impl MixEngine {
     /// and resets them. Some instruments (MODO BASS 2) finish setting up in the background once
     /// they process audio, and then cut off every note that sounds. A render is far ahead by then,
     /// so silence alone doesn't cover it. Offline only: it allocates and sleeps.
-    pub(crate) fn warm_up_instruments(&mut self, s: &Session, pos: Samples, seconds: f64, settle: std::time::Duration) {
+    ///
+    /// Some ask to be restarted once they process (CLAP). That happens here, before anything
+    /// sounds: after the first block it would cut off the notes held then. A restarted instrument
+    /// is cold again, and nothing tells which ones restarted, so all run on silence once more.
+    /// True when a latency changed, as from [`MixEngine::idle_plugins`].
+    pub(crate) fn warm_up_instruments(&mut self, s: &Session, pos: Samples, seconds: f64, settle: std::time::Duration) -> bool {
         self.ensure_synced(s);
         let frames = (f64::from(self.sample_rate) * seconds) as usize;
         let mut warmed = Vec::new();
@@ -466,14 +471,23 @@ impl MixEngine {
             }
         }
         if warmed.is_empty() {
-            return;
+            return false;
         }
         std::thread::sleep(settle);
-        for id in warmed {
-            if let Some(inst) = self.strips.get_mut(&id).and_then(|strip| strip.instrument.as_mut()) {
+        let mut changed = false;
+        for t in s.tracks.iter().filter(|t| warmed.contains(&t.id)) {
+            let Some(strip) = self.strips.get_mut(&t.id) else { continue };
+            if let Some(inst) = &mut strip.instrument {
+                let before = inst.plugin.latency();
+                inst.plugin.idle();
+                changed |= inst.plugin.latency() != before;
+            }
+            strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
+            if let Some(inst) = &mut strip.instrument {
                 inst.plugin.reset();
             }
         }
+        changed
     }
 
     /// Main-thread time for every plugin ([`Plugin::idle`]): offline renders give it between

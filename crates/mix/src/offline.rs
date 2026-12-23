@@ -106,24 +106,22 @@ impl RangeRender {
             return None;
         }
         let n = (self.total - self.done).min(self.eng.max_block());
-        if self.done == 0 {
-            self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
-        }
+        let changed = self.done == 0 && self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
         self.render(s, self.start + self.done as i64, n);
         // Hosted plugins may only find their latency once they process, and apply it when they
         // are restarted. If one did on the first block, start over from a clean state, so that
         // block and the latency trimmed off it line up too. The head trim is the first block's:
         // a later change (an automated lookahead) moves the alignment from that block on, as in
         // playback, since the audio before it has already gone out.
-        if self.eng.idle_plugins() && self.done == 0 {
+        if (self.eng.idle_plugins() || changed) && self.done == 0 {
             // A plugin may settle in more than one step: start over until none changes, a few
             // times at most.
             let mut settled = false;
             for _ in 0..FIRST_BLOCK_TRIES {
                 self.eng.reset_and_reprepare();
-                self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+                let changed = self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
                 self.render(s, self.start, n);
-                if !self.eng.idle_plugins() {
+                if !self.eng.idle_plugins() && !changed {
                     settled = true;
                     break;
                 }

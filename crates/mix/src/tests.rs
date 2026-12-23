@@ -2913,6 +2913,74 @@ fn a_note_at_the_start_of_a_render_waits_for_no_instrument() {
     }
 }
 
+/// A [`SlowStart`] that asks to be restarted when it first processes, like a CLAP plugin: the next
+/// `idle` does it, which stops its notes and makes it cold again, with the same latency.
+struct RestartsOnce {
+    inner: SlowStart,
+    asks: Option<bool>,
+}
+
+impl Plugin for RestartsOnce {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn note_on(&mut self, at: usize, note: u8, velocity: u8) {
+        self.inner.note_on(at, note, velocity);
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.asks.get_or_insert(true);
+        self.inner.process(io, frames);
+    }
+    fn latency(&self) -> usize {
+        self.inner.latency()
+    }
+    fn idle(&mut self) {
+        if self.asks == Some(true) {
+            self.asks = Some(false);
+            self.inner.note = false;
+            self.inner.ran = 0;
+        }
+        self.inner.idle();
+    }
+}
+
+/// An instrument that asks to be restarted once it processes gets that before the render, not
+/// after its first block: a note held there would stop, as the latency stays the same and nothing
+/// is rendered again.
+#[test]
+fn a_restart_an_instrument_asks_for_does_not_cut_off_the_first_note() {
+    let mut s = Session::default();
+    let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.restarts"));
+    let cid = s.new_clip_id();
+    let mut notes = soundcraft_midi::Sequence::default();
+    notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 });
+    s.track_mut(inst).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "note", 0, 96_000, notes));
+    let inner = SlowStart { inner: LateLatency::new(0), need: 6144, ran: 0, first: None, note: false };
+    let plugin = RestartsOnce { inner, asks: None };
+    let mut r = RangeRender::new(&s, None, Range::new(0, 9600), 512);
+    r.engine().set_external_instances(true);
+    r.engine().adopt(vec![PreparedInstance { track: inst, slot: INSTRUMENT_SLOT, id: "clap:test.restarts".into(), ch: 2, plugin: Box::new(plugin) }]);
+    let mut out = Vec::new();
+    while let Some((chunk, k)) = r.next_block(&s) {
+        out.extend_from_slice(&chunk[0][..k]);
+    }
+    assert_eq!(out.len(), 9600);
+    assert_eq!(out.iter().position(|x| x.abs() < 0.1), None, "where the note stops");
+}
+
 /// A master fader's breakpoint acts on its own sample too.
 #[test]
 fn master_volume_automation_follows_its_breakpoints_in_any_block_size() {
