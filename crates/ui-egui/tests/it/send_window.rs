@@ -2,9 +2,9 @@
 //! another send by clicking that send's level, closed by clicking the same one again. Creating a send
 //! opens it too.
 
-use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
+use egui::{Event, Modifiers, PointerButton, Pos2, os::OperatingSystem, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
@@ -48,7 +48,7 @@ fn press(h: &mut Harness<SoundApp>, at: Pos2, pressed: bool, modifiers: Modifier
 #[test]
 fn a_sends_level_opens_its_send_window() {
     let (mut h, vox) = harness();
-    h.get_by_label("Send A level for Vox").click();
+    h.get_by_label("Verb, Send A level for Vox").click();
     h.run_steps(3);
     assert_eq!(h.state().ui.send_window, Some((vox, 0)));
     assert!(h.query_by_label_contains("Vox · Send A").is_some());
@@ -70,11 +70,11 @@ fn a_sends_level_opens_its_send_window() {
     assert_eq!(level(&h, 0), -144.0, "the fader goes down to −∞");
     assert_eq!(level(&h, 1), -10.0);
 
-    h.get_by_label("Send B level for Vox").click();
+    h.get_by_label("Delay, Send B level for Vox").click();
     h.run_steps(3);
     assert_eq!(h.state().ui.send_window, Some((vox, 1)), "another send's level moves the window there");
     assert!(h.query_by_label_contains("Vox · Send B").is_some());
-    h.get_by_label("Send B level for Vox").click();
+    h.get_by_label("Delay, Send B level for Vox").click();
     h.run_steps(3);
     assert_eq!(h.state().ui.send_window, None, "clicking the same send again closes it");
     assert!(h.query_by_label_contains("Vox · Send").is_none());
@@ -85,11 +85,11 @@ fn a_sends_level_opens_its_send_window() {
 #[test]
 fn a_new_send_shows_its_fader_at_once() {
     let (mut h, vox) = harness();
-    h.get_by_label("Send A level for Vox").click();
+    h.get_by_label("Verb, Send A level for Vox").click();
     h.run_steps(3);
     assert!(h.query_by_label_contains("Vox · Send A").is_some());
 
-    h.get_by_label("Send C for Vox").click();
+    h.get_by_label("c, Send C for Vox").click();
     h.run_steps(3);
     // Send A's own "Verb" label is on screen too, so pick the menu's button.
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Verb").click();
@@ -111,11 +111,11 @@ fn a_new_send_shows_its_fader_at_once() {
 #[test]
 fn escape_closes_the_send_window_after_menus_and_typing() {
     let (mut h, vox) = harness();
-    h.get_by_label("Send A level for Vox").click();
+    h.get_by_label("Verb, Send A level for Vox").click();
     h.run_steps(3);
 
     // A right-click menu on top takes the first Escape.
-    let at = h.get_by_label("Send A level for Vox").rect().center();
+    let at = h.get_by_label("Verb, Send A level for Vox").rect().center();
     h.hover_at(at);
     for pressed in [true, false] {
         h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
@@ -144,4 +144,91 @@ fn escape_closes_the_send_window_after_menus_and_typing() {
     h.run_steps(3);
     assert_eq!(h.state().ui.send_window, None);
     assert_eq!(level(&h, 0), -10.0);
+}
+
+/// #2017: on a used send, a click on the name opens the send's fader, and a click on the letter
+/// opens the menu to change or remove the send. Both are pointer clicks inside the slot, so the
+/// test holds whichever widget the slot is split into.
+#[test]
+fn a_sends_name_opens_its_fader_and_its_letter_its_menu() {
+    let (mut h, vox) = harness();
+    // Each control's name starts with the text it shows: the letter "a", and the destination "Verb".
+    for (shows, control) in [("a", "Send A for Vox"), ("Verb", "Send A level for Vox")] {
+        let names: Vec<String> = h.query_all_by_label_contains(control).filter_map(|n| n.accesskit_node().label()).collect();
+        assert_eq!(names.len(), 1, "one {control} control, found {names:?}");
+        assert!(names[0].starts_with(shows), "{:?} should start with the visible {shows:?}", names[0]);
+    }
+    let slot = h.get_by_label("a, Send A for Vox").rect().union(h.get_by_label("Verb, Send A level for Vox").rect());
+    let (name, letter) = (slot.center(), egui::pos2(slot.min.x + 4.0, slot.center().y));
+    let click = |h: &mut Harness<SoundApp>, at: Pos2| {
+        h.hover_at(at);
+        press(h, at, true, Modifiers::NONE);
+        press(h, at, false, Modifiers::NONE);
+        h.run_steps(3);
+    };
+
+    click(&mut h, name);
+    assert_eq!(h.state().ui.send_window, Some((vox, 0)), "the name opens send A's fader");
+    assert!(h.query_by_label("Remove send").is_none(), "and no menu");
+    click(&mut h, name);
+    assert_eq!(h.state().ui.send_window, None, "a second click closes it, as on the level icon");
+
+    click(&mut h, letter);
+    assert!(h.query_by_label("Remove send").is_some(), "the letter opens the change/remove menu");
+    assert_eq!(h.state().ui.send_window, None, "and not the fader");
+}
+
+/// Cmd-click (Mac) / Ctrl-click (Windows) toggles a send's mute without opening the Send window or
+/// the destination menu, from both the level icon and the route area; a plain click still opens the window.
+#[test]
+fn cmd_or_ctrl_click_toggles_a_sends_mute() {
+    for os in [OperatingSystem::Mac, OperatingSystem::Windows] {
+        let (mut h, vox) = harness();
+        h.ctx.set_os(os);
+        h.run_steps(2);
+        let muted = |h: &Harness<SoundApp>| h.state().engine.session().tracks[0].mixer.sends[0].as_ref().unwrap().mute;
+        assert!(!muted(&h), "{os:?}");
+
+        // What egui-winit reports for the platform's primary modifier: ⌘ on macOS, Ctrl elsewhere.
+        let cmd = if os == OperatingSystem::Mac {
+            Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE }
+        } else {
+            Modifiers { ctrl: true, command: true, ..Modifiers::NONE }
+        };
+        let mute_click = |h: &mut Harness<SoundApp>, at: Pos2| {
+            h.event(Event::ModifiersChanged(cmd));
+            for pressed in [true, false] {
+                h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: cmd });
+                h.step();
+            }
+            h.event(Event::ModifiersChanged(Modifiers::NONE));
+            h.run_steps(2);
+        };
+
+        let toggled = |h: &Harness<SoundApp>, label: &str| h.get_by_label(label).accesskit_node().toggled();
+        let (on, off) = (Some(egui::accesskit::Toggled::True), Some(egui::accesskit::Toggled::False));
+        assert_eq!(toggled(&h, "a, Send A for Vox"), off, "{os:?}: the slot reports an unmuted send");
+        assert_eq!(toggled(&h, "Verb, Send A level for Vox"), off, "{os:?}");
+
+        let at = h.get_by_label("Verb, Send A level for Vox").rect().center();
+        mute_click(&mut h, at);
+        assert!(muted(&h), "{os:?}: the level icon mutes the send");
+        assert_eq!(h.state().ui.send_window, None, "{os:?}: no Send window opened");
+        assert!(h.query_by_label("new stereo bus").is_none(), "{os:?}: no destination menu opened");
+        assert_eq!(toggled(&h, "a, Send A for Vox"), on, "{os:?}: both controls report the mute");
+        assert_eq!(toggled(&h, "Verb, Send A level for Vox"), on, "{os:?}");
+
+        mute_click(&mut h, at);
+        assert!(!muted(&h), "{os:?}: a second mute-click unmutes");
+        assert_eq!(toggled(&h, "Verb, Send A level for Vox"), off, "{os:?}");
+
+        let route = h.get_by_label("a, Send A for Vox").rect().center();
+        mute_click(&mut h, route);
+        assert!(muted(&h), "{os:?}: the route area mutes the send too");
+        assert!(h.query_by_label("new stereo bus").is_none(), "{os:?}: the destination menu stayed shut");
+
+        h.get_by_label("Verb, Send A level for Vox").click();
+        h.run_steps(3);
+        assert_eq!(h.state().ui.send_window, Some((vox, 0)), "{os:?}: a plain click still opens the window");
+    }
 }
