@@ -465,12 +465,15 @@ fn reveal_here(request: Option<Option<egui::ViewportId>>, here: Option<egui::Vie
     }
 }
 
-/// Whether the Tracks and Groups panel shows in the main window's layout: open, and not behind another tab. The layout
-/// may not have been drawn since the panel was opened or closed in the other window, so that is applied to a copy first.
-pub(crate) fn tracks_in_front(app: &crate::SoundApp) -> bool {
-    let workspace = if app.ui.window == crate::MainWindow::Edit { &app.ui.docking } else { &app.ui.mix_docking };
+/// Whether `panel` shows in the main window's layout: open, and not behind another tab. The layout may not have been
+/// drawn since a panel was opened or closed (in the other window, or by a command earlier in this input pass), so the
+/// panel sync the next draw starts with is applied to a copy first: it restores every panel the marks ask for, and a
+/// restored panel may take the front of a tab group.
+pub(crate) fn in_front(app: &crate::SoundApp, panel: Panel) -> bool {
+    let edit = app.ui.window == crate::MainWindow::Edit;
+    let workspace = if edit { &app.ui.docking } else { &app.ui.mix_docking };
     let mut workspace = workspace.clone();
-    set_visible(&mut workspace, Panel::Tracks, app.ui.show_tracks_list).is_ok() && workspace.layout().panel_state(&Panel::Tracks) == PanelState::Front
+    sync(&mut workspace, app, edit, None).is_ok() && workspace.layout().panel_state(&panel) == PanelState::Front
 }
 
 /// Whether `edit`'s layout is on screen: both are with Mix in its own window, else only the main window's.

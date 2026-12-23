@@ -265,11 +265,17 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let typing = in_window && ctx.text_edit_focused();
     let search_before = app.ui.show_search;
     let mut may_edit = false;
+    // A click, or Enter or Space for the focused control (the a-z button gives the Keyboard Focus back), earlier in
+    // the pass: the widgets run after this and may move the focus, or end the list's, so the keys after it are no
+    // longer the list's.
+    let mut list_ends = false;
     for event in events {
         let Some((key, physical, mods, repeat)) = event else {
             may_edit = true;
+            list_ends = true;
             continue;
         };
+        list_ends |= wants_keys && matches!(key, Key::Enter | Key::Space);
         // A shortcut that opened a dialog holding back the shortcuts (Ctrl+S asking where to save
         // a new session) ends the pass: the keys after it belong to that dialog, not to the session
         // behind it, and the focus state read above no longer applies.
@@ -281,6 +287,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // as the one before may have opened a dialog.
         if let Some(c) = crate::panels::list_focus::typed(key, mods)
             && !transport
+            && !list_ends
             && !covered(app, ctx)
             && let Some(list) = crate::panels::list_focus::focused_list(app, ctx)
             && (c != '-' || list == crate::panels::list_focus::List::Clips)

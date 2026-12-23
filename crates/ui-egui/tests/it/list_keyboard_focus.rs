@@ -282,3 +282,28 @@ fn a_hyphen_in_a_clip_name_does_not_nudge_the_clip() {
     }
     assert_eq!(h.state().ui.status, "Selected Zulu-Two_3", "the last character found it again");
 }
+
+/// Enter on the a-z button gives the Keyboard Focus back, so a letter after it in the same pass is no group key.
+#[test]
+fn a_letter_right_after_the_button_gave_the_focus_back_is_not_the_lists() {
+    let mut h = harness();
+    take_focus(&mut h, GROUPS);
+    assert!(h.get_by_role_and_label(Role::Button, GROUPS).is_focused());
+    let before = drums(&h);
+    h.input_mut().events.extend([key(Key::Enter, Modifiers::NONE), key(Key::A, Modifiers::NONE)]);
+    h.run_steps(2);
+    assert!(!on(&h, GROUPS));
+    assert_eq!(drums(&h), before);
+}
+
+/// A panel hidden by a command just before the letter is gone from the next draw, so the letter is not its list's.
+#[test]
+fn a_group_letter_right_after_the_panel_was_hidden_is_not_the_lists() {
+    let mut h = harness();
+    take_focus(&mut h, GROUPS);
+    let before = drums(&h);
+    h.state_mut().ui.show_tracks_list = false;
+    h.input_mut().events.push(key(Key::A, Modifiers::NONE));
+    h.run_steps(2);
+    assert_eq!(drums(&h), before);
+}

@@ -70,9 +70,12 @@ pub(crate) fn focused_list(app: &SoundApp, ctx: &egui::Context) -> Option<List> 
     let key = list.shown_key(ctx);
     let (shown, button, window) = ctx.data(|d| d.get_temp::<(u64, egui::Id, crate::MainWindow)>(key))?;
     let free = !crate::framework::widget_has_keyboard(ctx) || ctx.memory(|m| m.focused()) == Some(button);
-    // A key just before this one may have changed the window. Both windows show the Tracks and Groups panel; the
-    // Clip List is only in the Edit window.
-    let here = window == app.ui.window || list == List::Groups && crate::docking::tracks_in_front(app);
+    // A key or command just before this one may have changed the window or hidden the panel, and the layout has not
+    // been drawn since. Both windows show the Tracks and Groups panel; the Clip List is only in the Edit window.
+    let here = match list {
+        List::Clips => window == app.ui.window && crate::docking::in_front(app, crate::docking::Panel::Clips),
+        List::Groups => crate::docking::in_front(app, crate::docking::Panel::Tracks),
+    };
     (free && here && shown.saturating_add(1) >= ctx.cumulative_pass_nr()).then_some(list)
 }
 
