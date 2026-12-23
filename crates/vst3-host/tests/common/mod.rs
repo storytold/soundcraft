@@ -26,6 +26,27 @@ pub fn set_fixture_echo_memory(enabled: bool) {
     unsafe { set(enabled) };
 }
 
+/// Turns on the messages Fixture Gain sends itself on this thread (see `fixture_set_messages` in the
+/// fixture): 0 off, 1 on, 2 and 3 on with a component or a controller that fails to start.
+#[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
+pub fn set_fixture_messages(mode: u32) {
+    type SetMode = unsafe extern "C" fn(u32);
+    let lib = unsafe { libloading::Library::new(fixture_library()) }.expect("open fixture library");
+    let set: libloading::Symbol<SetMode> = unsafe { lib.get(b"fixture_set_messages\0") }.expect("fixture_set_messages symbol");
+    unsafe { set(mode) };
+}
+
+/// How many of those messages arrived since the last call, and how many of them for an object that
+/// was gone.
+#[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
+pub fn take_fixture_messages() -> (u32, u32) {
+    type Take = unsafe extern "C" fn() -> u64;
+    let lib = unsafe { libloading::Library::new(fixture_library()) }.expect("open fixture library");
+    let take: libloading::Symbol<Take> = unsafe { lib.get(b"fixture_take_messages\0") }.expect("fixture_take_messages symbol");
+    let n = unsafe { take() };
+    (n as u32, (n >> 32) as u32)
+}
+
 /// The fixture's `setActive`/`setProcessing` calls made on the calling thread since the last
 /// call, oldest first. The host already loaded the library; opening it again shares that copy.
 #[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it

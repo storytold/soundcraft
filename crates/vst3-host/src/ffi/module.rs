@@ -466,6 +466,9 @@ impl Bundle {
         let component = self.create::<sv::IComponent>(cid).ok_or_else(|| err("factory cannot create the component"))?;
         // SAFETY: fresh component; the host context outlives it (owned by the returned Instance).
         if !ok(unsafe { component.initialize(host_unknown) }) {
+            // It goes without `Instance`'s drop: what it already posted must not outlive it either.
+            #[cfg(windows)]
+            self.deliver_waiting_messages();
             return Err(err("component initialize failed"));
         }
         let mut inst = Instance {
@@ -508,6 +511,8 @@ impl Bundle {
                     inst.controller = Some(c);
                     inst.controller_initialized = true;
                 } else {
+                    #[cfg(windows)]
+                    self.deliver_waiting_messages();
                     log::warn!("vst3 {name}: controller initialize failed; parameters unavailable");
                 }
             }
