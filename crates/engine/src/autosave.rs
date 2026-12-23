@@ -433,7 +433,7 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     }
     let session = left.dir.join(SESSION);
     let links = left.origin.as_deref().map_or(session.as_path(), Path::new);
-    let mut missing = open_session_linked(&mut r, &session, links)?;
+    let mut missing = open_session_linked(&mut r, &session, links, true)?;
     let mut s = r.session().clone();
     let mut keep_plan = None;
     let unfinished = unfinished_takes(e, left, &s, &mut missing, &mut keep_plan);
@@ -726,6 +726,228 @@ fn is_take_header(head: &[u8], block: u64, header: impl Fn(u64) -> std::io::Resu
 /// Delete a leftover autosave.
 pub fn discard(left: &Leftover) {
     let _ = std::fs::remove_dir_all(&left.dir);
+}
+
+/// Folders inside the autosave folder are read this deep for what they mention.
+#[cfg(not(target_arch = "wasm32"))]
+const IMPORT_DEPTH: usize = 4;
+
+/// How long a converted import must have been unused before it is removed. A SoundCraft from
+/// before the marks doesn't hold them, so one still open may need a file only its Undo knows of.
+#[cfg(not(target_arch = "wasm32"))]
+const UNUSED_FOR: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 60 * 60);
+
+/// The most of that wait the time between two starts counts for. Where the clock was far wrong at
+/// one start and right at the next, the jump is not the whole wait.
+#[cfg(not(target_arch = "wasm32"))]
+const MOST_AT_ONCE: std::time::Duration = std::time::Duration::from_secs(5 * 24 * 60 * 60);
+
+/// What a mark says while its import is unused. Only a whole line counts, so one cut short is never
+/// read as another time.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub(crate) struct Unused {
+    /// The seconds waited.
+    waited: u64,
+    /// The last start that found it unused, in seconds since 1970.
+    seen: u64,
+}
+
+/// Opens the mark of a converted import to lock it and note in it how long it is unused.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_mark(mark: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).open(mark)
+}
+
+/// Notes in a mark held here how long its import is unused, or that it is needed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_unused(mut mark: &std::fs::File, unused: Option<Unused>) -> std::io::Result<()> {
+    use std::io::{Seek as _, Write as _};
+    if mark.metadata()?.len() > 0 {
+        mark.set_len(0)?;
+    } else if unused.is_none() {
+        return Ok(());
+    }
+    mark.rewind()?;
+    if let Some(Unused { waited, seen }) = unused {
+        mark.write_all(format!("unused for {waited} seconds, seen at {seen}\n").as_bytes())?;
+    }
+    mark.sync_all()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn unused(mut mark: &std::fs::File) -> Option<Unused> {
+    use std::io::{Read as _, Seek as _};
+    let mut text = String::new();
+    mark.rewind().ok()?;
+    mark.take(128).read_to_string(&mut text).ok()?;
+    let (waited, seen) = text.strip_prefix("unused for ")?.strip_suffix('\n')?.split_once(" seconds, seen at ")?;
+    Some(Unused { waited: waited.parse().ok()?, seen: seen.parse().ok()? })
+}
+
+/// The folder of a converted import that may be unused: its mark is held here, so no other
+/// process takes it up meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+struct UnusedImport {
+    dir: PathBuf,
+    /// The folder's name, unlike any other: whatever needs its file mentions it.
+    name: String,
+    mark: PathBuf,
+    lock: std::fs::File,
+}
+
+/// Removes the converted imports of sessions never saved under the autosave folder `root` that
+/// nothing can need any more: no running SoundCraft holds them and nothing in `root` mentions
+/// them, now and at every start for at least [`UNUSED_FOR`]. When anything there can't be read, none
+/// is removed. Returns how many were.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn remove_unused_imports(root: &Path) -> usize {
+    // (with a clock before 1970 nothing has been unused for long)
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    remove_imports_unused_at(root, now.as_secs())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remove_imports_unused_at(root: &Path, now: u64) -> usize {
+    let mut unused = free_imports(root);
+    if let Err(e) = drop_mentioned(root, &mut unused, 0) {
+        log::info!("{}: unused converted imports are kept for now: {e}", root.display());
+        unused.iter().for_each(needed);
+        return 0;
+    }
+    unused.iter().filter(|u| waited(u, now) && remove_import(u)).count()
+}
+
+/// The wait for an import that something may need starts again once nothing does.
+#[cfg(not(target_arch = "wasm32"))]
+fn needed(u: &UnusedImport) {
+    if let Err(e) = set_unused(&u.lock, None) {
+        log::warn!("{}: {e}", u.mark.display());
+    }
+}
+
+/// Whether the unused import has been so for long enough. The wait starts at the first start that
+/// finds it unused, and again when the clock was set back. A removal cut short had its wait.
+#[cfg(not(target_arch = "wasm32"))]
+fn waited(u: &UnusedImport, now: u64) -> bool {
+    if u.mark.ends_with(crate::io::IMPORT_GOING) {
+        return true;
+    }
+    let waited = match unused(&u.lock) {
+        Some(last) if last.seen <= now => last.waited.saturating_add((now - last.seen).min(MOST_AT_ONCE.as_secs())),
+        _ => 0,
+    };
+    if waited >= UNUSED_FOR.as_secs() {
+        return true;
+    }
+    if let Err(e) = set_unused(&u.lock, Some(Unused { waited, seen: now })) {
+        log::warn!("{}: {e}", u.mark.display());
+    }
+    false
+}
+
+/// The marked imports in the media folders in `root` whose marks are free.
+#[cfg(not(target_arch = "wasm32"))]
+fn free_imports(root: &Path) -> Vec<UnusedImport> {
+    // (links are never followed)
+    let folders = |dir: &Path| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.filter(|d| d.file_type().is_ok_and(|t| t.is_dir())).map(|d| d.path()).collect::<Vec<_>>()
+    };
+    let media = folders(root).into_iter().map(|d| d.join("Audio Files")).filter(|m| std::fs::symlink_metadata(m).is_ok_and(|m| m.is_dir()));
+    let mut out = Vec::new();
+    for dir in media.flat_map(|m| folders(&m)) {
+        let Some(name) = dir.file_name().filter(|n| crate::io::is_import_folder(n)).and_then(|n| n.to_str()) else { continue };
+        // One whose removal was cut short is taken up again.
+        for mark in [crate::io::IMPORT_MARK, crate::io::IMPORT_GOING].map(|m| dir.join(m)) {
+            if !std::fs::symlink_metadata(&mark).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            if let Ok(lock) = open_mark(&mark)
+                && lock.try_lock().is_ok()
+            {
+                out.push(UnusedImport { dir: dir.clone(), name: name.to_ascii_lowercase(), mark, lock });
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Drops from `unused` every import mentioned in a file under `dir`, whatever kind of file it is.
+/// An error when something there can't be read, or a session or recording plan is damaged: what it
+/// needs is not known then.
+#[cfg(not(target_arch = "wasm32"))]
+fn drop_mentioned(dir: &Path, unused: &mut Vec<UnusedImport>, depth: usize) -> std::io::Result<()> {
+    let refuse = |path: &Path, why: &str| std::io::Error::other(format!("{}: {why}", path.display()));
+    if unused.is_empty() {
+        return Ok(());
+    }
+    if depth > IMPORT_DEPTH {
+        return Err(refuse(dir, "too many folders"));
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let (path, kind) = (entry.path(), entry.file_type()?);
+        if kind.is_dir() {
+            if entry.file_name() != "Audio Files" {
+                drop_mentioned(&path, unused, depth + 1)?;
+            }
+            continue;
+        }
+        if !kind.is_file() || entry.metadata()?.len() > crate::io::session_limit() {
+            return Err(refuse(&path, "not a file that can be read"));
+        }
+        let mut bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            // Windows refuses to read a lock an open session holds; there is nothing in one.
+            Err(_) if entry.file_name() == LOCK => continue,
+            Err(e) => return Err(e),
+        };
+        let is_json = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("scraft") || x.eq_ignore_ascii_case("json"));
+        if is_json && serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err() {
+            return Err(refuse(&path, "damaged"));
+        }
+        bytes.make_ascii_lowercase();
+        let text = String::from_utf8_lossy(&bytes);
+        unused.retain(|u| {
+            let mentioned = text.contains(&u.name);
+            if mentioned {
+                needed(u);
+            }
+            !mentioned
+        });
+    }
+    Ok(())
+}
+
+/// Deletes the import and its folder. False when it is needed after all, or can't be deleted now.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_import(u: &UnusedImport) -> bool {
+    // Only what the import put there: with anything else in it, saved there by the user, say, the
+    // folder stays as it is.
+    let Ok(entries) = std::fs::read_dir(&u.dir).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) else { return false };
+    let mut files: Vec<_> = entries.into_iter().filter(|f| f.path() != u.mark).collect();
+    let file = files.pop();
+    let is_audio = |f: &std::fs::DirEntry| f.file_type().is_ok_and(|t| t.is_file()) && f.path().extension().is_some_and(|x| x == "wav");
+    if !files.is_empty() || !file.as_ref().is_none_or(is_audio) {
+        return false;
+    }
+    // Fails when the mark was taken off since: something relies on the file.
+    let going = u.dir.join(crate::io::IMPORT_GOING);
+    if std::fs::rename(&u.mark, &going).is_err() {
+        return false;
+    }
+    // (open in another program, say: the next start tries again)
+    if let Some(file) = file
+        && let Err(e) = std::fs::remove_file(file.path())
+    {
+        log::warn!("{}: {e}", file.path().display());
+        return false;
+    }
+    let _ = std::fs::remove_file(&going);
+    let _ = std::fs::remove_dir(&u.dir);
+    true
 }
 
 /// Create `dir` and its missing parents under the autosave root. On Unix every folder made here is

@@ -291,6 +291,14 @@ impl Link {
     }
 }
 
+/// Removes a file an import was converted into that nothing plays.
+fn remove_converted(path: &Path) {
+    #[cfg(not(target_arch = "wasm32"))]
+    super::unsaved::discard(path);
+    #[cfg(target_arch = "wasm32")]
+    super::remove_written(path);
+}
+
 /// A file an import converted into: removed once the last copy of its [`DecodedImport`] is dropped
 /// without the clip being placed (the import failed, was cancelled, or was decoded again for
 /// another session), so no file that nothing plays is left in a session's folder.
@@ -309,7 +317,7 @@ impl Converted {
 impl Drop for Converted {
     fn drop(&mut self) {
         if !self.placed.load(std::sync::atomic::Ordering::Acquire) {
-            super::remove_written(&self.path);
+            remove_converted(&self.path);
         }
     }
 }
@@ -713,14 +721,20 @@ impl WavSink {
             super::make_dir(&large.dir)?
         }
         let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or(name);
-        let (path, f) = new_wav(&large.dir, stem)?;
+        let (path, f) = if large.owner_only {
+            // In a folder of its own, which is removed once nothing needs it any more.
+            let folder = super::unsaved::new_folder(&large.dir)?;
+            new_wav(&folder, stem).inspect_err(|_| super::unsaved::discard(&folder.join(name)))?
+        } else {
+            new_wav(&large.dir, stem)?
+        };
         // 32-bit float, as the engine writes every other imported or in-memory audio: an integer
         // file clamps decoded audio that goes over full scale, which a short import keeps.
         let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
         match craft_audio::FileEncoder::new(std::io::BufWriter::new(f), &opts, rate, width) {
             Ok(enc) => Ok(WavSink { path, enc, rs: soundcraft_dsp::offline::StreamResampler::new(channels, from, rate) }),
             Err(e) => {
-                super::remove_written(&path);
+                remove_converted(&path);
                 Err(EngineError::Io(format!("{name}: {e}")))
             }
         }
@@ -870,7 +884,7 @@ fn decode_streaming(
     match opened {
         Ok(audio) => Ok((info, audio, Some(out))),
         Err(e) => {
-            super::remove_written(&out);
+            remove_converted(&out);
             Err(e)
         }
     }
@@ -908,6 +922,14 @@ pub(crate) fn place_decoded(
     target: Option<TrackId>,
     at: Samples,
 ) -> Result<(Value, Placed)> {
+    // One the session is to play from where it is stays, also if it is one converted earlier.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = path.filter(|_| d.link.is_some() || d.in_place.is_some())
+        // (also when it is reached through a link)
+        && !(super::unsaved::keep(Path::new(path)) && super::canonical_path(path).is_ok_and(|p| super::unsaved::keep(&p)))
+    {
+        return Err(EngineError::Io(format!("{path}: a temporary file of a session never saved, which can't be linked to")));
+    }
     if let Some(link) = d.link {
         let placed = place_import(e, name, d.metadata, d.audio, Some(&link.path), target, at)?;
         if let Some(src) = e.session_mut().sources.last_mut() {

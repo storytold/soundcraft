@@ -197,11 +197,11 @@ launch #142; Linux #45, #107.
   they are imported, and play from it.
 - **Missing:** a session never saved has a folder to convert into only when the import is made in
   the app; by command (command line, automation) those are held in memory. The converted file of a
-  session never saved stays in the autosave folder after the session is saved or discarded, and in a
-  saved session it stays in `Audio Files` after an undo or closing without saving. A movie's
-  soundtrack is still decoded whole. A copy
-  into a Media Folder is still decoded whole, and so is a link to a compressed file or one at
-  another rate, each time it is opened.
+  session never saved is removed when the app starts, once no session, autosave or running
+  SoundCraft has needed it for two weeks (its recordings are never removed); in a saved session it
+  stays in `Audio Files` after an undo or closing without saving. A movie's soundtrack is still
+  decoded whole. A copy into a Media Folder is still decoded whole, and so is a link to a
+  compressed file or one at another rate, each time it is opened.
 - **Impact:** a session of many long compressed or converted links can exhaust memory.
 - **Estimate:** ≈ 15–25 h.
 

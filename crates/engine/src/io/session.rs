@@ -123,18 +123,24 @@ pub fn save_session_copy(e: &Engine, path: &str) -> Result<(usize, Vec<String>)>
 /// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
-    open_session_linked(e, path, path)
+    open_session_linked(e, path, path, false)
 }
 
 /// [`open_session`], following the media paths in it as if they were stored in the session file
 /// `links` (crash recovery: the session written beside the autosave, its paths from the original).
-pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> Result<Vec<String>> {
+pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path, recovering: bool) -> Result<Vec<String>> {
     let text = read_session_text(path)?;
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut missing = Vec::new();
     let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
     let mut reader = SourceReader::new(e, s.sample_rate.hz());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        reader.recovering = recovering;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = recovering;
     let mut order: Vec<_> = s.sources.iter_mut().collect();
     order.sort_by_key(|x| !samples.contains(&x.id));
     for src in order {
@@ -170,6 +176,9 @@ pub(crate) fn linked(src: &Source) -> bool {
 /// Reads the audio files a session names.
 pub(crate) struct SourceReader {
     rate: u32,
+    /// The session read is an autosave: what it needs stays only while the recovered session does.
+    #[cfg(not(target_arch = "wasm32"))]
+    recovering: bool,
     files: DecodedFiles,
     #[cfg(any(unix, windows))]
     finder: super::managed::Finder,
@@ -187,6 +196,8 @@ impl SourceReader {
         let _ = e;
         Self {
             rate,
+            #[cfg(not(target_arch = "wasm32"))]
+            recovering: false,
             files: DecodedFiles::new(),
             #[cfg(any(unix, windows))]
             finder: super::managed::Finder::new(e),
@@ -198,6 +209,15 @@ impl SourceReader {
     /// The audio of `src`, a source of the session file `links`. For a linked source, notes where
     /// its file is or why it is offline. `whole` is [`decode_file`]'s.
     pub(crate) fn read(&mut self, src: &mut Source, links: &Path, whole: bool) -> std::result::Result<Arc<SourceAudio>, String> {
+        // First, so no other SoundCraft starting now removes the file as unused.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(file) = stored_path(&src.path, links) {
+            if self.recovering {
+                super::unsaved::claim(&file);
+            } else {
+                super::unsaved::keep(&file);
+            }
+        }
         let found = self.find(src, links, whole);
         if linked(src) {
             src.reference.location = Some(found.as_ref().map(|(path, ..)| path.clone()).map_err(Clone::clone));

@@ -21,6 +21,8 @@ mod record;
 mod render;
 mod session;
 mod strip;
+#[cfg(not(target_arch = "wasm32"))]
+mod unsaved;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
@@ -51,6 +53,8 @@ pub(crate) use session::StreamThreshold;
 pub(crate) use session::{SourceReader, linked, open_session_linked, save_session_warned};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use unsaved::{GOING as IMPORT_GOING, MARK as IMPORT_MARK, is_import_folder};
 
 // ─── Checked file access ──────────────────────────────────────────────────────────────────────
 //
@@ -392,6 +396,14 @@ pub(crate) fn create_new_file(path: &Path) -> Result<Option<std::fs::File>> {
 pub(crate) fn remove_written(path: &Path) {
     if crate::file_access::check_write(path).is_ok() {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Removes the folder at `path` if there is nothing in it and the write roots allow it.
+pub(crate) fn remove_empty_folder(path: &Path) {
+    if crate::file_access::check_write(path).is_ok() {
+        let _ = std::fs::remove_dir(path);
     }
 }
 
@@ -1393,6 +1405,18 @@ fn write_session(session: &Session, path: &str, overwrite: bool, mut left_out: O
         }
     };
     make_dir(&dir)?;
+    // An import converted for a session never saved that this one goes on naming (its audio is
+    // missing here, or it is a link) is not removed once unused.
+    #[cfg(not(target_arch = "wasm32"))]
+    for src in &s.sources {
+        // (one that is gone already was missing before)
+        let at_risk = |file: PathBuf| !unsaved::keep(&file) && (crate::file_access::check_read(&file).is_err() || file_found(&file));
+        if stored_path(&src.path, &p).is_ok_and(at_risk)
+            && let Some(left_out) = left_out.as_deref_mut()
+        {
+            left_out.why.push(format!("{}: saved where it is, in a temporary folder that may be removed: {}", src.name, src.path));
+        }
+    }
     // Atomic-ish write: temp file then rename.
     let tmp = p.with_extension("scraft.tmp");
     if !overwrite && read_file(&p).is_ok_and(|old| old != text.as_bytes()) {
