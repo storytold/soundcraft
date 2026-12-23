@@ -148,6 +148,7 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
         // Keeping the old ratio would play that audio through the stretch again.
         cl.stretch = 1.0;
     }
+    crate::cmd::more_util::audio_rendered(s, &c, c.length);
     Ok(true)
 }
 

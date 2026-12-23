@@ -206,6 +206,27 @@ pub fn render_stretched(s: &mut Session, cmd: &str, c: &Clip, out_len: Samples) 
     Ok(Some(crate::io::add_source(s, &format!("{}-TCE", c.name), buf, None, FileFormat::Wav)))
 }
 
+/// Keeps what Conform to Tempo knows about a clip true after a render gave it new audio, `new_len` long. `old` is the clip
+/// before that. The new audio has the speed the clip had, so conforming it again must not stretch it a second time.
+///
+/// A warped clip is left alone: Remove Warp brings back its original audio, which still has the tempo recorded for it.
+pub fn audio_rendered(s: &mut Session, old: &Clip, new_len: Samples) {
+    let values = &mut s.edit.values;
+    if values.contains_key(&format!("elastic.{}.src", old.id.0)) {
+        return;
+    }
+    let stretch = if old.stretch.is_finite() && old.stretch > 0.0 { old.stretch } else { 1.0 };
+    let longer = stretch * new_len as f64 / old.length.max(1) as f64;
+    let key = format!("clip.bpm.{}", old.id.0);
+    if let Some(bpm) = values.remove(&key).map(|bpm| bpm / longer).filter(|bpm| bpm.is_normal()) {
+        values.insert(key, bpm);
+    }
+    // These are lengths of audio the clip no longer has.
+    for key in ["len0", "conformed_len"] {
+        values.remove(&format!("clip.{key}.{}", old.id.0));
+    }
+}
+
 /// Replace clip `old` on track `t` with `new`, overwriting whatever `new` covers, except a clip that
 /// overlapped `old` across one edge that `new` does not reach past: the other half of a crossfade keeps
 /// its overlap and its fade, so processing a clip in place does not turn the crossfade into a dip.
