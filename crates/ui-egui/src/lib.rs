@@ -389,6 +389,9 @@ pub(crate) struct WritePass {
     pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
     /// Where each lane being written started: its pin to the old curve sits one sample before.
     pub(crate) began: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
+    /// Where each lane was last written: its point there tells whether the lane is still the one this
+    /// pass rides, or came with another plugin.
+    pub(crate) last: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
     /// A fader still held when the loop wrapped writes nothing until it is let go and grabbed again.
     pub(crate) held_over_wrap: bool,
     /// Lanes let go of in Touch this round: the curve they had before, and where their glide back

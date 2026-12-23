@@ -510,7 +510,9 @@ struct ClapEditor {
 impl ClapEditor {
     /// Notes the plugin's values, so a gesture can tell what a parameter was before it.
     fn know_values(&mut self) {
-        for &id in &self.ids {
+        for (i, &id) in self.ids.iter().enumerate() {
+            // Older than what the plugin says now.
+            self.host_set.take(i);
             if let Some(v) = self.link.param_value(id) {
                 self.gestures.know(id, v);
             }

@@ -478,6 +478,7 @@ impl SoundApp {
             // A lane that starts here has nothing of this pass to erase before its first point.
             let since = if self.begin_lane(*t, param, pos) { i64::MIN } else { from };
             self.put_point(*t, param, pos, *v, since);
+            self.write_pass.last.insert((*t, param.clone()), pos);
         }
         if !playing {
             self.finish_pass(&points, pos, from);
@@ -593,9 +594,9 @@ impl SoundApp {
     /// was gliding back to it. A lane that came with another plugin meanwhile is left as it is.
     pub(crate) fn end_lane(&mut self, key: &(TrackId, String), at: Samples) {
         let (t, param) = key;
-        let began = self.write_pass.began.get(key).copied();
+        let last = self.write_pass.last.get(key).copied();
         let lane = soundcraft_model::parse_auto_param(param).and_then(|p| self.engine.session().track(*t)?.lane(&p));
-        let ours = lane.is_some_and(|l| l.points.iter().any(|p| Some(p.at) == began));
+        let ours = lane.is_some_and(|l| l.points.iter().any(|p| Some(p.at) == last));
         if let Some(i) = self.write_pass.returning.iter().position(|r| r.0 == *key) {
             let (_, lane, back) = self.write_pass.returning.remove(i);
             if ours {
@@ -646,6 +647,7 @@ impl SoundApp {
             if let (Some(held), Some(curve)) = (self.level_now(t, &param), self.curve_before(t, &param, back)) {
                 self.put_point(t, &param, pos, held, from);
                 self.put_point(t, &param, back, curve, pos);
+                self.write_pass.last.insert((t, param.clone()), pos);
             }
             let key = (t, param);
             if let Some(lane) = self.write_pass.writing.remove(&key) {

@@ -27,8 +27,10 @@ const GESTURE_ROOM: usize = 64;
 pub(super) fn queue_report(queue: &mut Vec<Report>, report: Report) -> bool {
     let room = if matches!(report, Report::Value(..)) { GESTURE_ROOM } else { 0 };
     if matches!(report, Report::End(_)) && queue.len() >= queue.capacity() {
-        let ended = |(i, r): (usize, &Report)| matches!(*r, Report::Begin(id) if queue.iter().skip(i).any(|e| *e == Report::End(id)));
-        if let Some(i) = queue.iter().enumerate().position(ended) {
+        let ended = |&(i, r): &(usize, &Report)| matches!(*r, Report::Begin(id) if queue.iter().skip(i).any(|e| *e == Report::End(id)));
+        // Bounded, as this runs on the audio thread: the first of them have ended if any has.
+        let begins = queue.iter().enumerate().filter(|(_, r)| matches!(r, Report::Begin(_))).take(GESTURE_ROOM);
+        if let Some((i, _)) = begins.into_iter().find(ended) {
             queue.remove(i);
         }
     }
@@ -37,6 +39,20 @@ pub(super) fn queue_report(queue: &mut Vec<Report>, report: Report) -> bool {
         queue.push(report);
     }
     fits
+}
+
+/// Moves the reports to the queue the UI reads. Values that don't fit are dropped. Begins and ends wait
+/// for the next block, with all that came after them: an end before its begin would leave it held.
+pub(super) fn hand_over(reports: &mut Vec<Report>, queue: &mut Vec<Report>) {
+    let mut wait = false;
+    reports.retain(|&r| {
+        if matches!(r, Report::Value(..)) {
+            queue_report(queue, r);
+            return false;
+        }
+        wait = wait || !queue_report(queue, r);
+        wait
+    });
 }
 
 /// A host → plugin event, safe to build anywhere; converted to CLAP structs inside `process`.
@@ -267,7 +283,7 @@ pub(super) unsafe extern "C" fn ostream_write(stream: *const clap_ostream, buffe
 
 #[cfg(test)]
 mod tests {
-    use super::{Report, queue_report};
+    use super::{Report, hand_over, queue_report};
 
     #[test]
     fn an_end_always_finds_room_among_the_gestures_of_a_large_preset() {
@@ -284,5 +300,23 @@ mod tests {
         assert_eq!((queue.len(), queue.capacity()), (full, full));
         assert_eq!(queue.last(), Some(&Report::End(1_001)));
         assert!((1..=id).all(|id| queue.contains(&Report::End(id))));
+    }
+
+    #[test]
+    fn a_begin_that_waits_for_room_is_not_overtaken_by_its_end() {
+        let (mut reports, mut queue) = (Vec::with_capacity(1_000), Vec::with_capacity(200));
+        for id in 0..150 {
+            reports.extend([Report::Begin(id), Report::Value(id, 0.5), Report::End(id)]);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            hand_over(&mut reports, &mut queue);
+            seen.append(&mut queue);
+        }
+        assert!(reports.is_empty());
+        for id in 0..150 {
+            let last = seen.iter().rfind(|r| matches!(r, Report::Begin(i) | Report::End(i) if *i == id));
+            assert_eq!(last, Some(&Report::End(id)));
+        }
     }
 }

@@ -1,6 +1,6 @@
 use super::bundle::Bundle;
 use super::events::{
-    Event, RawEvent, ReadCursor, Report, in_events_get, in_events_size, istream_read, out_events_try_push, queue_report, transport_event,
+    Event, RawEvent, ReadCursor, Report, hand_over, in_events_get, in_events_size, istream_read, out_events_try_push, transport_event,
 };
 use super::gui::GuiLink;
 use super::host::HostState;
@@ -402,8 +402,8 @@ impl Instance {
         if !self.out_params.is_empty()
             && let Ok(mut edits) = self.state.edits.try_lock()
         {
-            // Never blocks or grows. A full queue drops values, and keeps gestures for the next block.
-            self.out_params.retain(|&e| !queue_report(&mut edits, e) && !matches!(e, Report::Value(..)));
+            // Never blocks or grows.
+            hand_over(&mut self.out_params, &mut edits);
         }
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }
     }

@@ -450,6 +450,19 @@ mod tests {
     }
 
     #[test]
+    fn a_ride_that_went_back_over_its_start_still_ends_with_its_plugin() {
+        let (mut app, kick, sec) = playing("write");
+        turn(&mut app, kick, -20.0, true);
+        frames(&mut app, 10);
+        app.run("transport.locate", json!({"at": 0})).unwrap();
+        frames(&mut app, 50);
+        app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor"})).unwrap();
+        let replaced = app.engine.transport.position;
+        frames(&mut app, 4);
+        assert_eq!((at(&app, kick, replaced - sec / 10), at(&app, kick, replaced + sec / 10)), (-20.0, OLD));
+    }
+
+    #[test]
     fn a_linked_value_echoed_by_the_plugin_is_not_a_hand() {
         let (mut app, kick, _) = playing("touch");
         turn(&mut app, kick, -20.0, true);
