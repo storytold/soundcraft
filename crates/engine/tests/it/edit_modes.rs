@@ -1744,6 +1744,23 @@ fn moving_to_the_next_track_keeps_the_automation_under_a_locked_clip() {
     assert_eq!(points(&e, second), [300, 600, 1200]);
 }
 
+/// #1623: a locked clip on the track the clips leave keeps its automation too.
+#[test]
+fn moving_to_the_next_track_leaves_the_automation_under_a_locked_clip_on_the_source() {
+    let (mut e, first, ids) = long("slip", &[(0, 1000, 0)]);
+    let second = new_track(&mut e);
+    let s = e.session_mut();
+    let lock = s.new_clip_id();
+    let mut clip = Clip::audio(lock, "locked", SourceId(7), 0, 500, 1000);
+    clip.edit_locked = true;
+    s.track_mut(first).and_then(|t| t.playlist_mut()).unwrap().clips.push(clip);
+    s.edit.automation_follows_edit = true;
+    set_points(&mut e, first, &[300, 700]);
+    run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0]}));
+    assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
+    assert_eq!((points(&e, first), points(&e, second)), (vec![700], vec![300]));
+}
+
 /// #1623: with a locked clip left behind, a linked timeline selection follows the edit selection; a separate one stays.
 #[test]
 fn moving_to_the_next_track_keeps_a_linked_timeline_selection_in_step() {
