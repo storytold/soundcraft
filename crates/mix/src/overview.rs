@@ -67,6 +67,12 @@ pub struct BuiltOverview {
 }
 
 impl BuiltOverview {
+    /// The memory it takes, about.
+    pub fn size(&self) -> usize {
+        let buckets: usize = (0..).map_while(|i| self.levels.level(i)).map(<[PeakBucket]>::len).sum();
+        buckets.saturating_mul(size_of::<PeakBucket>())
+    }
+
     pub fn write_to(&self, w: impl Write) -> std::io::Result<()> {
         self.levels.write_to(&self.source, w).map_err(std::io::Error::other)
     }
