@@ -1,16 +1,18 @@
 use super::sizer::{ViewSizer, sizing_rect};
 use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
-    GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_OWNER,
+    GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsIconic, IsWindow,
+    IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeHWND);
@@ -155,6 +157,8 @@ fn outer_size(style: u32, ex_style: u32, w: f64, h: f64) -> (i32, i32) {
 /// Owns the window handle; destroyed in `close` (main thread only).
 pub struct HostWindow {
     hwnd: HWND,
+    /// Hidden by `set_aside`, so still open.
+    aside: AtomicBool,
 }
 
 // SAFETY: the handle is only used on the main thread (every method checks); the struct
@@ -199,7 +203,7 @@ impl HostWindow {
         }
         // `AdjustWindowRectEx` assumed the system DPI; size the client area by the real frame.
         resize(hwnd, w, h);
-        Ok(HostWindow { hwnd })
+        Ok(HostWindow { hwnd, aside: AtomicBool::new(false) })
     }
 
     /// The window handle (for the plug frame's resizes).
@@ -250,6 +254,7 @@ impl HostWindow {
 
     pub fn raise(&self) {
         if let Some(h) = self.live() {
+            self.aside.store(false, Ordering::Relaxed);
             // SAFETY: a live window of this thread.
             unsafe {
                 ShowWindow(h, SW_SHOW);
@@ -260,7 +265,25 @@ impl HostWindow {
 
     pub fn is_visible(&self) -> bool {
         // SAFETY: a live window of this thread.
-        self.live().is_some_and(|h| unsafe { IsWindowVisible(h) } != 0)
+        self.live().is_some_and(|h| self.aside.load(Ordering::Relaxed) || unsafe { IsWindowVisible(h) } != 0)
+    }
+
+    /// Hides the window while SoundCraft asks something, or shows it again without activating it.
+    /// Windows keeps an owned window above its owner, so it would cover the question. Hiding the
+    /// active window activates the owner, which gives the question the keyboard.
+    /// It comes back above its owner, and not while that is minimized.
+    pub fn set_aside(&self, aside: bool) {
+        let Some(h) = self.live() else { return };
+        // SAFETY: a live window of this thread, here and below.
+        if aside && unsafe { IsWindowVisible(h) } != 0 {
+            self.aside.store(true, Ordering::Relaxed);
+            // SAFETY: as above.
+            unsafe { ShowWindow(h, SW_HIDE) };
+        } else if !aside && self.aside.load(Ordering::Relaxed) && unsafe { IsIconic(GetWindow(h, GW_OWNER)) } == 0 {
+            self.aside.store(false, Ordering::Relaxed);
+            // SAFETY: as above.
+            unsafe { ShowWindow(h, SW_SHOWNA) };
+        }
     }
 
     /// Per-frame service on the main thread (#1447): while the transport plays eframe always keeps a

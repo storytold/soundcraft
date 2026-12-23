@@ -197,6 +197,16 @@ pub(crate) fn overlay_open(app: &SoundApp, ctx: &egui::Context) -> bool {
         || overlay::any_open(ctx, OpenFilter::Modal)
 }
 
+/// Whether SoundCraft waits for an answer in a dialog that holds back everything behind it. Menus, popups and the
+/// tool windows that leave the rest usable are none.
+pub(crate) fn question_open(app: &SoundApp, ctx: &egui::Context) -> bool {
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats())
+        || app.ui.show_preferences
+        || app.ui.show_search
+        || ctx.memory(|memory| memory.top_modal_layer()).is_some()
+        || overlay::any_open(ctx, OpenFilter::Modal)
+}
+
 /// Whether Escape was pressed in this pass: from egui while one of SoundCraft's own widgets or popups has the
 /// keyboard, otherwise the window's cancel, which the runtime routes to no component. Leaves it for later readers.
 pub(crate) fn escape_pressed(ctx: &egui::Context) -> bool {

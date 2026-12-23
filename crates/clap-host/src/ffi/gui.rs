@@ -334,6 +334,18 @@ impl GuiLink {
         g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_visible)
     }
 
+    /// Hides the host window of an embedded editor while SoundCraft asks something, or shows it
+    /// again. A floating editor's window is the plugin's own: nothing keeps it above SoundCraft's.
+    /// Main thread only.
+    pub fn set_aside(&self, aside: bool) {
+        let g = self.lock();
+        if !g.closing
+            && let Some(w) = &g.window
+        {
+            w.set_aside(aside);
+        }
+    }
+
     /// Main-thread housekeeping: runs a requested `on_main_thread`, follows the plugin's
     /// show/hide/closed requests, and returns the parameter edits reported since the last call.
     pub fn idle(&self) -> Vec<(u32, f64)> {
