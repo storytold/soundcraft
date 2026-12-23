@@ -5845,6 +5845,48 @@ fn the_keyboard_reaches_each_marker_and_its_menu() {
     assert_eq!(selection(&h), Range::point(verse), "the Enter that deleted it does not also go to the next marker");
 }
 
+/// Plus and minus nudge the focused marker instead of the selection, one undo step a press, and it
+/// keeps the focus even past the edge of the view.
+#[test]
+fn the_nudge_keys_move_the_focused_marker() {
+    let (mut h, [verse, chorus, _]) = marker_harness();
+    let start = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Verse").unwrap().start;
+    let press = |h: &mut Harness<SoundApp>, key| {
+        h.key_press(key);
+        h.run_steps(4);
+    };
+    let selection = h.state().engine.session().edit.selection;
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
+    press(&mut h, egui::Key::Equals);
+    let later = start(&h);
+    assert!(later > verse, "plus moves it later");
+    let s = h.state().engine.session();
+    let at = s.format_position(later, s.edit.main_counter);
+    assert_eq!(h.state().ui.announcement, format!("Verse at {at}."), "a screen reader hears its new place");
+    press(&mut h, egui::Key::Minus);
+    assert_eq!(start(&h), verse, "minus moves it back");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(start(&h), later, "each press is one undo step");
+
+    h.state_mut().run("view.nudge", json!({"value": {"seconds": 1000.0}})).unwrap();
+    h.run_steps(2);
+    press(&mut h, egui::Key::Plus);
+    assert!(start(&h) > chorus);
+    assert!(marker_control(&h, "Verse").is_focused(), "the view follows it, so it keeps the focus");
+    press(&mut h, egui::Key::Minus);
+    press(&mut h, egui::Key::Minus);
+    assert_eq!(start(&h), 0, "it stops at the session's start");
+    let said = h.state().ui.announcements;
+    press(&mut h, egui::Key::Minus);
+    assert!(h.state().ui.announcements > said, "and says so");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(start(&h) > 0, "a press that moves nothing leaves no undo step");
+    h.run_steps(4);
+    assert!(marker_control(&h, "Verse").is_focused());
+    assert_eq!(h.state().engine.session().edit.selection, selection, "the selection stays");
+}
+
 #[test]
 fn a_band_that_ends_at_the_view_edge_is_not_described() {
     let mut h = harness(3);

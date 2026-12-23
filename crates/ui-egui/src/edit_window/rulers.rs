@@ -4,7 +4,7 @@ use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
 };
-use soundcraft_model::{MarkerKind, MemoryLocation};
+use soundcraft_model::{MarkerId, MarkerKind, MemoryLocation};
 
 // ---- rulers ----------------------------------------------------------------------------------
 
@@ -811,10 +811,49 @@ pub(super) fn go_to_and_say(app: &mut SoundApp, s: &Session, m: &MemoryLocation)
     app.ui.announce_status();
 }
 
+/// The Nudge steps this pass's keys ask of the focused marker, in order: 1 (later) for a press of
+/// plus, -1 (earlier) for minus. Shift doesn't matter (on many layouts plus is Shift and equals),
+/// and a held key counts once, as it does when it nudges the edit selection.
+fn nudge_presses(ui: &Ui) -> Vec<i64> {
+    ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers: m, .. } if !m.command && !m.ctrl && !m.alt => match key {
+                    egui::Key::Plus | egui::Key::Equals => Some(1),
+                    egui::Key::Minus => Some(-1),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Moves a marker one Nudge value later, or earlier when `dir` is -1, and says where it is now. The
+/// timeline `tl` follows it out of view, so it keeps the keyboard focus.
+fn nudge_marker(app: &mut SoundApp, tl: Rect, id: MarkerId, dir: i64) {
+    let s = app.engine.session_arc();
+    let Some(m) = s.markers.iter().find(|m| m.id == id) else { return };
+    let step = s.edit.nudge.step_samples(m.start, s.sample_rate, &s.tempo, s.frame_rate);
+    let at = m.start.saturating_add(step.saturating_mul(dir)).clamp(0, soundcraft_time::MAX_POSITION);
+    // At the session's start there is no earlier to go: it says where it is and leaves no undo step.
+    // A refused move leaves its own message on the status line.
+    if at == m.start || app.run("markers.edit", json!({"id": id.0, "at": at})).is_ok() {
+        let x = x_of(&s, tl, at);
+        if !tl.x_range().contains(x) {
+            let _ = app.engine.execute("view.scroll", &json!({"by_px": x - tl.center().x}));
+        }
+        app.ui.status = super::track_markers::position_line(&s, &MemoryLocation { start: at, ..m.clone() });
+    }
+    app.ui.announce_status();
+}
+
 /// The markers `row` shows as controls for the keyboard and screen readers, in time order, in a
 /// group named like the ruler's visible label whose description lists them. Each takes the focus
 /// at its flag and name: Enter or Space goes to it, and Shift+F10 opens the menu that a right-click
-/// anywhere on the marker opens. `ruler` is the ruler's own response, which takes the pointer.
+/// anywhere on the marker opens. Plus and minus nudge it. `ruler` is the ruler's own response, which
+/// takes the pointer.
 fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, row: &MarkerRow, area: Rect, ruler: &egui::Response) {
     if !ui.is_visible() || !area.is_positive() {
         return;
@@ -877,6 +916,11 @@ fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, ro
             && group.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
         if keyed || group.input(|i| i.has_accesskit_action_request(control.id, egui::accesskit::Action::Click)) {
             go_to_and_say(app, s, m);
+        }
+        if focused == Some(control.id) {
+            for dir in nudge_presses(&group) {
+                nudge_marker(app, area, m.id, dir);
+            }
         }
         if control.has_focus() {
             // Inside the marker's edges, as the rows above and below leave no room outside them.
