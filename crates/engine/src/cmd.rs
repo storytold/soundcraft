@@ -21,6 +21,7 @@ mod edit_more;
 mod event;
 mod event_more;
 mod file;
+pub mod folder_block;
 mod health;
 pub(crate) mod impulse;
 mod instrument;
@@ -159,6 +160,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(aaf::specs());
         v.extend(edit::specs());
         v.extend(edit_more::specs());
+        v.extend(folder_block::specs());
         v.extend(view::specs());
         v.extend(track::specs());
         v.extend(clip::specs());

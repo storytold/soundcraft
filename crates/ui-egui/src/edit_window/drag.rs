@@ -107,6 +107,9 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
     let p = ctx.pointer_latest_pos();
+    if super::folder_block::drive(app, ctx, &s, tl, p) {
+        return;
+    }
     if !ctx.input(|i| i.pointer.any_down()) {
         // A gain-line drag applies where the pointer was released, in the same undo step, before it ends.
         if let Some(p) = p {
@@ -147,6 +150,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
         Some(Gesture::MoveClips(drag)) => steer_clips(drag, ctx, &s, app.engine.revision, to_track, at),
+        Some(Gesture::Block(_)) => {}
         Some(Gesture::TrimStart { clip, to, .. }) => *to = trim_drag_snap(&s, *clip, at, true, ctx.input(|i| i.modifiers.command)),
         Some(Gesture::TrimEnd { clip, to, .. }) => *to = trim_drag_snap(&s, *clip, at, false, ctx.input(|i| i.modifiers.command)),
         Some(Gesture::MidiClip { to, .. }) => *to = at,
@@ -239,7 +243,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         }
     }
     let out = p - inside;
-    if out != egui::Vec2::ZERO && matches!(app.gesture, Some(Gesture::Select { .. } | Gesture::MoveClips(_))) {
+    if out != egui::Vec2::ZERO && matches!(app.gesture, Some(Gesture::Select { .. } | Gesture::MoveClips(_) | Gesture::Block(_))) {
         let k = 12.0 * ctx.input(|i| i.stable_dt).min(0.1);
         if out.x != 0.0 {
             let _ = app.engine.execute("view.scroll", &json!({"by_px": out.x * k}));
@@ -262,6 +266,7 @@ pub(super) fn edit_group_members(s: &Session, of: &std::collections::HashSet<u64
 fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
     match app.gesture.take() {
         Some(Gesture::MoveClips(drag)) => drop_clips(app, &drag),
+        Some(Gesture::Block(drag)) => super::folder_block::release(app, &drag),
         Some(Gesture::Fade { clip, fade_in, to, .. }) => {
             let to = p.map_or(to, |p| sample_at(s, tl, p.x).max(0));
             if let Some(fade) = s.find_clip(clip).and_then(|(_, c)| fade_drag_preview(c, fade_in, to)) {
@@ -560,7 +565,7 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
 }
 
 /// Ends a clip drop that makes no edit, saying why on the status line and to screen readers.
-fn refuse_drop(app: &mut SoundApp, why: String) {
+pub(super) fn refuse_drop(app: &mut SoundApp, why: String) {
     app.ui.status = why;
     app.ui.announce_status();
 }

@@ -16,6 +16,7 @@ use std::sync::Arc;
 mod automation;
 mod clips;
 mod drag;
+mod folder_block;
 mod gain_line;
 mod header;
 mod input;
@@ -40,6 +41,7 @@ pub use drag::ClipDrag;
 use drag::drive_drag;
 #[cfg(test)]
 use drag::fade_drag_range;
+pub use folder_block::BlockDrag;
 pub(crate) use header::arrow;
 #[cfg(test)]
 use header::{header_column, header_selector};

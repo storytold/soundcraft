@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use soundcraft_engine::cmd::MAX_POSITION;
 use soundcraft_engine::edit::first_movable;
 use soundcraft_model::{ClipId, Session, SourceId, TrackId};
-use soundcraft_time::{Samples, TimeFormat, format_length};
+use soundcraft_time::{Range, Samples, TimeFormat, format_length};
 
 #[derive(Debug, Clone)]
 pub enum Target {
@@ -14,6 +14,8 @@ pub enum Target {
     Clips { clips: Vec<ClipId>, track: Option<TrackId>, copy: bool },
     /// The edge of a clip the Trim tool took.
     Trim { clip: ClipId, start: bool },
+    /// The edge of a block on a closed folder's lane; `at` is where the block starts now.
+    TrimBlock { folder: TrackId, at: Samples, start: bool },
     /// An audio file dropped from the Clip List.
     Source { source: SourceId, track: TrackId },
 }
@@ -64,6 +66,12 @@ impl Spot {
         Some(Spot::new(s, Target::Trim { clip, start }, a, b.saturating_sub(a), 0, None))
     }
 
+    /// A folder block's start or end edge, dragged to `to`.
+    pub fn trim_block(folder: TrackId, block: Range, start: bool, to: Samples, s: &Session) -> Spot {
+        let (a, b) = if start { (to.min(block.end.saturating_sub(1)), block.end) } else { (block.start, to.max(block.start.saturating_add(1))) };
+        Spot::new(s, Target::TrimBlock { folder, at: block.start, start }, a, b.saturating_sub(a), 0, None)
+    }
+
     /// An audio file from the Clip List, dropped at `at`.
     pub fn source(s: &Session, source: SourceId, track: TrackId, at: Samples) -> Option<Spot> {
         let src = s.source(source)?;
@@ -81,11 +89,11 @@ impl Spot {
 
     fn set(&mut self, field: usize, v: Samples) {
         match (&self.target, field) {
-            (Target::Trim { start: true, .. }, _) => {
+            (Target::Trim { start: true, .. } | Target::TrimBlock { start: true, .. }, _) => {
                 self.len = self.start.saturating_add(self.len).saturating_sub(v);
                 self.start = v;
             }
-            (Target::Trim { .. }, _) => self.len = v.saturating_sub(self.start),
+            (Target::Trim { .. } | Target::TrimBlock { .. }, _) => self.len = v.saturating_sub(self.start),
             (_, 0) => self.start = v,
             (_, 1) => self.start = v.saturating_sub(self.sync),
             _ => self.start = v.saturating_sub(self.len),
@@ -94,7 +102,7 @@ impl Spot {
 
     fn editable(&self, field: usize) -> bool {
         match self.target {
-            Target::Trim { start, .. } => field == if start { 0 } else { 2 },
+            Target::Trim { start, .. } | Target::TrimBlock { start, .. } => field == if start { 0 } else { 2 },
             _ => true,
         }
     }
@@ -119,6 +127,10 @@ impl Spot {
             }
             Target::Trim { clip, start: true } => ("edit.trim_clip".into(), json!({"clip": clip.0, "start": self.start})),
             Target::Trim { clip, .. } => ("edit.trim_clip".into(), json!({"clip": clip.0, "end": self.value(2)})),
+            Target::TrimBlock { folder, at, start } => {
+                let (key, to) = if *start { ("start", self.start) } else { ("end", self.value(2)) };
+                ("edit.trim_block".into(), json!({"track": folder.0, "at": at, key: to}))
+            }
             Target::Source { source, track } => ("clip.place_source".into(), json!({"source": source.0, "track": track.0, "at": self.start})),
         })
     }
@@ -179,7 +191,7 @@ pub fn fields(ui: &mut Ui, s: &Session, d: &mut Spot) {
         time_scale.response.labelled_by(scale.id);
         ui.end_row();
         for (i, label) in FIELDS.into_iter().enumerate() {
-            if i == 1 && matches!(d.target, Target::Trim { .. }) {
+            if i == 1 && matches!(d.target, Target::Trim { .. } | Target::TrimBlock { .. }) {
                 continue;
             }
             spot_field_row(ui, s, d, i, label);

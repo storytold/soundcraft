@@ -208,14 +208,14 @@ fn visible_folder_spans(ranges: &[Range], view: Range) -> &[Range] {
     &remaining[..remaining.partition_point(|r| r.start < view.end)]
 }
 
-struct FolderPreviewRow<'a> {
-    member: &'a Track,
+pub(super) struct FolderPreviewRow<'a> {
+    pub(super) member: &'a Track,
     spans: &'a [Range],
-    band: Rect,
+    pub(super) band: Rect,
 }
 
-struct FolderPreview<'a> {
-    rows: Vec<FolderPreviewRow<'a>>,
+pub(super) struct FolderPreview<'a> {
+    pub(super) rows: Vec<FolderPreviewRow<'a>>,
     omitted: &'a [FolderTrackSpans],
 }
 
@@ -372,6 +372,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
     if let Some((preview, preview_view)) = &folder {
         draw_folder_preview(&painter, &s, preview, tl);
+        super::folder_block::draw_drag(app, &painter, &s, track, preview, tl, lane);
         describe_folder_preview(ui, &s, track, members, preview, *preview_view, bounds);
     }
     // Marker lines go over the lane, a folder's preview included, and under the clips.

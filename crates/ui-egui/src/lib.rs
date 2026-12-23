@@ -417,6 +417,8 @@ pub enum Gesture {
         hold: Option<soundcraft_time::Range>,
     },
     MoveClips(edit_window::ClipDrag),
+    /// A block on a closed folder's lane, or one of its edges.
+    Block(edit_window::BlockDrag),
     TrimStart {
         clip: soundcraft_model::ClipId,
         track: TrackId,
