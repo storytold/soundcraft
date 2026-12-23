@@ -168,6 +168,20 @@ fn a_dropout_resynchronises() {
     assert!(frames.len() > 30);
 }
 
+/// 10 ms missing in one frame costs that frame, not the rate of the frames after it.
+#[test]
+fn a_lost_frame_keeps_the_rate() {
+    for rate in [FrameRate::Fps24, FrameRate::Fps30] {
+        let frame = (SR.as_f64() / fps_of(rate)) as usize;
+        let mut samples = encode(rate, SR, start(), 53.0 / fps_of(rate));
+        samples[frame * 30 + frame / 2..][..480].fill(0.0);
+        let frames = decode(&samples, SR, rate, 1.0);
+        assert!(frames.len() > 40, "{rate:?}: {}", frames.len());
+        assert!(frames.len() < 53, "{rate:?}: the blanked frame should be missing, got {}", frames.len());
+        assert!(frames.iter().all(|f| f.rate == rate), "{rate:?}: rates {:?}", frames.iter().map(|f| f.rate).collect::<Vec<_>>());
+    }
+}
+
 #[test]
 fn shuttle_speeds_decode() {
     let samples = encode(FrameRate::Fps30, SR, start(), 2.0);

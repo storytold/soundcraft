@@ -535,7 +535,10 @@ impl Decoder {
     fn frame_rate(&mut self, drop: bool, start: u64) -> FrameRate {
         if let Some(previous) = self.last_frame_start {
             let interval = start.abs_diff(previous) as f64;
-            if interval > 0.0 {
+            // A gap of more than one frame means a frame was lost (a dropout, a bit error): it is
+            // not a frame period, and averaging it in would pull the rate down towards a pull-down rate.
+            let one_frame = self.half * (BITS_PER_FRAME as f64 * 2.0);
+            if interval > 0.0 && interval < one_frame * 1.5 {
                 // The file holds the source played at `speed`, so measure the source rate.
                 let fps = self.sample_rate / interval / self.speed;
                 self.interval_ema = Some(match self.interval_ema {
