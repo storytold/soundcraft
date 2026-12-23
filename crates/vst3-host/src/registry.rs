@@ -1114,7 +1114,17 @@ mod tests {
         let info = |plain: fn(f64) -> f64, smooth: bool| {
             let (lo, hi) = (plain(0.0), plain(1.0));
             let taper = taper_of(|n| Some(plain(n)), (lo, hi), smooth);
-            ParamInfo { id: "1", name: "P", min: lo as f32, max: hi as f32, default: lo as f32, unit: Unit::None, taper, choices: &[] }
+            ParamInfo {
+                id: "1",
+                name: "P",
+                min: lo as f32,
+                max: hi as f32,
+                default: lo as f32,
+                unit: Unit::None,
+                taper,
+                choices: &[],
+                automatable: true,
+            }
         };
         assert_eq!(info(|n| 3.0 * n - 1.0, true).taper, Taper::Linear);
         assert_eq!(info(|n| 20.0 * 1000f64.powf(n), true).taper, Taper::Log);
