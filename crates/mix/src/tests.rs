@@ -2732,7 +2732,13 @@ struct SlowStart {
     inner: LateLatency,
     need: usize,
     ran: usize,
+    /// When it first processed: a note that starts less than [`SlowStart::SETTLES`] later is cut off.
+    first: Option<std::time::Instant>,
     note: bool,
+}
+
+impl SlowStart {
+    const SETTLES: std::time::Duration = std::time::Duration::from_millis(100);
 }
 
 impl Plugin for SlowStart {
@@ -2742,6 +2748,7 @@ impl Plugin for SlowStart {
     fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
         self.inner.prepare(sr, mb, ch);
         self.ran = 0;
+        self.first = None;
     }
     fn reset(&mut self) {
         self.inner.reset();
@@ -2754,9 +2761,10 @@ impl Plugin for SlowStart {
         self.inner.param(id)
     }
     fn note_on(&mut self, _: usize, _: u8, _: u8) {
-        self.note = true;
+        self.note = self.first.is_some_and(|t| t.elapsed() >= Self::SETTLES);
     }
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.first.get_or_insert_with(std::time::Instant::now);
         let level = if self.note && self.ran >= self.need { 1.0 } else { 0.0 };
         self.ran += frames;
         io.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = level));
@@ -2770,7 +2778,8 @@ impl Plugin for SlowStart {
     }
 }
 
-/// #2958: some instruments play at full level only after they processed a little audio. A note at
+/// #2958: some instruments play at full level only after they processed a little audio, and some
+/// cut off notes for a moment of real time after they started to. A note at
 /// the start of a render still sounds from its start, also when the first block is rendered again.
 #[test]
 fn a_note_at_the_start_of_a_render_waits_for_no_instrument() {
@@ -2783,7 +2792,7 @@ fn a_note_at_the_start_of_a_render_waits_for_no_instrument() {
         let mut notes = soundcraft_midi::Sequence::default();
         notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 });
         s.track_mut(inst).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "note", 0, 96_000, notes));
-        let plugin = SlowStart { inner: LateLatency::new(latency), need: 6144, ran: 0, note: false };
+        let plugin = SlowStart { inner: LateLatency::new(latency), need: 6144, ran: 0, first: None, note: false };
         let mut r = RangeRender::new(&s, None, Range::new(0, 9600), 512);
         r.engine().set_external_instances(true);
         r.engine().adopt(vec![PreparedInstance { track: inst, slot: INSTRUMENT_SLOT, id: "clap:test.slow".into(), ch: 2, plugin: Box::new(plugin) }]);

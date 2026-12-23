@@ -583,11 +583,11 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
 }
 
 /// Runs a hosted instrument on `frames` of silence, at most `max_block` at a time, with the
-/// parameters in effect at `pos` and the transport stopped, then resets it. Some instruments play
+/// parameters in effect at `pos` and the transport stopped. The caller resets it. Some instruments play
 /// at full level only after they processed a little audio; waiting does not help them. Built-in
-/// instruments need none of this. Allocates.
-pub(crate) fn warm_up_instrument(s: &Session, t: &Track, strip: &mut Strip, pos: Samples, frames: usize, max_block: usize) {
-    let Some(inst) = strip.instrument.as_mut().filter(|i| !i.failed && is_third_party(&i.id)) else { return };
+/// instruments need none of this. True when there was one to run. Allocates.
+pub(crate) fn warm_up_instrument(s: &Session, t: &Track, strip: &mut Strip, pos: Samples, frames: usize, max_block: usize) -> bool {
+    let Some(inst) = strip.instrument.as_mut().filter(|i| !i.failed && is_third_party(&i.id)) else { return false };
     if let Some(ins) = &t.instrument {
         apply_params(inst, ins, t, INSTRUMENT_SLOT, pos);
     }
@@ -602,7 +602,7 @@ pub(crate) fn warm_up_instrument(s: &Session, t: &Track, strip: &mut Strip, pos:
         inst.plugin.process(&mut silence, n);
         left -= n;
     }
-    inst.plugin.reset();
+    true
 }
 
 /// The loudest sample of the first `frames` of `buf`.

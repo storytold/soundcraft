@@ -49,6 +49,11 @@ const FIRST_BLOCK_TRIES: usize = 4;
 /// needs about 0.13 s before it plays at full level (#2958).
 const INSTRUMENT_WARM_UP_SECONDS: f64 = 0.25;
 
+/// How long a render then waits, in real time, for instruments that finish setting up in the
+/// background once they run. MODO BASS 2 cuts off the notes that sound when it does, some tens of
+/// milliseconds after its first block.
+const INSTRUMENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// [`render_range`] or [`render_bus`] of any length, a block at a time.
 pub struct RangeRender {
     eng: MixEngine,
@@ -102,7 +107,7 @@ impl RangeRender {
         }
         let n = (self.total - self.done).min(self.eng.max_block());
         if self.done == 0 {
-            self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS);
+            self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
         }
         self.render(s, self.start + self.done as i64, n);
         // Hosted plugins may only find their latency once they process, and apply it when they
@@ -116,7 +121,7 @@ impl RangeRender {
             let mut settled = false;
             for _ in 0..FIRST_BLOCK_TRIES {
                 self.eng.reset_and_reprepare();
-                self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS);
+                self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
                 self.render(s, self.start, n);
                 if !self.eng.idle_plugins() {
                     settled = true;
