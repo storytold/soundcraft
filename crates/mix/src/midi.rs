@@ -60,6 +60,26 @@ struct NoteEvent {
     seq: usize,
 }
 
+/// A note that starts, or one that ends on the very sample it started on, waiting for the controllers.
+#[derive(Clone, Copy)]
+struct Strike {
+    at: usize,
+    pitch: u8,
+    what: Struck,
+}
+
+#[derive(Clone, Copy)]
+enum Struck {
+    On {
+        velocity: u8,
+    },
+    /// Where the note began and ended, in ticks from the session start.
+    Off {
+        start: i64,
+        tick: i64,
+    },
+}
+
 /// How many note events of a block are put in order at once. More than that in one block still
 /// play, in this many at a time.
 const EVENTS: usize = 512;
@@ -73,11 +93,18 @@ pub(crate) struct ClipNotes {
     ends: Box<[Option<NoteEnd>; PITCHES]>,
     /// The note events of the block being played, empty between blocks.
     events: Vec<NoteEvent>,
+    /// What the block still has to send once its controllers are out, empty between blocks.
+    strikes: Vec<Strike>,
 }
 
 impl ClipNotes {
     pub(crate) fn new() -> Self {
-        Self { pitches: Vec::with_capacity(PITCHES), ends: Box::new([None; PITCHES]), events: Vec::with_capacity(EVENTS) }
+        Self {
+            pitches: Vec::with_capacity(PITCHES),
+            ends: Box::new([None; PITCHES]),
+            events: Vec::with_capacity(EVENTS),
+            strikes: Vec::with_capacity(EVENTS),
+        }
     }
 
     pub(crate) fn pitches(&self) -> &[u8] {
@@ -99,6 +126,24 @@ impl ClipNotes {
                 self.pitches.push(pitch);
             }
             *e = Some(end);
+        }
+    }
+
+    /// Send `strike` with [`Self::strike_all`], after the controllers. With no room left it all goes at once.
+    fn strike(&mut self, inst: &mut PluginSlot, strike: Strike) {
+        if self.strikes.len() == self.strikes.capacity() {
+            self.strike_all(inst);
+            self.strikes.clear();
+        }
+        self.strikes.push(strike);
+    }
+
+    fn strike_all(&self, inst: &mut PluginSlot) {
+        for Strike { at, pitch, what } in self.strikes.iter().copied() {
+            match what {
+                Struck::On { velocity } => inst.plugin.note_on(at, pitch, velocity),
+                Struck::Off { .. } => inst.plugin.note_off(at, pitch),
+            }
         }
     }
 
@@ -200,10 +245,15 @@ pub fn end_note_at(s: &Session, t: &Track, n: &mut Note, tick: i64) {
     }
 }
 
-/// End `pitch` at `at` in the block, unless a live key holds it (its own release ends it then).
-fn release_note(inst: &mut PluginSlot, notes: &mut ClipNotes, live: &mut LiveNotes, pitch: u8, at: usize) {
+/// End `pitch` at `at` in the block, where the note's length or another note ends it at `tick`, unless a
+/// live key holds it (its own release ends it then).
+fn release_note(inst: &mut PluginSlot, notes: &mut ClipNotes, live: &mut LiveNotes, pitch: u8, at: usize, tick: i64) {
     if live.holds(pitch) {
         live.clip_off_held_back(pitch, at);
+    } else if notes.strikes.iter().any(|n| n.pitch == pitch && n.at == at) {
+        // Struck on this very sample: its note-off can't come first, or it would stay held.
+        let start = notes.end(pitch).map_or(tick, |e| e.start);
+        notes.strike(inst, Strike { at, pitch, what: Struck::Off { start, tick } });
     } else {
         inst.plugin.note_off(at, pitch);
     }
@@ -298,7 +348,7 @@ pub fn notes_ringing_at(s: &Session, t: &Track, pos: Samples) -> Vec<(ClipId, us
 fn chase_past_clips(s: &Session, t: &Track, pos: Samples, props: RealTime, inst: &mut PluginSlot, notes: &mut ClipNotes) {
     for (pitch, note) in (0u8..).zip(ringing_past_clips(s, t, pos, props)) {
         if let Some((velocity, end)) = note {
-            inst.plugin.note_on(0, pitch, velocity);
+            notes.strike(inst, Strike { at: 0, pitch, what: Struck::On { velocity } });
             notes.hold(pitch, end);
         }
     }
@@ -347,20 +397,20 @@ fn follow_edits(s: &Session, t: &Track, pos: Samples, props: RealTime, inst: &mu
         }
         match found.filter(|e| s.tempo.tick_to_samples(e.tick, sr) >= pos) {
             Some(end) => notes.hold(pitch, end),
-            None => release_note(inst, notes, live, pitch, 0),
+            None => release_note(inst, notes, live, pitch, 0, i64::MIN),
         }
     }
 }
 
-/// Send the collected note events in the order they happen, whatever clips they come from: the last
-/// note to start is the one that goes on.
+/// Take the collected note events in the order they happen, whatever clips they come from: the last
+/// note to start is the one that goes on. The ends are sent, the starts wait for the controllers.
 fn play_events(s: &Session, pos: Samples, chase: bool, inst: &mut PluginSlot, notes: &mut ClipNotes, live: &mut LiveNotes) {
     let mut events = std::mem::take(&mut notes.events);
     // At one tick, ends come before starts. Sorted in place, so nothing allocates.
     events.sort_unstable_by_key(|e| (e.tick, e.on.is_some(), e.seq));
     for e in &events {
         let Some((velocity, end)) = e.on else {
-            release_note(inst, notes, live, e.pitch, e.at);
+            release_note(inst, notes, live, e.pitch, e.at, e.tick);
             continue;
         };
         // A note still ringing past the end of another clip stops here, so that its own end can't
@@ -371,9 +421,9 @@ fn play_events(s: &Session, pos: Samples, chase: bool, inst: &mut PluginSlot, no
                 continue;
             }
             let old_off = s.tempo.tick_to_samples(old.tick, s.sample_rate).saturating_sub(pos);
-            release_note(inst, notes, live, e.pitch, e.at.min(usize::try_from(old_off).unwrap_or(0)));
+            release_note(inst, notes, live, e.pitch, e.at.min(usize::try_from(old_off).unwrap_or(0)), old.tick.min(e.tick));
         }
-        inst.plugin.note_on(e.at, e.pitch, velocity);
+        notes.strike(inst, Strike { at: e.at, pitch: e.pitch, what: Struck::On { velocity } });
         notes.hold(e.pitch, end);
     }
     events.clear();
@@ -391,6 +441,11 @@ fn play_events(s: &Session, pos: Samples, chase: bool, inst: &mut PluginSlot, no
 ///
 /// A note that starts in its clip sounds for its whole length, also when the clip ends first. The
 /// next note of the same pitch from another clip ends it.
+///
+/// On one sample the instrument gets note-offs, then controllers and Program Change, then note-ons,
+/// whatever clips they come from. It reads a controller when a note starts, so that must come first;
+/// before a note-off it would be applied to the note about to be released (a pedal down would sustain
+/// it). Instruments put what they are sent in order of time, so only events on one sample need this.
 // The block, the instrument, its held and live notes, and whether this block chases: one call per
 // block from `render_instrument`, so a struct would only repack these.
 #[allow(clippy::too_many_arguments)]
@@ -463,27 +518,44 @@ pub(crate) fn schedule_notes(
         let Some(e) = notes.end(pitch).filter(|e| e.tick <= last) else { continue };
         let off = s.tempo.tick_to_samples(e.tick, sr);
         if off < end {
-            release_note(inst, notes, live, pitch, usize::try_from(off - pos).unwrap_or(0));
+            release_note(inst, notes, live, pitch, usize::try_from(off - pos).unwrap_or(0), e.tick);
         }
     }
-    // The controllers come after the notes: a pedal that goes down as a note ends doesn't catch it.
-    for clip in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&Range { start: pos, end })) {
-        let ClipContent::Midi { sequence } = &clip.content else { continue };
-        let base = s.tempo.samples_to_ticks(clip.start, sr);
-        let near = s.tempo.samples_to_ticks(pos, sr).saturating_sub(base).saturating_sub(1)
-            ..=s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_add(1);
-        // Events before tick 0 are what a start trim hid: they don't play.
-        for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
-            let tick = delayed_tick(c.tick, props.delay);
-            if !near.contains(&tick) {
-                continue;
+    // The controllers, then the notes that start. A pedal down on the tick where a note of this very
+    // sample ends waits for that note's note-off, so that it doesn't sustain it.
+    for late in [false, true] {
+        if late {
+            notes.strike_all(inst);
+            if !notes.strikes.iter().any(|n| matches!(n.what, Struck::Off { .. })) {
+                break;
             }
-            let at = s.tempo.tick_to_samples(base.saturating_add(tick), sr);
-            if at >= pos && at < end && at < clip.end() {
-                inst.plugin.midi(usize::try_from(at - pos).unwrap_or(0), ctrl_message(c.kind, c.value, props.transpose));
+        }
+        for clip in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&Range { start: pos, end })) {
+            let ClipContent::Midi { sequence } = &clip.content else { continue };
+            let base = s.tempo.samples_to_ticks(clip.start, sr);
+            let near = s.tempo.samples_to_ticks(pos, sr).saturating_sub(base).saturating_sub(1)
+                ..=s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_add(1);
+            // Events before tick 0 are what a start trim hid: they don't play.
+            for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
+                let tick = delayed_tick(c.tick, props.delay);
+                if !near.contains(&tick) {
+                    continue;
+                }
+                let tick = base.saturating_add(tick);
+                let at = s.tempo.tick_to_samples(tick, sr);
+                if at < pos || at >= end || at >= clip.end() {
+                    continue;
+                }
+                let at = usize::try_from(at - pos).unwrap_or(0);
+                let ends_here = |n: &Strike| n.at == at && matches!(n.what, Struck::Off { start, tick: end } if start < tick && tick <= end);
+                let waits = matches!(c.kind, CtrlKind::Cc(64)) && c.value >= 64 && notes.strikes.iter().any(ends_here);
+                if waits == late {
+                    inst.plugin.midi(at, ctrl_message(c.kind, c.value, props.transpose));
+                }
             }
         }
     }
+    notes.strikes.clear();
 }
 
 /// A controller event as a MIDI 1.0 message on channel 1 (where the notes go), with `transpose`

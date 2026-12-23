@@ -478,6 +478,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hardware..." => "Matériel...",
         "Harmonic" => "Harmonique",
         "Heal Separation" => "Réparer la séparation",
+        "Groups resumed" => "Groupes réactivés",
+        "Groups suspended" => "Groupes suspendus",
         "HEAT" => "HEAT",
         "HF Damping" => "Amortissement HF",
         "HF Freq" => "Fréq HF",
@@ -1189,6 +1191,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espacer les clips…",
         "Spanish" => "Espagnol",
         "Simplified Chinese" => "Chinois simplifié",
+        "Finnish" => "Finnois",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
         "Split into Mono" => "Scinder en mono",
@@ -1223,6 +1226,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Surround pan: drag the puck · double-click: front centre · Alt-drag: divergence" => {
             "Pan surround : faites glisser le palet · double-clic : centre avant · Alt-glisser : divergence"
         }
+        "Suspend All Groups" => "Suspendre tous les groupes",
         "Sustain" => "Maintien",
         "Swing %" => "Swing %",
         "Sync Point" => "Point de synchro",

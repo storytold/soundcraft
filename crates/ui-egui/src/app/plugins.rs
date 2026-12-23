@@ -227,12 +227,13 @@ impl SoundApp {
     }
 
     /// Runs a command that stores what a plugin editor changed. While a knob is dragged (or a pass
-    /// recorded) it joins that gesture, so it stays one undo step. False when the command failed
-    /// (the caller still holds whatever it took out of a queue).
+    /// recorded) it joins that gesture, so it stays one undo step. A velocity lane drag is not a
+    /// gesture it belongs to: the write is its own undo step, and ends the drag's. False when the
+    /// command failed (the caller still holds whatever it took out of a queue).
     fn execute_in_gesture(&mut self, id: &str, params: &Value) -> bool {
         let stored = match self.engine.merge_key().map(str::to_string) {
-            Some(key) => self.engine.execute_merged(id, params, &key),
-            None => self.engine.execute(id, params),
+            Some(key) if key != crate::panels::VELOCITY_GESTURE => self.engine.execute_merged(id, params, &key),
+            _ => self.engine.execute(id, params),
         };
         if let Err(e) = stored {
             log::warn!("storing plugin state ({id}): {e}");
@@ -537,6 +538,28 @@ mod tests {
         app.defer_open((track, 0), true, false);
         app.open_inserted();
         assert!(app.ui.plugin_windows.contains(&(track, 0)), "the insert picked still opens");
+    }
+
+    /// A plugin editor's stored change joins a gesture it belongs to, but not a velocity lane drag's undo step.
+    #[test]
+    fn a_plugin_edit_joins_a_gesture_but_not_a_velocity_drag() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "compressor"})).unwrap();
+        let params = |threshold: f64| json!({"track": t, "slot": 0, "params": {"threshold": threshold}});
+        let fader = |app: &mut crate::SoundApp, db: f64, key: &str| {
+            app.engine.execute_merged("mix.volume", &json!({"track": t, "db": db}), key).unwrap();
+        };
+        fader(&mut app, -3.0, "fader:1");
+        let steps = app.engine.undo_history().len();
+        assert!(app.execute_in_gesture("mix.insert_params", &params(-20.0)));
+        assert_eq!(app.engine.undo_history().len(), steps, "a knob drag's gesture takes the write in");
+        app.engine.end_merge();
+        fader(&mut app, -4.0, crate::panels::VELOCITY_GESTURE);
+        let steps = app.engine.undo_history().len();
+        assert!(app.execute_in_gesture("mix.insert_params", &params(-25.0)));
+        assert_eq!(app.engine.undo_history().len(), steps + 1, "the write is an undo step of its own");
+        assert_eq!(app.engine.merge_key(), None, "and the velocity drag's step is closed");
     }
 
     /// A fake plugin editor that only records being open.
