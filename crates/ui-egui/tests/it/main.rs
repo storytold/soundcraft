@@ -44,6 +44,7 @@ mod impulse_window;
 mod input_names;
 mod insert_bypass_gestures;
 mod insert_drag;
+mod insert_instruments;
 mod insert_on_many_tracks;
 mod instrument_drag;
 mod key_families;
