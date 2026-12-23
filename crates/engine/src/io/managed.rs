@@ -72,7 +72,7 @@ impl Settings {
             return Err(error(format!("{}: not one of the Media Folders in use", folder.display())));
         }
         super::check_folder(folder)?;
-        if self.drive_away(folder) {
+        if let Some(folder) = self.away_at(folder) {
             return Err(error(format!(
                 "the Media Folder isn't connected: {}. Its drive is away and left a folder with the same name on this computer. Connect the drive. If it still isn't found, move that folder somewhere else and connect the drive again. Or, to use the folder that is there now, remove it from the Media Folders and add it again",
                 folder.display()
@@ -82,9 +82,22 @@ impl Settings {
     }
 
     /// Whether Media Folder `folder` was on a drive that isn't mounted now, whatever is at its
-    /// path. A folder never seen on one is taken as it is.
+    /// path. A folder never seen on one is taken as it is, unless it is inside one whose drive is
+    /// away: then it is part of what that drive left behind.
     pub(crate) fn drive_away(&self, folder: &Path) -> bool {
-        self.mounts.get(folder).is_some_and(|mount| super::mount_of(mount).as_ref() != Some(mount))
+        self.away_at(folder).is_some()
+    }
+
+    /// The Media Folder whose drive is away, `folder` or the innermost one around it that was seen on
+    /// a drive. That one is removed and added again to use what is there now.
+    fn away_at(&self, folder: &Path) -> Option<&PathBuf> {
+        let (at, mount) = self.mounts.iter().filter(|(f, _)| folder.starts_with(f)).max_by_key(|(f, _)| f.components().count())?;
+        if super::mount_of(mount).as_ref() == Some(mount) {
+            return None;
+        }
+        // Another drive can be mounted inside the folder that was left behind.
+        let other = at != folder && super::mount_of(folder).is_some_and(|m| m.starts_with(mount));
+        (!other).then_some(at)
     }
 
     /// Remember the drive Media Folder `folder` is on, for [`Settings::drive_away`]. While that

@@ -610,6 +610,29 @@ fn nothing_goes_into_the_folder_a_drive_that_is_away_left_behind() {
     assert_eq!(io::record_folder(&e).unwrap(), Some(media));
 }
 
+/// A folder inside the one a drive left behind is part of it, also when it is added as a Media Folder
+/// of its own while the drive is away.
+#[test]
+fn a_media_folder_added_inside_one_whose_drive_is_away_is_away_too() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Stage");
+    let inside = folder(&media, "Takes");
+    fs::write(inside.join("take.mxf"), mxf("boom", 1)).unwrap();
+    let mut e = drive_left_folder(&dir, &media);
+    let settings = json!({"enabled": true, "folders": [media, inside], "record_to": inside});
+    run(&mut e, "media.configure", settings.clone());
+    let refused = io::record_folder(&e).unwrap_err().to_string();
+    assert!(refused.contains(&format!("{}. Its drive is away", media.display())), "it names the folder to add again: {refused}");
+    let found = run(&mut e, "media.refresh", json!({}));
+    assert_eq!((&found["files"], &found["offline_folders"]), (&json!([]), &json!([media, inside])));
+    // Using the outer folder as it is now takes the inner one along.
+    let mut now = settings;
+    now["forget_drives"] = json!([media]);
+    run(&mut e, "media.configure", now);
+    assert_eq!(io::record_folder(&e).unwrap(), Some(inside));
+    assert_eq!(run(&mut e, "media.refresh", json!({}))["files"].as_array().unwrap().len(), 1);
+}
+
 /// A copy of the recording in the folder the drive left behind isn't the one on the drive: it is
 /// not listed and doesn't bring the recording back, also when a Media Folder around it is searched.
 /// The drive itself does.
