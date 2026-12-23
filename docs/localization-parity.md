@@ -45,9 +45,9 @@ Per-language hours exclude the shared catalog and script work above. Every UI fa
 system's Japanese, Chinese and Korean faces (desktop, never redistributed; the web build uses the
 bundled OFL subset and no system faces), ordered by the interface language (`cjk_order` in
 `fonts.rs`): the Han face first for Chinese (`zh-Hans`), the Japanese face first for Japanese, the
-Hangul face first for Korean, and the Japanese face first for every other language (main's order).
+Hangul face first for Korean, and the Han face first for every other language (main's order).
 The first face with a glyph wins, so shared Han ideographs draw in the language's own shapes for
-Chinese, Japanese and Korean, and in Japanese shapes for every other language; the Han face still
+Chinese, Japanese and Korean, and in Han shapes for every other language; the Han face still
 answers the Simplified-only characters (页, 选). Traditional Chinese would need its own Han face,
 since the Han list is Simplified-first.
 

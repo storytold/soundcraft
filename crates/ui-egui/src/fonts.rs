@@ -242,8 +242,9 @@ fn add_fallback(fonts: &mut FontDefinitions, name: &'static str, font: FontData)
 /// - Chinese (`zh-*`, Simplified and Traditional alike) draws shared ideographs in the Han face's
 ///   shapes: Han first, then Japanese, then Hangul. The Japanese face still answers characters the
 ///   Han face lacks (kana).
-/// - Every other language keeps `main`'s order, Japanese shapes for shared ideographs while the
-///   [`HAN`] face answers the Simplified-only characters (页, 选…): Japanese, then Han, then Hangul.
+/// - Every other language keeps `main`'s order, the Han face first for shared ideographs (as a
+///   Chinese interface gets): Han, then Japanese, then Hangul. The `HAN` face answers the
+///   Simplified-only characters (页, 选…).
 #[cfg(not(target_arch = "wasm32"))]
 fn cjk_order(language: &str) -> [&'static str; 3] {
     match language.split(['-', '_']).next() {
@@ -431,7 +432,7 @@ mod tests {
 
     /// The interface language orders the three CJK fallbacks: a Chinese interface draws Han glyphs
     /// from the Han face first, Japanese from the Japanese face first, Korean from the Korean face
-    /// before both, and every other language keeps `main`'s order (Japanese before Han).
+    /// before both, and every other language keeps `main`'s order (Han before Japanese).
     #[test]
     fn cjk_fallback_order_follows_the_interface_language() {
         // Chinese: Han shapes for shared ideographs, Japanese for what the Han face lacks (kana),
