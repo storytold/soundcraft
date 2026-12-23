@@ -85,6 +85,24 @@ fn dragging_a_band_moves_its_frequency_and_gain_and_nothing_else() {
     assert!(changed(&before, &params(&h, track)).is_empty());
 }
 
+/// An automation pass and what is dragged during it are one undo step.
+#[test]
+fn a_band_dragged_during_an_automation_pass_joins_its_undo_step() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    h.state_mut().run("mix.automation_mode", json!({"tracks": [track.0], "mode": "write"})).unwrap();
+    let steps = h.state().engine.undo_history().len();
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(5);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1, "the pass writes automation");
+    drag(&mut h, "3 LMF", vec2(60.0, -50.0));
+    assert_eq!(changed(&before, &params(&h, track)), vec!["low_mid_freq", "low_mid_gain"]);
+    h.run_steps(5);
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+}
+
 /// Escape while a node drag is held restores both parameters and removes only that gesture's undo step.
 #[test]
 fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
