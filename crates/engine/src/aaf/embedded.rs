@@ -175,7 +175,7 @@ fn session(c: &Composition, warnings: &mut Vec<String>) -> Result<Session> {
         })
         .ok_or_else(|| bad("unsupported composition frame rate"))?;
     s.timecode_start = Rational(c.start_tc.checked_mul(c.rate.den).ok_or_else(|| bad("timecode overflow"))?, c.rate.num)
-        .samples(c.sample_rate)
+        .first_sample(c.sample_rate)
         .map_err(|e| bad(e.to_string()))?;
     Ok(s)
 }
