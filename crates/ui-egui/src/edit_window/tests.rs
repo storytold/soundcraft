@@ -3932,11 +3932,13 @@ fn clip_menu_offers_split_and_join_by_selection() {
     assert_eq!(items(&s, a), vec!["edit.separate"]);
     // A clip outside the selection gets none of them.
     assert!(items(&s, b).is_empty());
-    // Separate leaves a locked clip whole, so the menu does not offer it there.
-    for lock in [(|c: &mut Clip| c.time_locked = true) as fn(&mut Clip), |c: &mut Clip| c.edit_locked = true] {
+    // Separate cuts a time-locked clip in place but leaves an edit-locked clip whole, so the menu offers it only
+    // without an edit lock.
+    for (time, edit) in [(true, false), (false, true), (true, true)] {
         let mut locked = s.clone();
-        lock(&mut locked.track_mut(t).and_then(Track::playlist_mut).unwrap().clips[0]);
-        assert!(!items(&locked, a).contains(&"edit.separate"));
+        let clip = &mut locked.track_mut(t).and_then(Track::playlist_mut).unwrap().clips[0];
+        (clip.time_locked, clip.edit_locked) = (time, edit);
+        assert_eq!(items(&locked, a).contains(&"edit.separate"), !edit, "time lock {time}, edit lock {edit}");
     }
     // A range over two clips from different files: Consolidate joins them; Heal cannot and Separate is hidden.
     select(&mut s, 0, 2_000);
