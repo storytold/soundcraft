@@ -33,7 +33,22 @@ pub(crate) struct FinishingPass {
     ended: EndedPass,
     rx: std::sync::mpsc::Receiver<soundcraft_engine::io::PublishedTakes>,
     /// The file scope Stop ran in.
-    roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    roots: Option<Roots>,
+}
+
+type Roots = std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>;
+
+/// Runs `work` on a thread of its own, in the caller's file scope: where its result arrives, and
+/// that scope. `None` when no thread can be started.
+fn finish_in_background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<(std::sync::mpsc::Receiver<T>, Option<Roots>)> {
+    use soundcraft_engine::file_access;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let roots = file_access::current();
+    let scope = roots.clone();
+    let run = move || {
+        let _ = tx.send(file_access::confine(scope.as_ref(), work));
+    };
+    std::thread::Builder::new().name("finish-takes".into()).spawn(run).is_ok().then_some((rx, roots))
 }
 
 /// Hands the auditions among `reqs` to `push`, oldest first, and takes them out; the other
@@ -416,14 +431,10 @@ impl SoundApp {
         // off this thread, and the pass is placed after it. Its plan stays autosaved until then.
         // A punch-out goes on playing, and is placed at once as any other.
         if !self.engine.transport.playing && soundcraft_engine::io::bytes_to_publish(&ended.takes) >= FINISH_IN_BACKGROUND {
-            let (tx, rx) = std::sync::mpsc::channel();
             let takes = ended.takes.clone();
-            let work = move || {
-                let _ = tx.send(soundcraft_engine::io::publish_takes(&takes));
-            };
-            if std::thread::Builder::new().name("finish-takes".into()).spawn(work).is_ok() {
+            if let Some((rx, roots)) = finish_in_background(move || soundcraft_engine::io::publish_takes(&takes)) {
                 self.take_plan = Some(ended.plan.clone());
-                self.finishing = Some(FinishingPass { ended, rx, roots: soundcraft_engine::file_access::current() });
+                self.finishing = Some(FinishingPass { ended, rx, roots });
                 self.ui.status = crate::localization::text("Finishing the recording…").into();
                 return;
             }
@@ -1353,6 +1364,18 @@ mod tests {
             drop(app);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The thread that finishes a take runs in the file scope of the Stop that left it the work.
+    #[test]
+    fn a_take_is_finished_in_the_file_scope_of_its_stop() {
+        use soundcraft_engine::file_access::{AutomationRoots, confine, current};
+        let on_the_thread = || {
+            let (rx, _) = finish_in_background(|| current().is_some()).expect("a thread");
+            rx.recv().unwrap()
+        };
+        assert!(!on_the_thread(), "no scope, none on the thread");
+        assert!(confine(Some(&AutomationRoots::none()), on_the_thread), "the thread keeps the scope");
     }
 
     /// With no autosave folder, Stop gives up the plan of a take it couldn't read as it ends (the
