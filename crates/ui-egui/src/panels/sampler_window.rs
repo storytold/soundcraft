@@ -186,7 +186,22 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     let p = ui.painter_at(r);
     p.rect_filled(r, 4.0, t.playlist_bg);
     p.rect_stroke(r, 4.0, Stroke::new(1.0, t.border), StrokeKind::Inside);
+    let grab_id = ui.scope_id().with(("sample_marker", tid.0));
+    // Where the primary button went down: `press_origin` is that of the latest press of any button.
+    // Recorded on an empty strip too: a sample can load while the button is down.
+    let press_id = grab_id.with("press");
+    let pressed = ui.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        })
+    });
+    if let Some(pos) = pressed {
+        ui.ctx().data_mut(|d| d.insert_temp(press_id, pos));
+    }
     let Some(audio) = audio else {
+        // An empty strip has no marker: forget one grabbed before the sample went away.
+        ui.ctx().data_mut(|d| d.remove::<Option<String>>(grab_id));
         p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an audio file here"), regular(12.0), t.text_dim);
         return;
     };
@@ -224,7 +239,6 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
         p.text(flag.center(), Align2::CENTER_CENTER, *tag, regular(9.0), t.text_dark);
     }
     // Dragging a marker by its flag, or the nearest one by its line, sets its parameter.
-    let grab_id = ui.scope_id().with(("sample_marker", tid.0));
     let marker_at = |at: egui::Pos2| {
         // Of several in one place, the one drawn last, on top of the others.
         let flag = shown.iter().rev().find(|(_, pct, ..)| flag_of(*pct).contains(at)).map(|(id, ..)| *id);
@@ -242,17 +256,6 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
         && marker_at(h).is_some()
     {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-    }
-    // Where the primary button went down: `press_origin` is that of the latest press of any button.
-    let press_id = grab_id.with("press");
-    let pressed = ui.input(|i| {
-        i.events.iter().rev().find_map(|e| match e {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
-            _ => None,
-        })
-    });
-    if let Some(pos) = pressed {
-        ui.ctx().data_mut(|d| d.insert_temp(press_id, pos));
     }
     // The marker that was pressed on: a quick drag is past it before it counts as one.
     if resp.drag_started()
