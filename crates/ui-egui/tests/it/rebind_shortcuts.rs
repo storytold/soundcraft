@@ -5,7 +5,7 @@ use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, keymap};
+use soundcraft_ui_egui::{Services, SoundApp, keymap, windows};
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h =
@@ -254,6 +254,32 @@ fn a_change_made_by_a_command_while_the_dialog_is_open_is_kept() {
     click(&mut h, "Cancel");
     assert!(!h.state().ui.show_shortcuts);
     assert_eq!(h.state().ui.shortcuts.shortcut_of("window.shortcuts").as_deref(), Some("Cmd+Alt+K"));
+}
+
+/// Recalling a window configuration arranges the windows. The shortcuts stay as they are, whether it was saved before
+/// they could be changed or with others, and an open dialog still goes back to what it opened with.
+#[test]
+fn recalling_a_window_configuration_keeps_the_shortcuts() {
+    let mut other = demo();
+    other.run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "F9"})).unwrap();
+    let with_others = serde_json::to_value(&other.ui).unwrap();
+    let mut older = serde_json::to_value(&demo().ui).unwrap();
+    older.as_object_mut().unwrap().remove("shortcuts");
+    for saved in [older, with_others] {
+        let mut app = demo();
+        app.run("ui.shortcut", json!({"command": "session.save", "shortcut": "F9"})).unwrap();
+        let opened_with = app.ui.shortcuts.clone();
+        let mut h = dialog(app, "window.shortcuts");
+        edit(&mut h, "window.shortcuts");
+        press(&mut h, CMD_ALT, Key::K);
+        let edited = h.state().ui.shortcuts.clone();
+        assert_ne!(edited, opened_with);
+        windows::recall_configuration(h.state_mut(), &saved).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().ui.shortcuts, edited);
+        click(&mut h, "Cancel");
+        assert_eq!(h.state().ui.shortcuts, opened_with);
+    }
 }
 
 /// Off macOS the track height keys are Ctrl+Up and Ctrl+Down, which the registry writes as the Mac Control key.

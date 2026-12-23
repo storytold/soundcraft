@@ -467,6 +467,11 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.color_palette_held = app.ui.color_palette_held;
     st.color_palette_target = app.ui.color_palette_target;
     st.color_palette_item = app.ui.color_palette_item;
+    // The person's shortcuts are a preference like the theme, and an open Keyboard Shortcuts dialog stays open with
+    // what Cancel goes back to.
+    st.shortcuts = app.ui.shortcuts.clone();
+    st.shortcut_edit = app.ui.shortcut_edit.clone();
+    st.show_shortcuts = app.ui.show_shortcuts;
     #[cfg(any(unix, windows))]
     {
         st.media_catalog = app.ui.media_catalog.clone();
