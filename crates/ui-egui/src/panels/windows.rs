@@ -178,7 +178,7 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localized_format!("Audio load: not measured ({why})", why = crate::localization::text(why)));
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        let plugins: usize = app.engine.session().tracks.iter().map(|t| t.mixer.inserts.iter().flatten().count()).sum();
+        let plugins = active_plugin_instances(app.engine.session());
         ui.label(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
         ui.label(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
         ui.label(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
@@ -201,6 +201,12 @@ fn unmeasured_why(player: Option<bool>, web: bool) -> &'static str {
 fn load_pct(load: f32) -> String {
     let pct = if load.is_finite() { load * 100.0 } else { 0.0 };
     if pct.abs() < 10.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") }
+}
+
+/// The plugins a session runs: every insert, plus each instrument track's hosted or built-in
+/// instrument, which runs as a plugin too.
+fn active_plugin_instances(session: &soundcraft_model::Session) -> usize {
+    session.tracks.iter().map(|t| t.mixer.inserts.iter().flatten().count() + usize::from(t.instrument.is_some())).sum()
 }
 
 fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
@@ -247,8 +253,8 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
         });
         ui.separator();
         let mut c = s.comments.clone();
-        ui.label(crate::localization::text("Session comments"));
-        if ui.text_edit_multiline(&mut c).changed() {
+        let label = ui.label(crate::localization::text("Session comments"));
+        if ui.text_edit_multiline(&mut c).labelled_by(label.id).changed() {
             app.engine.session_mut().comments = c;
         }
     });
@@ -1190,6 +1196,24 @@ mod audio_load_tests {
         assert_eq!(unmeasured_why(Some(false), false), "waiting for the first device callback");
         // The web never times a callback: a device-backed player there must not wait forever.
         assert_eq!(unmeasured_why(Some(false), true), "not measured in the browser");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod active_plugin_tests {
+    use serde_json::json;
+
+    #[test]
+    fn an_instrument_counts_as_an_active_plugin_instance() {
+        let mut e = soundcraft_engine::Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        let audio = e.session().tracks[0].id;
+        assert_eq!(super::active_plugin_instances(e.session()), 0);
+        e.execute("mix.insert", &json!({"track": audio.0, "slot": 0, "plugin": "eq_7band"})).unwrap();
+        assert_eq!(super::active_plugin_instances(e.session()), 1);
+        e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+        assert_eq!(super::active_plugin_instances(e.session()), 2, "the instrument track's instrument counts");
     }
 }
 

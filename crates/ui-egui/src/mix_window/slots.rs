@@ -17,8 +17,9 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let whose = crate::localized_format!("Instrument for {}", track.name);
     let name = info.map_or_else(|| whose.clone(), |info| format!("{}, {whose}", info.short_name));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-    match info {
-        Some(info) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, info.short_name, t.text, None),
+    let shown = ins.map(shown_name);
+    match shown {
+        Some((name, color)) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, name, color, None),
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
     }
     let used = ins.is_some();
@@ -30,12 +31,14 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         crate::plugin_windows::slot_click(app, (id, slot), keep, resp.id);
     }
     super::instrument_drag::drag_and_drop(app, ui, &resp, r, crate::InstrumentDrag { track: id }, used);
-    let menu_resp = if used {
+    let menu_resp = if let Some(plugin) = ins {
         let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
-        resp.clone().on_hover_text(crate::localized_format!(
+        let help = crate::localized_format!(
             "Click: open instrument · right-click: change · drag to another instrument or MIDI track to move it · {alt}drag to copy it",
             alt = alt
-        ))
+        );
+        // The slot has the short name, and cuts a long id off.
+        resp.clone().on_hover_text(format!("{}\n{help}", full_name(plugin)))
     } else {
         resp.clone()
     };
@@ -81,6 +84,17 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     }
     crate::sampler_window::drop_target(app, ui.ctx(), ui.layer_id(), r, id);
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Instrument(id));
+}
+
+/// What the slot of `plugin` shows, and in which colour: its short name, or its id, dimmed, when it isn't installed here.
+pub(crate) fn shown_name(plugin: &soundcraft_model::Insert) -> (&str, Color32) {
+    let t = Tokens::current();
+    plugin_info(&plugin.plugin).map_or((plugin.plugin.as_str(), t.text_dim), |info| (info.short_name, t.text))
+}
+
+/// The whole name of `plugin`, for a hover text: its id when it isn't installed here.
+pub(crate) fn full_name(plugin: &soundcraft_model::Insert) -> &str {
+    plugin_info(&plugin.plugin).map_or(plugin.plugin.as_str(), |info| info.name)
 }
 
 /// What a plugin slot shows at its left: a dot for inserts, the send's letter, or an arrow for

@@ -46,8 +46,6 @@ fn an_instrument_or_midi_tracks_insert_menu_loads_an_instrument() {
         open_insert_menu(&mut h);
         h.get_by_label("Instruments").hover();
         h.run_steps(3);
-        h.get_by_label("Built-in").hover();
-        h.run_steps(3);
         h.get_by_label(pick.name).click();
         h.run_steps(3);
         let track = &h.state().engine.session().tracks[0];
