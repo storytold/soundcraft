@@ -272,8 +272,11 @@ impl SoundApp {
         if let Some(message) = plugin_trouble_status(self.engine.session(), &trouble) {
             let (line, announcements) = &self.status_seen;
             let new = !self.ui.status.is_empty() && (self.ui.status != *line || self.ui.announcements != *announcements);
-            self.document_command_status = Some(message.clone());
-            self.ui.say(if new { format!("{}. {message}", self.ui.status.trim_end_matches('.')) } else { message });
+            let said = if new { format!("{}. {message}", self.ui.status.trim_end_matches('.')) } else { message.clone() };
+            // The reason of an edit that was just refused is about this session, too.
+            let all_of_it = self.document_command_status.as_ref() == Some(&self.ui.status);
+            self.document_command_status = Some(if all_of_it { said.clone() } else { message });
+            self.ui.say(said);
         }
         if self.status_seen.0 != self.ui.status {
             self.status_seen.0.clone_from(&self.ui.status);

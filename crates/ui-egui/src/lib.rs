@@ -565,8 +565,8 @@ pub struct SoundApp {
     take_plan: Option<soundcraft_engine::io::Recording>,
     pub ui: UiState,
     /// The status text of the last invalid-parameter error from a document edit command, or about
-    /// the session's plugins, which a session replacement should clear. A later command error, an
-    /// explicit status or a replacement resets it.
+    /// the session's plugins, or both, which a session replacement should clear. A later command
+    /// error, an explicit status or a replacement resets it.
     document_command_status: Option<String>,
     /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer,
     /// and [`UiState::announcements`] then: a warning announced again in the same words is newer, too.

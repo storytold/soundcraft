@@ -52,6 +52,15 @@ fn opened(name: &str, inserts: &[(&str, Insert)]) -> Harness<'static, SoundApp> 
 
 /// Opens such a session, called `name`, in `h`. Before the next frame, `status`, if any, is said on the status line.
 fn open(h: &mut Harness<'_, SoundApp>, name: &str, inserts: &[(&str, Insert)], status: &str) {
+    open_and(h, name, inserts, |app| {
+        if !status.is_empty() {
+            app.ui.say(status.into());
+        }
+    });
+}
+
+/// Opens such a session, called `name`, in `h`, and does `meanwhile` before the next frame.
+fn open_and(h: &mut Harness<'_, SoundApp>, name: &str, inserts: &[(&str, Insert)], meanwhile: impl FnOnce(&mut SoundApp)) {
     crate::track_preset_state::install_clap_fixture();
     let _hosts = crate::plugin_manager::scanning_hosts();
     let dir = std::env::temp_dir().join(format!("soundcraft-plugin-trouble-{name}-{}", std::process::id()));
@@ -60,9 +69,7 @@ fn open(h: &mut Harness<'_, SoundApp>, name: &str, inserts: &[(&str, Insert)], s
     let path = dir.join(format!("{name}.scraft"));
     with_plugins(inserts).execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
     h.state_mut().run("session.open", json!({"path": path.to_string_lossy()})).unwrap();
-    if !status.is_empty() {
-        h.state_mut().ui.say(status.into());
-    }
+    meanwhile(h.state_mut());
     h.run_steps(2);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -156,6 +163,22 @@ fn what_was_said_about_the_plugins_goes_with_their_session() {
         h.run_steps(2);
         assert_eq!(h.state().ui.status, newer);
     }
+}
+
+/// The plugins are named behind the reason, which is about the same session.
+#[test]
+fn the_reason_of_a_refused_edit_goes_with_its_session_too() {
+    let mut h = app();
+    let mut reason = String::new();
+    open_and(&mut h, "refused", &[("Vox", Insert::new(NOT_INSTALLED))], |app| {
+        app.run("track.view", json!({"track": "Vox", "view": "nonsense"})).unwrap_err();
+        reason.clone_from(&app.ui.status);
+    });
+    let status = &h.state().ui.status;
+    assert!(!reason.is_empty() && status.starts_with(&reason) && status.contains(NOT_INSTALLED), "{status}");
+    h.state_mut().run("session.new", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().ui.status, "");
 }
 
 #[test]
