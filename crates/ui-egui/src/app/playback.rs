@@ -1229,14 +1229,19 @@ mod tests {
         app.attach_midi(app.player.as_ref().unwrap());
         let track = app.engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument", "format": "stereo"})).unwrap()["tracks"][0].clone();
         app.engine.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
-        app.engine.transport_requests.push(TransportRequest::Record);
-        app.handle_transport(0.0);
+        // Not through `handle_transport`: it also reads the transport back, which can catch the audio
+        // thread before it has read the Play, and then ends the pass at once (#3061).
+        app.start_recording();
         assert!(app.engine.transport.recording, "{}", app.ui.status);
+        // The note is played once the audio thread runs the pass, and waited for until it is written down.
+        let started = std::time::Instant::now();
+        let waiting = || started.elapsed() < std::time::Duration::from_secs(10);
+        while app.player.as_ref().unwrap().position() <= app.record_start && waiting() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
         feed.receive(0, &[0x90, 60, 100]);
-        // Until the audio engine has written the note down.
-        let started = std::time::Instant::now();
-        while app.midi_take.is_empty() && started.elapsed() < std::time::Duration::from_secs(10) {
+        while app.midi_take.is_empty() && waiting() {
             std::thread::sleep(std::time::Duration::from_millis(5));
             app.service_midi(0.0);
         }
