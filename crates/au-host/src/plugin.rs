@@ -141,9 +141,14 @@ impl Plugin for AuPlugin {
     }
 
     fn reset(&mut self) {
-        self.events.clear();
-        self.held = [false; 128];
         self.inst.reset();
+        // Some units keep their voices at a reset: the releases go out with the next block.
+        self.events.retain(|e| e.status == 0x80);
+        for e in &mut self.events {
+            e.time = 0;
+        }
+        self.all_notes_off();
+        self.held = [false; 128];
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
@@ -404,5 +409,29 @@ impl PluginEditor for AuEditor {
         let i = self.info.params.iter().position(|p| p.id == id)?;
         let value = self.link.param_value(*self.ids.get(i)?)?;
         Some(self.info.params.get(i)?.clamp(value))
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use soundcraft_dsp::Plugin;
+
+    #[test]
+    fn a_stop_still_sends_the_note_off() {
+        let mut p = match crate::registry::instantiate_plugin("au:aumu:dls :appl") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("DLSMusicDevice unavailable: {e}");
+                return;
+            }
+        };
+        p.prepare(48_000.0, 512, 2);
+        let mut io = vec![vec![0.0f32; 512]; 2];
+        p.note_on(0, 60, 100);
+        p.process(&mut io, 512);
+        // What MixEngine::reset does on Stop.
+        p.all_notes_off();
+        p.reset();
+        assert!(p.events.iter().any(|e| e.status == 0x80 && e.data1 == 60), "the note-off never reaches the unit");
     }
 }
