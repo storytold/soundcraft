@@ -1099,6 +1099,14 @@ mod save_tests {
         let mut c = Engine::default();
         assert_eq!(open_session(&mut c, &backup).unwrap(), Vec::<String>::new());
         assert!(c.path.is_some());
+
+        // It isn't one of the session's backups either, so later saves don't clear it away.
+        for n in 0..12 {
+            e.execute("track.new", &json!({"name": format!("Edit {n}")})).unwrap();
+            save_session(&mut e, &path.to_string_lossy()).unwrap();
+        }
+        assert!(backup.is_file(), "deleted as an old backup");
+        assert!(!dir.join("Backups/Song backup 2.scraft").exists(), "the session's own old backups still go");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

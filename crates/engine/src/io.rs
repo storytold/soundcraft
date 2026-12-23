@@ -1802,12 +1802,19 @@ fn back_up(file: &Path) {
     });
     match written {
         Ok(prune) => {
-            for name in prune {
-                let _ = std::fs::remove_file(backups.join(name));
+            for old in prune.into_iter().map(|name| backups.join(name)).filter(|old| !names_itself(old)) {
+                let _ = std::fs::remove_file(old);
             }
         }
         Err(err) => log::warn!("no backup of {}: {err}", file.display()),
     }
+}
+
+/// Whether the session file at `path` has its own file name in it, as one saved there by the user
+/// has. A backup has the name of the session it is a copy of.
+fn names_itself(path: &Path) -> bool {
+    let name = read_session_text(path).ok().and_then(|text| Session::from_json(&text).ok()).map(|s| s.name);
+    name.is_some_and(|name| path.file_stem().and_then(OsStr::to_str).is_some_and(|stem| stem.eq_ignore_ascii_case(&name)))
 }
 
 /// Writes the next backup with `write`, given its number, and returns the backups to prune now that
