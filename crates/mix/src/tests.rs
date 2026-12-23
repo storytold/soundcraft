@@ -2735,6 +2735,30 @@ fn a_level_handed_from_the_vca_to_its_member_during_playback_stays_the_same() {
     }
 }
 
+/// The hand-off of *Coalesce VCA Controller Automation*: the member's lane takes the VCA's level on top of its own
+/// values, and the VCA goes to 0 dB. The output is what it would have been without the hand-off.
+#[test]
+fn a_level_handed_to_a_member_with_a_sloping_volume_lane_stays_the_same() {
+    let lane = |offset: f32| [(0, 0.0), (4096, -10.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value: value + offset }).to_vec();
+    let render = |hand_over: bool| {
+        let (mut s, member, vca) = session_under(TrackKind::Vca);
+        s.track_mut(member).unwrap().lane_mut(&AutoParam::Volume).points = lane(0.0);
+        s.track_mut(vca).unwrap().mixer.volume_db = -12.0;
+        let mut mixer = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0; 512]; 2];
+        mixer.render(&s, 0, 512, &mut out);
+        if hand_over {
+            s.track_mut(member).unwrap().lane_mut(&AutoParam::Volume).points = lane(-12.0);
+            s.track_mut(vca).unwrap().mixer.volume_db = 0.0;
+        }
+        mixer.render(&s, 512, 512, &mut out);
+        out.swap_remove(0)
+    };
+    let (kept, handed) = (render(false), render(true));
+    assert!(kept[0] > 0.05, "{}", kept[0]);
+    assert!(kept.iter().zip(&handed).all(|(a, b)| (a - b).abs() < 1e-5), "{} for {}", handed[0], kept[0]);
+}
+
 #[test]
 fn a_vca_moved_where_the_automation_of_its_member_jumps_leaves_the_jump_at_its_sample() {
     let (mut s, member, vca) = session_under(TrackKind::Vca);
