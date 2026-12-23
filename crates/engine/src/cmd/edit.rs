@@ -1384,6 +1384,54 @@ mod tests {
         assert_eq!(s.edit.timeline_selection, timeline);
     }
 
+    /// Linked, the timeline selection goes with every command that moves the edit selection; unlinked, with none (#1925).
+    #[test]
+    fn the_timeline_selection_follows_the_edit_selection_while_they_are_linked() {
+        for linked in [true, false] {
+            let (mut e, t, _) = trim_session(&[(20_000, 10_000, 0), (40_000, 5_000, 0)]);
+            e.execute("edit.select", &json!({"tracks": [t], "start": 20_000, "end": 30_000})).unwrap();
+            e.execute("edit.copy", &json!({})).unwrap();
+            e.execute("options.link_timeline_edit", &json!({"value": linked})).unwrap();
+            for (id, params) in [
+                ("transport.locate", json!({"at": 5_000})),
+                ("edit.paste", json!({"at": 60_000})),
+                ("edit.move_selection_right", json!({})),
+                ("edit.double_selection", json!({})),
+                ("edit.select_all", json!({})),
+                ("edit.undo", json!({})),
+            ] {
+                let before = e.session().edit.clone();
+                e.execute(id, &params).unwrap();
+                let edit = e.session().edit.clone();
+                assert_ne!(edit.selection, before.selection, "{id} moves the edit selection");
+                let expected = if linked { edit.selection } else { before.timeline_selection };
+                assert_eq!(edit.timeline_selection, expected, "{id}, linked: {linked}");
+                let played = e.execute("edit.play_timeline", &json!({})).unwrap();
+                assert_eq!(played, json!({"start": expected.start, "end": expected.end}), "Play Timeline after {id}, linked: {linked}");
+            }
+            e.execute("mix.volume", &json!({"tracks": [t], "db": -6.0})).unwrap();
+            e.execute("options.link_timeline_edit", &json!({"value": true})).unwrap();
+            assert_eq!(e.session().edit.timeline_selection, e.session().edit.selection, "linked again");
+            // Undo brings the selections back from when the volume was set, but not the link.
+            e.execute("edit.undo", &json!({})).unwrap();
+            let edit = &e.session().edit;
+            assert!(edit.link_timeline_edit && edit.timeline_selection == edit.selection, "after Undo, linked before: {linked}: {edit:?}");
+        }
+    }
+
+    /// Earlier versions could save linked selections that differ. They open as the edit selection; unlinked ones stay (#1925).
+    #[test]
+    fn linked_selections_saved_apart_open_as_one() {
+        let (edit, timeline) = (soundcraft_time::Range::new(20_000, 30_000), soundcraft_time::Range::new(5_000, 6_000));
+        for (linked, expected) in [(true, edit), (false, timeline)] {
+            let mut s = Session::default();
+            (s.edit.selection, s.edit.timeline_selection, s.edit.link_timeline_edit) = (edit, timeline, linked);
+            let mut e = Engine::default();
+            e.replace_session(s);
+            assert_eq!((e.session().edit.selection, e.session().edit.timeline_selection), (edit, expected), "linked: {linked}");
+        }
+    }
+
     #[test]
     fn trim_to_file_boundaries_stops_at_the_neighbours() {
         let (mut e, t, ids) = trim_session(&[(0, 10_000, 0), (20_000, 10_000, 20_000), (40_000, 5_000, 0)]);
