@@ -399,6 +399,11 @@ pub(crate) fn take_fired(app: &mut SoundApp, fired: &[craft_ui::runtime::command
     // The Alt+letter shortcuts fire here too (see `is_alt_letter`), but their key also reaches `shortcuts::handle`,
     // which runs them: only the bar's rows are taken.
     let rows: Vec<CommandRef> = fired.iter().filter(|f| is_menu_row(&f.command)).map(|f| f.command.clone()).collect();
+    run_rows(app, &rows);
+}
+
+/// Runs picked rows, once each.
+fn run_rows(app: &mut SoundApp, rows: &[CommandRef]) {
     if rows.is_empty() {
         return;
     }
@@ -408,7 +413,7 @@ pub(crate) fn take_fired(app: &mut SoundApp, fired: &[craft_ui::runtime::command
     let roots = app.agent_input_roots.clone();
     let _language = crate::localization::enter(app.ui.language);
     soundcraft_engine::file_access::confine(roots.as_ref(), || {
-        for command in &rows {
+        for command in rows {
             dispatch(app, command);
         }
     });
@@ -513,6 +518,91 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// egui may repeat the pass a scripted click was applied in. A request sent once the click was answered still waits
+    /// for the row the click picked, which runs once, at the start of the next frame.
+    #[test]
+    fn a_request_in_a_repeated_pass_waits_for_the_picked_row() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        struct Rig {
+            app: SoundApp,
+            click: Option<std::sync::mpsc::Receiver<Value>>,
+            tx: std::sync::mpsc::Sender<crate::control::ControlRequest>,
+            /// The request sent after the click's answer, and whether the row had run when it was answered.
+            after: Option<std::sync::mpsc::Receiver<Value>>,
+            saw_row: Option<bool>,
+            repeated: bool,
+        }
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.control_rx = Some(rx);
+        let rig = Rig { app, click: None, tx, after: None, saw_row: None, repeated: false };
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1400.0, 2000.0)).build_ui_state(
+            |ui, rig: &mut Rig| {
+                let ctx = ui.ctx().clone();
+                rig.repeated |= rig.after.is_some() && rig.saw_row.is_none() && ctx.current_pass_index() > 0;
+                rig.app.logic(&ctx);
+                if rig.saw_row.is_none() && rig.after.as_ref().is_some_and(|rx| rx.try_recv().is_ok()) {
+                    rig.saw_row = Some(rig.app.ui.mix_separate);
+                }
+                rig.app.ui(ui);
+                if rig.click.as_ref().is_some_and(|rx| rx.try_recv().is_ok()) {
+                    rig.click = None;
+                    let (request, answer) = crate::control::ControlRequest::new("ui.inspect", json!({}));
+                    rig.tx.send(request).unwrap();
+                    rig.after = Some(answer);
+                    ctx.request_discard("the pass that applied the click is repeated");
+                }
+            },
+            rig,
+        );
+        let step = |h: &mut Harness<'_, Rig>| {
+            let mut raw = std::mem::take(h.input_mut());
+            let ctx = h.ctx.clone();
+            h.state_mut().app.raw_input_hook(&ctx, &mut raw);
+            h.state_mut().app.before_input(&ctx, &raw);
+            *h.input_mut() = raw;
+            h.step();
+        };
+        (0..4).for_each(|_| step(&mut h));
+        let alt = egui::Modifiers::ALT;
+        h.input_mut().events.push(egui::Event::ModifiersChanged(alt));
+        h.input_mut().events.push(egui::Event::Key { key: egui::Key::W, physical_key: None, pressed: true, repeat: false, modifiers: alt });
+        step(&mut h);
+        h.input_mut().events.push(egui::Event::Key { key: egui::Key::W, physical_key: None, pressed: false, repeat: false, modifiers: alt });
+        h.input_mut().events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        (0..3).for_each(|_| step(&mut h));
+        let at = h.get_by_label("Mix in Separate Window").rect().center();
+        let (request, answer) = crate::control::ControlRequest::new("ui.click", json!({"x": at.x, "y": at.y}));
+        h.state().tx.send(request).unwrap();
+        h.state_mut().click = Some(answer);
+        (0..12).for_each(|_| step(&mut h));
+        assert!(h.state().repeated, "the pass was repeated after the click's answer");
+        assert_eq!(h.state().saw_row, Some(true), "the request ran before the row");
+        assert!(h.state().app.ui.mix_separate, "the row ran once");
+    }
+
+    /// A recent session an agent's input picks opens only from that agent's folders.
+    #[test]
+    fn a_picked_recent_session_outside_the_agents_folders_is_refused() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let dir = std::env::temp_dir().join(format!("sc-menubar-roots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("outside.scraft");
+        app.run("session.save_as", json!({ "path": path })).unwrap();
+        app.run("track.new", json!({})).unwrap();
+        app.run("session.save_as", json!({ "path": dir.join("other.scraft") })).unwrap();
+        let row = CommandRef::with_params(APP_ROW, json!({ "row": "open_recent", "path": path }));
+        let tracks = |app: &SoundApp| app.engine.session().tracks.len();
+        app.agent_input_roots = Some(soundcraft_engine::file_access::AutomationRoots::none());
+        run_rows(&mut app, std::slice::from_ref(&row));
+        assert_eq!(tracks(&app), 1, "opened outside the agent's folders");
+        assert!(app.ui.status.contains("outside.scraft"), "{}", app.ui.status);
+        app.agent_input_roots = None;
+        run_rows(&mut app, std::slice::from_ref(&row));
+        assert_eq!(tracks(&app), 0, "the person's own pick opens it");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Idle frames keep the bar's model and its revision, so the shared bar can reuse its drawing; a session change

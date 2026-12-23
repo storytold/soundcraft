@@ -480,6 +480,12 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     if let Some(agents) = app.agents.as_mut() {
         agents.sync(&WindowHost::of(ctx));
     }
+    // A repeated pass of the frame that applied a gesture: a menu bar row the gesture picked runs only at the start of
+    // the next frame (`menubar::take_fired`), and a request must see what it did.
+    if app.gesture_frame == Some(ctx.cumulative_frame_nr()) {
+        ctx.request_repaint();
+        return;
+    }
     let rx = app.control_rx.take();
     let mut n = 0;
     loop {
