@@ -113,3 +113,26 @@ fn a_text_field_takes_the_escape_before_the_windows() {
     escape(&mut h);
     assert_eq!(windows(&h), 0, "without it the window closes");
 }
+
+/// Escape during a drag ends the drag and leaves the windows open. The next one closes the window on top.
+#[test]
+fn a_drag_takes_the_escape_before_the_windows() {
+    let mut h = harness();
+    open_two(&mut h);
+    raise(&mut h, "Transport");
+    let rect = h.get_by_role_and_label(Role::Window, "Transport").rect();
+    let grab = egui::pos2(rect.center().x, rect.top() + 8.0);
+    h.event(egui::Event::PointerMoved(grab));
+    h.event(egui::Event::PointerButton { pos: grab, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.run_steps(1);
+    h.event(egui::Event::PointerMoved(grab + vec2(60.0, 40.0)));
+    h.run_steps(2);
+    assert!(h.ctx.dragged_id().is_some(), "the window is being dragged");
+    escape(&mut h);
+    assert!(shown(&h, "Transport") && shown(&h, "Big Counter"), "the drag takes the Escape");
+    let pos = grab + vec2(60.0, 40.0);
+    h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    escape(&mut h);
+    assert!(!shown(&h, "Transport"), "with the drag over, Escape closes the window on top");
+}
