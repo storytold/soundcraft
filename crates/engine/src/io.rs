@@ -2984,7 +2984,10 @@ pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
 /// way a shortened one does gets a number of its own, so two files never share a name here: the
 /// copy kept for one would be taken for the other's, and removed. That number is the same in
 /// capitals and small letters, which name one file on a disk that ignores case; on a disk that
-/// doesn't, the name before the number still tells the files apart.
+/// doesn't, the name before the number still tells the files apart. That holds only for a name
+/// of valid UTF-8 that stays whole in front of the number. Any other name (one cut short, or with
+/// bytes that are no text) gets its number from its exact bytes, as a long name does, since
+/// what is left of it in front of the number can't tell it from another.
 fn name_beside(file: &Path, ending: &str) -> PathBuf {
     // The longest name most file systems take: bytes on Linux and macOS, and on Windows UTF-16
     // units, which a name never has more of than bytes.
@@ -2997,7 +3000,12 @@ fn name_beside(file: &Path, ending: &str) -> PathBuf {
     };
     let mut name = match file.file_name() {
         Some(name) if name.len() > room || ends_as_shortened(name) => {
-            let spelled = if name.len() > room { name.to_os_string() } else { fold_case(&name.to_string_lossy()).into() };
+            // The name stays whole in front of the number (the mark is "~" and 16 digits) only when it leaves room for it.
+            let whole = name.len().saturating_add(1 + 16) <= room;
+            let spelled = match name.to_str() {
+                Some(text) if whole => fold_case(text).into(),
+                _ => name.to_os_string(),
+            };
             // FNV-1a over the name's bytes.
             let number = spelled.as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |n, b| (n ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
             let mark = format!("~{number:016x}");
@@ -4023,6 +4031,24 @@ mod export_replacement_tests {
         assert_eq!(small.to_lowercase(), capitals.to_lowercase());
         assert_ne!(small, capitals);
         assert_ne!(beside("vox~0123456789abcdef").to_lowercase(), beside("vox~0123456789abcdee").to_lowercase());
+    }
+    /// Names that the part in front of the number can't tell apart (a tail cut off, or bytes that
+    /// are no text) get numbers from their exact bytes, so two files never share a copy's name.
+    #[test]
+    fn names_the_cut_or_the_text_cannot_tell_apart_get_their_own_copy_names() {
+        let beside = |name: &OsStr| name_beside(Path::new(name), ".old-while-saving");
+        let cut = |tail: &str| beside(OsStr::new(&format!("{}~{tail}", "a".repeat(220))));
+        assert_ne!(cut("0123456789abcdef"), cut("0123456789ABCDEF"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let bad = |byte: u8| {
+                beside(OsStr::from_bytes(&[
+                    b'a', byte, b'~', b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
+                ]))
+            };
+            assert_ne!(bad(0xff), bad(0xfe));
+        }
     }
     /// The same on the disk: an interrupted save is put back when the file is opened by its other
     /// spelling. Skipped where the scratch folder's disk tells the two apart.
