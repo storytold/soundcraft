@@ -249,6 +249,22 @@ impl Clipboard {
         }
     }
 
+    /// The numbers of the copied sources whose audio `s` holds as it is ([`held_in`]).
+    pub(crate) fn held_sources(&self, s: &Session) -> Vec<soundcraft_model::SourceId> {
+        self.sources.iter().filter(|c| c.audio.is_some() && held_in(c, s)).map(|c| c.source.id).collect()
+    }
+
+    /// Keep the audio of the copied sources `held` (from [`Clipboard::held_sources`]) as `s` holds
+    /// it now, after it replaced the audio handles (a save that moved streamed audio), so a paste
+    /// into the session still finds them held.
+    pub(crate) fn rehold(&mut self, s: &Session, held: &[soundcraft_model::SourceId]) {
+        for c in self.sources.iter_mut().filter(|c| held.contains(&c.source.id)) {
+            if let Some(audio) = s.pool.media(c.source.id) {
+                c.audio = Some(audio.clone());
+            }
+        }
+    }
+
     /// The clipboard tracks that a paste onto `dest` tracks places clips from: the destination
     /// tracks take them in turn, starting over when there are more of them.
     fn placed_tracks(&self, dest: usize) -> std::collections::BTreeSet<usize> {
