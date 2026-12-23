@@ -1330,6 +1330,19 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
     }
 }
 
+/// How the system identifies the file at `path`: the same whichever of the file's names is asked for, and `None` when
+/// there is no such file. Compare two right away: some disks give a file a new number after a while.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
 /// into `dir`. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
@@ -1345,6 +1358,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     make_dir(dir)?;
     let ext = opts.format.extension();
     let mut out = Vec::new();
+    let mut written: Vec<PathBuf> = Vec::new();
     let stems: Vec<(TrackId, String)> = s
         .tracks
         .iter()
@@ -1376,13 +1390,35 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
-        let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), sanitize_name(&name)));
+        let name = format!("{} - {}", sanitize_name(&s.name), sanitize_name(&name));
+        let mut path = Path::new(dir).join(format!("{name}.{ext}"));
+        // Two tracks can end up at one file: `Vox?` and `Vox*` give the same file name, and `Kick` and `kick` are one
+        // file on a disk that ignores case. The later one is numbered, as Export Clips as Files does. The stems of an
+        // earlier bounce are replaced.
+        //
+        // A name is taken when it is a file written so far, by this name or another. Asking the disk follows links, so
+        // it comes after the check that refuses one leading out of bounds; the browser has no disk to ask. The files
+        // written so far are asked for once for this track, and only when a candidate is on the disk at all, not again
+        // for every number tried.
+        let mut earlier: Option<Vec<Option<_>>> = None;
+        let mut k = 2u32;
+        loop {
+            crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+            let taken = written.contains(&path)
+                || file_id(&path).is_some_and(|id| earlier.get_or_insert_with(|| written.iter().map(|w| file_id(w)).collect()).contains(&Some(id)));
+            if !taken {
+                break;
+            }
+            path = Path::new(dir).join(format!("{name}-{k}.{ext}"));
+            k = k.saturating_add(1);
+        }
         // Keep repeat-stem exports compatible, but publish new stems exclusively. A fresh
         // destination does not require the stronger checks needed to replace existing media.
         let replace = writable_entry_found(&path);
         preflight_bounce_destination(e, &path, replace)?;
         Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).run()?;
         out.push(path.to_string_lossy().into_owned());
+        written.push(path);
     }
     Ok(out)
 }
