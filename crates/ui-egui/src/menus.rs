@@ -47,6 +47,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
+    ("window.video_separate", "Video in Separate Window", "", None),
+    ("window.video_fullscreen", "Video Full Screen", "", None),
     ("window.video_universe", "Video Universe", "Window > Video Universe", None),
     ("window.automation", "Automation", "Window > Automation", Some("Cmd+4")),
     ("window.color_palette", "Color Palette", "Window > Color Palette", None),
@@ -393,6 +395,18 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                                         .changed()
                                     {
                                         let _ = run_ui_command(app, "window.mix_separate", &json!({"value": separate}));
+                                        ui.close();
+                                    }
+                                    let mut separate = app.ui.video_separate;
+                                    if crate::video_window::separate_unsupported(app).is_none()
+                                        && ui
+                                            .checkbox(&mut separate, crate::localization::text("Video in Separate Window"))
+                                            .on_hover_text(crate::localization::text(
+                                                "Show the picture in its own window, e.g. full screen on a second monitor",
+                                            ))
+                                            .changed()
+                                    {
+                                        let _ = run_ui_command(app, "window.video_separate", &json!({"value": separate}));
                                         ui.close();
                                     }
                                 }
@@ -795,10 +809,31 @@ pub(crate) fn invoke_clip_gain_dialog(app: &mut SoundApp) -> Result<(), &'static
     Ok(())
 }
 
-/// Menu-style invocation: may open a dialog.
+/// A menu command that must wait for the take being recorded is refused here: it is run so the engine refuses it
+/// with its reason, which goes on the status line and is returned. None when the command may go on. The dialog-only
+/// ids stand for the command their dialog runs (`ui.new_tracks_dialog` for `track.new`).
+pub fn refuse_while_recording(app: &mut SoundApp, id: &str) -> Option<String> {
+    let runs = match id {
+        "ui.new_tracks_dialog" => "track.new",
+        "ui.bounce_dialog" => "file.bounce_mix",
+        _ => id,
+    };
+    if !app.engine.blocked_while_recording(runs) {
+        return None;
+    }
+    Some(app.run(runs, json!({})).err().unwrap_or_default())
+}
+
+/// Menu-style invocation: may open a dialog. A command that waits for the take being recorded is refused
+/// ([`refuse_while_recording`]); a caller that reports to someone checks that first.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if let Some((item, why)) = unavailable_parts(id, path) {
         app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why));
+        return;
+    }
+    // A command that waits for the take is greyed out in its menu, but Search and `ui.menu.invoke` reach it all
+    // the same: it is refused before any dialog or the save question, which would stop the take.
+    if refuse_while_recording(app, id).is_some() {
         return;
     }
     if id == "file.import_aaf" || path == "File > Import > Session Data..." {
@@ -850,11 +885,16 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
 }
 
 /// Keyboard shortcut for a dialog command, or one that would close a modified session: open its
-/// dialog. Returns true when handled.
+/// dialog. Returns true when handled; false for a command that must wait for the take being recorded.
 pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if id == "file.import_aaf" {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
+    }
+    // A command that waits for the take is greyed out in its menu; its shortcut runs it so the engine refuses it
+    // with the reason, and never reaches the save question, which would stop the take.
+    if app.engine.blocked_while_recording(id) {
+        return false;
     }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return true;
@@ -903,6 +943,12 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
+/// The commands that are kept beside the window they act on: a plugin's window, and the Video window. `None` for
+/// any other id.
+fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    crate::plugin_windows::command(app, id, p).or_else(|| crate::video_window::command(app, id, p))
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
@@ -910,7 +956,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if id == "window.import_aaf" {
         return Some(crate::aaf_import::command(app, p));
     }
-    if let Some(r) = crate::plugin_windows::command(app, id, p) {
+    if let Some(r) = window_command(app, id, p) {
         return Some(r);
     }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
@@ -947,7 +993,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Ok(json!({"language": app.ui.language.id()})));
             };
             let Some(language) = crate::localization::Language::parse(tag) else {
-                return Some(Err(format!("unknown language `{tag}` (en or pt-BR)")));
+                return Some(Err(format!("unknown language `{tag}` (en, pt-BR or fi)")));
             };
             app.ui.language = language;
             json!({"language": language.id()})
@@ -1123,7 +1169,6 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({})
         }
         "window.universe" => toggle(&mut app.ui.show_universe),
-        "window.video" => toggle(&mut app.ui.show_video),
         "window.video_universe" => toggle(&mut app.ui.show_video_universe),
         "window.close" | "window.hide_floating" => {
             app.ui.show_transport = false;
