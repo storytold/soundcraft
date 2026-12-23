@@ -2033,6 +2033,39 @@ fn foreign_mxf_hint_recovers_by_package_on_open_and_refresh() {
     }
 }
 
+/// The file in the chosen folder is the recording, but not as long as the AAF says, so it can't be
+/// used. Another copy from the Media Folders with other audio doesn't quietly take its place.
+#[cfg(any(unix, windows))]
+#[test]
+fn an_unusable_mxf_in_the_chosen_folder_is_still_checked_against_the_media_folders() {
+    let (f, mut e, args) = direct_mxf();
+    let direct = f.dir.join("Media/Dialogue.A1.mxf");
+    let catalog = std::path::absolute(f.dir.join("Catalog")).unwrap();
+    std::fs::create_dir(&catalog).unwrap();
+    std::fs::rename(f.dir.join("Media/other.mxf"), catalog.join("other.mxf")).unwrap();
+    e.execute("media.configure", &json!({"enabled":true,"folders":[catalog]})).unwrap();
+    std::fs::write(&direct, recordings_with_frames(&f, 1_000)(0, 1)).unwrap();
+    let import = |e: &mut Engine| {
+        let preview = e.execute("file.preview_aaf", &args).unwrap();
+        let plan = json!({"plan":preview["plan"],"media_dir":args["media_dir"],"selected":[0]});
+        e.execute("file.import_aaf", &plan).unwrap()["offline"].to_string()
+    };
+    let offline = import(&mut e);
+    assert!(offline.contains("conflict"), "{offline}");
+    assert!(e.session().pool.is_empty());
+    e.execute("edit.undo", &json!({})).unwrap();
+    // Another recording, a damaged file or none at all in the chosen folder doesn't rule out the copy.
+    for bytes in [Some(recordings(&f)(1, 1)), Some(b"not an MXF".to_vec()), None] {
+        match bytes {
+            Some(bytes) => std::fs::write(&direct, bytes).unwrap(),
+            None => std::fs::remove_file(&direct).unwrap(),
+        }
+        assert_eq!(import(&mut e), "[]");
+        assert!(!e.session().pool.is_empty());
+        e.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
 /// Takes every locator as a stereo WAV, so a damaged copy is read as far as it goes.
 struct AnyMedia;
 impl MediaResolver for AnyMedia {

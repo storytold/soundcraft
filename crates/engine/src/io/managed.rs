@@ -239,15 +239,27 @@ impl Finder {
         Ok((path, digest))
     }
 
+    /// The file at `path`, when it holds the MXF recording `identity` names.
+    fn open_recording(&self, identity: &MediaIdentity, path: &Path) -> Result<super::RegularFile> {
+        let file = self.open_candidate(path)?;
+        let MediaIdentity::Mxf { file_package_umid, .. } = identity else { return Err(error("not an MXF recording")) };
+        let mxf = mxf::open(&file).map_err(error)?;
+        mxf.op_atom_track_by_package(file_package_umid, TrackKind::Sound).ok_or_else(|| error("wrong MXF package"))?;
+        Ok(file)
+    }
+
+    /// A verified copy of the recording in the Media Folders, for when the file at `path` could not
+    /// be loaded. If that file is the same recording, the copy must hold the same bytes.
+    pub(crate) fn find_instead_of(&mut self, identity: &MediaIdentity, path: &Path) -> Result<(PathBuf, [u8; 32])> {
+        if let Ok(file) = self.open_recording(identity, path) {
+            self.check_copies(identity, path, || file_digest(file))?;
+        }
+        self.find(identity, None)
+    }
+
     /// Where the recording is now: at `path`, or in the Media Folders. No audio is decoded.
     pub(crate) fn peek(&mut self, identity: &MediaIdentity, path: &Path) -> Result<PathBuf> {
-        let there = self.open_candidate(path).and_then(|file| {
-            let MediaIdentity::Mxf { file_package_umid, .. } = identity else { return Err(error("not an MXF recording")) };
-            let mxf = mxf::open(&file).map_err(error)?;
-            mxf.op_atom_track_by_package(file_package_umid, TrackKind::Sound).ok_or_else(|| error("wrong MXF package"))?;
-            Ok(file)
-        });
-        match there {
+        match self.open_recording(identity, path) {
             Ok(file) => {
                 // Only hash the hint when there are catalog entries to compare.
                 self.check_copies(identity, path, || file_digest(file))?;
