@@ -1500,7 +1500,10 @@ fn a_missing_plugins_lane_is_edited_by_its_id() {
     let stored = AutoParam::Plugin { slot: 0, param: "7".into() };
     {
         let tr = e.session_mut().track_mut(t).unwrap();
-        tr.mixer.inserts[0] = Some(Insert::new("clap:vendor.missing"));
+        let mut missing = Insert::new("clap:vendor.missing");
+        // Write to Current writes the value the session holds; without one it skips the lane.
+        missing.params.insert("7".into(), 0.75);
+        tr.mixer.inserts[0] = Some(missing);
         tr.lane_mut(&stored).set_point(0, 0.5);
     }
     let points =
@@ -1518,7 +1521,7 @@ fn a_missing_plugins_lane_is_edited_by_its_id() {
     let pasted = e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 100})).unwrap();
     assert!(pasted["points"].as_u64().unwrap() > 0, "{pasted}");
     let all = points(&e).unwrap();
-    assert!(all.iter().any(|p| p.0 == 40) && all.iter().any(|p| p.0 >= 100), "{all:?}");
+    assert!(all.contains(&(40, 0.75)) && all.iter().any(|p| p.0 >= 100), "{all:?}");
     assert_eq!(plugin_lanes(&e, t), vec![(0, "7".to_string())], "no other lane is made");
 
     // A name is not resolved without metadata, so it does not clear the id lane.
