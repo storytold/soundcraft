@@ -664,8 +664,8 @@ fn undo_and_redo_leave_the_options_settings_alone() {
             let p = match (spec.id, round) {
                 ("options.scrolling", 0) => json!({"mode": "center"}),
                 ("options.scrolling", _) => json!({"mode": "page"}),
-                ("options.solo_mode", 0) => json!({"mode": "afl"}),
-                ("options.solo_mode", _) => json!({"mode": "pfl"}),
+                ("options.solo_mode", 0) => json!({"xor": true}),
+                ("options.solo_mode", _) => json!({"xor": false}),
                 ("options.keyboard_focus", 0) => json!({"focus": "clips"}),
                 ("options.keyboard_focus", _) => json!({"focus": "groups"}),
                 ("options.pre_roll" | "options.post_roll", r) => json!({"length": 4800 * (r + 1)}),
