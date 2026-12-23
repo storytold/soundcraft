@@ -29,7 +29,7 @@ struct Command {
 }
 
 /// The engine commands, then the UI commands; an id listed twice keeps its first row. Commands whose
-/// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`, or a menu item kept for later) are left out.
+/// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`, or a menu item not available yet) are left out.
 fn commands() -> Vec<Command> {
     let mut seen: std::collections::HashSet<&str> = crate::menus::NOT_IMPLEMENTED.iter().map(|(id, _)| *id).collect();
     let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), shortcut: c.shortcut });
@@ -130,5 +130,6 @@ mod tests {
         for (id, _) in crate::menus::NOT_IMPLEMENTED {
             assert!(!listed.contains(id), "Search offers {id}");
         }
+        assert!(!listed.contains(&"setup.disk_allocation"), "Search offers Disk Allocation, which has no window");
     }
 }
