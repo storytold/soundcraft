@@ -395,6 +395,10 @@ pub struct PreviewSource {
     download: bool,
 }
 
+/// Why a preview that may not download leaves a file alone.
+#[cfg(not(target_arch = "wasm32"))]
+const LEFT_ONLINE: &str = "this file is kept online";
+
 #[cfg(not(target_arch = "wasm32"))]
 impl PreviewSource {
     /// Opens the file at `path`, once the read roots allow it.
@@ -422,6 +426,11 @@ impl PreviewSource {
         PreviewSource { download, ..self }
     }
 
+    /// Whether `error`, from [`PreviewSource::decoder`], only says that the file was left online.
+    pub fn left_online(error: &str) -> bool {
+        error.ends_with(LEFT_ONLINE)
+    }
+
     pub fn downloads(&self) -> bool {
         self.download
     }
@@ -438,7 +447,7 @@ impl PreviewSource {
     ) -> std::result::Result<(craft_audio::Decoder<'static>, soundcraft_model::ChannelFormat), String> {
         let ext = self.path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
         if !self.download && std::fs::metadata(&self.path).is_ok_and(|m| kept_online(&m)) {
-            return Err(format!("{}: this file is kept online", self.path.display()));
+            return Err(format!("{}: {LEFT_ONLINE}", self.path.display()));
         }
         let file = match self.file {
             Some(file) => file,
