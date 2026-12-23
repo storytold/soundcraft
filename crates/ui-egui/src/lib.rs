@@ -500,9 +500,10 @@ pub enum Gesture {
 /// first queued (`None` when the map did not hold it). [`SoundApp::logic`] drains control
 /// commands before it polls editor edits, so a command can change that stored value before the
 /// flush. The flush drops the entry when the stored value no longer matches: the command owns
-/// the parameter. Queueing the same parameter again replaces `value` and keeps this first snapshot.
-/// `generation` is the slot's state generation then: another one means the instrument the value
-/// came from has been replaced, and the entry is dropped too.
+/// the parameter. Queueing the same parameter again replaces `value` and keeps this first snapshot,
+/// as long as the instrument is the same one. `generation` is the slot's state generation then:
+/// another one means the instrument the value came from has been replaced. The entry is dropped
+/// too, and an edit made in the new instrument records its own snapshot.
 #[derive(Debug, Clone)]
 pub(crate) struct QueuedInstrumentParam {
     pub(crate) track: TrackId,
@@ -619,6 +620,8 @@ pub struct SoundApp {
     synthetic_batch: Option<Vec<egui::Event>>,
     /// A scripted press was injected and its release has not been applied by a UI pass yet.
     synthetic_pointer_active: bool,
+    synthetic_modifiers: Option<egui::Modifiers>,
+    host_modifiers: egui::Modifiers,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
     /// `ui.key` requests waiting for the framework's injected input to run.
