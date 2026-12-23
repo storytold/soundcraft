@@ -500,6 +500,19 @@ fn a_save_without_its_extension_is_refused_too_when_it_would_replace_the_session
     assert_eq!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
 }
 
+/// The bounce makes a file `mix`, and then `--save mix` would write that one instead of `mix.scraft`.
+#[test]
+fn a_bounce_and_a_save_with_the_same_name_are_refused_without_an_extension_too() {
+    let dir = sandbox_with_session("one-name-for-both");
+    for (args, name) in [
+        (&["run", "--demo", "--cmd", "track.new", "--bounce", "mix", "--save", "./mix"][..], "./mix"),
+        (&["script", "s.txt", "--bounce", "mix.scraft", "--save", "mix"], "mix.scraft"),
+    ] {
+        assert_usage_error(&invoke(&dir, args), &format!("--bounce and --save both name {name}"));
+    }
+    assert!(!dir.join("mix").exists() && !dir.join("mix.scraft").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn an_output_linked_to_the_input_is_refused() {

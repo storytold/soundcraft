@@ -322,9 +322,11 @@ impl EngineArgs {
         {
             return Err(OutputError::ReplacesInput { output: "--save", input: "--in session", path: save.clone() });
         }
-        match (&self.bounce, &save) {
-            (Some(bounce), Some(save)) if same_file(bounce, save) => Err(OutputError::SameOutputs(save.clone())),
-            _ => Ok(()),
+        // `--save x` writes the file `x` when there is one, which a bounce to `x` makes before the save.
+        let bounced = |save: &&PathBuf| self.bounce.as_ref().is_some_and(|bounce| same_file(bounce, save));
+        match [&save, &self.save].into_iter().flatten().find(bounced) {
+            Some(save) => Err(OutputError::SameOutputs(save.clone())),
+            None => Ok(()),
         }
     }
 }
