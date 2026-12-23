@@ -1551,6 +1551,27 @@ fn a_save_after_undo_does_not_take_a_replaced_file_for_its_copy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A copy renamed only by case since is recorded as it is spelt on disk, so the session still
+/// opens on a volume that tells names apart by case.
+#[test]
+fn a_save_after_undo_takes_the_copys_name_as_it_is_on_disk() {
+    let dir = fresh_dir("import-stream-respelt");
+    let (wav, _, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    e.execute("track.new", &json!({"kind": "audio"})).unwrap();
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    crate::io::save_session(&mut e, &session).unwrap();
+    let copy = only_stream(&e).path().to_path_buf();
+    let upper = copy.file_name().unwrap().to_string_lossy().to_uppercase();
+    std::fs::rename(&copy, copy.with_file_name(&upper)).unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    e.execute("session.save", &json!({"path": session})).unwrap();
+    assert_eq!(e.session().sources[0].path, format!("Audio Files/{upper}"));
+    assert_eq!(files_in(&dir.join("Song").join("Audio Files")), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A session folder that can't be written still takes imports, as it did when they were held in
 /// memory: Save As can put them somewhere else.
 #[test]
@@ -1603,6 +1624,30 @@ fn a_copy_and_an_export_say_when_an_imports_original_is_gone() {
         assert_eq!(files_in(&dir.join(name).join("Audio Files")), 1, "{command}: the short take is copied");
         let mut back = Engine::default();
         assert_eq!(crate::io::open_session(&mut back, &path).unwrap().len(), 2, "{command}: both sources of the lost file");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The answer to a save names every import it had to leave out, more than the engine's messages keep.
+#[test]
+fn a_save_names_every_lost_import() {
+    let dir = fresh_dir("import-stream-many-lost");
+    let (wav, _, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    let names: Vec<String> = (0..101).map(|i| format!("lost {i:03}.wav")).collect();
+    for name in &names {
+        let path = dir.join(name);
+        std::fs::copy(&wav, &path).unwrap();
+        e.execute("file.import_audio", &json!({"path": path.to_string_lossy()})).unwrap();
+        std::fs::write(&path, b"gone").unwrap();
+    }
+    for (command, folder) in [("file.export_selected_tracks_as_session", "Export"), ("session.save", "Song")] {
+        let tracks: Vec<u64> = e.session().tracks.iter().map(|t| t.id.0).collect();
+        let path = dir.join(folder).join("Song.scraft").to_string_lossy().into_owned();
+        let saved = e.execute(command, &json!({"path": path, "tracks": tracks})).unwrap();
+        let why = saved["warning"].as_str().unwrap_or_default();
+        let missing: Vec<_> = names.iter().filter(|n| !why.contains(n.as_str())).collect();
+        assert!(missing.is_empty(), "{command} says nothing of {missing:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

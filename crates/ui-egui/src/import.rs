@@ -13,6 +13,9 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub struct Imports {
     queue: VecDeque<Queued>,
+    /// What the files imported since the queue was last empty could not do, with the session each
+    /// went into: said until the queue is empty again, not only until the next file lands.
+    warnings: Vec<(u64, String)>,
     #[cfg(not(target_arch = "wasm32"))]
     running: Option<Running>,
     /// Cancelled imports whose workers are still stopping: closing the app waits for them, so a
@@ -233,7 +236,8 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
         Ok(_) => app.imports.running = Some(Running { job, name, rate, session, rx, cancel, cancelled: false }),
         // No thread to spare: import the old way rather than not at all.
         Err(_) => {
-            file_access::confine(job.roots.as_ref(), || run_now(app, job.params));
+            place(app, job, &name);
+            keep_warnings(app);
         }
     }
 }
@@ -268,17 +272,42 @@ fn finish(app: &mut SoundApp) {
     match done {
         Ok(decoded) => {
             app.engine.offer_import(decoded);
-            let linking = linking(&job.params);
-            if file_access::confine(job.roots.as_ref(), || run_now(app, job.params)) {
-                app.ui.status = if linking {
-                    crate::localized_format!("Linked {name}", name = name)
-                } else {
-                    crate::localized_format!("Imported {name}", name = name)
-                };
-            }
+            place(app, job, &name);
             app.engine.drop_offered_imports();
         }
         Err(e) => app.ui.status = e,
+    }
+    keep_warnings(app);
+}
+
+/// Imports the file of `job`, called `name`, and says how that went.
+#[cfg(not(target_arch = "wasm32"))]
+fn place(app: &mut SoundApp, job: Queued, name: &str) {
+    let linking = linking(&job.params);
+    match file_access::confine(job.roots.as_ref(), || run_now(app, job.params)) {
+        Placed::Fully if linking => app.ui.status = crate::localized_format!("Linked {name}", name = name),
+        Placed::Fully => app.ui.status = crate::localized_format!("Imported {name}", name = name),
+        Placed::Warned => app.imports.warnings.push((app.engine.session_serial(), app.ui.status.clone())),
+        Placed::Failed => {}
+    }
+}
+
+/// Shows what earlier files of the queue could not do again after the status line of the latest one,
+/// and forgets it with the last file, or with the session.
+fn keep_warnings(app: &mut SoundApp) {
+    let session = app.engine.session_serial();
+    app.imports.warnings.retain(|(s, _)| *s == session);
+    let earlier: Vec<&str> = app.imports.warnings.iter().map(|(_, w)| w.as_str()).filter(|w| !app.ui.status.contains(w)).collect();
+    if !earlier.is_empty() {
+        // A status line just announced is announced as it now reads: another text would silence it.
+        let announced = app.ui.announcement == app.ui.status;
+        app.ui.status = format!("{} · {}", app.ui.status, earlier.join(" · "));
+        if announced {
+            app.ui.announce_status();
+        }
+    }
+    if !app.imports.busy() {
+        app.imports.warnings.clear();
     }
 }
 
@@ -292,14 +321,26 @@ fn linking(params: &Value) -> bool {
     params.get("link").and_then(Value::as_bool) == Some(true)
 }
 
-/// Runs `file.import_audio` on this thread; the status line shows a failure or a warning. True when
-/// there is neither.
-fn run_now(app: &mut SoundApp, params: Value) -> bool {
+/// How an import went.
+enum Placed {
+    Fully,
+    Warned,
+    Failed,
+}
+
+/// Runs `file.import_audio` on this thread; the status line shows a failure or a warning.
+fn run_now(app: &mut SoundApp, params: Value) -> Placed {
     match app.run("file.import_audio", params) {
-        Ok(v) => v["warning"].is_null(),
+        Ok(v) => {
+            if v["warning"].is_null() {
+                Placed::Fully
+            } else {
+                Placed::Warned
+            }
+        }
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
-            false
+            Placed::Failed
         }
     }
 }
@@ -328,6 +369,7 @@ pub fn cancel_imports(app: &mut SoundApp) {
     if app.imports.busy() {
         app.imports.cancel();
         app.ui.status = crate::localization::text("Import cancelled").into();
+        keep_warnings(app);
     }
 }
 
@@ -421,6 +463,44 @@ mod tests {
         assert_eq!(app.imports.label().map(|l| l.1), Some(1), "the second waits for the first");
         settle(&mut app, &ctx);
         assert_eq!(app.engine.session().tracks.len(), 1, "the good file still imports");
+    }
+
+    /// A warning about one file stays on the status line when the ones after it import well.
+    #[test]
+    fn a_warning_is_still_shown_after_the_rest_of_the_queue() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.imports.warnings.push((app.engine.session_serial(), "first.wav couldn't be copied.".into()));
+        start(&mut app, json!({"paths": [tone_wav("after-a.wav"), tone_wav("after-b.wav")]}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().tracks.len(), 2);
+        assert_eq!(app.ui.status, "Imported after-b.wav · first.wav couldn't be copied.");
+        start(&mut app, json!({"path": tone_wav("after-c.wav")}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, "Imported after-c.wav", "it was said");
+        app.imports.warnings.push((app.engine.session_serial(), "old.wav couldn't be copied.".into()));
+        app.run("session.new", json!({})).unwrap();
+        start(&mut app, json!({"path": tone_wav("after-d.wav")}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, "Imported after-d.wav", "that was about another session");
+    }
+
+    /// Two files of one queue that couldn't be copied into the session are both named, and announced.
+    #[test]
+    fn every_file_of_the_queue_that_warns_is_named() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let (a, b) = (tone_wav("warned-a.wav"), tone_wav("warned-b.wav"));
+        for (path, name) in [(&a, "warned-a.wav"), (&b, "warned-b.wav")] {
+            app.ui.say(format!("{name} couldn't be copied."));
+            app.imports.warnings.push((app.engine.session_serial(), app.ui.status.clone()));
+            app.imports.queue.push_back(Queued::new(json!({"path": path})));
+            keep_warnings(&mut app);
+        }
+        assert_eq!(app.ui.status, "warned-b.wav couldn't be copied. · warned-a.wav couldn't be copied.");
+        assert_eq!(app.ui.announcement, app.ui.status);
+        settle(&mut app, &ctx);
+        assert!(app.ui.status.starts_with("Imported warned-b.wav · "), "{}", app.ui.status);
     }
 
     /// Issue #1089: several files picked in one Browse go to the queue, one entry each.
