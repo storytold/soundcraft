@@ -3214,7 +3214,7 @@ fn a_long_release_rings_out_past_the_audition_tail_then_the_instrument_is_reset(
 }
 
 #[test]
-fn an_auditions_end_does_not_reset_a_hosted_instrument_that_stays_live() {
+fn a_finished_audition_does_not_reset_a_hosted_instrument_that_stays_live() {
     // The editor's audition is over, but what still sounds in a hosted instrument can be a key
     // held on its own keyboard, which the host never sees: the tail watch must not reset it.
     let mut s = Session::default();
