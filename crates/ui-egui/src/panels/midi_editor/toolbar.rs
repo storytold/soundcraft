@@ -473,8 +473,9 @@ fn above(ui: &Ui, r: Rect, label: &str) {
     ui.painter().text(pos2(r.min.x, r.min.y - 1.0), Align2::LEFT_BOTTOM, label.to_uppercase(), label_font(), t.text_dim);
 }
 
-/// A menu button in `r` showing `words`, called `name`. Escape and a choice give the button the
-/// focus back.
+/// A menu button in `r` showing `words`, called `name`. Escape and a choice with the keyboard
+/// or a screen reader give the button the focus back; a choice with the mouse leaves the keyboard to
+/// the session.
 fn menu(ui: &mut Ui, r: Rect, key: &str, words: &str, name: &str, items: impl FnOnce(&mut Ui) -> Chosen) -> (egui::Response, Option<Run>) {
     let resp = ui.interact(r, ui.scope_id().with(("midi_menu", key)), Sense::click());
     let popup = Popup::default_response_id(&resp);
@@ -509,7 +510,8 @@ fn menu(ui: &mut Ui, r: Rect, key: &str, words: &str, name: &str, items: impl Fn
         node.set_has_popup(egui::accesskit::HasPopup::Menu);
         node.set_expanded(open);
     });
-    if was_open && !open && (picked.is_some() || ui.input(|i| i.key_pressed(Key::Escape))) {
+    let by_keyboard = picked.is_some() && !ui.input(|i| i.pointer.primary_released());
+    if was_open && !open && (by_keyboard || ui.input(|i| i.key_pressed(Key::Escape))) {
         resp.request_focus();
     }
     (resp, picked)

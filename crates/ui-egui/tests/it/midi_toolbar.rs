@@ -161,6 +161,23 @@ fn each_menu_opens_on_its_value_and_gives_the_focus_back() {
     assert_eq!(setting(&mut h, "midi.note_length")["length"], "1/2");
 }
 
+/// The button would take Space, and with it Play, as well as Undo.
+#[test]
+fn a_choice_with_the_mouse_leaves_the_keyboard_to_the_session() {
+    let (mut h, _) = harness(1500.0, 320.0, "piano_roll");
+    for (menu, item) in [("Note color: ", "Channel"), ("Length: ", "1/2 note"), ("Grid: ", "1/32 note"), ("Actions", "Legato")] {
+        control(&h, menu).click();
+        h.run_steps(3);
+        h.get_by_label(item).click();
+        h.run_steps(3);
+        assert!(h.query_by_label(item).is_none(), "{menu}: a choice closes the menu");
+        assert!(h.ctx.memory(|m| m.focused()).is_none(), "{menu}: nothing keeps the keyboard");
+        press(&mut h, Key::Space);
+        assert!(h.query_by_label(item).is_none(), "{menu}: Space leaves it closed");
+    }
+    assert_eq!(setting(&mut h, "midi.note_length")["length"], "1/2");
+}
+
 #[test]
 fn strength_and_swing_step_with_the_arrow_keys() {
     let (mut h, _) = harness(1500.0, 320.0, "piano_roll");
