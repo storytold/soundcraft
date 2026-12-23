@@ -91,6 +91,7 @@ pub use midi::{
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 
 pub(crate) use edit::remember_selection;
+pub use mix::{route_to_track_destinations, route_to_track_refusal};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
 pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};

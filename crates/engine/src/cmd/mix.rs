@@ -165,6 +165,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             send
         ),
+        cmd!(
+            "track.route_to_track",
+            "Route to Track",
+            [],
+            None,
+            "{track?, destination: track, slot?: 0..9|a..j (a send; the output when omitted), level_db?: new send level} (through the destination's input bus, or a new bus named after it)",
+            has_selection,
+            route_to_track::route_to_track
+        ),
         cmd!("mix.send_remove", "Remove Send", [], None, "{track?, slot}", has_selection, |e, p| {
             let (t, slot) = track_slot(e, p, "mix.send_remove", SEND_SLOTS)?;
             if e.session_mut().track_mut(t).is_some_and(|tr| empty_send_slot(tr, slot)) {
@@ -2404,6 +2413,9 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 mod send_transfer;
+
+mod route_to_track;
+pub use route_to_track::{route_to_track_destinations, route_to_track_refusal};
 
 #[cfg(test)]
 mod tests;
