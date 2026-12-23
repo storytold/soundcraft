@@ -65,7 +65,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     let tip =
         if keys.is_empty() { crate::localization::text("New Tracks…").to_owned() } else { crate::localized_format!("New Tracks… ({})", keys) };
     if crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip).clicked() {
-        let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+        let _ = crate::dialogs::open_or_refuse(app, "track.new");
     }
     // One row per track in session order, less the members of a closed folder at any level: the
     // same folder state the Edit and Mix windows follow, so the three views stay in step. A

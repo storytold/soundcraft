@@ -232,6 +232,18 @@ fn space_given_to_another_command_sets_the_focused_step() {
     assert!(!h.state().ui.show_shortcuts && !h.state().is_playing());
 }
 
+/// Save works from a focused cell as Undo does (#2975).
+#[test]
+fn save_works_from_a_focused_cell() {
+    let mut h = harness();
+    h.query_all_by_role(Role::Cell).next().unwrap().focus();
+    h.run_steps(2);
+    assert!(focused_label(&h).is_some(), "a cell has the focus");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    h.run_steps(2);
+    assert!(h.state().dialogs.open.is_some(), "Save asks where");
+}
+
 /// The frame right after a click on another cell already gives Space to Play/Stop: it never toggles the clicked cell back.
 #[test]
 fn space_in_the_frame_after_a_click_on_another_cell_plays() {
