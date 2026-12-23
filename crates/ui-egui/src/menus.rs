@@ -777,6 +777,16 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
+    if id == "event.meter" {
+        let s = app.engine.session();
+        let tick = s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate);
+        let meter = s.tempo.meter_at_tick(tick);
+        app.ops.time_op = "change meter".into();
+        app.ops.meter_num = meter.numerator;
+        app.ops.meter_den = meter.denominator;
+        app.ui.show_time_ops = true;
+        return;
+    }
     if id == CLIP_GAIN_DIALOG_COMMAND {
         let _ = invoke_clip_gain_dialog(app);
         return;
