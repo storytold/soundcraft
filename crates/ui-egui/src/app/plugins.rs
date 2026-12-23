@@ -315,18 +315,18 @@ impl SoundApp {
             if !value.is_finite() {
                 continue;
             }
+            // Made in the editor of an instance the slot has since been given a new one for (the
+            // player not yet told): the value belongs to the plugin that was there, not this one.
+            let live = self.player.as_ref().and_then(|p| p.state_generation(t, slot));
+            if live.is_some_and(|g| g != self.engine.state_generation(t, slot)) {
+                continue;
+            }
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 // The instrument's state carries its edits. A value the session holds as well (set
                 // by command) follows the editor when the state is stored, or it would undo the edit
                 // on top of the state when the session is opened again. A command that changes the
                 // stored value after the queue owns the parameter instead.
                 self.queue_editor_instrument_param(t, param, value);
-                continue;
-            }
-            // Made in the editor of an instance the slot has since been given a new one for (the
-            // player not yet told): the value belongs to the plugin that was there, not this one.
-            let live = self.player.as_ref().and_then(|p| p.state_generation(t, slot));
-            if live.is_some_and(|g| g != self.engine.state_generation(t, slot)) {
                 continue;
             }
             // A member's editor reporting a value a linked edit just gave it is that link's echo.
@@ -538,6 +538,30 @@ mod tests {
         }
         fn idle(&mut self) -> Vec<(String, f32)> {
             Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_pick_leaves_the_editor_of_a_plugin_that_refused_its_state_closed() {
+        for refused in [false, true] {
+            let mut engine = soundcraft_engine::Engine::default();
+            engine.execute("track.new", &json!({"name": "Voice"})).unwrap();
+            let track = engine.session().tracks[0].id;
+            engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": "gain"})).unwrap();
+            engine.session_mut().tracks[0].mixer.inserts[0].as_mut().unwrap().plugin = "au:no.such.plugin".into();
+            let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
+            player.set_editor(track, 0, Box::new(Editor(Default::default())));
+            if refused {
+                player.set_state_refused(track, 0);
+            }
+            let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+            (app.last_rev, app.last_gen_count) = (app.engine.revision, app.engine.state_generation_count());
+            app.defer_open((track, 0), true, false);
+            app.open_inserted();
+            assert!(app.ui.plugin_windows.contains(&(track, 0)), "refused: {refused}");
+            let player = app.player.as_ref().unwrap();
+            assert_eq!(player.editor_open(track, 0), !refused, "refused: {refused}");
+            assert_eq!(player.state_refused(track, 0), refused, "the stored state stays protected");
         }
     }
 

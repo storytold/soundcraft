@@ -58,6 +58,8 @@ struct ParamState {
     own: Own,
     /// Where in `PluginSlot::holds` this parameter's hold is.
     hold: Option<usize>,
+    /// Only while `apply_params` collects the lanes: this parameter's first lane is in.
+    has_lane: bool,
 }
 
 /// Stands in `PluginSlot::applied` for a stored key the plugin has no parameter for.
@@ -895,21 +897,33 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     let mut order = std::mem::take(&mut slot.lanes);
     order.clear();
     if t.mixer.automation_mode.reads() {
-        // This slot's lanes for parameters the plugin has (`true`), or lacks but the insert stores.
-        let this: &PluginSlot = slot;
-        let lanes_for = |listed: bool| {
-            lanes.iter().enumerate().filter(move |(_, l)| match &l.param {
-                AutoParam::Plugin { slot: s, param } if *s == slot_u8 => match plugin_param_index(this, param) {
-                    Some(_) => listed,
-                    None => !listed && ins.params.contains_key(param),
-                },
-                _ => false,
+        let own_lanes = || {
+            lanes.iter().enumerate().filter_map(|(j, l)| match &l.param {
+                AutoParam::Plugin { slot: s, param } if *s == slot_u8 => Some((j, param.as_str())),
+                _ => None,
             })
         };
         // Never past the room reserved with the slot, so the audio thread does not allocate. That
-        // holds every parameter the plugin has; those come first, should other keys fill it.
+        // holds one lane for every parameter the plugin has. Repeated lanes are left out before
+        // they take any of it: a session can hold more of those than there is room.
         let room = order.capacity();
-        order.extend(lanes_for(true).chain(lanes_for(false)).map(|(j, _)| j).take(room));
+        for (j, param) in own_lanes() {
+            if order.len() < room
+                && let Some(state) = plugin_param_index(slot, param).and_then(|p| slot.params.get_mut(p))
+                && !std::mem::replace(&mut state.has_lane, true)
+            {
+                order.push(j);
+            }
+        }
+        for &j in &order {
+            if let Some(state) = plugin_param_index(slot, name(j)).and_then(|p| slot.params.get_mut(p)) {
+                state.has_lane = false;
+            }
+        }
+        // What is left goes to lanes for keys the plugin lacks but the insert stores.
+        let left = room.saturating_sub(order.len());
+        let unlisted = own_lanes().filter(|(_, param)| plugin_param_index(slot, param).is_none() && ins.params.contains_key(*param));
+        order.extend(unlisted.map(|(j, _)| j).take(left));
         if !order.iter().any(|&j| active(j).is_some()) {
             order.clear();
         }
@@ -1516,6 +1530,34 @@ mod apply_params_tests {
             for id in &ids {
                 assert!(log.iter().any(|(k, v)| k == id && (*v - value).abs() < 1e-6), "{id} was not sent with {stored} stored");
             }
+        }
+    }
+
+    /// A session can hold several lanes for one parameter; the first counts. More of them than the
+    /// slot has room for do not push out another parameter's lane, wherever that one is.
+    #[test]
+    fn repeated_lanes_for_a_parameter_leave_room_for_the_others() {
+        let (mut slot, sets) = recorder_of(info_of(["a", "b"].map(String::from)));
+        let made = (slot.lanes.as_ptr(), slot.lanes.capacity());
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("gain");
+        let repeats = made.1 + 8;
+        // Unstored, then stored in the insert: the two ways a lane reaches the plugin.
+        for value in [0.2, 0.4] {
+            tr.automation = vec![lane(0, "a", Some(value))];
+            tr.automation.extend((0..repeats).map(|_| lane(0, "a", Some(0.9))));
+            tr.automation.push(lane(0, "b", Some(value + 0.1)));
+            sets.lock().unwrap().clear();
+            apply_params(&mut slot, &ins, tr, 0, 0);
+            let log = sets.lock().unwrap().clone();
+            for (id, v) in [("a", value), ("b", value + 0.1)] {
+                let sent: Vec<f32> = log.iter().filter(|(k, _)| k == id).map(|(_, v)| *v).collect();
+                assert!(sent.len() == 1 && (sent[0] - v).abs() < 1e-6, "{id} was sent {sent:?}, its first lane is at {v}");
+            }
+            assert_eq!((slot.lanes.as_ptr(), slot.lanes.capacity()), made, "the storage of the slot moved");
+            ins.params.extend(["a", "b"].map(|id| (id.to_string(), 0.5)));
         }
     }
 
