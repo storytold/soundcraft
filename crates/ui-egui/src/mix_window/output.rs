@@ -113,12 +113,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 // Distinct from the strip's "<track> level", so a label query while the Mix window
                 // is open still picks one node.
                 if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &format!("{name} output level")) {
-                    app.gesture = Some(crate::Gesture::Fader { track: id, start_db: track.mixer.volume_db });
-                    if !app.is_playing() {
-                        app.stopped_volume_overrides.insert(id);
-                    }
-                    // The strip's merge key: one undo step for a drag, whichever fader it uses.
-                    let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+                    super::move_track_fader(app, id, display_db, db);
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), egui::Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
@@ -135,10 +130,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     },
                 );
                 if let Some(db) = typed {
-                    if !app.is_playing() {
-                        app.stopped_volume_overrides.insert(id);
-                    }
-                    let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+                    super::commit_volume(app, id, db);
                 }
             });
         });

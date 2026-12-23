@@ -11,7 +11,15 @@ use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("mix.volume", "Set Volume", [], None, "{tracks?, db: -144..12 | delta_db}", has_selection, volume),
+        cmd!(
+            "mix.volume",
+            "Set Volume",
+            [],
+            None,
+            "{tracks?, db: -144..12 | delta_db, group_from_db?: displayed level for one absolute target}",
+            has_selection,
+            volume
+        ),
         cmd!("mix.pan", "Set Pan", [], None, "{tracks?, pan: -1..1, index?: 0|1 (stereo: required, 0 = left, 1 = right)}", has_selection, pan),
         cmd!("mix.mute", "Mute", [], Some("Shift+M"), "{tracks?, value?: bool}", has_selection, |e, p| toggle(
             e,
@@ -403,6 +411,17 @@ fn toggle_runtime(
     Ok(json!({"value": v}))
 }
 
+// A control following Read can start at a different level from the stored fader. Its
+// absolute target still sets that fader, but only the visible move belongs to the group.
+fn group_origin(p: &Value, count: usize, absolute: bool) -> Result<Option<f32>> {
+    let Some(value) = p.get("group_from_db") else { return Ok(None) };
+    if count != 1 || !absolute {
+        return Err(bad("mix.volume", "`group_from_db` requires one target and `db`"));
+    }
+    let db = value.as_f64().filter(|v| (-144.0..=12.0).contains(v)).ok_or_else(|| bad("mix.volume", "`group_from_db` must be in -144..12"))?;
+    Ok(Some(db as f32))
+}
+
 fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "mix.volume", p)?;
     let abs = p.get("db").and_then(Value::as_f64);
@@ -410,6 +429,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
     if abs.is_none() && delta.is_none() {
         return Err(bad("mix.volume", "`db` or `delta_db` required"));
     }
+    let from = group_origin(p, tracks.len(), abs.is_some())?;
     let s = e.session_mut();
     // The fader stops at -144 and +12 dB. The reply says when a value was held there: +15 dB used
     // to play at +12 with nothing to show it.
@@ -444,7 +464,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
             done.push(*t);
             new
         };
-        let d = new - cur;
+        let d = new - from.unwrap_or(cur);
         for id in grouped_ids(s, *t, "volume") {
             if done.contains(&id) {
                 continue;
