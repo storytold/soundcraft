@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 /// How many plugins the fixture library exports (`tests/fixture/src/lib.rs`, `factory_count`).
-pub const FIXTURE_PLUGINS: usize = 6;
+pub const FIXTURE_PLUGINS: usize = 9;
 
 /// Builds the fixture once and returns a folder containing `Fixture.clap`.
 pub fn fixture_dir() -> &'static Path {

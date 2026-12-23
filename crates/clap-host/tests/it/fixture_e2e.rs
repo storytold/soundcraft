@@ -49,6 +49,14 @@ fn info_exposes_visible_params_with_names() {
 }
 
 #[test]
+fn only_a_mono_in_stereo_out_plugin_makes_stereo_from_mono() {
+    fixture_dir();
+    assert!(soundcraft_clap_host::mono_to_stereo("clap:org.soundcraft.test.mono_in"));
+    assert!(!soundcraft_clap_host::mono_to_stereo(GAIN), "stereo in and out");
+    assert!(!soundcraft_clap_host::mono_to_stereo(SYNTH), "no input");
+}
+
+#[test]
 fn parameter_text_is_refused_off_the_main_thread() {
     fixture_dir();
     let mut p = soundcraft_clap_host::create(GAIN).unwrap();
