@@ -32,8 +32,8 @@ fn offset(data: &[u8], at: usize) -> Option<usize> {
 pub fn preset_state(data: &[u8]) -> Option<Vec<u8>> {
     let list = data.get(offset(data, 40)?..)?.strip_prefix(b"List")?;
     let count = usize::try_from(u32::from_le_bytes(list.get(..4)?.try_into().ok()?)).ok()?;
-    let entries = list.get(4..)?.get(..count.checked_mul(20)?)?.chunks_exact(20);
-    let find = |name: &[u8]| entries.clone().find(|entry| entry.starts_with(name));
+    let entries = list.get(4..)?.get(..count.checked_mul(20)?)?.as_chunks::<20>().0;
+    let find = |name: &[u8]| entries.iter().find(|entry| entry.starts_with(name));
     let chunk = |entry: &[u8]| {
         let (start, size) = (offset(entry, 4)?, offset(entry, 12)?);
         data.get(start..start.checked_add(size)?)
