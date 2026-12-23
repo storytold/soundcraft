@@ -17,9 +17,15 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
         return save_session_bundle(e, path);
     }
     let (fresh, written, p) = write_session(e.session(), path, false)?;
+    let held = e.clipboard.held_sources(e.session());
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     rebind_streams(e.session_mut(), &p);
+    // The session now holds new audio handles for what it played from the old files; the copied
+    // sources it held keep being held, so a paste in this session doesn't add them a second time.
+    let mut clipboard = std::mem::take(&mut e.clipboard);
+    clipboard.rehold(e.session(), &held);
+    e.clipboard = clipboard;
     e.path = Some(p.to_string_lossy().into_owned());
     e.mark_clean();
     Ok(written)
@@ -57,7 +63,8 @@ pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
     write_session(e.session(), path, false).map(|(_, n, _)| n)
 }
 
-/// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).
+/// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
+/// not fatal).
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
     open_session_linked(e, path, path)
@@ -76,7 +83,10 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     order.sort_by_key(|x| !samples.contains(&x.id));
     for src in order {
         match reader.read(src, links, samples.contains(&src.id)) {
-            Ok(audio) => s.pool.insert(src.id, audio),
+            Ok(audio) => {
+                missing.extend(cut_short(src, &audio));
+                s.pool.insert(src.id, audio);
+            }
             Err(err) => missing.push(err),
         }
     }
@@ -97,6 +107,41 @@ pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32) -> std::
     let (_, buf) = craft_audio::decode(bytes, ext).map_err(|err| err.to_string())?;
     let buf = at_rate(buf, rate, MAX_IMPORT_SAMPLES).map_err(|e| e.message("too large to load"))?;
     Ok(Arc::new(SourceAudio::new(buf)))
+}
+
+/// What to report of `src` when its file held less audio than the session saved for it, as a file does that
+/// was cut off while it was copied. The audio there is plays; the rest of `src` is silent.
+pub(crate) fn cut_short(src: &Source, audio: &SourceAudio) -> Option<String> {
+    let frames = soundcraft_mix::source_frames(audio) as u64;
+    let (expected, rounding) = expected_frames(src, audio);
+    (frames.saturating_add(rounding) < expected)
+        .then(|| format!("{}: its audio is shorter than the session expects ({frames} of {expected} frames)", src.path))
+}
+
+/// The length to save for `src` when it goes on at the rate of `audio`: that of `audio`. Of a file that was cut off,
+/// the length it should have, so that opening names it again until it is whole. Not of a recording that opens only at
+/// its saved length ([`length_checked`]): with another one it would be offline.
+pub(crate) fn frames_to_save(src: &Source, audio: &SourceAudio) -> u64 {
+    let frames = soundcraft_mix::source_frames(audio) as u64;
+    if length_checked(src) {
+        return frames;
+    }
+    let (expected, rounding) = expected_frames(src, audio);
+    frames.max(expected.saturating_sub(rounding))
+}
+
+/// Whether opening `src` at its own rate takes only a file that holds exactly as many frames as `src` says
+/// (on the desktop: [`SourceReader::read`] verifies it).
+fn length_checked(src: &Source) -> bool {
+    src.media_identity.is_some() || (src.reference.external && src.reference.digest.is_some())
+}
+
+/// The length the session expects of `src` at the rate of `audio`, and how many frames rounding may take from it.
+/// Audio brought into a session at another rate has another length, rounded there and here. Not `resampled_len`,
+/// which ends at the longest audio a conversion in memory gives.
+fn expected_frames(src: &Source, audio: &SourceAudio) -> (u64, u64) {
+    let (from, to) = (u64::from(src.sample_rate), u64::from(audio.buffer.sample_rate));
+    if from == to || from == 0 { (src.frames, 0) } else { (src.frames.saturating_mul(to) / from, to.div_ceil(from) + 1) }
 }
 
 /// Whether a session plays `src` from a file outside it, which saving leaves where it is.
@@ -147,7 +192,7 @@ impl SourceReader {
     fn find(&mut self, src: &Source, links: &Path, whole: bool) -> Found {
         let saved = stored_path(&src.path, links).map_err(|why| format!("{}: {why}", src.path));
         #[cfg(any(unix, windows))]
-        if src.media_identity.is_some() || (src.reference.external && src.reference.digest.is_some()) {
+        if length_checked(src) {
             let key = (src.path.clone(), src.reference.digest);
             let same = |x: &Source| {
                 x.media_identity == src.media_identity && (x.frames, x.channels, x.sample_rate) == (src.frames, src.channels, src.sample_rate)
@@ -356,6 +401,39 @@ mod save_tests {
         save_session(&mut e, &path).unwrap();
         assert_eq!(open_session(&mut r, &path).unwrap(), Vec::<String>::new());
         assert_eq!(r.session().tracks, e.session().tracks);
+    }
+
+    /// #2920: a file that was cut off behind its header opens with the audio it still holds, and is named.
+    #[test]
+    fn opening_names_a_file_that_was_cut_off() {
+        let dir = Scratch::new("cut-off");
+        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        save_session(&mut with_take(0.5), &path).unwrap();
+        let wav = dir.0.join("Audio Files/Audio 1_02.wav");
+        let whole = std::fs::metadata(&wav).unwrap().len();
+        std::fs::File::options().write(true).open(&wav).unwrap().set_len(whole / 2).unwrap();
+        // Decoded into memory, then played from disk.
+        for streamed in [false, true] {
+            let _threshold = streamed.then(|| StreamThreshold::set(1));
+            let mut e = Engine::default();
+            let missing = open_session(&mut e, &path).unwrap();
+            let audio = e.session().pool.get(e.session().sources[0].id).unwrap();
+            assert_eq!(soundcraft_mix::streamed(audio).is_some(), streamed);
+            let left = soundcraft_mix::source_frames(audio);
+            assert!((1..4_800).contains(&left), "{left}");
+            assert_eq!(missing, [format!("Audio Files/Audio 1_02.wav: its audio is shorter than the session expects ({left} of 4800 frames)")]);
+            assert_eq!(e.execute("session.revert", &json!({})).unwrap()["missing"], json!(missing));
+        }
+    }
+
+    /// Longer than a conversion in memory gives, too.
+    #[test]
+    fn a_file_at_another_rate_is_measured_by_the_length_the_session_has() {
+        let mut src = with_take(0.5).session().sources[0].clone();
+        src.frames = 1 << 30;
+        let audio = SourceAudio::new(AudioBuffer { sample_rate: 2 * src.sample_rate, channels: vec![vec![0.0; 10]] });
+        let named = cut_short(&src, &audio).unwrap();
+        assert!(named.ends_with(&format!("(10 of {} frames)", 1u64 << 31)), "{named}");
     }
 
     #[test]
@@ -616,6 +694,26 @@ mod save_tests {
         assert!(st.path().starts_with(dir.0.join("Moved")), "{}", st.path().display());
         std::fs::remove_dir_all(dir.0.join("Long")).unwrap();
         assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);
+    }
+
+    #[test]
+    fn a_paste_after_save_as_still_finds_the_copied_streamed_take_held() {
+        let dir = Scratch::new("stream-save-as-paste");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let mut e = reopen(&path);
+        let (track, source) = (e.session().tracks[0].id, e.session().sources[0].id);
+        e.execute("edit.copy", &json!({"tracks": [track], "start": 0, "end": 10_000})).unwrap();
+        let before = e.session().pool.get(source).unwrap().clone();
+        let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
+        save_session(&mut e, &moved).unwrap();
+        assert!(!Arc::ptr_eq(&before, e.session().pool.get(source).unwrap()), "the save replaced the audio handle");
+        let n = e.session().sources.len();
+        e.execute("edit.paste", &json!({"tracks": [track], "at": frames as i64 + 48_000})).unwrap();
+        let pasted = e.session().track(track).unwrap().clips().iter().map(|c| c.source()).collect::<Vec<_>>();
+        assert_eq!(e.session().sources.len(), n, "the paste added a second copy of the take");
+        assert!(pasted.iter().all(|s| *s == Some(source)), "{pasted:?}");
     }
     #[cfg(any(unix, windows))]
     #[test]

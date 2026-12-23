@@ -449,7 +449,7 @@ fn an_empty_list_offers_the_scan() {
 fn with_both_formats_off_the_browser_says_why_it_cant_scan() {
     let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = opened(true);
-    for format in ["clap", "vst3"] {
+    for format in ["clap", "vst3"].into_iter().chain(cfg!(target_os = "macos").then_some("au")) {
         h.state_mut().engine.execute("plugins.set_format", &json!({"format": format, "on": false})).unwrap();
     }
     search(&mut h, "zzzzqq");

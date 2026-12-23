@@ -115,8 +115,8 @@ pub struct PluginScan {
 impl PluginScan {
     /// Starts the hosts' background scans for new and changed files. `false`, with nothing started, where a scan loads
     /// plugins in this process: that stays on the thread that asks. An error when no host got a thread for its scan;
-    /// with one that did, the scan runs and ends `incomplete`.
-    pub(crate) fn start(&mut self, clap_on: bool, vst3_on: bool) -> Result<bool, &'static str> {
+    /// with one that did, the scan runs and ends `incomplete`. `units` Audio Units, already read, count as its plugins.
+    pub(crate) fn start(&mut self, clap_on: bool, vst3_on: bool, units: usize) -> Result<bool, &'static str> {
         if (clap_on && clap::scans_in_process()) || (vst3_on && vst3::scans_in_process()) {
             return Ok(false);
         }
@@ -125,6 +125,7 @@ impl PluginScan {
         let vst3 =
             vst3_on.then(|| vst3::scan_new_in_background().map(|told| Job::new(told, |r| (r.files, r.plugins, r.failures), vst3::scan_progress)));
         self.follow([clap, vst3].into_iter().flatten().collect())?;
+        self.jobs.push(Job { answer: Answer::Read { files: 0, plugins: units, failures: 0 }, ..Job::lost() });
         Ok(true)
     }
 
@@ -251,7 +252,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let roots = AutomationRoots::new(&[dir.path()], &[dir.path()]).unwrap().unwrap();
         let mut e = crate::Engine::default();
-        for format in ["clap", "vst3"] {
+        for format in ["clap", "vst3"].into_iter().chain(cfg!(target_os = "macos").then_some("au")) {
             e.execute("plugins.set_format", &json!({"format": format, "on": false})).unwrap();
         }
         let refused = |e: &mut crate::Engine, p: serde_json::Value| e.execute("plugins.scan", &p).unwrap_err().to_string();
