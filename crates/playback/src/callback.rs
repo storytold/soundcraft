@@ -1693,6 +1693,11 @@ impl Side {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_publication(&self) -> Option<Arc<PublicationSlot>> {
+        self.publications.last().cloned()
+    }
+
     /// Return the count of whole engines and individual plugins held in consumed publications.
     #[cfg(test)]
     pub(crate) fn retained_resources(&self) -> (usize, usize) {

@@ -3859,3 +3859,27 @@ fn silent_clock_applies_publication_before_following_transport() {
     let returned = p.returned.try_recv().unwrap();
     assert!(Arc::ptr_eq(&returned.session, &s));
 }
+
+#[test]
+fn transport_does_not_overtake_a_contended_publication() {
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let initial = Arc::new(Session::default());
+    let latest = Arc::new(Session::new("next", soundcraft_time::SampleRate::new(48_000).unwrap()));
+    let shared = test_shared();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&initial), 48_000.0, gtx);
+    assert!(side.publish_session(&tx, Arc::clone(&latest), &StateGenerations::new()));
+    let slot = side.last_publication().unwrap();
+    let guard = slot.lock().unwrap();
+    side.seal_publication();
+    tx.send(Cmd::Locate(9876)).unwrap();
+    st.fill(&mut [0.0; 256], 2);
+    assert!(Arc::ptr_eq(&st.session, &initial));
+    assert_ne!(shared.position.load(Ordering::Relaxed), 9876);
+    drop(guard);
+    drop(slot);
+    st.fill(&mut [0.0; 256], 2);
+    assert!(Arc::ptr_eq(&st.session, &latest));
+    assert_eq!(shared.position.load(Ordering::Relaxed), 9876);
+}
