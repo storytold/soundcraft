@@ -871,7 +871,7 @@ struct Reader {
     /// Largest delivery of the input device (frames) since reading was given up last: what the
     /// reserve is planned by. It only grows while someone listens.
     block: usize,
-    /// Extra frames kept in hand, grown each time the input ran dry.
+    /// Extra frames kept in hand, grown each time the input ran dry, until reading is given up.
     extra: usize,
     /// Fewest frames left after a read in the current half-second window, and its length so far.
     low: usize,
@@ -1057,8 +1057,10 @@ impl InputRing {
         self.tail.store(self.head.load(Ordering::Acquire), Ordering::Release);
         if let Ok(mut r) = self.reader.try_lock() {
             r.primed = false;
-            // One long delivery some time ago does not make every later start wait for as much.
+            // One long delivery or a gap some time ago does not make every later start wait for
+            // as much.
             r.block = 0;
+            r.extra = 0;
         }
     }
 
@@ -1199,7 +1201,9 @@ impl InputRing {
             r.low = r.low.min(avail);
             r.window = r.window.saturating_add(frames);
             r.target = r.target.max(reserve);
-            let window = (session_rate as usize / 2).max(1);
+            // Before the end of an output callback, input the rest of it takes is still there: a
+            // window is never shorter than a callback, so that it sees the end of one.
+            let window = (session_rate as usize / 2).max(frames).max(callback);
             if r.window >= window {
                 let over = r.low as f64 - r.target as f64;
                 // Up to an input block over the reserve (and the few frames `need` rounds up) is
@@ -1301,9 +1305,9 @@ mod ring_tests {
     fn on_one_clock_the_input_is_heard_unchanged_from_the_start() {
         // Input that repeats nowhere, so that it matches the output at one delay only.
         let noise = |k: usize| ((k as u32).wrapping_mul(0x9E37_79B9).rotate_left(13).wrapping_mul(0x85EB_CA51) >> 8) as f32 / 16_777_216.0 + 0.01;
-        for (push, pop) in [(64, 64), (128, 128), (512, 512), (1024, 1024), (1024, 256), (256, 1024), (512, 480), (480, 512)] {
+        for (push, pop) in [(64, 64), (128, 128), (512, 512), (1024, 1024), (1024, 256), (256, 1024), (512, 480), (480, 512), (512, 24_576)] {
             for first in [0, push / 2, push - 1] {
-                let ring = InputRing::sized(1, 48_000, push);
+                let ring = InputRing::sized(1, 48_000, push.max(pop));
                 let (mut out, mut block) = (Vec::new(), vec![vec![0.0f32; 512]]);
                 let mut k = 0;
                 while out.len() < 4 * 48_000 {
@@ -1529,33 +1533,46 @@ mod ring_tests {
         assert!(out[0].iter().all(|v| *v == -0.5), "the input since the pause is heard");
     }
 
-    /// The device delivers one long block (a stall made up for), while someone listens or not, then
-    /// short ones again: monitoring that starts seconds later waits for no more input than without it.
+    /// What went wrong while someone listened, or before, is not paid for by every later start:
+    /// after a long delivery (a stall made up for) or gaps, and seconds of short deliveries,
+    /// monitoring that starts again waits for no more input than on a fresh ring.
     #[test]
-    fn a_long_delivery_long_ago_does_not_delay_a_start() {
-        let blocks_until_heard = |long: usize, listening: bool| {
-            let ring = InputRing::new(1, 48_000);
-            let deliver = |frames: usize| {
-                ring.delivery(frames);
-                ring.push(&vec![0.5; frames]);
-            };
+    fn trouble_long_ago_does_not_delay_a_start() {
+        let deliver = |ring: &InputRing, frames: usize| {
+            ring.delivery(frames);
+            ring.push(&vec![0.5; frames]);
+        };
+        let listen = |ring: &InputRing| {
             let mut out = vec![vec![0.0f32; 64]];
-            deliver(long);
-            if listening {
-                ring.pop_into(&mut out, 64, 64, 48_000);
-            }
-            (0..3 * 48_000 / 64).for_each(|_| deliver(64));
+            ring.pop_into(&mut out, 64, 64, 48_000);
+            out[0].iter().any(|v| *v != 0.0)
+        };
+        let blocks_until_heard = |trouble: &dyn Fn(&InputRing)| {
+            let ring = InputRing::new(1, 48_000);
+            trouble(&ring);
+            (0..3 * 48_000 / 64).for_each(|_| deliver(&ring, 64));
             ring.clear();
             (1..1_000).find(|_| {
-                deliver(64);
-                ring.pop_into(&mut out, 64, 64, 48_000);
-                out[0].iter().any(|v| *v != 0.0)
+                deliver(&ring, 64);
+                listen(&ring)
             })
         };
-        let usual = blocks_until_heard(64, false);
+        let usual = blocks_until_heard(&|_| {});
         assert!(usual.is_some(), "the input is heard");
-        assert_eq!(blocks_until_heard(8192, false), usual, "nobody listened");
-        assert_eq!(blocks_until_heard(8192, true), usual, "someone listened");
+        assert_eq!(blocks_until_heard(&|ring| deliver(ring, 8192)), usual, "a long delivery, nobody listens");
+        let long_while_listening = |ring: &InputRing| {
+            deliver(ring, 8192);
+            listen(ring);
+        };
+        assert_eq!(blocks_until_heard(&long_while_listening), usual, "a long delivery, someone listens");
+        let gaps = |ring: &InputRing| {
+            for _ in 0..10 {
+                (0..10).for_each(|_| deliver(ring, 64));
+                (0..20).for_each(|_| _ = listen(ring));
+            }
+            assert!(ring.underruns() > 1, "the input ran dry");
+        };
+        assert_eq!(blocks_until_heard(&gaps), usual, "gaps");
     }
 
     /// A few callbacks shorter than the others, the last of them closing the half-second window,
