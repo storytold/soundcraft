@@ -1284,7 +1284,7 @@ mod record_tests {
         let heard = soundcraft_mix::render_range(e.session(), range, 1_024);
         assert_eq!(save_session(&mut e, &session).unwrap(), 0, "the take is saved where it was recorded");
         let copy = dir.join("Copy/Song.scraft").to_string_lossy().into_owned();
-        super::super::session::save_session_copy(&e, &copy).unwrap();
+        super::super::session::save_session_copy(&mut e, &copy).unwrap();
         for saved in [&session, &copy] {
             let mut back = Engine::default();
             assert_eq!(super::super::session::open_session(&mut back, saved).unwrap(), Vec::<String>::new());
