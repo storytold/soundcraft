@@ -297,8 +297,10 @@ fn io_state(s: &Session) -> Value {
     json!({"busses": s.busses, "outputs": s.outputs})
 }
 
-/// Disconnect every track input, output and send that used bus `bid`.
-fn unroute_bus(s: &mut Session, bid: BusId) {
+/// Disconnect every track input, output and send that used bus `bid`. Returns the send slots it emptied, for the caller
+/// to mark with [`Engine::replace_send`].
+fn unroute_bus(s: &mut Session, bid: BusId) -> Vec<(soundcraft_model::TrackId, usize)> {
+    let mut emptied = Vec::new();
     for t in &mut s.tracks {
         if t.mixer.input == Route::Bus(bid) {
             t.mixer.input = Route::None;
@@ -307,11 +309,13 @@ fn unroute_bus(s: &mut Session, bid: BusId) {
             t.mixer.output = Route::None;
         }
         for slot in 0..t.mixer.sends.len() {
-            if t.mixer.sends.get(slot).and_then(Option::as_ref).is_some_and(|x| x.target == Route::Bus(bid)) {
-                super::mix::empty_send_slot(t, slot);
+            let uses = t.mixer.sends.get(slot).and_then(Option::as_ref).is_some_and(|x| x.target == Route::Bus(bid));
+            if uses && super::mix::empty_send_slot(t, slot) {
+                emptied.push((t.id, slot));
             }
         }
     }
+    emptied
 }
 
 fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -353,6 +357,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     {
         return Ok(io_state(e.session()));
     }
+    let mut emptied = Vec::new();
     let s = e.session_mut();
     match action {
         "create_bus" => {
@@ -377,7 +382,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         "delete_bus" => {
             let bid: BusId = s.bus_by_name(&name).map(|b| b.id).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;
             s.busses.retain(|b| b.id != bid);
-            unroute_bus(s, bid);
+            emptied = unroute_bus(s, bid);
         }
         "create_output" => {
             if s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) {
@@ -411,7 +416,11 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         other => return Err(bad(id, format!("unknown action `{other}`"))),
     }
-    Ok(io_state(s))
+    let state = io_state(s);
+    for (t, slot) in emptied {
+        e.replace_send(t, slot);
+    }
+    Ok(state)
 }
 
 /// Whether `rename_bus` or `rename_output` would give the path the name it has, with no other

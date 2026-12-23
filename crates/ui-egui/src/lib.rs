@@ -395,6 +395,8 @@ pub(crate) struct WritePass {
     /// to it ends. Stop or the loop end cuts a glide still running, and a lane grabbed again
     /// returns to that same curve.
     pub(crate) returning: Vec<((TrackId, String), soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
+    /// Each send slot's `Engine::send_generation` as the pass last saw a send in it: a different one is another send.
+    pub(crate) send_gens: std::collections::HashMap<(TrackId, usize), u64>,
     /// The pass has written a point: the pass and what is dragged during it stay one undo step
     /// until Stop, through rounds where nothing is touched.
     pub(crate) wrote: bool,

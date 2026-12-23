@@ -927,7 +927,10 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
             (0..nt.mixer.inserts.len()).for_each(|slot| super::mix::empty_insert_slot(&mut nt, slot));
         }
         if !snd {
-            (0..nt.mixer.sends.len()).for_each(|slot| super::mix::empty_send_slot(&mut nt, slot));
+            // A new track: no pass follows a send of it, so there is no slot to mark.
+            (0..nt.mixer.sends.len()).for_each(|slot| {
+                super::mix::empty_send_slot(&mut nt, slot);
+            });
         }
         out.push(nt.id);
         // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.

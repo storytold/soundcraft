@@ -163,8 +163,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("mix.send_remove", "Remove Send", [], None, "{track?, slot}", has_selection, |e, p| {
             let (t, slot) = track_slot(e, p, "mix.send_remove", SEND_SLOTS)?;
-            if let Some(tr) = e.session_mut().track_mut(t) {
-                empty_send_slot(tr, slot);
+            if e.session_mut().track_mut(t).is_some_and(|tr| empty_send_slot(tr, slot)) {
+                e.replace_send(t, slot);
             }
             Ok(json!({}))
         }),
@@ -1349,11 +1349,14 @@ pub(super) fn empty_insert_slot(tr: &mut soundcraft_model::Track, slot: usize) {
 }
 
 /// Takes the send out of a send slot, and its automation with it. A slot that is empty already has nothing taken out:
-/// a curve a script wrote for it stays.
-pub(super) fn empty_send_slot(tr: &mut soundcraft_model::Track, slot: usize) {
-    if tr.mixer.sends.get_mut(slot).is_some_and(|s| s.take().is_some()) {
+/// a curve a script wrote for it stays. Returns whether a send was taken out: the caller then marks the slot with
+/// [`Engine::replace_send`], so a send that comes into it is not taken for this one.
+pub(super) fn empty_send_slot(tr: &mut soundcraft_model::Track, slot: usize) -> bool {
+    let emptied = tr.mixer.sends.get_mut(slot).is_some_and(|s| s.take().is_some());
+    if emptied {
         drop_lanes(tr, |a| send_transfer::send_of(a).map(usize::from) == Some(slot));
     }
+    emptied
 }
 
 /// Takes a slot's automation away with what it drove, or whatever comes into the slot next would follow a curve that

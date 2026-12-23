@@ -2494,6 +2494,39 @@ fn a_removed_send_takes_its_automation_along() {
     assert_eq!((send(&e, 0), view_of(&e, "Vox").as_str()), (3, "send_a_level"));
 }
 
+/// A host that follows a send over time tells it from one that takes its slot by the slot's generation: it changes
+/// when the send is taken out or replaced, not when the same send is set or re-targeted, and Undo brings it back.
+#[test]
+fn a_send_slot_has_another_generation_when_another_send_takes_it() {
+    let (mut e, vox, gtr, _) = send_session();
+    e.execute("mix.new_bus", &json!({"name": "Delay"})).unwrap();
+    let at = |e: &Engine, t: TrackId, slot: usize| e.send_generation(t, slot);
+    let start = at(&e, vox, 0);
+    e.execute("mix.send_level", &json!({"track": vox.0, "slot": "a", "db": -9.0})).unwrap();
+    e.execute("mix.send", &json!({"track": vox.0, "slot": "a", "bus": "Delay"})).unwrap();
+    assert_eq!(at(&e, vox, 0), start, "the same send, set or given another destination");
+
+    e.execute("mix.send_remove", &json!({"track": vox.0, "slot": "a"})).unwrap();
+    let removed = at(&e, vox, 0);
+    assert_ne!(removed, start);
+    assert!(e.undo());
+    assert_eq!(at(&e, vox, 0), start, "Undo brings the send back with its generation");
+    e.execute("mix.send_remove", &json!({"track": vox.0, "slot": "b"})).unwrap();
+    assert_eq!(at(&e, vox, 1), 0, "nothing was taken out of an empty slot");
+
+    e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "c", "copy": true})).unwrap();
+    let copied = at(&e, gtr, 2);
+    assert_ne!(copied, 0);
+    assert_eq!(at(&e, vox, 0), start, "a copy leaves the send in its slot");
+    e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "c"})).unwrap();
+    assert_ne!((at(&e, gtr, 2), at(&e, vox, 0)), (copied, start), "the send replaced there, and the one moved out of its slot");
+
+    e.execute("mix.send", &json!({"track": gtr.0, "slot": "d", "bus": "Delay"})).unwrap();
+    let before_delete = at(&e, gtr, 3);
+    e.execute("setup.io", &json!({"action": "delete_bus", "name": "Delay"})).unwrap();
+    assert_ne!(at(&e, gtr, 3), before_delete, "a deleted bus takes its sends");
+}
+
 /// A deleted bus empties the sends that used it. The next send in such a slot plays as it is set.
 #[test]
 fn the_sends_to_a_deleted_bus_take_their_automation_along() {

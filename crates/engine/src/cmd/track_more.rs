@@ -399,6 +399,8 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // Each plugin slot the preset gives other contents (another plugin, settings or state): its
     // live instance must take them, as for any plugin given to a slot on purpose.
     let mut replaced = Vec::new();
+    // The send slots the preset empties: a send that comes into one later is another send.
+    let mut emptied_sends = Vec::new();
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
@@ -413,8 +415,8 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             for i in 0..tr.mixer.sends.len() {
                 let used = |m: &soundcraft_model::Mixer| m.sends.get(i).is_some_and(Option::is_some);
-                if used(&tr.mixer) && !used(&mixer) {
-                    super::mix::empty_send_slot(tr, i);
+                if used(&tr.mixer) && !used(&mixer) && super::mix::empty_send_slot(tr, i) {
+                    emptied_sends.push((*t, i));
                 }
             }
             // Routing and live input state are track-specific: a preset must not replace them.
@@ -440,6 +442,9 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     for (t, slot) in replaced {
         e.replace_plugin_state(t, slot);
+    }
+    for (t, slot) in emptied_sends {
+        e.replace_send(t, slot);
     }
     if missing.is_empty() {
         return Ok(json!({"tracks": tracks}));
