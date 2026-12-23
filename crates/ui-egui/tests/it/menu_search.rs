@@ -4,7 +4,7 @@
 use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::Route;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
@@ -29,6 +29,12 @@ fn open(h: &mut Harness<SoundApp>, label: &str) {
     h.run_steps(3);
 }
 
+/// An insert slot's quick menu: a right-click (a click on an empty slot opens the slot panel).
+fn open_quick(h: &mut Harness<SoundApp>, label: &str) {
+    h.get_by_label(label).click_secondary();
+    h.run_steps(3);
+}
+
 fn type_text(h: &mut Harness<SoundApp>, text: &str) {
     h.event(egui::Event::Text(text.into()));
     h.run_steps(2);
@@ -47,6 +53,53 @@ fn built_in(instruments: bool, text: &str) -> Vec<&'static soundcraft_dsp::Plugi
     found
 }
 
+/// Builds and installs the CLAP fixture once, so these tests have a known hosted instrument and
+/// hosted effects whatever the machine has installed. The shared installer holds the same scan lock
+/// as the other tests that publish host scan lists.
+fn install_clap_fixture() {
+    crate::track_preset_state::install_clap_fixture();
+}
+
+/// A row as the plugin search draws it: label, plugin id and whether it is an instrument row.
+struct Row {
+    id: String,
+    label: String,
+    instrument: bool,
+}
+
+/// The rows `plugin_search` shows for `query`, computed from the same caches so the test can move
+/// to a row that actually exists instead of assuming that only built-ins are installed.
+fn search_rows(query: &str) -> Vec<Row> {
+    let mut rows = Vec::new();
+    collect_rows(true, query, &mut rows);
+    collect_rows(false, query, &mut rows);
+    rows
+}
+
+fn collect_rows(instruments: bool, query: &str, rows: &mut Vec<Row>) {
+    let mut built: Vec<&soundcraft_dsp::PluginInfo> =
+        soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && p.name.to_lowercase().contains(query)).collect();
+    built.sort_by_key(|p| p.name.to_lowercase());
+    rows.extend(built.iter().map(|p| Row { id: p.id.to_string(), label: p.name.to_string(), instrument: instruments }));
+
+    let mut hosted: Vec<(String, String, String, &str)> = Vec::new();
+    for d in soundcraft_clap_host::cached().into_iter().flatten().filter(|d| d.is_instrument == instruments) {
+        hosted.push((d.id, d.name, d.vendor, "CLAP"));
+    }
+    for d in soundcraft_vst3_host::cached().into_iter().flatten().filter(|d| d.is_instrument == instruments) {
+        hosted.push((d.id, d.name, d.vendor, "VST3"));
+    }
+    for d in soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments) {
+        hosted.push((d.id, d.name, d.vendor, "AU"));
+    }
+    hosted.retain(|(_, name, vendor, _)| name.to_lowercase().contains(query) || vendor.to_lowercase().contains(query));
+    hosted.sort_by_cached_key(|(_, name, _, format)| (name.to_lowercase(), *format));
+    rows.extend(hosted.into_iter().map(|(id, name, vendor, format)| {
+        let label = if vendor.is_empty() { format!("{name} ({format})") } else { format!("{name} — {vendor} ({format})") };
+        Row { id, label, instrument: instruments }
+    }));
+}
+
 fn vox() -> soundcraft_engine::Engine {
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
@@ -60,7 +113,7 @@ fn an_insert_menu_searches_as_soon_as_it_opens() {
     let reverbs = built_in(false, "reverb");
     assert!(reverbs.len() >= 2, "the test needs two built-in reverbs");
     let mut h = harness(vox());
-    open(&mut h, "Insert A for Vox");
+    open_quick(&mut h, "Insert A for Vox");
     type_text(&mut h, "reverb");
     assert!(h.query_by_label(reverbs[0].name).is_some(), "typing went to the search");
     assert!(h.query_by_label_contains("Dynamics").is_none(), "the matches replace the categories");
@@ -81,12 +134,12 @@ fn an_insert_menu_searches_as_soon_as_it_opens() {
 #[test]
 fn a_menu_opens_with_an_empty_search() {
     let mut h = harness(vox());
-    open(&mut h, "Insert B for Vox");
+    open_quick(&mut h, "Insert B for Vox");
     type_text(&mut h, "reverb");
     press(&mut h, Key::Escape);
     assert!(h.query_by_label(built_in(false, "reverb")[0].name).is_none(), "Escape closes the menu");
 
-    open(&mut h, "Insert B for Vox");
+    open_quick(&mut h, "Insert B for Vox");
     let category = format!("{:?}", soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().category);
     assert!(h.query_by_label_contains(&category).is_some(), "the old search is gone, so the categories show");
     type_text(&mut h, "zzzz");
@@ -95,15 +148,15 @@ fn a_menu_opens_with_an_empty_search() {
     assert!(h.state().engine.session().tracks[0].mixer.inserts.iter().all(Option::is_none), "Enter without a match picks nothing");
 }
 
-/// Choosing a plugin from a category closes the menu, whether it was opened by a primary click on an empty slot or
-/// a secondary click on the now-filled slot.
+/// Choosing a plugin from a category closes the menu, whether it was opened on the empty slot or on the now-filled
+/// slot (a secondary click both times: a primary click on an empty slot opens the slot panel).
 #[test]
 fn picks_without_the_search_still_close_the_menu() {
     let first = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     let other = soundcraft_dsp::plugins().iter().find(|p| p.category == first.category && p.id != first.id).unwrap();
     let category = format!("{:?}", first.category);
     let mut h = harness(vox());
-    for (plugin, click) in [(first, egui::PointerButton::Primary), (other, egui::PointerButton::Secondary)] {
+    for (plugin, click) in [(first, egui::PointerButton::Secondary), (other, egui::PointerButton::Secondary)] {
         h.get_by_label("Insert C for Vox").click_button(click);
         h.run_steps(3);
         h.get_by_label(&category).hover();
@@ -148,6 +201,82 @@ fn an_instrument_menu_searches_as_soon_as_it_opens() {
     assert!(h.query_by_label(drums[0].name).is_none(), "picking closes the menu");
 }
 
+/// On an instrument track an insert menu's search lists instruments and effects in one list: the
+/// arrow keys move across both kinds and a single Enter picks exactly the highlighted row — not one
+/// plugin of each kind (#372). The fixture vendor query guarantees a hosted instrument and hosted
+/// effects, and the rows actually exposed by the scan caches decide how far Down moves.
+#[test]
+fn an_insert_search_on_an_instrument_track_picks_one_row() {
+    install_clap_fixture();
+    let query = "soundcraft tests";
+    let rows = search_rows(query);
+    let hosted_instrument = rows.iter().position(|r| r.id == "clap:org.soundcraft.test.synth").expect("the fixture instrument is a row");
+    let first_effect = rows.iter().position(|r| !r.instrument).expect("the query matches fixture effects");
+    assert!(hosted_instrument < first_effect, "the hosted instrument row comes before the effects");
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    let mut h = harness(engine);
+    open_quick(&mut h, "Insert A for Keys");
+    type_text(&mut h, query);
+    assert!(h.query_by_label(&rows[hosted_instrument].label).is_some(), "the hosted instrument row is drawn");
+    assert!(h.query_by_label(&rows[first_effect].label).is_some(), "the first effect row is drawn");
+    for _ in 0..first_effect {
+        press(&mut h, Key::ArrowDown);
+    }
+    press(&mut h, Key::Enter);
+    let track = &h.state().engine.session().tracks[0];
+    assert_eq!(
+        track.mixer.inserts[0].as_ref().map(|i| i.plugin.as_str()),
+        Some(rows[first_effect].id.as_str()),
+        "the first effect row was highlighted"
+    );
+    assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some("subtractive_synth"), "one Enter picks one plugin only");
+}
+
+/// A favorite leads even a mixed instrument-and-effect search, as the single-kind search does (#372).
+#[test]
+fn a_favorite_effect_leads_a_mixed_insert_search() {
+    install_clap_fixture();
+    let gain = "clap:org.soundcraft.test.gain";
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    engine.execute("plugins.set_favorite", &json!({"plugin": gain, "value": true})).unwrap();
+    let mut h = harness(engine);
+    open_quick(&mut h, "Insert A for Keys");
+    type_text(&mut h, "soundcraft tests");
+    press(&mut h, Key::Enter);
+    let track = &h.state().engine.session().tracks[0];
+    assert_eq!(track.mixer.inserts[0].as_ref().map(|i| i.plugin.as_str()), Some(gain));
+    assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some("subtractive_synth"));
+}
+
+/// When a query matches instruments only, the empty effect side does not reset the highlight, so
+/// arrows still move the pick through the instrument rows. The two matching rows come from the
+/// controlled fixture instruments, whose shared token no fixture effect has.
+#[test]
+fn a_search_with_no_effect_matches_still_moves_the_highlight() {
+    install_clap_fixture();
+    let query = "menu search isolation";
+    let rows = search_rows(query);
+    assert!(rows.len() >= 2, "the test needs two instrument rows");
+    for id in ["clap:org.soundcraft.test.menu_isolation_a", "clap:org.soundcraft.test.menu_isolation_b"] {
+        assert!(rows.iter().any(|r| r.id == id), "the controlled fixture instrument {id} is a row");
+    }
+    assert!(rows.iter().all(|r| r.instrument), "the query must not match any effect rows: {:?}", rows.iter().map(|r| &r.label).collect::<Vec<_>>());
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    let mut h = harness(engine);
+    open_quick(&mut h, "Insert A for Keys");
+    type_text(&mut h, query);
+    assert!(h.query_by_label(&rows[0].label).is_some(), "the first instrument row is drawn");
+    assert!(h.query_by_label(&rows[1].label).is_some(), "the second instrument row is drawn");
+    press(&mut h, Key::ArrowDown);
+    press(&mut h, Key::Enter);
+    let track = &h.state().engine.session().tracks[0];
+    assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some(rows[1].id.as_str()));
+    assert!(track.mixer.inserts[0].is_none());
+}
+
 /// Send and output menus filter buses as soon as they open, and Enter routes to the highlighted bus.
 #[test]
 fn send_and_output_menus_search_buses_as_soon_as_they_open() {
@@ -171,6 +300,46 @@ fn send_and_output_menus_search_buses_as_soon_as_they_open() {
     type_text(&mut h, "ver");
     press(&mut h, Key::Enter);
     assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Bus(bus(&h, "Verb")));
+}
+
+/// Browsing categories keeps the route unchanged until an actual destination is chosen.
+#[test]
+fn output_menu_groups_destinations_without_changing_their_routes() {
+    let mut engine = vox();
+    engine.execute("mix.new_bus", &json!({"name": "Vocal Room"})).unwrap();
+    let bus = engine.session().bus_by_name("Vocal Room").unwrap().id;
+    let main = engine.session().outputs[0].name.clone();
+    let mut h = harness(engine);
+
+    open(&mut h, "Output for Vox");
+    let bus_button = h.get_by_label("Bus");
+    assert_eq!(bus_button.accesskit_node().data().is_expanded(), Some(false));
+    assert!(h.query_by_label("Vocal Room").is_none());
+    assert!(h.query_by_label(&main).is_none());
+    h.get_by_label("Bus").hover();
+    h.run_steps(3);
+    assert_eq!(h.get_by_label("Bus").accesskit_node().data().is_expanded(), Some(true));
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+    h.get_by_label("Vocal Room").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Bus(bus));
+
+    open(&mut h, "Output for Vox");
+    h.get_by_label("Output").focus();
+    h.run_steps(1);
+    assert!(h.get_by_label("Output").is_focused(), "the submenu trigger receives focus before Enter");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.get_by_label("Output").accesskit_node().data().is_expanded(), Some(true));
+    assert!(h.query_by_label(&main).is_some(), "the expanded Output submenu exposes Main");
+    press(&mut h, Key::ArrowLeft);
+    assert_eq!(h.get_by_label("Output").accesskit_node().data().is_expanded(), Some(false));
+    assert!(h.query_by_label(&main).is_none(), "the collapsed Output submenu hides Main");
+    h.get_by_label("Output").hover();
+    h.run_steps(3);
+    h.get_by_label(&main).click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+    assert_eq!(h.state().engine.session().busses.len(), 1);
 }
 
 /// The I/O menus' search finds the hardware inputs, the main output and "no input/output", not just buses.
@@ -201,9 +370,89 @@ fn scripted_keys_reach_the_search_with_the_window_in_the_background() {
     let plates = built_in(false, "plate");
     let mut h = harness(vox());
     h.input_mut().focused = false;
-    open(&mut h, "Insert A for Vox");
+    open_quick(&mut h, "Insert A for Vox");
     type_text(&mut h, "plate");
     press(&mut h, Key::Enter);
     let insert = h.state().engine.session().tracks[0].mixer.inserts[0].clone().expect("Enter works without window focus, as typing does");
     assert_eq!(insert.plugin, plates[0].id);
+}
+
+/// The `rows` of the open menu that are drawn in bold; a screen reader hears of the same ones that another track uses them.
+fn in_use<'a>(h: &Harness<SoundApp>, rows: &[&'a str]) -> Vec<&'a str> {
+    let bold = egui::FontFamily::Name("bold".into());
+    let mut found = rows.to_vec();
+    found.retain(|label| {
+        let row = h.get_by_role_and_label(Role::Button, label);
+        let is_bold = h.output().shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == *label && row.rect().contains(t.visual_bounding_rect().center()) => {
+                t.galley.job.sections[0].format.font_id.family == bold
+            }
+            _ => false,
+        });
+        assert_eq!(row.accesskit_node().description().as_deref(), is_bold.then_some("Used by another track"), "{label}");
+        is_bold
+    });
+    found
+}
+
+/// A menu in which two tracks could be given one input or output unnoticed shows which ones other tracks have (#1920).
+#[test]
+fn a_path_another_track_uses_is_bold_in_the_io_menus() {
+    let mut engine = soundcraft_engine::Engine::default();
+    for (name, format, input, output) in [("Vox", "mono", "In 3", "Verb"), ("Drums", "stereo", "In 5-6", "main"), ("Keys", "mono", "In 1", "Delay")] {
+        let track = engine.execute("track.new", &json!({"name": name, "format": format})).unwrap()["tracks"][0].clone();
+        engine.execute("track.input", &json!({"tracks": [track], "input": input})).unwrap();
+        engine.execute("track.output", &json!({"tracks": [track], "output": output})).unwrap();
+    }
+    // A MIDI track plays into its output only when it has an instrument of its own.
+    for (name, output, plugin) in [("Pads", "Synth", Some("drum_synth")), ("Cues", "Click", None)] {
+        let track = engine.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap()["tracks"][0].clone();
+        engine.execute("track.output", &json!({"tracks": [track], "output": output})).unwrap();
+        if let Some(plugin) = plugin {
+            engine.execute("mix.instrument", &json!({"track": track, "plugin": plugin})).unwrap();
+        }
+    }
+    let main = engine.session().outputs[0].name.clone();
+    let mut h = harness(engine);
+
+    open(&mut h, "Input for Keys");
+    let inputs = ["no input", "In 1", "In 2", "In 3", "In 4", "In 5", "In 6", "In 7", "In 8", "Verb", "Delay"];
+    assert_eq!(in_use(&h, &inputs), ["In 3", "In 5", "In 6"], "neither the track's own input nor a bus that no track reads");
+    press(&mut h, Key::Escape);
+
+    open(&mut h, "Output for Keys");
+    assert_eq!(in_use(&h, &["no output"]), [""; 0]);
+    for (submenu, rows, used) in
+        [("Output", vec![main.as_str()], vec![main.as_str()]), ("Bus", vec!["Verb", "Delay", "Synth", "Click"], vec!["Verb", "Synth"])]
+    {
+        h.get_by_label(submenu).hover();
+        h.run_steps(3);
+        assert_eq!(in_use(&h, &rows), used);
+    }
+    type_text(&mut h, "e");
+    assert_eq!(in_use(&h, &["Verb", "Delay"]), ["Verb"], "the search's rows, too");
+}
+
+/// A bus can have the name of a hardware input. They are two paths.
+#[test]
+fn a_used_input_and_a_bus_of_its_name_are_told_apart_in_the_input_menu() {
+    let mut engine = soundcraft_engine::Engine::default();
+    for name in ["Vox", "Drums", "Keys"] {
+        engine.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap();
+    }
+    engine.execute("track.input", &json!({"track": "Vox", "input": "In 3"})).unwrap();
+    for name in ["In 3", "In 4"] {
+        engine.execute("setup.io", &json!({"action": "create_bus", "name": name})).unwrap();
+    }
+    engine.execute("track.input", &json!({"track": "Drums", "input": "In 4"})).unwrap();
+    let mut h = harness(engine);
+    open(&mut h, "Input for Keys");
+    let used = |h: &Harness<SoundApp>, label: &str| -> Vec<bool> {
+        h.get_all_by_role_and_label(Role::Button, label).map(|row| row.accesskit_node().description().is_some()).collect()
+    };
+    // The input's row, then the bus's: Vox has the input In 3, Drums the bus In 4.
+    let expected = (vec![true, false], vec![false, true]);
+    assert_eq!((used(&h, "In 3"), used(&h, "In 4")), expected);
+    type_text(&mut h, "In");
+    assert_eq!((used(&h, "In 3"), used(&h, "In 4")), expected, "the search's rows, too");
 }
