@@ -4,20 +4,31 @@ use soundcraft_model::Session;
 
 impl SoundApp {
     /// Say on the status line, and through its live region, how many clips a move or copy
-    /// placed, so a drop away from focus is heard.
+    /// placed, so a drop away from focus is heard, and how much automation didn't come along.
     fn announce_clip_move(&mut self, v: &Value) {
         let n = v["moved"].as_u64().unwrap_or(0);
         if n == 0 {
             return;
         }
         let copy = v["copy"] == true;
-        self.ui.status = match (copy, n) {
+        let placed = match (copy, n) {
             (true, 1) => crate::localized_format!("Copied 1 clip"),
             (true, _) => crate::localized_format!("Copied {n} clips", n = n),
             (false, 1) => crate::localized_format!("Moved 1 clip"),
             (false, _) => crate::localized_format!("Moved {n} clips", n = n),
         };
-        self.ui.announce_status();
+        self.ui.say(match left_out_automation(v) {
+            Some(left) => crate::localized_format!("{placed}; {left}", placed = placed, left = left),
+            None => placed,
+        });
+    }
+
+    /// Say on the status line, and through its live region, that a paste left automation out. A
+    /// paste that left nothing out says nothing.
+    fn announce_paste(&mut self, v: &Value) {
+        if let Some(left) = left_out_automation(v) {
+            self.ui.say(left);
+        }
     }
 
     /// Keeps the Fretboard's fingerings in step with a note command that succeeded: an added note
@@ -243,6 +254,7 @@ impl SoundApp {
                 }
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
+                    "edit.paste" => self.announce_paste(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     _ => {}
@@ -297,5 +309,14 @@ impl SoundApp {
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
         }
+    }
+}
+
+/// What the status line says of the automation a paste, move or copy left out (`skipped_lanes`).
+fn left_out_automation(v: &Value) -> Option<String> {
+    match v["skipped_lanes"].as_u64().unwrap_or(0) {
+        0 => None,
+        1 => Some(crate::localized_format!("1 automation lane left out: its parameter can't be automated on that plugin")),
+        n => Some(crate::localized_format!("{n} automation lanes left out: their parameters can't be automated on those plugins", n = n)),
     }
 }
