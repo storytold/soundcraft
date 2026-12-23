@@ -38,6 +38,8 @@ pub struct AudioConfig {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DeviceInfo {
     pub name: String,
+    /// The audio system's id for it (empty when the system gives none).
+    pub id: String,
     pub is_default: bool,
     /// Most channels any usable configuration offers.
     pub max_channels: u16,
@@ -83,11 +85,14 @@ fn ident(d: &cpal::Device) -> Option<Ident> {
     Some(Ident { name: device_name(d)?, id: d.id().map(|id| id.id().to_owned()).unwrap_or_default() })
 }
 
-impl Ident {
-    /// The name with the id added, for a device whose name another one has too.
-    fn with_id(&self) -> String {
-        format!("{} ({})", self.name, self.id)
-    }
+/// `name` with the id added, for a device whose name another one has too.
+fn with_id(name: &str, id: &str) -> String {
+    format!("{name} ({id})")
+}
+
+/// Whether `saved` is the device of this name and id, saved with its id added.
+fn saved_with_id(saved: &str, name: &str, id: &str) -> bool {
+    !id.is_empty() && with_id(name, id) == saved
 }
 
 /// Names the devices of a list so that each name means one device: the names they are shown,
@@ -96,22 +101,24 @@ impl Ident {
 /// `sysdefault` (the first card itself, past the sound server). The first device of a name keeps
 /// it, so a saved choice still opens the device it did; the others get their id added.
 struct ListNames {
-    /// The devices named so far.
-    seen: Vec<Ident>,
+    /// The devices named so far, by the names they were given.
+    given: Vec<Ident>,
 }
 
 impl ListNames {
     /// `own_default` is the default when it is not one of the listed devices ([`own_default`]):
     /// its name is kept for it.
     fn new(own_default: Option<Ident>) -> ListNames {
-        ListNames { seen: own_default.into_iter().collect() }
+        ListNames { given: own_default.into_iter().collect() }
     }
 
     /// The name the next device of the list goes by.
     fn next(&mut self, device: Ident) -> String {
-        let shared = !device.id.is_empty() && self.seen.iter().any(|d| d.name == device.name && d.id != device.id);
-        let name = if shared { device.with_id() } else { device.name.clone() };
-        self.seen.push(device);
+        let Ident { mut name, id } = device;
+        while !id.is_empty() && self.given.iter().any(|d| d.name == name && d.id != id) {
+            name = with_id(&name, &id);
+        }
+        self.given.push(Ident { name: name.clone(), id });
         name
     }
 }
@@ -127,7 +134,12 @@ fn find_listed<D, L: Iterator<Item = D>>(
     let mut names = ListNames::new(own_default);
     list()?
         .find(|d| ident(d).is_some_and(|d| names.next(d) == want))
-        .or_else(|| list()?.find(|d| ident(d).is_some_and(|d| !d.id.is_empty() && d.with_id() == want)))
+        .or_else(|| list()?.find(|d| ident(d).is_some_and(|d| saved_with_id(want, &d.name, &d.id))))
+}
+
+/// The one of the listed `devices` that opens for the saved choice `saved` ([`find_listed`]).
+pub fn saved_device<'a>(devices: &'a [DeviceInfo], saved: &str) -> Option<&'a DeviceInfo> {
+    devices.iter().find(|d| d.name == saved).or_else(|| devices.iter().find(|d| saved_with_id(saved, &d.name, &d.id)))
 }
 
 /// The default output (or input) device of `host`.
@@ -159,7 +171,8 @@ fn describe(d: &cpal::Device, name: String, is_default: bool, output: bool) -> O
             buffer_max = Some(buffer_max.map_or(*max, |m| m.max(*max)));
         }
     }
-    Some(DeviceInfo { is_default, name, max_channels, sample_rates, buffer_min, buffer_max })
+    let id = d.id().map(|id| id.id().to_owned()).unwrap_or_default();
+    Some(DeviceInfo { is_default, name, id, max_channels, sample_rates, buffer_min, buffer_max })
 }
 
 /// The output (or input) devices of `host` as the settings window lists them.
@@ -480,6 +493,7 @@ mod tests {
         assert_eq!(buffer_size(Some(1 << 20), &cpal::SupportedBufferSize::Unknown), cpal::BufferSize::Default);
         let d = DeviceInfo {
             name: "x".into(),
+            id: String::new(),
             is_default: true,
             max_channels: 2,
             sample_rates: vec![48_000],
@@ -524,6 +538,13 @@ mod tests {
         let distinct: std::collections::HashSet<&String> = listed.iter().collect();
         assert_eq!(distinct.len(), listed.len(), "{listed:?}");
         assert_eq!(listed.first().map(String::as_str), Some("Scarlett"), "a saved name still opens the device it did");
+        // Also when a device's own name is what another one gets with its id added.
+        for order in [[0, 1, 2], [2, 0, 1]] {
+            let devices = [("Scarlett", "hw:0"), ("Scarlett", "plughw:0"), ("Scarlett (plughw:0)", "hw:1")];
+            let listed = names(None, &order.map(|i| devices[i]));
+            let distinct: std::collections::HashSet<&String> = listed.iter().collect();
+            assert_eq!(distinct.len(), listed.len(), "{listed:?}");
+        }
     }
 
     /// A device saved with its id added goes by its name alone once the other device of that name
@@ -539,6 +560,27 @@ mod tests {
         assert_eq!(find(&saved, &[a, b]), Some("b"));
         assert_eq!(find(&saved, &[b]), Some("b"), "still there, so it opens");
         assert_eq!(find(&saved, &[a]), None, "gone: not the other device of its name");
+        // The settings window shows the rates and buffers of the device that opens.
+        let shown = |devices: &[(&'static str, &'static str)]| {
+            let infos: Vec<DeviceInfo> = devices.iter().zip(names(None, devices)).map(|(d, name)| info(&name, d.1)).collect();
+            saved_device(&infos, &saved).map(|d| d.id.clone())
+        };
+        for devices in [&[a, b][..], &[b], &[a]] {
+            assert_eq!(shown(devices).as_deref(), find(&saved, devices), "{devices:?}");
+        }
+    }
+
+    /// A listed device with no more than a name and an id.
+    fn info(name: &str, id: &str) -> DeviceInfo {
+        DeviceInfo {
+            name: name.into(),
+            id: id.into(),
+            is_default: false,
+            max_channels: 2,
+            sample_rates: vec![48_000],
+            buffer_min: None,
+            buffer_max: None,
+        }
     }
 
     #[test]

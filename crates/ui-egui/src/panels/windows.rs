@@ -501,7 +501,7 @@ fn chosen_system<'a>(systems: &'a [AudioSystem], cfg: &AudioConfig) -> Option<&'
 
 /// The device a config means (by name, else the system default).
 fn chosen_device<'a>(devices: &'a [DeviceInfo], name: Option<&str>) -> Option<&'a DeviceInfo> {
-    name.and_then(|n| devices.iter().find(|d| d.name == n)).or_else(|| devices.iter().find(|d| d.is_default))
+    name.and_then(|n| soundcraft_playback::devices::saved_device(devices, n)).or_else(|| devices.iter().find(|d| d.is_default))
 }
 
 /// Device picker with a Default entry and channel counts, labelled for accessibility.
