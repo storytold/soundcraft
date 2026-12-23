@@ -89,6 +89,29 @@ fn the_mix_sounds_the_same_after_commit() {
     }
 }
 
+/// The new clip then has the delay of the inserts in it, so what was drawn for the sound of a send moves along.
+#[test]
+fn the_sends_sound_the_same_after_commit_without_delay_compensation() {
+    let point = |param: &str, at: usize, value: f64| ("automation.set_point", json!({"track": "Vox", "param": param, "at": at, "value": value}));
+    for format in [ChannelFormat::Mono, ChannelFormat::Stereo] {
+        let mut before = session(format);
+        run(
+            &mut before,
+            &[
+                ("setup.playback_engine", json!({"delay_compensation": false})),
+                ("mix.insert", json!({"track": "Vox", "slot": 1, "plugin": "maximizer"})),
+                point("send_a_pan", 1_000, -1.0),
+                point("send_a_pan", 1_001, 1.0),
+                point("send_a_mute", 0, 0.0),
+                point("send_a_mute", 2_000, 1.0),
+            ],
+        );
+        let mut after = Engine::new(before.session().clone());
+        run(&mut after, &[("track.commit", json!({"tracks": ["Vox"]}))]);
+        assert!(!far_apart(&before, &after), "{} track", format.label());
+    }
+}
+
 /// They are not in the new clip, so they can still be changed.
 #[test]
 fn a_committed_track_still_follows_its_vca_master_and_its_trim() {

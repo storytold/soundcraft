@@ -131,6 +131,15 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     }
     let name = format!("{}.cm", tr.name);
     let (mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
+    // With Delay Compensation off the clip keeps the delay of the inserts. The mixer read the pan and mute of sends
+    // where the sound comes from (docs/send-automation.md), which it can't tell from a clip: move their points along.
+    let of_a_send = |param: &AutoParam| matches!(param, AutoParam::SendPan(_) | AutoParam::SendMute(_));
+    if automation.iter().any(|lane| of_a_send(&lane.param)) {
+        let delay = soundcraft_mix::pre_fader_delay(s, t);
+        for point in automation.iter_mut().filter(|lane| of_a_send(&lane.param)).flat_map(|lane| &mut lane.points) {
+            point.at = point.at.saturating_add(delay).min(soundcraft_time::MAX_POSITION);
+        }
+    }
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
     let s = e.session_mut();
     let src = add_source(s, &name, buf, None, FileFormat::Wav);

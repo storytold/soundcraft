@@ -18,6 +18,8 @@ The new track takes the old one's place in the mix. The clip holds the sound beh
 so the input trim, the polarity and the inserts with their automation are used up. Everything
 from the fader on goes to the new track with its automation: volume, trim lane, pan, mute, solo,
 Solo Safe, VCA Master, automation mode, output and sends. None of it is rendered into the clip.
+With Delay Compensation off, the clip keeps the delay of the instrument and the inserts, and the
+points of send pan and send mute move later by the same amount, so they act on the same sound.
 A track that is inactive, such as the original after a Commit, is skipped, so it cannot hand its solo or
 VCA membership to a silent copy.
 

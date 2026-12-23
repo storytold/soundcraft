@@ -1,5 +1,6 @@
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::pan::itu_stereo_fold;
+use super::send_automation::SignalAge;
 use super::{AutoParam, BusId, ChannelFormat, MixEngine, Range, Route, Samples, Session, TrackId, main_channels};
 
 /// Ceiling on one in-memory offline render (samples summed over channels): 2^29 f32 = 2 GiB, about
@@ -256,6 +257,35 @@ pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> 
 
 /// Render one track through its inserts (pre-fader) — Commit / Freeze.
 pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> {
+    let mut out = render_range(&pre_fader_session(s, track), range, 1024);
+    // Mono tracks: fold back to one channel (undo the centre pan law).
+    if s.track(track).is_some_and(|t| t.channels() == 1)
+        && let Some(l) = out.first().cloned()
+    {
+        let g = std::f32::consts::SQRT_2;
+        out = vec![l.iter().map(|x| x * g).collect()];
+    }
+    out
+}
+
+/// How many samples behind the timeline the audio of [`render_track_pre_fader`] is: the delay of the track's
+/// instrument and inserts, which stays in the render while Delay Compensation is off. 0 while it is on.
+pub fn pre_fader_delay(s: &Session, track: TrackId) -> Samples {
+    if s.edit.delay_compensation {
+        return 0;
+    }
+    let solo = pre_fader_session(s, track);
+    // One block: it settles the latency of the plugins, as for the render.
+    let mut first = RangeRender::new(&solo, None, Range::new(0, 1024), 1024);
+    first.next_block(&solo);
+    match first.eng.strips.get(&track).map(|strip| strip.send_post_age) {
+        Some(SignalAge::Known(age)) => Samples::try_from(age).unwrap_or(Samples::MAX),
+        _ => 0,
+    }
+}
+
+/// The session in which only `track` plays, and only up to its fader.
+fn pre_fader_session(s: &Session, track: TrackId) -> Session {
     let mut solo = s.clone();
     // Multichannel tracks render into a main mix of their own format (straight through).
     let fmt = s.track(track).map_or(ChannelFormat::Stereo, |t| if t.channels() > 2 { t.format } else { ChannelFormat::Stereo });
@@ -279,13 +309,5 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> Vec<
             t.inactive = true;
         }
     }
-    let mut out = render_range(&solo, range, 1024);
-    // Mono tracks: fold back to one channel (undo the centre pan law).
-    if s.track(track).is_some_and(|t| t.channels() == 1)
-        && let Some(l) = out.first().cloned()
-    {
-        let g = std::f32::consts::SQRT_2;
-        out = vec![l.iter().map(|x| x * g).collect()];
-    }
-    out
+    solo
 }
