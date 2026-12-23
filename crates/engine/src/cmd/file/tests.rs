@@ -793,9 +793,9 @@ fn a_repeated_session_copy_reuses_its_copy_of_a_long_import() {
     let st = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
     let copy = dir.join("Copy");
     let path = copy.join("Song.scraft").to_string_lossy().into_owned();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 1);
     let opened = crate::io::streamed_outputs();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the second copy writes no audio");
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 0, "the second copy writes no audio");
     assert_eq!(crate::io::streamed_outputs(), opened, "the match is found before any new file is made");
     assert_eq!(files_in(&copy.join("Audio Files")), 1, "one copy of the take");
     assert_eq!(st.whole_reads(), 0);
@@ -806,7 +806,7 @@ fn a_repeated_session_copy_reuses_its_copy_of_a_long_import() {
         let mut changed = bytes.clone();
         changed[at] ^= 1;
         std::fs::write(&saved, &changed).unwrap();
-        assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1, "a changed file at byte {at} is not reused");
+        assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 1, "a changed file at byte {at} is not reused");
         assert_eq!(files_in(&copy.join("Audio Files")), 2);
         for f in std::fs::read_dir(copy.join("Audio Files")).unwrap() {
             let f = f.unwrap().path();
@@ -816,7 +816,7 @@ fn a_repeated_session_copy_reuses_its_copy_of_a_long_import() {
         }
     }
     std::fs::write(&saved, &bytes).unwrap();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the file put back is reused");
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 0, "the file put back is reused");
     let mut r = Engine::default();
     assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
     drop((st, _limit, e, r));
@@ -837,12 +837,12 @@ fn a_copy_of_a_long_import_under_a_later_name_is_reused() {
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
     let path = copy.join("Song.scraft").to_string_lossy().into_owned();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 1);
     let saved = std::fs::read_dir(copy.join("Audio Files")).unwrap().next().unwrap().unwrap().path();
     let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
     std::fs::rename(&saved, saved.with_file_name(format!("{stem}_01.wav"))).unwrap();
     let opened = crate::io::streamed_outputs();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the copy under the later name is reused");
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 0, "the copy under the later name is reused");
     assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
     assert_eq!(files_in(&copy.join("Audio Files")), 1);
     let mut r = Engine::default();
@@ -867,7 +867,7 @@ fn a_copy_of_a_long_import_in_a_folder_that_cannot_be_listed_is_reused() {
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
     let path = copy.join("Song.scraft").to_string_lossy().into_owned();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 1);
     let media = copy.join("Audio Files");
     std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o300)).unwrap();
     if std::fs::read_dir(&media).is_ok() {
@@ -883,7 +883,7 @@ fn a_copy_of_a_long_import_in_a_folder_that_cannot_be_listed_is_reused() {
     let opened = crate::io::streamed_outputs();
     let written = crate::io::save_session_copy(&e, &path);
     std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(written.unwrap(), 0, "the copy is found by name and reused");
+    assert_eq!(written.unwrap().0, 0, "the copy is found by name and reused");
     assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
     assert_eq!(files_in(&media), 1);
     drop((_limit, e));
@@ -904,7 +904,7 @@ fn a_copy_of_a_long_import_after_a_gap_is_reused_when_the_folder_is_unlisted() {
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
     let path = copy.join("Song.scraft").to_string_lossy().into_owned();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 1);
     let media = copy.join("Audio Files");
     let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().path();
     let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
@@ -913,7 +913,7 @@ fn a_copy_of_a_long_import_after_a_gap_is_reused_when_the_folder_is_unlisted() {
     let unlisted = crate::io::Unlisted::set();
     let written = crate::io::save_session_copy(&e, &path);
     drop(unlisted);
-    assert_eq!(written.unwrap(), 0, "the copy past the free first name is reused");
+    assert_eq!(written.unwrap().0, 0, "the copy past the free first name is reused");
     assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
     assert_eq!(files_in(&media), 1);
     drop((_limit, e));
@@ -938,7 +938,7 @@ fn a_copy_of_a_long_import_named_in_another_case_is_reused() {
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
     let path = copy.join("Song.scraft").to_string_lossy().into_owned();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 1);
     let media = copy.join("Audio Files");
     let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().path();
     let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
@@ -951,7 +951,7 @@ fn a_copy_of_a_long_import_named_in_another_case_is_reused() {
         return;
     }
     let opened = crate::io::streamed_outputs();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the copy named in another case is reused");
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 0, "the copy named in another case is reused");
     assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
     assert_eq!(files_in(&media), 1);
     let mut r = Engine::default();
@@ -961,7 +961,7 @@ fn a_copy_of_a_long_import_named_in_another_case_is_reused() {
     let unlisted = crate::io::Unlisted::set();
     let written = crate::io::save_session_copy(&e, &path);
     drop(unlisted);
-    assert_eq!(written.unwrap(), 1, "a spelling that cannot be confirmed is not reused");
+    assert_eq!(written.unwrap().0, 1, "a spelling that cannot be confirmed is not reused");
     let mut r = Engine::default();
     assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
     let recorded = r.session().sources[0].path.clone();
@@ -989,7 +989,7 @@ fn a_copy_of_a_long_import_spelt_decomposed_on_disk_is_reused() {
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
     let path = copy.join("Song.scraft").to_string_lossy().into_owned();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 1);
     let media = copy.join("Audio Files");
     let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
     assert!(saved.contains('\u{e9}'), "the take keeps its composed name: {saved}");
@@ -1011,7 +1011,7 @@ fn a_copy_of_a_long_import_spelt_decomposed_on_disk_is_reused() {
     let hidden = crate::io::ListedWithout::set(&saved);
     let written = crate::io::save_session_copy(&e, &path);
     drop(hidden);
-    assert_eq!(written.unwrap(), 0, "the copy spelt decomposed is reused");
+    assert_eq!(written.unwrap().0, 0, "the copy spelt decomposed is reused");
     assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
     assert_eq!(files_in(&media), files);
     let mut r = Engine::default();
@@ -1035,12 +1035,12 @@ fn a_copy_of_a_long_import_named_with_a_sigma_is_reused() {
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let copy = dir.join("Copy");
     let path = copy.join("Song.scraft").to_string_lossy().into_owned();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 1);
     let media = copy.join("Audio Files");
     let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().file_name();
     assert!(saved.to_string_lossy().contains('\u{3a3}'), "the take keeps its name: {saved:?}");
     let opened = crate::io::streamed_outputs();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the identical copy is reused");
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap().0, 0, "the identical copy is reused");
     assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
     assert_eq!(files_in(&media), 1);
     drop((_limit, e));
@@ -1092,7 +1092,7 @@ fn copy_beside_a_dangling_link(tag: &str, confined: bool) {
     let path = dir.join("Copy").join("Song.scraft").to_string_lossy().into_owned();
     let roots = if confined { crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap() } else { None };
     let written = crate::file_access::confine(roots.as_ref(), || crate::io::save_session_copy(&e, &path));
-    assert_eq!(written.unwrap(), 1, "the take is written");
+    assert_eq!(written.unwrap().0, 1, "the take is written");
     assert!(target.is_file(), "the take is written under the next free name");
     let mut r = Engine::default();
     assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new(), "the copy opens with its take");
@@ -1522,7 +1522,32 @@ fn undo_after_the_first_save_plays_the_saved_copy() {
     assert!(only_stream(&e).path().starts_with(dir.join("Song").join("Audio Files")));
     assert!(e.execute("session.save", &json!({"path": session})).unwrap()["warning"].is_null());
     assert_eq!(files_in(&dir.join("Song").join("Audio Files")), 1, "the copy is used again");
+    assert_eq!(crate::io::STREAMED_COMPARES.get(), 0, "without reading all of it");
     assert!(same_samples(&only_stream(&e).decode_whole().unwrap(), &buf));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The copy is known again without reading it only while it is the file the save wrote.
+#[test]
+fn a_save_after_undo_does_not_take_a_replaced_file_for_its_copy() {
+    let dir = fresh_dir("import-stream-replaced");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    e.execute("track.new", &json!({"kind": "audio"})).unwrap();
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    crate::io::save_session(&mut e, &session).unwrap();
+    let copy = only_stream(&e).path().to_path_buf();
+    let len = std::fs::metadata(&copy).unwrap().len();
+    std::fs::rename(&copy, dir.join("moved.wav")).unwrap();
+    std::fs::write(&copy, vec![0; len as usize]).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options().write(true).open(&copy).unwrap().set_modified(later).unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    e.execute("session.save", &json!({"path": session})).unwrap();
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &session).unwrap().is_empty());
+    assert!(same_samples(&only_stream(&back).decode_whole().unwrap(), &buf));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1616,5 +1641,143 @@ fn a_streamed_source_that_cannot_be_read_is_reported() {
     let health = e.execute("session.audio_health", &json!({})).unwrap();
     assert_eq!(health["streaming"]["read_failures"], source["read_failures"]);
     assert_eq!((healthy["healthy"].as_bool(), health["healthy"].as_bool()), (Some(true), Some(false)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A second and a bit of mono, as a long file that is gone once `e` has imported it, beside a
+/// short take; both are named by two sources, as after a clip is copied between sessions.
+fn lost_import(e: &mut Engine, dir: &std::path::Path) -> (String, crate::io::StreamThreshold) {
+    let (wav, _, threshold) = long_wav(dir);
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let short = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 100]] };
+    let bytes = craft_audio::encode(&short, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
+    crate::io::import_audio_bytes(e, "take.wav", &bytes, None, None, 0).unwrap();
+    let s = e.session_mut();
+    let mut twin = s.sources[0].clone();
+    let audio = s.pool.get(twin.id).cloned().unwrap();
+    twin.id = soundcraft_model::SourceId(9_000);
+    s.pool.insert(twin.id, audio);
+    s.sources.push(twin);
+    std::fs::write(&wav, b"gone").unwrap();
+    (wav, threshold)
+}
+
+/// Every way to write a session keeps going without a long import whose original is gone, says so
+/// once, and links to it.
+#[test]
+fn a_copy_and_an_export_say_when_an_imports_original_is_gone() {
+    let dir = fresh_dir("import-stream-lost");
+    let mut e = Engine::default();
+    let (_, _threshold) = lost_import(&mut e, &dir);
+    let tracks: Vec<u64> = e.session().tracks.iter().map(|t| t.id.0).collect();
+    for (command, name) in [("session.save_copy", "Copy"), ("file.export_selected_tracks_as_session", "Export"), ("session.save", "Song")] {
+        let path = dir.join(name).join("Song.scraft").to_string_lossy().into_owned();
+        let saved = e.execute(command, &json!({"path": path, "tracks": tracks})).unwrap();
+        let why = saved["warning"].as_str().unwrap_or_default();
+        assert_eq!(why.matches("long.wav").count(), 1, "{command}: {saved}");
+        assert_eq!(files_in(&dir.join(name).join("Audio Files")), 1, "{command}: the short take is copied");
+        let mut back = Engine::default();
+        assert_eq!(crate::io::open_session(&mut back, &path).unwrap().len(), 2, "{command}: both sources of the lost file");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder that can't be made is no reason to lose the rest either, when there is nothing to put in it.
+#[test]
+fn a_lost_import_alone_needs_no_audio_folder() {
+    let dir = fresh_dir("import-stream-no-folder");
+    let (wav, _, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    std::fs::create_dir_all(dir.join("Song")).unwrap();
+    std::fs::write(dir.join("Song").join("Audio Files"), b"in the way").unwrap();
+    let path = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    assert!(e.execute("session.save", &json!({"path": path})).is_err(), "the original is fine: the folder is what is wrong");
+    std::fs::write(&wav, b"gone").unwrap();
+    let saved = e.execute("session.save", &json!({"path": path})).unwrap();
+    assert!(saved["warning"].as_str().is_some_and(|w| w.contains("long.wav")), "{saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What was saved plays the copies made, also when another import was left out: nothing keeps the
+/// other originals, on drives that may be ejected, open.
+#[test]
+fn a_save_that_leaves_one_import_out_lets_go_of_the_other_originals() {
+    let dir = fresh_dir("import-stream-release");
+    let mut e = Engine::default();
+    let (wav, _threshold) = lost_import(&mut e, &dir);
+    let other = dir.join("other.wav");
+    let tone = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 20_000]] };
+    std::fs::write(&other, craft_audio::encode(&tone, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+    e.execute("file.import_audio", &json!({"path": other.to_string_lossy()})).unwrap();
+    let path = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    assert!(e.execute("session.save", &json!({"path": path})).unwrap()["warning"].is_string());
+    for s in [&e.saved, &e.session_arc()] {
+        let plays = |name: &str| {
+            let src = s.sources.iter().find(|src| src.name.starts_with(name)).unwrap();
+            soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).unwrap().path().to_owned()
+        };
+        assert!(plays("other").starts_with(dir.join("Song").join("Audio Files")));
+        assert_eq!(plays("long"), std::path::Path::new(&wav));
+    }
+    assert!(e.is_dirty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An autosave's file that was written again since holds other audio, however alike: it never
+/// stands in for an original that is gone.
+#[test]
+fn a_file_written_over_the_autosaves_copy_does_not_stand_in() {
+    let dir = fresh_dir("import-stream-rewritten");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let autosaver = crate::autosave::Autosaver::new(dir.join("Autosave"));
+    autosaver.write(e.session_arc(), None, None);
+    autosaver.flush().unwrap();
+    let session = std::fs::read_dir(dir.join("Autosave")).unwrap().find_map(|f| Some(f.ok()?.path()).filter(|p| p.is_dir())).unwrap();
+    let copy = std::fs::read_dir(session.join("Audio Files")).unwrap().next().unwrap().unwrap().path();
+    let other = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; buf.channels[0].len()]; 2] };
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    std::fs::write(&copy, craft_audio::encode(&other, &opts).unwrap()).unwrap();
+    std::fs::File::options().write(true).open(&copy).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1)).unwrap();
+    std::fs::write(&wav, b"gone").unwrap();
+    let path = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    let saved = e.execute("session.save", &json!({"path": path})).unwrap();
+    assert!(saved["warning"].as_str().is_some_and(|w| w.contains("long.wav")), "{saved}");
+    drop(autosaver);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancel stops an import that would play its original, which is read twice first.
+#[test]
+fn a_cancelled_import_of_a_long_file_stops() {
+    let dir = fresh_dir("import-stream-cancel");
+    let (wav, _, _threshold) = long_wav(&dir);
+    let large = crate::io::LargeImport::for_session(&Engine::default(), Some(&dir.join("unsaved"))).unwrap();
+    assert!(crate::io::decode_import_into(&wav, 48_000, Some(&large)).is_ok());
+    large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let read_whole = crate::io::WHOLE_READS.get();
+    let err = crate::io::decode_import_into(&wav, 48_000, Some(&large)).unwrap_err().to_string();
+    assert!(err.contains("cancelled"), "{err}");
+    assert_eq!(crate::io::WHOLE_READS.get(), read_whole, "nor is it read another way");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A saved copy that may be written but not read back leaves the original playing, and says so.
+#[test]
+fn a_saved_copy_that_cannot_be_opened_is_reported() {
+    let dir = fresh_dir("import-stream-write-only");
+    let (wav, _, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let (reads, writes) = (dir.join("Read"), dir.join("Write"));
+    std::fs::create_dir_all(&reads).unwrap();
+    std::fs::create_dir_all(&writes).unwrap();
+    let roots = crate::file_access::AutomationRoots::new(&[&reads], &[&writes]).unwrap();
+    let path = writes.join("Song.scraft").to_string_lossy().into_owned();
+    let saved = crate::file_access::confine(roots.as_ref(), || e.execute("session.save", &json!({"path": path}))).unwrap();
+    assert!(saved["warning"].as_str().is_some_and(|w| w.contains("still plays from")), "{saved}");
+    assert_eq!(only_stream(&e).path(), std::path::Path::new(&wav));
     let _ = std::fs::remove_dir_all(&dir);
 }

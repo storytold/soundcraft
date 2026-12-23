@@ -38,8 +38,8 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "session.save_copy", "Save Session Copy In...", ["File"], None, "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.save_copy", "`path` required"))?.to_string();
             refuse_replacing(e, "session.save_copy", &crate::io::session_file(&path), p)?;
-            let written = crate::io::save_session_copy(e, &path)?;
-            Ok(json!({"path": path, "audio_files_written": written}))
+            let (written, left_out) = crate::io::save_session_copy(e, &path)?;
+            Ok(with_warning(json!({"path": path, "audio_files_written": written}), &left_out))
         }),
         cmd!(noundo "session.save_template", "Save As Template...", ["File"], None, "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.save_template", "`path` required"))?.to_string();
@@ -164,8 +164,9 @@ pub fn specs() -> Vec<CommandSpec> {
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
             let mut tmp = crate::Engine::new(s);
+            let before = tmp.messages_total();
             crate::io::save_session(&mut tmp, &path)?;
-            Ok(json!({"path": path}))
+            Ok(with_warning(json!({"path": path}), tmp.messages_since(before)))
         }),
         cmd!(noundo "file.export_sibelius", "MusicXML...", ["File", "Export"], None, "{path, tracks?} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {
             write_score(e, p, "file.export_sibelius", false)
@@ -373,12 +374,15 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
 fn save(e: &mut Engine, path: &str) -> Result<Value> {
     let before = e.messages_total();
     let written = crate::io::save_session(e, path)?;
-    let mut r = json!({"path": path, "audio_files_written": written});
-    let warnings = e.messages_since(before).join("\n");
-    if !warnings.is_empty() {
-        r["warning"] = json!(warnings);
+    Ok(with_warning(json!({"path": path, "audio_files_written": written}), e.messages_since(before)))
+}
+
+/// `result` of a save, with what it could not do as its `warning`.
+fn with_warning(mut result: Value, why: &[String]) -> Value {
+    if !why.is_empty() {
+        result["warning"] = json!(why.join("\n"));
     }
-    Ok(r)
+    result
 }
 
 /// The audio of `path`, read for `to`.

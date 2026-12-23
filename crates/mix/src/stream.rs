@@ -795,23 +795,12 @@ pub fn open_streamed_until(path: &Path, rate: u32, min_samples: u64, stop: &dyn 
     }
     let file = Arc::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, stop)
+    open_streamed_audio(path, rate, min_samples, file, ext, dec, stop)
 }
 
 /// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
+/// Gives up when `stop` says to, as [`open_streamed_until`] does.
 pub fn open_streamed_audio(
-    path: &Path,
-    rate: u32,
-    min_samples: u64,
-    file: Arc<dyn craft_audio::ByteSource + Send + Sync>,
-    ext: Option<String>,
-    dec: Decoder<'static>,
-) -> Result<Option<Arc<SourceAudio>>, String> {
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, &|| false)
-}
-
-/// [`open_streamed_audio`], giving up as [`open_streamed_until`] does.
-fn open_streamed_audio_until(
     path: &Path,
     rate: u32,
     min_samples: u64,
