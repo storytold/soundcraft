@@ -300,6 +300,11 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 continue;
             }
             let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, lit, implied);
+            let resp = if matches!(key, HeaderKey::Rec | HeaderKey::Input) {
+                resp.on_hover_text(crate::solo_mute::record_input_hint(track.kind == TrackKind::Video))
+            } else {
+                resp
+            };
             if key == HeaderKey::Solo && m.solo_safe {
                 crate::solo_mute::mark_solo_safe(ui, &resp, lit);
             }
@@ -695,8 +700,7 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
     } else {
         ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(11.0), ink);
     }
-    let resp = resp.on_hover_text(label);
-    if matches!(key, HeaderKey::Rec | HeaderKey::Input) { resp.on_hover_text(crate::solo_mute::record_input_hint()) } else { resp }
+    resp.on_hover_text(label)
 }
 
 /// The header's level meter: one black-rimmed bar per channel (a mono meter fills the width with
