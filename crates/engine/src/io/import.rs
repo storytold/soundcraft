@@ -655,8 +655,7 @@ fn new_wav(dir: &Path, stem: &str) -> Result<(PathBuf, super::OpenFile)> {
     Err(EngineError::Io(format!("{}: too many files named {stem}", dir.display())))
 }
 
-/// What a cancelled conversion fails with.
-#[cfg(not(target_arch = "wasm32"))]
+/// What a cancelled import fails with.
 const CANCELLED: &str = "import cancelled";
 
 /// A WAV file being written a block at a time at the session rate, in [`LargeImport::dir`].
