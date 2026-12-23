@@ -787,6 +787,11 @@ pub fn scan_progress() -> Option<(usize, usize)> {
     (r.scanning || r.background).then(crate::isolated::progress)
 }
 
+/// Whether a scan has stored its list. Copies nothing and never starts a scan.
+pub fn is_scanned() -> bool {
+    lock().scanned.is_some()
+}
+
 /// Clears the background-scan flag when the background scan ends, also if it unwinds.
 struct BackgroundDone;
 
@@ -1054,6 +1059,7 @@ mod tests {
             r.scanned.is_some()
         };
         assert!(scan_progress().is_none(), "an idle registry has no progress");
+        assert_eq!(is_scanned(), had_list, "asking whether a list is stored does not scan");
         {
             let mut r = lock();
             assert!(!r.scanning && !r.background);
