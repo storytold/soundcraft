@@ -46,8 +46,15 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     if !bool_or(p, "with_clips", false)
         && let Some((f, n)) = files.iter().map(|f| (f, s.clips_using(f.id).filter(|c| !clips.contains(&c.id)).count())).find(|(_, n)| *n > 0)
     {
-        let plural = if n == 1 { "" } else { "s" };
-        return Err(bad(CLEAR, format!("`{}` is used by {n} clip{plural} on the timeline; pass `with_clips: true` to remove them too", f.name)));
+        // Two whole sentences: translations match the full message, so they can't take an English plural "s".
+        return Err(bad(
+            CLEAR,
+            if n == 1 {
+                format!("`{}` is used by 1 clip on the timeline; pass `with_clips: true` to remove it too", f.name)
+            } else {
+                format!("`{}` is used by {n} clips on the timeline; pass `with_clips: true` to remove them too", f.name)
+            },
+        ));
     }
     let gone: BTreeSet<ClipId> = clips.iter().copied().chain(sources.iter().flat_map(|f| s.clips_using(*f).map(|c| c.id))).collect();
     let s = e.session_mut();
@@ -98,7 +105,9 @@ mod tests {
         let (f, clips) = kick(&e);
         assert_eq!(clips.len(), 6);
         let err = e.execute("clip.clear", &json!({"sources": [f]})).unwrap_err();
-        assert!(err.to_string().contains("used by 6 clips"), "{err}");
+        assert!(err.to_string().contains("used by 6 clips on the timeline"), "{err}");
+        let err = e.execute("clip.clear", &json!({"clips": clips[1..], "sources": [f]})).unwrap_err();
+        assert!(err.to_string().contains("used by 1 clip on the timeline"), "{err}");
         let r = e.execute("clip.clear", &json!({"sources": [f], "with_clips": true})).unwrap();
         assert_eq!(r, json!({"clips": 6, "sources": 1}));
         let s = e.session();
