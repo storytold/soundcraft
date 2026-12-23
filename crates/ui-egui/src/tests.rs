@@ -2766,6 +2766,50 @@ fn stop_after_a_send_was_moved_onto_a_ridden_one_writes_nothing_for_the_replaced
     assert!(lane.is_none_or(|l| l.points.is_empty()), "the ride of the send it replaced is not written over what the moved send brought");
 }
 
+/// Another send taking the slot of a ridden one, by a drag onto it or by a removal and a new send, does not end the
+/// ride for good: Undo brings the ridden send back, and the pass goes on with it, so Stop steps its ride back.
+#[test]
+fn stop_after_undoing_another_send_taking_the_slot_of_a_ridden_one_steps_its_ride_back() {
+    use soundcraft_model::AutoParam;
+    for drag in [true, false] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+        let sec = i64::from(app.engine.session().sample_rate.hz());
+        let bus = app.engine.session().busses[0].name.clone();
+        app.run("mix.send", json!({"track": "Lead", "slot": 1, "bus": bus, "level_db": -6.0})).unwrap();
+        let start = app.engine.session().track(lead).unwrap().mixer.sends[0].as_ref().unwrap().level_db;
+        app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "latch"})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        app.pointer_down = true;
+        app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 0 });
+        app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 0, "db": -33.0}), &format!("send:{}:0", lead.0)).unwrap();
+        play_frames(&mut app, 4);
+        let_go(&mut app);
+        let steps = if drag {
+            app.run("mix.send_transfer", json!({"track": "Lead", "slot": 1, "to_slot": 0})).unwrap();
+            1
+        } else {
+            app.run("mix.send_remove", json!({"track": "Lead", "slot": 0})).unwrap();
+            app.run("mix.send", json!({"track": "Lead", "slot": 0, "bus": bus})).unwrap();
+            2
+        };
+        play_frames(&mut app, 2);
+        for _ in 0..steps {
+            assert!(app.engine.undo());
+        }
+        assert_eq!(app.engine.session().track(lead).unwrap().mixer.sends[0].as_ref().map(|s| s.level_db), Some(-33.0), "the send is back");
+        play_frames(&mut app, 2);
+        let stop = stop_pass(&mut app);
+        let after = app.engine.session().track(lead).unwrap().lane(&AutoParam::SendLevel(0)).map(|l| l.value_at(stop + sec / 10, 0.0));
+        assert!(
+            after.is_some_and(|v| (v - start).abs() < 0.5),
+            "drag: {drag}: the level it had plays again after the stop point ({after:?}, was {start})"
+        );
+    }
+}
+
 /// Undo of a removal brings the send back, and the pass goes on with it: Stop steps its ride back to the curve it had.
 #[test]
 fn stop_after_undoing_the_removal_of_a_ridden_send_steps_its_ride_back() {

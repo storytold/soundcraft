@@ -466,30 +466,67 @@ impl SoundApp {
     /// A send that took the slot of one the pass knew (the engine's [`soundcraft_engine::Engine::send_generation`] of the
     /// slot changed: the send was removed, replaced by a move or copy onto it, or went with a deleted bus) is another
     /// send: what the pass holds for the old one (the lane it wrote, its Touch glide back, its starting level, its
-    /// Latch touch) is dropped, and the new one starts as one nobody has touched, not on the old one's curve or
-    /// level. The slot being empty does not drop it: nothing is written for an empty slot, and Undo can bring the
-    /// send back, which the pass then goes on with.
+    /// Latch touch) is set aside, and the new one starts as one nobody has touched, not on the old one's curve or
+    /// level. What is set aside comes back when the slot's generation does: Undo or Redo brings that send back, and the
+    /// pass goes on with it, whatever took the slot in between. The slot being empty changes nothing: nothing is
+    /// written for an empty slot.
     fn forget_replaced_sends(&mut self) {
-        let mut replaced: Vec<(TrackId, usize)> = Vec::new();
+        let mut changed: Vec<(TrackId, usize, u64, u64)> = Vec::new();
         for t in &self.engine.session().tracks {
             for (slot, send) in t.mixer.sends.iter().enumerate() {
                 if send.is_none() {
                     continue;
                 }
                 let now = self.engine.send_generation(t.id, slot);
-                if self.write_pass.send_gens.insert((t.id, slot), now).is_some_and(|seen| seen != now) {
-                    replaced.push((t.id, slot));
+                if let Some(seen) = self.write_pass.send_gens.insert((t.id, slot), now).filter(|seen| *seen != now) {
+                    changed.push((t.id, slot, seen, now));
                 }
             }
         }
+        for (t, slot, seen, now) in changed {
+            let held = self.take_send_pass(t, slot);
+            if !held.is_empty() {
+                self.write_pass.parked.insert((t, slot, seen), held);
+            }
+            if let Some(back) = self.write_pass.parked.remove(&(t, slot, now)) {
+                self.put_send_pass(t, slot, back);
+            }
+        }
+    }
+
+    /// Takes what the pass holds for the send in a slot out of it.
+    fn take_send_pass(&mut self, t: TrackId, slot: usize) -> crate::SendPass {
+        let key = (t, send_lane(slot));
         let pass = &mut self.write_pass;
-        for (t, slot) in replaced {
-            let key = (t, send_lane(slot));
-            pass.writing.remove(&key);
-            pass.levels.remove(&key);
-            pass.began.remove(&key);
-            pass.returning.retain(|r| r.0 != key);
-            self.touched_sends.remove(&(t, slot));
+        let mut held = crate::SendPass {
+            writing: pass.writing.remove(&key),
+            level: pass.levels.remove(&key),
+            began: pass.began.remove(&key),
+            returning: Vec::new(),
+            touched: self.touched_sends.remove(&(t, slot)),
+        };
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut pass.returning).into_iter().partition(|r| r.0 == key);
+        pass.returning = rest;
+        held.returning = mine.into_iter().map(|(_, lane, back)| (lane, back)).collect();
+        held
+    }
+
+    /// Gives what [`Self::take_send_pass`] took back to the pass.
+    fn put_send_pass(&mut self, t: TrackId, slot: usize, held: crate::SendPass) {
+        let key = (t, send_lane(slot));
+        let pass = &mut self.write_pass;
+        if let Some(lane) = held.writing {
+            pass.writing.insert(key.clone(), lane);
+        }
+        if let Some(level) = held.level {
+            pass.levels.insert(key.clone(), level);
+        }
+        if let Some(at) = held.began {
+            pass.began.insert(key.clone(), at);
+        }
+        pass.returning.extend(held.returning.into_iter().map(|(lane, back)| (key.clone(), lane, back)));
+        if held.touched {
+            self.touched_sends.insert((t, slot));
         }
     }
 
