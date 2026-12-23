@@ -59,7 +59,7 @@ pub(crate) fn run_plugin(
 ) -> Ran {
     let end = pos.saturating_add(i64::try_from(frames).unwrap_or(i64::MAX));
     // While stopped the position stands still, and so do the lanes.
-    let stepped = playing && !super::is_third_party(&ins.plugin) && moves(slot.driving(t), pos, end);
+    let stepped = playing && frames > 0 && !super::is_third_party(&ins.plugin) && moves(slot.driving(t), pos, end);
     let (Some(steps), true) = (steps.get_mut(..buf.len()), stepped) else {
         slot.plugin.process(buf, frames);
         return Ran { latency: slot.plugin.latency(), gain_reduction_db: slot.plugin.gain_reduction_db() };
