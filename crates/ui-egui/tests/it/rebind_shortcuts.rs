@@ -381,6 +381,70 @@ fn an_older_clipboard_chord_can_be_given_away_on_windows() {
     assert!(!app.engine.can_undo(), "and pastes nothing");
 }
 
+/// One press of the platform's own, as it reports it, straight to the shortcuts.
+fn host_press(ctx: &egui::Context, app: &mut SoundApp, key: Key, physical: Key, modifiers: Modifiers) {
+    let keys = [true, false].map(|pressed| egui::Event::Key { key, physical_key: Some(physical), pressed, repeat: false, modifiers });
+    let events = [egui::Event::ModifiersChanged(modifiers)].into_iter().chain(keys).collect();
+    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| soundcraft_ui_egui::shortcuts::handle(app, ui.ctx())).textures_delta.clear();
+}
+
+/// Some commands run by a second key too, or by their own as the platform spells it. A command without its shortcut has
+/// lost those as well.
+#[test]
+fn a_cleared_command_does_not_run_by_its_second_keys_either() {
+    use egui::os::OperatingSystem::{Mac, Nix, Windows};
+    let pc = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let mac = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+    for (os, id, key, physical, mods) in [
+        (Mac, "edit.extend_selection_down", Key::Colon, Key::Semicolon, ctrl_shift),
+        (Mac, "transport.record", Key::F12, Key::F12, Modifiers::NONE),
+        (Windows, "transport.record", Key::F12, Key::F12, Modifiers::NONE),
+        (Mac, "transport.record", Key::Space, Key::Space, mac | Modifiers::SHIFT),
+        (Mac, "transport.go_to_end", Key::Enter, Key::Enter, Modifiers::ALT),
+        (Nix, "transport.go_to_end", Key::Enter, Key::Enter, pc),
+        (Mac, "window.search", Key::S, Key::S, mac | ctrl_shift),
+        (Windows, "edit.cut", Key::Delete, Key::Delete, Modifiers::SHIFT),
+        (Windows, "edit.copy", Key::Insert, Key::Insert, pc),
+        (Windows, "edit.paste", Key::Insert, Key::Insert, Modifiers::SHIFT),
+    ] {
+        let ctx = egui::Context::default();
+        ctx.set_os(os);
+        let ran = |cleared: bool| {
+            let mut app = demo();
+            app.run("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": 96_000})).unwrap();
+            if id == "edit.paste" {
+                app.run("edit.copy", json!({})).unwrap();
+            }
+            if cleared {
+                app.run("ui.shortcut", json!({"command": id, "shortcut": null})).unwrap();
+            }
+            let seen = |app: &SoundApp| {
+                let e = &app.engine;
+                let requests = e.transport_requests.len();
+                (requests, format!("{:?}", e.session().edit), e.can_undo(), e.clipboard.length, app.ui.show_search)
+            };
+            let before = seen(&app);
+            host_press(&ctx, &mut app, key, physical, mods);
+            seen(&app) != before
+        };
+        assert!(ran(false), "{os:?}: {key:?} runs {id} by default");
+        assert!(!ran(true), "{os:?}: {key:?} runs nothing once {id} is cleared");
+    }
+}
+
+/// Delete is more than Clear's second key: over the piano roll it deletes the notes. It stays when Clear gets other keys.
+#[test]
+fn delete_still_clears_when_clear_has_other_keys() {
+    let mut app = demo();
+    app.run("ui.shortcut", json!({"command": "edit.clear", "shortcut": "Cmd+Alt+K"})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": 96_000})).unwrap();
+    assert!(!app.engine.can_undo());
+    let mut h = harness(app);
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    assert!(h.state().engine.can_undo(), "Delete cleared the selection");
+}
+
 /// A command that needs a choice (which tool, which rating) cannot run from one shortcut, so its keys stay.
 #[test]
 fn a_command_that_needs_a_choice_is_refused_and_keeps_its_keys() {

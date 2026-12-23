@@ -2,6 +2,7 @@
 //! context-sensitive keys (Space, Enter, F-keys, nudge, Tab) are handled here.
 
 use crate::dialogs::Dialog;
+use crate::keymap::keeps_default;
 use crate::{MainWindow, SoundApp};
 use egui::{Key, Modifiers};
 use serde_json::json;
@@ -298,16 +299,18 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// The Edit command Windows' older clipboard chords run: Shift+Delete, Ctrl+Insert and Shift+Insert
 /// do what Ctrl+X, Ctrl+C and Ctrl+V do. The window layer no longer turns them into clipboard events,
-/// so without this Shift+Delete would reach the Delete handlers as a plain delete.
+/// so without this Shift+Delete would reach the Delete handlers as a plain delete. None for a command
+/// that was given other keys, or none.
 fn legacy_clipboard_command(key: Key, mods: Modifiers, windows: bool) -> Option<&'static str> {
     if !matches!(key, Key::Delete | Key::Insert) {
         return None;
     }
-    clipboard_chord(key, mods, windows).map(|clip| match clip {
+    let command = clipboard_chord(key, mods, windows).map(|clip| match clip {
         Clip::Cut => "edit.cut",
         Clip::Copy => "edit.copy",
         Clip::Paste => "edit.paste",
-    })
+    });
+    command.filter(|id| keeps_default(id))
 }
 
 /// The keys a focused control in a floating window keeps from the shortcuts: the plain arrows
@@ -380,7 +383,7 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
 fn ui_command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
     crate::menus::UI_COMMANDS
         .iter()
-        .filter(|c| crate::keymap::keeps_default(c.0))
+        .filter(|c| keeps_default(c.0))
         .find(|c| c.3.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
         .map(|c| c.0)
 }
@@ -423,24 +426,25 @@ fn rebound(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
 }
 
 /// The transport command [`fixed`] runs for a Space chord: Space plays or stops, Shift+Space plays at half speed and
-/// Cmd+Space records. Alt+Space without Cmd runs none of them.
-fn space_command(m: Modifiers) -> Option<&'static str> {
-    if m.command {
-        Some("transport.record")
+/// Cmd+Space records, while the command has those keys. Alt+Space without Cmd runs none of them.
+fn space_command(m: Modifiers, mac: bool) -> Option<&'static str> {
+    let (keys, id) = if m.command {
+        (Modifiers::COMMAND, "transport.record")
     } else if m.alt {
-        None
+        return None;
     } else if m.shift {
-        Some("transport.half_speed")
+        (Modifiers::SHIFT, "transport.half_speed")
     } else {
-        Some("transport.toggle")
-    }
+        (Modifiers::NONE, "transport.toggle")
+    };
+    (!released(Key::Space, keys, mac)).then_some(id)
 }
 
 /// Whether a press of Space with these modifiers runs a command: the same match [`handle`] dispatches it by
 /// ([`fixed`], then the registry and UI shortcuts).
 fn space_runs_a_command(mods: Modifiers, mac: bool) -> bool {
     rebound_for(Key::Space, mods, mac).is_some()
-        || (!released(Key::Space, mods, mac) && space_command(mods).is_some())
+        || space_command(mods, mac).is_some()
         || command_for(Key::Space, mods, mac).is_some()
         || ui_command_for(Key::Space, mods, mac).is_some()
 }
@@ -490,30 +494,33 @@ fn repeating_command(app: &SoundApp, key: Key, mods: Modifiers, mac: bool) -> Op
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
     soundcraft_engine::command_specs()
         .iter()
-        .filter(|c| crate::keymap::keeps_default(c.id))
+        .filter(|c| keeps_default(c.id))
         .find(|c| c.shortcut.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
         .map(|c| c.id)
 }
 
-/// Keys with context-dependent meaning. Returns true when handled.
+/// Keys with context-dependent meaning. Returns true when handled. A key that only runs a command which also has a
+/// shortcut (F12 records, as Cmd+Space does) goes with that shortcut: a command given other keys, or none, no longer
+/// runs by it. Delete and Backspace, T and R, and the single keys of Commands Keyboard Focus do more than the command
+/// they can end in, and stay.
 fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
     if key == Key::Space
-        && let Some(id) = space_command(m)
+        && let Some(id) = space_command(m, mac)
     {
         let _ = app.run(id, json!({}));
         return true;
     }
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
-        Key::S if search_chord(m, mac) => {
+        Key::S if search_chord(m, mac) && keeps_default("window.search") => {
             let _ = app.run("window.search", json!({}));
             true
         }
-        Key::Equals if m.command && !(mac && m.ctrl) => {
+        Key::Equals if m.command && !(mac && m.ctrl) && !released(key, Modifiers::COMMAND, mac) => {
             let _ = app.run("window.toggle_mix_edit", json!({}));
             true
         }
-        Key::Enter if go_to_end_chord(m, mac) => {
+        Key::Enter if go_to_end_chord(m, mac) && keeps_default("transport.go_to_end") => {
             let _ = app.run("transport.go_to_end", json!({}));
             true
         }
@@ -542,7 +549,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run(if m.alt { "view.nudge" } else { "view.grid" }, json!({"step": step}));
             true
         }
-        Key::F12 if plain => {
+        Key::F12 if plain && keeps_default("transport.record") => {
             let _ = app.run("transport.record", json!({}));
             true
         }
@@ -611,7 +618,7 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         Key::ArrowUp | Key::ArrowDown if m.ctrl && (m.alt || !m.shift) => {
             let id = if key == Key::ArrowUp { "track.height_up" } else { "track.height_down" };
             // Off macOS these keys are not the registry's chord, so `released` does not know them.
-            if !crate::keymap::keeps_default(id) {
+            if !keeps_default(id) {
                 return false;
             }
             let s = app.engine.session();
@@ -619,15 +626,15 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run(id, if tracks.is_empty() { json!({}) } else { json!({"tracks": tracks}) });
             true
         }
-        // Extend Edit Down is Control+Shift+;, which macOS sends as Control+:.
-        Key::Semicolon | Key::Colon if mac && m.ctrl && m.shift && !m.alt && !m.command => {
+        // Extend Edit Down is Control+Shift+;, which macOS sends as Control+: (so `released` does not know it).
+        Key::Semicolon | Key::Colon if mac && m.ctrl && m.shift && !m.alt && !m.command && keeps_default("edit.extend_selection_down") => {
             let _ = app.run("edit.extend_selection_down", json!({}));
             true
         }
         // Ctrl+Shift+Up/Down nudge clip gain off macOS too (the registry's Ctrl is the Mac Control key).
         Key::ArrowUp | Key::ArrowDown if !mac && m.ctrl && m.shift && !m.alt => {
             let id = if key == Key::ArrowUp { "clip.gain_nudge_up" } else { "clip.gain_nudge_down" };
-            if !crate::keymap::keeps_default(id) {
+            if !keeps_default(id) {
                 return false;
             }
             let _ = app.run(id, json!({}));

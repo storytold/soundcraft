@@ -5,7 +5,8 @@
 //! A changed chord wins over everything else on that key: over another command's default (which
 //! then shows no shortcut) and over the keys [`crate::shortcuts`] gives a meaning of its own.
 //! The keys a changed command had by default are let go: they run only a command that still has
-//! them, not what `shortcuts` does with them by itself (it answers Cmd+= itself, for one).
+//! them, not what `shortcuts` does with them by itself (it answers Cmd+= itself, for one). So are
+//! the second keys `shortcuts` gives some commands, such as F12 for Record.
 //!
 //! The changes live in the saved UI state ([`crate::UiState::shortcuts`]), so `ui.set` and
 //! `ui.inspect` reach them. Drawing code that has only a command id asks [`shortcut_of`], which
