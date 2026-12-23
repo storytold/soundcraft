@@ -335,7 +335,8 @@ fn keep_used_media(s: &mut Session) {
     let played = s.all_clips().filter_map(|c| c.source()).chain(s.tracks.iter().flat_map(crate::plugin_sources));
     let audio: BTreeSet<_> = played.chain(unwarped).collect();
     for src in s.sources.iter().filter(|src| !audio.contains(&src.id)) {
-        s.pool.remove(src.id);
+        // Not `remove`: that hands the audio back, and reads a recording played from disk whole for it.
+        s.pool.discard(src.id);
     }
     s.sources.retain(|src| audio.contains(&src.id));
     s.videos.retain(|v| movies.contains(&v.id));
