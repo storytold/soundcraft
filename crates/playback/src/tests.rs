@@ -704,6 +704,98 @@ fn plugin_states_are_read_without_the_audio_thread() {
     assert_eq!(side.capture_states(), want[1..]);
 }
 
+/// Answers parameter text. `window` is false for a parameter-only handle.
+struct Answer {
+    window: bool,
+    text: &'static str,
+    from_text: Option<f32>,
+    value: Option<f32>,
+}
+
+impl PluginEditor for Answer {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn has_window(&self) -> bool {
+        self.window
+    }
+    fn value_text(&mut self, _id: &str, _value: f32) -> Option<String> {
+        Some(self.text.to_string())
+    }
+    fn value_from_text(&mut self, _id: &str, _text: &str) -> Option<f32> {
+        self.from_text
+    }
+    fn param(&self, _id: &str) -> Option<f32> {
+        self.value
+    }
+}
+
+#[test]
+fn live_plugins_follow_a_created_editor_and_a_window_is_optional() {
+    let player = Player::new(Arc::new(Session::default()));
+    let track = TrackId(7);
+    {
+        let mut side = player.side();
+        side.shadow.insert((track, 0), ("clap:live".into(), 2, true));
+        side.editors.insert((track, 0), Box::new(Answer { window: true, text: "LIVE", from_text: Some(0.5), value: Some(0.42) }));
+        side.shadow.insert((track, 1), ("clap:does.not.exist".into(), 2, false));
+        side.shadow.insert((track, 2), ("clap:no-editor".into(), 2, true));
+        side.shadow.insert((track, 3), ("au:param-only".into(), 2, true));
+        side.editors.insert((track, 3), Box::new(Answer { window: false, text: "AU", from_text: Some(1.0), value: Some(2.0) }));
+    }
+    assert!(player.has_editor(track, 0));
+    assert!(!player.has_editor(track, 1));
+    assert!(!player.has_editor(track, 2));
+    assert!(!player.has_editor(track, 3), "a parameter-only handle is not an editor window");
+
+    let mut live = player.live_plugins();
+    let at = |slot, plugin| LiveSlot { track, slot, plugin };
+    assert_eq!(live.plugin_id(track, 0).as_deref(), Some("clap:live"));
+    assert_eq!(live.value(at(0, "clap:live"), "gain"), Some(0.42));
+    assert_eq!(live.value_text(at(0, "clap:live"), "gain", 0.42).as_deref(), Some("LIVE"));
+    assert_eq!(live.value_from_text(at(0, "clap:live"), "gain", "x"), Some(0.5));
+    assert_eq!(live.plugin_id(track, 1), None, "a failed create is not a live source");
+    assert_eq!(live.value(at(1, "clap:does.not.exist"), "gain"), None);
+    assert_eq!(live.plugin_id(track, 2), None, "no editor handle, so text cannot be read");
+    assert_eq!(live.plugin_id(track, 3).as_deref(), Some("au:param-only"));
+    assert_eq!(live.value(at(3, "au:param-only"), "p"), Some(2.0));
+    assert_eq!(live.value_from_text(at(3, "au:param-only"), "p", "1"), Some(1.0));
+}
+
+#[test]
+fn a_live_answer_is_for_the_plugin_the_caller_expects_even_after_the_slot_changes() {
+    let player = Player::new(Arc::new(Session::default()));
+    let track = TrackId(7);
+    let at = LiveSlot { track, slot: 0, plugin: "clap:before" };
+    {
+        let mut side = player.side();
+        side.shadow.insert((track, 0), ("clap:before".into(), 2, true));
+        side.editors.insert((track, 0), Box::new(Answer { window: false, text: "BEFORE", from_text: Some(0.5), value: Some(0.25) }));
+    }
+    let mut live = player.live_plugins();
+    assert_eq!(live.plugin_id(track, 0).as_deref(), Some("clap:before"));
+    assert_eq!(live.value_text(at, "gain", 0.5).as_deref(), Some("BEFORE"));
+
+    // The slot is replaced between the caller's id check and its next call.
+    {
+        let mut side = player.side();
+        side.shadow.insert((track, 0), ("clap:after".into(), 2, true));
+        side.editors.insert((track, 0), Box::new(Answer { window: false, text: "AFTER", from_text: Some(0.9), value: Some(0.75) }));
+    }
+    assert_eq!(live.value_text(at, "gain", 0.5), None, "the new plugin does not answer for the old one");
+    assert_eq!(live.value_from_text(at, "gain", "x"), None);
+    assert_eq!(live.value(at, "gain"), None);
+    let after = LiveSlot { plugin: "clap:after", ..at };
+    assert_eq!(live.value_text(after, "gain", 0.5).as_deref(), Some("AFTER"));
+}
+
 struct Window;
 
 impl PluginEditor for Window {
@@ -773,6 +865,104 @@ fn an_instance_is_held_only_for_the_plugin_channels_and_generation_it_was_made_f
 }
 
 #[test]
+fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another_thread() {
+    // What cpal does with the callback when the stream goes, or (ALSA) when the device does.
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+    });
+    let session = Arc::new(Session::new("t", soundcraft_time::SampleRate::new(48_000).unwrap()));
+    let st = AudioState::new(channel().1, shared, session, 48_000.0, channel().0);
+    let (back, returned) = channel();
+    let callback = ReturnedOnDrop::new(st, back);
+    // Released a moment after the stream is dropped, like CoreAudio's device monitors can.
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(callback);
+    });
+    assert!(drop_returned(&returned, std::time::Duration::from_secs(5)), "waited for and dropped here");
+    late.join().unwrap();
+    // Nothing more to wait for once the stream (the only sender) is gone.
+    assert!(drop_returned(&returned, std::time::Duration::from_secs(5)));
+}
+
+#[test]
+fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editors_still_go() {
+    let shared = || {
+        Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: Default::default(),
+        })
+    };
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut p = Player::silent_clock(shared(), tx, rx, 48_000, Arc::new(Mutex::new(Side::new(48_000.0, grx))), gtx);
+    let session = Arc::new(Session::new("t", soundcraft_time::SampleRate::new(48_000).unwrap()));
+    let (sent, out) = channel();
+    p.tx = sent;
+    let (back, returned) = channel();
+    p.returned = returned;
+    p.update_session(Arc::clone(&session), &StateGenerations::new());
+    assert!(matches!(out.try_recv(), Ok(Cmd::Session(..))), "sent while the output lives");
+    // The device went away: cpal released the callback, which handed its state back.
+    drop(ReturnedOnDrop::new(AudioState::new(channel().1, shared(), Arc::clone(&session), 48_000.0, channel().0), back));
+    // A plugin the session no longer has, with its editor: removed while the output was gone.
+    let removed = (TrackId(9), 0);
+    let closed = Arc::new(Mutex::new(None));
+    p.side().shadow.insert(removed, ("clap:gone".into(), 2, true));
+    p.side().editors.insert(removed, Box::new(Watched(Arc::clone(&closed))));
+    assert!(p.has_editor(removed.0, removed.1));
+    p.update_session(Arc::clone(&session), &StateGenerations::new());
+    assert!(out.try_recv().is_err(), "nothing renders it any more");
+    assert!(!p.has_editor(removed.0, removed.1), "the removed plugin's editor handle goes");
+    assert!(closed.lock().unwrap().is_some(), "and its window is closed");
+    drop(p);
+}
+
+/// An open editor that records the thread that closed it.
+struct Watched(Arc<Mutex<Option<std::thread::ThreadId>>>);
+
+impl PluginEditor for Watched {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {
+        *self.0.lock().unwrap() = Some(std::thread::current().id());
+    }
+    fn is_open(&self) -> bool {
+        self.0.lock().unwrap().is_none()
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let p = Player::silent_clock(shared, tx, rx, 48_000, Arc::new(Mutex::new(Side::new(48_000.0, grx))), gtx);
+    let closed = Arc::new(Mutex::new(None));
+    p.side().editors.insert((TrackId(1), 0), Box::new(Watched(Arc::clone(&closed))));
+    assert!(p.editor_open(TrackId(1), 0));
+    drop(p);
+    assert_eq!(*closed.lock().unwrap(), Some(std::thread::current().id()), "closed on the dropping thread, before the audio side goes");
+}
+
+#[test]
 fn a_refused_state_is_kept_until_the_editor_opens() {
     let mut side = Side::new(48_000.0, channel().1);
     let k = (TrackId(1), 0);
@@ -831,6 +1021,45 @@ fn a_state_marked_changed_while_loading_is_not_a_change() {
     side.states.insert(k, Box::new(|| Some(b"loaded".to_vec())));
     side.add_editor(k, Box::new(Dirty(true)));
     assert!(side.changed_states().is_empty());
+}
+
+#[test]
+fn with_the_output_gone_only_removed_or_replaced_plugins_are_forgotten() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:kept"));
+    s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("clap:new"));
+    // Live instances for a stereo strip; slot 1 held another plugin.
+    side.shadow.insert((t, 0), ("clap:kept".into(), 2, true));
+    side.shadow.insert((t, 1), ("clap:old".into(), 2, true));
+    side.states.insert((t, 0), Box::new(|| Some(b"edited".to_vec())));
+    side.states.insert((t, 1), Box::new(|| Some(b"old".to_vec())));
+    side.forget_removed(&s);
+    assert!(side.shadow.contains_key(&(t, 0)), "only the width changed: still that plugin");
+    assert_eq!(side.capture_states(), vec![(t, 0, b"edited".to_vec())], "its unsaved edits can still be saved");
+    assert!(!side.shadow.contains_key(&(t, 1)), "replaced by another plugin");
+}
+
+#[test]
+fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut p = Player::silent_clock(shared, tx, rx, 48_000, Arc::new(Mutex::new(Side::new(48_000.0, grx))), gtx);
+    let (stop, thread) = p.clock.take().expect("the clock runs");
+    assert!(p.returned.try_recv().is_err(), "rendering");
+    stop.store(true, Ordering::Relaxed);
+    thread.join().unwrap();
+    assert!(p.returned.try_recv().is_ok(), "back here to be dropped on this thread");
+    drop(p);
 }
 
 #[test]
