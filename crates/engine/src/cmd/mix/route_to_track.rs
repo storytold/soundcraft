@@ -233,6 +233,21 @@ mod tests {
         assert_eq!(e.session().track(synth).unwrap().mixer.input, Route::Hardware("MIDI:*:Keys".to_string()));
     }
 
+    /// Busses are found by name in any case, so a destination named like a MIDI selector in lower case must not
+    /// give its bus that name either: picking the MIDI device would find the bus and be refused.
+    #[test]
+    fn a_destination_named_like_a_midi_selector_in_lower_case_leaves_the_device_pickable() {
+        let mut e = engine();
+        let gtr = id(&e, "Gtr");
+        e.execute("track.new", &json!({"name": "Synth", "kind": "instrument"})).unwrap();
+        e.execute("track.new", &json!({"name": "midi:*:keys", "kind": "aux", "format": "stereo"})).unwrap();
+        let (synth, aux) = (id(&e, "Synth"), id(&e, "midi:*:keys"));
+        e.execute("track.input", &json!({"tracks": [aux.0], "input": "none"})).unwrap();
+        e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": aux.0})).unwrap();
+        e.execute("track.input", &json!({"tracks": [synth.0], "input": "MIDI:*:Keys"})).unwrap();
+        assert_eq!(e.session().track(synth).unwrap().mixer.input, Route::Hardware("MIDI:*:Keys".to_string()));
+    }
+
     #[test]
     fn ineligible_destinations_are_refused_and_change_nothing() {
         let mut e = engine();

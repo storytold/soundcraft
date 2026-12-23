@@ -1865,8 +1865,9 @@ pub(crate) fn built_in_route(v: &str) -> Option<Route> {
 /// Whether the name `v` is one the input menus and the MIDI input selector submit for a hardware input ("In 3",
 /// "In 1-2") or a MIDI device and channel ("MIDI:…"). `track.input` takes a bus of that name before the hardware path,
 /// and the MIDI reader takes any bus there for every device and channel, so a bus must not get such a name on its own.
+/// Busses are found by name ignoring ASCII case, so the prefixes are compared the same way.
 pub(crate) fn reads_as_hardware_selector(v: &str) -> bool {
-    v.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("in ")) || v.starts_with("MIDI:")
+    ["in ", "MIDI:"].iter().any(|prefix| v.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)))
 }
 
 /// The error for a bus or output name `parse_route` reads as a built-in route.
