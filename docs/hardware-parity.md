@@ -1,6 +1,6 @@
 # Hardware parity
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-11 · **Change:** minor (MIDI input devices can be switched off by command; previously minor: latency reporting: Playback Engine shows the reported input and output latency; previously minor: the Playback Engine shows the current device choice after a command changes it; buffer sizes verified on Core Audio; one the driver does not take is reported; previously minor: record to disk: done, #84 and #888, previously trivial: bounces of a bus fed by an aux compensate its latency, #246; previously minor: MIDI input devices, live play-through with controllers, and MIDI recording) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-23 · **Change:** minor (`cargo xtask bench` measures track count and memory; disk streaming updated; previously minor: MIDI input devices can be switched off by command; previously minor: latency reporting: Playback Engine shows the reported input and output latency; previously minor: the Playback Engine shows the current device choice after a command changes it; buffer sizes verified on Core Audio; one the driver does not take is reported; previously minor: record to disk: done, #84 and #888, previously trivial: bounces of a bus fed by an aux compensate its latency, #246; previously minor: MIDI input devices, live play-through with controllers, and MIDI recording) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 A DAW is judged by how it drives audio interfaces, MIDI gear, control surfaces and sync. This is
 SoundCraft's weakest dimension. Ours is measured from `crates/playback` (cpal) and the absence of
@@ -63,8 +63,8 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 |---|---|---|---|
 | Parallel mixing across cores | ✅ | ✅ | `soundcraft-mix` renders independent strips in parallel (rayon) |
 | Plugin delay compensation | ✅ | ✅ | Bounces of a bus that an aux returns onto are compensated like the main mix (#246). |
-| Disk streaming of long sources | ✅ | 🟡 | PCM WAV and AIFF recordings at the session's rate play from disk from 2²³ samples (all channels together) up; a test keeps opening and mixing them from loading them whole. Other files are decoded whole into the `SourcePool` |
-| Track count (Ultimate: 2,048 voices) | ✅ | 🟡 | `cargo xtask bench` measures it: 105 to 145 tracks of the demo song, plugins included, mix in time for every buffer of 256 samples at 48 kHz (four runs on Windows, Core i7-8700K, with other builds running, 2026-12-23). 16 mono recordings of 10 minutes open and mix in 94 MiB |
+| Disk streaming of long sources | ✅ | 🟡 | Recorded, linked and reopened PCM WAV and AIFF files (up to 64 channels), and linked mono PCM MXF, play from disk when they are at the session's rate and hold 2²³ samples or more, all channels together. A test keeps opening and mixing long recordings from loading them whole. A file imported as a copy is decoded whole until the session is reopened, unless it is too long for memory. Not on the web |
+| Track count (Ultimate: 2,048 voices) | ✅ | 🟡 | `cargo xtask bench` measures it: 105 to 145 tracks of the demo song, plugins included, mix in time at best: each buffer of 256 samples at 48 kHz counts with its fastest time of three passes (four runs on Windows, Core i7-8700K, with other builds running, 2026-12-23). 16 mono recordings of 10 minutes open and mix in 94 MiB |
 | Real-time audio thread discipline | ✅ | ✅ | No blocking/allocation in steady state, audio-thread-aware logger |
 | Freeze / commit to save CPU | ✅ | 🟡 | `track.commit` renders; `track.freeze` only sets a flag (no CPU saved) |
 | GPU-accelerated UI | — | ✅ (wgpu/glow via eframe) | llvmpipe X11 issue #107 |

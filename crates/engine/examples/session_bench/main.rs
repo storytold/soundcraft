@@ -227,13 +227,19 @@ fn play(session: &Session, o: &Options) -> Result<Vec<Duration>, String> {
 }
 
 fn memory_use(o: &Options) -> Result<(), String> {
+    if !cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+        println!("\nMemory: not measured, as this system doesn't report peak memory");
+        return Ok(());
+    }
     let frames = o.minutes * 60 * 48_000;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let session = memory::write_session(dir.path(), o.tracks, frames)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let out = Command::new(exe).arg("measure-memory").arg(&session).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        let error = String::from_utf8_lossy(&out.stderr);
+        let error = error.trim().trim_start_matches("bench: ");
+        return Err(if error.is_empty() { format!("measuring memory stopped: {}", out.status) } else { error.to_string() });
     }
     let grew: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| "no memory figure came back".to_string())?;
     println!("\nMemory, for {} mono recordings of {} minutes:", o.tracks, o.minutes);
