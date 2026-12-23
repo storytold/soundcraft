@@ -550,7 +550,8 @@ fn place_take(
             && let Some(t) = s.track_mut(tid)
         {
             t.playlists.push(soundcraft_model::Playlist::new(format!("{}.{:02}", t.name, t.playlists.len() + 1)));
-            t.active_playlist = t.playlists.len() - 1;
+            let last = t.playlists.len() - 1;
+            crate::cmd::more_util::activate_playlist(s, tid, last);
         }
         for (src, name, span) in &sources {
             let Some(piece) = kept.intersect(span) else { continue };
@@ -636,6 +637,19 @@ mod record_tests {
         assert_eq!((t.active_playlist, t.playlists[2].name.as_str()), (2, "Vox.03"));
         e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(e.session().track(vox).unwrap().playlists.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_recent_playlist_shows_the_pass_before_the_last_of_a_loop_take() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-toggle-{}", std::process::id()));
+        let path = dir.join("Audio Files/Vox_01.wav");
+        write_take(&path, 1_050);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        add_recording(&mut e, 1_000, vec![(vox, path)], Some(400));
+        e.execute("track.toggle_recent_playlist", &json!({"tracks": [vox]})).unwrap();
+        assert_eq!(e.session().track(vox).unwrap().active_playlist, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
