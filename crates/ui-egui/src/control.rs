@@ -457,6 +457,9 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
         // pass. Drop app-owned drag previews now, before drive_drag can commit one on !any_down.
         app.cancel_synthetic_pointer = true;
         app.pointer_down = false;
+        if matches!(app.gesture, Some(crate::Gesture::Scrub { .. })) {
+            app.end_scrub();
+        }
         app.gesture = None;
     }
     for mut ack in std::mem::take(&mut app.gesture_acks) {

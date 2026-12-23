@@ -126,6 +126,36 @@ fn steer_released_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, r
     }
 }
 
+/// Continuous shuttle speed from horizontal pixel offset relative to the click origin.
+/// A ±6 pt dead zone pauses cleanly; ~80 pt right/left runs at ±1× speed, scaling up to ±4×.
+fn shuttle_speed(dx: f32) -> f32 {
+    let mag = (dx.abs() - 6.0).max(0.0);
+    (mag / 80.0).min(4.0) * dx.signum()
+}
+
+/// Drive an active Scrub or Shuttle gesture for this frame; returns true if handled.
+fn drive_scrub(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, at: Samples) -> bool {
+    let Some(Gesture::Scrub { track, last, shuttle_origin_x }) = &app.gesture else {
+        return false;
+    };
+    let (track, last, shuttle_origin_x) = (*track, *last, *shuttle_origin_x);
+    let pos = if let Some(ox) = shuttle_origin_x {
+        let speed = shuttle_speed(p.x - ox);
+        let dt = if ctx.current_pass_index() == 0 { ctx.input(|i| i.stable_dt) } else { 0.0 };
+        app.shuttle(track, last, speed, dt)
+    } else {
+        app.scrub(track, at);
+        at
+    };
+    if let Some(Gesture::Scrub { last, .. }) = &mut app.gesture {
+        *last = pos;
+    }
+    let _ = app.engine.execute("transport.locate", &json!({"at": pos}));
+    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    ctx.request_repaint();
+    true
+}
+
 /// Runs before anything is painted, against the last frame's layout.
 pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
@@ -133,9 +163,12 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
     let p = ctx.pointer_latest_pos();
+    // A macOS Control+drag scrub keeps going while the physical primary button is held, even when
+    // the Control+click remapping has already delivered its synthesized secondary release.
+    let scrub_held = matches!(app.gesture, Some(Gesture::Scrub { .. })) && app.mac_ctrl_primary_down;
     // A button may be down again since the release, pressed in the same input.
-    let released = released_at(ctx);
-    if released.is_some() || !ctx.input(|i| i.pointer.any_down()) {
+    let released = if scrub_held { None } else { released_at(ctx) };
+    if !scrub_held && (released.is_some() || !ctx.input(|i| i.pointer.any_down())) {
         // The pointer may have moved in the same input as the release: before it, and on after it.
         let p = released.or(p);
         // A move, or an Alt press or let-go, in the same input as the release still decides the
@@ -189,7 +222,7 @@ fn released_at(ctx: &egui::Context) -> Option<Pos2> {
 fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) {
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
     let at = sample_at(&s, tl, p.x).max(0);
-    if super::gain_line::drive(app, &s, tl, p, at) || super::input::drive_clip_gain(app, ctx, &s, p) {
+    if super::gain_line::drive(app, &s, tl, p, at) || super::input::drive_clip_gain(app, ctx, &s, p) || drive_scrub(app, ctx, p, at) {
         return;
     }
     let inside = pos2(p.x.max(tl.min.x).min(tl.max.x), p.y.max(tl.min.y).min(tl.max.y));
@@ -230,10 +263,6 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
             } else {
                 invalid_fade = true;
             }
-        }
-        Some(Gesture::Scrub { last }) => {
-            *last = at;
-            let _ = app.engine.execute("transport.locate", &json!({"at": at}));
         }
         Some(Gesture::Breakpoint { track, param, at: from }) => {
             if let Some(t) = s.track(*track)
@@ -368,6 +397,9 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
                 let _ = app.run("view.zoom_set", json!({"samples_per_px": spp}));
                 let _ = app.run("view.scroll", json!({"to": a}));
             }
+        }
+        Some(Gesture::Scrub { .. }) => {
+            app.end_scrub();
         }
         _ => {}
     }

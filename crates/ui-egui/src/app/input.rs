@@ -31,6 +31,22 @@ impl SoundApp {
             crate::panels::escape::drag_cancelled(ctx);
             egui::DragAndDrop::clear_payload(ctx);
             self.pointer_down = false;
+            self.mac_ctrl_primary_down = false;
+        }
+        // Track physical macOS Control+Primary presses before craft-ui's ControlClick remaps them
+        // to Secondary, so Control+drag scrubbing is not aborted by craft-ui's lost-release check.
+        if ctx.os().is_mac() {
+            for e in &raw.events {
+                match e {
+                    egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, modifiers, .. } => {
+                        self.mac_ctrl_primary_down = modifiers.ctrl && !modifiers.alt && !modifiers.command;
+                    }
+                    egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } | egui::Event::WindowFocused(false) => {
+                        self.mac_ctrl_primary_down = false;
+                    }
+                    _ => {}
+                }
+            }
         }
         // While a synthetic gesture plays (and briefly after), the real pointer is ignored so it
         // cannot interleave with the scripted one. A batch still waiting for a UI pass counts as

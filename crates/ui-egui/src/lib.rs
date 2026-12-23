@@ -446,7 +446,10 @@ pub enum Gesture {
         height: f32,
     },
     Scrub {
+        track: TrackId,
         last: Samples,
+        /// `Some(origin_x)` in Shuttle mode (horizontal distance from `origin_x` sets continuous speed).
+        shuttle_origin_x: Option<f32>,
     },
     Fader {
         track: TrackId,
@@ -661,6 +664,14 @@ pub struct SoundApp {
     /// The pointer/keyboard state of the last known UI phase. A hidden logic-only tick must not act
     /// on the previous pass's stale input.
     pointer_down: bool,
+    /// True on macOS while a physical Control+Primary press (without Option/Command) is held down,
+    /// tracked before craft-ui's ControlClick remaps it to Secondary. craft-ui's lost-release check
+    /// sees only the physical Primary button held and synthesizes an early Secondary release on the
+    /// first drag frame; keeping this flag lets Control+drag scrub survive until the real release.
+    pub(crate) mac_ctrl_primary_down: bool,
+    /// Set when Play/Stop cancels an active Scrubber gesture while the pointer is still held,
+    /// preventing the drag-threshold fallback from re-arming audition until a new press.
+    pub(crate) scrub_press_cancelled: bool,
     wants_keyboard: bool,
     /// Where a dropped audio file becomes an IR Reverb's response: its window, track and slot (last frame's rects).
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
