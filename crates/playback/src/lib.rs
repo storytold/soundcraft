@@ -28,6 +28,7 @@ pub fn loops(range: Range) -> bool {
     range.len() > 64
 }
 
+mod asked;
 pub mod devices;
 pub mod latency;
 mod load;
@@ -42,7 +43,7 @@ use soundcraft_mix::{Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripM
 use soundcraft_model::{LivePlugins, LiveSlot, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -56,7 +57,9 @@ pub use callback::AudioHealth;
 /// marked thread itself; the cpal callbacks here set it.
 pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 
+mod audition;
 mod callback;
+mod line;
 mod stream;
 
 use callback::{AudioState, Fault, Side, take_meter_snapshot};
@@ -156,6 +159,8 @@ enum Cmd {
     Session(Arc<Session>, Vec<PreparedInstance>),
     /// Where the callback sends the snapshots it replaces (freeing one takes thousands of frees).
     OldSessions(SyncSender<Arc<Session>>),
+    /// Where the callback counts the Play, Stop and Locate commands it has taken ([`asked`]).
+    Taken(Arc<AtomicU64>),
     Input(Arc<record::InputRing>),
     Midi(Arc<midi::MidiFeed>),
     /// Recording on or off. Switching it off carries the number of the pass that ends
@@ -170,6 +175,9 @@ enum Cmd {
     },
     Stop,
     Locate(Samples),
+    /// Auditions queued before this place in the audition queue never sound
+    /// ([`audition::AuditionQueue::cut`]): sent just ahead of a Play, Stop or Locate, which cancels them.
+    CutAuditions(usize),
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
     /// Start the loudness measurement of the main mix again from nothing.
@@ -179,6 +187,8 @@ enum Cmd {
 }
 
 struct Shared {
+    /// Where the callback is, and whether it plays, as it last said: only it writes these two, and what it was
+    /// asked for since is in [`Player::asked`].
     position: AtomicI64,
     playing: AtomicBool,
     /// Speed × 1000.
@@ -186,6 +196,8 @@ struct Shared {
     meters: Mutex<MeterSnapshot>,
     /// What the output stream's callbacks report (see [`Player::output_latency`]).
     output_latency: latency::ReportedLatency,
+    /// Notes the editor auditions, for the callback ([`Player::audition`]).
+    audition: audition::AuditionQueue,
 }
 
 /// What stopped the audio output.
@@ -202,6 +214,7 @@ pub enum OutputTrouble {
 /// The transport and audio device.
 pub struct Player {
     shared: Arc<Shared>,
+    asked: asked::Asked,
     fault: Arc<Fault>,
     load: Arc<load::LoadMeter>,
     /// The block count last seen while playing, and since when.
@@ -223,7 +236,8 @@ pub struct Player {
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
     pub device_channels: u16,
-    /// The device buffer in frames when one was chosen (`None`: the device default).
+    /// The buffer in frames the device was opened with when one was chosen, which is longer than a
+    /// choice too short to run (`None`: the device default).
     pub device_buffer: Option<u32>,
     /// The buffer range the output device's driver reports, when it reports one.
     pub device_buffer_range: Option<(u32, u32)>,
@@ -261,10 +275,10 @@ impl Player {
         self.load.snapshot()
     }
 
-    /// Clears the published load and the dropout counts. The in-progress window is dropped on the
-    /// next callback.
-    pub fn reset_audio_load(&self) {
-        self.load.reset();
+    /// [`Player::audio_load`] so far, then count afresh. No dropout is lost between the reading and
+    /// the restart. The in-progress window is dropped on the next callback.
+    pub fn take_audio_load(&self) -> AudioLoad {
+        self.load.take()
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or
@@ -272,7 +286,7 @@ impl Player {
     pub fn trouble(&self) -> Option<OutputTrouble> {
         #[cfg(not(target_arch = "wasm32"))]
         let stalled = {
-            let playing = self.shared.playing.load(Ordering::Relaxed) && !self.silent;
+            let playing = self.is_playing() && !self.silent;
             stalled(&mut self.watch.lock().unwrap_or_else(PoisonError::into_inner), self.fault.beats.load(Ordering::Relaxed), playing)
         };
         #[cfg(target_arch = "wasm32")]
@@ -307,6 +321,7 @@ impl Player {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: latency::ReportedLatency::default(),
+            audition: audition::AuditionQueue::default(),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -317,7 +332,7 @@ impl Player {
             Arc::new(Mutex::new(side))
         };
         match open_device(want, want_ch, cfg) {
-            Ok((device, config, format, name, buffer_range)) => {
+            Ok((device, config, format, name, buffer_range, host_name)) => {
                 // The chosen buffer size first; if the device refuses it, its default.
                 let mut attempts = vec![config];
                 if config.buffer_size != cpal::BufferSize::Default {
@@ -333,7 +348,7 @@ impl Player {
                         let (back, returned) = channel();
                         let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(&session), f64::from(rate), gtx), back);
                         let fault = Arc::new(Fault::default());
-                        let load = Arc::new(load::LoadMeter::default());
+                        let load = Arc::new(load::LoadMeter::new(Some(host_name)));
                         let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
                         let stream = match format {
                             cpal::SampleFormat::I32 => build_output::<i32>(&device, *config, state, &out),
@@ -360,6 +375,7 @@ impl Player {
                         );
                         Player {
                             shared,
+                            asked: asked::Asked::new(&tx),
                             fault,
                             load,
                             #[cfg(not(target_arch = "wasm32"))]
@@ -453,6 +469,7 @@ impl Player {
         };
         Player {
             shared,
+            asked: asked::Asked::new(&tx),
             fault,
             load: Arc::default(),
             watch: Mutex::new(None),
@@ -483,6 +500,7 @@ impl Player {
     ) -> Player {
         Player {
             shared,
+            asked: asked::Asked::new(&tx),
             fault: Arc::default(),
             load: Arc::default(),
             tx,
@@ -542,6 +560,11 @@ impl Player {
     /// (`mix.insert_state`'s `generation`), so it can't replace a state given to the slot since.
     pub fn state_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
         self.side().generation((track, slot))
+    }
+
+    /// Whether this slot's live instance refused its stored state, which saves keep until [`Player::open_editor`].
+    pub fn state_refused(&self, track: TrackId, slot: usize) -> bool {
+        self.side().refused.contains(&(track, slot))
     }
 
     /// Whether the player keeps its instance in this slot when it takes a session that needs
@@ -608,6 +631,11 @@ impl Player {
         self.side().states.insert((track, slot), reader);
     }
 
+    #[doc(hidden)]
+    pub fn set_state_refused(&self, track: TrackId, slot: usize) {
+        self.side().refused.insert((track, slot));
+    }
+
     /// Opens the plugin's own editor window. Main thread only.
     pub fn open_editor(&self, track: TrackId, slot: usize) -> Result<(), String> {
         self.side().open_editor((track, slot))
@@ -647,11 +675,11 @@ impl Player {
         self.side().editors.get_mut(&(track, slot))?.value_text(id, value)
     }
 
-    /// Start playback at `from`, stopping at `end`, or looping `looped`.
+    /// Start playback at `from`, stopping at `end`, or looping `looped`. Like [`Player::stop`], it
+    /// resets the instruments and cancels the auditions sent before it.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
-        self.shared.position.store(from, Ordering::Relaxed);
-        self.shared.playing.store(true, Ordering::Relaxed);
-        let _ = self.tx.send(Cmd::Play { from, end, looped });
+        let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
+        self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { from, end, looped });
     }
 
     /// Feed live input (from a `record::Recorder`) into the mix for input monitoring.
@@ -662,6 +690,15 @@ impl Player {
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
     pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
         let _ = self.tx.send(Cmd::Midi(feed));
+    }
+
+    /// Sound or release a note on `track`'s instrument, whether or not the track is
+    /// record-enabled or monitored (the editor's piano keys and frets). The callback plays it at
+    /// its next block, also while the transport is stopped. False when the queue was full: the
+    /// note is dropped, and every auditioned note is released at the next block, as the dropped
+    /// one may have been a release. With the silent clock (no device) nothing is heard.
+    pub fn audition(&self, track: TrackId, event: soundcraft_mix::AuditionEvent) -> bool {
+        self.shared.audition.push(soundcraft_mix::Audition { track, event })
     }
 
     pub fn set_recording(&self, on: bool) {
@@ -683,9 +720,11 @@ impl Player {
         let _ = self.tx.send(Cmd::Punch(punch));
     }
 
+    /// Stop. Auditions sent before this never sound after it, even when they reach the audio
+    /// thread in the same callback as the Stop.
     pub fn stop(&self) {
-        self.shared.playing.store(false, Ordering::Relaxed);
-        let _ = self.tx.send(Cmd::Stop);
+        let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
+        self.asked.ask(&self.tx, Some(false), None, Cmd::Stop);
     }
 
     /// Start the loudness measurement of the main mix ([`MeterSnapshot::loudness`]) again from
@@ -696,9 +735,17 @@ impl Player {
         let _ = self.tx.send(Cmd::ResetLoudness);
     }
 
+    /// Move to `at`. Like [`Player::stop`], it cancels the auditions sent before it.
     pub fn locate(&self, at: Samples) {
-        self.shared.position.store(at, Ordering::Relaxed);
-        let _ = self.tx.send(Cmd::Locate(at));
+        let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
+        self.asked.ask(&self.tx, None, Some(at), Cmd::Locate(at));
+    }
+
+    /// How many Plays, Stops and Locates have cancelled the auditions before them: when it changes
+    /// while auditions wait to be sent ([`Player::audition`]), one of them went out after
+    /// they were asked for, and they are not to sound.
+    pub fn audition_cuts(&self) -> u64 {
+        self.shared.audition.cuts()
     }
 
     pub fn set_speed(&self, speed: f32) {
@@ -711,12 +758,15 @@ impl Player {
         self.shared.speed.load(Ordering::Relaxed) as f32 / 1000.0
     }
 
+    /// Where the playhead is: where it was asked to go, until the audio callback has taken that.
     pub fn position(&self) -> Samples {
-        self.shared.position.load(Ordering::Relaxed)
+        self.asked.position().unwrap_or_else(|| self.shared.position.load(Ordering::Relaxed))
     }
 
+    /// Whether the transport plays, or was asked to, while the audio callback has not taken that yet.
     pub fn is_playing(&self) -> bool {
-        self.shared.playing.load(Ordering::Relaxed)
+        // A failed engine takes no command any more.
+        !self.fault.failed.load(Ordering::Relaxed) && self.asked.playing().unwrap_or_else(|| self.shared.playing.load(Ordering::Relaxed))
     }
 
     /// The output latency the audio backend reports: from an output callback to when its first

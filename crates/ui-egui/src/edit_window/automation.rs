@@ -5,11 +5,7 @@ use soundcraft_model::TrackPlugins;
 pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect) {
     let t = Tokens::current();
     let range = lane_range(track, p);
-    let def = match p {
-        AutoParam::Volume => track.mixer.volume_db,
-        AutoParam::Pan(i) => track.mixer.pan.get(usize::from(*i)).copied().unwrap_or(0.0),
-        _ => 0.0,
-    };
+    let def = set_value(track, p);
     let yv = |v: f32| auto_y(lane, range, v);
     let lanes = track.lane(p);
     let pts: Vec<(f32, f32)> = match lanes {
@@ -38,6 +34,26 @@ pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Trac
         }
     }
     painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, soundcraft_model::auto_param_label(p), regular(10.0), t.text_dim);
+}
+
+/// What a control is set to: a lane without automation runs there.
+fn set_value(track: &Track, p: &AutoParam) -> f32 {
+    let m = &track.mixer;
+    let send = |i: u8| m.sends.get(usize::from(i)).and_then(Option::as_ref);
+    let switch = |on: bool| f32::from(u8::from(on));
+    match p {
+        AutoParam::Volume => m.volume_db,
+        AutoParam::Pan(i) => m.pan.get(usize::from(*i)).copied().unwrap_or(0.0),
+        AutoParam::Mute => switch(m.mute),
+        AutoParam::SendLevel(i) => send(*i).map_or(-144.0, |s| s.level_db),
+        AutoParam::SendPan(i) => send(*i).map_or(0.0, |s| s.pan),
+        AutoParam::SendMute(i) => switch(send(*i).is_some_and(|s| s.mute)),
+        AutoParam::Plugin { slot, param } => {
+            let Some(ins) = track.plugin_at(*slot) else { return 0.0 };
+            let default = || crate::mix_window::plugin_info(&ins.plugin).and_then(|i| i.param(param)).map_or(0.0, |x| x.default);
+            ins.params.get(param).copied().unwrap_or_else(default)
+        }
+    }
 }
 
 /// The values an automation lane spans, bottom to top.
@@ -112,4 +128,26 @@ fn slot_id(i: u8) -> String {
         return "instrument".into();
     }
     if i < 26 { char::from(b'a' + i).to_string() } else { i.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lane without points runs at what its control is set to, for the instrument as for inserts.
+    #[test]
+    fn an_empty_instrument_lane_runs_at_the_stored_value_or_the_default() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        let lane = soundcraft_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
+        let track = s.track_mut(t).unwrap();
+        track.instrument = None;
+        assert!(set_value(track, &lane).abs() < f32::EPSILON, "no instrument");
+        track.instrument = Some(soundcraft_model::Insert::new("subtractive_synth"));
+        let default = soundcraft_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).unwrap().default;
+        assert!(default > 0.0);
+        assert!((set_value(track, &lane) - default).abs() < f32::EPSILON);
+        track.instrument.as_mut().unwrap().params.insert("cutoff".into(), 800.0);
+        assert!((set_value(track, &lane) - 800.0).abs() < f32::EPSILON);
+    }
 }
