@@ -51,6 +51,56 @@ pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bo
     Ok(true)
 }
 
+/// A new stereo track called `name` that plays the clips of the mono tracks `left` and `right`, one on
+/// each side. Clips of the two that touch or overlap in time become one stereo clip.
+pub fn merge_to_stereo(e: &mut Engine, cmd: &str, left: TrackId, right: TrackId, name: &str) -> Result<TrackId> {
+    let s = e.session();
+    let mut spans = Vec::new();
+    for c in [left, right].into_iter().filter_map(|t| s.track(t)).flat_map(|t| t.clips()) {
+        if c.muted || c.length <= 0 || c.end() <= 0 {
+            continue;
+        }
+        // Missing audio would render as silence and pass for a good merge.
+        if c.source().is_some_and(|source| s.pool.get(source).is_none()) {
+            return Err(crate::cmd::bad(cmd, format!("audio unavailable for clip `{}`", c.name)));
+        }
+        spans.push(Range::new(c.start.max(0), c.end()));
+    }
+    spans.sort_by_key(|r| r.start);
+    let mut joined: Vec<Range> = Vec::new();
+    for r in spans {
+        match joined.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => joined.push(r),
+        }
+    }
+    let total = joined.iter().fold(0, |n: Samples, r| n.saturating_add(r.len()));
+    refuse_longer(s, cmd, name, "merge", total, render_limit(2))?;
+    let mut rendered = Vec::with_capacity(joined.len());
+    for r in joined {
+        let mut channels = Vec::with_capacity(2);
+        for t in [left, right] {
+            channels.extend(render_track_checked(s, t, r, name, soundcraft_mix::render_clips)?);
+        }
+        if channels.len() != 2 || channels.iter().any(|ch| ch.len() as i64 != r.len()) {
+            return Err(EngineError::Internal(cmd.to_string(), "the merge rendered the wrong length".into()));
+        }
+        rendered.push((r, channels));
+    }
+    let s = e.session_mut();
+    let track = s.add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+    crate::no_input::assign_first_input(s, track);
+    let many = rendered.len() > 1;
+    for (i, (r, channels)) in rendered.into_iter().enumerate() {
+        let clip_name = if many { format!("{name}-{:02}", i + 1) } else { name.to_owned() };
+        let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels };
+        let source = add_source(s, &format!("{clip_name}.wav"), buf, None, FileFormat::Wav);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(s, track, Clip::audio(id, clip_name, source, 0, r.start, r.len()));
+    }
+    Ok(track)
+}
+
 /// The most frames of `channels`-channel audio one offline render holds.
 pub fn render_limit(channels: usize) -> usize {
     soundcraft_mix::MAX_RENDER_SAMPLES / channels.max(1)
