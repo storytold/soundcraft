@@ -327,13 +327,14 @@ impl Detail {
     pub(super) fn gather(ctx: &egui::Context, st: &Arc<StreamedAudio>, spp: f64, from: f64, to: f64) -> Detail {
         let none = Detail { first: 0, blocks: Vec::new() };
         let frames = st.frames();
+        let store = Store::of(ctx);
+        // Also when the overview is enough: what was asked for before zooming out isn't read any more.
+        store.state().pass = ctx.cumulative_pass_nr();
         let Some(level) = Level::at(spp).filter(|_| to >= 0.0 && from < frames as f64) else { return none };
         let (first, last) = (from.max(0.0) as u64 / BLOCK, (to as u64).min(frames.saturating_sub(1)) / BLOCK);
-        let store = Store::of(ctx);
         let id = Arc::as_ptr(st) as usize;
         let blocks = {
             let mut state = store.state();
-            state.pass = ctx.cumulative_pass_nr();
             let (a, b) = (first / level.blocks(), last / level.blocks());
             (a..=b).for_each(|i| state.want(st, level, i, false));
             // Scrolling finds the next part read already.
@@ -358,7 +359,7 @@ impl Detail {
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOCK, Level, Slot, State, extent};
+    use super::{BLOCK, Detail, Level, Slot, State, Store, extent};
     use soundcraft_mix::StreamedAudio;
     use std::sync::Arc;
 
@@ -415,6 +416,26 @@ mod tests {
             state.sweep();
         }
         assert!(state.entries.is_empty() && state.bytes == 0);
+    }
+
+    #[test]
+    fn detail_zoomed_out_from_is_dropped_unread() {
+        let (_audio, st) = stream(4);
+        let ctx = egui::Context::default();
+        let store = Store::of(&ctx);
+        {
+            let mut state = store.state();
+            state.pass = ctx.cumulative_pass_nr();
+            state.want(&st, Level::Samples, 0, false);
+        }
+        let frames = st.frames() as f64;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                Detail::gather(ui.ctx(), &st, 10_000.0, 0.0, frames);
+            });
+            out.textures_delta.clear();
+        }
+        assert!(store.state().next().is_none(), "the overview is shown, so nothing is read");
     }
 
     #[test]
