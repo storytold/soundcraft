@@ -43,7 +43,9 @@ pub fn route_to_track_destinations(s: &Session, source: TrackId) -> Vec<TrackId>
 }
 
 /// A bus name built on `base` (the destination track's name) that no bus, other track or output
-/// path uses and routing does not read as a built-in route: `base`, then `base 2`, ….
+/// path uses and routing does not read as a built-in route or a hardware input or MIDI input:
+/// `base`, then `base 2`, …. A `base` that reads as a hardware input or MIDI input ("In 1", "MIDI:*:Keys")
+/// is put behind "Bus " (numbering would keep the prefix).
 fn free_name(s: &Session, base: &str, destination: TrackId) -> String {
     let taken = |name: &str| {
         s.bus_by_name(name).is_some()
@@ -51,14 +53,18 @@ fn free_name(s: &Session, base: &str, destination: TrackId) -> String {
             || s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
             // Routing reads `Main`, `None` and the like as built-in routes, not as this bus.
             || crate::cmd::track::built_in_route(name).is_some()
+            // The Input menu submits "In 3" and the MIDI selector "MIDI:…": a bus of that name would answer them.
+            || crate::cmd::track::reads_as_hardware_selector(name)
     };
-    std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base} {n}"))).find(|name| !taken(name)).unwrap_or_else(|| base.to_string())
+    let base = if crate::cmd::track::reads_as_hardware_selector(base) { format!("Bus {base}") } else { base.to_string() };
+    std::iter::once(base.clone()).chain((2..).map(|n| format!("{base} {n}"))).find(|name| !taken(name)).unwrap_or(base)
 }
 
 /// `track.route_to_track {track?, destination, slot?, level_db?}`: the destination's input bus
 /// takes the track's output (no `slot`) or the send in `slot`. A send already in `slot` keeps its
 /// level, pan, mute and pre/post; a new one starts at `level_db`. A destination on no input gets a
-/// new bus named after it, in its own width. One undo step.
+/// new bus named after it (changed when that name is taken or routing reads it as something else,
+/// such as `Main` or `In 1`), in its own width. One undo step.
 pub(super) fn route_to_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.route_to_track";
     let source = tracks_required(e, id, p)?.first().copied().ok_or_else(|| bad(id, "no track"))?;
@@ -194,6 +200,29 @@ mod tests {
         let keys = id(&e, "Keys");
         e.execute("track.output", &json!({"tracks": [keys.0], "output": r["bus"]})).unwrap();
         assert_eq!(e.session().track(keys).unwrap().mixer.output, Route::Bus(bus), "the name the Output menu sends");
+    }
+
+    /// A destination named like a hardware input or a MIDI selector gets a bus that neither the Input
+    /// menu's "In 1" nor the MIDI selector's string can find, so those still pick the hardware input.
+    #[test]
+    fn a_destination_named_like_a_hardware_input_gets_a_bus_those_names_do_not_find() {
+        let mut e = engine();
+        let gtr = id(&e, "Gtr");
+        e.execute("track.new", &json!({"name": "Synth", "kind": "instrument"})).unwrap();
+        let synth = id(&e, "Synth");
+        for (n, name) in ["In 1", "in 2-3", "MIDI:*:Keys"].into_iter().enumerate() {
+            e.execute("track.new", &json!({"name": name, "kind": "aux", "format": "stereo"})).unwrap();
+            let aux = id(&e, name);
+            e.execute("track.input", &json!({"tracks": [aux.0], "input": "none"})).unwrap();
+            let r = e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": aux.0})).unwrap();
+            let bus = r["bus"].as_str().unwrap();
+            assert_eq!(bus, format!("Bus {name}"), "{n}");
+            assert_eq!(input(&e, name), Route::Bus(e.session().bus_by_name(bus).unwrap().id));
+            e.execute("track.input", &json!({"tracks": [gtr.0], "input": name})).unwrap();
+            assert_eq!(e.session().track(gtr).unwrap().mixer.input, Route::Hardware(name.to_string()), "{name} is still the hardware input");
+        }
+        e.execute("track.input", &json!({"tracks": [synth.0], "input": "MIDI:*:Keys"})).unwrap();
+        assert_eq!(e.session().track(synth).unwrap().mixer.input, Route::Hardware("MIDI:*:Keys".to_string()));
     }
 
     #[test]

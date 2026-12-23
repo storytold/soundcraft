@@ -409,6 +409,29 @@ fn the_output_menu_routes_into_an_aux_input_through_its_track_submenu() {
     assert_eq!(s.track_by_name("Vox").unwrap().mixer.output, Route::Bus(bus));
 }
 
+/// Typing in the Output menu's search finds a track the output can go into, as "Track: name", and
+/// Enter routes into it through a bus; a track that cannot take the output is not found.
+#[test]
+fn the_output_search_finds_a_track_to_route_into() {
+    let mut engine = vox();
+    engine.execute("track.new", &json!({"name": "Verb", "kind": "aux"})).unwrap();
+    engine.execute("track.new", &json!({"name": "Hw", "kind": "aux"})).unwrap();
+    let hw = engine.session().track_by_name("Hw").unwrap().id.0;
+    engine.execute("track.input", &json!({"tracks": [hw], "input": "In 3-4"})).unwrap();
+    let verb = engine.session().track_by_name("Verb").unwrap().id.0;
+    engine.execute("track.input", &json!({"tracks": [verb], "input": "none"})).unwrap();
+    let mut h = harness(engine);
+    open(&mut h, "Output for Vox");
+    type_text(&mut h, "v");
+    assert_eq!(h.query_all_by_label("Track: Hw").count(), 0, "a track on a hardware input is not offered");
+    assert_eq!(h.query_all_by_label("Track: Verb").count(), 1, "the typing list has the track");
+    press(&mut h, Key::Enter);
+    let s = h.state().engine.session();
+    let bus = s.bus_by_name("Verb").expect("a bus named after the destination").id;
+    assert_eq!(s.track_by_name("Verb").unwrap().mixer.input, Route::Bus(bus));
+    assert_eq!(s.track_by_name("Vox").unwrap().mixer.output, Route::Bus(bus));
+}
+
 /// The `rows` of the open menu that are drawn in bold; a screen reader hears of the same ones that another track uses them.
 fn in_use<'a>(h: &Harness<SoundApp>, rows: &[&'a str]) -> Vec<&'a str> {
     let bold = egui::FontFamily::Name("bold".into());
