@@ -164,6 +164,10 @@ pub struct MixEngine {
     /// Snapshot key of the session the strips/order were synced to.
     synced: (usize, usize, usize),
     order: Vec<usize>,
+    /// Snapshot key of the session `order` was worked out for. Every edit sent to playback re-syncs
+    /// (see [`MixEngine::adopt`]), on the audio thread: one that leaves the session's structure
+    /// alone (a fader or a knob) keeps the order it has instead of allocating a new one.
+    ordered: (usize, usize, usize),
     /// Current total compensation delay (samples) of the main mix: the slowest track and aux
     /// returns, and the master faders' inserts.
     pub latency: usize,
@@ -249,6 +253,7 @@ impl MixEngine {
             last_end: 0,
             synced: (0, 0, 0),
             order: Vec::new(),
+            ordered: (usize::MAX, usize::MAX, usize::MAX),
             latency: 0,
             track_latency: 0,
             aux_fed: Vec::new(),
@@ -575,7 +580,10 @@ impl MixEngine {
         let key = (structure_fingerprint(s), s.tracks.len(), s.busses.len());
         if key != self.synced {
             self.sync(s);
-            self.order = processing_order(s);
+            if key != self.ordered {
+                self.order = processing_order(s);
+                self.ordered = key;
+            }
             self.synced = key;
         }
     }
@@ -959,7 +967,8 @@ impl MixEngine {
         let src: &[Vec<f32>] = match &t.mixer.output {
             Route::Main | Route::Bus(_) if strip.out_extra.len > 0 => {
                 if strip.outbuf.len() != strip.buf.len() {
-                    strip.outbuf = vec![Vec::new(); strip.buf.len()];
+                    strip.outbuf.clear();
+                    strip.outbuf.resize_with(strip.buf.len(), || Vec::with_capacity(self.max_block));
                 }
                 for (d, src) in strip.outbuf.iter_mut().zip(strip.buf.iter()) {
                     d.clear();

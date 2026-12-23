@@ -1,6 +1,6 @@
 use super::clips::Key;
 use super::live_midi::LiveNotes;
-use super::strip::{PluginSlot, Strip};
+use super::strip::{HELD_NOTES, PluginSlot, Strip};
 use super::{ClipContent, CtrlKind, Range, SampleSource, Samples, Session, SourceAudio, Track};
 use std::sync::Arc;
 
@@ -103,7 +103,7 @@ pub(crate) fn schedule_notes(
             }
             if (on >= pos && on < end) || (chase && on < pos && off > pos) {
                 inst.plugin.note_on(usize::try_from(on - pos).unwrap_or(0), n.pitch, n.velocity);
-                if !held.contains(&n.pitch) && held.len() < 128 {
+                if !held.contains(&n.pitch) && held.len() < HELD_NOTES {
                     held.push(n.pitch);
                 }
             }
