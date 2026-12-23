@@ -51,8 +51,10 @@ Without a qualifying pan lane, routing uses the current static matrix. Mono send
 static send pan; stereo sends retain their left/right routing even when a stored static send pan
 is nonzero. Automated stereo-send pan is outside this contribution.
 
-A supported mute lane can override the static send mute, including unmuting it. Track mute and
-the existing solo/VCA suppression still take precedence. Pre-fader sends use the existing
+A supported mute lane can override the static send mute, including unmuting it. For post-fader
+sends, track mute and the existing solo/VCA suppression still take precedence. Pre-fader sends
+tap the signal before the track's mute, so those do not silence them: only the send's own mute
+and its lane do. Pre-fader sends use the existing
 pre-fader buffer, post-fader sends use the existing processed buffer, and send level keeps its
 current reader and timing policy.
 

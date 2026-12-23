@@ -22,12 +22,17 @@ struct Ring {
     channels: Vec<Vec<f32>>,
     next: usize,
     valid: usize,
+    discard_input: bool,
 }
 impl Ring {
-    fn new(n: usize) -> Self {
-        Self { channels: vec![vec![0.; HISTORY]; n], next: 0, valid: 0 }
+    fn new(n: usize, capacity: usize) -> Self {
+        Self { channels: vec![vec![0.; capacity]; n], next: 0, valid: 0, discard_input: false }
+    }
+    fn capacity(&self) -> usize {
+        self.channels[0].len()
     }
     fn add(&mut self, offset: usize, src: &[Vec<f32>], dst: &mut [Vec<f32>], frames: usize, warmed_on_edit: bool) -> (bool, bool) {
+        let capacity = self.capacity();
         let mut shifted = false;
         let mut direct_warmup = false;
         for ((ring, source), target) in self.channels.iter_mut().zip(src).zip(dst) {
@@ -36,23 +41,26 @@ impl Ring {
             for (input, output) in source.iter().zip(target).take(frames) {
                 ring[p] = *input;
                 let sample = if offset <= valid {
-                    let sample = ring[(p + HISTORY - offset) % HISTORY];
+                    let sample = ring[(p + capacity - offset) % capacity];
                     shifted |= sample != 0.;
                     sample
                 } else {
                     // Do not turn a live route edit into a period of silence. A newly prepared
                     // edge plays directly while it has no history; exact PDC begins once warm.
-                    let sample = if warmed_on_edit { *input } else { 0. };
+                    let sample = if warmed_on_edit && !self.discard_input { *input } else { 0. };
                     direct_warmup |= sample != 0.;
                     sample
                 };
                 *output += sample;
-                p = (p + 1) % HISTORY;
-                valid = (valid + 1).min(HISTORY - 1);
+                p = (p + 1) % capacity;
+                valid = (valid + 1).min(capacity - 1);
             }
         }
-        self.next = (self.next + frames) % HISTORY;
-        self.valid = (self.valid + frames).min(HISTORY - 1);
+        self.next = (self.next + frames) % capacity;
+        self.valid = (self.valid + frames).min(capacity - 1);
+        if self.valid == capacity - 1 {
+            self.discard_input = false;
+        }
         (shifted, direct_warmup)
     }
     fn reset(&mut self) {
@@ -60,6 +68,7 @@ impl Ring {
         // zero preroll, not the edit-safe warm-up pass.
         self.next = 0;
         self.valid = 0;
+        self.discard_input = false;
     }
 }
 
@@ -139,7 +148,7 @@ impl PreparedPathPdc {
         }
         let mut nodes = Vec::new();
         let mut edge_meta = Vec::new();
-        let mut budget = FLOAT_BUDGET;
+        let mut total_channels = 0usize;
         let mut max_channels = 0;
         let mut lineages = vec![Lineage::Empty; buses.len() + 1];
         let mut depth = vec![0u16; buses.len() + 1];
@@ -169,7 +178,7 @@ impl PreparedPathPdc {
                 if ch == 0 || ch > super::MAX_CHANNELS {
                     return None;
                 }
-                budget = budget.checked_sub(ch.checked_mul(HISTORY)?)?;
+                total_channels = total_channels.checked_add(ch)?;
                 max_channels = max_channels.max(ch);
                 edge_meta.push((Key { track: t.id, slot, dest: dest.clone(), format: fmt }, target, nodes.len(), ch));
             }
@@ -181,14 +190,21 @@ impl PreparedPathPdc {
             return None;
         }
         let block = block.clamp(16, 16_384);
-        budget.checked_sub(max_channels.checked_mul(block)?)?;
+        let budget = FLOAT_BUDGET.checked_sub(max_channels.checked_mul(block)?)?;
+        // Reserve less per edge in wide sessions, within the same fixed memory budget.
+        // Delays longer than this per-session capacity still use the existing fallback.
+        let per_channel = budget.checked_div(total_channels)?.min(HISTORY);
+        if per_channel < 2 {
+            return None;
+        }
+        let capacity = 1usize << (usize::BITS - 1 - per_channel.leading_zeros());
         let tracks: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (n.track, i)).collect();
         if tracks.len() != nodes.len() {
             return None;
         }
         let edge_indices = edge_meta.iter().enumerate().map(|(i, (k, _, _, _))| ((k.track, k.slot), i)).collect();
         let histories = edge_meta.iter().enumerate().map(|(i, (k, _, _, _))| (k.clone(), i)).collect();
-        let edges = edge_meta.into_iter().map(|(key, dest, src, ch)| Edge { key, dest, src, delay: 0, ring: Ring::new(ch) }).collect();
+        let edges = edge_meta.into_iter().map(|(key, dest, src, ch)| Edge { key, dest, src, delay: 0, ring: Ring::new(ch, capacity) }).collect();
         Some(Self {
             key: structure_fingerprint(s),
             rate: s.sample_rate.hz(),
@@ -229,7 +245,7 @@ impl PreparedPathPdc {
         }
         for e in &mut self.edges {
             e.delay = self.arrivals[e.dest] - self.nodes[e.src].arrival;
-            if e.delay >= HISTORY {
+            if e.delay >= e.ring.capacity() {
                 return false;
             }
         }
@@ -268,6 +284,17 @@ impl PreparedPathPdc {
             (false, false) => SignalAge::Empty,
         }
     }
+    /// Flush only the outgoing histories of a track leaving live input monitoring.
+    pub(crate) fn forget_track(&mut self, id: TrackId) {
+        if let Some(&i) = self.tracks.get(&id) {
+            let node = &self.nodes[i];
+            for edge in &mut self.edges[node.first..node.end] {
+                edge.ring.reset();
+                edge.ring.discard_input = true;
+            }
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
         self.warmed_on_edit = false;
         for e in &mut self.edges {
@@ -280,7 +307,9 @@ impl PreparedPathPdc {
         }
         self.warmed_on_edit = true;
         for e in &mut self.edges {
-            if let Some(&i) = old.histories.get(&e.key) {
+            if let Some(&i) = old.histories.get(&e.key)
+                && e.ring.capacity() == old.edges[i].ring.capacity()
+            {
                 std::mem::swap(&mut e.ring, &mut old.edges[i].ring);
             }
         }

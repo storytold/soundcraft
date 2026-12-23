@@ -19,7 +19,8 @@ pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: 
         seconds: pos as f64 / sr.as_f64().max(1.0),
         quarters: ticks / q,
         bar_start: s.tempo.bar_start_tick(bar) as f64 / q,
-        bar: bar - 1,
+        // A session file can number its first bar anything, up to the ends of the range.
+        bar: bar.saturating_sub(1),
     }
 }
 
@@ -62,6 +63,35 @@ impl Level<'_> {
             Level::Ramp { to, .. } => (*to > pos).then_some(*to),
         }
     }
+}
+
+/// What the faders that act on a strip, its own and its VCA master's, left its level at when a block ended.
+#[derive(Clone, Copy)]
+pub(crate) struct FaderEnd {
+    /// The level of each in dB. `None` while automation drives it.
+    set: [Option<f32>; 2],
+    /// Where the block was, and the level of both together there. A stopped transport stays at that place.
+    here: (Samples, f32),
+    /// The level of both together on the frame after it, had nobody moved them.
+    next: f32,
+}
+
+/// What goes on top of `faders` in the block of `frames` at `pos`. When a static fader moved since the previous block
+/// (a fader drag during playback), the level doesn't step at the block boundary: it goes on from what the faders stood
+/// at before the move, linearly in dB, and is back at the faders at the end of this one. A fresh strip (every offline
+/// bounce) has no previous level and renders as before.
+pub(crate) fn fader_ramp(before: &mut Option<FaderEnd>, faders: [Level<'_>; 2], pos: Samples, frames: usize) -> Level<'static> {
+    // An empty block renders nothing, so it must not consume a pending ramp.
+    let Some(last) = frames.checked_sub(1) else { return Level::Fixed(0.0) };
+    let to = pos.saturating_add(i64::try_from(last).unwrap_or(i64::MAX));
+    let db = |at: Samples| faders.iter().map(|l| l.at(at)).sum::<f32>();
+    let set = faders.map(|l| if let Level::Fixed(db) = l { Some(db) } else { None });
+    let Some(end) = before.replace(FaderEnd { set, here: (pos, db(pos)), next: db(to.saturating_add(1)) }) else { return Level::Fixed(0.0) };
+    let moved = end.set.iter().zip(&set).any(|(was, is)| was.is_some() && is.is_some() && was != is);
+    let was = if end.here.0 == pos { end.here.1 } else { end.next };
+    let start = was - db(pos);
+    // A one-frame block has no room for a ramp, so the new level applies at once.
+    if moved && last > 0 && start.is_finite() { Level::Ramp { from: pos, to, start, end: 0.0 } } else { Level::Fixed(0.0) }
 }
 
 /// A track's volume: its automation lane when the mode reads it, else the fader.
@@ -182,7 +212,7 @@ pub(crate) fn copy_with_gain(levels: &[Level<'_>], pos: Samples, frames: usize, 
     });
 }
 
-pub(crate) fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
+fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
     let base = t.mixer.pan.get(idx).copied().unwrap_or(if idx == 0 { 0.0 } else { 1.0 });
     if t.mixer.automation_mode.reads()
         && let Some(l) = t.lane(&AutoParam::Pan(u8::try_from(idx).unwrap_or(0)))
@@ -191,6 +221,16 @@ pub(crate) fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
         return l.value_at(pos, base);
     }
     base
+}
+
+/// Where the two channels of the track's strip go at `pos`. A mono instrument renders in stereo but has one panner: in
+/// the middle it leaves the channels left and right, and towards a side it brings both there.
+pub(crate) fn pan_pair(t: &Track, strip_channels: usize, pos: Samples) -> [f32; 2] {
+    let pan = pan_at(t, 0, pos);
+    if strip_channels == 2 && t.channels() == 1 {
+        return [(2.0 * pan - 1.0).max(-1.0), (2.0 * pan + 1.0).min(1.0)];
+    }
+    [pan, pan_at(t, 1, pos)]
 }
 
 /// Pan automation is read on a grid of [`PAN_STEP`] timeline samples rather than once per block,

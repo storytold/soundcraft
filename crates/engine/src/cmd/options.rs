@@ -1,5 +1,5 @@
 //! Options menu toggles and Setup › Session settings.
-use super::{CommandSpec, always, bad, bool_or, position_param, str_param};
+use super::{CommandSpec, always, bad, position_param, str_param};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
         toggle!("options.loop_playback", "Loop Playback", ["Options"], Some("Cmd+Shift+L"), loop_playback),
         toggle!("options.link_timeline_edit", "Link Timeline and Edit Selection", ["Options"], Some("Shift+/"), link_timeline_edit),
         toggle!("options.link_track_edit", "Link Track and Edit Selection", ["Options"], None, link_track_edit),
-        toggle!("options.insertion_follows_playback", "Insertion Follows Playback", ["Options"], None, insertion_follows_playback),
+        toggle!("options.insertion_follows_playback", "Insertion Follows Playback", ["Options"], Some("Ctrl+N"), insertion_follows_playback),
         toggle!("options.tab_to_transient", "Tab to Transient", ["Options"], Some("Cmd+Alt+Tab"), tab_to_transient),
         toggle!("options.mirrored_midi", "Mirrored MIDI Editing", ["Options"], None, mirrored_midi),
         toggle!("options.automation_follows_edit", "Automation Follows Edit", ["Options"], None, automation_follows_edit),
@@ -42,13 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             e.session_mut().edit.scrolling = m.clone();
             Ok(json!({"mode": m}))
         }),
-        cmd!(noundo "options.solo_mode", "Solo Mode", ["Options", "Solo Mode"], None, "{mode: sip|afl|pfl, latch?: bool, xor?: bool}", always, |e, p| {
-            let m = str_param(p, "mode").unwrap_or("sip").to_string();
-            let mut v = m.clone();
-            if bool_or(p, "xor", false) { v.push_str("+xor") }
-            e.session_mut().edit.solo_mode = v.clone();
-            Ok(json!({"mode": v}))
-        }),
+        cmd!(noundo "options.solo_mode", "Solo Mode", ["Options", "Solo Mode"], None, "{mode?: sip, xor?: bool} — what is left out keeps its value; AFL, PFL and Momentary are not available", always, solo_mode),
         cmd!(noundo "options.keyboard_focus", "Keyboard Focus", [], None, "{focus?: commands|clips|groups|none} — toggles Commands Keyboard Focus when omitted", always, |e, p| {
             let s = e.session_mut();
             let f = match str_param(p, "focus") {
@@ -90,6 +84,24 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// Solo Mode: Solo In Place, the only mode there is, with Latch (`xor: false`) or X-OR. Each call
+/// changes only what it names. AFL and PFL need a listen path the mixer doesn't have, and Momentary
+/// a held Solo key, so they are refused rather than stored as if they worked.
+fn solo_mode(e: &mut Engine, p: &Value) -> Result<Value> {
+    if let Some(m) = str_param(p, "mode").filter(|m| *m != "sip") {
+        return Err(match m {
+            "afl" | "pfl" | "momentary" => {
+                bad("options.solo_mode", format!("the `{m}` solo mode isn't available yet: solos are heard in place (sip)"))
+            }
+            _ => bad("options.solo_mode", format!("unknown solo mode `{m}`")),
+        });
+    }
+    let s = e.session_mut();
+    let xor = p.get("xor").and_then(Value::as_bool).unwrap_or(s.edit.solo_mode.contains("xor"));
+    s.edit.solo_mode = if xor { "sip+xor".into() } else { "sip".into() };
+    Ok(json!({"mode": s.edit.solo_mode}))
+}
+
 fn record_mode(e: &mut Engine, p: &Value, mode: &str) -> Result<Value> {
     let s = e.session_mut();
     let on = p.get("value").and_then(Value::as_bool).unwrap_or(s.edit.record_mode != mode);
@@ -126,4 +138,26 @@ fn session_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         s.name = n.to_string();
     }
     Ok(json!({"frame_rate": s.frame_rate.label(), "bit_depth": s.bit_depth, "sample_rate": s.sample_rate.hz()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+    use serde_json::json;
+
+    /// Solo Mode holds two choices: the mode (only Solo In Place exists) and Latch or X-OR. Each
+    /// call changes what it names and keeps the other; AFL and PFL are refused, not stored.
+    #[test]
+    fn solo_mode_keeps_the_other_choice_and_refuses_listen_modes() {
+        let mut e = Engine::default();
+        let mode = |e: &Engine| e.session().edit.solo_mode.clone();
+        assert_eq!(e.execute("options.solo_mode", &json!({"xor": true})).unwrap()["mode"], "sip+xor");
+        assert_eq!(e.execute("options.solo_mode", &json!({"mode": "sip"})).unwrap()["mode"], "sip+xor", "the mode alone keeps X-OR");
+        for listen in ["afl", "pfl", "momentary", "nonsense"] {
+            assert!(e.execute("options.solo_mode", &json!({"mode": listen})).is_err(), "{listen}");
+            assert_eq!(mode(&e), "sip+xor", "{listen}: nothing stored");
+        }
+        assert_eq!(e.execute("options.solo_mode", &json!({"xor": false})).unwrap()["mode"], "sip");
+        assert_eq!(e.execute("options.solo_mode", &json!({"mode": "sip", "xor": true})).unwrap()["mode"], "sip+xor");
+    }
 }

@@ -15,7 +15,7 @@ fn id_of(name: &str) -> String {
 fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let dir = fixture_dir();
     let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 6, "{found:?}");
+    assert_eq!(found.len(), 9, "{found:?}");
     let g = found.iter().find(|d| d.name == "Fixture Gain").unwrap();
     // `uid()` lays out the first 8 bytes differently on Windows (COM GUID order).
     let want = if cfg!(windows) { "vst3:001D0A5C111122223333444455556666" } else { "vst3:5C0A1D00111122223333444455556666" };
@@ -32,6 +32,9 @@ fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     assert!(s.is_instrument);
     let global = soundcraft_vst3_host::scan();
     assert!(global.iter().any(|d| d.id == g.id) && global.iter().any(|d| d.id == s.id));
+    if std::env::var_os("VST3_PATH").is_none() {
+        assert!(global.iter().all(|d| d.path.starts_with(dir)), "the harness scan reads no system folder: {global:?}");
+    }
 }
 
 #[test]
@@ -44,11 +47,23 @@ fn info_exposes_visible_params_with_plain_ranges() {
     assert_eq!(ids, vec!["7", "3", "12", "13", "14"], "hidden 9 and bypass 11 are skipped");
     let g = info.param("7").unwrap();
     assert_eq!((g.name, g.min, g.max, g.default, g.unit, g.taper), ("Gain", 0.0, 2.0, 1.0, Unit::Db, Taper::Linear));
+    assert!(g.automatable);
     let mode = info.param("3").unwrap();
     assert_eq!((mode.unit, mode.min, mode.max), (Unit::Choice, 0.0, 2.0));
-    assert_eq!(mode.choices, &["A", "B", "C"]);
+    // Choice labels come from the controller's text, which is main-thread only wherever editors
+    // are hosted: macOS, Windows and X11 (Linux, BSDs). No test thread here is the main thread,
+    // so the labels are step numbers. That info is provisional: the first lookup on the main
+    // thread replaces it with the real labels (`editor_main_thread`). Elsewhere the host's check
+    // is a stub and the labels are real.
+    if cfg!(any(target_os = "macos", windows, unix)) {
+        assert_eq!(mode.choices, &["0", "1", "2"], "test threads are not the main thread");
+    } else {
+        assert_eq!(mode.choices, &["A", "B", "C"]);
+    }
+    assert!(!mode.automatable, "kIsList alone does not set kCanAutomate");
     let f = info.param("12").unwrap();
     assert_eq!((f.unit, f.taper), (Unit::Hz, Taper::Log));
+    assert!(!f.automatable);
     assert!((f.min - 20.0).abs() < 1e-3 && (f.max - 20_000.0).abs() < 1e-1, "{f:?}");
     // Cached: the same leaked info every time.
     assert!(std::ptr::eq(info, soundcraft_vst3_host::plugin_info(&gain).unwrap()));
@@ -66,9 +81,16 @@ fn identity_mapped_param_text_is_read_on_the_main_thread_only() {
     let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert_eq!(ed.value_text("13", 0.375), None, "test threads are not the main thread");
+        assert_eq!(soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375), None, "the engine path too");
+        assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", "\u{2212}6.0 dB"), None);
     } else {
         assert_eq!(ed.value_text("13", 0.375).as_deref(), Some("\u{2212}6.0 dB"));
+        let shown = soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375).expect("level text");
+        let back = soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &shown).expect("round trip");
+        assert!((back - 0.375).abs() < 1e-6, "{shown} -> {back}");
     }
+    assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &"x".repeat(257)), None, "over 256 scalars is refused before the plugin parse");
+    assert_eq!(ed.value_from_text("13", &"x".repeat(257)), None, "over 256 scalars is refused before the editor parse");
 }
 
 #[test]
@@ -82,6 +104,22 @@ fn idle_reads_a_latency_the_plugin_has_not_announced_yet() {
     assert_eq!(p.latency(), 3, "no restartComponent came");
     p.idle();
     assert_eq!(p.latency(), 16);
+}
+
+#[test]
+fn a_plugin_that_takes_mono_in_with_stereo_out_makes_stereo_from_mono() {
+    let mono_in = id_of("Fixture Mono In");
+    assert!(soundcraft_vst3_host::mono_to_stereo(&mono_in));
+    assert!(!soundcraft_vst3_host::mono_to_stereo(&id_of("Fixture Gain")), "it takes the same width in and out");
+    assert!(!soundcraft_vst3_host::mono_to_stereo(&id_of("Fixture Synth")), "no input");
+    assert!(!soundcraft_vst3_host::mono_to_stereo(&id_of("Fixture Any Layout")), "accepting every layout says nothing");
+    // On a stereo strip it runs in that layout, and hears both sides.
+    let mut p = soundcraft_vst3_host::create(&mono_in).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64], vec![0.5f32; 64]];
+    p.process(&mut io, 64);
+    assert!(io[0][32] > 0.0, "the right input is heard");
+    assert!(io[0][32] > io[1][32], "its two sides differ: {} {}", io[0][32], io[1][32]);
 }
 
 #[test]
@@ -173,6 +211,56 @@ fn synth_plays_notes_at_their_offsets() {
     assert!(mono[0].iter().all(|&x| (x - 1.0).abs() < 1e-6), "the note is still held");
 }
 
+/// The gain fixture with a constant input, so the output is its gain (plain, 0 to 2) at each
+/// sample. MIDI CC 5 drives the same parameter "7".
+fn gain_block(p: &mut Box<dyn soundcraft_dsp::Plugin>) -> Vec<f32> {
+    let mut io = vec![vec![1.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    io.remove(0)
+}
+
+fn prepared_gain() -> Box<dyn soundcraft_dsp::Plugin> {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p
+}
+
+/// A host value and a controller point for one parameter at the same sample: the later call wins,
+/// whichever of the two it is.
+#[test]
+fn at_a_shared_sample_the_later_of_host_value_and_controller_wins() {
+    let cc = 2.0 * 32.0 / 127.0;
+    let mut p = prepared_gain();
+    p.midi(0, [0xB0, 5, 32]);
+    assert!(p.set_param("7", 2.0));
+    let out = gain_block(&mut p);
+    assert!((out[0] - 2.0).abs() < 1e-6, "the newer host value lost to an older controller point: {}", out[0]);
+    assert!((gain_block(&mut p)[63] - 2.0).abs() < 1e-6, "the host value did not stay");
+
+    let mut p = prepared_gain();
+    assert!(p.set_param("7", 2.0));
+    p.midi(0, [0xB0, 5, 32]);
+    let out = gain_block(&mut p);
+    assert!((out[0] - cc).abs() < 1e-6, "the newer controller point lost to an older host value: {}", out[0]);
+    assert!((gain_block(&mut p)[63] - cc).abs() < 1e-6, "the older host value came back");
+}
+
+/// A host value and later controller points for one parameter in one block all reach the
+/// processor, each at its own offset.
+#[test]
+fn a_host_value_and_later_controller_points_in_one_block_all_arrive() {
+    let (cc1, cc2) = (2.0 * 32.0 / 127.0, 2.0 * 96.0 / 127.0);
+    let mut p = prepared_gain();
+    assert!(p.set_param("7", 2.0));
+    p.midi(20, [0xB0, 5, 32]);
+    p.midi(40, [0xB0, 5, 96]);
+    let out = gain_block(&mut p);
+    for (range, want) in [(0..20, 2.0), (20..40, cc1), (40..64, cc2)] {
+        assert!(out[range.clone()].iter().all(|x| (x - want).abs() < 1e-6), "{range:?} should be {want}: {out:?}");
+    }
+    assert!((gain_block(&mut p)[63] - cc2).abs() < 1e-6, "an older value came back");
+}
+
 #[test]
 fn reset_after_all_notes_off_still_releases_held_voices() {
     let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
@@ -196,6 +284,29 @@ fn reset_after_all_notes_off_still_releases_held_voices() {
     assert!(io[0].iter().all(|x| x.abs() < 1e-6), "voice still sounding after reset: {}", io[0][63]);
 }
 
+/// A reset (stop, locate, play) drops what an effect still holds from before it (#2011): the
+/// next block starts from silence, not from the old tail.
+#[test]
+fn reset_drops_what_an_effect_still_holds() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Echo")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0][0] > 0.1, "the fixture carries its input into the next block");
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    p.reset();
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io.iter().flatten().all(|x| x.abs() < 1e-6), "the old tail after a reset: {}", io[0][0]);
+    // And it plays on as before once reset.
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0][1] > 0.1);
+}
+
 #[test]
 fn many_instances_create_and_drop_cleanly() {
     let (g, s) = (id_of("Fixture Gain"), id_of("Fixture Synth"));
@@ -209,13 +320,15 @@ fn many_instances_create_and_drop_cleanly() {
 }
 
 /// Smoke test against whatever real VST3 plugins are installed (none are required): scan, then
-/// instantiate, prepare and process each one briefly. Set `SOUNDCRAFT_VST3_SMOKE=1` to run it.
+/// instantiate, prepare and process each one briefly. Set `SOUNDCRAFT_VST3_SMOKE=1` to run it, on its
+/// own: it turns the system folders back on.
 #[test]
 fn installed_plugins_smoke() {
     if std::env::var_os("SOUNDCRAFT_VST3_SMOKE").is_none() {
         return;
     }
-    for d in soundcraft_vst3_host::scan() {
+    soundcraft_vst3_host::set_system_folders(true);
+    for d in soundcraft_vst3_host::rescan() {
         eprintln!("found {} ({}) {:?} [{}] at {}", d.name, d.vendor, d.category, d.sub_categories.join("|"), d.path.display());
         let info = soundcraft_vst3_host::plugin_info(&d.id);
         eprintln!(
@@ -268,6 +381,17 @@ fn state_saves_component_and_controller_and_restores_them() {
         assert!(!q.load_state(bad), "{bad:?}");
     }
     assert_eq!(q.param("7"), Some(1.0));
+}
+
+/// A controller point queued before a state load is dropped with the other queued changes, so it
+/// cannot overwrite the loaded value in the next block.
+#[test]
+fn a_controller_point_queued_before_a_state_load_is_dropped() {
+    let mut p = prepared_gain();
+    p.midi(0, [0xB0, 5, 32]);
+    assert!(p.load_state(&0.5f64.to_le_bytes()));
+    let out = gain_block(&mut p);
+    assert!(out.iter().all(|&x| (x - 1.0).abs() < 1e-6), "the older controller point replaced the loaded value: {:?}", &out[..4]);
 }
 
 #[test]
@@ -384,6 +508,7 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     assert!(ed.idle().is_empty());
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert!(ed.open().unwrap_err().contains("main thread"), "test threads are not the main thread");
+        assert!(p.editor_resize(640, 480).unwrap_err().contains("main thread"), "no view is created off the main thread");
     } else {
         assert!(ed.open().is_err(), "unsupported elsewhere");
     }
@@ -391,6 +516,7 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     // The synth's controller has no view.
     let synth = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Synth")).unwrap();
     assert!(synth.editor_size().is_err());
+    assert!(synth.editor_resize(640, 480).is_err());
 }
 
 fn block_of(p: &mut soundcraft_vst3_host::Vst3Plugin, sample: f32) -> f32 {
@@ -446,6 +572,22 @@ fn reactivate_sends_every_parameter_again_when_the_plugin_forgot_them() {
     p.reactivate().unwrap();
     assert_eq!(block(&mut p), 1.5, "the saved value was queued again after the plugin reset itself");
     set_fixture_activation_mode(false, false);
+}
+
+/// The resend after a reactivation is the host value written before a controller point that came
+/// in meanwhile, so at their shared sample the controller point still wins.
+#[test]
+fn a_resent_host_value_does_not_beat_a_later_controller_point() {
+    use soundcraft_dsp::Plugin;
+    let mut p = fixture_gain();
+    assert!(Plugin::set_param(&mut p, "7", 2.0));
+    Plugin::midi(&mut p, 0, [0xB0, 5, 32]);
+    p.reactivate().unwrap();
+    let mut io = vec![vec![1.0f32; 64]; 2];
+    Plugin::process(&mut p, &mut io, 64);
+    let cc = 2.0 * 32.0 / 127.0;
+    assert!((io[0][0] - cc).abs() < 1e-6, "the resent value replaced the later controller point: {}", io[0][0]);
+    assert!((io[0][63] - cc).abs() < 1e-6, "the older host value came back: {}", io[0][63]);
 }
 
 #[test]

@@ -2,9 +2,11 @@ use super::drag::fade_drag_preview;
 use super::input::{clip_gain_icon, near_fade_midpoint};
 use super::layout::{sample_at, x_of};
 use super::{
-    Align2, AutoParam, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp,
-    Stroke, StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
+    Align2, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp, Stroke,
+    StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
 };
+use crate::theme::selected_body_over;
+use soundcraft_time::{FrameRate, GridScale, SampleRate, Timecode};
 use std::borrow::Borrow;
 use std::sync::Arc;
 
@@ -47,11 +49,8 @@ impl GridLines {
             lines.bars = bar.lines(view.start, view.end, sr, &s.tempo, s.frame_rate, 600).into_iter().map(|at| x_of(s, tl, at)).collect();
         }
         if s.edit.grid_lines {
-            let step_px = s.edit.grid.step_samples(view.start, sr, &s.tempo, s.frame_rate) as f64 / s.edit.zoom.samples_per_px;
-            if s.edit.grid_clips_markers || step_px > 7.0 {
-                let visible_columns = tl.width().ceil().clamp(1.0, 16_384.0) as usize;
-                lines.grid = s.grid_lines(view.start, view.end, visible_columns).into_iter().map(|at| x_of(s, tl, at)).collect();
-            }
+            let visible_columns = tl.width().ceil().clamp(1.0, 16_384.0) as usize;
+            lines.grid = visible_grid(s, view, visible_columns).into_iter().map(|at| x_of(s, tl, at)).collect();
         }
         lines
     }
@@ -65,6 +64,157 @@ impl GridLines {
                 painter.line_segment([pos2(x, lane.min.y), pos2(x, lane.max.y)], Stroke::new(1.0, col));
             }
         }
+    }
+}
+
+/// Narrowest spacing, in points, at which Grid lines are drawn.
+pub(super) const GRID_MIN_PX: f64 = 7.0;
+/// Spacings, in seconds, for a Grid still too dense at its largest value of its kind.
+const COARSE_SECONDS: [f64; 13] = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0];
+
+/// Grid lines across `view`, at most `max`. A Grid too dense to draw shows the nearest coarser spacing
+/// that is not, so a Grid stays visible at every zoom: larger plain values of the same kind, then
+/// every 2nd, 4th, 8th… bar for a musical Grid, every 2nd, 4th… foot for Feet+Frames, every 2nd,
+/// 4th… timecode second for Timecode, or whole seconds otherwise. A coarser spacing is used only if
+/// every gap between its lines is wide enough.
+pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples> {
+    let (sr, map, rate, spp) = (s.sample_rate, &s.tempo, s.frame_rate, s.edit.zoom.samples_per_px.max(0.01));
+    let wide = |g: GridValue| g.step_samples(view.start, sr, map, rate) as f64 / spp > GRID_MIN_PX;
+    let grid = s.edit.grid;
+    if s.edit.grid_clips_markers || wide(grid) {
+        return s.grid_lines(view.start, view.end, max);
+    }
+    // The Session's own Grid origin: Timecode lines count from the session's timecode start.
+    let origin = if grid.scale() == GridScale::Timecode { s.timecode_start } else { 0 };
+    let lines_up_to = |g: GridValue, max: usize| match g {
+        GridValue::FeetFrames(v) => v.lines(view.start, view.end, sr, rate, s.feet_frames_start(), max),
+        _ => g
+            .lines(view.start.saturating_add(origin), view.end.saturating_add(origin), sr, map, rate, max)
+            .into_iter()
+            .map(|at| at.saturating_sub(origin))
+            .collect(),
+    };
+    let lines = |g: GridValue| lines_up_to(g, max);
+    // Dotted and triplet lines restart at each bar, so their gaps are uneven: step through plain values.
+    let mut g = match grid {
+        GridValue::Note { value, .. } => GridValue::Note { value, dotted: false, triplet: false },
+        g => g,
+    };
+    loop {
+        // A musical value's step at the view's start can be a short bar before a tempo change while
+        // the lines actually drawn are far enough apart, so when the quick check fails it is judged
+        // by its first two visible lines; any narrow gap still fails the full check below.
+        if wide(g) || (g.scale() == GridScale::BarsBeats && spaced(&lines_up_to(g, 2), spp)) {
+            let candidate = lines(g);
+            if spaced(&candidate, spp) {
+                return candidate;
+            }
+        }
+        let up = g.stepped(true);
+        if up == g {
+            break;
+        }
+        g = up;
+    }
+    match grid {
+        GridValue::Note { .. } => {
+            let at_start = map.bar_beat_at_tick(map.samples_to_ticks(view.start, sr)).bar;
+            let bar_start = |b| map.tick_to_samples(map.bar_start_tick(b), sr);
+            every_nth(view, max, spp, map.bar_beat_at_tick(0).bar, at_start, bar_start)
+        }
+        GridValue::FeetFrames(_) => {
+            // Foot `i` starts at frame 16 i less the counter's frame origin, so the feet count from
+            // the same origin as the ruler's labels (the lines need not sit on the ruler's ticks).
+            let ff_origin = s.feet_frames_start();
+            let (num, den) = rate.rational();
+            let frame = (i128::from(view.start) * i128::from(num)).div_euclid((i128::from(sr.hz()) * i128::from(den)).max(1));
+            let foot = (frame + i128::from(ff_origin)).div_euclid(16);
+            let at_start = i64::try_from(foot).unwrap_or(if foot < 0 { i64::MIN } else { i64::MAX });
+            let foot_start = |i: i64| rate.samples_at_frame(i.saturating_mul(16).saturating_sub(ff_origin), sr);
+            every_nth(view, max, spp, 0, at_start, foot_start)
+        }
+        GridValue::Timecode(_) | GridValue::Frames(_) => {
+            // Whole timecode seconds, every 2nd, 4th… counted from timecode zero, the same origin as
+            // the ruler's labels (the lines need not sit on the ruler's ticks).
+            // Second `k` is the label k seconds after zero, mapped to its frame and sample exactly,
+            // and the index at the view's start is read from the label there, so nothing is divided
+            // by a rounded second and late positions do not drift at fractional rates.
+            let line = |k: i64| rate.samples_at_frame(timecode_second_frame(k, rate), sr).saturating_sub(origin);
+            every_nth(view, max, spp, 0, timecode_second_at(view.start, line, rate, sr, origin), line)
+        }
+        _ => COARSE_SECONDS.iter().map(|&sec| GridValue::Seconds(sec)).filter(|g| wide(*g)).map(lines).find(|l| spaced(l, spp)).unwrap_or_default(),
+    }
+}
+
+/// The frame at which timecode second `k` (counted from timecode zero, negative before it) begins:
+/// its label with zero frames, or the first label of a drop-frame minute that skips frames 0 and 1
+/// (0 to 3 at 59.94).
+///
+/// This and [`timecode_second_at`] repeat craft-time's drop-frame second rule, which is private
+/// there; they should move into craft-time once it offers a public second-to-line mapping.
+fn timecode_second_frame(k: i64, rate: FrameRate) -> i64 {
+    let seconds = k.unsigned_abs();
+    let minutes = seconds / 60;
+    let dropped = rate.is_drop() && seconds.is_multiple_of(60) && !minutes.is_multiple_of(10);
+    Timecode {
+        negative: k < 0,
+        hours: i64::try_from(seconds / 3600).unwrap_or(i64::MAX),
+        minutes: i64::try_from(minutes % 60).unwrap_or(0),
+        seconds: i64::try_from(seconds % 60).unwrap_or(0),
+        frames: if dropped { if rate.nominal() >= 60 { 4 } else { 2 } } else { 0 },
+    }
+    .to_frames(rate)
+}
+
+/// The index of the last timecode second whose `line` is at or before `pos`, read from the timecode
+/// label at `pos` and corrected by at most a step either way at a second's edge.
+fn timecode_second_at(pos: Samples, line: impl Fn(i64) -> Samples, rate: FrameRate, sr: SampleRate, origin: Samples) -> i64 {
+    let tc = Timecode::from_frames(rate.frames_at(pos.saturating_add(origin), sr), rate);
+    let magnitude = tc.hours.saturating_mul(3600).saturating_add(tc.minutes * 60).saturating_add(tc.seconds);
+    let mut k = if tc.negative { magnitude.saturating_neg() } else { magnitude };
+    for _ in 0..2 {
+        if line(k) > pos {
+            k = k.saturating_sub(1);
+        } else if line(k.saturating_add(1)) <= pos {
+            k = k.saturating_add(1);
+        }
+    }
+    k
+}
+
+/// Whether every gap between neighbouring `lines` is wider than [`GRID_MIN_PX`].
+fn spaced(lines: &[Samples], spp: f64) -> bool {
+    lines.windows(2).all(|pair| pair[1].saturating_sub(pair[0]) as f64 / spp > GRID_MIN_PX)
+}
+
+/// The lines at `at(i)` across `view` for every `n`th index `i` counted from `first`, with `n` the
+/// smallest power of two that keeps every gap wider than [`GRID_MIN_PX`]; `at_start` is the index at
+/// `view.start`. Gaps are measured, not taken from a nominal length, since bars change length with
+/// the tempo; a stride is dropped at its first narrow gap, so trying the finer ones costs little.
+fn every_nth(view: Range, max: usize, spp: f64, first: i64, at_start: i64, at: impl Fn(i64) -> Samples) -> Vec<Samples> {
+    const LIMIT: i64 = 1 << 40;
+    let mut n: i64 = 2;
+    'stride: loop {
+        let mut i = first.saturating_add(at_start.saturating_sub(first).div_euclid(n).saturating_mul(n));
+        let mut out: Vec<Samples> = Vec::new();
+        while out.len() < max {
+            let line = at(i);
+            if line >= view.end {
+                break;
+            }
+            if line >= view.start {
+                if n < LIMIT && out.last().is_some_and(|&last| line.saturating_sub(last) as f64 / spp <= GRID_MIN_PX) {
+                    n *= 2;
+                    continue 'stride;
+                }
+                out.push(line);
+            }
+            match i.checked_add(n) {
+                Some(next) => i = next,
+                None => break,
+            }
+        }
+        return out;
     }
 }
 
@@ -155,15 +305,19 @@ pub(super) fn trim_lane_preview(app: &SoundApp, s: &Session, track: &Track) -> O
     Some((preview, on_top))
 }
 
+/// Where the pass's plan will place `len` recorded samples; the selection and Loop Record can change while it runs.
+pub(super) fn live_take_span(app: &SoundApp, len: Samples) -> Option<(Samples, Range)> {
+    let (start, pass) = app.take_plan.as_ref().map_or((app.record_start, None), |plan| (plan.start, plan.pass));
+    soundcraft_engine::io::live_span(start, pass, app.punch, len)
+}
+
 /// The take `track` is recording, drawn in red as it grows, as in Pro Tools.
 pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
     let Some(rec) = &app.recorder else { return };
     let Some(take) = rec.live_take(track.id) else { return };
     let block_len = soundcraft_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rec.sample_rate.max(1));
     let len = soundcraft_time::to_samples(take.first().map_or(0, Vec::len) as f64 * block_len);
-    let sel = s.edit.selection;
-    let (start, pass) = if s.edit.loop_record && !sel.is_empty() { (sel.start, Some(sel.len())) } else { (app.record_start, None) };
-    let Some((origin, span)) = soundcraft_engine::io::live_span(start, pass, app.punch, len) else { return };
+    let Some((origin, span)) = live_take_span(app, len) else { return };
     let r = Rect::from_min_max(pos2(x_of(s, tl, span.start), lane.min.y + 1.0), pos2(x_of(s, tl, span.end), lane.max.y - 1.0));
     let t = Tokens::current();
     let (body, _, wave) = clip_colors([t.rec.r(), t.rec.g(), t.rec.b()], false);
@@ -207,6 +361,8 @@ pub(super) struct ClipLane<'a> {
     pub(super) sorted: bool,
     pub(super) tl: Rect,
     pub(super) lane: Rect,
+    /// The lane's fill, which shows through clips drawn with transparency.
+    pub(super) backdrop: Color32,
 }
 
 /// Where and in what colours one clip is drawn, shared by the parts of `draw_clip`.
@@ -226,47 +382,168 @@ struct ClipGeom<'a> {
     prev: Option<&'a Clip>,
     /// How the clip meets its neighbours in its playlist (see [`clip_cuts`]).
     cut: ClipCut,
+    /// The pitch range a MIDI clip's notes are drawn across (see [`midi_pitch_span`]).
+    pitches: (u8, u8),
+    /// The x span drawn in the selected colours: the whole clip when it is selected, the part the
+    /// time selection covers when it covers only part, else none. Muted and dimmed clips keep
+    /// their own look, so it is none for them.
+    covered: Option<(f32, f32)>,
+    /// The body colour of the `covered` span.
+    covered_body: Color32,
+}
+
+impl ClipGeom<'_> {
+    /// The clip's x spans left of, inside and right of `covered`, each with whether it is drawn
+    /// in the selected colours.
+    fn spans(&self) -> [(f32, f32, bool); 3] {
+        let (a, b) = self.covered.unwrap_or((self.x1, self.x1));
+        [(self.x0, a, false), (a, b, true), (b, self.x1, false)]
+    }
+
+    /// Draws the line through `pts` across the clip with [`mark_line`]: once per non-empty span,
+    /// clipped to it, in that span's ink. The points are moved into the last shape drawn, so a
+    /// clip drawn in one span clones none of them.
+    fn mark_line(&self, painter: &egui::Painter, pts: Vec<Pos2>, width: f32, alpha: u8) {
+        let spans = self.spans();
+        let shown = |(from, to, _): &(f32, f32, bool)| to > from;
+        let last = spans.iter().rposition(shown);
+        let mut pts = Some(pts);
+        for (i, &(from, to, selected)) in spans.iter().enumerate().filter(|(_, span)| shown(span)) {
+            let p = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_x_y_ranges(from..=to, self.r.y_range())));
+            let Some(line) = (if Some(i) == last { pts.take() } else { pts.clone() }) else { return };
+            mark_line(&p, line, width, selected, alpha);
+        }
+    }
+}
+
+/// White, at a chosen alpha: the ink of lines drawn on an unselected clip body.
+pub(super) fn mark_ink(alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, alpha)
+}
+
+/// The near-black core of a line drawn on a selected clip body: 3:1 on the darkest one.
+pub(super) const MARK_CORE: Color32 = Color32::from_rgba_premultiplied(14, 14, 15, 220);
+/// The light halo under `MARK_CORE`, so the line also reads where it crosses the selected
+/// clip's near-black waveform.
+pub(super) const MARK_HALO: Color32 = Color32::from_rgba_premultiplied(160, 160, 160, 160);
+
+/// A line drawn straight on a clip body (the gain line, a fade curve). On an unselected body it
+/// is white at `alpha`; on a selected one, a near-black core over a light halo one point wider on
+/// each side, so it reads on the bright body and across the near-black waveform alike.
+fn mark_line(painter: &egui::Painter, pts: Vec<Pos2>, width: f32, selected: bool, alpha: u8) {
+    if selected {
+        painter.add(Shape::line(pts.clone(), Stroke::new(width + 2.0, MARK_HALO)));
+        painter.add(Shape::line(pts, Stroke::new(width, MARK_CORE)));
+    } else {
+        painter.add(Shape::line(pts, Stroke::new(width, mark_ink(alpha))));
+    }
+}
+
+/// How opaque the clip gain line and its breakpoints are on an unselected body.
+pub(super) const GAIN_LINE_ALPHA: u8 = 170;
+
+/// The lowest and highest pitch a MIDI clip's lane shows, worked out once per clip and frame: its
+/// notes with a little room, or two octaves around middle C when it has none.
+fn midi_pitch_span(clip: &Clip) -> (u8, u8) {
+    let ClipContent::Midi { sequence } = &clip.content else { return (48, 72) };
+    let (lo, hi) = sequence.notes.iter().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
+    if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) }
 }
 
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
 pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
-    let ClipLane { app, painter, s, track, tl, lane, .. } = *cl;
+    let ClipLane { app, painter, s, track, tl, lane, backdrop, .. } = *cl;
     let r = clip_rect(s, tl, lane, clip);
     let (x0, x1) = (r.min.x, r.max.x);
-    let selected = s.edit.selected_clips.contains(&clip.id)
-        || (s.edit.selected_tracks.contains(&track.id)
-            && !s.edit.selection.is_empty()
-            && s.edit.selection.start <= clip.start
-            && s.edit.selection.end >= clip.end());
+    // The time selection counts on a selected track only.
+    let range = (s.edit.selected_tracks.contains(&track.id) && !s.edit.selection.is_empty()).then_some(s.edit.selection);
+    let selected = s.edit.selected_clips.contains(&clip.id) || range.is_some_and(|sel| sel.start <= clip.start && sel.end >= clip.end());
+    let greyed = clip.muted || dim;
     let color = clip.color.unwrap_or(track.color);
-    let (mut body, _, mut wave) = clip_colors(color, selected);
-    if clip.muted || dim {
-        body = body.gamma_multiply(0.45);
-        wave = Color32::from_rgb(70, 70, 70);
-    }
-    let body = if s.edit.flag("view.clip.transparency") { body.gamma_multiply(0.55) } else { body };
-    let corners = cut.corners();
-    let outline = Stroke::new(1.0, CLIP_OUTLINE);
-    if cut.right {
-        // The cut's single line is drawn by the next clip: stroke past our right edge and clip it away.
-        painter.rect_filled(r, corners, body);
-        let past = Rect::from_min_max(r.min, pos2(r.max.x + 2.0, r.max.y));
-        painter.with_clip_rect(painter.clip_rect().intersect(r)).rect_stroke(past, corners, outline, StrokeKind::Inside);
-    } else {
-        painter.rect(r, corners, body, outline, StrokeKind::Inside);
-    }
+    let paint = |selected: bool| {
+        let (mut body, _, mut wave) = clip_colors(color, selected);
+        if greyed {
+            body = body.gamma_multiply(0.45);
+            wave = Color32::from_rgb(70, 70, 70);
+        }
+        // See-through, a selected body is lifted against the lane under it, so its waveform
+        // still reads on what shows.
+        let body = match s.edit.flag("view.clip.transparency") {
+            true if selected && !greyed => selected_body_over(color, backdrop, CLIP_TRANSPARENCY),
+            true => body.gamma_multiply(CLIP_TRANSPARENCY),
+            false => body,
+        };
+        (body, wave)
+    };
     // The body is the whole clip: the name is a small pill drawn over it (see `draw_clip_pills`).
     let body_r = r;
     let vis = body_r.intersect(lane);
     // The waveform and fade curve share the same temporary envelope every frame.
     let (fade_in, fade_out) = clip_preview_fades(clip, app.gesture.as_ref().filter(|_| !dim));
     let prev = crossfade_partner(cl.clips, clip);
-    let g = ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut };
-    draw_clip_content(cl, clip, &g);
+    let pitches = midi_pitch_span(clip);
+    let (body, wave) = paint(selected);
+    let mut g =
+        ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut, pitches, covered: None, covered_body: body };
+    // A clip the selection covers only in part is drawn in up to three side-by-side parts, the
+    // covered one in the selected colours, so every point of it is painted once: it looks the
+    // same as a clip the selection covers whole, transparency included. Muted and dimmed clips keep
+    // their grey look; the selection's edge marks them.
+    let part = range.filter(|sel| !selected && !greyed && sel.overlaps(&clip.range())).map(|sel| {
+        // Both neighbours clip at the same physical pixel, so they meet with no seam or overlap.
+        let ppp = painter.ctx().pixels_per_point();
+        let snap = |x: f32| (x * ppp).round() / ppp;
+        (snap(x_of(s, tl, sel.start).max(x0)), snap(x_of(s, tl, sel.end).min(x1)))
+    });
+    g.covered = match part {
+        Some((a, b)) if b > a => {
+            g.covered_body = paint(true).0;
+            Some((a, b))
+        }
+        _ if selected && !greyed => Some((x0, x1)),
+        _ => None,
+    };
+    match part {
+        Some((a, b)) if b > a => {
+            for (from, to, covered) in [(x0, a, false), (a, b, true), (b, x1, false)] {
+                if to <= from {
+                    continue;
+                }
+                let seg = Rect::from_x_y_ranges(from..=to, r.y_range());
+                let clipped = painter.with_clip_rect(painter.clip_rect().intersect(seg));
+                let (body, wave) = paint(covered);
+                draw_clip_body(&clipped, r, cut, body);
+                let cl = ClipLane { painter: &clipped, ..*cl };
+                draw_clip_content(&cl, clip, &ClipGeom { vis: vis.intersect(seg), body, wave, selected: covered, ..g });
+            }
+        }
+        _ => {
+            draw_clip_body(painter, r, cut, body);
+            draw_clip_content(cl, clip, &g);
+        }
+    }
     draw_crossfade_tail(cl, &g);
     draw_gain_line(cl, clip, &g);
     draw_fades(cl, clip, &g);
     draw_clip_overlays(cl, clip, &g);
+}
+
+/// How opaque a clip body is with Clip Transparency on.
+pub(super) const CLIP_TRANSPARENCY: f32 = 0.55;
+
+/// The clip's filled body and outline. With a cut on the right, the single line between the two
+/// clips is drawn by the next one.
+fn draw_clip_body(painter: &egui::Painter, r: Rect, cut: ClipCut, body: Color32) {
+    let corners = cut.corners();
+    let outline = Stroke::new(1.0, CLIP_OUTLINE);
+    if cut.right {
+        // Stroke past our right edge and clip it away.
+        painter.rect_filled(r, corners, body);
+        let past = Rect::from_min_max(r.min, pos2(r.max.x + 2.0, r.max.y));
+        painter.with_clip_rect(painter.clip_rect().intersect(r)).rect_stroke(past, corners, outline, StrokeKind::Inside);
+    } else {
+        painter.rect(r, corners, body, outline, StrokeKind::Inside);
+    }
 }
 
 /// The clip body: waveform, MIDI notes or the offline notice.
@@ -301,23 +578,32 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
                     }
                 }
             } else {
-                painter.text(
+                text_pill(
+                    &painter.with_clip_rect(painter.clip_rect().intersect(body_r)),
                     body_r.center(),
                     Align2::CENTER_CENTER,
-                    crate::localization::text("media offline"),
+                    crate::localization::text("media offline").to_owned(),
                     regular(10.0),
-                    Color32::from_rgb(220, 120, 120),
+                    Color32::WHITE,
                 );
             }
         }
         ClipContent::Video { .. } => {} // thumbnails: video_track::draw_lane
         ClipContent::Midi { sequence } => {
-            let (lo, hi) = sequence.notes.iter().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
-            let (lo, hi) = if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) };
+            let (lo, hi) = g.pitches;
             let span = f32::from(hi.saturating_sub(lo).max(1));
             let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+            // Only the notes that can show under `vis` (one part of a partly selected clip) are
+            // converted. A note is drawn at least 2 points wide, so one ending up to 2 points
+            // before `vis` may still reach into it. A note's ends round to the nearest sample, so the
+            // window reaches one sample further each way, then the drawn x decides.
+            let ticks_at = |x: f32, pad: Samples| s.tempo.samples_to_ticks((sample_at(s, tl, x) + pad).max(0), s.sample_rate) - base;
+            let shown = ticks_at(vis.min.x - 2.0, -1)..=ticks_at(vis.max.x, 1);
             let p = painter.with_clip_rect(vis);
             for n in &sequence.notes {
+                if n.start > *shown.end() || n.start + n.length < *shown.start() {
+                    continue;
+                }
                 let a = s.tempo.tick_to_samples(base + n.start, s.sample_rate);
                 let b = s.tempo.tick_to_samples(base + n.start + n.length, s.sample_rate).min(clip.end());
                 let nx0 = x_of(s, tl, a);
@@ -353,12 +639,17 @@ fn draw_crossfade_tail(cl: &ClipLane<'_>, g: &ClipGeom<'_>) {
         && let Some(audio) = s.pool.get(*source)
     {
         let xf = Rect::from_min_max(pos2(x0, body_r.min.y), pos2(x_of(s, tl, prev.end()).min(x1), body_r.max.y)).intersect(vis);
-        let tail = if prev.muted || dim {
-            Color32::from_rgb(70, 70, 70)
-        } else {
-            clip_colors(prev.color.unwrap_or(track.color), false).2.gamma_multiply(0.6)
+        let tail = |selected: bool| {
+            if prev.muted || dim { Color32::from_rgb(70, 70, 70) } else { crate::theme::crossfade_tail(prev.color.unwrap_or(track.color), selected) }
         };
-        crate::waveform::draw(crate::waveform::Canvas { painter: &painter.with_clip_rect(xf), s, tl }, prev, audio, track.channels(), body_r, tail);
+        // The tail takes the colours of the part of this clip it lies over.
+        for (from, to, selected) in g.spans() {
+            let part = Rect::from_x_y_ranges(from.max(xf.min.x)..=to.min(xf.max.x), xf.y_range());
+            if part.width() > 0.0 {
+                let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(painter.clip_rect().intersect(part)), s, tl };
+                crate::waveform::draw(canvas, prev, audio, track.channels(), body_r, tail(selected));
+            }
+        }
     }
 }
 
@@ -369,56 +660,83 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     // Clip gain line, drawn from the same points its hit-test uses.
     let show_gain = s.edit.flag("view.clip.gain_line") && (!clip.gain_env.is_empty() || clip.gain_db.abs() > 0.01 || track.view == "clip_gain");
     if show_gain && body_r.height() > 12.0 {
-        let col = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
         let pts = super::gain_line::line_points(s, tl, clip, body_r);
         // Breakpoints a trim has left past the clip's edges stay in the envelope but draw nothing.
         let painter = painter.with_clip_rect(body_r.intersect(painter.clip_rect()));
+        // Each part of the clip takes the ink that reads on its body.
         for p in pts.iter().skip(1).take(clip.gain_env.len()) {
-            painter.circle_filled(*p, 2.5, col);
+            if g.covered.is_some_and(|(a, b)| (a..=b).contains(&p.x)) {
+                painter.circle_filled(*p, 3.5, MARK_HALO);
+                painter.circle_filled(*p, 2.5, MARK_CORE);
+            } else {
+                painter.circle_filled(*p, 2.5, mark_ink(GAIN_LINE_ALPHA));
+            }
         }
-        painter.add(Shape::line(pts, Stroke::new(1.0, col)));
+        g.mark_line(&painter, pts, 1.0, GAIN_LINE_ALPHA);
     }
-    if !dim && let Some(icon) = clip_gain_icon(s, tl, lane, clip) {
+    if !dim && let Some((icon, galley, pill)) = gain_pill(painter, s, tl, lane, clip) {
+        // The icon and its value sit on a pill like the name's, so they read on any body.
         let col = Color32::from_rgba_unmultiplied(255, 255, 255, 200);
+        let painter = painter.with_clip_rect(body_r.intersect(painter.clip_rect()));
+        let text_x = icon.max.x + 3.0;
+        painter.rect_filled(pill, CornerRadius::same(3), PILL_BG);
         painter.line_segment([pos2(icon.center().x, icon.min.y), pos2(icon.center().x, icon.max.y)], Stroke::new(1.0, col));
         painter.rect_filled(Rect::from_center_size(pos2(icon.center().x, icon.center().y + 2.0), vec2(icon.width(), 3.0)), 1.0, col);
-        painter.text(pos2(icon.max.x + 3.0, icon.center().y), Align2::LEFT_CENTER, format!("{:+.1} dB", clip.gain_db), regular(9.5), col);
+        painter.galley(pos2(text_x, icon.center().y - galley.size().y * 0.5), galley, Color32::WHITE);
     }
+}
+
+/// The clip gain icon's rect, its value's text and the pill they sit on, when the icon shows.
+fn gain_pill(painter: &egui::Painter, s: &Session, tl: Rect, lane: Rect, clip: &Clip) -> Option<(Rect, Arc<egui::Galley>, Rect)> {
+    let icon = clip_gain_icon(s, tl, lane, clip)?;
+    let galley = painter.layout_no_wrap(format!("{:+.1} dB", clip.gain_db), regular(9.5), Color32::WHITE);
+    let pill = Rect::from_min_max(pos2(icon.min.x - 2.0, icon.min.y - 1.0), pos2(icon.max.x + 3.0 + galley.size().x + PILL_PAD, icon.max.y + 1.0));
+    Some((icon, galley, pill))
 }
 
 /// The fade curves, their midpoint handles and the crossfade partner's fade-out.
 fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let ClipLane { app, painter, s, track, tl, .. } = *cl;
-    let ClipGeom { body_r, vis, x0, x1, body, dim, fade_in, fade_out, prev, .. } = *g;
-    let fade_col = Color32::from_rgba_unmultiplied(255, 255, 255, 90);
+    let ClipGeom { body_r, vis, x0, x1, body, covered_body, dim, fade_in, fade_out, prev, .. } = *g;
+    let in_covered = |x: f32| g.covered.is_some_and(|(a, b)| (a..=b).contains(&x));
+    let vis_painter = painter.with_clip_rect(vis);
+    // Each part of the clip takes the ink that reads on its body.
+    let curve = |pts: Vec<Pos2>| g.mark_line(&vis_painter, pts, 1.2, 90);
     for (side, fade) in [(true, fade_in), (false, fade_out)] {
         if fade.len <= 0 {
             continue;
         }
         let (a, b) =
             if side { (x0, x_of(s, tl, clip.start.saturating_add(fade.len))) } else { (x_of(s, tl, clip.end().saturating_sub(fade.len)), x1) };
-        let pts = fade_curve_points(fade, side, a, b, body_r, painter.ctx().pixels_per_point());
-        painter.with_clip_rect(vis).add(Shape::line(pts, Stroke::new(1.2, fade_col)));
+        curve(fade_curve_points(fade, side, a, b, body_r, painter.ctx().pixels_per_point()));
         let midpoint = fade_control_position(fade, a, b, body_r);
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
         let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
-        if !dim && s.edit.tool == Tool::Smart && AutoParam::parse(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
-            let col = Color32::from_rgba_unmultiplied(255, 255, 255, if active || hovered { 230 } else { 200 });
-            painter.with_clip_rect(vis).circle(midpoint, 3.5, body, Stroke::new(1.0, col));
+        if !dim && s.edit.tool == Tool::Smart && soundcraft_model::parse_auto_param(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint)
+        {
+            // Filled and ringed like the part of the clip it sits in. Hovered or dragged, a white
+            // ring brightens; the dark ring on a selected body grows and thickens instead.
+            let covered = in_covered(midpoint.x);
+            let lit = active || hovered;
+            let (radius, ring) = match (covered, lit) {
+                (true, true) => (4.5, Stroke::new(2.0, MARK_CORE)),
+                (true, false) => (3.5, Stroke::new(1.0, MARK_CORE)),
+                (false, _) => (3.5, Stroke::new(1.0, mark_ink(if lit { 230 } else { 200 }))),
+            };
+            vis_painter.circle(midpoint, radius, if covered { covered_body } else { body }, ring);
         }
     }
     // The fade-out of the clip this one crossfades with, drawn over the overlap.
     if let Some(c) = prev.filter(|c| c.fade_out.len > 0) {
         let (a, b) = (x_of(s, tl, c.end().saturating_sub(c.fade_out.len)), x_of(s, tl, c.end()));
-        let pts = fade_curve_points(c.fade_out, false, a, b, body_r, painter.ctx().pixels_per_point());
-        painter.with_clip_rect(vis).add(Shape::line(pts, Stroke::new(1.2, fade_col)));
+        curve(fade_curve_points(c.fade_out, false, a, b, body_r, painter.ctx().pixels_per_point()));
     }
 }
 
 /// Optional clip overlays (View › Clip).
 fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let ClipLane { painter, s, clips, sorted, tl, lane, on_top, .. } = *cl;
-    let ClipGeom { r, cut, .. } = *g;
+    let ClipGeom { r, cut, dim, .. } = *g;
     // Optional clip overlays (View › Clip).
     let ov = Color32::from_rgb(16, 16, 16);
     if s.edit.flag("view.clip.sync_point") && clip.sync_point > 0 {
@@ -430,14 +748,24 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         ));
         painter.line_segment([pos2(x, r.min.y), pos2(x, r.max.y)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 90)));
     }
-    let time_text = clip_time_text(s, clip);
-    if let Some(tt) = time_text
+    // The gain pill drawn at the clip's bottom-left (see `draw_gain_line`), which the other marks
+    // there keep clear of.
+    let gain = if dim { None } else { gain_pill(painter, s, tl, lane, clip).map(|(_, _, pill)| pill) };
+    // The time label and the FX pill share the bottom row with the gain pill, laid out together.
+    let fx = (s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))))
+        .then(|| painter.layout_no_wrap("FX".to_owned(), bold(9.0), FX_MARK).size() + vec2(2.0 * PILL_PAD, 2.0));
+    let row = bottom_row(r, lane, gain, fx);
+    if let Some(tt) = clip_time_text(s, clip)
         && r.height() > 30.0
+        && let Some((x, right)) = row.time
     {
-        painter.with_clip_rect(r.intersect(lane)).text(pos2(r.min.x.max(lane.min.x) + 4.0, r.max.y - 7.0), Align2::LEFT_CENTER, tt, regular(9.0), ov);
+        let mut clip_r = r.intersect(lane);
+        clip_r.max.x = clip_r.max.x.min(right);
+        painter.with_clip_rect(clip_r).text(pos2(x, r.max.y - 7.0), Align2::LEFT_CENTER, tt, regular(9.0), ov);
     }
-    if s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))) {
-        painter.text(pos2(r.max.x - 6.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX", bold(9.0), Color32::from_rgb(250, 230, 120));
+    if let Some(fx) = row.fx {
+        let p = painter.with_clip_rect(painter.clip_rect().intersect(r));
+        text_pill(&p, fx.right_center(), Align2::RIGHT_CENTER, "FX".to_owned(), bold(9.0), FX_MARK);
     }
     if s.edit.flag("view.clip.overlap_shadows") && on_top != Some(clip.id) {
         // Shade where a later clip covers this one (crossfades and layered edits). Only clips that
@@ -464,6 +792,26 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         // The cut's one line, on top of the waveform so it runs the full height.
         painter.rect_filled(Rect::from_min_size(r.min, vec2(1.0, r.height())), 0.0, CLIP_OUTLINE);
     }
+}
+
+/// The overlays along a clip's bottom, which share one row with the gain pill at its left.
+#[derive(Debug, PartialEq)]
+pub(super) struct BottomRow {
+    /// The time label's left edge and the right edge it is cut at; `None` with no room left for it.
+    pub(super) time: Option<(f32, f32)>,
+    /// The FX pill; `None` when it is not shown or would cover the gain pill on a narrow clip.
+    pub(super) fx: Option<Rect>,
+}
+
+/// Lays out the bottom row of clip `r` in `lane`: the time label goes past the `gain` pill and
+/// is cut short before an FX pill of size `fx` at the right, so no two overlap.
+pub(super) fn bottom_row(r: Rect, lane: Rect, gain: Option<Rect>, fx: Option<egui::Vec2>) -> BottomRow {
+    let fx = fx
+        .map(|size| Align2::RIGHT_CENTER.anchor_size(pos2(r.max.x - 4.0, r.max.y - 7.0), size))
+        .filter(|f| gain.is_none_or(|g| g.max.x + PILL_INSET <= f.min.x));
+    let x = gain.map_or(r.min.x.max(lane.min.x) + 4.0, |p| p.max.x + 4.0);
+    let right = fx.map_or(r.max.x.min(lane.max.x), |f| f.min.x - PILL_INSET);
+    BottomRow { time: (right > x).then_some((x, right)), fx }
 }
 
 /// The clip's start (or original) time label for the overlays, when one is shown.
@@ -524,8 +872,20 @@ pub(super) const PILL_HEIGHT: f32 = 14.0;
 pub(super) const PILL_PAD: f32 = 3.0;
 /// The narrowest name pill worth drawing: its padding plus about one letter.
 pub(super) const PILL_MIN_WIDTH: f32 = 12.0;
-/// Half-transparent black behind white text, readable on the light and the dark clip bodies alike.
-pub(super) const PILL_BG: Color32 = Color32::from_black_alpha(125);
+/// Black, a little over half opaque, behind white text: dark enough for 4.5:1 even over a white
+/// selected body, so it reads on the light and the dark clip bodies alike.
+pub(super) const PILL_BG: Color32 = Color32::from_black_alpha(150);
+/// The FX mark's pale yellow, light enough for 4.5:1 on the pill.
+pub(super) const FX_MARK: Color32 = Color32::from_rgb(255, 240, 150);
+
+/// `text` in `ink` on a dark pill like the name's, placed by `align` at `at`, so it reads on any
+/// clip body.
+fn text_pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32) {
+    let galley = painter.layout_no_wrap(text, font, ink);
+    let rect = align.anchor_size(at, galley.size() + vec2(2.0 * PILL_PAD, 2.0));
+    painter.rect_filled(rect, CornerRadius::same(3), PILL_BG);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
+}
 
 /// Width of the name pill: the text plus its padding, capped to the `room` the clip leaves it (the text is then
 /// cut cleanly at the pill's edge, with no ellipsis). `None` when there is no room for anything useful.

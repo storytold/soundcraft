@@ -9,7 +9,7 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
         return false;
     }
     if app.engine.transport.recording {
-        app.stop_play();
+        app.stop_play_unasked();
     }
     if !app.engine.is_dirty() {
         return false;
@@ -96,18 +96,32 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         return;
     }
     let _ = app.run("transport.stop", json!({}));
-    app.ui.status = match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
+    let Ok((keep_take, take_note)) = app.preserve_unplaced_take() else { return };
+    match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
         Ok(missing) => {
             // This path replaces the document without going through `SoundApp::run`.
-            app.document_replaced();
-            if missing.is_empty() {
-                crate::localized_format!("Opened {name}", name = name)
-            } else {
-                crate::localized_format!("Opened {name} ({missing} missing media)", name = name, missing = missing.len())
+            if keep_take {
+                app.release_autosave(true);
             }
+            app.document_replaced();
+            app.ui.say(opened(&name, missing.len(), take_note));
         }
-        Err(e) => crate::localization::error_text(&e.to_string()),
+        Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+    }
+}
+
+/// What the status line says of an opened session, `missing` of whose files are missing or cut off. The `take_note` that a
+/// take of the session before it won't be placed goes after it.
+pub(crate) fn opened(name: &str, missing: usize, take_note: Option<String>) -> String {
+    let opened = if missing == 0 {
+        crate::localized_format!("Opened {name}", name = name)
+    } else {
+        crate::localized_format!("Opened {name} ({missing} missing media)", name = name, missing = missing)
     };
+    match take_note {
+        Some(note) => format!("{opened}. {note}"),
+        None => opened,
+    }
 }
 
 /// A path prompt for any command whose parameters start with a required `path` or `dir` (plus
@@ -145,6 +159,18 @@ pub(super) fn path_dialog(id: &str, home: &str, name: &str) -> Option<Dialog> {
     let path = if importing || key == "dir" { format!("{home}/") } else { format!("{home}/{name}{ext}") };
     let title = format!("{} — {}", spec.menu.last().copied().unwrap_or("File"), spec.label.trim_end_matches("..."));
     Some(Dialog::PathPrompt { cmd: id.into(), title, path, key: key.into() })
+}
+
+/// The templates folder `dir` as text, made when it isn't there yet and the write root allows it; `None` when it can't
+/// be made or its name isn't Unicode, so Save As Template starts where it did before.
+pub(super) fn templates_folder(dir: &std::path::Path) -> Option<String> {
+    // Before making it: a folder whose name isn't Unicode would be made and then not used.
+    let text = dir.to_str()?.to_owned();
+    if !soundcraft_engine::io::folder_found(dir) {
+        soundcraft_engine::file_access::check_write(dir).ok()?;
+        std::fs::create_dir_all(dir).ok()?;
+    }
+    Some(text)
 }
 
 pub(super) fn default_dir() -> String {

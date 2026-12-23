@@ -254,3 +254,82 @@ fn parallel_folder_pdc_feedback_uses_legacy_fallback() {
     send(&mut s, latent, input, -18.0);
     assert!(PreparedPathPdc::prepare(&s, 64).is_none(), "cyclic routing must not enter the DAG path");
 }
+
+/// Entering or leaving monitoring, recording or clip effects cannot empty a different
+/// track's delay line or change its mix timing while transport continues.
+#[test]
+fn parallel_folder_pdc_no_gap_on_monitor_record_or_clip_effect_changes() {
+    for edit in ["observe input", "record", "clip effect"] {
+        let (mut s, _, _) = serial_session(SampleRate::HZ_48000);
+        s.pool.insert(
+            SourceId(903),
+            Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; FRAMES], vec![AMPLITUDE; FRAMES]] })),
+        );
+        let monitored = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Monitored"));
+        let mut audio = MixEngine::new(48_000.0, 64);
+        audio.set_path_pdc_controlled();
+        audio.replace_path_pdc(PreparedPathPdc::prepare(&s, 64));
+        let clip = s.tracks[0].clips()[0].id.0;
+        let key = format!("clip_fx.{clip}.gain");
+        let mut out = vec![vec![0.0; 64]; 2];
+        for pos in (0..4096).step_by(64) {
+            if pos == 1024 || pos == 2048 {
+                let on = pos == 1024;
+                audio.recording = edit == "record" && on;
+                s.track_mut(monitored).unwrap().mixer.input_monitor = edit == "observe input" && on;
+                if edit == "clip effect" {
+                    if on {
+                        s.edit.values.insert(key.clone(), -3.0);
+                    } else {
+                        s.edit.values.remove(&key);
+                    }
+                }
+            }
+            audio.render(&s, pos, 64, &mut out);
+            if pos >= 512 {
+                assert!(out[1].iter().all(|sample| (*sample - AMPLITUDE).abs() < 1e-4), "reference interruption for {edit} at {pos}");
+            }
+        }
+    }
+}
+
+/// A film mix with ordinary short-lookahead returns should not lose compensation
+/// merely because additional empty tracks add more channels of history.
+#[test]
+fn parallel_folder_pdc_surround_session_keeps_parallel_alignment() {
+    for tracks in [80, 90] {
+        let (mut s, _, _) = serial_session(SampleRate::HZ_48000);
+        s.outputs[0].format = ChannelFormat::Surround51;
+        for _ in 0..tracks {
+            s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        }
+        let pcm = render_range(&s, Range::new(0, FRAMES as i64), 256);
+        let at: std::collections::BTreeSet<_> = pcm.iter().flat_map(|c| peaks(c, true)).collect();
+        assert_eq!(at, [MARKER].into_iter().collect(), "alignment with {tracks} extra tracks");
+    }
+}
+
+/// Live audio buffered on the independent direct path must not leak after
+/// monitoring turns off. The other routes retain their compensated histories.
+#[test]
+fn parallel_folder_pdc_discards_delayed_live_input_after_monitor_off() {
+    let (mut s, reference, _) = serial_session(SampleRate::HZ_48000);
+    let mixer = &mut s.track_mut(reference).unwrap().mixer;
+    mixer.input = Route::Hardware("In 1-2".into());
+    mixer.input_monitor = true;
+    let mut audio = MixEngine::new(48_000.0, 64);
+    audio.set_path_pdc_controlled();
+    audio.replace_path_pdc(PreparedPathPdc::prepare(&s, 64));
+    audio.warm_path_pdc_on_edit();
+    audio.input = vec![vec![0.125; 64], vec![0.125; 64]];
+    let mut out = vec![vec![0.0; 64]; 2];
+    for pos in (0..1024).step_by(64) {
+        audio.render(&s, pos, 64, &mut out);
+    }
+    assert!(out[1].iter().all(|&sample| sample > 0.1));
+    s.track_mut(reference).unwrap().mixer.input_monitor = false;
+    for pos in (1024..1536).step_by(64) {
+        audio.render(&s, pos, 64, &mut out);
+        assert!(out[1].iter().all(|&sample| sample.abs() < 1e-6), "delayed input escaped at {pos}");
+    }
+}
