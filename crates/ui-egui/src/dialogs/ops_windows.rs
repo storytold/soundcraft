@@ -1,11 +1,11 @@
 //! Event-menu operation windows: Beat Analysis, Tempo Operations, Time Operations, MIDI
-//! Operations and MIDI Real-Time Properties. Each is a small form over engine commands.
+//! Operations, MIDI Real-Time Properties and MIDI Track Offsets. Each is a small form over engine commands.
 
 use crate::SoundApp;
 use crate::theme::Tokens;
 use egui::vec2;
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::BEAT_ANALYSIS_MAX_MINUTES;
+use soundcraft_engine::cmd::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 use soundcraft_time::{MAX_POSITION, SampleRate, Samples};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -53,6 +53,10 @@ pub struct OpsState {
     pub rtp_targets: Vec<soundcraft_model::TrackId>,
     pub rtp_loaded: Option<RtpValues>,
     pub identify_bars: u32,
+    /// The MIDI Track Offset being dragged and its value so far: the track gets it on release, so
+    /// playback jumps once instead of at every step of the drag.
+    #[serde(skip)]
+    offset_drag: Option<(soundcraft_model::TrackId, Samples)>,
 }
 
 impl Default for OpsState {
@@ -88,6 +92,7 @@ impl Default for OpsState {
             rtp_targets: Vec::new(),
             rtp_loaded: None,
             identify_bars: 1,
+            offset_drag: None,
         }
     }
 }
@@ -120,6 +125,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     time_ops(app, ctx);
     midi_ops(app, ctx);
     rtp(app, ctx);
+    midi_track_offsets(app, ctx);
 }
 
 impl OpsState {
@@ -508,6 +514,85 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
             });
         });
     app.ui.show_rtp = open;
+}
+
+/// MIDI Track Offsets window: how much later (or earlier) each MIDI and instrument track plays, in
+/// samples, with the same in milliseconds beside it.
+fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
+    let mut open = app.ui.show_midi_offsets;
+    if !open {
+        app.ops.offset_drag = None;
+        return;
+    }
+    let s = app.engine.session();
+    let rate = s.sample_rate;
+    let rows: Vec<_> = s
+        .tracks
+        .iter()
+        .filter(|t| t.kind.is_midi())
+        .map(|t| (t.id, t.name.clone(), s.edit.value(&format!("midi.offset.{}", t.id.0), 0.0) as Samples))
+        .collect();
+    egui::Window::new(crate::localization::text("MIDI Track Offsets"))
+        .id(egui::Id::unique("MIDI Track Offsets"))
+        .open(&mut open)
+        .default_size(vec2(400.0, 260.0))
+        .show(ctx, |ui| {
+            if rows.is_empty() {
+                ui.label(crate::localization::text("This session has no MIDI or instrument tracks."));
+                return;
+            }
+            // An outline tells the fields and the button from the plain text, in the light theme above all.
+            ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Tokens::current().text_dim);
+            ui.label(crate::localization::text("A negative offset plays the track earlier, a positive one later."));
+            let any = rows.iter().any(|(_, _, offset)| *offset != 0);
+            if ui.add_enabled(any, egui::Button::new(crate::localization::text("Reset All"))).clicked() {
+                for (id, ..) in rows.iter().filter(|(_, _, offset)| *offset != 0) {
+                    let _ = app.run("event.midi_track_offsets", json!({"track": id.0, "offset": 0}));
+                }
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                egui::Grid::new("midi_track_offsets").num_columns(3).striped(true).spacing(vec2(16.0, 6.0)).show(ui, |ui| {
+                    for heading in ["Track", "Samples", "Milliseconds"] {
+                        ui.label(egui::RichText::new(crate::localization::text(heading)).strong());
+                    }
+                    ui.end_row();
+                    for (id, name, offset) in &rows {
+                        midi_offset_row(ui, app, *id, name, *offset, rate);
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+    app.ui.show_midi_offsets = open;
+}
+
+fn midi_offset_row(ui: &mut egui::Ui, app: &mut SoundApp, id: soundcraft_model::TrackId, name: &str, offset: Samples, rate: SampleRate) {
+    ui.scope(|ui| {
+        ui.set_max_width(180.0);
+        ui.add(egui::Label::new(name).truncate());
+    });
+    let dragged = app.ops.offset_drag.filter(|(track, _)| *track == id).map(|(_, value)| value);
+    let mut value = dragged.unwrap_or(offset);
+    let limit = rate.samples(MIDI_OFFSET_SECONDS);
+    let field = ui
+        .push_id(id.0, |ui| {
+            ui.add_sized(vec2(90.0, ui.spacing().interact_size.y), egui::DragValue::new(&mut value).range(-limit..=limit).update_while_editing(false))
+        })
+        .inner
+        .accessible_name(crate::localized_format!("Offset in samples: {track}", track = name));
+    if field.dragged() {
+        app.ops.offset_drag = Some((id, value));
+    } else {
+        if dragged.is_some() {
+            app.ops.offset_drag = None;
+        }
+        if value != offset {
+            let _ = app.run("event.midi_track_offsets", json!({"track": id.0, "offset": value}));
+        }
+    }
+    let ms = rate.seconds(value) * 1000.0;
+    ui.label(crate::localized_format!("{ms} ms", ms = format!("{ms:.2}")));
 }
 
 /// Which of the form's controls the user changed this frame.
