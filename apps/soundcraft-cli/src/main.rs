@@ -17,10 +17,16 @@ fn main() {
     std::process::exit(code);
 }
 
-/// Scan in helper copies of this program so a plugin crash does not abort the command.
+/// Scan in helper copies of this program so a plugin crash does not abort the command. Runs after
+/// `logger::install()`, so the warning below reaches stderr and leaves results and MCP stdio clean.
 fn enable_plugin_scans(cache: Option<std::path::PathBuf>) {
-    if let Ok(exe) = std::env::current_exe() {
-        soundcraft_vst3_host::isolated::enable_for_cli(exe.clone(), cache.as_ref().map(|dir| dir.join("vst3.json")));
-        soundcraft_clap_host::isolated::enable_for_cli(exe, cache.map(|dir| dir.join("clap.json")));
+    match std::env::current_exe() {
+        Ok(exe) => {
+            soundcraft_vst3_host::isolated::enable_for_cli(exe.clone(), cache.as_ref().map(|dir| dir.join("vst3.json")));
+            soundcraft_clap_host::isolated::enable_for_cli(exe, cache.map(|dir| dir.join("clap.json")));
+        }
+        // Said as the app says it: without helpers a crashing plugin ends the command, and a scan
+        // takes as long as loading every plugin in this process.
+        Err(e) => log::warn!("plugins are scanned in-process: cannot find this program's path: {e}"),
     }
 }
