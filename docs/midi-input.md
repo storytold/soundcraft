@@ -106,10 +106,12 @@ play incoming messages independently of this recording filter.
 
 ## If something is lost
 
-The path from a device to the engine has a fixed size. If a device sends more than it holds
-(thousands of messages in a few milliseconds), SoundCraft drops the excess and then ends every
-note that device is holding, so nothing is left sounding. Press the keys again to go on. The
-same happens when a device is unplugged with keys down.
+The path from a device to the engine has a fixed size. From all MIDI inputs together it plays about
+24 messages a millisecond without a gap at 48 kHz with a buffer of 512 to 2048 samples, 16 with
+3072, fewer with a larger one, and more with 256 or less. A burst above that is played a little
+late, as long as no more than about 1,000 messages arrive during one buffer. Beyond that,
+SoundCraft drops the excess and then ends every note that device is holding, so nothing is left
+sounding. Press the keys again to go on. The same happens when a device is unplugged with keys down.
 
 If that happens during a record pass, the status line says the take is incomplete, and the notes
 that were held end at that point in the clip. The status line also says so when the audio engine
