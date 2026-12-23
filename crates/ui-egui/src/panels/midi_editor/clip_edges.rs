@@ -1,4 +1,5 @@
-//! Grips on the roll's two top corners that trim or extend the clip being edited.
+//! Grips on the roll's two top corners that trim or extend the clip being edited, by dragging or, with the keyboard on
+//! one, by a grid step with the left and right arrow keys.
 
 use super::{Roll, target_clip};
 use crate::SoundApp;
@@ -22,6 +23,25 @@ fn landing(by: i64, start: bool, len: i64, grid: i64) -> i64 {
     if start { by.min(len - step) } else { (len + by).max(step) }
 }
 
+/// How many grid steps the left and right arrow keys move the grip `id` while it has the keyboard, and a screen reader
+/// at any time. `None` for a grip that gets neither.
+fn key_steps(ui: &Ui, id: egui::Id) -> Option<i64> {
+    use egui::accesskit::Action;
+    let focused = ui.memory(|m| m.has_focus(id));
+    if focused {
+        let arrows = egui::EventFilter { horizontal_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, arrows));
+    }
+    ui.input_mut(|i| {
+        let mut steps = i.num_accesskit_action_requests(id, Action::Increment) as i64 - i.num_accesskit_action_requests(id, Action::Decrement) as i64;
+        if focused {
+            steps += i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) as i64;
+            steps -= i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) as i64;
+        }
+        (focused || steps != 0).then_some(steps)
+    })
+}
+
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let color = crate::theme::Tokens::current().text;
     let ends =
@@ -30,10 +50,23 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         let rect = Rect::from_two_pos(pos2(x, g.roll.min.y), pos2(x + inward * GRIP.x, g.roll.min.y + GRIP.y));
         let resp = ui.interact(rect, ui.scope_id().with(("clip-edge", cid.0, start)), Sense::drag());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
+        ui.ctx().accesskit_node_builder(resp.id, |n| {
+            n.add_action(egui::accesskit::Action::Increment);
+            n.add_action(egui::accesskit::Action::Decrement);
+        });
+        if let Some(to) = key_steps(ui, resp.id).and_then(|steps| {
+            let by = g.grid_ticks.max(1).saturating_mul(steps);
+            (steps != 0).then(|| landing(by, start, g.len_ticks, g.grid_ticks))
+        }) {
+            trim(app, cid, start, to);
+        }
         let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text(name);
         // A bracket facing into the clip, filled so it stays visible over notes.
         let painter = ui.painter();
         painter.rect_filled(rect, 1.0, color.gamma_multiply(if resp.hovered() || resp.dragged() { 0.35 } else { 0.18 }));
+        if resp.has_focus() {
+            crate::widgets::focus_ring(painter, rect);
+        }
         let stroke = Stroke::new(2.0, color);
         painter.line_segment([rect.left_top(), rect.left_bottom()].map(|p| pos2(x + inward, p.y)), stroke);
         for y in [rect.min.y + 1.0, rect.max.y - 1.0] {

@@ -20,7 +20,15 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             range_delete
         ),
-        cmd!("midi.range_insert", "Insert Note Range", [], None, "{clip, at_ticks, length_ticks}", always, range_insert),
+        cmd!(
+            "midi.range_insert",
+            "Insert Note Range",
+            [],
+            None,
+            "{clip, at_ticks, length_ticks} (the clip keeps its length: past_end in the reply counts the notes moved past its end, which don't sound)",
+            always,
+            range_insert
+        ),
     ]
 }
 
@@ -92,16 +100,26 @@ pub(super) fn in_force(events: &[CtrlEvent]) -> Vec<CtrlEvent> {
     kept
 }
 
-/// The clip's length in its own ticks. Playback sends nothing at or after it.
-/// The tick a controller of the clip must come before to be played: the clip's end, moved by its
-/// track's MIDI real-time delay, which playback adds before it checks the end
-/// (`crates/mix/src/midi.rs`). A negative delay plays some controllers past the end.
+/// The tick a controller of the clip must come before to be played. It asks what playback asks
+/// (`crates/mix/src/midi.rs`): with the track's MIDI real-time delay added, does the event's sample come before the
+/// clip's last one? The clip's length in ticks is rounded, so it alone can be a tick off.
 fn played_before(e: &Engine, id: ClipId) -> i64 {
     let s = e.session();
-    let delay = s.find_clip(id).map_or(0, |(t, _)| super::track_more::rtp_of(s, t).delay_ticks);
-    clip_ticks(e, id).saturating_sub(delay)
+    let Some((track, clip)) = s.find_clip(id) else { return 0 };
+    let delay = super::track_more::rtp_of(s, track).delay_ticks;
+    let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+    let played = |t: i64| s.tempo.tick_to_samples(base.saturating_add(t.saturating_add(delay).max(0)), s.sample_rate) < clip.end();
+    let mut end = clip_ticks(e, id).saturating_sub(delay);
+    while end > 0 && !played(end - 1) {
+        end -= 1;
+    }
+    while played(end) && end < i64::MAX {
+        end += 1;
+    }
+    end
 }
 
+/// The clip's length in its own ticks, rounded.
 pub(super) fn clip_ticks(e: &Engine, id: ClipId) -> i64 {
     let s = e.session();
     s.find_clip(id).map_or(0, |(_, c)| s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate))
@@ -159,7 +177,11 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
     let inside: Vec<CtrlEvent> =
         seq.ctrls.iter().filter(|c| c.tick >= start && c.tick < end && (hold >= length || c.tick < length)).copied().collect();
     ctrls.extend(in_force(&inside).into_iter().map(|c| CtrlEvent { tick: hold, ..c }));
-    ctrls.extend(seq.ctrls.iter().filter(|c| c.tick >= end).map(|c| CtrlEvent { tick: c.tick - back, ..*c }));
+    // For the same reason a shift stops them at the clip's end.
+    ctrls.extend(seq.ctrls.iter().filter(|c| c.tick >= end).map(|c| {
+        let tick = c.tick - back;
+        CtrlEvent { tick: if c.tick >= length { tick.max(length) } else { tick }, ..*c }
+    }));
 
     seq.notes = notes;
     seq.ctrls = ctrls;
@@ -188,9 +210,12 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, CMD)?;
     let mut seq = sequence_of(e, id, CMD)?;
     if length == 0 {
-        return Ok(json!({"cut": 0}));
+        return Ok(json!({"cut": 0, "past_end": 0}));
     }
     let later = |t: i64| t.saturating_add(length);
+    let clip_end = clip_ticks(e, id);
+    let sounding = |notes: &[Note]| notes.iter().filter(|n| n.start < clip_end).count();
+    let sounded = sounding(&seq.notes);
     let mut cut = 0usize;
     let mut notes = Vec::with_capacity(seq.notes.len());
     for n in &seq.notes {
@@ -204,16 +229,23 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
             notes.push(*n);
         }
     }
+    let past_end = (sounded + cut).saturating_sub(sounding(&notes));
     seq.notes = notes;
+    // Playback sends nothing past the clip's end. What the controllers pushed past it leave in force is also put on
+    // the last tick, so a pedal released near the end is still released.
+    let end = played_before(e, id);
+    seq.ctrls.sort_by_key(|c| c.tick);
+    let pushed: Vec<CtrlEvent> = seq.ctrls.iter().filter(|c| c.tick >= at && c.tick < end && later(c.tick) >= end).copied().collect();
     for c in seq.ctrls.iter_mut().filter(|c| c.tick >= at) {
         c.tick = later(c.tick);
     }
+    seq.ctrls.extend(in_force(&pushed).into_iter().map(|c| CtrlEvent { tick: end - 1, ..c }));
     for x in seq.sysex.iter_mut().filter(|x| x.tick >= at) {
         x.tick = later(x.tick);
     }
     seq.sort();
     store(e, id, seq);
-    Ok(json!({"cut": cut}))
+    Ok(json!({"cut": cut, "past_end": past_end}))
 }
 
 #[cfg(test)]
@@ -347,5 +379,58 @@ mod tests {
         e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": length - 200, "end_ticks": length + 200, "shift": true})).unwrap();
         let played: Vec<_> = seq(&mut e, clip).ctrls.iter().filter(|c| c.tick - 200 < length).map(|c| c.value).collect();
         assert_eq!(played.last(), Some(&0), "the pedal is still released: {played:?}");
+    }
+
+    fn cc(tick: i64, number: u8, value: i32) -> CtrlEvent {
+        CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(number), value }
+    }
+
+    #[test]
+    fn a_shifted_delete_leaves_later_controllers_past_the_clips_end() {
+        let (mut e, clip) = clip_with(&[]);
+        let length = clip_ticks(&e, ClipId(clip));
+        seq(&mut e, clip).ctrls = vec![cc(300, 7, 90), cc(length + 50, 7, 10)];
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 100, "end_ticks": 200, "shift": true})).unwrap();
+        let left: Vec<_> = seq(&mut e, clip).ctrls.iter().map(|c| (c.tick < length, c.value)).collect();
+        assert_eq!(left, [(true, 90), (false, 10)], "the unplayed one is kept, and still unplayed");
+    }
+
+    #[test]
+    fn a_release_pushed_past_the_clips_end_by_an_insert_is_still_played() {
+        let (mut e, clip) = clip_with(&[]);
+        let length = clip_ticks(&e, ClipId(clip));
+        seq(&mut e, clip).ctrls = vec![cc(100, 64, 127), cc(length - 50, 64, 0)];
+        e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": length - 100, "length_ticks": 100})).unwrap();
+        let played: Vec<_> = seq(&mut e, clip).ctrls.iter().filter(|c| c.tick < length).map(|c| c.value).collect();
+        assert_eq!(played, [127, 0]);
+    }
+
+    #[test]
+    fn an_insert_reports_the_notes_it_moves_past_the_clips_end() {
+        let (mut e, clip) = clip_with(&[]);
+        let length = clip_ticks(&e, ClipId(clip));
+        // One stays inside, one goes past the end, one crosses the insertion point near the end, one was past it.
+        for start in [0, length - 60, length - 110, length + 10] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": 50})).unwrap();
+        }
+        let r = e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": length - 100, "length_ticks": 100})).unwrap();
+        assert_eq!((r["cut"].as_u64(), r["past_end"].as_u64()), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn the_last_played_tick_is_the_one_playback_uses() {
+        // The clip ends one sample after a tick, so its length in ticks rounds down to that tick.
+        let (mut e, clip) = clip_with(&[]);
+        let id = ClipId(clip);
+        let sr = e.session().sample_rate;
+        let start = e.session().find_clip(id).unwrap().1.start;
+        let last = 1000;
+        let end = e.session().tempo.tick_to_samples(e.session().tempo.samples_to_ticks(start, sr) + last, sr) + 1;
+        e.session_mut().find_clip_mut(id).unwrap().length = end - start;
+        assert_eq!(clip_ticks(&e, id), last, "rounded");
+        seq(&mut e, clip).ctrls = vec![cc(100, 64, 127), cc(last, 64, 0)];
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 900, "end_ticks": 1100, "shift": true})).unwrap();
+        let left: Vec<_> = seq(&mut e, clip).ctrls.iter().map(|c| (c.tick, c.value)).collect();
+        assert_eq!(left, [(100, 127), (900, 0)]);
     }
 }

@@ -9,7 +9,7 @@ use super::{CommandSpec, always, bad, clip_id};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::{CtrlEvent, CtrlKind, MAX_EVENTS, Note, Sequence};
-use soundcraft_model::ClipContent;
+use soundcraft_model::{ClipContent, ClipId};
 use std::collections::BTreeSet;
 
 /// What was last copied from a MIDI clip, starting at tick 0.
@@ -36,11 +36,19 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Notes",
             [],
             None,
-            "{clip, at_ticks} (the first copied note, or the start of a copied range, lands there)",
+            "{clip, at_ticks} (the first copied note, or the start of a copied range, lands there; past_end in the reply counts notes after the clip's end, which don't sound)",
             always,
             paste
         ),
-        cmd!("midi.notes_duplicate", "Duplicate Notes", [], None, "{clip, indices: [n], ticks?: the notes' own span}", always, duplicate),
+        cmd!(
+            "midi.notes_duplicate",
+            "Duplicate Notes",
+            [],
+            None,
+            "{clip, indices: [n], ticks?: the notes' own span} (past_end in the reply counts notes after the clip's end, which don't sound)",
+            always,
+            duplicate
+        ),
         cmd!(noundo "midi.range_copy", "Copy Note Range", [], None, "{clip, start_ticks, end_ticks}", always, range_copy),
         cmd!("midi.range_cut", "Cut Note Range", [], None, "{clip, start_ticks, end_ticks, shift?: false}", always, range_cut),
     ]
@@ -55,11 +63,12 @@ fn seq_mut<'a>(e: &'a mut Engine, p: &Value, cmd: &str) -> Result<&'a mut Sequen
     }
 }
 
-fn indices(p: &Value) -> BTreeSet<usize> {
+/// The note numbers in `indices`. A missing list or an entry that is not one is refused, never read as "none".
+fn indices(p: &Value, cmd: &str) -> Result<BTreeSet<usize>> {
     p.get("indices")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_u64).filter_map(|x| usize::try_from(x).ok()).collect())
-        .unwrap_or_default()
+        .and_then(|a| a.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect())
+        .ok_or_else(|| bad(cmd, "`indices` must be a list of note numbers"))
 }
 
 /// The notes at `p`'s indices, without changing the clip.
@@ -70,7 +79,7 @@ fn chosen(e: &Engine, p: &Value, cmd: &str) -> Result<Vec<Note>> {
         Some(_) => return Err(bad(cmd, "not a MIDI clip")),
         None => return Err(bad(cmd, "no such clip")),
     };
-    let notes: Vec<Note> = indices(p).iter().filter_map(|&i| sequence.notes.get(i).copied()).collect();
+    let notes: Vec<Note> = indices(p, cmd)?.iter().filter_map(|&i| sequence.notes.get(i).copied()).collect();
     if notes.is_empty() {
         return Err(bad(cmd, "`indices` names no note"));
     }
@@ -117,6 +126,15 @@ fn moved(notes: &[Note], by: i64, cmd: &str) -> Result<Vec<Note>> {
         .collect()
 }
 
+/// How many of `notes` start at or after the clip's end. They are stored, but don't sound until the clip is extended.
+fn past_end(e: &Engine, id: ClipId, notes: &[Note]) -> usize {
+    let s = e.session();
+    let Some((_, clip)) = s.find_clip(id) else { return 0 };
+    let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+    // Playback compares samples too (`crates/mix/src/midi.rs`).
+    notes.iter().filter(|n| s.tempo.tick_to_samples(base.saturating_add(n.start), s.sample_rate) >= clip.end()).count()
+}
+
 fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
     copy_as(e, p, "midi.notes_copy")
 }
@@ -134,7 +152,7 @@ fn copy_as(e: &mut Engine, p: &Value, cmd: &str) -> Result<Value> {
 fn cut(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.notes_cut";
     let r = copy_as(e, p, CMD)?;
-    let idx = indices(p);
+    let idx = indices(p, CMD)?;
     let seq = seq_mut(e, p, CMD)?;
     let mut i = 0;
     seq.notes.retain(|_| {
@@ -155,13 +173,16 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let notes = moved(&copied.notes, at, CMD)?;
     let end = at.checked_add(copied.length).ok_or_else(|| bad(CMD, "that is too far along the timeline"))?;
     let clip = clip_ticks(e, clip_id(p, CMD)?);
-    let seq = seq_mut(e, p, CMD)?;
-    if seq.ctrls.len().saturating_add(copied.ctrls.len().saturating_mul(2)) > MAX_EVENTS {
+    let target = seq_mut(e, p, CMD)?;
+    // A copy to work on: how many values go back at the end is only known once they are worked out.
+    let mut seq = target.clone();
+    paste_ctrls(&mut seq, &copied.ctrls, at, end, clip);
+    if seq.ctrls.len() > MAX_EVENTS {
         return Err(bad(CMD, "the clip cannot hold that many controller events"));
     }
-    paste_ctrls(seq, &copied.ctrls, at, end, clip);
-    let indices = add(seq, &notes, CMD)?;
-    Ok(json!({"pasted": notes.len(), "indices": indices, "controllers": copied.ctrls.len()}))
+    let indices = add(&mut seq, &notes, CMD)?;
+    *target = seq;
+    Ok(json!({"pasted": notes.len(), "indices": indices, "controllers": copied.ctrls.len(), "past_end": past_end(e, clip_id(p, CMD)?, &notes)}))
 }
 
 /// Add the copied controllers, then at `end` give each one back the value the clip had there, so a
@@ -172,8 +193,9 @@ fn paste_ctrls(seq: &mut Sequence, copied: &[CtrlEvent], at: i64, end: i64, clip
     let back = if at_clip_end { clip - 1 } else { end };
     let mut restore: Vec<CtrlEvent> = Vec::new();
     seq.ctrls.sort_by_key(|c| c.tick);
-    // At the clip's end, only what was played counts as the value to go back to.
-    let held = |x: &&CtrlEvent| x.tick <= end && (!at_clip_end || x.tick < clip);
+    // The clip's own events at `end` still follow, so only what came before them goes back. At the clip's end, only
+    // what was played counts.
+    let held = |x: &&CtrlEvent| x.tick < end && (!at_clip_end || x.tick < clip);
     // A program only means something with its banks, so those three go back together.
     let bank_or_program = |kind| matches!(kind, CtrlKind::Cc(0 | 32) | CtrlKind::Program);
     let programs: BTreeSet<u8> = copied.iter().filter(|c| c.kind == CtrlKind::Program).map(|c| c.channel).collect();
@@ -241,10 +263,18 @@ fn range_copy(e: &mut Engine, p: &Value) -> Result<Value> {
         // All Sound Off and All Notes Off are actions, not state: replayed, they cut the pasted notes.
         .filter(|(_, c)| !matches!(c.kind, CtrlKind::Cc(120 | 123..=127)))
         .filter(|&(i, c)| {
-            // A bank select stays with the program change that follows it.
-            let banks_a_program =
-                matches!(c.kind, CtrlKind::Cc(0 | 32)) && held.iter().skip(i + 1).any(|x| x.channel == c.channel && x.kind == CtrlKind::Program);
-            banks_a_program || !sorted.iter().any(|x| x.tick == start && x.channel == c.channel && x.kind == c.kind)
+            // Where the range's own first tick sets this kind again, and where it changes program.
+            let first = |kind| sorted.iter().filter(|x| x.tick == start && x.channel == c.channel).position(|x| x.kind == kind);
+            let (again, program) = (first(c.kind), first(CtrlKind::Program));
+            if !matches!(c.kind, CtrlKind::Cc(0 | 32)) {
+                return again.is_none();
+            }
+            // A bank select stays with the program change that takes it: a held one, or one on the first tick
+            // that comes before the bank is set again.
+            let later = |kind| held.iter().skip(i + 1).any(|x| x.channel == c.channel && x.kind == kind);
+            let for_held = later(CtrlKind::Program) && program.is_none();
+            let pending = !later(c.kind) && again.is_none_or(|again| program.is_some_and(|program| program < again));
+            for_held || pending
         })
         .map(|(_, c)| CtrlEvent { tick: 0, ..*c })
         .collect();
@@ -265,10 +295,14 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let source = chosen(e, p, CMD)?;
     let (start, length) = span(&source);
     // A copy may go earlier, but not before the clip's first tick.
-    let by = p.get("ticks").and_then(Value::as_i64).unwrap_or(length).max(start.saturating_neg());
+    let by = match p.get("ticks") {
+        None | Some(Value::Null) => length,
+        Some(v) => v.as_i64().ok_or_else(|| bad(CMD, "`ticks` must be a whole number"))?,
+    }
+    .max(start.saturating_neg());
     let notes = moved(&source, by, CMD)?;
     let indices = add(seq_mut(e, p, CMD)?, &notes, CMD)?;
-    Ok(json!({"duplicated": notes.len(), "indices": indices}))
+    Ok(json!({"duplicated": notes.len(), "indices": indices, "past_end": past_end(e, clip_id(p, CMD)?, &notes)}))
 }
 
 #[cfg(test)]
@@ -339,6 +373,51 @@ mod tests {
     }
 
     #[test]
+    fn cut_and_paste_are_one_undo_step_each() {
+        let (mut e, clip) = clip_with(&[(100, 60), (250, 64)]);
+        let before = starts(&mut e, clip);
+        e.execute("midi.notes_cut", &json!({"clip": clip, "indices": [0]})).unwrap();
+        let cut = starts(&mut e, clip);
+        e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": 1000})).unwrap();
+        assert_eq!(starts(&mut e, clip).len(), 2);
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(starts(&mut e, clip), cut);
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(starts(&mut e, clip), before);
+    }
+
+    #[test]
+    fn notes_put_past_the_clips_end_are_reported() {
+        let (mut e, clip) = clip_with(&[(0, 60), (200, 64)]);
+        let end = {
+            let s = e.session();
+            let (_, c) = s.find_clip(ClipId(clip)).unwrap();
+            s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate)
+        };
+        let all = json!([0, 1]);
+        e.execute("midi.notes_copy", &json!({"clip": clip, "indices": all})).unwrap();
+        for (at, past) in [(end - 300, 0), (end - 100, 1), (end + 10, 2)] {
+            let r = e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": at})).unwrap();
+            assert_eq!(r["past_end"], past, "pasted at {at}, clip end {end}");
+        }
+        let r = e.execute("midi.notes_duplicate", &json!({"clip": clip, "indices": all, "ticks": end})).unwrap();
+        assert_eq!(r["past_end"], 2);
+    }
+
+    #[test]
+    fn malformed_requests_are_refused() {
+        let (mut e, clip) = clip_with(&[(0, 60), (200, 64)]);
+        for (cmd, p) in [
+            ("midi.notes_copy", json!({"clip": clip, "indices": [0, "1"]})),
+            ("midi.notes_cut", json!({"clip": clip, "indices": [0, -1]})),
+            ("midi.notes_duplicate", json!({"clip": clip, "indices": [0], "ticks": "480"})),
+        ] {
+            assert!(e.execute(cmd, &p).is_err(), "{cmd} {p}");
+        }
+        assert_eq!(starts(&mut e, clip).len(), 2);
+    }
+
+    #[test]
     fn nothing_to_copy_or_paste_is_an_error() {
         let (mut e, clip) = clip_with(&[(0, 60)]);
         assert!(e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": 0})).is_err());
@@ -406,5 +485,47 @@ mod tests {
         let mut seq = Sequence { ctrls: vec![pedal(1000, 127)], ..Default::default() };
         paste_ctrls(&mut seq, &[pedal(0, 127)], 900, 1000, 1000);
         assert_eq!(seq.ctrls.iter().rfind(|c| c.tick < 1000).map(|c| c.value), Some(0));
+    }
+
+    fn on_channel_0(tick: i64, kind: CtrlKind, value: i32) -> CtrlEvent {
+        CtrlEvent { tick, channel: 0, kind, value }
+    }
+
+    #[test]
+    fn a_copied_range_that_starts_with_a_program_takes_the_bank_waiting_for_it() {
+        let (mut e, clip) = clip_with(&[]);
+        let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+        let c = on_channel_0;
+        seq_mut(&mut e, &json!({"clip": clip}), "test").unwrap().ctrls =
+            vec![c(10, bank, 1), c(20, program, 6), c(30, bank, 2), c(50, program, 7), c(50, bank, 3)];
+        e.execute("midi.range_copy", &json!({"clip": clip, "start_ticks": 50, "end_ticks": 100})).unwrap();
+        assert_eq!(e.note_clipboard.ctrls, [c(0, bank, 2), c(0, program, 7), c(0, bank, 3)]);
+    }
+
+    #[test]
+    fn a_program_where_the_paste_ends_keeps_its_own_bank() {
+        let (mut e, clip) = clip_with(&[]);
+        let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+        let c = on_channel_0;
+        e.note_clipboard = NoteClipboard { notes: Vec::new(), ctrls: vec![c(0, program, 9)], length: 100 };
+        seq_mut(&mut e, &json!({"clip": clip}), "test").unwrap().ctrls = vec![c(10, bank, 2), c(300, program, 4), c(300, bank, 3)];
+        e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": 200})).unwrap();
+        let ctrls = &seq_mut(&mut e, &json!({"clip": clip}), "test").unwrap().ctrls;
+        let end: Vec<_> = ctrls.iter().filter(|x| x.tick == 300).map(|x| (x.kind, x.value)).collect();
+        assert_eq!(end, [(bank, 2), (program, 4), (bank, 3)]);
+    }
+
+    #[test]
+    fn a_paste_counts_the_values_it_puts_back_against_the_limit() {
+        let (mut e, clip) = clip_with(&[]);
+        let (bank, program) = (CtrlKind::Cc(0), CtrlKind::Program);
+        let c = on_channel_0;
+        e.note_clipboard = NoteClipboard { notes: Vec::new(), ctrls: vec![c(0, program, 9)], length: 100 };
+        // Room for the copied program and one value, but a bank, a program and a waiting bank go back.
+        let mut full = vec![c(1, bank, 1), c(2, program, 1), c(3, bank, 2)];
+        full.resize(MAX_EVENTS - 2, c(4, CtrlKind::Cc(7), 100));
+        seq_mut(&mut e, &json!({"clip": clip}), "test").unwrap().ctrls = full;
+        assert!(e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": 200})).is_err());
+        assert_eq!(seq_mut(&mut e, &json!({"clip": clip}), "test").unwrap().ctrls.len(), MAX_EVENTS - 2);
     }
 }

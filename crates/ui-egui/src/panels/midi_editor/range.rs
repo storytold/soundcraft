@@ -72,7 +72,9 @@ pub(super) fn run(app: &mut SoundApp, g: &Roll<'_>, cid: ClipId, action: RangeAc
             app.midi.selected.clear();
         }
         (RangeAction::InsertSpace, Some((a, b))) => {
-            let _ = app.run("midi.range_insert", json!({"clip": clip, "at_ticks": a, "length_ticks": b - a}));
+            if let Ok(reply) = app.run("midi.range_insert", json!({"clip": clip, "at_ticks": a, "length_ticks": b - a})) {
+                super::note_actions::say_past_end(app, &reply);
+            }
             app.midi.selected.clear();
         }
         (RangeAction::Copy | RangeAction::Cut, Some((a, b))) => {
@@ -107,7 +109,8 @@ fn select(app: &mut SoundApp, cid: ClipId, a: i64, b: i64) {
     let Some((track, clip)) = s.find_clip(cid) else { return };
     let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
     let sample = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate).clamp(clip.start, clip.end());
-    let (start, end) = (sample(a), sample(b));
+    // A range that began at the clip's end would belong to the clip after it, and the editor would move there.
+    let (start, end) = (sample(a).min(clip.end().saturating_sub(1)), sample(b));
     // The track stays selected, so the editor keeps showing this clip.
     // `exact`: an edit group would add tracks, and the editor could move to one of their clips.
     let params = json!({"tracks": [track.0], "start": start, "end": end.max(start), "exact": true});

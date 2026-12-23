@@ -86,44 +86,72 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
             });
         });
     if apply {
-        let (new, old) = (state.typed, state.shown);
-        let mut params = json!({"clip": cid.0, "indices": state.notes});
-        if new.pitch != old.pitch {
-            params["pitch"] = json!(new.pitch);
-        }
-        if new.velocity != old.velocity {
-            params["velocity"] = json!(new.velocity);
-        }
-        if new.release_velocity != old.release_velocity {
-            params["release_velocity"] = json!(new.release_velocity);
-        }
-        if new.length != old.length {
-            params["length_ticks"] = json!(new.length);
-        }
-        if new.channel != old.channel {
-            params["channel"] = json!(new.channel.saturating_sub(1));
-        }
-        // Properties first, then the move: one undo step for the two.
-        let mut selected = state.notes.clone();
-        let indices = |v: serde_json::Value| v.get("indices").and_then(|i| serde_json::from_value::<Vec<usize>>(i.clone()).ok());
-        const MERGE: &str = "note-properties";
-        app.engine.end_merge();
-        if (Values { start: old.start, ..new }) != old {
-            match app.engine.execute_merged("midi.notes_set", &params, MERGE).map(indices) {
-                Ok(Some(found)) => selected = found,
-                _ => selected.clear(),
-            }
-        }
-        if new.start != old.start && !selected.is_empty() {
-            let params = json!({"clip": cid.0, "indices": selected, "ticks": new.start.saturating_sub(old.start)});
-            match app.engine.execute_merged("midi.notes_move", &params, MERGE).map(indices) {
-                Ok(Some(found)) => selected = found,
-                _ => selected.clear(),
-            }
-        }
-        app.engine.end_merge();
-        app.midi.selected = selected;
+        apply_values(app, cid, &state);
     } else if open && !cancel {
         app.midi.properties = Some(state);
+    }
+}
+
+/// Sends what was changed in the window. An error goes to the status line, as from any command.
+fn apply_values(app: &mut SoundApp, cid: ClipId, state: &NoteProperties) {
+    let (new, old) = (state.typed, state.shown);
+    let mut params = json!({"clip": cid.0, "indices": state.notes});
+    if new.pitch != old.pitch {
+        params["pitch"] = json!(new.pitch);
+    }
+    if new.velocity != old.velocity {
+        params["velocity"] = json!(new.velocity);
+    }
+    if new.release_velocity != old.release_velocity {
+        params["release_velocity"] = json!(new.release_velocity);
+    }
+    if new.length != old.length {
+        params["length_ticks"] = json!(new.length);
+    }
+    if new.channel != old.channel {
+        params["channel"] = json!(new.channel.saturating_sub(1));
+    }
+    // Properties first, then the move: one undo step for the two.
+    let mut selected = state.notes.clone();
+    let indices = |v: serde_json::Value| v.get("indices").and_then(|i| serde_json::from_value::<Vec<usize>>(i.clone()).ok());
+    const MERGE: &str = "note-properties";
+    app.engine.end_merge();
+    if (Values { start: old.start, ..new }) != old {
+        match app.engine.execute_merged("midi.notes_set", &params, MERGE).map(indices) {
+            Ok(found) => selected = found.unwrap_or_default(),
+            Err(e) => {
+                app.show_command_error("midi.notes_set", &e);
+                selected.clear();
+            }
+        }
+    }
+    if new.start != old.start && !selected.is_empty() {
+        let params = json!({"clip": cid.0, "indices": selected, "ticks": new.start.saturating_sub(old.start)});
+        match app.engine.execute_merged("midi.notes_move", &params, MERGE).map(indices) {
+            Ok(found) => selected = found.unwrap_or_default(),
+            Err(e) => {
+                app.show_command_error("midi.notes_move", &e);
+                selected.clear();
+            }
+        }
+    }
+    app.engine.end_merge();
+    app.midi.selected = selected;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_the_engine_refuses_is_said() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let shown = Values { start: 0, pitch: 60, velocity: 100, release_velocity: 64, length: 240, channel: 1 };
+        for typed in [Values { velocity: 90, ..shown }, Values { start: 240, ..shown }] {
+            app.ui.status.clear();
+            let state = NoteProperties { notes: vec![0], originals: Vec::new(), shown, typed };
+            apply_values(&mut app, ClipId(u64::MAX), &state);
+            assert!(!app.ui.status.is_empty(), "{typed:?}");
+        }
     }
 }
