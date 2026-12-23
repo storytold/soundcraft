@@ -211,7 +211,9 @@ impl Autosave {
     /// running in it. Audio saved with it is referenced where it is; audio that exists only in
     /// memory is copied, once per recording or render.
     fn write(&mut self, session: &Session, origin: Option<&str>, recording: Option<&Recording>) -> Result<()> {
-        let base = origin.and_then(|p| Path::new(p).parent()).and_then(|p| std::path::absolute(p).ok());
+        // Relative paths mean the folder this state of the session was saved in, which isn't the one of
+        // `origin` when Undo went back past a Save As.
+        let base = session.folder.as_deref().or_else(|| origin.and_then(|p| Path::new(p).parent())).and_then(|p| std::path::absolute(p).ok());
         let audio_dir = self.dir.join("Audio Files");
         let mut s = session.clone();
         let mut copies = BTreeMap::new();
@@ -397,6 +399,8 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
                 src.path = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
             }
         }
+        // Those paths mean the original's folder, not the autosave's.
+        s.folder = Some(home.to_path_buf());
     }
     e.replace_session(Session::default());
     *e.session_mut() = s;
@@ -838,6 +842,63 @@ mod tests {
         assert_eq!(paths, [(true, false), (false, true)]);
         assert_eq!(levels(&r), [0.5, -0.25]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Undo past a Save As goes back to a session whose paths mean the folder saved in before. A file
+    /// of the same name in the new folder holds other audio, so it isn't the one to recover.
+    #[test]
+    fn a_session_undone_past_a_save_as_recovers_its_own_audio() {
+        let dir = Gone(folder("autosave-undone-save-as"));
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        record(&mut e, -0.25);
+        crate::io::save_session(&mut e, &dir.0.join("First/Song.scraft").to_string_lossy()).unwrap();
+        let before = e.session_arc();
+        e.session_mut().sources.remove(0);
+        e.push_undo("Clear Unused", before);
+        let second = dir.0.join("Second/Song.scraft");
+        crate::io::save_session(&mut e, &second.to_string_lossy()).unwrap();
+        backdate(&second);
+        e.undo();
+        assert_eq!(levels(&e), [0.5, -0.25]);
+
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &leftovers(&dir.0.join("Autosave"))[0]).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&r), [0.5, -0.25]);
+    }
+
+    /// Audio away on a drive during a crash is found again once the drive is back, also after the
+    /// recovered session was saved.
+    #[test]
+    fn a_recovered_session_saved_while_audio_is_missing_still_names_it() {
+        let dir = Gone(folder("autosave-missing-saved"));
+        let path = dir.0.join("Song/Song.scraft");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        backdate(&path);
+        record(&mut e, -0.25);
+        e.session_mut().sources[1].name = "Audio 1_02".into();
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let (audio, away) = (dir.0.join("Song/Audio Files"), dir.0.join("Away"));
+        std::fs::rename(&audio, &away).unwrap();
+
+        let left = leftovers(&dir.0.join("Autosave")).remove(0);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &left).unwrap().len(), 1, "the saved take is away");
+        crate::io::save_session(&mut r, &path.to_string_lossy()).unwrap();
+        discard(&left);
+        for f in std::fs::read_dir(&away).unwrap().flatten() {
+            std::fs::rename(f.path(), audio.join(f.file_name())).unwrap();
+        }
+        let mut again = Engine::default();
+        assert_eq!(open_session(&mut again, &path).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&again), [0.5, -0.25]);
     }
 
     /// Recovering again from an autosave whose session was saved since (one kept to place a take
