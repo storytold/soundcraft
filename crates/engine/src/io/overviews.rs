@@ -140,9 +140,8 @@ fn queue(job: Job) {
 /// Writes the peak file beside its place and moves it there, so a crash part-way leaves the
 /// file as it was.
 fn write(file: &OverviewFile, built: &BuiltOverview) -> Result<()> {
-    if file.in_media_folder() {
-        return Err(EngineError::Io("it would be in a Media Folder".into()));
-    }
+    let refused = || if file.in_media_folder() { Err(std::io::Error::other("it would be in a Media Folder")) } else { Ok(()) };
+    refused().map_err(|why| EngineError::Io(why.to_string()))?;
     let path = file.path.as_path();
     let dir = path.parent().unwrap_or(Path::new(""));
     // The session's own folder is not made: a session deleted meanwhile does not come back.
@@ -157,9 +156,11 @@ fn write(file: &OverviewFile, built: &BuiltOverview) -> Result<()> {
         super::remove_files_named(dir, |n| n.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".part")) && abandoned(n));
     }
     for tmp in super::temp_names(path) {
-        let Some(file) = super::create_new_file(&tmp)? else { continue };
-        let mut out = std::io::BufWriter::new(file);
+        let Some(part) = super::create_new_file(&tmp)? else { continue };
+        let mut out = std::io::BufWriter::new(part);
         let written = built.write_to(&mut out).and_then(|()| out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all());
+        // Writing a long take's takes a while: a Media Folder may have been set meanwhile.
+        let written = written.and_then(|()| refused());
         return super::replace_with(&tmp, path, written);
     }
     Err(EngineError::Io(format!("{}: no name left to write it under", path.display())))
