@@ -191,7 +191,7 @@ impl Finder {
             src.media_identity.as_ref(),
             src.reference.digest.or(selected),
             rate,
-            How { aaf_frames: Some(src.frames), ..How::default() },
+            How { described: Some((src.sample_rate, src.channels, src.frames)), ..How::default() },
         )?;
         check_source(src, path, rate, loaded)
     }
@@ -364,23 +364,27 @@ pub(crate) struct Loaded {
     pub metadata: (FileFormat, u64),
 }
 
-/// AAF preflight, in f32 samples. Short mono recordings are decoded in full.
+/// Whether a PCM recording of `frames` in `channels` is long enough to be played from disk.
+pub(crate) fn plays_from_disk(frames: u64, channels: u16) -> bool {
+    frames.saturating_mul(u64::from(channels)) >= super::session::stream_min_samples()
+}
+
+/// AAF preflight, in f32 samples. Short recordings are decoded in full.
 /// Long ones retain a block cache, one verification block, block hashes and
 /// a waveform overview (min, max, power). Allow for vector growth. Keep the
 /// original per-file ceiling even when the file can stream.
-pub(crate) fn linked_cost(frames: u64) -> Option<u64> {
+pub(crate) fn linked_cost(frames: u64, channels: u16) -> Option<u64> {
     use soundcraft_mix::{OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS};
-    if frames > MAX_IMPORT_SAMPLES as u64 {
-        return None;
+    let width = u64::from(channels);
+    let samples = frames.checked_mul(width).filter(|n| *n <= MAX_IMPORT_SAMPLES as u64)?;
+    if !plays_from_disk(frames, channels) {
+        return Some(samples);
     }
-    if frames < super::session::stream_min_samples() {
-        return Some(frames);
-    }
-    let cache = (STREAM_BLOCK * STREAM_CACHE_BLOCKS) as u64;
+    let cache = (STREAM_BLOCK * STREAM_CACHE_BLOCKS) as u64 * width;
     let verification = (verified::BLOCK / size_of::<f32>()) as u64;
-    let overview = frames.div_ceil(OVERVIEW_FRAMES as u64) * 6;
+    let overview = frames.div_ceil(OVERVIEW_FRAMES as u64) * 6 * width;
     // One 32-byte hash per verification block at up to four bytes per PCM sample.
-    let hashes = frames.div_ceil(verification) * 2 * (size_of::<blake3::Hash>() / size_of::<f32>()) as u64;
+    let hashes = samples.div_ceil(verification) * 2 * (size_of::<blake3::Hash>() / size_of::<f32>()) as u64;
     Some(cache + verification + overview + hashes)
 }
 
@@ -402,15 +406,15 @@ pub(crate) fn load_until(path: &Path, rate: u32, stop: &dyn Fn() -> bool) -> Res
 struct How<'a> {
     /// Into memory, however long it is.
     whole: bool,
-    /// The length an AAF gives for it.
-    aaf_frames: Option<u64>,
+    /// The sample rate, channels and frames an AAF import expects of it.
+    described: Option<(u32, u16, u64)>,
     /// Asked between blocks: whether to give up.
     stop: &'a dyn Fn() -> bool,
 }
 
 impl Default for How<'_> {
     fn default() -> Self {
-        How { whole: false, aaf_frames: None, stop: &|| false }
+        How { whole: false, described: None, stop: &|| false }
     }
 }
 
@@ -422,7 +426,7 @@ fn load_open(
     rate: u32,
     how: How<'_>,
 ) -> Result<Loaded> {
-    let How { whole, aaf_frames, stop } = how;
+    let How { whole, described, stop } = how;
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
     let (verified, digest) = verified::Verified::new(file, stop).map_err(|e| fail(&e))?;
     if expected.is_some_and(|d| d != digest) {
@@ -447,7 +451,7 @@ fn load_open(
             let frames = usize::try_from(track.stored_sample_frames()).map_err(|e| fail(&e))?;
             // The import plan is untrusted. Check the header before a short
             // file can trigger an unexpected decode or resample.
-            if aaf_frames.is_some_and(|n| n != frames as u64 || rate != sample_rate) {
+            if described.is_some_and(|(_, _, n)| n != frames as u64 || rate != sample_rate) {
                 return Err(fail(&"recording length or sample rate differs from the AAF"));
             }
             if !whole && rate == sample_rate && frames as u64 >= threshold && frames > 0 {
@@ -468,6 +472,10 @@ fn load_open(
             let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
             let mut dec = craft_audio::Decoder::open(bytes.clone(), ext.as_deref(), &Default::default()).map_err(|e| fail(&e))?;
             let info = dec.info();
+            // Checked before any audio is decoded, as above.
+            if described.is_some_and(|d| d != (info.sample_rate, info.channels, info.frames) || info.codec != craft_audio::CodecId::Pcm) {
+                return Err(fail(&"media changed since analysis"));
+            }
             if let Some(MediaIdentity::BroadcastWave(id)) = identity
                 && info.bwf.as_ref().and_then(|b| b.umid.as_deref()) != Some(id)
             {
@@ -513,6 +521,15 @@ fn load_open(
 /// one the session used.
 pub(crate) fn load_source(src: &Source, path: &Path, rate: u32, whole: bool) -> Result<Loaded> {
     let loaded = load(path, src.media_identity.as_ref(), src.reference.digest, rate, whole)?;
+    check_source(src, path, rate, loaded)
+}
+
+/// [`load_source`] for a WAV of an AAF import, which must have this sample rate, channel count and
+/// length in frames.
+pub(crate) fn load_described(src: &Source, path: &Path, rate: u32, described: (u32, u16, u64)) -> Result<Loaded> {
+    file_access::check_read(path).map_err(error)?;
+    let how = How { described: Some(described), ..How::default() };
+    let loaded = load_open(super::open_regular(path)?, path, None, None, rate, how)?;
     check_source(src, path, rate, loaded)
 }
 
@@ -725,7 +742,7 @@ mod tests {
             let finder = Finder::for_import(&e, dir.path());
             let loaded = finder.load_aaf(src, &path, None, 48_000).unwrap();
             assert_eq!(soundcraft_mix::streamed(&loaded.audio).is_some(), frames >= threshold);
-            assert_eq!(linked_cost(frames).unwrap() < frames, frames >= threshold);
+            assert_eq!(linked_cost(frames, 1).unwrap() < frames, frames >= threshold);
         }
     }
 
