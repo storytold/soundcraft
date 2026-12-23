@@ -42,6 +42,8 @@ pub struct ClapPlugin {
     /// The note port takes raw MIDI (controllers, pitch bend, program changes).
     midi_in: bool,
     held: [bool; 128],
+    /// The plugin was off in the last block that could look: a note played now is dropped.
+    off: bool,
     channels: usize,
     max_block: usize,
     /// The latency of the last block played, read during its turn: a restart right after the block
@@ -70,6 +72,7 @@ impl ClapPlugin {
             notes: NoteMode::None,
             midi_in: false,
             held: [false; 128],
+            off: false,
             channels: 2,
             max_block: 0,
             latency: 0,
@@ -353,19 +356,19 @@ impl Plugin for ClapPlugin {
             for c in io.iter_mut().take(ch) {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
+            if self.off {
+                self.queue.retain(|e| !starts_note(e));
+            }
             self.queue.iter_mut().for_each(|e| e.set_time(0));
             self.steady = self.steady.saturating_add(i64::try_from(frames).unwrap_or(0));
             return;
         };
         self.latency = self.inst.latency() as usize;
         // Only with the turn: a plugin that is being restarted is inactive too.
-        let active = self.inst.is_active();
-        if !active || self.inst.came_back_on() {
-            // Off, after a restart that failed: a note played now is not to sound once it is back,
-            // nor one that came while the restart that brought it back ran.
+        self.off = !self.inst.is_active();
+        if self.off {
+            // After a restart that failed: a note played now is not to sound once it is back.
             self.queue.retain(|e| !starts_note(e));
-        }
-        if !active {
             return;
         }
         let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
