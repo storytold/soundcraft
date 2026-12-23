@@ -106,13 +106,15 @@ fn moved(notes: &[Note], by: i64, cmd: &str) -> Result<Vec<Note>> {
         .collect()
 }
 
-/// How many of `notes` start at or after the clip's end. They are stored, but don't sound until the clip is extended.
+/// How many of `notes` start at or after the clip's end, with the track's MIDI real-time delay added. They are stored, but don't sound until the clip is extended.
 fn past_end(e: &Engine, id: ClipId, notes: &[Note]) -> usize {
     let s = e.session();
-    let Some((_, clip)) = s.find_clip(id) else { return 0 };
+    let Some((track, clip)) = s.find_clip(id) else { return 0 };
+    let delay = super::track_more::rtp_of(s, track).delay_ticks;
     let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
     // Playback compares samples too (`crates/mix/src/midi.rs`).
-    notes.iter().filter(|n| s.tempo.tick_to_samples(base.saturating_add(n.start), s.sample_rate) >= clip.end()).count()
+    let at = |n: &Note| base.saturating_add(n.start.saturating_add(delay).max(0));
+    notes.iter().filter(|n| s.tempo.tick_to_samples(at(n), s.sample_rate) >= clip.end()).count()
 }
 
 fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -241,6 +243,13 @@ mod tests {
         }
         let r = e.execute("midi.notes_duplicate", &json!({"clip": clip, "indices": all, "ticks": end})).unwrap();
         assert_eq!(r["past_end"], 2);
+        // The track's MIDI delay moves where a note plays, so which side of the clip's end it is on.
+        let track = e.session().find_clip(ClipId(clip)).unwrap().0;
+        for (delay, past) in [(150, 2), (-150, 0)] {
+            e.execute("event.midi_rtp", &json!({"tracks": [track.0], "delay": delay})).unwrap();
+            let r = e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": end - 100})).unwrap();
+            assert_eq!(r["past_end"], past, "with a delay of {delay}");
+        }
     }
 
     #[test]
