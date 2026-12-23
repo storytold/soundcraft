@@ -18,8 +18,19 @@ macro_rules! toggle {
 
 /// What the `flags` and `values` keys of settings that `setup.reset_edit_state` resets start with. A
 /// key not listed is kept: losing content has no undo, a setting left as it was can be changed.
-const EDIT_SETTINGS: &[&str] =
-    &["edit.", "edit_view.", "view.", "options.", "waveform.", "click.", "midi.filter.", "midi.input_quantize", "midi.editor_"];
+const EDIT_SETTINGS: &[&str] = &[
+    "edit.",
+    "edit_view.",
+    "view.",
+    "expanded_send.",
+    "options.",
+    "waveform.",
+    "click.",
+    "midi.filter.",
+    "midi.input_quantize",
+    "midi.editor_",
+    "midi_editor.reference.",
+];
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![

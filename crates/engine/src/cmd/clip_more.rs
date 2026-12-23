@@ -346,10 +346,17 @@ mod tests {
         let edit = &e.session().edit;
         assert_eq!((&edit.values, &edit.flags), (&before.values, &before.flags));
         assert!(!edit.loop_playback, "the editing settings are reset");
-        e.execute("view.clip_sync_point", &json!({})).unwrap();
-        assert_ne!(e.session().edit.flags, before.flags);
-        e.execute("setup.reset_edit_state", &json!({})).unwrap();
-        assert_eq!(e.session().edit.flags, before.flags, "also those kept as flags");
+        let lead = e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Mono, None);
+        for (setting, params) in [
+            ("view.clip_sync_point", json!({})),
+            ("view.expanded_send_a", json!({"value": true})),
+            ("midi.reference_tracks", json!({"tracks": [lead.0]})),
+        ] {
+            e.execute(setting, &params).unwrap();
+            assert_ne!(e.session().edit.flags, before.flags, "{setting}");
+            e.execute("setup.reset_edit_state", &json!({})).unwrap();
+            assert_eq!(e.session().edit.flags, before.flags, "{setting}, kept as a flag, is reset too");
+        }
     }
 
     #[test]
