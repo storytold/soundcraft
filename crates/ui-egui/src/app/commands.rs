@@ -33,6 +33,14 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Say on the status line, and through its live region, how the session opened that replaced another one. The
+    /// `take_note` is about a take of that one.
+    fn announce_opened(&mut self, result: &Value, take_note: Option<String>) {
+        if let Some(missing) = result["missing"].as_array() {
+            self.ui.say(crate::dialogs::opened(&self.engine.session().name, missing.len(), take_note));
+        }
+    }
+
     /// Say on the status line, and through its live region, why Consolidate did nothing when every
     /// track it was asked for is video.
     fn explain_video_only_consolidate(&mut self, params: &Value, result: &Value) {
@@ -143,9 +151,7 @@ impl SoundApp {
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
-                    if let Some(missing) = v["missing"].as_array() {
-                        self.ui.say(crate::dialogs::opened(&self.engine.session().name, missing.len(), take_note));
-                    }
+                    self.announce_opened(&v, take_note);
                 }
                 if tool_before.is_some_and(|t| t != soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session())) {
                     // A gesture belongs to the tool it began with: drop it when the tool changes,
