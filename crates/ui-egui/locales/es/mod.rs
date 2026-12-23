@@ -1,6 +1,12 @@
 /// Returns the Spanish translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "Expanded folder. Clips are shown on their tracks." => "Carpeta expandida. Los clips se muestran en sus pistas.",
+        "Collapsed folder. No clips on the active playlists." => "Carpeta contraída. No hay clips en las listas de reproducción activas.",
+        "Collapsed folder. No clips in view." => "Carpeta contraída. No hay clips en la vista.",
+        "From {start} to {end}." => "De {start} a {end}.",
+        "Collapsed folder. Clips play at these times. {times}" => "Carpeta contraída. Los clips se reproducen en estos intervalos. {times}",
+        "{name} clip preview" => "{name}, vista previa de clips",
         "+" => "+",
         "/" => "/",
         "0 dB" => "0 dB",
@@ -1235,6 +1241,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Main output" => "Salida principal",
         "Main Output Format" => "Formato de la salida principal",
         "Main output: {}" => "Salida principal: {}",
+        "Make Active" => "Activar",
         "Make Inactive" => "Desactivar",
         "Makeup" => "Makeup",
         "Manual" => "Manual",
@@ -1704,8 +1711,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Send to Back" => "Enviar al fondo",
         "Send To..." => "Enviar a...",
         "Send {which}" => "Envío {which}",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Envío {which} a {name}: {db} dB\nHaz clic para el fader del envío · arrastra en vertical para ajustar · Mayús-arrastrar para ajuste fino · Alt-clic para 0 dB · clic derecho para opciones"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
+            "Envío {which} a {name}: {db} dB\nHaz clic para el fader del envío · arrastra en vertical para ajustar · {fine_drag} o Mayús-arrastrar para ajuste fino · Alt-clic para 0 dB · clic con {mute_key} para silenciar · clic derecho para opciones"
         }
         "Send {which} · Choose destination" => "Envío {which} · Elegir destino",
         "Send {} · {}" => "Envío {} · {}",
@@ -2266,7 +2273,7 @@ error_templates! {
     "score too large: over {n} bytes" => "partitura demasiado grande: más de {n} bytes",
     "select MIDI clips" => "selecciona clips MIDI",
     "select a MIDI or instrument track" => "selecciona una pista MIDI o de instrumento",
-    "select a VCA master" => "selecciona un VCA master",
+    "select an active VCA master" => "selecciona un VCA master activo",
     "select a clip" => "selecciona un clip",
     "select a clip in the Clip List, or pass `clips`" => "selecciona un clip en la Lista de clips o pasa `clips`",
     "select a range on the timeline" => "selecciona un rango en la línea de tiempo",

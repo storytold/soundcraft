@@ -4,7 +4,8 @@
 //!
 //! `--control <port>` (or `SOUNDCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server
 //! (`0` picks a free port and prints it): `{"id":1,"method":"ui.inspect","params":{}}` →
-//! `{"id":1,"ok":true,"result":…}`. See `soundcraft_ui_egui::control` for the methods.
+//! `{"id":1,"ok":true,"result":…}`, after signing in with the run's token (see [`control_server`]).
+//! See `soundcraft_ui_egui::control` for the methods.
 //!
 //! `log` records go to standard error and `<settings dir>/logs/soundcraft.log` (`RUST_LOG` sets the
 //! levels); see [`logging`].
@@ -31,7 +32,6 @@ mod switch;
 use env::Env;
 use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window};
-use std::sync::Arc;
 
 struct App(SoundApp, Option<&'static logging::AppLogger>, Env, #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>);
 
@@ -59,7 +59,7 @@ impl eframe::App for App {
         self.0.guarded(|app| app.logic(ctx));
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.3 {
-            menu.sync(&self.0);
+            menu.sync(&mut self.0);
         }
         // Files dropped on the window: audio on an instrument track or a Sampler window loads
         // the sampler; otherwise sessions open and audio/MIDI import.
@@ -100,7 +100,7 @@ impl eframe::App for App {
     /// shell.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.0.raw_input_hook(ctx, raw);
-        self.0.before_input(ctx);
+        self.0.before_input(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
@@ -115,7 +115,7 @@ impl eframe::App for App {
         // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
         // returns: release the player's plugin instances and shut plugin hosting down here, and
         // start the helper of an update that waits for the app to close.
-        self.0.player = None;
+        self.0.set_player(None);
         soundcraft_engine::shutdown_plugin_hosts();
         self.0.start_pending_update();
         // The binary's last step: on Nightly, finishing the session-health record. macOS ends the
@@ -154,26 +154,50 @@ fn save_prefs(env: &Env, ui: &UiState) {
     }
 }
 
+// rfd sends the Linux portal a case-sensitive *.ext glob for each extension.
+#[cfg(any(target_os = "linux", test))]
+fn linux_open_extensions(extensions: &[&str]) -> Vec<String> {
+    let mut patterns = Vec::new();
+    for &ext in extensions {
+        patterns.push(ext.to_owned());
+        let upper = ext.to_ascii_uppercase();
+        if upper != ext {
+            patterns.push(upper);
+        }
+    }
+    patterns
+}
+
+fn open_dialog(name: &str, extensions: &[&str]) -> rfd::FileDialog {
+    #[cfg(target_os = "linux")]
+    let extensions = &linux_open_extensions(extensions);
+    rfd::FileDialog::new().add_filter(name, extensions)
+}
+
+/// The files an open dialog offers for `purpose`, a command that reads one: what they are called, and their extensions.
+fn open_filter(purpose: &str) -> (&'static str, &'static [&'static str]) {
+    match purpose {
+        "session.open" | "session.new" | "file.import_session_data" => ("SoundCraft Session", &["scraft"]),
+        "file.import_aaf" => ("AAF session data", &["aaf"]),
+        "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
+        "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
+        "file.import_clip_groups" => ("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION]),
+        _ => ("Audio", craft_audio::DECODE_EXTENSIONS),
+    }
+}
+
 fn services() -> Services {
     Services {
         pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
-            let d = rfd::FileDialog::new();
-            let d = match purpose {
-                "session.open" => d.add_filter("SoundCraft Session", &["scraft"]),
-                "file.import_aaf" => d.add_filter("AAF session data", &["aaf"]),
-                "file.import_midi" => d.add_filter("MIDI", &["mid", "midi", "smf"]),
-                _ => d.add_filter("Audio", craft_audio::DECODE_EXTENSIONS),
-            };
-            d.pick_file()
+            let (name, extensions) = open_filter(purpose);
+            open_dialog(name, extensions).pick_file()
         })),
-        pick_open_many: Some(Box::new(|_purpose: &str| {
-            rfd::FileDialog::new().add_filter("Audio", craft_audio::DECODE_EXTENSIONS).pick_files().unwrap_or_default()
-        })),
+        pick_open_many: Some(Box::new(|_purpose: &str| open_dialog("Audio", craft_audio::DECODE_EXTENSIONS).pick_files().unwrap_or_default())),
         pick_save: Some(Box::new(|purpose: &str, path: &std::path::Path| {
-            let mut d = match purpose {
-                "file.bounce_mix" => rfd::FileDialog::new().add_filter("Audio", craft_audio::ENCODE_EXTENSIONS),
-                _ => rfd::FileDialog::new().add_filter("SoundCraft Session", &["scraft"]),
-            };
+            let mut d = rfd::FileDialog::new();
+            if let Some((name, extensions)) = save_filter(purpose) {
+                d = d.add_filter(name, extensions);
+            }
             if let Some(dir) = path.parent().filter(|dir| dir.is_dir()) {
                 d = d.set_directory(dir);
             }
@@ -187,7 +211,21 @@ fn services() -> Services {
     }
 }
 
-/// The window's agents link: the ArtCraft Launcher's switch, the agent settings saved in the
+/// The files `purpose`, a command that writes one, makes: what the save dialog calls them, and their extensions. A track
+/// preset has no extension of its own.
+fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match purpose {
+        "file.bounce_mix" => Some(("Audio", craft_audio::ENCODE_EXTENSIONS)),
+        "file.export_sibelius" => Some(("MusicXML", &["musicxml"])),
+        "file.print_score" => Some(("SVG", &["svg"])),
+        "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
+        "track.save_preset" => None,
+        _ => Some(("SoundCraft Session", &["scraft"])),
+    }
+}
+
+/// The window's agents link: the ArtCraft Launcher's switch (with the suite's `AI-MCP` flag) or
+/// SoundCraft's own consent (without it), the agent settings saved in the
 /// settings folder `dir` (where `soundcraft-cli mcp` reads them) and the folders agent requests run
 /// in. With `--control` the launch options manage the control channel for the whole run instead.
 fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control_port: Option<u16>) -> soundcraft_ui_egui::agents::Agents {
@@ -200,16 +238,17 @@ fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control_port: Op
         let ctx = ctx.clone();
         move || ctx.request_repaint()
     });
-    let settings = dir.as_deref().map(cli::read_settings).unwrap_or_default();
+    // One read of the file, so the settings and the consent come from the same save.
+    let (settings, connect_agents) = dir.as_deref().map(cli::read_agents).unwrap_or_default();
     let save_dir = dir.clone();
-    let save: soundcraft_ui_egui::agents::SaveFn = Box::new(move |settings| match &save_dir {
-        Some(dir) => cli::write_settings(dir, settings).map_err(|e| format!("couldn't save the agent settings: {e}")),
+    let save: soundcraft_ui_egui::agents::SaveFn = Box::new(move |settings, connect_agents| match &save_dir {
+        Some(dir) => cli::write_settings(dir, settings, connect_agents).map_err(|e| format!("couldn't save the agent settings: {e}")),
         None => Err("SoundCraft has no settings folder, so the agent settings can't be saved".into()),
     });
     let app = format!("SoundCraft {}", env!("SOUNDCRAFT_BUILT_VERSION"));
     let scope_dir = dir.clone();
     let scope: soundcraft_ui_egui::agents::ScopeFn = Box::new(move |folders| agent_scope(folders, scope_dir.as_deref()));
-    let agents = soundcraft_ui_egui::agents::Agents::new(dir, app, switch, settings, save, scope);
+    let agents = soundcraft_ui_egui::agents::Agents::new(dir, app, switch, connect_agents, settings, save, scope);
     match control_port {
         Some(port) => agents.launched_with_control(port),
         None => agents,
@@ -320,6 +359,15 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
 }
 
 fn main() -> eframe::Result {
+    // A plugin-scan helper, started by the app itself to load one plugin file out of process
+    // (`soundcraft_vst3_host::isolated`): answer and exit before anything else, so it never opens
+    // a window, the user's log file or a launch profile.
+    let helper_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) =
+        soundcraft_vst3_host::isolated::worker_main(&helper_args).or_else(|| soundcraft_clap_host::isolated::worker_main(&helper_args))
+    {
+        std::process::exit(code);
+    }
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     // The compiled identity, so About and diagnostics report the Nightly feed version verbatim.
     soundcraft_ui_egui::set_build_version(env!("SOUNDCRAFT_BUILT_VERSION").to_owned());
@@ -360,8 +408,29 @@ fn main() -> eframe::Result {
         }
     }
 
-    let engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+    // Scan VST3 and CLAP plugins in helper copies of this program, so one that crashes while it loads
+    // costs that plugin, not the session, and keep the results beside the log for next time.
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let dir = env.config_dir.as_deref().filter(|_| env.prefs_enabled()).map(|d| d.join("plugin-scan"));
+            soundcraft_vst3_host::isolated::enable(exe.clone(), dir.as_ref().map(|d| d.join("vst3.json")));
+            soundcraft_clap_host::isolated::enable(exe, dir.map(|d| d.join("clap.json")));
+        }
+        Err(e) => log::warn!("plugins are scanned in-process: cannot find this program's path: {e}"),
+    }
+
+    let mut engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+    // Plugin favorites and hidden plugins are kept per user, beside `ui.json`; with saved
+    // preferences turned off they last for this run only.
+    if let Some(dir) = env.config_dir.as_ref().filter(|_| env.prefs_enabled()) {
+        engine.set_settings_dir(dir);
+    }
     let prefs = load_prefs(&env).unwrap_or_default();
+    #[cfg(any(unix, windows))]
+    {
+        engine.media_catalog = prefs.media_catalog.clone();
+        engine.catalog_index = env.config_dir.as_ref().map(|d| d.join("media-catalog.sqlite"));
+    }
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(os_window::name_for(os_window::identity()))
@@ -370,6 +439,9 @@ fn main() -> eframe::Result {
             .with_min_inner_size([960.0, 600.0])
             .with_drag_and_drop(true)
             .with_app_id(os_window::app_id()),
+        // Cmd/Ctrl+X/C/V arrive as keys, for Edit › Cut, Copy and Paste on clips; text fields get
+        // them back as clipboard events from `shortcuts::clipboard_keys` (#1473).
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     if let Some(icon) = app_icon() {
@@ -414,15 +486,21 @@ fn main() -> eframe::Result {
     let finish_at_exit = {
         let shared = nightly_session.clone();
         let shown = unclean_notice_shown.clone();
-        move || nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed))
+        move || {
+            control_server::remove_token();
+            nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed));
+        }
     };
     let result = eframe::run_native(
         os_window::name_for(os_window::identity()),
         options,
         Box::new(move |cc| {
             soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
-            let player =
-                if no_audio { None } else { Some(soundcraft_playback::Player::with_config(Arc::new(engine.session().clone()), &prefs.audio)) };
+            let player = if no_audio {
+                None
+            } else {
+                Some(soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &prefs.audio))
+            };
             let mut app = SoundApp::new(engine, player, services());
             // Nightly is updated by ArtCraft Launcher only, never from inside the app.
             app.set_startup_update_check(!launch_profile::current().is_nightly());
@@ -430,15 +508,17 @@ fn main() -> eframe::Result {
             app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
             app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
             app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
+            app.dialogs.template_dir = env.config_dir.as_ref().map(|d| d.join("Templates"));
             app.extra.ui_scale = prefs.ui_scale;
             app.ui = prefs;
             // The Nightly window has no control server: no inherited port, no stable token file.
             if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
-                let rx = control_server::start(port, cc.egui_ctx.clone());
+                let rx = control_server::start(port, cc.egui_ctx.clone(), env.config_dir.as_deref());
                 app = app.with_control(rx);
             }
-            // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents)
-            // names SoundCraft, the window serves agents and publishes where. Not in a Nightly
+            // Agents in the open window: while agents may use SoundCraft (Let AI agents use this window on
+            // Preferences › AI Agents; with the `AI-MCP` flag, the ArtCraft Launcher's switch), the
+            // window serves agents and publishes where. Not in a Nightly
             // session, which the launcher doesn't list, nor in a run without preferences.
             if !launch_profile::current().is_nightly() && env.prefs_enabled() {
                 app = app.with_agents(agents(&cc.egui_ctx, env.config_dir.clone(), control_port));
@@ -481,6 +561,7 @@ fn main() -> eframe::Result {
     );
     // A controlled return, even for a handled start-up error. On macOS a window that was created
     // has already finished in its exit hook, so this is then a no-op.
+    control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     result
 }
@@ -495,6 +576,38 @@ mod tests {
     use super::set_title;
 
     #[test]
+    fn linux_open_filters_show_uppercase_files_without_adding_formats() {
+        let extensions = ["scraft", "mid", "aaf", "wav", "mp3", "123"];
+        let patterns = super::linux_open_extensions(&extensions);
+        for ext in extensions {
+            assert!(patterns.iter().any(|p| p == ext));
+            assert!(patterns.contains(&ext.to_ascii_uppercase()));
+        }
+        assert_eq!(patterns.iter().filter(|p| *p == "123").count(), 1);
+        assert!(patterns.iter().all(|p| extensions.iter().any(|ext| p.eq_ignore_ascii_case(ext))));
+    }
+
+    /// Browse in File > Import offers what the command reads: only Audio… reads any audio file (#728).
+    #[test]
+    fn each_import_offers_the_files_it_reads() {
+        let imports: Vec<_> = soundcraft_engine::command_specs().iter().filter(|c| c.menu == ["File", "Import"]).map(|c| c.id).collect();
+        for (id, ext) in [
+            ("file.import_audio", "wav"),
+            ("file.import_midi", "mid"),
+            ("file.import_video", "mov"),
+            ("file.import_video", "mkv"),
+            ("file.import_session_data", "scraft"),
+            ("file.import_clip_groups", "scgrp"),
+        ] {
+            assert!(imports.contains(&id), "{id} is in the menu");
+            assert!(super::open_filter(id).1.contains(&ext), "{id} offers .{ext} files");
+        }
+        for id in imports {
+            assert_eq!(super::open_filter(id).1.contains(&"wav"), id == "file.import_audio", "{id}");
+        }
+    }
+
+    #[test]
     fn the_title_is_sent_only_when_it_changes() {
         let ctx = egui::Context::default();
         let titles = |title: &str| {
@@ -505,6 +618,29 @@ mod tests {
         assert_eq!(titles("Song — SoundCraft"), 1);
         assert_eq!(titles("Song — SoundCraft"), 0);
         assert_eq!(titles("Song * — SoundCraft"), 1);
+    }
+
+    /// The save dialog keeps the extension of the name its command suggests: a filter for other files would replace it.
+    #[test]
+    fn each_save_dialog_offers_the_kind_of_file_its_command_writes() {
+        let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, super::Services::default());
+        for id in [
+            "session.save_as",
+            "session.save_copy",
+            "session.save_template",
+            "file.export_selected_tracks_as_session",
+            "file.export_sibelius",
+            "file.print_score",
+            "file.export_clip_groups",
+            "track.save_preset",
+        ] {
+            assert!(app.dialogs.open_for_command(&app.engine, id), "{id}");
+            let Some(soundcraft_ui_egui::dialogs::Dialog::PathPrompt { path, .. }) = &app.dialogs.open else {
+                panic!("{id}: {:?}", app.dialogs.open)
+            };
+            let suggested = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str);
+            assert_eq!(super::save_filter(id).map_or(&[][..], |(_, extensions)| extensions), suggested.as_slice(), "{id}");
+        }
     }
 }
 
