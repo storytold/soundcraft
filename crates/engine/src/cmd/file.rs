@@ -303,31 +303,42 @@ fn detect_ltc_rate(channel: &[f32], sample_rate: SampleRate, speed: f64, fallbac
 fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "file.read_ltc";
     let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
-    let bytes = crate::io::read_file(&path)?;
-    let ext = std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str);
-    let (info, buffer) = craft_audio::decode(&bytes, ext).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
+    // Every parameter is checked before the file is read, so a bad request costs nothing.
     let channel_index = match p.get("channel") {
         None => 0,
         Some(value) => usize::try_from(value.as_u64().ok_or_else(|| bad(id, "`channel` must be a non-negative integer"))?)
             .map_err(|_| bad(id, "`channel` is out of range"))?,
     };
-    let channel = buffer
-        .channels
-        .get(channel_index)
-        .ok_or_else(|| bad(id, format!("channel {channel_index} is outside the file's {} channels", buffer.num_channels())))?;
-    let sample_rate = SampleRate::new(info.sample_rate).map_err(|_| bad(id, "the file's sample rate is out of range"))?;
     let speed = match p.get("speed") {
         None => 1.0,
         Some(value) => value.as_f64().filter(|speed| speed.is_finite()).ok_or_else(|| bad(id, "`speed` must be a finite number"))?,
     };
     let speed = speed.clamp(0.25, 4.0);
-    let rate = if p.get("rate").is_some() {
-        ltc_rate(e, p, id)?
-    } else {
-        let fallback = if soundcraft_ltc::is_supported(e.session().frame_rate) { e.session().frame_rate } else { FrameRate::Fps30 };
-        detect_ltc_rate(channel, sample_rate, speed, fallback)
-    };
+    let explicit_rate = if p.get("rate").is_some() { Some(ltc_rate(e, p, id)?) } else { None };
     let max_frames = i64_or(p, "max_frames", 4096).clamp(1, 65_536) as usize;
+
+    let bytes = crate::io::read_file(&path)?;
+    let ext = std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str);
+    // Decoding stops at the import limit, so a huge capture is refused instead of scanned.
+    let opts = craft_audio::DecodeOptions::default().with_max_samples(crate::io::MAX_IMPORT_SAMPLES as u64);
+    let (info, buffer) = craft_audio::decode_with(&bytes, ext, &opts).map_err(|err| match err {
+        craft_audio::AudioError::TooLarge(_) => {
+            EngineError::Io(format!("{path}: too large to read (at most {} samples): {err}", crate::io::MAX_IMPORT_SAMPLES))
+        }
+        _ => EngineError::Io(format!("{path}: {err}")),
+    })?;
+    let channel = buffer
+        .channels
+        .get(channel_index)
+        .ok_or_else(|| bad(id, format!("channel {channel_index} is outside the file's {} channels", buffer.num_channels())))?;
+    let sample_rate = SampleRate::new(info.sample_rate).map_err(|_| bad(id, "the file's sample rate is out of range"))?;
+    let rate = match explicit_rate {
+        Some(rate) => rate,
+        None => {
+            let fallback = if soundcraft_ltc::is_supported(e.session().frame_rate) { e.session().frame_rate } else { FrameRate::Fps30 };
+            detect_ltc_rate(channel, sample_rate, speed, fallback)
+        }
+    };
 
     let mut decoder = Decoder::new(sample_rate, rate);
     decoder.set_speed(speed);

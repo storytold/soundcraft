@@ -1456,6 +1456,16 @@ fn read_ltc_rejects_an_invalid_speed() {
 }
 
 #[test]
+fn read_ltc_checks_its_parameters_before_reading_the_file() {
+    let mut e = Engine::default();
+    let missing = std::env::temp_dir().join(format!("sc-ltc-missing-{}.wav", std::process::id())).to_string_lossy().into_owned();
+    for (key, value) in [("channel", json!(-1)), ("speed", json!("2")), ("rate", json!("12"))] {
+        let err = e.execute("file.read_ltc", &json!({"path": missing, key: value})).unwrap_err();
+        assert!(format!("{err}").contains(key), "{err}");
+    }
+}
+
+#[test]
 fn read_ltc_finds_no_frames_in_plain_audio() {
     let dir = std::env::temp_dir().join(format!("sc-ltc-tone-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
