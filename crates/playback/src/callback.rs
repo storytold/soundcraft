@@ -449,7 +449,7 @@ impl AudioState {
     /// stream has not reported a latency (the silent clock, WASAPI, or before its first report).
     /// `rate` is the session's sample rate the frames are counted at.
     fn heard_lag(&self, rate: f64, speed: f64) -> i64 {
-        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
+        self.shared.output_latency.last_report().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
     }
 
     /// Session frames to a device frame at the transport speed `speed`.
@@ -1355,6 +1355,28 @@ impl Side {
         Ok(())
     }
 
+    /// Forgets the slots (and closes the editors) whose plugin `s` removed or replaced by another,
+    /// without creating anything: for a player whose output is gone, so its editor handles stay
+    /// current. A width change keeps the slot: the instance is still that plugin, and its state
+    /// reader still holds edits the session may not have yet.
+    pub(crate) fn forget_removed(&mut self, s: &Session) {
+        self.forget_stale(&soundcraft_mix::instance_specs(s), false);
+    }
+
+    /// Forgets every slot whose plugin is no longer the one in `specs` (also when only its channel
+    /// count changed, with `by_width`: it is recreated for the new width).
+    fn forget_stale(&mut self, specs: &[soundcraft_mix::InstanceSpec], by_width: bool) {
+        let stale: Vec<(TrackId, usize)> = self
+            .shadow
+            .iter()
+            .filter(|(k, (id, ch, _))| !specs.iter().any(|x| (x.track, x.slot) == **k && x.id == *id && (!by_width || x.ch == *ch)))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in stale {
+            self.forget(k);
+        }
+    }
+
     /// The slots the last `prepare` could not make a new instance of the plugin they run for.
     pub(crate) fn take_failed(&mut self) -> Vec<(TrackId, usize)> {
         std::mem::take(&mut self.failed)
@@ -1363,6 +1385,19 @@ impl Side {
     /// The state generation the live instance of `key` was made for, if it has one.
     pub(crate) fn generation(&self, key: (TrackId, usize)) -> Option<u64> {
         self.shadow.get(&key).filter(|(_, _, made)| *made).map(|_| self.made_for.get(&key).copied().unwrap_or(0))
+    }
+
+    /// Whether `key`'s instance is the one `prepare` keeps for a session that needs `spec` there
+    /// (plugin, channel count and state generation), or, with no `spec`, none: a slot the player
+    /// knows nothing of.
+    pub(crate) fn holds(&self, key: (TrackId, usize), spec: Option<(&str, usize, u64)>) -> bool {
+        match (self.shadow.get(&key), spec) {
+            (None, None) => true,
+            (Some((id, ch, _)), Some((want_id, want_ch, generation))) => {
+                id == want_id && *ch == want_ch && self.made_for.get(&key).copied().unwrap_or(0) == generation
+            }
+            _ => false,
+        }
     }
 
     /// Creates the instances `s` needs that are made off the audio thread (third-party plugins, and
@@ -1382,10 +1417,7 @@ impl Side {
             self.rate = sr;
         }
         let specs = soundcraft_mix::instance_specs(s);
-        let stale: Vec<(TrackId, usize)> = self.shadow.keys().filter(|k| !specs.iter().any(|x| (x.track, x.slot) == **k)).copied().collect();
-        for k in stale {
-            self.forget(k);
-        }
+        self.forget_stale(&specs, true);
         let mut out = Vec::new();
         for spec in specs {
             let key = (spec.track, spec.slot);

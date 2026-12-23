@@ -29,18 +29,21 @@ pub fn loops(range: Range) -> bool {
 }
 
 pub mod devices;
+pub mod latency;
+mod load;
 pub mod midi;
 pub mod record;
 
 pub use devices::AudioConfig;
+pub use load::AudioLoad;
 
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
 use soundcraft_mix::{Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
-use soundcraft_model::{Session, TrackId};
+use soundcraft_model::{LivePlugins, LiveSlot, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const BLOCK: usize = 512;
@@ -63,7 +66,7 @@ use callback::{STALL, copy_meter_snapshot};
 use callback::{guarded_block, stalled};
 #[cfg(test)]
 use stream::pick_output_config;
-use stream::{Opened, build_output, first_started, open_device, running_buffer, start_stream};
+use stream::{Opened, Output, ReturnedOnDrop, build_output, first_started, open_device, running_buffer, start_stream};
 
 /// Meter values for the UI: the highest peak (and gain reduction) of every block rendered since
 /// the UI last took them with [`Player::take_meters`]. The audio thread renders blocks faster than
@@ -181,53 +184,8 @@ struct Shared {
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
-    /// What the output stream's callbacks report (see [`OutputLatency`]).
-    output_latency: OutputLatency,
-}
-
-/// The output latency the stream's callbacks report: from a callback to when its first frame is
-/// heard (cpal's playback instant less its callback instant: Core Audio the I/O buffer plus the
-/// safety offset and device latency, ASIO the driver's output latency). WASAPI's is not taken (see
-/// [`OutputLatency::report_of`]). Written by the audio callback, read by it and the UI.
-#[derive(Debug, Default)]
-struct OutputLatency(
-    /// Nanoseconds + 1; 0 before the first plausible report (and for the silent clock and
-    /// WASAPI), so a zero report stays a report.
-    AtomicU64,
-);
-
-impl OutputLatency {
-    /// A report longer than this is treated as missing: it would come from a mismatched clock.
-    const PLAUSIBLE: std::time::Duration = std::time::Duration::from_secs(1);
-
-    /// The report of one callback of a stream of the audio system `host` (cpal's host name), as it
-    /// is taken: `None` (not reported) on WASAPI and where the system is not known.
-    ///
-    /// cpal 0.18 gives WASAPI's playback instant as the frames written less the device position,
-    /// plus the stream latency. The device position is already the sample playing at the
-    /// speakers (IAudioClock::GetPosition), so the stream latency is counted twice, and the sum
-    /// was not the same from one launch to the next (#1893: 2250 to 2650 frames at 48 kHz on a
-    /// TASCAM Model 12, whose shared-mode period is 480). Taking nothing leaves the recorded
-    /// position where the engine rendered it, as before.
-    fn report_of(host: Option<&str>, report: Option<std::time::Duration>) -> Option<std::time::Duration> {
-        host.filter(|h| *h != "WASAPI").and(report)
-    }
-
-    /// Record one callback's report. A missing or implausible one keeps the last valid report.
-    fn observe(&self, report: Option<std::time::Duration>) {
-        if let Some(l) = report.filter(|l| *l <= Self::PLAUSIBLE) {
-            let nanos = u64::try_from(l.as_nanos()).unwrap_or(u64::MAX - 1);
-            self.0.store(nanos + 1, Ordering::Relaxed);
-        }
-    }
-
-    /// The last plausible report, `None` before the first.
-    fn get(&self) -> Option<std::time::Duration> {
-        match self.0.load(Ordering::Relaxed) {
-            0 => None,
-            v => Some(std::time::Duration::from_nanos(v - 1)),
-        }
-    }
+    /// What the output stream's callbacks report (see [`Player::output_latency`]).
+    output_latency: latency::ReportedLatency,
 }
 
 /// What stopped the audio output.
@@ -245,15 +203,22 @@ pub enum OutputTrouble {
 pub struct Player {
     shared: Arc<Shared>,
     fault: Arc<Fault>,
+    load: Arc<load::LoadMeter>,
     /// The block count last seen while playing, and since when.
     #[cfg(not(target_arch = "wasm32"))]
     watch: Mutex<Option<(u64, std::time::Instant)>>,
     tx: Sender<Cmd>,
-    side: Mutex<Side>,
+    side: Arc<Mutex<Side>>,
     #[cfg(not(target_arch = "wasm32"))]
     _stream: Option<cpal::Stream>,
     #[cfg(target_arch = "wasm32")]
     _stream: Option<cpal::Stream>,
+    /// The audio state the stream's callback hands back when cpal drops it ([`ReturnedOnDrop`]).
+    returned: Receiver<AudioState>,
+    /// The silent clock's stop flag and thread, when it runs instead of a stream.
+    clock: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
+    /// That state once it has come back: the output is gone, nothing renders sessions any more.
+    held: Mutex<Option<AudioState>>,
     pub device_name: String,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
@@ -288,6 +253,18 @@ impl Player {
         // Hand the initial session's third-party plugins over.
         p.update_session(session, gens);
         p
+    }
+
+    /// How much of each device callback's time the render takes, and how many were late
+    /// (dropouts). Not measured without a device.
+    pub fn audio_load(&self) -> AudioLoad {
+        self.load.snapshot()
+    }
+
+    /// Clears the published load and the dropout counts. The in-progress window is dropped on the
+    /// next callback.
+    pub fn reset_audio_load(&self) {
+        self.load.reset();
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or
@@ -329,7 +306,7 @@ impl Player {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
-            output_latency: Default::default(),
+            output_latency: latency::ReportedLatency::default(),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -337,7 +314,7 @@ impl Player {
         let new_side = |garbage: Receiver<Vec<Box<dyn Plugin>>>| {
             let mut side = Side::new(side_rate, garbage);
             side.gone_tracks(&session);
-            Mutex::new(side)
+            Arc::new(Mutex::new(side))
         };
         match open_device(want, want_ch, cfg) {
             Ok((device, config, format, name, buffer_range)) => {
@@ -353,19 +330,22 @@ impl Player {
                         let channels = usize::from(config.channels);
                         let (tx, rx) = channel();
                         let (gtx, grx) = channel();
-                        let state = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&session), f64::from(rate), gtx);
+                        let (back, returned) = channel();
+                        let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(&session), f64::from(rate), gtx), back);
                         let fault = Arc::new(Fault::default());
+                        let load = Arc::new(load::LoadMeter::default());
+                        let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
                         let stream = match format {
-                            cpal::SampleFormat::I32 => build_output::<i32>(&device, *config, state, channels, &fault, &shared),
-                            cpal::SampleFormat::I16 => build_output::<i16>(&device, *config, state, channels, &fault, &shared),
-                            _ => build_output::<f32>(&device, *config, state, channels, &fault, &shared),
+                            cpal::SampleFormat::I32 => build_output::<i32>(&device, *config, state, &out),
+                            cpal::SampleFormat::I16 => build_output::<i16>(&device, *config, state, &out),
+                            _ => build_output::<f32>(&device, *config, state, &out),
                         }?;
-                        Ok(Opened { stream, tx, grx, fault })
+                        Ok(Opened { stream, tx, grx, fault, load, returned })
                     },
                     |opened| start_stream(&opened.stream),
                 );
                 match opened {
-                    Some((config, Opened { stream, tx, grx, fault })) => {
+                    Some((config, Opened { stream, tx, grx, fault, load, returned })) => {
                         let rate = config.sample_rate;
                         let channels = usize::from(config.channels);
                         let buffer = match config.buffer_size {
@@ -381,11 +361,15 @@ impl Player {
                         Player {
                             shared,
                             fault,
+                            load,
                             #[cfg(not(target_arch = "wasm32"))]
                             watch: Mutex::new(None),
                             tx,
                             side: new_side(grx),
                             _stream: Some(stream),
+                            clock: None,
+                            returned,
+                            held: Mutex::new(None),
                             device_name: name,
                             device_rate: rate,
                             device_channels: config.channels,
@@ -417,7 +401,7 @@ impl Player {
         tx: Sender<Cmd>,
         rx: Receiver<Cmd>,
         rate: u32,
-        side: Mutex<Side>,
+        side: Arc<Mutex<Side>>,
         gtx: Sender<Vec<Box<dyn Plugin>>>,
     ) -> Player {
         let s = Arc::new(Session::new("Untitled", soundcraft_time::SampleRate::new(rate).unwrap_or_default()));
@@ -430,17 +414,22 @@ impl Player {
         tx: Sender<Cmd>,
         rx: Receiver<Cmd>,
         session: Arc<Session>,
-        side: Mutex<Side>,
+        side: Arc<Mutex<Side>>,
         gtx: Sender<Vec<Box<dyn Plugin>>>,
     ) -> Player {
         let rate = session.sample_rate.hz();
-        let mut state = AudioState::new(rx, Arc::clone(&shared), session, f64::from(rate), gtx);
+        // Handed back when the clock stops, like a stream's callback ([`ReturnedOnDrop`]).
+        let (back, returned) = channel();
+        let mut state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), session, f64::from(rate), gtx), back);
         let fault = Arc::new(Fault::default());
         let failed = Arc::clone(&fault);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
         let spawn = std::thread::Builder::new().name("soundcraft-clock".into()).spawn(move || {
             let mut buf = vec![0.0f32; 4096];
             let mut last = std::time::Instant::now();
-            loop {
+            while !stopped.load(Ordering::Relaxed) {
+                let Some(state) = state.state() else { break };
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 let now = std::time::Instant::now();
                 let frames = ((now - last).as_secs_f64() * state.device_rate) as usize;
@@ -455,16 +444,24 @@ impl Player {
                 }
             }
         });
-        if let Err(e) = spawn {
-            log::warn!("clock thread failed: {e}");
-        }
+        let clock = match spawn {
+            Ok(thread) => Some((stop, thread)),
+            Err(e) => {
+                log::warn!("clock thread failed: {e}");
+                None
+            }
+        };
         Player {
             shared,
             fault,
+            load: Arc::default(),
             watch: Mutex::new(None),
             tx,
             side,
             _stream: None,
+            clock,
+            returned,
+            held: Mutex::new(None),
             device_name: "No audio device (silent)".into(),
             device_rate: rate,
             device_channels: 0,
@@ -481,15 +478,19 @@ impl Player {
         tx: Sender<Cmd>,
         _rx: Receiver<Cmd>,
         session: Arc<Session>,
-        side: Mutex<Side>,
+        side: Arc<Mutex<Side>>,
         _gtx: Sender<Vec<Box<dyn Plugin>>>,
     ) -> Player {
         Player {
             shared,
             fault: Arc::default(),
+            load: Arc::default(),
             tx,
             side,
             _stream: None,
+            clock: None,
+            returned: channel().1,
+            held: Mutex::new(None),
             device_name: "No audio device".into(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
@@ -505,6 +506,13 @@ impl Player {
     /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
     /// state read back. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
+        if self.output_released() {
+            // Nothing would take the snapshot or its instances; they would pile up until the
+            // player goes. A reconnect makes a new player for the current session. The editors
+            // of plugins removed or replaced meanwhile still go.
+            self.side().forget_removed(&s);
+            return;
+        }
         let (instances, failed, gone) = {
             let mut side = self.side();
             let instances = side.prepare(&s, gens);
@@ -519,11 +527,29 @@ impl Player {
         }
     }
 
+    /// True once cpal has released the stream's callback (the device went away) and the audio
+    /// state is back here, kept until the player is dropped.
+    fn output_released(&self) -> bool {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_none() {
+            *held = self.returned.try_recv().ok();
+        }
+        held.is_some()
+    }
+
     /// The state generation the live instance in this slot was made for (`None` when it has
     /// none). A state read from it is that generation's: store it with this number
     /// (`mix.insert_state`'s `generation`), so it can't replace a state given to the slot since.
     pub fn state_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
         self.side().generation((track, slot))
+    }
+
+    /// Whether the player keeps its instance in this slot when it takes a session that needs
+    /// `spec` there: `(plugin id, channel count, state generation)` (see
+    /// [`soundcraft_mix::instance_specs`]), or `None` for a slot with no instance of that kind.
+    /// False when taking that session replaces or drops the instance.
+    pub fn holds_instance(&self, track: TrackId, slot: usize, spec: Option<(&str, usize, u64)>) -> bool {
+        self.side().holds((track, slot), spec)
     }
 
     /// Reads the state of every live third-party plugin, for saving the session.
@@ -562,9 +588,10 @@ impl Player {
         out
     }
 
-    /// True when the plugin in this slot has its own editor.
+    /// True when the plugin in this slot has an editor window. Parameter-only handles (Audio Units)
+    /// stay in the map so text can be read, and do not count.
     pub fn has_editor(&self, track: TrackId, slot: usize) -> bool {
-        self.side().editors.contains_key(&(track, slot))
+        self.side().editors.get(&(track, slot)).is_some_and(|editor| editor.has_window())
     }
 
     /// Gives a slot this editor in place of its instance's own, for tests driving a fake one (an
@@ -692,11 +719,25 @@ impl Player {
         self.shared.playing.load(Ordering::Relaxed)
     }
 
+    /// The output latency the audio backend reports: from an output callback to when its first
+    /// frame is heard. `None` for the silent clock and WASAPI (see [`latency::report_of`]), before
+    /// the stream reported one, or after the stream was lost. The last callback's report, for
+    /// timing; the window shows [`Player::recent_output_latency`].
+    pub fn output_latency(&self) -> Option<std::time::Duration> {
+        self.shared.output_latency.get()
+    }
+
+    /// The typical full-period output latency reported over the last half to one second of audio,
+    /// for display: a backend's report can vary from one callback to the next (see [`latency`]).
+    pub fn recent_output_latency(&self) -> Option<std::time::Duration> {
+        self.shared.output_latency.recent()
+    }
+
     /// How far behind the audio engine's playhead the player hears, in session frames at
     /// `rate` Hz and the transport speed: the output latency the stream reports, 0 while none is
     /// reported. A record pass places MIDI by the heard playhead (see `AudioState::capture_midi`).
     pub fn heard_lag(&self, rate: u32) -> Samples {
-        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * f64::from(rate) * f64::from(self.speed())).round() as Samples)
+        self.shared.output_latency.last_report().map_or(0, |l| (l.as_secs_f64() * f64::from(rate) * f64::from(self.speed())).round() as Samples)
     }
 
     /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in
@@ -724,6 +765,102 @@ impl Player {
     pub fn take_meters(&self, out: &mut MeterSnapshot) -> bool {
         let mut source = self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner);
         take_meter_snapshot(&mut source, out)
+    }
+
+    /// Live parameter text and values for the engine. The handle shares this player's UI-thread
+    /// bookkeeping; each call locks it only for that call.
+    pub fn live_plugins(&self) -> Box<dyn LivePlugins> {
+        Box::new(PlayerLive { side: Arc::clone(&self.side) })
+    }
+}
+
+/// Forwards [`LivePlugins`] to the editor handles in [`Side`].
+struct PlayerLive {
+    side: Arc<Mutex<Side>>,
+}
+
+impl PlayerLive {
+    fn side(&self) -> std::sync::MutexGuard<'_, Side> {
+        self.side.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Side {
+    /// The editor handle of `at`, only when that slot's created instance is `at.plugin`. The
+    /// caller holds the lock for the check and the call that follows, so they see the same slot.
+    fn live_editor(&mut self, at: LiveSlot<'_>) -> Option<&mut (dyn PluginEditor + 'static)> {
+        let key = (at.track, at.slot);
+        let (id, _, created) = self.shadow.get(&key)?;
+        if !created || id != at.plugin {
+            return None;
+        }
+        self.editors.get_mut(&key).map(|editor| &mut **editor)
+    }
+}
+
+impl LivePlugins for PlayerLive {
+    fn plugin_id(&mut self, track: TrackId, slot: usize) -> Option<String> {
+        let side = self.side();
+        let (id, _, created) = side.shadow.get(&(track, slot))?;
+        if !created || !side.editors.contains_key(&(track, slot)) {
+            return None;
+        }
+        Some(id.clone())
+    }
+
+    fn value_text(&mut self, at: LiveSlot<'_>, id: &str, value: f32) -> Option<String> {
+        self.side().live_editor(at)?.value_text(id, value)
+    }
+
+    fn value_from_text(&mut self, at: LiveSlot<'_>, id: &str, text: &str) -> Option<f32> {
+        self.side().live_editor(at)?.value_from_text(id, text)
+    }
+
+    fn value(&mut self, at: LiveSlot<'_>, id: &str) -> Option<f32> {
+        self.side().live_editor(at)?.param(id)
+    }
+}
+
+/// How long a dropped player waits for its stream to hand the audio state back.
+const RETURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Waits up to `timeout` for the audio state a stream hands back and drops it on this thread.
+/// False if it did not come in time (a stream that never had one is disconnected: true).
+fn drop_returned(returned: &Receiver<AudioState>, timeout: std::time::Duration) -> bool {
+    match returned.recv_timeout(timeout) {
+        Ok(state) => {
+            drop(state);
+            true
+        }
+        Err(RecvTimeoutError::Disconnected) => true,
+        Err(RecvTimeoutError::Timeout) => false,
+    }
+}
+
+impl Drop for Player {
+    /// The stream's callback owns the audio state, and with it the plugin instances. Close the
+    /// editors first, on the thread dropping the player (the UI thread), then stop the stream and
+    /// drop here the state it hands back, rather than on cpal's thread. A state handed back
+    /// earlier (the device went away) has waited here until now, with its editors still usable.
+    fn drop(&mut self) {
+        self.close_editors();
+        // Stops the stream: the taken value is a temporary, dropped at the end of the statement.
+        let mut had_output = self._stream.take().is_some();
+        if let Some((stop, thread)) = self.clock.take() {
+            // The clock hands its state back as it ends, so it is already here after the join.
+            stop.store(true, Ordering::Relaxed);
+            let _ = thread.join();
+            had_output = true;
+        }
+        // A state that came back earlier (the device went away) needs no waiting for.
+        let came_back = self.held.get_mut().unwrap_or_else(PoisonError::into_inner).take().is_some();
+        // cpal may release the callback a moment after the stream is dropped, on another thread
+        // (CoreAudio's device monitors briefly hold the stream): wait for it, so the receiver is
+        // still here. The wasm player renders on this thread and cannot block.
+        if had_output && !came_back && cfg!(not(target_arch = "wasm32")) && !drop_returned(&self.returned, RETURN_TIMEOUT) {
+            log::warn!("audio state not handed back in time; its plugins may be released off the main thread");
+        }
+        self.returned.try_iter().for_each(drop);
     }
 }
 
