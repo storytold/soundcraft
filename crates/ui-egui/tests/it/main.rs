@@ -29,6 +29,7 @@ mod docking_workflows;
 mod edit_menu;
 mod edit_modes;
 mod edit_window_headers;
+mod empty_session_hint;
 mod event_list;
 mod floating_escape;
 mod focused_control_keys;
