@@ -558,6 +558,31 @@ fn an_output_that_is_an_input_is_refused_before_any_work() {
     );
 }
 
+/// Writing over another hard link would replace that name only and leave the input as it was.
+#[test]
+fn an_in_place_output_that_is_another_hard_link_to_the_input_is_refused() {
+    let dir = sandbox_with_session("in-place-hard-link");
+    std::fs::hard_link(dir.join("in.wav"), dir.join("hard.wav")).unwrap();
+    std::fs::hard_link(dir.join("s.scraft"), dir.join("hard.scraft")).unwrap();
+    let (wav, session) = (std::fs::read(dir.join("in.wav")).unwrap(), std::fs::read(dir.join("s.scraft")).unwrap());
+    assert_usage_error(
+        &invoke(&dir, &["convert", "in.wav", "hard.wav", "--rate", "44100", "--in-place"]),
+        "<OUT> hard.wav is another hard link to the <IN> file",
+    );
+    for save in ["hard.scraft", "hard"] {
+        assert_usage_error(
+            &invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", save, "--in-place"]),
+            "--save hard.scraft is another hard link to the --in session",
+        );
+    }
+    assert_eq!(std::fs::read(dir.join("in.wav")).unwrap(), wav);
+    assert_eq!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
+    // The input's own name is still replaced, though the file has a second one.
+    let got = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "./s.scraft", "--in-place"]);
+    assert_eq!(got.code, 0, "{}", got.stderr);
+    assert_ne!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
+}
+
 /// `--save s` writes `s.scraft`, so that is the file that may not be the session.
 #[test]
 fn a_save_without_its_extension_is_refused_too_when_it_would_replace_the_session() {
