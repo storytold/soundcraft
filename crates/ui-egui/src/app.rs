@@ -107,6 +107,7 @@ impl SoundApp {
             pointer_down: false,
             wants_keyboard: false,
             sample_drop_targets: Vec::new(),
+            file_drops: Default::default(),
             impulse_drop_targets: Vec::new(),
             sample_drop_fronts: Vec::new(),
             impulse_drop_fronts: Vec::new(),
@@ -132,6 +133,9 @@ impl SoundApp {
             pending_editors: Vec::new(),
             drag_origin: None,
             last_rev: 0,
+            last_audition_rev: 0,
+            held_auditions: Vec::new(),
+            shown_plugin_windows: Vec::new(),
             last_gen_count: 0,
             fonts_ready: false,
             fonts_installed: false,
@@ -147,6 +151,7 @@ impl SoundApp {
             quit_requested: false,
             arrange_request: false,
             touched: std::collections::HashSet::new(),
+            keep_merge: false,
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
@@ -215,12 +220,15 @@ impl SoundApp {
 
     /// Replace the audio player. The previous live source is cleared before the old player is
     /// dropped, and the new source is installed before the new player is stored. `None` leaves
-    /// the engine with no live source.
+    /// the engine with no live source. A new player starts with the auditions in force: they are not
+    /// in the session it is given.
     pub fn set_player(&mut self, player: Option<Player>) {
         self.retire_player();
         self.player = None;
         if let Some(player) = player {
             audio::install_live_plugins(&mut self.engine, &player);
+            player.set_auditions(self.engine.auditions());
+            self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
         }
     }
@@ -330,11 +338,13 @@ impl SoundApp {
             crate::media_catalog::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
+        let keep_merge = std::mem::take(&mut self.keep_merge);
         if !self.pointer_down {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
-            if !self.wants_keyboard {
+            // The CleanQ editor's wheel or key gesture goes on: it stays one undo step.
+            if !keep_merge && !self.wants_keyboard {
                 self.end_idle_merge();
             }
         }
@@ -346,10 +356,15 @@ impl SoundApp {
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
             self.last_rev = self.engine.revision;
             self.last_gen_count = self.engine.state_generation_count();
+            // Auditions that changed with the session (an insert moved while auditioned) go in the
+            // same message, so playback never pairs the new session with the old slots.
+            let auditions = self.audition_changes();
             if let Some(p) = &self.player {
-                p.update_session(self.engine.session_arc(), self.engine.state_generations());
+                p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
             }
         }
+        // While hidden the pointer state is stale (see above): a held audition ends.
+        self.follow_auditions(!hidden && ctx.input(|i| i.pointer.any_down()));
         // Auditions go after the session that has their track.
         self.forward_auditions_in_frame();
         self.open_inserted();
@@ -421,6 +436,9 @@ impl SoundApp {
         // laid-out pass, and a forced hidden paint handles them like any other.
         let dropped: Vec<(egui::DroppedFileHandle, Option<egui::Pos2>)> = ctx.input_mut(|i| {
             let pos = i.pointer.latest_pos();
+            if !i.raw.dropped_files.is_empty() {
+                self.file_drops.released(i);
+            }
             i.raw.dropped_files.drain(..).map(|f| (f, pos)).collect()
         });
         self.pending_drops.extend(dropped);
@@ -506,6 +524,7 @@ impl SoundApp {
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
         shortcuts::handle(self, &ctx);
         self.sample_drop_targets.clear();
+        self.file_drops.begin_frame();
         self.impulse_drop_targets.clear();
         self.sample_drop_fronts.clear();
         self.impulse_drop_fronts.clear();
@@ -541,7 +560,10 @@ impl SoundApp {
         // Last of the windows: a text field focused anywhere in this pass keeps the next Escape.
         panels::floating_end(&ctx);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
-        self.route_dropped_files();
+        // Command/Ctrl held at the release reverses grid snapping, as for other drags.
+        self.route_dropped_files(&ctx, ctx.input(|i| i.modifiers.command));
+        // After the drop was routed: a file still hovering shows where it would land.
+        edit_window::file_drop::show(self, &ctx);
         // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.
         crate::midi_editor::settle_audition(self, &ctx);
         // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host
@@ -604,6 +626,59 @@ impl SoundApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if !self.pending_shots.is_empty() || !self.synthetic.is_empty() {
             ctx.request_repaint();
+        }
+    }
+}
+
+impl SoundApp {
+    /// Start an audition for a control held down; it stops at [`SoundApp::release_held_auditions`].
+    pub(crate) fn hold_audition(&mut self, track: TrackId, slot: usize, band: usize) -> Result<(), String> {
+        let r = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": track.0, "insert": slot, "band": band}));
+        let id = r.map_err(|e| e.to_string())?.get("id").and_then(serde_json::Value::as_u64);
+        self.held_auditions.extend(id);
+        Ok(())
+    }
+
+    /// Stop exactly the auditions [`SoundApp::hold_audition`] started, wherever their inserts
+    /// moved; any other audition goes on.
+    pub(crate) fn release_held_auditions(&mut self) {
+        for id in std::mem::take(&mut self.held_auditions) {
+            if let Some((t, slot)) = self.engine.audition_slot(id) {
+                let _ = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": t.0, "insert": slot}));
+            }
+        }
+    }
+
+    /// The auditions if they changed since playback was last given them, taken as given: they go in
+    /// the same message as a session, so playback never pairs a session with the old slots.
+    pub(crate) fn audition_changes(&mut self) -> Option<soundcraft_mix::Auditions> {
+        (self.engine.auditions_rev() != self.last_audition_rev).then(|| {
+            self.last_audition_rev = self.engine.auditions_rev();
+            self.engine.auditions()
+        })
+    }
+
+    /// A plugin window that closed, by any path, stops its insert's audition (a band held soloed
+    /// whose window can no longer see the button come up), as does the first frame with no button
+    /// down after an editor started one; playback gets the auditions in force.
+    fn follow_auditions(&mut self, button_down: bool) {
+        if !button_down {
+            self.release_held_auditions();
+        }
+        if self.ui.plugin_windows != self.shown_plugin_windows {
+            let closed: Vec<(TrackId, usize)> = self.shown_plugin_windows.iter().filter(|w| !self.ui.plugin_windows.contains(w)).copied().collect();
+            for (t, slot) in closed {
+                if self.engine.auditions().iter().flatten().any(|a| a.track == t && a.slot == slot) {
+                    let _ = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": t.0, "insert": slot}));
+                }
+            }
+            self.shown_plugin_windows.clone_from(&self.ui.plugin_windows);
+        }
+        if self.engine.auditions_rev() != self.last_audition_rev {
+            self.last_audition_rev = self.engine.auditions_rev();
+            if let Some(p) = &self.player {
+                p.set_auditions(self.engine.auditions());
+            }
         }
     }
 }
