@@ -1217,6 +1217,11 @@ fn slots_widened(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let (plugin, tracks) = match id {
         "mix.insert" => {
             let Some(info) = str_param(p, "plugin").and_then(super::clap::plugin_info) else { return Vec::new() };
+            // Parameters the insert refuses before it changes anything ask no plugin for its state either.
+            let named = |v: &Value| v.as_object().is_some_and(|obj| bind_param_values("mix.insert", info, obj).is_ok());
+            if p.get("params").is_some_and(|v| !named(v)) {
+                return Vec::new();
+            }
             let (Ok(targets), Ok(explicit)) = (insert_targets(e, p), optional_slot(p, "mix.insert", INSERT_SLOTS)) else { return Vec::new() };
             let s = e.session();
             // Only the tracks that take the plugin: one the insert skips or refuses keeps its instances.
