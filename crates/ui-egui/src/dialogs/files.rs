@@ -9,7 +9,7 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
         return false;
     }
     if app.engine.transport.recording {
-        app.stop_play();
+        app.stop_play_unasked();
     }
     if !app.engine.is_dirty() {
         return false;
@@ -96,22 +96,32 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         return;
     }
     let _ = app.run("transport.stop", json!({}));
-    let Ok(keep_take) = app.preserve_unplaced_take() else { return };
-    app.ui.status = match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
+    let Ok((keep_take, take_note)) = app.preserve_unplaced_take() else { return };
+    match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
         Ok(missing) => {
             // This path replaces the document without going through `SoundApp::run`.
             if keep_take {
                 app.release_autosave(true);
             }
             app.document_replaced();
-            if missing.is_empty() {
-                crate::localized_format!("Opened {name}", name = name)
-            } else {
-                crate::localized_format!("Opened {name} ({missing} missing media)", name = name, missing = missing.len())
-            }
+            app.ui.say(opened(&name, missing.len(), take_note));
         }
-        Err(e) => crate::localization::error_text(&e.to_string()),
+        Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+    }
+}
+
+/// What the status line says of an opened session, `missing` of whose files are missing or cut off. The `take_note` that a
+/// take of the session before it won't be placed goes after it.
+pub(crate) fn opened(name: &str, missing: usize, take_note: Option<String>) -> String {
+    let opened = if missing == 0 {
+        crate::localized_format!("Opened {name}", name = name)
+    } else {
+        crate::localized_format!("Opened {name} ({missing} missing media)", name = name, missing = missing)
     };
+    match take_note {
+        Some(note) => format!("{opened}. {note}"),
+        None => opened,
+    }
 }
 
 /// A path prompt for any command whose parameters start with a required `path` or `dir` (plus
