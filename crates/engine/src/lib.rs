@@ -879,10 +879,10 @@ impl Engine {
     }
 
     /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all), nor the
-    /// MIDI Editor's view, tool and the other tracks it shows.
+    /// MIDI Editor's view, tool and the other tracks it shows, nor how Input Quantize is set.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
-        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID];
+        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, "midi.input_quantize"];
         let values = cmd::MIDI_EDITOR_KEPT_BY_UNDO;
         let reference = cmd::midi_reference_kept_by_undo(from, &self.doc);
         let ed = &self.doc.edit;

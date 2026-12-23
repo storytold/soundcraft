@@ -178,9 +178,10 @@ pub fn midi_editor_note_names(s: &soundcraft_model::Session) -> bool {
     s.edit.values.get(NAMES_KEY).is_none_or(|v| *v > 0.5)
 }
 
-/// The MIDI Editor's settings that Undo and Redo leave as they are, like the Edit mode: they are
-/// how the editor is used, not part of the edit being undone.
-pub(crate) const KEPT_BY_UNDO: [&str; 3] = [VIEW_KEY, TOOL_KEY, NAMES_KEY];
+/// The settings of the MIDI Editor and Input Quantize that Undo and Redo leave as they are, like the
+/// Edit mode: they are how you work, not part of the edit being undone.
+pub(crate) const KEPT_BY_UNDO: [&str; 6] =
+    [VIEW_KEY, TOOL_KEY, NAMES_KEY, "midi.input_quantize.grid_ticks", "midi.input_quantize.strength", "midi.input_quantize.swing"];
 
 /// Set (or, without `tool`, report) the MIDI Editor's tool.
 fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {

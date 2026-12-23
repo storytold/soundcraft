@@ -557,6 +557,26 @@ mod tests {
         sequence(&e, track, range).notes.iter().map(|n| (n.start, n.end())).collect()
     }
 
+    /// Record, hear that it is loose, switch Input Quantize on, undo the take, record again.
+    #[test]
+    fn undoing_the_loose_take_leaves_input_quantize_on() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let range = Range::new(0, 96_000);
+        let events = [ev(25_000, 0, 0x90, 60, 100), ev(30_000, 0, 0x80, 60, 0)];
+        add_midi_recording(&mut e, range, &events, &[], false);
+        e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+        for option in ["options.click", "options.countoff", "options.midi_merge", "options.loop_record"] {
+            e.execute(option, &json!({"value": true})).unwrap();
+        }
+        e.run("edit.undo").unwrap();
+        let ed = &e.session().edit;
+        assert!(ed.click && ed.countoff && ed.midi_merge && ed.loop_record, "these stay as set");
+        add_midi_recording(&mut e, range, &events, &[], false);
+        let start = sequence(&e, keys, range).notes[0].start;
+        assert_eq!((e.session().edit.flag("midi.input_quantize"), start), (true, 960));
+    }
+
     /// The release of a note silences the next one of its pitch when it comes after its start.
     #[test]
     fn input_quantize_never_lets_a_repeated_key_cut_itself_off() {
