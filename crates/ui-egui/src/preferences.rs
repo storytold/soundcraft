@@ -1176,7 +1176,8 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 ui.horizontal(|ui| {
                     let caption = ui.label(label(text));
                     let mut shown = crate::localization::text(value).to_string();
-                    ui.add(egui::TextEdit::singleline(&mut shown).desired_width(96.0)).labelled_by(caption.id);
+                    // The value can't be scrolled while it is off, so the field grows to show all of it.
+                    ui.add(egui::TextEdit::singleline(&mut shown).desired_width(96.0).clip_text(false)).labelled_by(caption.id);
                 });
             })
             .response

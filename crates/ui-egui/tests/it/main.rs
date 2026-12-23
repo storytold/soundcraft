@@ -129,6 +129,7 @@ mod unloop_dialog;
 mod value_forms;
 mod vca_menu;
 mod waveform;
+mod whole_labels;
 mod window_configurations;
 mod window_shortcuts;
 mod zoom_centre;

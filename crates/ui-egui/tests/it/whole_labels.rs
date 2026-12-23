@@ -1,0 +1,94 @@
+//! Short texts that have room beside them are painted whole, at every interface scale.
+use egui::epaint::TextShape;
+use egui::{Rect, Shape, vec2};
+use egui_kittest::Harness;
+use serde_json::json;
+use soundcraft_ui_egui::preferences::PreferencesPage;
+use soundcraft_ui_egui::{Services, SoundApp};
+
+/// Draw the demo session at `scale`, after `set_up`.
+fn harness(scale: f32, set_up: impl FnOnce(&mut SoundApp)) -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    set_up(&mut app);
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1920.0 / scale, 1080.0 / scale))
+        .with_pixels_per_point(scale)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(8);
+    h
+}
+
+fn collect<'a>(shape: &'a Shape, clip: Rect, out: &mut Vec<(Rect, &'a TextShape)>) {
+    match shape {
+        Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, clip, out)),
+        Shape::Text(text) => out.push((clip, text)),
+        _ => {}
+    }
+}
+
+/// `text` is painted, and nowhere cut at its left or right edge or shortened with "…".
+fn assert_whole(h: &Harness<'_, SoundApp>, text: &str) {
+    let mut texts = Vec::new();
+    h.output().shapes.iter().for_each(|s| collect(&s.shape, s.clip_rect, &mut texts));
+    texts.retain(|(_, shape)| shape.galley.text() == text);
+    assert!(!texts.is_empty(), "{text:?} is painted");
+    for (clip, shape) in texts {
+        let ink = shape.visual_bounding_rect();
+        assert!(!shape.galley.elided, "{text:?} is shortened");
+        assert!(clip.left() - 0.5 <= ink.left() && ink.right() <= clip.right() + 0.5, "{text:?} is cut off: {ink:?} in {clip:?}");
+    }
+}
+
+const SCALES: [f32; 3] = [1.0, 1.25, 1.5];
+
+#[test]
+fn memory_locations_show_whole_marker_names() {
+    for scale in SCALES {
+        let h = harness(scale, |app| {
+            // The first marker has room for its name on the ruler too, so only the window can cut it.
+            app.run("markers.edit", json!({"number": 1, "rename": "Second Intro"})).unwrap();
+            app.run("window.memory_locations", json!({"value": true})).unwrap();
+        });
+        assert_whole(&h, "Second Intro");
+    }
+}
+
+#[test]
+fn the_views_selector_shows_its_whole_name() {
+    for scale in SCALES {
+        assert_whole(&harness(scale, |_| {}), "Views");
+    }
+}
+
+/// The key is too narrow for "touch/latch", so it paints the Mix window's short form and keeps the
+/// whole name for screen readers.
+#[test]
+fn a_track_header_shows_touch_latch_whole() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    for scale in SCALES {
+        let h = harness(scale, |app| {
+            app.run("mix.automation_mode", json!({"track": "Kick", "mode": "touch/latch"})).unwrap();
+        });
+        assert_whole(&h, "t/l");
+        let key = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Automation mode for Kick");
+        assert_eq!(key.accesskit_node().value().as_deref(), Some("touch/latch"));
+    }
+}
+
+#[test]
+fn a_long_preference_value_is_whole() {
+    for scale in SCALES {
+        let h = harness(scale, |app| {
+            app.ui.show_preferences = true;
+            app.ui.preferences_page = PreferencesPage::Metering;
+        });
+        assert_whole(&h, "100 dB in 1.00 s");
+    }
+}

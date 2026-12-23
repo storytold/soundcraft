@@ -1067,7 +1067,7 @@ pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column])
 
 /// The Edit window view selector: which columns sit beside the track headers.
 pub(super) fn views_button(app: &mut SoundApp, ui: &mut Ui, rulers: Rect) {
-    let r = Rect::from_min_size(rulers.min + vec2(6.0, 5.0), vec2(50.0, 18.0));
+    let r = Rect::from_min_size(rulers.min + vec2(6.0, 5.0), vec2(54.0, 18.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
     let resp = crate::widgets::selector_box(&mut child, r.width(), r.height(), crate::localization::text("Views"), Tokens::current().text);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, child.is_enabled(), crate::localization::text("Views")));
