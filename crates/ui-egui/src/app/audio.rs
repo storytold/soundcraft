@@ -86,8 +86,8 @@ impl SoundApp {
         };
     }
 
-    /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
-    /// as a slow disk loses input.
+    /// Stop recording, keeping the take, when the input device, the disk or the take writer fails,
+    /// and say as soon as a slow disk loses input.
     pub(super) fn watch_input(&mut self) {
         let recording = self.engine.transport.recording;
         let Some(r) = &mut self.recorder else { return };
@@ -109,6 +109,7 @@ impl SoundApp {
                 (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
+            Trouble::Bug(what) => (what, crate::localization::text("Save the session, then record again.")),
         };
         self.ui.status = if recording {
             crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
