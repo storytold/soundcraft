@@ -323,3 +323,25 @@ fn the_window_keeps_its_size() {
         assert!(narrow.contains_rect(h.get_by_role_and_label(role, name).rect()), "{name}");
     }
 }
+
+#[test]
+fn a_folder_kept_as_a_favorite_is_one_click_away() {
+    let (mut h, dir) = workspace(4);
+    let before = serde_json::to_value(&h.state().ui).unwrap();
+    click(&mut h, Role::Button, "Favorite folder");
+    assert_eq!(h.state().ui.workspace_favorites, [dir.path()]);
+    soundcraft_ui_egui::panels::windows::recall_configuration(h.state_mut(), &before).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().ui.workspace_favorites, [dir.path()], "a window configuration from before doesn't take it away");
+    h.get_by_role_and_label(Role::ListBoxOption, "Drums, folder").focus();
+    h.run_steps(2);
+    press(&mut h, Key::Home);
+    press(&mut h, Key::Enter);
+    assert_eq!(std::path::Path::new(&h.state().ui.workspace_dir), dir.path().join("Drums"));
+    let name = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
+    click(&mut h, Role::Button, &name);
+    assert_eq!(std::path::Path::new(&h.state().ui.workspace_dir), dir.path());
+    until(&mut h, |h| h.query_by_role_and_label(Role::ListBoxOption, "Bass.wav").is_some());
+    click(&mut h, Role::Button, "Favorite folder");
+    assert!(h.state().ui.workspace_favorites.is_empty() && h.query_by_role_and_label(Role::Button, &name).is_none());
+}

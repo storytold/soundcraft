@@ -5,6 +5,8 @@
 mod details;
 mod list;
 mod overview;
+#[cfg(not(target_arch = "wasm32"))]
+mod places;
 mod reader;
 mod thumbs;
 
@@ -43,6 +45,8 @@ pub struct WorkspacePanel {
     details: Reader<Details>,
     thumbs: Reader<Thumb>,
     overview: Overview,
+    #[cfg(not(target_arch = "wasm32"))]
+    places: places::Places,
 }
 
 /// The row that has the keyboard in the current or last frame, for the shortcuts, which run before the list is drawn.
@@ -158,6 +162,8 @@ pub(super) fn line(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// The folder's path and the search field, on the line of the parent-folder button.
 pub(super) fn path_and_search(app: &mut SoundApp, ui: &mut Ui, dir: &str) {
     const SEARCH: f32 = 170.0;
+    #[cfg(not(target_arch = "wasm32"))]
+    places::favorite_button(app, ui, dir);
     let room = (ui.available_width() - SEARCH - ui.spacing().item_spacing.x).max(40.0);
     ui.allocate_ui_with_layout(vec2(room, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_min_width(room);
@@ -181,7 +187,32 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
     }
     app.workspace.thumbs.show(dir);
     let below = if room_to_play(ui).is_some() { BELOW } else { BELOW + ui.spacing().interact_size.y + ui.spacing().item_spacing.y };
-    if let Some(listing) = &listing {
+    #[cfg(not(target_arch = "wasm32"))]
+    if ui.available_width() >= places::ROOM {
+        // Both columns keep to this height: a separator would take all there is.
+        let height = (ui.available_height() - below).max(60.0);
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), height), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+            ui.allocate_ui_with_layout(vec2(places::WIDTH, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_max_width(places::WIDTH);
+                places::show(app, ui, dir);
+            });
+            ui.separator();
+            ui.vertical(|ui| files(app, ui, listing.as_ref(), 0.0));
+        });
+    } else {
+        files(app, ui, listing.as_ref(), below);
+    }
+    #[cfg(target_arch = "wasm32")]
+    files(app, ui, listing.as_ref(), below);
+    let audio = app.workspace.selected.clone().filter(|p| is_audio(p));
+    waveform(app, ui, audio.as_deref());
+    bar(app, ui, audio.as_deref());
+    ui.label(egui::RichText::new(text("Double-click to import audio/MIDI at the insertion point or open a session.")).small());
+}
+
+/// The list of files, once the folder was read, with room for `below` under it.
+fn files(app: &mut SoundApp, ui: &mut Ui, listing: Option<&WorkspaceListing>, below: f32) {
+    if let Some(listing) = listing {
         // Also when it holds the same files as before: they may have changed.
         if app.workspace.listed.replace(listing.at) != Some(listing.at) {
             app.workspace.details.listed_again();
@@ -192,10 +223,6 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
         ui.label(egui::RichText::new(text("Reading the folder…")).small());
         ui.add_space((ui.available_height() - below).max(0.0));
     }
-    let audio = app.workspace.selected.clone().filter(|p| is_audio(p));
-    waveform(app, ui, audio.as_deref());
-    bar(app, ui, audio.as_deref());
-    ui.label(egui::RichText::new(text("Double-click to import audio/MIDI at the insertion point or open a session.")).small());
 }
 
 /// Why the chosen file can't be played now.

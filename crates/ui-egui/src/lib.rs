@@ -244,6 +244,8 @@ pub struct UiState {
     pub workspace_volume: f64,
     pub workspace_loop: bool,
     pub workspace_auto_play: bool,
+    /// The folders the user keeps at hand there.
+    pub workspace_favorites: Vec<std::path::PathBuf>,
     pub configurations: Vec<(String, Value)>,
     /// Interface language (`ui.language`).
     pub language: localization::Language,
@@ -360,6 +362,7 @@ impl Default for UiState {
             workspace_volume: 0.0,
             workspace_loop: false,
             workspace_auto_play: false,
+            workspace_favorites: Vec::new(),
             configurations: Vec::new(),
             language: localization::Language::default(),
             theme: theme::ThemeMode::Dark,
