@@ -33,7 +33,7 @@ pub struct FileDrops {
     /// This frame's audio lanes: where the pointer counts as over the track, the track, and the lane its active
     /// playlist is drawn in, which is where a file lands and so where its ghost is shown.
     lanes: Vec<(Rect, TrackId, Rect)>,
-    /// The bottom of the lowest lane of any kind.
+    /// The bottom of the lowest track row (marker and playlist lanes included) or lane of any kind.
     bottom: f32,
     /// A file of this drop already went onto the lane under the pointer: the rest make tracks.
     lane_used: bool,
@@ -130,6 +130,12 @@ impl FileDrops {
         self.tl = Some(tl);
         self.seen = Some(tl.intersect(clip));
         self.bottom = self.bottom.max(tl.min.y);
+    }
+
+    /// A track's whole row, marker lane and alternate playlists included, ends at `bottom` this frame: only what
+    /// lies below the last row is room for new tracks.
+    pub(super) fn row(&mut self, bottom: f32) {
+        self.bottom = self.bottom.max(bottom);
     }
 
     /// `track`'s lane is drawn at `lane` this frame.

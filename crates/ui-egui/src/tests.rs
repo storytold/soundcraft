@@ -2292,6 +2292,32 @@ fn an_audio_file_dropped_below_the_tracks_makes_a_track_at_the_pointer() {
     assert!(made.name != "FX" && made.clips()[0].start == land.at, "{} at {}", made.name, made.clips()[0].start);
 }
 
+/// The marker lane under the last track is part of that track's row, not room for a new track: a file released on it
+/// is left to the shell, as on any other track, and the new-track ghost starts below it.
+#[test]
+fn a_file_dropped_on_the_last_tracks_marker_lane_makes_no_new_track() {
+    use crate::edit_window::file_drop::landing;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
+    app.run("track.new", serde_json::json!({"kind": "audio", "format": "stereo", "name": "FX"})).unwrap();
+    app.run("view.marker_track_lane", serde_json::json!({"value": true})).unwrap();
+    for _ in 0..4 {
+        drop_frame(&mut app, &ctx, None, &[], &[]);
+    }
+    let x = (0..1400)
+        .step_by(20)
+        .find(|x| (0..900).any(|y| landing(&app, egui::pos2(*x as f32, y as f32), false).is_some_and(|l| l.track.is_some() && l.at > 48_000)))
+        .expect("the lane takes files");
+    let at = |y: i32| landing(&app, egui::pos2(x as f32, y as f32), false);
+    let lane_end = (0..900).rev().find(|y| at(*y).is_some_and(|l| l.track.is_some())).unwrap();
+    let new_tracks_from = (lane_end..900).find(|y| at(*y).is_some_and(|l| l.track.is_none())).expect("room below the tracks");
+    // The height of a marker lane.
+    let marker_h = 18;
+    assert!(new_tracks_from - lane_end >= marker_h, "the marker lane ({marker_h} px) is not room for new tracks: {lane_end} to {new_tracks_from}");
+    assert!((lane_end + 1..new_tracks_from).all(|y| at(y).is_none()), "left to the shell");
+}
+
 /// Squeezed below its smallest layout, the Edit window scrolls inside its panel, and part of the timeline is laid
 /// out where it is not shown. A file released over that part is not taken: what is on screen there is something
 /// else.
