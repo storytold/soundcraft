@@ -59,6 +59,11 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"path": file}))
         }),
+        cmd!("session.comments", "Session Comments", [], None, "{comments}", always, |e, p| {
+            let comments = str_param(p, "comments").ok_or_else(|| bad("session.comments", "`comments` required"))?.to_string();
+            e.session_mut().comments = comments;
+            Ok(json!({}))
+        }),
         cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, _| {
             let path = e.path.clone().ok_or_else(|| bad("session.revert", "the session has not been saved"))?;
             crate::io::open_session(e, &path)?;
@@ -213,15 +218,27 @@ pub fn specs() -> Vec<CommandSpec> {
             let n = crate::clip_group_file::export(e, &ids, &path)?;
             Ok(json!({"path": path, "clips": n}))
         }),
-        cmd!("file.import_clip_groups", "Clip Groups...", ["File", "Import"], None, "{path, track?: first target track, at?}", always, |e, p| {
-            let id = "file.import_clip_groups";
-            let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
-            let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
-            let first = tracks_param(e, id, p)?.first().copied();
-            let placed = crate::clip_group_file::import(e, &path, first, at)?;
-            e.session_mut().edit.selected_clips.clone_from(&placed);
-            Ok(json!({"clips": placed.iter().map(|c| c.0).collect::<Vec<_>>()}))
-        }),
+        cmd!(
+            "file.import_clip_groups",
+            "Clip Groups...",
+            ["File", "Import"],
+            None,
+            "{path, track?: first target track (default: the selected one; new tracks when it can't play the clips), at?}",
+            always,
+            |e, p| {
+                let id = "file.import_clip_groups";
+                let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
+                let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
+                let tracks = tracks_param(e, id, p)?;
+                let named = ["track", "tracks"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null()));
+                let placed = crate::clip_group_file::import(e, &path, &tracks, named, at)?;
+                // A group with nothing to place changes nothing: no dirty session, no undo step, the selection stays.
+                if !placed.is_empty() {
+                    e.session_mut().edit.selected_clips.clone_from(&placed);
+                }
+                Ok(json!({"clips": placed.iter().map(|c| c.0).collect::<Vec<_>>()}))
+            }
+        ),
         cmd!(query "file.get_info", "Get Info...", ["File"], None, "{}", always, |e, _| Ok(crate::inspect::session(e, false))),
         #[cfg(any(unix, windows))]
         cmd!(noundo "media.configure", "Media Catalog Settings", [], None, "{enabled, folders: [full path, ..], preferred?: one of the folders, record_to?: one of the folders} (this computer's Media Folders)", always, configure_media),
