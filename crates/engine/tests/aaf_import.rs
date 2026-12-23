@@ -2184,6 +2184,37 @@ fn an_embedded_aaf_brings_its_fades_gain_lines_and_markers() {
     e.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(e.session().markers.len(), 1, "the import is one undo step");
 
-    assert_eq!(import(&mut e, json!(false)).unwrap()["markers"], 0);
+    let without = import(&mut e, json!(false)).unwrap();
+    assert_eq!(without["markers"], 0);
+    assert!(!colors(&without), "nothing is lost of markers that weren't wanted: {without}");
     assert_eq!(e.session().markers.len(), 1, "left out when asked");
+}
+
+/// At 50 fps two frames are shorter than one at film rate, and still a range. Text past the session's
+/// limits is said to be shortened.
+#[test]
+fn a_two_frame_marker_at_50_fps_is_a_selection_and_long_text_is_noted() {
+    use craft_aaf::model::{CMarker, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    use soundcraft_model::{MAX_COMMENT_CHARS, MarkerKind};
+    let f = DocAaf::new();
+    let mut c = sound_composition("Fast", FrameRate::new(50, 1), vec![cut(0, 0, 50)]);
+    let marker = |at: i64, frames: i64, comment: String| CMarker {
+        start: Tick::from_units(at, 50),
+        duration: Tick::from_units(frames, 50),
+        name: "M".into(),
+        comment,
+        color: None,
+    };
+    c.markers = vec![marker(10, 1, String::new()), marker(20, 2, "x".repeat(MAX_COMMENT_CHARS + 1))];
+    f.write(&Document { compositions: vec![c], sources: vec![f.source("Embedded", 192_000, true)], ..Default::default() });
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let report = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    let markers: Vec<_> = e.session().markers.iter().map(|m| (m.kind, m.start, m.end)).collect();
+    assert_eq!(markers, [(MarkerKind::Marker, 9_600, 9_600), (MarkerKind::Selection, 19_200, 21_120)]);
+    let notice = "Marker names or comments longer than the session allows were shortened (1 occurrences)";
+    for said in [&p, &report] {
+        assert!(said["warnings"].as_array().unwrap().iter().any(|w| w == notice), "{said}");
+    }
 }

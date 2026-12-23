@@ -5,7 +5,7 @@ mod level;
 use crate::Result;
 use craft_aaf::{
     aaf::preview::Preview,
-    model::{CClip, CItem, CKind, CTrack, Composition, Document, Gain, ticks_to_units},
+    model::{CClip, CItem, CKind, CMarker, CTrack, Composition, Document, Gain, ticks_to_units},
     time::Tick,
 };
 use level::{Kept, Level, Levels};
@@ -71,17 +71,19 @@ fn approximations<'a>(doc: &Document, tracks: impl IntoIterator<Item = &'a CTrac
 }
 
 /// The fade curve a transition names. AAF has one audio dissolve and says nothing of its curve; the
-/// Craft apps add the name to it. Without one, or with one the session has no curve for, the fade is
-/// equal power.
+/// Craft apps add the name to it. Without one, or with any but the two that are certainly the session's
+/// linear curve, the fade is equal power. (`exponential_fade` doesn't say which exponential.)
 fn fade_shape(effect: &str) -> FadeShape {
     if matches!(effect, "linear" | "constant_gain") { FadeShape::Linear } else { FadeShape::EqualPower }
 }
 
 /// The composition's markers as memory locations, in its own time. An editor writes a point as an
-/// event of no length or one frame; a longer one is a stored selection. The frame is one of the
-/// marker track's own, whose rate the reader doesn't give, so this allows for the slowest.
+/// event of no length or one frame; a longer one is a stored selection. The reader doesn't give the
+/// marker track's own rate, so the frame is the composition's, or the slowest there is when its rate
+/// is an audio clock.
 fn markers(c: &Composition) -> Vec<MemoryLocation> {
-    let frame = Tick::from_units(1001, 24_000).0;
+    let picture = c.rate.num > 0 && c.rate.den > 0 && c.rate.num / c.rate.den < 1000;
+    let frame = if picture { Tick::from_units(c.rate.den, c.rate.num) } else { Tick::from_units(1001, 24_000) }.0;
     let text = |s: &str, most: usize| s.chars().take(most).collect::<String>();
     let markers = c.markers.iter().enumerate().map(|(i, m)| {
         let start = samples(m.start, c.sample_rate);
@@ -105,12 +107,24 @@ fn markers(c: &Composition) -> Vec<MemoryLocation> {
     markers.collect()
 }
 
-/// Notes what the composition holds that no import carries over: its markers' colors and its picture
-/// tracks. The counts are the reader's own.
-fn omissions(c: &Composition, warnings: &mut Vec<String>) {
-    let colors = c.markers.iter().filter(|m| m.color.is_some()).count();
+/// Notes what the composition holds that no import carries over: its picture tracks and, when its
+/// markers are wanted, their colors and any text past the session's limits. The counts are the
+/// reader's own.
+fn omissions(c: &Composition, with_markers: bool, warnings: &mut Vec<String>) {
+    let wanted = || c.markers.iter().filter(|_| with_markers);
+    let colors = wanted().filter(|m| m.color.is_some()).count();
     if colors > 0 {
         warnings.push(format!("Marker colors are not imported ({colors} occurrences)"));
+    }
+    let over = |s: &str, most: usize| s.chars().nth(most).is_some();
+    let long = |m: &&CMarker| {
+        // A long name with no comment is kept whole as the comment.
+        let name = if m.comment.is_empty() { MAX_COMMENT_CHARS } else { MAX_NAME_CHARS };
+        over(&m.name, name) || over(&m.comment, MAX_COMMENT_CHARS)
+    };
+    let cut = wanted().filter(long).count();
+    if cut > 0 {
+        warnings.push(format!("Marker names or comments longer than the session allows were shortened ({cut} occurrences)"));
     }
     let pictures = c.tracks.iter().filter(|t| t.kind == CKind::Picture).count();
     if pictures > 0 {
@@ -287,7 +301,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
     }
     approximations(doc, c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
     lines.warn(&mut opened.warnings);
-    omissions(c, &mut opened.warnings);
+    omissions(c, true, &mut opened.warnings);
     Ok(Analysis::Embedded(
         json!({"plan":{"embedded_aaf":opened.token},"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
         "start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":used.len(),"markers":c.markers.len(),"warnings":opened.warnings}),
@@ -376,12 +390,13 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     let chosen = tracks.iter().enumerate().filter(|(i, _)| selected.contains(i)).map(|(_, t)| *t);
     unnamed(chosen.clone(), &mut opened.warnings);
     approximations(opened.preview.document(), chosen, &mut opened.warnings);
-    omissions(c, &mut opened.warnings);
+    let with_markers = super::with_markers(params)?;
+    omissions(c, with_markers, &mut opened.warnings);
     let mut builder = Builder {
         reader: &opened.preview,
         session: {
             let mut s = session(c, &mut opened.warnings)?;
-            if super::with_markers(params)? {
+            if with_markers {
                 s.markers = markers(c);
             }
             s

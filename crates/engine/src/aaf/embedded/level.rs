@@ -4,7 +4,7 @@
 use super::samples;
 use crate::{Result, aaf::bad};
 use craft_aaf::time::Tick;
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 
 /// The clip gain range the editor allows (`clip.gain`, `clip.gain_point`). The bottom is silence.
 pub(super) const MIN_DB: f64 = -144.0;
@@ -72,14 +72,17 @@ impl Levels {
         if level.muted {
             return Ok(level);
         }
-        let mut db = |g: f64| {
+        let limited = Cell::new(false);
+        let db = |g: f64| {
             let exact = if g > 0.0 { 20.0 * g.log10() } else { MIN_DB };
             let db = exact.clamp(MIN_DB, MAX_DB);
-            level.limited |= db != exact;
+            // The points where a line crosses the edge of the range only round past it.
+            limited.set(limited.get() || (db - exact).abs() > 1e-6);
             db
         };
         let Some(line) = line.filter(|l| !l.points.is_empty()) else {
             level.db = db(gain) as f32;
+            level.limited = limited.get();
             return Ok(level);
         };
         let points = self.lines.entry(line.points.as_ptr()).or_insert_with(|| {
@@ -89,6 +92,7 @@ impl Levels {
         });
         let Some(points) = points else {
             level.db = db(gain) as f32;
+            level.limited = limited.get();
             level.kept = Kept::Bypassed;
             return Ok(level);
         };
@@ -100,22 +104,23 @@ impl Levels {
         if self.work > MAX_WORK {
             return Err(bad("too many clip gain points on the track"));
         }
-        let starts = (0, between(points, first, begins, line.linear));
-        let stops = (len, between(points, last, ends, line.linear));
+        let starts = (0, between(points, first, begins, line.linear) * gain);
+        let stops = (len, between(points, last, ends, line.linear) * gain);
+        let mut drawn_pieces = 0;
         let mut draw = |near: f64| {
             let mut out = Thinned::new(near);
             let mut from = starts;
-            out.push((0, db(from.1 * gain)))?;
-            let inside = inside.iter().map(|(t, g)| (samples(Tick(t.saturating_sub(begins)), rate).clamp(0, len), *g));
+            out.push((0, db(from.1)))?;
+            let inside = inside.iter().map(|(t, g)| (samples(Tick(t.saturating_sub(begins)), rate).clamp(0, len), *g * gain));
             for to in inside.chain([stops]) {
                 if line.linear {
-                    for piece in pieces(from, to) {
-                        out.push((piece.0, db(piece.1 * gain)))?;
+                    for piece in pieces(from, to, &mut drawn_pieces) {
+                        out.push((piece.0, db(piece.1)))?;
                     }
                 } else {
-                    out.push((to.0, db(from.1 * gain)))?;
+                    out.push((to.0, db(from.1)))?;
                 }
-                out.push((to.0, db(to.1 * gain)))?;
+                out.push((to.0, db(to.1)))?;
                 from = to;
             }
             Some(out.finish())
@@ -124,18 +129,21 @@ impl Levels {
             Some(drawn) => (drawn, Kept::Whole),
             None => draw(COARSE_DB).map_or((Vec::new(), Kept::Bypassed), |drawn| (drawn, Kept::Coarse)),
         };
+        self.work = self.work.saturating_add(drawn_pieces);
         level.kept = kept;
         // A line that never moves is a static gain.
         let flat = drawn.first().map(|p| p.1).filter(|at| drawn.iter().all(|p| (p.1 - at).abs() < 1e-6));
         if kept == Kept::Bypassed {
-            level.limited = false;
-            level.db = (20.0 * gain.log10()).clamp(MIN_DB, MAX_DB) as f32;
+            // Only the static gain counts now, not what was drawn of the line.
+            limited.set(false);
+            level.db = db(gain) as f32;
         } else if let Some(flat) = flat {
             level.db = flat as f32;
         } else {
             self.work = self.work.saturating_add(drawn.len());
             level.line = drawn.into_iter().map(|(at, db)| (at, db as f32)).collect();
         }
+        level.limited = limited.get();
         Ok(level)
     }
 }
@@ -156,14 +164,20 @@ fn between(points: &[(i64, f64)], next: usize, at: i64, linear: bool) -> f64 {
 }
 
 /// The points between two (sample, amplitude) points that cut the straight line joining them into
-/// pieces at most [`PIECE_DB`] high.
-fn pieces(from: (i64, f64), to: (i64, f64)) -> impl Iterator<Item = (i64, f64)> {
-    let floor = 10f64.powf(MIN_DB / 20.0);
-    let (low, high) = (from.1.max(floor).log10() * 20.0, to.1.max(floor).log10() * 20.0);
-    let count = ((high - low).abs() / PIECE_DB).ceil().min(4096.0) as i64;
+/// pieces at most [`PIECE_DB`] high. Outside the editor's range the line is flat, so the pieces only
+/// cover the part inside it, with a point where it enters or leaves. Adds to `work` for each piece it
+/// works out, also those too close together to be given.
+fn pieces(from: (i64, f64), to: (i64, f64), work: &mut usize) -> impl Iterator<Item = (i64, f64)> {
+    let edge = |db: f64| 10f64.powf(db / 20.0);
+    let inside = |gain: f64| gain.clamp(edge(MIN_DB), edge(MAX_DB)).log10() * 20.0;
+    let (low, high) = (inside(from.1), inside(to.1));
+    let count = ((high - low).abs() / PIECE_DB).ceil() as i64;
+    // A level line needs none, and between neighboring samples there is no place for one.
+    let tries = if count > 0 && to.0 - from.0 > 1 { count + 1 } else { 0 };
+    *work = work.saturating_add(tries as usize);
     let mut last = from.0;
-    (1..count).filter_map(move |i| {
-        let gain = 10f64.powf((low + (high - low) * (i as f64 / count as f64)) / 20.0);
+    (0..tries).filter_map(move |i| {
+        let gain = 10f64.powf((low + (high - low) * (i as f64 / count.max(1) as f64)) / 20.0);
         let along = ((gain - from.1) / (to.1 - from.1)).clamp(0.0, 1.0);
         let at = from.0 + (along * (to.0 - from.0) as f64).round() as i64;
         let new = at > last && at < to.0;
@@ -299,6 +313,49 @@ mod tests {
         let l = level(0.5, 0, true, &wander(6.0), 480_000);
         assert_eq!((l.kept, l.line.len()), (Kept::Bypassed, 0));
         assert!(near(plays(&l, 0), 0.5), "the static gain stays");
+    }
+
+    #[test]
+    fn a_static_gain_can_lift_a_line_into_the_range() {
+        let l = level(1e8, 0, true, &[(0, 1e-9), (48_000, 1e-8)], 48_000);
+        for (rel, want) in [(0, 0.1), (24_000, 0.55), (48_000, 1.0)] {
+            assert!(near(plays(&l, rel), want), "at {rel}: {}", plays(&l, rel));
+        }
+        assert!(!l.limited, "no level it plays is outside the range");
+    }
+
+    #[test]
+    fn a_line_holds_the_top_of_the_range_until_it_comes_back_inside() {
+        // It falls from 200 through the top of the range, 63.1, to 0.
+        let l = level(1.0, 0, true, &[(0, 200.0), (48_000, 0.0)], 48_000);
+        for (rel, want) in [(0, 63.1), (30_000, 63.1), (36_000, 50.0), (47_000, 4.17)] {
+            assert!(near(plays(&l, rel), want), "at {rel}: {}", plays(&l, rel));
+        }
+        assert!(l.limited);
+    }
+
+    #[test]
+    fn enormous_gains_cost_no_more_than_the_range_they_are_held_to() {
+        let points: Vec<_> = (0..1_000).map(|i| (at(i * 48), if i % 2 == 0 { 1e100 } else { 1e300 })).collect();
+        let line = Line { begins: Tick::ZERO, linear: true, points: &points };
+        let mut levels = Levels::default();
+        let l = levels.level(1.0, Some(&line), at(48_000), 48_000, RATE).unwrap();
+        assert!(l.limited && l.line.is_empty() && l.db == MAX_DB as f32);
+        let quiet = levels.work;
+        assert!(quiet < 2_000, "{quiet}");
+        // Swings inside the range count as they are drawn.
+        let points: Vec<_> = (0..1_000).map(|i| (at(i * 48), if i % 2 == 0 { 0.0 } else { 1.0 })).collect();
+        levels.level(1.0, Some(&Line { begins: Tick::ZERO, linear: true, points: &points }), at(48_000), 48_000, RATE).unwrap();
+        assert!(levels.work > quiet + 3_000, "{}", levels.work);
+    }
+
+    #[test]
+    fn a_bypassed_line_still_says_when_its_static_gain_is_limited() {
+        let jumps: Vec<_> = (0..10_000).map(|i| (i * 48, if i % 2 == 0 { 0.001 } else { 0.002 })).collect();
+        for (gain, limited) in [(100.0, true), (0.5, false)] {
+            let l = level(gain, 0, true, &jumps, 480_000);
+            assert_eq!((l.kept, l.limited), (Kept::Bypassed, limited), "{gain}");
+        }
     }
 
     #[test]
