@@ -2982,7 +2982,9 @@ pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
 /// is near the longest a file system allows can still be written. The number is the same in every
 /// run: a later run finds what an earlier one kept under such a name. A name that already ends the
 /// way a shortened one does gets a number of its own, so two files never share a name here: the
-/// copy kept for one would be taken for the other's, and removed.
+/// copy kept for one would be taken for the other's, and removed. That number is the same in
+/// capitals and small letters, which name one file on a disk that ignores case; on a disk that
+/// doesn't, the name before the number still tells the files apart.
 fn name_beside(file: &Path, ending: &str) -> PathBuf {
     // The longest name most file systems take: bytes on Linux and macOS, and on Windows UTF-16
     // units, which a name never has more of than bytes.
@@ -2995,8 +2997,9 @@ fn name_beside(file: &Path, ending: &str) -> PathBuf {
     };
     let mut name = match file.file_name() {
         Some(name) if name.len() > room || ends_as_shortened(name) => {
+            let spelled = if name.len() > room { name.to_os_string() } else { fold_case(&name.to_string_lossy()).into() };
             // FNV-1a over the name's bytes.
-            let number = name.as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |n, b| (n ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+            let number = spelled.as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |n, b| (n ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
             let mark = format!("~{number:016x}");
             let name = name.to_string_lossy();
             let mut end = room.saturating_sub(mark.len()).min(name.len());
@@ -4009,6 +4012,35 @@ mod export_replacement_tests {
             assert_eq!(std::fs::read(&long).unwrap(), b"the old contents");
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+    /// A name that ends as a shortened one does, in capitals or not, is one file to a disk that
+    /// ignores case: a copy kept under one spelling is found under the other. Where case counts,
+    /// the two names stay apart.
+    #[test]
+    fn the_copy_of_a_name_like_a_shortened_one_is_found_by_its_other_spelling() {
+        let beside = |name: &str| name_beside(Path::new(name), ".old-while-saving").to_str().unwrap().to_string();
+        let (small, capitals) = (beside("vöx~0123456789abcdef"), beside("VÖX~0123456789ABCDEF"));
+        assert_eq!(small.to_lowercase(), capitals.to_lowercase());
+        assert_ne!(small, capitals);
+        assert_ne!(beside("vox~0123456789abcdef").to_lowercase(), beside("vox~0123456789abcdee").to_lowercase());
+    }
+    /// The same on the disk: an interrupted save is put back when the file is opened by its other
+    /// spelling. Skipped where the scratch folder's disk tells the two apart.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_save_is_put_back_by_the_files_other_spelling() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("other-spelling");
+        let (saved, opened) = (dir.join("Vox~0123456789abcdef"), dir.join("vox~0123456789abcdef"));
+        std::fs::write(&saved, b"cut sh").unwrap();
+        if opened.exists() {
+            let m = std::fs::metadata(&saved).unwrap();
+            std::fs::write(saving_backup(&saved), encode_saving_copy(m.dev(), m.ino(), b"the old contents", b"cut short")).unwrap();
+            recover_interrupted_save(&opened).unwrap();
+            assert_eq!(std::fs::read(&saved).unwrap(), b"the old contents");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the copy is gone");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
     /// Access taken away from the file while its export is being written is not given back by
     /// the new file, which was made with the mode the old one had: nothing is replaced. (Where a
