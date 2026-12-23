@@ -267,8 +267,8 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
         if ui.button(crate::localization::text("Duplicate...")).clicked() {
             let _ = app.run("track.playlist_duplicate", json!({"track": id.0}));
         }
-        if ui.button(crate::localization::text("Delete Unused...")).clicked() {
-            let _ = app.run("track.playlist_delete_unused", json!({"track": id.0}));
+        if ui.button(crate::localization::text("Delete Unused...")).clicked() && !app.dialogs.open_delete_playlists(&app.engine, &[id]) {
+            crate::dialogs::delete_playlists::say_none(app);
         }
         ui.separator();
         for (i, p) in track.playlists.iter().enumerate() {
