@@ -133,7 +133,7 @@ enum PlayheadFrame {
 }
 
 enum Done {
-    Info(MovieKey, Result<MovieInfo, String>),
+    Info(MovieKey, ReadScope, Result<MovieInfo, String>),
     Frame(MovieKey, f64, ReadScope, Result<PlayheadFrame, String>),
     Thumb(ThumbKey, ReadScope, u64, Result<Arc<Frame>, String>),
     AccessDenied(AccessDenial),
@@ -156,7 +156,7 @@ impl Worker {
         let cached = (key, scope.clone());
         if !self.movies.contains_key(&cached) {
             let m = open_movie(path);
-            out.push(Done::Info(key, m.as_ref().map(|m| m.info().clone()).map_err(Clone::clone)));
+            out.push(Done::Info(key, scope.clone(), m.as_ref().map(|m| m.info().clone()).map_err(Clone::clone)));
             // Keep a handful of movies open.
             if self.movies.len() >= 8 {
                 self.movies.clear();
@@ -475,7 +475,9 @@ struct FrameRequest {
 pub struct VideoPool {
     backend: Option<backend::Backend>,
     backend_failed: bool,
-    infos: HashMap<MovieKey, Result<MovieInfo, String>>,
+    /// What each read scope's own open of a movie gave: a scope that has the movie open keeps its
+    /// status when another scope fails to open the same file.
+    infos: HashMap<(MovieKey, ReadScope), Result<MovieInfo, String>>,
     /// Each read scope has its own, so what one asks for or gets leaves the others' alone.
     thumbs: HashMap<(ThumbKey, ReadScope), ThumbSlot>,
     thumb_denials: HashSet<(ThumbKey, ReadScope)>,
@@ -511,8 +513,8 @@ impl VideoPool {
         let done = b.poll();
         for d in done {
             match d {
-                Done::Info(k, info) => {
-                    self.infos.insert(k, info);
+                Done::Info(k, scope, info) => {
+                    self.infos.insert((k, scope), info);
                 }
                 Done::Frame(k, secs, scope, r) => self.complete_requested_frame(ctx, k, &scope, secs, r),
                 Done::Thumb(tk, scope, request_id, result) => self.complete_thumb(ctx, tk, &scope, request_id, result),
@@ -536,10 +538,9 @@ impl VideoPool {
         secs: f64,
         result: Result<PlayheadFrame, String>,
     ) {
-        let current_in_gap = self
-            .last_req
-            .get(scope)
-            .is_some_and(|request| request.movie == movie && request.in_leading_gap.or_else(|| self.leading_gap(movie, request.secs)) == Some(true));
+        let current_in_gap = self.last_req.get(scope).is_some_and(|request| {
+            request.movie == movie && request.in_leading_gap.or_else(|| self.leading_gap(movie, scope, request.secs)) == Some(true)
+        });
         match result {
             Ok(PlayheadFrame::LeadingGap) => {
                 // Blank completions are interchangeable within the same movie's leading gap.
@@ -625,21 +626,27 @@ impl VideoPool {
         matches!(self.thumbs.get(thumb), Some(ThumbSlot::Pending { request_id: pending, .. }) if *pending == request_id)
     }
 
+    /// The movie as the current read scope opened it.
     pub fn info(&self, key: MovieKey) -> Option<&Result<MovieInfo, String>> {
-        self.infos.get(&key)
+        let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
+        self.info_for(key, &scope)
     }
 
-    fn leading_gap(&self, key: MovieKey, secs: f64) -> Option<bool> {
+    fn info_for(&self, key: MovieKey, scope: &ReadScope) -> Option<&Result<MovieInfo, String>> {
+        self.infos.get(&(key, scope.clone()))
+    }
+
+    fn leading_gap(&self, key: MovieKey, scope: &ReadScope, secs: f64) -> Option<bool> {
         // A failed open has a known outcome. An opening movie still has an unknown frame boundary.
-        self.info(key).map(|info| info.as_ref().is_ok_and(|info| info.in_leading_gap(secs)))
+        self.info_for(key, scope).map(|info| info.as_ref().is_ok_and(|info| info.in_leading_gap(secs)))
     }
 
     /// Ask for the picture at `secs` of the movie (the Video window).
     pub fn request_frame(&mut self, ctx: &egui::Context, key: MovieKey, path: &str, secs: f64, fps: f64) {
         let bucket = (secs * fps.max(1.0) * 4.0).floor() as i64;
-        let in_leading_gap = self.leading_gap(key, secs);
         let roots = soundcraft_engine::file_access::current();
         let scope = read_scope(roots.as_ref());
+        let in_leading_gap = self.leading_gap(key, &scope, secs);
         let request = FrameRequest { movie: key, bucket, secs, in_leading_gap };
         if self.frame_request_is_cached(&scope, &request) {
             return;
@@ -671,7 +678,7 @@ impl VideoPool {
     }
 
     fn status_error(&self, key: MovieKey) -> Option<&str> {
-        self.infos.get(&key).and_then(|info| info.as_ref().err().map(String::as_str)).or_else(|| self.access_denial_error(key))
+        self.info(key).and_then(|info| info.as_ref().err().map(String::as_str)).or_else(|| self.access_denial_error(key))
     }
 
     fn record_access_denial(&mut self, denial: AccessDenial) {
@@ -1052,7 +1059,7 @@ mod tests {
         assert!(movie.info().in_leading_gap(before));
         assert!(!movie.info().in_leading_gap(after));
         assert_eq!(movie.frame_index_at(before), None);
-        video.infos.insert(key, Ok(movie.info().clone()));
+        video.infos.insert((key, ReadScope(None)), Ok(movie.info().clone()));
         complete_in_ui_frame(&ctx, &mut video, key, Ok(frame.clone()))?;
 
         assert!(movie.info().in_leading_gap(earlier_gap_time));
@@ -1114,7 +1121,7 @@ mod tests {
         assert_eq!(request.secs, after, "an unknown request must retain the newer playhead time");
 
         // The worker sends metadata before delivering its first frame result.
-        video.infos.insert(key, Ok(movie.info().clone()));
+        video.infos.insert((key, ReadScope(None)), Ok(movie.info().clone()));
         video.complete_requested_frame(&ctx, key, &ReadScope(None), before, Ok(PlayheadFrame::LeadingGap));
         assert!(video.current(key).is_some(), "the earlier blank must not clear a request after the gap");
         video.request_frame(&ctx, key, "opening.mkv", after, fps);
@@ -1125,7 +1132,7 @@ mod tests {
         let second = MovieKey::new(SourceId(2), "second.mkv");
         video.request_frame(&ctx, second, "second.mkv", after, fps);
         video.request_frame(&ctx, second, "second.mkv", before, fps);
-        video.infos.insert(second, Ok(movie.info().clone()));
+        video.infos.insert((second, ReadScope(None)), Ok(movie.info().clone()));
         let mut delta = ctx
             .run_ui(egui::RawInput::default(), |ui| {
                 video.complete_requested_frame(ui.ctx(), second, &ReadScope(None), after, Ok(PlayheadFrame::Picture(frame.clone())));
@@ -1181,7 +1188,7 @@ mod tests {
         .join()
         .unwrap();
 
-        assert!(matches!(allowed.first(), Some(Done::Info(_, Ok(_)))));
+        assert!(matches!(allowed.first(), Some(Done::Info(_, _, Ok(_)))));
         let denial = denied.iter().find_map(|done| match done {
             Done::AccessDenied(AccessDenial::Frame { error, .. }) => Some(error),
             _ => None,
@@ -1206,7 +1213,7 @@ mod tests {
             error: "other movie read authority is absent".into(),
         });
         video.remember_frame_request(denied_scope.clone(), frame_request(key, 0));
-        assert!(!video.infos.contains_key(&key), "access denial is not a cached media failure");
+        assert!(!video.infos.contains_key(&(key, ReadScope(None))), "access denial is not a cached media failure");
         assert!(video.current_err.is_none(), "access denial is not a decode failure");
         assert!(video.frame_request_is_cached(&denied_scope, &frame_request(key, 0)));
         assert!(!video.frame_request_is_cached(&allowed_scope, &frame_request(key, 0)), "a later local request may retry the same frame");
@@ -1251,7 +1258,7 @@ mod tests {
         soundcraft_engine::file_access::confine(denied_scope.0.as_ref(), || {
             assert_eq!(video.status_error(key), Some("read authority is absent"));
         });
-        assert!(!video.infos.contains_key(&key), "thumbnail access denial must not populate movie info");
+        assert!(!video.infos.contains_key(&(key, ReadScope(None))), "thumbnail access denial must not populate movie info");
         Ok(())
     }
 
@@ -1279,7 +1286,7 @@ mod tests {
         assert!(matches!(video.thumbs.get(&allowed), Some(ThumbSlot::Ready(_))), "denial in another scope retains the ready texture");
         assert!(matches!(video.admit_thumb(ready_thumb, &denied_scope, 3.0), ThumbAdmission::Denied));
         assert!(matches!(video.admit_thumb(ready_thumb, &allowed_scope, 3.0), ThumbAdmission::Ready(_)));
-        assert!(!video.infos.contains_key(&key), "thumbnail access denial must not populate movie info");
+        assert!(!video.infos.contains_key(&(key, ReadScope(None))), "thumbnail access denial must not populate movie info");
         Ok(())
     }
 
@@ -1488,6 +1495,40 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_open_in_one_read_scope_leaves_the_status_of_another_scope() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-video-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("movie.mp4");
+        std::fs::write(&path, soundcraft_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let key = MovieKey::new(SourceId(1), &path_str);
+        let agent_roots = soundcraft_engine::file_access::AutomationRoots::new(&[dir.as_path()], &[]).unwrap();
+        let mut worker = Worker::default();
+        let mut video = VideoPool::default();
+        let mut run = |video: &mut VideoPool, roots: &Option<Arc<soundcraft_engine::file_access::AutomationRoots>>| {
+            for done in worker.run(Job::Frame { key, path: path_str.clone(), secs: 0.0, roots: roots.clone() }) {
+                if let Done::Info(k, scope, info) = done {
+                    video.infos.insert((k, scope), info);
+                }
+            }
+        };
+        // The person opens the movie; the agent then finds the file unreadable.
+        run(&mut video, &None);
+        std::fs::remove_file(&path).unwrap();
+        run(&mut video, &agent_roots);
+        // The person's jobs use the open movie and send no new result.
+        run(&mut video, &None);
+        let status = |video: &VideoPool, roots: Option<&Arc<soundcraft_engine::file_access::AutomationRoots>>| {
+            soundcraft_engine::file_access::confine(roots, || video.status_error(key).map(str::to_owned))
+        };
+        assert_eq!(status(&video, None), None, "the person's open movie is not offline");
+        assert!(video.info_for(key, &ReadScope(None)).is_some_and(|info| info.is_ok()));
+        assert!(status(&video, agent_roots.as_ref()).is_some(), "the agent's failed open is its own status");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_worker_opens_a_movie_once_for_each_read_scope() {
         let dir = std::env::temp_dir().join(format!("soundcraft-video-scopes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1499,7 +1540,7 @@ mod tests {
         let mut worker = Worker::default();
         let mut opened = |roots: &Option<Arc<soundcraft_engine::file_access::AutomationRoots>>| {
             let done = worker.run(Job::Frame { key, path: path.to_string_lossy().into_owned(), secs: 0.0, roots: roots.clone() });
-            done.iter().filter(|done| matches!(done, Done::Info(_, Ok(_)))).count()
+            done.iter().filter(|done| matches!(done, Done::Info(_, _, Ok(_)))).count()
         };
         // Each scope opens the file under its own authority, and then keeps it.
         assert_eq!([&None, &agent, &None, &agent].map(&mut opened), [1, 1, 0, 0]);
