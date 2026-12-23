@@ -191,7 +191,7 @@ pub(super) fn drive(app: &mut SoundApp, s: &Session, tl: Rect, p: Pos2, at: Samp
         let t = s.track(track)?;
         let row = app.edit_layout.rows.iter().find(|(i, _)| *i == track.0)?.1;
         let c = s.find_clip(clip)?.1;
-        Some((c, clip_rect(s, tl, lane_rect(t, rect(row), tl), c)))
+        Some((c, clip_rect(s, tl, lane_rect(s, t, rect(row), tl), c)))
     })();
     let Some((c, body)) = body else { return true };
     match &mut app.gesture {

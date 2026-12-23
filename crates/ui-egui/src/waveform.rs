@@ -148,9 +148,9 @@ fn level(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
 }
 
-/// One column per physical pixel across the visible part of a channel's band, each summing up a
-/// one-point window of timeline samples anchored to absolute positions, so scrolling doesn't
-/// change what a column shows.
+/// One column per physical pixel across the visible part of a channel's band, and two more on
+/// each side within the band (see `Grid::new`), each summing up a one-point window of timeline
+/// samples anchored to absolute positions, so scrolling doesn't change what a column shows.
 struct Grid {
     vis: Rect,
     tl_x: f32,
@@ -181,10 +181,14 @@ impl Grid {
         let spp = s.edit.zoom.samples_per_px.max(0.01);
         let step = spp * f64::from(px);
         let scroll = s.edit.zoom.scroll as f64;
-        let p0 = (vis.min.x * ppp).floor();
+        // The columns reach two pixels past what is painted, within the band, where a clip is
+        // painted in parts: the outline between the edge column and the one past it is shaped by
+        // that one's own neighbour too, so both keep their true neighbours.
+        let reach = vis.expand2(vec2(2.0 * px, 0.0)).intersect(band);
+        let p0 = (reach.min.x * ppp).floor();
         let k0 = ((scroll + f64::from((p0 + 0.5) * px - tl.min.x) * spp) / step).floor();
         let cy = ((band.center().y - weight * 0.5) * ppp).round() * px + weight * 0.5;
-        let cols = ((vis.max.x * ppp).ceil() - p0).max(0.0) as usize;
+        let cols = ((reach.max.x * ppp).ceil() - p0).max(0.0) as usize;
         Some(Grid { vis, tl_x: tl.min.x, scroll, spp, step, px, weight, cy, half: band.height() * 0.46, p0, k0, cols })
     }
 
@@ -218,19 +222,22 @@ impl Grid {
             (true, false) => &[|y| y.0, |y| y.1],
         };
         for edge in edges {
-            let line: Vec<Option<(f32, f32)>> = ys
-                .iter()
-                .enumerate()
-                .map(|(c, y)| {
-                    let y = edge((*y)?);
-                    let near = |i: Option<usize>| i.and_then(|i| ys.get(i).copied().flatten()).map_or(y, |n| (edge(n) + y) * 0.5);
-                    let (a, b) = (near(c.checked_sub(1)), near(Some(c + 1)));
-                    Some((y.min(a).min(b) - self.weight * 0.5, y.max(a).max(b) + self.weight * 0.5))
-                })
-                .collect();
-            self.strip(&mut mesh, &line, wave);
+            self.strip(&mut mesh, &self.outline(ys, *edge), wave);
         }
         painter.add(Shape::mesh(mesh));
+    }
+
+    /// Each column's outline span along one `edge`, reaching halfway to its neighbours' edges.
+    fn outline(&self, ys: &[Option<(f32, f32)>], edge: fn((f32, f32)) -> f32) -> Vec<Option<(f32, f32)>> {
+        ys.iter()
+            .enumerate()
+            .map(|(c, y)| {
+                let y = edge((*y)?);
+                let near = |i: Option<usize>| i.and_then(|i| ys.get(i).copied().flatten()).map_or(y, |n| (edge(n) + y) * 0.5);
+                let (a, b) = (near(c.checked_sub(1)), near(Some(c + 1)));
+                Some((y.min(a).min(b) - self.weight * 0.5, y.max(a).max(b) + self.weight * 0.5))
+            })
+            .collect()
     }
 
     /// Fill each column's (top, bottom) span, at least `weight` tall, joined to its neighbours in
@@ -278,8 +285,55 @@ impl Grid {
 
 #[cfg(test)]
 mod tests {
-    use super::mean_power;
+    use super::{Grid, mean_power};
+    use egui::{Painter, Rect, pos2};
     use soundcraft_mix::OVERVIEW_FRAMES;
+
+    /// A clip a selection covers in part is painted in parts, each through its own clip rect. Each
+    /// part's columns reach past it, so an outline at the part's edge is shaped by its
+    /// true neighbour, as when the clip is painted whole; they never reach past the clip itself.
+    #[test]
+    fn a_part_of_a_waveform_sees_the_columns_beside_it() {
+        let s = soundcraft_model::Session::default();
+        let ctx = egui::Context::default();
+        let (tl, band) = (Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 50.0)), Rect::from_min_max(pos2(100.0, 0.0), pos2(300.0, 50.0)));
+        let span = |clip: Rect| {
+            let g = Grid::new(&Painter::new(ctx.clone(), egui::LayerId::background(), clip), &s, tl, band).unwrap();
+            (g.p0 * g.px, (g.p0 + g.cols as f32) * g.px)
+        };
+        let (from, to) = span(Rect::from_min_max(pos2(150.0, 0.0), pos2(200.0, 50.0)));
+        assert!(from < 150.0 && to > 200.0, "the part's columns span {from}..{to}, not past 150..200");
+        let (from, to) = span(Rect::from_min_max(pos2(50.0, 0.0), pos2(350.0, 50.0)));
+        assert!(from >= 100.0 && to <= 300.0, "the columns span {from}..{to}, past the clip at 100..300");
+    }
+
+    /// The outline a part paints up to its edge, out to the column past it that the strip joins
+    /// it to, is the outline the whole clip paints there.
+    #[test]
+    fn a_part_of_an_outlined_waveform_keeps_the_whole_outline_at_its_edge() {
+        let s = soundcraft_model::Session::default();
+        let ctx = egui::Context::default();
+        let (tl, band) = (Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 50.0)), Rect::from_min_max(pos2(100.0, 0.0), pos2(300.0, 50.0)));
+        let grid = |clip: Rect| Grid::new(&Painter::new(ctx.clone(), egui::LayerId::background(), clip), &s, tl, band).unwrap();
+        // A peak in the part, the same at each absolute column whichever grid draws it: on each
+        // side the outline's top is set by the neighbour outward, the one a short reach loses.
+        let tops = |g: &Grid| -> Vec<Option<(f32, f32)>> {
+            (0..g.cols).map(|c| Some(((30.0 - (g.k0 + c as f64 - 175.0).abs() * 0.2) as f32, 45.0))).collect()
+        };
+        let (whole, part) = (grid(band), grid(Rect::from_min_max(pos2(150.0, 0.0), pos2(200.0, 50.0))));
+        let (whole_line, part_line) = (whole.outline(&tops(&whole), |y| y.0), part.outline(&tops(&part), |y| y.0));
+        let shift = (part.k0 - whole.k0) as usize;
+        let mut checked = 0;
+        for (c, span) in part_line.iter().enumerate() {
+            let x = (part.p0 + c as f32 + 0.5) * part.px;
+            if x < part.vis.min.x - part.px || x > part.vis.max.x + part.px {
+                continue;
+            }
+            assert_eq!(*span, whole_line[c + shift], "the outline at x {x} differs from the whole clip's");
+            checked += 1;
+        }
+        assert!(checked > 2, "only {checked} columns were compared");
+    }
 
     #[test]
     fn a_short_last_run_weighs_by_its_frames_in_the_power_view() {

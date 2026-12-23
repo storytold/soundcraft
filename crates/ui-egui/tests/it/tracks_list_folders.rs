@@ -36,10 +36,17 @@ fn drums_open(h: &Harness<'_, SoundApp>) -> bool {
     h.state().engine.session().track_by_name("Drums").unwrap().folder_open
 }
 
-/// The Tracks list's arrow for `folder`: the button whose description is the folder's name.
+/// Whether `n` is the Tracks list's arrow for `folder`: the button whose description is the
+/// folder's name. The Edit window's folder button shares its name and description, and is the
+/// one that reports whether the folder is expanded.
+fn is_arrow(n: &egui_kittest::Node<'_>, folder: &str) -> bool {
+    n.accesskit_node().description().as_deref() == Some(folder) && n.accesskit_node().data().is_expanded().is_none()
+}
+
+/// The Tracks list's arrow for `folder`.
 fn arrow_toggled(h: &Harness<'_, SoundApp>, action: &str, folder: &str) -> Option<bool> {
     h.query_all_by_label(action)
-        .find(|n| n.accesskit_node().description().as_deref() == Some(folder))
+        .find(|n| is_arrow(n, folder))
         .map(|n| n.accesskit_node().is_selected() == Some(true) || n.accesskit_node().toggled().is_some_and(|t| t != egui::accesskit::Toggled::False))
 }
 
@@ -48,7 +55,7 @@ fn the_tracks_list_folder_arrow_works_from_the_keyboard_and_says_what_it_does() 
     let mut h = harness();
     assert!(drums_open(&h));
     assert_eq!(arrow_toggled(&h, "Close folder", "Drums"), Some(true), "the open folder's arrow offers to close it, and reads as on");
-    h.query_all_by_label("Close folder").find(|n| n.accesskit_node().description().as_deref() == Some("Drums")).unwrap().focus();
+    h.query_all_by_label("Close folder").find(|n| is_arrow(n, "Drums")).unwrap().focus();
     step(&mut h);
     h.key_press(Key::Enter);
     for _ in 0..3 {
