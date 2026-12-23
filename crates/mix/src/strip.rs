@@ -1,4 +1,4 @@
-use super::automation::{Level, apply_gain, transport_at, volume_level};
+use super::automation::{Level, apply_gain, transport_at, trim_level, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
@@ -625,13 +625,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
 /// A fresh strip (every offline bounce) has no previous level and renders as before.
 fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
-    // Trim automation (an offset on top of the volume curve).
-    let trim = t
-        .automation
-        .iter()
-        .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
-        .filter(|l| !l.points.is_empty())
-        .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0));
+    let trim = trim_level(t);
     // VCA master: its fader offsets the member's, and its mute mutes the member.
     let mut vca_level = Level::Fixed(0.0);
     if let Some(vid) = t.mixer.vca

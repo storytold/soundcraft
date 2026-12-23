@@ -1,7 +1,6 @@
 use super::{AutoParam, BusId, Route, Session, Track, TrackId, TrackKind, send_automation};
-use crate::automation::{Level, volume_level};
-use soundcraft_dsp::db_to_gain;
-use soundcraft_model::{AutomationLane, SendSlot};
+use crate::automation::{Level, ever_opens, trim_level, volume_level};
+use soundcraft_model::SendSlot;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -179,15 +178,7 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, muted: impl Fn(&Track) -> 
                 continue;
             }
             let muted = muted(t) || !fader_opens(s, t);
-            let sent = |(slot, send): (usize, &SendSlot)| {
-                // Only a send to a bus plays, and a mute lane counts only where the mixer reads it.
-                let opens = || !send.mute || send_automation::Reader::for_send(t, AutoParam::SendMute, slot, 0).is_some();
-                matches!(send.target, Route::Bus(_))
-                    && routes.contains(&send.target)
-                    && (!muted || send.pre_fader)
-                    && opens()
-                    && send_opens(t, slot, send.level_db)
-            };
+            let sent = |(slot, send): (usize, &SendSlot)| routes.contains(&send.target) && (!muted || send.pre_fader) && send_opens(s, t, slot, send);
             if (!muted && routes.contains(&t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
             {
                 heard.insert(t.id);
@@ -202,24 +193,25 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, muted: impl Fn(&Track) -> 
     }
 }
 
-fn ever_opens(lane: &AutomationLane) -> bool {
-    lane.points.iter().any(|p| db_to_gain(p.value) > 0.0)
-}
-
-/// Whether the level of send `slot` of `t`, which stands at `db`, is ever above silence.
-fn send_opens(t: &Track, slot: usize, db: f32) -> bool {
+/// Whether send `slot` of `t` ever plays: it goes to a bus, and neither its mute nor its level keeps it
+/// silent all through. Its mute automation counts only where the mixer reads it.
+fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot) -> bool {
+    let Route::Bus(bus) = &send.target else { return false };
+    let ordinary = !t.format.is_ambisonic() && !s.busses.iter().any(|b| b.id == *bus && b.format.is_ambisonic());
+    if send.mute && (!ordinary || send_automation::Reader::for_send(t, AutoParam::SendMute, slot, 0).is_none()) {
+        return false;
+    }
     let lane = u8::try_from(slot).ok().and_then(|i| t.lane(&AutoParam::SendLevel(i)));
-    lane.filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty()).map_or(db_to_gain(db) > 0.0, ever_opens)
+    let level = lane
+        .filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty())
+        .map_or(Level::Fixed(send.level_db), |l| Level::Lane(l, send.level_db));
+    ever_opens(&[level])
 }
 
-/// Whether the fader of `t`, and that of its VCA master, is ever above silence.
+/// Whether the fader of `t`, with its trim automation and its VCA master, is ever above silence.
 fn fader_opens(s: &Session, t: &Track) -> bool {
-    let opens = |t: &Track| match volume_level(t) {
-        Level::Fixed(db) => db_to_gain(db) > 0.0,
-        Level::Lane(lane, _) => ever_opens(lane),
-        Level::Ramp { .. } => true,
-    };
-    opens(t) && s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca).is_none_or(opens)
+    let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca);
+    ever_opens(&[volume_level(t), trim_level(t), vca.map_or(Level::Fixed(0.0), volume_level)])
 }
 
 /// Implicit solo: an aux is not muted when a soloed track feeds its input bus.
