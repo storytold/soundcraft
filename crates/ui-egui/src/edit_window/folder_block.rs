@@ -6,6 +6,7 @@ use super::layout::{sample_at, x_of};
 use super::tracks::FolderPreview;
 use super::{Gesture, Pos2, Rect, Samples, Session, SoundApp, Spot, Stroke, StrokeKind, Tokens, Tool, Track, TrackId, Ui, json, pos2, rgb};
 use soundcraft_engine::cmd::folder_block as engine;
+use soundcraft_model::ClipId;
 use soundcraft_time::Range;
 
 /// How near a block's edge a press takes the edge, as on a clip.
@@ -23,6 +24,8 @@ enum Part {
 pub struct BlockDrag {
     folder: TrackId,
     block: engine::Block,
+    /// Its clips as the press found them.
+    clips: Vec<(TrackId, ClipId, Range)>,
     part: Part,
     grab_at: Samples,
     /// How far the body goes, or how far the edge does.
@@ -69,6 +72,10 @@ impl BlockDrag {
             })
             .collect()
     }
+}
+
+fn places(s: &Session, block: &engine::Block) -> Vec<(TrackId, ClipId, Range)> {
+    engine::clips_in(s, block).into_iter().map(|(track, c)| (track, c.id, c.range())).collect()
 }
 
 fn block_rect(s: &Session, tl: Rect, lane: Rect, range: Range) -> Rect {
@@ -139,8 +146,8 @@ pub(super) fn interaction(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, tr
         if let Some(why) = refusal {
             refuse_drop(app, crate::localization::error_text(why));
         } else {
-            app.gesture =
-                Some(Gesture::Block(BlockDrag { folder: track.id, block, part, grab_at: sample_at(&s, tl, origin.x).max(0), by: 0, copy: false }));
+            let (clips, grab_at) = (places(&s, &block), sample_at(&s, tl, origin.x).max(0));
+            app.gesture = Some(Gesture::Block(BlockDrag { folder: track.id, block, clips, part, grab_at, by: 0, copy: false }));
             ui.ctx().request_repaint();
         }
     } else if resp.clicked() && matches!(s.edit.tool, Tool::Smart | Tool::Trim) {
@@ -191,13 +198,13 @@ pub(super) fn release(app: &mut SoundApp, drag: &BlockDrag) {
     }
     let s = app.engine.session();
     // Something else changed the clips during the drag: what would land isn't what was drawn.
-    if !engine::blocks(s, drag.folder).contains(&drag.block) {
+    if !engine::blocks(s, drag.folder).contains(&drag.block) || places(s, &drag.block) != drag.clips {
         refuse_drop(app, crate::localization::text("The drop was cancelled: the clips changed while you dragged them.").to_owned());
         return;
     }
     let (track, at) = (drag.folder.0, drag.block.range.start);
     if drag.part != Part::Body {
-        let spot = Spot::trim_block(drag.folder, drag.block.range, drag.part == Part::Start, drag.edge().saturating_add(drag.by), s);
+        let spot = Spot::trim_block(drag.folder, drag.block.clone(), drag.part == Part::Start, drag.edge().saturating_add(drag.by), s);
         spot_or_run(app, Some(spot));
     } else if s.edit.edit_mode == soundcraft_model::EditMode::Spot {
         let spot = Spot::clips(s, drag.block.clips.clone(), None, drag.by).map(|spot| spot.copying(drag.copy));

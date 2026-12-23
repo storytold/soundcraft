@@ -140,6 +140,27 @@ fn alt_copies_the_block_and_spot_mode_asks_where_an_edge_goes() {
 }
 
 #[test]
+fn a_drag_is_cancelled_when_a_clip_inside_the_block_changed() {
+    let mut h = edit("grabber");
+    let block = first(&h);
+    let from = pos2(x(&h, block.range.start) + 40.0, lane(&h).max.y - 6.0);
+
+    // A clip that doesn't reach the block's edges gets shorter during the drag: the block's own range stays.
+    let s = h.state().engine.session();
+    let inner = block.clips.iter().find(|id| s.find_clip(**id).is_some_and(|(_, c)| c.start > block.range.start && c.end() < block.range.end));
+    let Some(inner) = inner.copied() else { panic!("no clip inside {block:?}") };
+    let to = from + vec2(60.0, 0.0);
+    hold(&mut h, from, to);
+    let end = h.state().engine.session().find_clip(inner).unwrap().1.end();
+    h.state_mut().run("edit.trim_clip", json!({"clip": inner.0, "end": end - 500})).unwrap();
+    let before = starts(h.state().engine.session());
+    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+    assert_eq!(starts(h.state().engine.session()), before);
+    assert!(h.state().ui.status.contains("changed"), "{}", h.state().ui.status);
+}
+
+#[test]
 fn a_block_with_a_locked_clip_stays_and_says_why() {
     let mut h = edit("grabber");
     let block = first(&h);

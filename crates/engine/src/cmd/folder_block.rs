@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim Folder Block",
             [],
             None,
-            "{track: folder, at: position inside the block, start?: position, end?: position} — moves an edge of the block (see edit.move_block) by trimming the clips that reach it, all to the same place and no further than each of them can go. Refused in Shuffle, and when one of those is locked",
+            "{track: folder, at: position inside the block, start?: position, end?: position, clips?: the clip ids the block must still have, or it is refused} — moves an edge of the block (see edit.move_block) by trimming the clips that reach it, all to the same place and no further than each of them can go. Refused in Shuffle, and when one of those is locked",
             has_tracks,
             trim_block
         ),
@@ -115,7 +115,7 @@ pub fn trimmed(s: &Session, block: &Block, start: bool, to: Samples) -> std::res
     let reach: Vec<ClipId> = clips_in(s, block).iter().filter(|(_, c)| edge(c) == from).map(|(_, c)| c.id).collect();
     let trim = |to: Samples| -> std::result::Result<Vec<Clip>, &'static str> {
         let (a, b) = if start { (Some(to), None) } else { (None, Some(to)) };
-        reach.iter().map(|id| ops::trimmed_clip(s, *id, a, b, false).ok_or(LOCKED)).collect()
+        reach.iter().map(|id| ops::trimmed_with(s, *id, a, b, false, &reach).ok_or(LOCKED)).collect()
     };
     let nearest = trim(to)?.iter().map(edge).min_by_key(|at| at.abs_diff(from)).unwrap_or(from);
     trim(nearest)
@@ -160,6 +160,12 @@ fn trim_block(e: &mut Engine, p: &Value) -> Result<Value> {
     let (start, end) = (position_param(e, CMD, p, "start")?, position_param(e, CMD, p, "end")?);
     if start.is_none() && end.is_none() {
         return Err(bad(CMD, "pass `start` and/or `end`"));
+    }
+    if let Some(expected) = p.get("clips") {
+        let ids: HashSet<u64> = expected.as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+        if ids != block.clips.iter().map(|c| c.0).collect() {
+            return Err(bad(CMD, "the folder's clips have changed since: try again"));
+        }
     }
     // Both edges are worked out before the session changes, so a refusal leaves it alone.
     let mut s = e.session().clone();
@@ -295,6 +301,26 @@ mod tests {
         let v = e.execute("edit.trim_block", &json!({"track": drums, "at": 25_000, "start": 8_000})).unwrap();
         assert_eq!((&v["trimmed"], &v["start"]), (&json!(3), &json!(8_000)));
         assert!(e.session().track(snare).unwrap().clips().iter().all(|c| c.start == 8_000));
+    }
+
+    #[test]
+    fn clips_that_overlap_on_one_track_dont_stop_each_others_trim() {
+        let (mut e, drums) = drums();
+        let snare = e.session().track_by_name("Snare").unwrap().id;
+        // Both end at 24,000, and the later one starts inside the first; Room, further on, goes.
+        let mut over = e.session().track(snare).unwrap().clips()[0].clone();
+        over.id = e.session_mut().new_clip_id();
+        over.trim_start_to(16_000);
+        e.session_mut().track_mut(snare).unwrap().playlist_mut().unwrap().clips.push(over);
+        let room = e.session().track_by_name("Room").unwrap().id;
+        e.session_mut().track_mut(room).unwrap().playlist_mut().unwrap().clips.clear();
+        let ids = blocks(e.session(), drums)[0].clips.clone();
+        let v = e.execute("edit.trim_block", &json!({"track": drums, "at": 12_000, "end": 26_000, "clips": ids})).unwrap();
+        assert_eq!((&v["trimmed"], &v["end"]), (&json!(2), &json!(26_000)));
+        assert!(e.session().track(snare).unwrap().clips().iter().all(|c| c.end() == 26_000));
+        // Asked for a block that isn't there any more.
+        let refused = e.execute("edit.trim_block", &json!({"track": drums, "at": 65_000, "end": 66_000, "clips": ids}));
+        assert!(refused.is_err());
     }
 
     #[test]

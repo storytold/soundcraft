@@ -3,10 +3,10 @@
 use crate::theme::mono;
 use egui::{Id, RichText, TextEdit, Ui, vec2};
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::MAX_POSITION;
+use soundcraft_engine::cmd::{MAX_POSITION, folder_block::Block};
 use soundcraft_engine::edit::first_movable;
 use soundcraft_model::{ClipId, Session, SourceId, TrackId};
-use soundcraft_time::{Range, Samples, TimeFormat, format_length};
+use soundcraft_time::{Samples, TimeFormat, format_length};
 
 #[derive(Debug, Clone)]
 pub enum Target {
@@ -14,8 +14,8 @@ pub enum Target {
     Clips { clips: Vec<ClipId>, track: Option<TrackId>, copy: bool },
     /// The edge of a clip the Trim tool took.
     Trim { clip: ClipId, start: bool },
-    /// The edge of a block on a closed folder's lane; `at` is where the block starts now.
-    TrimBlock { folder: TrackId, at: Samples, start: bool },
+    /// The edge of a block on a closed folder's lane. OK is refused if other clips are there by then.
+    TrimBlock { folder: TrackId, block: Block, start: bool },
     /// An audio file dropped from the Clip List.
     Source { source: SourceId, track: TrackId },
 }
@@ -67,9 +67,10 @@ impl Spot {
     }
 
     /// A folder block's start or end edge, dragged to `to`.
-    pub fn trim_block(folder: TrackId, block: Range, start: bool, to: Samples, s: &Session) -> Spot {
-        let (a, b) = if start { (to.min(block.end.saturating_sub(1)), block.end) } else { (block.start, to.max(block.start.saturating_add(1))) };
-        Spot::new(s, Target::TrimBlock { folder, at: block.start, start }, a, b.saturating_sub(a), 0, None)
+    pub fn trim_block(folder: TrackId, block: Block, start: bool, to: Samples, s: &Session) -> Spot {
+        let r = block.range;
+        let (a, b) = if start { (to.min(r.end.saturating_sub(1)), r.end) } else { (r.start, to.max(r.start.saturating_add(1))) };
+        Spot::new(s, Target::TrimBlock { folder, block, start }, a, b.saturating_sub(a), 0, None)
     }
 
     /// An audio file from the Clip List, dropped at `at`.
@@ -127,9 +128,9 @@ impl Spot {
             }
             Target::Trim { clip, start: true } => ("edit.trim_clip".into(), json!({"clip": clip.0, "start": self.start})),
             Target::Trim { clip, .. } => ("edit.trim_clip".into(), json!({"clip": clip.0, "end": self.value(2)})),
-            Target::TrimBlock { folder, at, start } => {
+            Target::TrimBlock { folder, block, start } => {
                 let (key, to) = if *start { ("start", self.start) } else { ("end", self.value(2)) };
-                ("edit.trim_block".into(), json!({"track": folder.0, "at": at, key: to}))
+                ("edit.trim_block".into(), json!({"track": folder.0, "at": block.range.start, "clips": block.clips, key: to}))
             }
             Target::Source { source, track } => ("clip.place_source".into(), json!({"source": source.0, "track": track.0, "at": self.start})),
         })
