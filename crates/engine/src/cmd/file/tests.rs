@@ -1539,6 +1539,9 @@ fn a_long_import_into_a_session_never_saved_is_copied_by_the_first_save() {
     e.execute("file.import_audio", &json!({"path": wav})).unwrap();
     let st = only_stream(&e);
     assert_eq!(st.path(), std::path::Path::new(&wav));
+    let clip = e.session().tracks[0].clips()[0].id;
+    e.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+    e.execute("edit.copy", &json!({})).unwrap();
 
     let autosaver = crate::autosave::Autosaver::new(dir.join("Autosave"));
     autosaver.write(e.session_arc(), None, None);
@@ -1547,6 +1550,8 @@ fn a_long_import_into_a_session_never_saved_is_copied_by_the_first_save() {
     crate::io::save_session(&mut e, &session).unwrap();
     assert_eq!(st.whole_reads(), 0, "saving held the whole file in memory");
     assert!(only_stream(&e).path().starts_with(dir.join("Song").join("Audio Files")), "the session plays its own copy once saved");
+    e.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(e.session().sources.len(), 1, "a paste of the import finds the copy the save made");
     assert_eq!(std::fs::read(&wav).unwrap(), original);
     std::fs::remove_file(&wav).unwrap();
     drop(autosaver);
