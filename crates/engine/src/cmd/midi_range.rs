@@ -213,8 +213,9 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"cut": 0, "past_end": 0}));
     }
     let later = |t: i64| t.saturating_add(length);
-    let clip_end = clip_ticks(e, id);
-    let sounding = |notes: &[Note]| notes.iter().filter(|n| n.start < clip_end).count();
+    // Playback sends nothing from here on.
+    let end = played_before(e, id);
+    let sounding = |notes: &[Note]| notes.iter().filter(|n| n.start < end).count();
     let sounded = sounding(&seq.notes);
     let mut cut = 0usize;
     let mut notes = Vec::with_capacity(seq.notes.len());
@@ -231,9 +232,8 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let past_end = (sounded + cut).saturating_sub(sounding(&notes));
     seq.notes = notes;
-    // Playback sends nothing past the clip's end. What the controllers pushed past it leave in force is also put on
-    // the last tick, so a pedal released near the end is still released.
-    let end = played_before(e, id);
+    // What the controllers pushed past the clip's end leave in force is also put on the last tick, so a pedal released
+    // near the end is still released.
     seq.ctrls.sort_by_key(|c| c.tick);
     let pushed: Vec<CtrlEvent> = seq.ctrls.iter().filter(|c| c.tick >= at && c.tick < end && later(c.tick) >= end).copied().collect();
     for c in seq.ctrls.iter_mut().filter(|c| c.tick >= at) {
@@ -415,6 +415,19 @@ mod tests {
         }
         let r = e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": length - 100, "length_ticks": 100})).unwrap();
         assert_eq!((r["cut"].as_u64(), r["past_end"].as_u64()), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn an_insert_counts_the_notes_the_tracks_delay_moves_past_the_clips_end() {
+        for (delay, past) in [(0, 0), (150, 1)] {
+            let (mut e, clip) = clip_with(&[]);
+            let track = e.session().find_clip(ClipId(clip)).unwrap().0;
+            let length = clip_ticks(&e, ClipId(clip));
+            e.execute("event.midi_rtp", &json!({"tracks": [track.0], "delay": delay})).unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": length - 200, "length_ticks": 50})).unwrap();
+            let r = e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": 0, "length_ticks": 100})).unwrap();
+            assert_eq!(r["past_end"], past, "with a delay of {delay}");
+        }
     }
 
     #[test]
