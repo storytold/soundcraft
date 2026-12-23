@@ -109,7 +109,7 @@ fn load_session(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliErr
 
 fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), CliError> {
     if let Some(path) = &args.bounce {
-        let mut p = json!({"path": unicode(path)?});
+        let mut p = json!({"path": unicode(path)?, "replace": args.replace});
         if let Some(s) = &args.start {
             p["start"] = s.to_json();
         }
