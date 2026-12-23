@@ -149,7 +149,7 @@ impl SoundApp {
     pub fn close_autosave(&mut self) {
         let recording = self.engine.transport.recording || self.finishing.is_some();
         if self.engine.transport.recording {
-            self.stop_play();
+            self.stop_play_unasked();
         }
         self.finish_waiting_pass();
         let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested));
