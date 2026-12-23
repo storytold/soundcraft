@@ -574,9 +574,18 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
     gr.mix = bool_or(p, "mix", gr.mix);
     // Omitted, a group keeps its saved attributes, also any this build does not know.
     if let Some(a) = attributes {
-        gr.attributes = a;
+        set_group_attributes(gr, a);
     }
     Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "color": gr.color, "attributes": gr.attributes}))
+}
+
+/// Link the controls `attributes` names. A group that followed the session's default attributes stops
+/// following them once it links others, or saving would put the defaults back.
+fn set_group_attributes(group: &mut Group, attributes: Vec<String>) {
+    if group.attributes != attributes {
+        group.attributes = attributes;
+        group.use_defaults = false;
+    }
 }
 
 /// The `format` of a group attribute preset file.
@@ -739,7 +748,7 @@ fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
     copy.mix = bool_or(p, "mix", copy.mix);
     // Omitted, the copy keeps the source's attributes, also any this build does not know.
     if let Some(a) = super::mix::attributes_param(p, CMD)? {
-        copy.attributes = a;
+        set_group_attributes(&mut copy, a);
     }
     let s = e.session_mut();
     let id = GroupId(s.alloc());
