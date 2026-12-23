@@ -138,8 +138,8 @@ impl AudioConfig {
     /// The device of the other direction stays as it was. By id it still opens on its own system
     /// ([`Self::system_for`]). If it is a name, the next run looks it up on `forced`, as this run
     /// does already; clearing it would lose the choice without a word. When `forced` does not
-    /// serve both directions, or the other one holds a name, and what was chosen are ids, the saved
-    /// system stays: the ids need no other, and that direction does.
+    /// serve both directions, or the other one is a name or Default, and what was chosen are ids,
+    /// the saved system stays: the ids need no other, and that direction does.
     fn kept_with(mut self, before: &AudioConfig, forced: &str, serves: impl Fn(crate::host::Direction) -> bool) -> AudioConfig {
         use crate::host::Direction;
         let key = |cfg: &AudioConfig| cfg.system.as_deref().and_then(crate::host::host_key);
@@ -154,9 +154,9 @@ impl AudioConfig {
                 None => (same_system && serves(direction)).then_some(false),
             })
             .collect();
-        // An id is all that was chosen, so a direction with a name is one nobody changed.
-        let named = |direction| self.device_for(direction).is_some_and(|device| crate::host::system_of(device).is_none());
-        let needs_saved = |direction| named(direction) || !serves(direction);
+        // Ids are all that was chosen, so a direction without one is one nobody changed.
+        let by_system = |direction| self.device_for(direction).and_then(crate::host::system_of).is_none();
+        let needs_saved = |direction| by_system(direction) || !serves(direction);
         let ids_do = key(&self).is_some() && chosen.iter().all(|by_id| *by_id) && (needs_saved(Direction::Output) || needs_saved(Direction::Input));
         if !chosen.is_empty() && !ids_do {
             self.system = Some(forced.to_string());
@@ -741,6 +741,10 @@ mod tests {
         assert_eq!(picked_input.clone().kept_with(&by_name, "jack", |direction| direction == crate::host::Direction::Input), picked_input);
         // With both on JACK the name is still ALSA's: another device's id does not change that.
         assert_eq!(picked_input.clone().kept_with(&by_name, "jack", |_| true), picked_input);
+        // And Default is ALSA's default.
+        let default = AudioConfig { output: None, ..alsa.clone() };
+        let picked_input = AudioConfig { input: some("jack-ports:Scarlett"), ..default.clone() };
+        assert_eq!(picked_input.clone().kept_with(&default, "jack", |_| true), picked_input);
         // The same for a system whose devices have ids of its own, with nothing saved before.
         let other = cpal::ALL_HOSTS.iter().map(ToString::to_string).find(|host| host != "jack").unwrap();
         let picked_input = AudioConfig { input: Some(format!("{other}:mic")), ..Default::default() };

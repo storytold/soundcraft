@@ -52,12 +52,22 @@ pub(crate) fn host_key(s: &str) -> Option<String> {
     (!s.is_empty() && s != "auto").then_some(s)
 }
 
+/// cpal's names of the systems a device id can start with. cpal itself knows only the ones it was
+/// built with, and the settings may come from a build with more.
+const SYSTEMS: [&str; 8] = ["ALSA", "PipeWire", "JACK", "PulseAudio", "CoreAudio", "WASAPI", "ASIO", "AAudio"];
+
+/// The name of the system the device id `device` belongs to; `None` for a device name.
+fn system_name(device: &str) -> Option<&'static str> {
+    if device.starts_with(JACK_PORTS) {
+        return Some("JACK");
+    }
+    let (system, _) = device.split_once(':')?;
+    SYSTEMS.into_iter().find(|name| name.eq_ignore_ascii_case(system)).or_else(|| system.parse::<cpal::HostId>().ok().map(|id| id.name()))
+}
+
 /// The system the device id `device` belongs to, as a host id; `None` for a device name.
 pub(crate) fn system_of(device: &str) -> Option<String> {
-    if device.starts_with(JACK_PORTS) {
-        return Some("jack".into());
-    }
-    device.parse::<cpal::DeviceId>().ok().map(|id| id.host().to_string())
+    system_name(device).map(str::to_ascii_lowercase)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,10 +280,10 @@ pub(crate) fn input_elsewhere(host: &str, device: Option<&str>) -> Option<String
     if let Some(group) = device.strip_prefix(JACK_PORTS) {
         return (host != "jack").then(|| format!("“{}” on JACK", tidy_group(group)));
     }
-    match device.parse::<cpal::DeviceId>() {
+    match system_name(device) {
         // Not the id itself: it is long, and may hold a serial number.
-        Ok(id) if host == "jack" || id.host().to_string() != host => Some(format!("a device of {}", id.host().name())),
-        Err(_) if host == "jack" => Some(format!("“{device}”")),
+        Some(system) if host == "jack" || !system.eq_ignore_ascii_case(host) => Some(format!("a device of {system}")),
+        None if host == "jack" => Some(format!("“{device}”")),
         _ => None,
     }
 }
@@ -584,6 +594,8 @@ mod tests {
         assert!(elsewhere(&host, interface) && !elsewhere("jack", interface));
         assert!(elsewhere("jack", Some(&device)) && elsewhere("another", Some(&device)));
         assert!(!elsewhere(&host, Some(&device)));
+        // Saved by a build that has the system: no build has both of these.
+        assert!(["alsa:hw:0", "wasapi:mic"].into_iter().all(|id| elsewhere("another", Some(id))));
         // A name: JACK's were looked up already, on other systems the device may be unplugged.
         assert!(elsewhere("jack", Some("Scarlett")) && !elsewhere(&host, Some("Scarlett")));
         assert!(!elsewhere("jack", None) && !elsewhere(&host, None));
