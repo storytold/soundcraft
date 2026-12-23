@@ -74,7 +74,8 @@ fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
     let in_step = |n: &Note| n.pitch == pitch && (from..to).contains(&n.start);
     // Decide on the shared session first: only a real change may touch it, so a no-op leaves no undo step.
     let held: Vec<Note> = seq_ref(e, id, CMD)?.notes.iter().filter(|n| in_step(n)).copied().collect();
-    let first = held.iter().min_by_key(|n| n.start).copied();
+    // Of notes that start together the last one counts: it is sent last, so a synth plays it at its velocity.
+    let first = held.iter().rev().min_by_key(|n| n.start).copied();
     let (added, removed, updated) = match (on, first) {
         (false, _) => (0, held.len(), 0),
         (true, None) => (1, 0, 0),
@@ -91,12 +92,14 @@ fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             (true, Some(f)) => {
                 // Only the first note's velocity changes; extra notes a hand edit placed in the step stay.
-                if let Some(n) = seq.notes.iter_mut().find(|n| **n == f) {
+                if let Some(n) = seq.notes.iter_mut().rfind(|n| **n == f) {
                     n.velocity = velocity.unwrap_or(n.velocity);
                 }
             }
         }
-        seq.sort();
+        // `Sequence::sort` also orders by velocity, so of two notes that start together the changed one
+        // could trade places with the other, and the next call would change that one. This sort keeps them in place.
+        seq.notes.sort_by_key(|n| (n.start, n.pitch));
         total = seq.notes.len();
     }
     Ok(json!({"on": on, "step": step, "pitch": pitch, "added": added, "removed": removed, "updated": updated, "notes": total}))
@@ -108,13 +111,14 @@ fn step_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     let l = layout(e, CMD, p, id)?;
     let seq = seq_ref(e, id, CMD)?;
     // One entry per (pitch, step): a step holds at most one note in the grid, the earliest.
-    // The notes may be unsorted (a loader or a hand edit), so the earliest start decides, as in `step_set`.
+    // The notes may be unsorted (a loader or a hand edit), so the earliest start decides, and the last of notes that
+    // start together, as in `step_set`.
     let mut rows: BTreeMap<u8, BTreeMap<i64, (i64, u8)>> = BTreeMap::new();
     for n in &seq.notes {
         let step = n.start / l.len;
         if n.start >= 0 && step < l.steps {
             let held = rows.entry(n.pitch).or_default().entry(step).or_insert((n.start, n.velocity));
-            if n.start < held.0 {
+            if n.start <= held.0 {
                 *held = (n.start, n.velocity);
             }
         }
