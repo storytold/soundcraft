@@ -28,10 +28,13 @@ struct Command {
     shortcut: Option<&'static str>,
 }
 
+/// Commands that act on one plugin slot, which the palette has no way to ask for.
+const NEEDS_SLOT: [&str; 2] = ["ui.plugin_slot", "ui.plugin_thumbnail"];
+
 /// The engine commands, then the UI commands; an id listed twice keeps its first row. Commands whose
-/// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`) are left out.
+/// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`) and those in [`NEEDS_SLOT`] are left out.
 fn commands() -> Vec<Command> {
-    let mut seen: std::collections::HashSet<&str> = crate::menus::NOT_IMPLEMENTED.iter().map(|(id, _)| *id).collect();
+    let mut seen: std::collections::HashSet<&str> = crate::menus::NOT_IMPLEMENTED.iter().map(|(id, _)| *id).chain(NEEDS_SLOT).collect();
     let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), shortcut: c.shortcut });
     let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, shortcut)| Command { id, label, path: path.split(" > ").collect(), shortcut });
     engine.chain(ui).filter(|c| seen.insert(c.id)).collect()

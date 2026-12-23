@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 
 use crate::SoundApp;
 
+/// Whether plugin windows can be captured on this system, so whether to offer it. The command itself says why not.
+pub(crate) const CAN_CAPTURE: bool = cfg!(windows);
+
 /// `ui.plugin_thumbnail {track?, slot}`: captures the open editor of the plugin in that insert slot
 /// (`slot: "instrument"` for the track's instrument; `track`, an id or name, defaults to the selected one) and keeps
 /// it as the plugin's thumbnail. → `{plugin, thumbnail: path}`.
@@ -44,8 +47,9 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         return Err(format!("{ID}: the plugin's window shows no picture yet; try again once it has drawn"));
     }
     let v = keep_capture(app, &plugin, &picture)?;
-    app.ui.status =
-        crate::localized_format!("Thumbnail kept for {plugin}", plugin = crate::mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name));
+    // Said aloud too: the picture shows somewhere other than where the focus is.
+    let name = crate::mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name);
+    app.ui.say(crate::localized_format!("Thumbnail kept for {plugin}", plugin = name));
     Ok(v)
 }
 

@@ -347,14 +347,14 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 }
 
 /// "Capture Thumbnail" while the plugin's own editor window is open: its picture becomes the plugin's tile in the
-/// grids (`ui.plugin_thumbnail`).
+/// grids (`ui.plugin_thumbnail`). Left out where windows can't be captured.
 fn capture_item(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot_param: serde_json::Value, slot: usize) {
-    if !app.player.as_ref().is_some_and(|p| p.editor_open(id, slot)) {
+    if !crate::plugin_thumbnails::CAN_CAPTURE || !app.player.as_ref().is_some_and(|p| p.editor_open(id, slot)) {
         return;
     }
     if ui.button(crate::localization::text("Capture Thumbnail")).clicked() {
         if let Err(e) = app.run("ui.plugin_thumbnail", json!({"track": id.0, "slot": slot_param})) {
-            app.ui.status = crate::localization::error_text(&e);
+            app.ui.say(crate::localization::error_text(&e));
         }
         ui.close();
     }
