@@ -520,36 +520,44 @@ mod tests {
         }
     }
 
-    /// egui may repeat the pass a scripted click was applied in. A request sent once the click was answered still waits
-    /// for the row the click picked, which runs once, at the start of the next frame.
-    #[test]
-    fn a_request_in_a_repeated_pass_waits_for_the_picked_row() {
+    /// A window whose pass is repeated right after it answers a scripted click, when `ui.inspect` is asked too.
+    struct ClickRig {
+        app: SoundApp,
+        /// Whether the clicked row has run.
+        ran: fn(&SoundApp) -> bool,
+        agent: Option<std::sync::Arc<crate::control::AgentScope>>,
+        click: Option<std::sync::mpsc::Receiver<Value>>,
+        tx: std::sync::mpsc::Sender<crate::control::ControlRequest>,
+        /// The request sent after the click's answer, and whether the row had run when it was answered.
+        after: Option<std::sync::mpsc::Receiver<Value>>,
+        saw_row: Option<bool>,
+        repeated: bool,
+    }
+
+    /// Clicks through `menus`, then clicks `row` as `agent` would.
+    fn click_row_in_a_repeated_pass(
+        mut app: SoundApp,
+        (menus, row): (&[&str], &str),
+        agent: Option<std::sync::Arc<crate::control::AgentScope>>,
+        ran: fn(&SoundApp) -> bool,
+    ) -> ClickRig {
         use egui_kittest::{Harness, kittest::Queryable};
-        struct Rig {
-            app: SoundApp,
-            click: Option<std::sync::mpsc::Receiver<Value>>,
-            tx: std::sync::mpsc::Sender<crate::control::ControlRequest>,
-            /// The request sent after the click's answer, and whether the row had run when it was answered.
-            after: Option<std::sync::mpsc::Receiver<Value>>,
-            saw_row: Option<bool>,
-            repeated: bool,
-        }
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
         let (tx, rx) = std::sync::mpsc::channel();
         app.control_rx = Some(rx);
-        let rig = Rig { app, click: None, tx, after: None, saw_row: None, repeated: false };
+        let rig = ClickRig { app, ran, agent, click: None, tx, after: None, saw_row: None, repeated: false };
         let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1400.0, 2000.0)).build_ui_state(
-            |ui, rig: &mut Rig| {
+            |ui, rig: &mut ClickRig| {
                 let ctx = ui.ctx().clone();
                 rig.repeated |= rig.after.is_some() && rig.saw_row.is_none() && ctx.current_pass_index() > 0;
                 rig.app.logic(&ctx);
                 if rig.saw_row.is_none() && rig.after.as_ref().is_some_and(|rx| rx.try_recv().is_ok()) {
-                    rig.saw_row = Some(rig.app.ui.mix_separate);
+                    rig.saw_row = Some((rig.ran)(&rig.app));
                 }
                 rig.app.ui(ui);
                 if rig.click.as_ref().is_some_and(|rx| rx.try_recv().is_ok()) {
                     rig.click = None;
-                    let (request, answer) = crate::control::ControlRequest::new("ui.inspect", json!({}));
+                    let (mut request, answer) = crate::control::ControlRequest::new("ui.inspect", json!({}));
+                    request.agent = rig.agent.clone();
                     rig.tx.send(request).unwrap();
                     rig.after = Some(answer);
                     ctx.request_discard("the pass that applied the click is repeated");
@@ -557,7 +565,7 @@ mod tests {
             },
             rig,
         );
-        let step = |h: &mut Harness<'_, Rig>| {
+        let step = |h: &mut Harness<'_, ClickRig>| {
             let mut raw = std::mem::take(h.input_mut());
             let ctx = h.ctx.clone();
             h.state_mut().app.raw_input_hook(&ctx, &mut raw);
@@ -566,21 +574,62 @@ mod tests {
             h.step();
         };
         (0..4).for_each(|_| step(&mut h));
-        let alt = egui::Modifiers::ALT;
-        h.input_mut().events.push(egui::Event::ModifiersChanged(alt));
-        h.input_mut().events.push(egui::Event::Key { key: egui::Key::W, physical_key: None, pressed: true, repeat: false, modifiers: alt });
-        step(&mut h);
-        h.input_mut().events.push(egui::Event::Key { key: egui::Key::W, physical_key: None, pressed: false, repeat: false, modifiers: alt });
-        h.input_mut().events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
-        (0..3).for_each(|_| step(&mut h));
-        let at = h.get_by_label("Mix in Separate Window").rect().center();
-        let (request, answer) = crate::control::ControlRequest::new("ui.click", json!({"x": at.x, "y": at.y}));
+        for menu in menus {
+            let at = h.get_by_role_and_label(egui::accesskit::Role::MenuItem, menu).rect().center();
+            h.input_mut().events.push(egui::Event::PointerMoved(at));
+            for pressed in [true, false] {
+                step(&mut h);
+                let button = egui::PointerButton::Primary;
+                h.input_mut().events.push(egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE });
+            }
+            (0..4).for_each(|_| step(&mut h));
+        }
+        let at = h.get_by_label(row).rect().center();
+        let (mut request, answer) = crate::control::ControlRequest::new("ui.click", json!({"x": at.x, "y": at.y}));
+        request.agent = h.state().agent.clone();
         h.state().tx.send(request).unwrap();
         h.state_mut().click = Some(answer);
         (0..12).for_each(|_| step(&mut h));
-        assert!(h.state().repeated, "the pass was repeated after the click's answer");
-        assert_eq!(h.state().saw_row, Some(true), "the request ran before the row");
-        assert!(h.state().app.ui.mix_separate, "the row ran once");
+        let rig = h.into_state();
+        assert!(rig.repeated, "the pass was repeated after the click's answer");
+        rig
+    }
+
+    /// egui may repeat the pass a scripted click was applied in. A request sent once the click was answered still waits
+    /// for the row the click picked, which runs once, at the start of the next frame.
+    #[test]
+    fn a_request_in_a_repeated_pass_waits_for_the_picked_row() {
+        let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let row = (&["Window"][..], "Mix in Separate Window");
+        let rig = click_row_in_a_repeated_pass(app, row, None, |app| app.ui.mix_separate);
+        assert_eq!(rig.saw_row, Some(true), "the request ran before the row");
+        assert!(rig.app.ui.mix_separate, "the row ran once");
+    }
+
+    /// The same with an agent's click on a recent session: it is refused outside the agent's folders and opens inside
+    /// them, before the agent's next request runs, and the folders are let go of afterwards.
+    #[test]
+    fn an_agents_click_on_a_recent_session_stays_in_its_folders_through_a_repeated_pass() {
+        use soundcraft_engine::file_access::AutomationRoots;
+        let dir = std::env::temp_dir().join(format!("sc-menubar-agent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inside = AutomationRoots::new(&[dir.as_path()], &[]).unwrap().unwrap();
+        for (roots, opens) in [(AutomationRoots::none(), false), (inside, true)] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("session.save_as", json!({ "path": dir.join("picked.scraft"), "replace": true })).unwrap();
+            app.run("track.new", json!({})).unwrap();
+            app.run("session.save_as", json!({ "path": dir.join("other.scraft"), "replace": true })).unwrap();
+            let agent = std::sync::Arc::new(crate::control::AgentScope { roots, folders: json!([]) });
+            let done: fn(&SoundApp) -> bool = |app| app.engine.session().tracks.is_empty() || app.ui.status.contains("picked.scraft");
+            let picked = dir.join("picked.scraft").to_string_lossy().into_owned();
+            let label = crate::dialogs::recent::label(&picked);
+            app.ui.recent_sessions = vec![picked];
+            let rig = click_row_in_a_repeated_pass(app, (&["File", "Open Recent"], &label), Some(agent), done);
+            assert_eq!(rig.saw_row, Some(true), "the agent's next request ran before the row");
+            assert_eq!(rig.app.engine.session().tracks.is_empty(), opens, "{}", rig.app.ui.status);
+            assert!(rig.app.agent_input_roots.is_none(), "the folders are let go of");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A recent session an agent's input picks opens only from that agent's folders.
