@@ -99,3 +99,80 @@ fn windows_legacy_clipboard_chords_do_what_ctrl_x_c_v_do_not_delete_notes() {
     assert!(legacy.0 == standard.0, "Ctrl+Insert, Shift+Delete and Shift+Insert edited the session differently");
     assert_eq!(legacy.1, standard.1, "the note selection");
 }
+
+#[test]
+fn shift_and_the_arrows_move_the_piano_keys_an_octave_and_the_plain_arrows_a_semitone() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let mut h = harness(false);
+    let keys_label = |h: &Harness<'_, SoundApp>| {
+        h.query_all_by_role(egui::accesskit::Role::Button)
+            .filter_map(|n| n.accesskit_node().label())
+            .find(|l| l.starts_with("Piano keys"))
+            .expect("the piano keys")
+    };
+    let key = |h: &mut Harness<'_, SoundApp>, key: Key, modifiers: Modifiers| {
+        h.event(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        h.run_steps(1);
+        h.event(Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
+        h.run_steps(2);
+    };
+    h.query_all_by_role(egui::accesskit::Role::Button)
+        .find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Piano keys")))
+        .unwrap()
+        .focus();
+    h.run_steps(2);
+    let name = |pitch| format!("Piano keys, {}:", soundcraft_midi::note_name(pitch));
+    assert!(keys_label(&h).starts_with(&name(60)), "the keys start on middle C: {}", keys_label(&h));
+    key(&mut h, Key::ArrowUp, Modifiers::SHIFT);
+    assert!(keys_label(&h).starts_with(&name(72)), "Shift+Up goes up an octave: {}", keys_label(&h));
+    key(&mut h, Key::ArrowDown, Modifiers::SHIFT);
+    key(&mut h, Key::ArrowDown, Modifiers::SHIFT);
+    assert!(keys_label(&h).starts_with(&name(48)), "Shift+Down goes down an octave: {}", keys_label(&h));
+    key(&mut h, Key::ArrowUp, Modifiers::NONE);
+    assert!(keys_label(&h).starts_with(&name(49)), "Up goes up a semitone: {}", keys_label(&h));
+}
+
+/// A click on a piano key is to hear it: the notes selected in the roll keep the keyboard, whether
+/// they were selected before the click or after it.
+#[test]
+fn clicking_a_piano_key_leaves_the_keyboard_to_the_roll_and_the_transport() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let clicked = || {
+        let mut h = harness(false);
+        let keys = h
+            .query_all_by_role(egui::accesskit::Role::Button)
+            .find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Piano keys")))
+            .expect("the piano keys")
+            .rect();
+        let at = keys.center();
+        h.event(Event::PointerMoved(at));
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.run_steps(2);
+        }
+        assert!(h.state().ui.status.contains("not heard"), "the click reached the keys: with no audio output they say so");
+        // Back over the roll, right of the keys.
+        h.event(Event::PointerMoved(egui::pos2(keys.right() + 300.0, at.y)));
+        h.run_steps(1);
+        h.state_mut().midi.selected = vec![0, 1];
+        h
+    };
+    let notes = |h: &Harness<'_, SoundApp>| {
+        let id = h.state().midi.clip.expect("the edited clip");
+        match &h.state().engine.session().find_clip(id).unwrap().1.content {
+            soundcraft_model::ClipContent::Midi { sequence } => sequence.notes.clone(),
+            _ => Vec::new(),
+        }
+    };
+    let mut h = clicked();
+    let before = notes(&h);
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(notes(&h).len(), before.len());
+    assert!(notes(&h) != before, "Up transposes the selected notes");
+    press(&mut h, Key::Delete);
+    assert_eq!(notes(&h).len(), before.len() - 2, "Delete removes them");
+    let mut h = clicked();
+    press(&mut h, Key::Space);
+    assert!(h.state().is_playing(), "Space starts playback");
+}
