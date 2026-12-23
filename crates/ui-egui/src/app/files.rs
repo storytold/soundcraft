@@ -209,15 +209,25 @@ impl SoundApp {
     /// [`Self::recover`], returning what `session.recovery.open` answers. `keep_partial`: the
     /// recovery folder stays when some of its audio is missing.
     fn try_recover(&mut self, left: &soundcraft_engine::autosave::Leftover, keep_partial: bool) -> Result<serde_json::Value, String> {
-        if self.engine.transport.recording {
-            self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
-            return Err(self.ui.status.clone());
-        }
-        // Held until it is recovered and autosaved again, so no other SoundCraft opens it meanwhile.
         let claim = soundcraft_engine::autosave::claim(left).map_err(|e| {
             self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
             self.ui.status.clone()
         })?;
+        self.recover_claimed(left, claim, keep_partial)
+    }
+
+    /// Recover `left`, which `claim` holds until it is recovered and autosaved again, so no other
+    /// SoundCraft opens it meanwhile.
+    pub(crate) fn recover_claimed(
+        &mut self,
+        left: &soundcraft_engine::autosave::Leftover,
+        claim: soundcraft_engine::autosave::Claim,
+        keep_partial: bool,
+    ) -> Result<serde_json::Value, String> {
+        if self.engine.transport.recording {
+            self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
+            return Err(self.ui.status.clone());
+        }
         let keep_current_take = self.preserve_unplaced_take()?;
         if !keep_current_take {
             self.close_autosave();

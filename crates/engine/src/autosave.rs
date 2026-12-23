@@ -325,6 +325,14 @@ pub struct Leftover {
     pub recording: bool,
 }
 
+impl Leftover {
+    /// Its session is no longer there: another SoundCraft recovered or discarded it since it was
+    /// found. When that can't be told, it counts as still there.
+    pub fn gone(&self) -> bool {
+        matches!(self.dir.join(SESSION).try_exists(), Ok(false))
+    }
+}
+
 /// Leftover autosaves under `root`, newest first: folders no open session holds, written after the
 /// session file they came from or holding a recording. Empty and outdated ones are deleted.
 pub fn leftovers(root: &Path) -> Vec<Leftover> {

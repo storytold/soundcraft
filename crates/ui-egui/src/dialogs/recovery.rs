@@ -4,9 +4,14 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold};
 use egui::{Align2, vec2};
 
-/// Offer the newest leftover autosave, one at a time.
+/// Offer the newest leftover autosave, one at a time. One that another SoundCraft recovered or
+/// discarded since the launch is no longer offered.
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    while app.leftovers.first().is_some_and(|l| l.gone()) {
+        app.leftovers.remove(0);
+    }
     let Some(left) = app.leftovers.first().cloned() else { return };
+    ctx.request_repaint_after(std::time::Duration::from_secs(1));
     let mut open = true;
     let mut recover = None;
     egui::Window::new(egui::RichText::new(crate::localization::text("Recover Unsaved Work")).font(bold(13.0)))
@@ -35,15 +40,27 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             });
         });
-    if !open || recover.is_some() {
-        app.leftovers.retain(|l| *l != left);
-    }
-    match recover {
-        Some(true) => app.recover(&left),
-        Some(false) if !soundcraft_engine::autosave::discard(&left) => {
-            app.ui.status = crate::localized_format!("Couldn't delete all of “{name}”.", name = left.name);
+    let Some(recover) = recover else {
+        if !open {
+            app.leftovers.retain(|l| *l != left);
         }
-        Some(false) | None => {}
+        return;
+    };
+    match soundcraft_engine::autosave::claim(&left) {
+        Ok(claim) => {
+            app.leftovers.retain(|l| *l != left);
+            if recover {
+                let _ = app.recover_claimed(&left, claim, false);
+            } else if !claim.discard() {
+                app.ui.status = crate::localized_format!("Couldn't delete all of “{name}”.", name = left.name);
+            }
+        }
+        // Another SoundCraft was faster: the next frame offers what is left.
+        Err(_) if left.gone() => {}
+        // It is still offered, as the other SoundCraft may crash before it has recovered it.
+        Err(_) => {
+            app.ui.say(crate::localized_format!("Another SoundCraft is using “{name}” right now.", name = left.name));
+        }
     }
 }
 
