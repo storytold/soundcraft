@@ -156,6 +156,11 @@ pub struct Recorder {
     pub fell_back: bool,
     pub sample_rate: u32,
     pub channels: usize,
+    /// The buffer it was opened with (`None`: the device default), the range its driver reports
+    /// and the size the stream reports it runs at ([`Recorder::buffer_note`]).
+    buffer: Option<u32>,
+    buffer_range: Option<(u32, u32)>,
+    buffer_running: Option<u32>,
     /// The take writer, and what each track's take holds so far.
     writer: Option<(std::thread::JoinHandle<Takes>, Vec<(TrackId, Arc<Mutex<LiveTake>>)>)>,
     /// The callback count last seen, and since when.
@@ -272,7 +277,8 @@ fn open_input(
     format: cpal::SampleFormat,
 ) -> Result<(cpal::Stream, Arc<Shared>, Arc<InputRing>, cpal::StreamConfig), String> {
     let mut config = cfg.config();
-    config.buffer_size = crate::devices::buffer_size(audio.buffer_size, cfg.buffer_size());
+    let want = crate::devices::runnable_buffer(device, audio.buffer_size, config.sample_rate);
+    config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
     let channels = usize::from(config.channels).max(1);
     let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
     let shared = Arc::new(Shared::new(ring));
@@ -309,7 +315,7 @@ impl Recorder {
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         use cpal::traits::StreamTrait;
         let (candidates, is_default) = crate::devices::candidates(audio, false);
-        let (i, device, (stream, shared, monitor, config)) = crate::stream::first_open(
+        let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
             candidates,
             |device| {
                 input_config(device, audio).inspect_err(|e| {
@@ -318,7 +324,7 @@ impl Recorder {
             },
             |device, (cfg, format)| {
                 let opened = open_input(device, audio, cfg, *format).and_then(|opened| opened.0.play().map(|()| opened).map_err(|e| e.to_string()));
-                opened.inspect_err(|e| {
+                opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()))).inspect_err(|e| {
                     log::warn!("cannot start audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })
             },
@@ -332,18 +338,29 @@ impl Recorder {
             log::warn!("{expected} did not open; recording from {name} instead");
         }
         let channels = usize::from(config.channels).max(1);
-        let seen = (0, Instant::now());
+        let buffer = match config.buffer_size {
+            cpal::BufferSize::Fixed(n) => Some(n),
+            cpal::BufferSize::Default => None,
+        };
         Ok(Recorder {
             monitor,
             shared,
+            buffer,
+            buffer_range,
+            buffer_running: crate::stream::running_buffer(&stream),
             _stream: Some(stream),
             device_name: name,
             fell_back,
             sample_rate: config.sample_rate,
             channels,
             writer: None,
-            seen,
+            seen: (0, Instant::now()),
         })
+    }
+
+    /// Why the input does not run at the chosen buffer (`want`), when it does not.
+    pub fn buffer_note(&self, want: Option<u32>) -> Option<crate::devices::BufferNote> {
+        crate::devices::buffer_note(want, self.buffer, self.buffer_range, self.buffer_running)
     }
 
     /// The input latency the audio backend reports: from when an input callback's first frame was
@@ -691,6 +708,9 @@ mod tests {
             fell_back: false,
             sample_rate: 48_000,
             channels: 1,
+            buffer: None,
+            buffer_range: None,
+            buffer_running: None,
             writer: None,
             seen: (0, Instant::now()),
         }
