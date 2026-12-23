@@ -28,13 +28,18 @@ fn session_of(format: ChannelFormat) -> (Session, BusId) {
     (s, mix)
 }
 
-/// A stereo one, whose clip goes through an insert that delays it.
-fn session() -> (Session, BusId) {
-    let (mut s, mix) = session_of(ChannelFormat::Stereo);
+/// An insert that only delays, by [`LATE`].
+fn delay() -> Option<Insert> {
     let mut delay = Insert::new("compressor");
     delay.params.insert("lookahead".into(), 5.0);
     delay.params.insert("ratio".into(), 1.0);
-    s.tracks[0].mixer.inserts[0] = Some(delay);
+    Some(delay)
+}
+
+/// A stereo one, whose clip goes through an insert that delays it.
+fn session() -> (Session, BusId) {
+    let (mut s, mix) = session_of(ChannelFormat::Stereo);
+    s.tracks[0].mixer.inserts[0] = delay();
     (s, mix)
 }
 
@@ -178,6 +183,27 @@ fn a_pass_that_ends_by_itself_holds_the_bus_up_to_the_end() {
     let take = pass.take();
     assert_eq!(take[0].len(), 4_000);
     assert_bus(&s, bus, &take, 1_000, "up to the end");
+}
+
+/// The pass plays on for the bus that a return with a delay plays into. The other bus isn't late.
+#[test]
+fn takes_of_busses_that_are_not_equally_late_both_end_where_the_pass_does() {
+    let (mut s, bus) = session_of(ChannelFormat::Stereo);
+    let late = s.add_bus("Late", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let mixer = &mut s.track_mut(aux).unwrap().mixer;
+    (mixer.input, mixer.output, mixer.inserts[0]) = (Route::Bus(bus), Route::Bus(late), delay());
+    let mut pass = Pass::new("not-late", &s, bus, ChannelFormat::Stereo);
+    let other = Pass::new("late", &s, late, ChannelFormat::Stereo);
+    pass.tx.send(Cmd::Busses([&pass, &other].map(|p| p.recorder.tap(None).unwrap()).into())).unwrap();
+    pass.tx.send(Cmd::Recording(true, 0)).unwrap();
+    pass.play(1_000, Some(5_000), None);
+    pass.callbacks(10);
+    for (pass, bus, what) in [(pass, bus, "the bus that isn't late"), (other, late, "the bus that is late")] {
+        let take = pass.take();
+        assert_eq!(take[0].len(), 4_000, "{what}");
+        assert_bus(&s, bus, &take, 1_000, what);
+    }
 }
 
 #[test]

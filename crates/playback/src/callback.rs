@@ -709,10 +709,15 @@ impl AudioState {
         taps.map_or(0, |taps| taps.iter().map(|tap| tap.behind(&self.mix)).max().unwrap_or(0))
     }
 
-    /// Give the takes of busses the `n` frames just rendered.
+    /// Give the takes of busses the `n` frames just rendered. A pass that ends by itself plays on for the bus that is
+    /// furthest behind: each take gets no more than what its own bus has up to the end.
     fn record_busses(&mut self, n: usize) {
         if let Some(taps) = self.taps.as_ref().filter(|_| self.playing && self.recording) {
-            taps.iter().for_each(|tap| tap.capture(&self.mix, self.pos, self.looped, n, &mut self.tapped));
+            for tap in taps.iter() {
+                let left = self.end.map(|end| end.saturating_add(tap.behind(&self.mix)).saturating_sub(self.pos));
+                let n = left.map_or(n, |left| usize::try_from(left).unwrap_or(0).min(n));
+                tap.capture(&self.mix, self.pos, self.looped, n, &mut self.tapped);
+            }
         }
     }
 

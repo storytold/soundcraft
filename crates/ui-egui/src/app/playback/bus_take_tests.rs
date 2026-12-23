@@ -93,6 +93,7 @@ fn a_bus_is_recorded_without_an_audio_input() {
     assert_eq!((clip.start, clip.length), (0, FRAMES));
     let take = &s.pool.get(clip.source().unwrap()).unwrap().buffer.channels;
     let bus = soundcraft_mix::render_bus(s, mix, Range::new(0, FRAMES), 512);
+    assert_eq!(take.len(), bus.len());
     for (take, bus) in take.iter().zip(&bus) {
         assert_eq!(take.iter().zip(bus).position(|(a, b)| (a - b).abs() > 1e-5), None, "the take differs from the bus there");
     }
