@@ -703,7 +703,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.name = s.unique_track_name(&tr.name);
         tr.folder = None;
         tr.mixer.vca = None;
-        tr.automation.iter_mut().for_each(|lane| crate::edit::times_at_rate(lane.points.iter_mut().map(|p| &mut p.at), from, sr));
+        tr.automation.iter_mut().for_each(|lane| crate::edit::curve_at_rate(&mut lane.points, |p| &mut p.at, from, sr));
         for pl in &mut tr.playlists {
             for c in &mut pl.clips {
                 c.id = s.new_clip_id();

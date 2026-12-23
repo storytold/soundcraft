@@ -98,9 +98,61 @@ fn the_pieces_of_a_clip_still_touch_at_another_sample_rate() {
         for (start, cut) in (0..100).flat_map(|start| (10..90).map(move |cut| (start, cut))) {
             let mut a = Clip::audio(ClipId(1), "a", file, 0, start, cut);
             let mut b = Clip::audio(ClipId(2), "b", file, cut, a.end(), 100 - cut);
-            [&mut a, &mut b].into_iter().for_each(|c| clip_at_rate(c, from, &s));
+            for c in [&mut a, &mut b] {
+                clip_at_rate(c, from, &s);
+            }
             assert_eq!(a.end(), b.start, "from {from} Hz to {} Hz, at {start} cut at {cut}", s.sample_rate.hz());
         }
+    }
+}
+
+/// They are heard as the uncut clip is: no sample is left out or played twice at the cut.
+#[test]
+fn the_pieces_of_a_clip_go_on_in_its_file_at_another_sample_rate() {
+    for (s, file, from) in converted_files(100) {
+        for (start, cut) in (0..100).flat_map(|start| (10..90).map(move |cut| (start, cut))) {
+            let mut a = Clip::audio(ClipId(1), "a", file, 3, start, cut);
+            let mut b = Clip::audio(ClipId(2), "b", file, 3 + cut, a.end(), 97 - cut);
+            for c in [&mut a, &mut b] {
+                clip_at_rate(c, from, &s);
+            }
+            assert_eq!(a.source_offset() + a.length, b.source_offset(), "from {from} Hz to {} Hz, at {start} cut at {cut}", s.sample_rate.hz());
+        }
+    }
+}
+
+/// Curves with a point on every sample, as one drawn at full zoom has, at another sample rate now: the two rates, and the
+/// time of each point that is left, now and before.
+fn dense_curves() -> impl Iterator<Item = (u32, u32, Vec<(Samples, Samples)>)> {
+    [(96_000, 48_000), (192_000, 44_100), (48_000, 44_100), (44_100, 96_000)].into_iter().map(|(from, to)| {
+        let mut curve = (0..1_000).map(|at| (at, at)).collect();
+        curve_at_rate(&mut curve, |(at, _)| at, from, to);
+        (from, to, curve)
+    })
+}
+
+#[test]
+fn no_point_of_a_curve_is_further_than_a_sample_from_its_place_at_another_sample_rate() {
+    for (from, to, curve) in dense_curves() {
+        for (at, before) in curve {
+            let place = at_rate(before, from, to);
+            assert!(at == place || at == place + 1, "from {from} Hz to {to} Hz: {before} is at {at} instead of {place}");
+        }
+    }
+}
+
+#[test]
+fn each_point_of_a_curve_has_a_sample_of_its_own_at_another_sample_rate() {
+    for (from, to, curve) in dense_curves() {
+        assert!(curve.is_sorted_by(|a, b| a.0 < b.0), "from {from} Hz to {to} Hz: {curve:?}");
+    }
+}
+
+/// Its value holds from there on.
+#[test]
+fn a_curve_ends_with_its_last_point_at_another_sample_rate() {
+    for (from, to, curve) in dense_curves() {
+        assert_eq!(curve.last().map(|(_, before)| *before), Some(999), "from {from} Hz to {to} Hz");
     }
 }
 
