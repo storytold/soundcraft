@@ -29,6 +29,9 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     if dst.kind == TrackKind::BasicFolder {
         return Err(bad(CMD, NO_AUDIO_PATH));
     }
+    if !soundcraft_mix::has_pan_and_sends(dst.kind) {
+        return Err(bad(CMD, super::NO_SENDS));
+    }
     // A move within its track changes no routing: a send that already loops (a feedback delay) or
     // whose bus is gone can still change slots.
     let reroutes = copy || t != to_t;
