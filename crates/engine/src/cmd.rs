@@ -26,7 +26,7 @@ pub(crate) mod impulse;
 mod instrument;
 mod midi;
 mod mix;
-mod more_util;
+pub(crate) mod more_util;
 mod options;
 mod param_key;
 mod plugin_params;
@@ -89,7 +89,7 @@ pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
-pub use track::{duplicate_group_name, group_show_only_available, group_show_only_changes};
+pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -314,6 +314,15 @@ pub fn param_id(cmd: &str, p: &Value, key: &str) -> Result<String> {
         .ok_or_else(|| bad(cmd, format!("`{key}` must be a string or a whole number 0..={}, got {v}", u32::MAX)))
 }
 
+/// The `comments` in params. A longer text than a session keeps when it is opened is refused, so none is lost then.
+fn comments_param<'a>(cmd: &str, p: &'a Value) -> Result<Option<&'a str>> {
+    let max = soundcraft_model::MAX_COMMENT_CHARS;
+    match str_param(p, "comments") {
+        Some(c) if c.chars().count() > max => Err(bad(cmd, format!("`comments` must be at most {max} characters"))),
+        comments => Ok(comments),
+    }
+}
+
 /// Resolve a track from `track` (id number or name) params.
 pub fn track_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<TrackId>> {
     let Some(v) = p.get(key) else { return Ok(None) };
@@ -461,6 +470,38 @@ mod tests {
             assert!(c.id.contains('.'), "ids are namespaced: {}", c.id);
         }
         assert!(command_specs().len() > 150, "only {} commands", command_specs().len());
+    }
+
+    #[test]
+    fn the_longest_comments_that_the_commands_take_are_whole_in_the_opened_session() {
+        let text = "é".repeat(soundcraft_model::MAX_COMMENT_CHARS);
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.comments", &serde_json::json!({"track": "Kick", "comments": text})).unwrap();
+        e.execute("markers.add", &serde_json::json!({"name": "Added", "at": 0, "comments": text})).unwrap();
+        e.execute("markers.add", &serde_json::json!({"name": "Edited", "at": 0})).unwrap();
+        e.execute("markers.edit", &serde_json::json!({"name": "Edited", "comments": text})).unwrap();
+        let opened = soundcraft_model::Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        assert_eq!(opened.track_by_name("Kick").unwrap().comments, text);
+        for name in ["Added", "Edited"] {
+            assert_eq!(opened.markers.iter().find(|m| m.name == name).unwrap().comments, text, "{name}");
+        }
+    }
+
+    #[test]
+    fn comments_that_an_opened_session_would_cut_are_refused() {
+        let text = "é".repeat(soundcraft_model::MAX_COMMENT_CHARS + 1);
+        let mut e = crate::demo::demo_engine();
+        e.execute("markers.add", &serde_json::json!({"name": "Verse", "at": 0})).unwrap();
+        let before = e.session_arc();
+        for (cmd, p) in [
+            ("track.comments", serde_json::json!({"track": "Kick", "comments": text})),
+            ("markers.add", serde_json::json!({"at": 0, "comments": text})),
+            ("markers.edit", serde_json::json!({"name": "Verse", "comments": text})),
+        ] {
+            let refused = e.execute(cmd, &p).unwrap_err().to_string();
+            assert!(refused.contains("`comments` must be at most 4096 characters"), "{cmd}: {refused}");
+        }
+        assert_eq!(e.session(), &*before);
     }
 
     #[test]
