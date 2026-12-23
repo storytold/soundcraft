@@ -151,6 +151,7 @@ fn every_subcommand_has_help_listing_its_arguments() {
         "--demo",
         "--sample",
         "--bounce <OUT>",
+        "--replace",
         "--start <T>",
         "--end <T>",
         "--save <S.scraft>",
