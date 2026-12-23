@@ -128,6 +128,14 @@ fn the_plugins_are_named_behind_a_warning_given_again_in_the_same_words() {
 }
 
 #[test]
+fn the_plugins_are_named_in_place_of_what_the_status_line_said_before() {
+    let mut h = app();
+    open(&mut h, "before", &[], "Audio input: it is gone.");
+    open(&mut h, "after", &[("Vox", Insert::new(NOT_INSTALLED))], "");
+    assert_said(&h, &format!("{NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."));
+}
+
+#[test]
 fn the_plugins_of_the_next_session_are_named_in_place_of_the_last_ones() {
     for said_with_the_last_ones in ["", "Audio input: it is gone."] {
         let mut h = app();
