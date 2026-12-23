@@ -28,6 +28,7 @@ pub mod fonts;
 pub mod framework;
 pub mod icons;
 pub mod import;
+pub mod input_quantize;
 pub mod localization;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
@@ -217,6 +218,7 @@ pub struct UiState {
     pub show_tempo_ops: bool,
     pub show_time_ops: bool,
     pub show_midi_ops: bool,
+    pub show_input_quantize: bool,
     pub show_rtp: bool,
     pub show_score: bool,
     pub show_search: bool,
@@ -324,6 +326,7 @@ impl Default for UiState {
             show_tempo_ops: false,
             show_time_ops: false,
             show_midi_ops: false,
+            show_input_quantize: false,
             show_rtp: false,
             show_score: false,
             show_search: false,

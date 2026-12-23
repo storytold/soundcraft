@@ -86,6 +86,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.tempo_ops", "Tempo Operations", "", None),
     ("window.time_ops", "Time Operations", "", None),
     ("window.midi_ops", "MIDI Operations", "", None),
+    ("window.input_quantize", "Input Quantize", "", None),
     ("window.rtp", "MIDI Real-Time Properties", "", None),
     ("window.import_aaf", "Import Session Data (AAF)", "", None),
     ("window.playback_engine", "Playback Engine", "", None),
@@ -650,6 +651,7 @@ const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Event > Tempo Operations > Tempo Operations Window", "window.tempo_ops"),
     ("Event > Time Operations > Time Operations Window", "window.time_ops"),
     ("Event > MIDI Operations > MIDI Operations Window", "window.midi_ops"),
+    ("Event > MIDI Operations > Input Quantize...", "window.input_quantize"),
     ("Event > MIDI Real-Time Properties", "window.rtp"),
     ("Event > Step Sequencer", "window.step_grid"),
 ];
@@ -931,6 +933,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.tempo_ops" => toggle(&mut app.ui.show_tempo_ops),
         "window.time_ops" => toggle(&mut app.ui.show_time_ops),
         "window.midi_ops" => toggle(&mut app.ui.show_midi_ops),
+        "window.input_quantize" => toggle(&mut app.ui.show_input_quantize),
         "window.rtp" => toggle(&mut app.ui.show_rtp),
         "window.playback_engine" => toggle(&mut app.ui.show_playback_engine),
         // The engine catalog already exposes this command. Handling it here keeps the menu,

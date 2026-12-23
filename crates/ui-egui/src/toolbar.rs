@@ -27,7 +27,14 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // Solid bar: it takes its own strip under the groups instead of floating over their bottom row.
     // ponytail: HEIGHT (4 + 64 + the 10 pt bar) is sized for it by hand; taller groups would clip it.
     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-    egui::ScrollArea::horizontal()
+    // How wide the rest of the toolbar was, to tell whether Input Quantize still fits beside it.
+    let others_id = ui.scope_id().with("without_input_quantize");
+    let others = ui.data(|d| d.get_temp::<f32>(others_id)).unwrap_or(f32::INFINITY);
+    let fits = crate::input_quantize::fits(ui, others, full.width());
+    // Without room it goes behind the transport: switched on, it would push Record off the window.
+    let behind = !fits && crate::input_quantize::in_use(app, ui);
+    let mut quantize_width = 0.0;
+    let shown = egui::ScrollArea::horizontal()
         .id_salt("edit_toolbar_scroll")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
@@ -39,11 +46,27 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
                 tools(app, ui);
                 counters(app, ui);
                 grid_nudge(app, ui);
+                let mut quantize = |app: &mut SoundApp, ui: &mut Ui| {
+                    let before = ui.cursor().min.x;
+                    crate::input_quantize::toolbar_group(app, ui);
+                    quantize_width = ui.cursor().min.x - before;
+                };
+                if fits {
+                    quantize(app, ui);
+                }
                 transport(app, ui);
+                if behind {
+                    quantize(app, ui);
+                }
                 tempo_meter(app, ui);
                 output_meter(app, ui);
             });
         });
+    let now = shown.content_size.x - quantize_width;
+    if (now - others).abs() > 0.5 || !others.is_finite() {
+        ui.data_mut(|d| d.insert_temp(others_id, now));
+        ui.ctx().request_repaint();
+    }
 }
 
 struct ModeCellState {
