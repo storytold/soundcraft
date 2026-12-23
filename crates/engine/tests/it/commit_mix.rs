@@ -126,3 +126,17 @@ fn a_committed_track_has_no_lanes_for_the_inserts_in_its_clip() {
     let new = e.session().tracks.iter().find(|t| t.name == "Vox.cm").unwrap();
     assert_eq!(new.automation.iter().map(|lane| &lane.param).collect::<Vec<_>>(), [&AutoParam::Volume]);
 }
+
+/// The old track is retired, and its solo would go to a silent copy that mutes the rest of the mix.
+#[test]
+fn a_track_that_was_committed_is_not_committed_again() {
+    let mut e = session(ChannelFormat::Mono);
+    run(&mut e, &[("mix.solo", json!({"track": "Vox", "value": true}))]);
+    let old = e.session().tracks.iter().find(|t| t.name == "Vox").unwrap().id;
+    run(&mut e, &[("track.commit", json!({"tracks": [old.0]})), ("mix.solo", json!({"track": "Vox.cm", "value": false}))]);
+    let tracks = e.session().tracks.len();
+    let out = e.execute("track.commit", &json!({"tracks": [old.0]})).unwrap();
+    assert_eq!(out["tracks"], json!([]));
+    assert_eq!(e.session().tracks.len(), tracks);
+    assert!(!soundcraft_mix::solo_mutes(e.session(), e.session().tracks.iter().find(|t| t.name == "Band").unwrap()));
+}

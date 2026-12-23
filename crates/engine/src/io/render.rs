@@ -100,7 +100,9 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId)
 pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
-    if !tr.kind.is_audio_path() || tr.kind == TrackKind::Master {
+    // A track that was committed already is retired: its sound is in the new track, and its mixer (solo and VCA
+    // included) would go to a silent copy that still soloes.
+    if !tr.kind.is_audio_path() || tr.kind == TrackKind::Master || tr.inactive {
         return Ok(None);
     }
     let end = tr.clips().iter().map(Clip::end).max().unwrap_or(0);
