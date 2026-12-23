@@ -44,8 +44,8 @@ pub use record::{
     take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
-pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, merge_to_stereo, refuse_longer, render_clip_gain, render_limit, sanitize_name};
+pub(crate) use render::{refuse_missing_audio, refuse_missing_clip, render_track_checked};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::{SourceReader, linked, open_session_linked};
@@ -1384,6 +1384,8 @@ impl From<StripNames> for soundcraft_model::AutoName {
 /// through [`write_file`]). Returns how many were written.
 pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> Result<usize> {
     let s = e.session();
+    // Before anything is written.
+    ids.iter().filter_map(|id| s.find_clip(*id)).try_for_each(|(_, c)| refuse_missing_clip(s, "file.export_clips", c))?;
     make_dir(dir)?;
     let mut names = ClipNames::default();
     for id in ids {

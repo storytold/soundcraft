@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::edit::SHUFFLE_LOCK;
-use soundcraft_model::{AutoParam, Clip, ClipId, EditMode, Session, Source, SourceId, TrackHeight, TrackId, ZoomToggle};
+use soundcraft_model::{AutoParam, Clip, ClipId, EditMode, Session, Source, SourceAudio, SourceId, TrackHeight, TrackId, ZoomToggle};
 
 fn source(id: u64, frames: u64) -> Source {
     Source {
@@ -42,6 +42,8 @@ fn long(mode: &str, spans: &[(i64, i64, i64)]) -> (Engine, TrackId, Vec<ClipId>)
     let t = new_track(&mut e);
     let s = e.session_mut();
     s.sources.push(source(8, 1_000_000));
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 1_000_000]] };
+    s.pool.insert(SourceId(8), std::sync::Arc::new(SourceAudio::new(audio)));
     let ids: Vec<ClipId> = spans.iter().map(|_| s.new_clip_id()).collect();
     s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips =
         spans.iter().zip(&ids).map(|(&(start, len, offset), id)| Clip::audio(*id, "c", SourceId(8), offset, start, len)).collect();

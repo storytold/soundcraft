@@ -20,6 +20,7 @@ mod merge_to_stereo;
 mod midi_offset;
 mod midi_settings_of_copies;
 mod min_secs_with_timecode_counter;
+mod missing_audio_renders;
 mod mix_required_params;
 mod new_track_rows;
 mod processing_keeps_crossfades;

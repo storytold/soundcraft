@@ -224,6 +224,7 @@ fn non_silent(
     stop: &AtomicBool,
 ) -> Result<Vec<(Samples, Samples)>> {
     let Some(tr) = s.track(t) else { return Ok(Vec::new()) };
+    super::refuse_missing_audio(s, "edit.strip_silence", t, r)?;
     let mut clips: Vec<Range> = tr.clips().iter().filter(|c| c.is_audio() && !c.muted).filter_map(|c| c.range().intersect(&r)).collect();
     clips.sort_by_key(|x| x.start);
     let mut spans: Vec<Range> = Vec::new();

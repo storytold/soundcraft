@@ -39,6 +39,8 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     let mut lanes: Vec<(usize, Vec<Clip>)> = Vec::new();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
+        // The group would come in without this clip.
+        crate::io::refuse_missing_clip(s, "file.export_clip_groups", c)?;
         let ti = s.tracks.iter().position(|x| x.id == t).unwrap_or(0);
         match lanes.iter_mut().find(|(i, _)| *i == ti) {
             Some((_, v)) => v.push(c.clone()),
