@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_OWNER,
     GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsIconic, IsWindow,
@@ -276,16 +276,25 @@ impl HostWindow {
     }
 
     /// Hides the window while SoundCraft asks something, or shows it again without activating it.
-    /// Windows keeps an owned window above its owner, so it would cover the question. Hiding the
-    /// active window activates the owner, which gives the question the keyboard.
+    /// Windows keeps an owned window above its owner, so it would cover the question. The app
+    /// window becomes the active one, which gives the question the keyboard. Hiding the window does
+    /// that by itself only while SoundCraft is in front.
     /// It comes back above its owner, and not while that is minimized.
     pub fn set_aside(&self, aside: bool) {
         let Some(h) = self.live() else { return };
         // SAFETY: a live window of this thread, here and below.
         if aside && unsafe { IsWindowVisible(h) } != 0 {
             self.aside.store(true, Ordering::Relaxed);
-            // SAFETY: as above.
-            unsafe { ShowWindow(h, SW_HIDE) };
+            // SAFETY: as above, and only walks the owners up to a null end. The last one is the app window.
+            unsafe {
+                if GetActiveWindow() == h {
+                    let owner = |h: &HWND| Some(GetWindow(*h, GW_OWNER)).filter(|o| !o.is_null());
+                    if let Some(app) = std::iter::successors(owner(&h), owner).last() {
+                        SetActiveWindow(app);
+                    }
+                }
+                ShowWindow(h, SW_HIDE);
+            }
         } else if !aside && self.aside.load(Ordering::Relaxed) && unsafe { IsIconic(GetWindow(h, GW_OWNER)) } == 0 {
             self.aside.store(false, Ordering::Relaxed);
             // SAFETY: as above.
