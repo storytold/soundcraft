@@ -1353,8 +1353,12 @@ mod tests {
         earlier.close_autosave();
         let left = soundcraft_engine::autosave::leftovers(&root);
         assert_eq!(left.len(), 1, "{left:?}");
-        let gone = soundcraft_engine::autosave::Leftover { dir: dir.path().join("Gone"), ..left[0].clone() };
-        for (what, leftover, own) in [("recovered", &left[0], "Recovered "), ("failed", &gone, "Couldn't recover ")] {
+        // Work that is there but can't be read.
+        let broken = soundcraft_engine::autosave::Leftover { dir: dir.path().join("Broken"), ..left[0].clone() };
+        std::fs::create_dir(&broken.dir).unwrap();
+        std::fs::write(broken.dir.join("lock"), "").unwrap();
+        std::fs::write(broken.dir.join("session.scraft"), "not a session").unwrap();
+        for (what, leftover, own) in [("recovered", &left[0], "Recovered "), ("failed", &broken, "Couldn't recover ")] {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.autosave_dir = None;
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
@@ -1364,6 +1368,17 @@ mod tests {
             app.recover(leftover);
             assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
         }
+        // Work that is gone changes nothing: the take still waits, so nothing is said about it.
+        let gone = soundcraft_engine::autosave::Leftover { dir: dir.path().join("Gone"), ..left[0].clone() };
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = None;
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
+        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+        app.recover(&gone);
+        assert!(app.ui.status.starts_with("Couldn't recover ") && !app.ui.status.contains("won't be placed"), "{}", app.ui.status);
+        assert!(app.take_plan.is_some(), "the take still waits");
     }
 
     /// With no autosave folder, Stop gives up the plan of a take it couldn't read as it ends (the
