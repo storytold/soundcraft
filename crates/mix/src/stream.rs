@@ -58,6 +58,10 @@ const WORKER_PERIOD: std::time::Duration = std::time::Duration::from_millis(4);
 /// How long [`cue_streams`] reads cued blocks on the calling thread before it leaves the rest to
 /// the worker: every stream's first cued block is read whatever it takes.
 const CUE_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
+/// A block of a file takes longer than this only on a disk that has to look for the file first.
+const SLOW_READ: std::time::Duration = std::time::Duration::from_millis(5);
+/// The longest playback waits for the disk ([`cue_streams_soon`]).
+pub const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Times the audio thread tries the two views of a stream's cache before it plays silence.
 const VIEW_TRIES: usize = 8;
 
@@ -532,6 +536,18 @@ impl StreamedAudio {
         Some(b)
     }
 
+    /// Reads block `idx` into the cache for playback. False when it could not be read, which
+    /// [`playback_error`](Self::playback_error) then tells.
+    fn read_ahead(&self, idx: u64, room: Room<'_>) -> bool {
+        let Some(block) = self.read_block(idx) else {
+            self.playback_error.store(true, Ordering::Relaxed);
+            self.note_failed(idx);
+            return false;
+        };
+        self.store(idx, block, room);
+        true
+    }
+
     /// Asks the worker to read ahead from `frame` for a clip of the mixer block being rendered
     /// ([`next_render_round`]). The first hint of a new block starts a new round, so every clip of
     /// one block keeps its own slot (up to [`HINTS`]) instead of overwriting the others. A clip
@@ -984,66 +1000,140 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
     }
 }
 
-/// Cues the stream of every audio clip that plays within a few seconds of each of `positions`
-/// ([`StreamedAudio::cue`]), the first position first: called before playback starts, with
-/// where it starts and where a loop starts again. Then reads the cued blocks on this thread,
-/// every stream's first block before any stream's next one, for up to [`CUE_READ_BUDGET`]; the
-/// worker reads the rest, the most urgent first.
-pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::Samples]) {
-    // The registry is let go of before any file is read: a registry writer waiting meanwhile
-    // would keep the audio thread from every stream.
-    let cued: Vec<(Arc<StreamedAudio>, u64)> = {
-        let Ok(streams) = STREAMS.read() else { return };
-        if streams.is_empty() {
-            return;
-        }
-        // A new round replaces the cues of the last one.
-        for (_, st) in streams.iter() {
-            st.cues.iter().for_each(|h| h.store(IDLE, Ordering::Relaxed));
-            st.next_cue.store(0, Ordering::Relaxed);
-        }
-        // (place, about to start, stream, frame) for every clip near each place.
-        let mut near: Vec<(usize, bool, Arc<StreamedAudio>, u64)> = Vec::new();
-        for (n, &pos) in positions.iter().enumerate() {
-            for t in &s.tracks {
-                for c in t.clips() {
-                    let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
-                    if pos >= c.end() || c.start > pos.saturating_add((AHEAD * STREAM_BLOCK as u64) as i64) {
-                        continue;
-                    }
-                    let Some(st) = s.pool.get(source).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) else { continue };
-                    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
-                    let rel = pos.saturating_sub(c.start).max(0) as f64 / stretch;
-                    near.push((n, c.start > pos, st, (offset as f64 + rel).max(0.0) as u64));
-                }
+/// The blocks playback waits for ([`cue_streams_soon`]).
+struct Waiting {
+    /// Counts the calls; `0` is never given out.
+    round: u64,
+    /// What to read, first what sounds first.
+    blocks: std::collections::VecDeque<Wanted>,
+    /// How many of them are being read now.
+    reading: usize,
+    /// How many were read, and how long that took in all.
+    reads: u32,
+    took: std::time::Duration,
+    /// Playback goes on then, and the worker reads the most urgent blocks first again.
+    until: Option<std::time::Instant>,
+}
+
+/// A block of [`Waiting`].
+struct Wanted {
+    stream: Arc<StreamedAudio>,
+    /// The block its clip starts in, and which one after it this is.
+    first: u64,
+    k: u64,
+    /// When it sounds, in seconds after playback starts. None for a clip that starts later and for
+    /// the loop start, which playback doesn't wait for.
+    sounds: Option<f64>,
+}
+
+static WAITING: Mutex<Waiting> =
+    Mutex::new(Waiting { round: 0, blocks: std::collections::VecDeque::new(), reading: 0, reads: 0, took: std::time::Duration::ZERO, until: None });
+/// The last round of [`WAITING`] that playback need not wait for any more.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+impl Waiting {
+    /// Whether playback can start: every block left is read before it sounds, even when the disk
+    /// takes twice as long as it did so far. On a fast disk that is as soon as the blocks that
+    /// sound at once are there.
+    fn ready(&self) -> bool {
+        let each = 2.0 * self.took.as_secs_f64() / f64::from(self.reads.max(1));
+        self.reading == 0 && self.blocks.iter().map_while(|b| b.sounds).zip(1_u32..).all(|(sounds, n)| f64::from(n) * each < sounds)
+    }
+}
+
+/// [`cue_streams`] without reading on this thread: the worker reads the blocks that sound first,
+/// before anything else, and [`streams_cued`] tells when playback can start. Returns the round
+/// to ask about, 0 when it can start now. A newer call replaces the round.
+pub fn cue_streams_soon(s: &soundcraft_model::Session, positions: &[soundcraft_time::Samples]) -> u64 {
+    let mut blocks = Vec::new();
+    for Cued { stream, block, sounds } in cue(s, positions) {
+        for k in 0..=1 {
+            let idx = block.saturating_add(k);
+            if stream.size_of_block(idx) > 0 && stream.cached(idx).is_none() {
+                let sounds = sounds.map(|at| at[k as usize]);
+                blocks.push(Wanted { stream: Arc::clone(&stream), first: block, k, sounds });
             }
         }
-        // A stream has only [`CUES`] slots. Each place takes one per stream before any place
-        // takes a second, and a clip playing there comes before one about to start, so two clips
-        // of one source at the destination leave the loop start its slot.
-        near.sort_by_key(|c| (c.0, c.1));
-        let mut ranked: Vec<(bool, usize, bool, Arc<StreamedAudio>, u64)> = Vec::with_capacity(near.len());
-        for (n, upcoming, st, frame) in near {
-            let again = ranked.iter().any(|r| r.1 == n && Arc::ptr_eq(&r.3, &st));
-            ranked.push((again, n, upcoming, st, frame));
-        }
-        ranked.sort_by_key(|r| (r.0, r.1, r.2));
-        ranked.into_iter().filter(|r| r.3.cue(r.4)).map(|r| (r.3, r.4 / STREAM_BLOCK as u64)).collect()
-    };
-    // Room for all that must be read is made at once: looking for it takes longer the more files
-    // there are.
-    if let Some((st, _)) = cued.first() {
-        let missing = |(st, at): &(Arc<StreamedAudio>, u64)| -> u64 {
-            (*at..=at.saturating_add(1)).filter(|&b| st.cached(b).is_none()).map(|b| st.size_of_block(b)).sum()
+    }
+    blocks.sort_by(|a, b| a.sounds.unwrap_or(f64::INFINITY).total_cmp(&b.sounds.unwrap_or(f64::INFINITY)));
+    let wait = blocks.iter().any(|b| b.sounds.is_some());
+    let mut waiting = lock(&WAITING);
+    waiting.blocks = blocks.into();
+    (waiting.reading, waiting.reads, waiting.took) = (0, 0, std::time::Duration::ZERO);
+    waiting.until = std::time::Instant::now().checked_add(LONGEST_WAIT);
+    waiting.round += 1;
+    if wait { waiting.round } else { 0 }
+}
+
+/// Playback need not wait for `round` ([`cue_streams_soon`]) any more: its blocks have been read, will be
+/// in time, or could not be. Never waits.
+pub fn streams_cued(round: u64) -> bool {
+    WAITED.load(Ordering::Acquire) >= round
+}
+
+/// Reads what playback waits for. On a disk that takes long to get to a file each stream gets up to
+/// [`RUN`] blocks at once: the disk needs the time that gives it to read ahead of all of them.
+fn read_waiting() {
+    loop {
+        let (round, Wanted { stream: st, first, k, sounds }) = {
+            let mut waiting = lock(&WAITING);
+            if waiting.until.is_some_and(|until| std::time::Instant::now() >= until) {
+                waiting.blocks.clear();
+                WAITED.store(waiting.round, Ordering::Release);
+            }
+            let Some(next) = waiting.blocks.pop_front() else { return };
+            waiting.reading += 1;
+            (waiting.round, next)
         };
-        let bytes = cued.iter().map(missing).sum::<u64>();
-        if st.budget.used.load(Ordering::Relaxed).saturating_add(bytes) > st.budget.limit.load(Ordering::Relaxed) {
-            st.budget.evict_for(bytes, 0);
+        let start = std::time::Instant::now();
+        let mut read = false;
+        for k in k..RUN {
+            let idx = first.saturating_add(k);
+            if st.size_of_block(idx) == 0 || read && (sounds.is_none() || start.elapsed() < SLOW_READ) {
+                break;
+            }
+            if st.cached(idx).is_some() {
+                continue;
+            }
+            let room = if k > 1 { st.budget.take(st.size_of_block(idx), 2 * k + 1) } else { Some(st.budget.take_anyway(st.size_of_block(idx))) };
+            let Some(room) = room else { break };
+            read = true;
+            if !st.read_ahead(idx, room) {
+                break;
+            }
+        }
+        let mut waiting = lock(&WAITING);
+        if waiting.round == round {
+            waiting.reading = waiting.reading.saturating_sub(1);
+            if read {
+                waiting.reads += 1;
+                waiting.took += start.elapsed();
+            }
+            if waiting.ready() {
+                WAITED.store(round, Ordering::Release);
+            }
         }
     }
+}
+
+/// A block [`cue`] asks for.
+struct Cued {
+    stream: Arc<StreamedAudio>,
+    block: u64,
+    /// When it and the next block sound, in seconds after playback starts. None unless it is within a
+    /// block after the first position.
+    sounds: Option<[f64; 2]>,
+}
+
+/// Cues the streams ([`cue`]), then reads the cued blocks on this thread, every stream's first
+/// block before any stream's next one, for up to [`CUE_READ_BUDGET`]; the worker reads the rest,
+/// the most urgent first.
+pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::Samples]) {
+    let cued = cue(s, positions);
+    lock(&WAITING).blocks.clear();
     let start = std::time::Instant::now();
     for k in 0..=CUED {
-        for (st, at) in &cued {
+        for Cued { stream: st, block: at, .. } in &cued {
             if k > 0 && start.elapsed() >= CUE_READ_BUDGET {
                 return;
             }
@@ -1057,8 +1147,77 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
     }
 }
 
+/// Cues the stream of every audio clip that plays within a few seconds of each of `positions`
+/// ([`StreamedAudio::cue`]), the first position first: called before playback starts, with
+/// where it starts and where a loop starts again. Makes room for what has to be read, and
+/// returns it.
+fn cue(s: &soundcraft_model::Session, positions: &[soundcraft_time::Samples]) -> Vec<Cued> {
+    // The registry is let go of before any file is read: a registry writer waiting meanwhile
+    // would keep the audio thread from every stream.
+    let cued: Vec<Cued> = {
+        let Ok(streams) = STREAMS.read() else { return Vec::new() };
+        if streams.is_empty() {
+            return Vec::new();
+        }
+        // A new round replaces the cues of the last one.
+        for (_, st) in streams.iter() {
+            st.cues.iter().for_each(|h| h.store(IDLE, Ordering::Relaxed));
+            st.next_cue.store(0, Ordering::Relaxed);
+        }
+        // (place, frames until it starts, stream, frame, stretch) for every clip near each place.
+        let mut near: Vec<(usize, i64, Arc<StreamedAudio>, u64, f64)> = Vec::new();
+        for (n, &pos) in positions.iter().enumerate() {
+            for t in &s.tracks {
+                for c in t.clips() {
+                    let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
+                    if pos >= c.end() || c.start > pos.saturating_add((AHEAD * STREAM_BLOCK as u64) as i64) {
+                        continue;
+                    }
+                    let Some(st) = s.pool.get(source).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) else { continue };
+                    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+                    let rel = pos.saturating_sub(c.start).max(0) as f64 / stretch;
+                    near.push((n, c.start.saturating_sub(pos).max(0), st, (offset as f64 + rel).max(0.0) as u64, stretch));
+                }
+            }
+        }
+        // A stream has only [`CUES`] slots. Each place takes one per stream before any place
+        // takes a second, and a clip playing there comes before one that starts later, so two clips
+        // of one source at the destination leave the loop start its slot.
+        near.sort_by_key(|c| (c.0, c.1));
+        let mut ranked: Vec<(bool, usize, i64, Arc<StreamedAudio>, u64, f64)> = Vec::with_capacity(near.len());
+        for (n, wait, st, frame, stretch) in near {
+            let again = ranked.iter().any(|r| r.1 == n && Arc::ptr_eq(&r.3, &st));
+            ranked.push((again, n, wait, st, frame, stretch));
+        }
+        ranked.sort_by_key(|r| (r.0, r.1, r.2));
+        ranked
+            .into_iter()
+            .filter(|r| r.3.cue(r.4))
+            .map(|(_, n, wait, stream, frame, stretch)| {
+                let left = (STREAM_BLOCK as u64 - frame % STREAM_BLOCK as u64) as f64 * stretch;
+                let secs = |frames: f64| frames / s.sample_rate.as_f64();
+                let sounds = (n == 0 && wait <= STREAM_BLOCK as i64).then(|| [secs(wait as f64), secs(wait as f64 + left)]);
+                Cued { stream, block: frame / STREAM_BLOCK as u64, sounds }
+            })
+            .collect()
+    };
+    // Room for all that must be read is made at once: looking for it takes longer the more files
+    // there are.
+    if let Some(Cued { stream: st, .. }) = cued.first() {
+        let missing = |Cued { stream: st, block: at, .. }: &Cued| -> u64 {
+            (*at..=at.saturating_add(1)).filter(|&b| st.cached(b).is_none()).map(|b| st.size_of_block(b)).sum()
+        };
+        let bytes = cued.iter().map(missing).sum::<u64>();
+        if st.budget.used.load(Ordering::Relaxed).saturating_add(bytes) > st.budget.limit.load(Ordering::Relaxed) {
+            st.budget.evict_for(bytes, 0);
+        }
+    }
+    cued
+}
+
 fn worker_step() {
     reap(&STREAMS);
+    read_waiting();
     // One pass serves one budget: a block that finds no room in it says nothing about another's.
     let budget = this_budget();
     let live: Vec<Arc<StreamedAudio>> = STREAMS
@@ -1080,6 +1239,7 @@ fn worker_step() {
     for _ in 0..STREAM_CACHE_BLOCKS {
         let mut read_any = false;
         for (st, tried) in live.iter().zip(tried.iter_mut()) {
+            read_waiting();
             #[cfg(test)]
             let Ok(_gate) = st.gate.try_lock() else { continue };
             let Some((mut rank, first)) = st.next_missing(tried, below) else { continue };
@@ -1096,11 +1256,7 @@ fn worker_step() {
                     below = rank;
                     break;
                 };
-                if let Some(b) = st.read_block(idx) {
-                    st.store(idx, b, room);
-                } else {
-                    st.playback_error.store(true, Ordering::Relaxed);
-                    st.note_failed(idx);
+                if !st.read_ahead(idx, room) {
                     break;
                 }
             }
@@ -2045,6 +2201,106 @@ mod tests {
         assert!(essential.len() > STREAM_CACHE_BLOCKS, "{}", essential.len());
         essential.iter().for_each(|&idx| assert!(st.load(idx).is_some()));
         assert!(essential.iter().all(|&idx| st.cached(idx).is_some()));
+    }
+
+    /// Going to another file is what takes long on a hard disk.
+    #[test]
+    fn missing_blocks_of_a_file_are_read_in_a_row() {
+        let _own = own_budget(STREAM_CACHE_DEFAULT);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let streams: Vec<_> = (0..4)
+            .map(|n| {
+                let order = Arc::clone(&order);
+                let samples = move |_, len| {
+                    lock(&order).push(n);
+                    Ok(vec![0.5; len])
+                };
+                open_streamed_mono(Path::new("take.mxf"), 48_000, 40 * STREAM_BLOCK as u64, samples).unwrap()
+            })
+            .collect();
+        lock(&order).clear();
+        streams.iter().for_each(|a| streamed(a).unwrap().hint(10 * STREAM_BLOCK as u64, true));
+        worker_step();
+        let order = lock(&order);
+        assert!(streams.iter().all(|a| streamed(a).unwrap().cached(10).is_some()));
+        let moves = order.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(moves * 2 < order.len(), "{moves} moves for {} blocks", order.len());
+    }
+
+    /// A clip that starts a moment after Play is read before the other files' read-ahead.
+    #[test]
+    fn a_clip_that_starts_a_moment_later_is_read_too() {
+        let _cues = cue_round();
+        let _own = own_budget(STREAM_CACHE_DEFAULT);
+        let streams = mono_streams(2, 40);
+        let (mut s, t) = session(Arc::clone(&streams[0].0));
+        let id = SourceId(2_000);
+        s.pool.insert(id, Arc::clone(&streams[1].0));
+        let clip = Clip::audio(s.new_clip_id(), "take", id, 0, block_offset(2), block_offset(20));
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+        assert!(cue_streams_soon(&s, &[0]) > 0);
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while streams.iter().any(|(_, st)| st.cached(0).is_none()) {
+            assert!(std::time::Instant::now() < give_up);
+            read_waiting();
+        }
+    }
+
+    /// The window's thread asks for the blocks and goes on: a disk that takes long, or is gone,
+    /// holds up only the worker.
+    #[test]
+    fn playback_can_wait_for_the_disk_without_the_caller() {
+        let _cues = cue_round();
+        let _own = own_budget(STREAM_CACHE_DEFAULT);
+        for gone in [false, true] {
+            let disk = Arc::new(Mutex::new(()));
+            let opened = Arc::new(AtomicBool::new(false));
+            let (busy, after) = (Arc::clone(&disk), Arc::clone(&opened));
+            let samples = move |_, len| {
+                let _turn = lock(&busy);
+                if gone && after.load(Ordering::Relaxed) { Err("gone".to_string()) } else { Ok(vec![0.5; len]) }
+            };
+            let audio = open_streamed_mono(Path::new("take.mxf"), 48_000, 40 * STREAM_BLOCK as u64, samples).unwrap();
+            opened.store(true, Ordering::Relaxed);
+            let (s, _) = session(Arc::clone(&audio));
+            let st = streamed(&audio).unwrap();
+            let slow = lock(&disk);
+            let round = cue_streams_soon(&s, &[0]);
+            assert!(round > 0 && !streams_cued(round));
+            drop(slow);
+            // The worker of the process may be the one that reads them.
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !streams_cued(round) {
+                assert!(std::time::Instant::now() < give_up);
+                read_waiting();
+            }
+            assert_eq!(st.cached(0).is_some(), !gone);
+            // The rest is read too, whether or not playback started before it.
+            while !lock(&WAITING).blocks.is_empty() || lock(&WAITING).reading > 0 {
+                assert!(std::time::Instant::now() < give_up);
+                read_waiting();
+            }
+            assert_eq!(st.playback_error(), gone);
+            if !gone {
+                assert_eq!(cue_streams_soon(&s, &[0]), 0, "nothing to read");
+            }
+        }
+    }
+
+    /// Play is heard at once from a fast disk; a slow one gets the time it needs.
+    #[test]
+    fn playback_starts_when_the_rest_is_read_in_time() {
+        let _own = own_budget(STREAM_CACHE_DEFAULT);
+        let streams = mono_streams(1, 40);
+        let ready = |sounds: &[f64], millis: u64| {
+            let block = |&at: &f64| Wanted { stream: Arc::clone(&streams[0].1), first: 0, k: 1, sounds: Some(at) };
+            let took = std::time::Duration::from_millis(millis);
+            Waiting { round: 1, blocks: sounds.iter().map(block).collect(), reading: 0, reads: 1, took, until: None }.ready()
+        };
+        assert!(ready(&[0.3; 100], 1), "a fast disk reads them before they sound");
+        assert!(!ready(&[0.3; 100], 12), "a slow disk doesn't");
+        assert!(ready(&[0.3; 5], 12), "it does when few are left");
+        assert!(!ready(&[0.0, 0.3], 1), "one that sounds at once has to be there");
     }
 
     /// A loop that starts just before a block's end needs the next block at once, so other files'

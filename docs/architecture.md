@@ -67,6 +67,10 @@ Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for t
 unless `setup.disk_cache` or *Setup › Playback Engine* says otherwise. When it is full, blocks
 nothing plays go first, then the read-ahead furthest from playing. The block a clip plays and the
 next one are always read, even over the limit. The waveform overviews are not counted.
+One thread reads ahead, up to four blocks of a file in a row, because a hard disk takes longer to
+get to a file than to read a block. At Play and at a jump playback stands still until the blocks
+that sound first are read, five seconds at most, and the window goes on meanwhile. A recording
+doesn't wait: its blocks are read before the transport starts.
 
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and
