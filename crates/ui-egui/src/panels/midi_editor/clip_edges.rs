@@ -75,7 +75,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         if resp.dragged_by(PointerButton::Primary)
             && let Some(delta) = resp.total_drag_delta()
         {
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if crate::framework::escape_pressed(ui.ctx()) {
                 app.midi.edge_drag = None;
                 ui.ctx().stop_dragging();
             } else {
@@ -91,7 +91,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         if resp.drag_stopped_by(PointerButton::Primary)
             && let Some((end, to)) = app.midi.edge_drag.take()
             && end == start
-            && !ui.input(|i| i.key_pressed(egui::Key::Escape))
+            && !crate::framework::escape_pressed(ui.ctx())
         {
             trim(app, cid, end, to);
         }
