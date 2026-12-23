@@ -34,6 +34,9 @@ pub(crate) struct FinishingPass {
     rx: std::sync::mpsc::Receiver<soundcraft_engine::io::PublishedTakes>,
     /// The file scope Stop ran in.
     roots: Option<Roots>,
+    /// Why the recording ended, when that wasn't the user's Stop: the status says it again once the
+    /// take is placed.
+    why: Option<String>,
 }
 
 type Roots = std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>;
@@ -462,7 +465,7 @@ impl SoundApp {
             let takes = ended.takes.clone();
             if let Some((rx, roots)) = finish_in_background(move || soundcraft_engine::io::publish_takes(&takes)) {
                 self.take_plan = Some(ended.plan.clone());
-                self.finishing = Some(FinishingPass { ended, rx, roots });
+                self.finishing = Some(FinishingPass { ended, rx, roots, why: None });
                 self.ui.status = crate::localization::text("Finishing the recording…").into();
                 return;
             }
@@ -509,14 +512,26 @@ impl SoundApp {
             Some(roots) => file_access::confine(Some(roots), || self.place_pass(finishing.ended, published)),
             None => file_access::unconfined(|| self.place_pass(finishing.ended, published)),
         }
+        if let Some(why) = finishing.why {
+            self.ui.status = format!("{why} {}", self.ui.status);
+        }
+    }
+
+    /// The status says why a recording just ended. A long take is placed only later, with a status
+    /// of its own: keep the reason for that one.
+    pub(super) fn say_again_once_placed(&mut self) {
+        if let Some(finishing) = &mut self.finishing {
+            finishing.why = Some(self.ui.status.clone());
+        }
     }
 
     /// [`Self::finish_waiting_pass`] when command `id` needs the session with the take in it: it
-    /// edits it, which Undo takes back before the recording, or reads, writes or replaces it.
+    /// edits it, which Undo takes back before the recording, or copies, reads, writes or replaces it.
     pub(crate) fn finish_waiting_pass_for(&mut self, id: &str) {
         if self.finishing.is_some()
             && (id.starts_with("session.")
                 || id.starts_with("file.")
+                || id.starts_with("edit.copy")
                 || matches!(id, "edit.undo" | "edit.redo" | "app.quit")
                 || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable))
         {
@@ -1430,7 +1445,9 @@ mod tests {
     #[test]
     fn a_long_media_folder_take_is_finished_in_the_background() {
         use soundcraft_engine::io::{Recording, Take};
-        for needed in [None, Some("session.save"), Some("edit.undo"), Some("app.quit"), Some("track.playlist_new")] {
+        for needed in
+            [None, Some("trouble"), Some("edit.copy"), Some("session.save"), Some("edit.undo"), Some("app.quit"), Some("track.playlist_new")]
+        {
             let dir = std::env::temp_dir().join(format!("soundcraft-stop-long-take-{needed:?}-{}", std::process::id()).replace(['"', '(', ')'], ""));
             let _ = std::fs::remove_dir_all(&dir);
             let (media, song) = (dir.join("Stage"), dir.join("Song.scraft"));
@@ -1451,7 +1468,11 @@ mod tests {
             app.take_plan = Some(plan.clone());
             app.start_play(120, None, None);
             app.engine.transport.recording = true;
-            app.stop_play();
+            if needed == Some("trouble") {
+                app.input_failed(soundcraft_playback::record::Trouble::Device("“Mic In” is unavailable".into()));
+            } else {
+                app.stop_play();
+            }
             let clips = |app: &SoundApp| app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
             assert!(app.finishing.is_some() && clips(&app).is_empty(), "Stop doesn't wait for the take");
             assert_eq!(app.take_plan, Some(plan), "a crash now still recovers it");
@@ -1465,8 +1486,12 @@ mod tests {
                     assert!(app.finishing.is_none() && clips(&app).is_empty());
                     app.run("edit.undo", json!({})).unwrap();
                 }
-                Some(id) => drop(app.run(id, json!({})).unwrap()),
-                None => {
+                Some("edit.copy") => {
+                    app.run("edit.copy", json!({"tracks": [track], "start": 120, "end": 1_120})).unwrap();
+                    assert!(app.engine.clipboard.tracks.iter().flatten().next().is_some(), "Copy finds the take");
+                }
+                Some(id) if id != "trouble" => drop(app.run(id, json!({})).unwrap()),
+                _ => {
                     for _ in 0..6_000 {
                         app.handle_transport(1.0 / 60.0);
                         if app.finishing.is_none() {
@@ -1474,7 +1499,9 @@ mod tests {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
-                    assert_eq!(app.ui.announcement, "Recorded 1 clip(s)", "screen readers hear that the take is there");
+                    let said = &app.ui.announcement;
+                    assert!(said.ends_with("Recorded 1 clip(s)"), "screen readers hear that the take is there: {said}");
+                    assert_eq!(said.contains("“Mic In” is unavailable"), needed.is_some(), "and why the recording ended: {said}");
                 }
             }
             assert!(app.finishing.is_none() && app.take_plan.is_none());
