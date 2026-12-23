@@ -16,7 +16,7 @@
 //! `playback_2`, … or `playback_FL`, `playback_FR`). JACK promises no order and gives ports no
 //! channel number, and their names follow no rule, so there is nothing firmer to sort them by.
 
-use super::{Direction, JACK_PORTS, Listed};
+use super::{Direction, JACK_PORTS, Listed, tidy_group};
 use jack::{Client, ClientOptions, PortFlags};
 
 /// A connection: the port audio comes out of, then the port it goes into.
@@ -84,18 +84,6 @@ pub(crate) fn server_config(ports: usize, rate: u32, buffer: u32) -> cpal::Suppo
     cpal::SupportedStreamConfigRange::new(channels, rate, rate, size, cpal::SampleFormat::F32)
 }
 
-/// PipeWire names a group after the device and its profile, often saying the device twice.
-fn tidy_group(group: &str) -> String {
-    let words: Vec<&str> = group.split_whitespace().collect();
-    let mut out: Vec<&str> = Vec::new();
-    for w in words {
-        if !out.contains(&w) {
-            out.push(w);
-        }
-    }
-    if out.is_empty() { group.to_string() } else { out.join(" ") }
-}
-
 /// How many ports the group `id` names has now; `None` when it has none (the interface is
 /// unplugged) or `id` names no group.
 pub(super) fn port_count(direction: Direction, id: &str) -> Option<usize> {
@@ -105,16 +93,16 @@ pub(super) fn port_count(direction: Direction, id: &str) -> Option<usize> {
     grouped(&ports).into_iter().find(|(g, _)| *g == group).map(|(_, n)| n)
 }
 
-/// Whether the ports cpal connects a new stream of `direction` to are there: without them the
-/// stream opens and stays unconnected. The question is the one cpal asks: PipeWire's JACK
+/// How many ports cpal finds to connect a new stream of `direction` to: with none the stream
+/// opens and stays unconnected. The question is the one cpal asks: PipeWire's JACK
 /// library answers it with the ports of the desktop's default device, though a list of all ports
 /// has none of that name.
-pub(super) fn default_route(direction: Direction) -> bool {
+pub(super) fn default_ports(direction: Direction) -> usize {
     let pattern = match direction {
         Direction::Input => "system:capture_.*",
         Direction::Output => "system:playback_.*",
     };
-    client().is_ok_and(|client| !client.ports(Some(pattern), None, PortFlags::empty()).is_empty())
+    client().map_or(0, |client| client.ports(Some(pattern), None, PortFlags::empty()).len())
 }
 
 /// The channel a stream port carries: cpal names them `in_0`, `in_1`, … / `out_0`, `out_1`, ….
@@ -273,17 +261,32 @@ fn put_back(bay: &mut impl Patchbay, removed: Vec<&Wire>) -> Vec<Wire> {
     removed.into_iter().filter(|r| bay.connect(&r.0, &r.1).is_err()).cloned().collect()
 }
 
+/// The ports of this process's stream of `direction` among `ports`. cpal names its clients after
+/// the process (`cpal_client_<pid>_in` / `_out`), and the server renames a second one of the same
+/// name (`…_out-01`). With two there is no telling which was opened last: wiring the one that has
+/// the plain name could move a stream that plays already, so that is an error.
+fn own_ports(direction: Direction, process: u32, ports: &[String]) -> Result<Vec<String>, String> {
+    let client = match direction {
+        Direction::Input => format!("cpal_client_{process}_in"),
+        Direction::Output => format!("cpal_client_{process}_out"),
+    };
+    let (ours, renamed) = (format!("{client}:"), format!("{client}-"));
+    if ports.iter().any(|port| port.starts_with(&renamed)) {
+        return Err("another JACK stream of this program is open, and the two cannot be told apart".into());
+    }
+    Ok(ports.iter().filter(|port| port.starts_with(&ours)).cloned().collect())
+}
+
 /// Wire this process's stream of `direction` to the port group `id` names, replacing whatever it
 /// was connected to. The error says whether the stream got its previous connections back.
 pub(super) fn patch(direction: Direction, id: &str) -> Result<(), String> {
     let Some(group) = id.strip_prefix(JACK_PORTS) else { return Ok(()) };
     let mut client = client()?;
-    // cpal names its clients after the process (`cpal_client_<pid>_in` / `_out`).
-    let (ours, flags) = match direction {
-        Direction::Input => (format!("cpal_client_{}_in:", std::process::id()), PortFlags::IS_INPUT),
-        Direction::Output => (format!("cpal_client_{}_out:", std::process::id()), PortFlags::IS_OUTPUT),
+    let flags = match direction {
+        Direction::Input => PortFlags::IS_INPUT,
+        Direction::Output => PortFlags::IS_OUTPUT,
     };
-    let mine: Vec<String> = client.ports(None, Some("audio"), flags).into_iter().filter(|p| p.starts_with(&ours)).collect();
+    let mine = own_ports(direction, std::process::id(), &client.ports(None, Some("audio"), flags))?;
     let wanted = plan(direction, &mine, &hardware_ports(&client, direction), group)?;
     let partners = match direction {
         Direction::Input => client.ports(None, Some("audio"), PortFlags::IS_OUTPUT),
@@ -381,6 +384,20 @@ mod tests {
             plan(Direction::Input, &names(&["me:in_1", "me:in_0"]), &hardware, "usb").unwrap(),
             wires(&[("usb:capture_FL", "me:in_0"), ("usb:capture_FR", "me:in_1")])
         );
+    }
+
+    /// A second player in the process: its client is renamed, and the plain name is the first
+    /// one's. Wiring by that name moved the first player's sound.
+    #[test]
+    fn a_stream_is_not_wired_while_another_of_the_process_is_open() {
+        let one = names(&["cpal_client_12_out:out_0", "cpal_client_12_out:out_1", "cpal_client_123_out-01:out_0", "browser:out_0"]);
+        assert_eq!(own_ports(Direction::Output, 12, &one).unwrap(), names(&["cpal_client_12_out:out_0", "cpal_client_12_out:out_1"]));
+        for renamed in ["cpal_client_12_out-01:out_0", "cpal_client_12_out-237:out_0"] {
+            let two: Vec<String> = one.iter().cloned().chain([renamed.to_string()]).collect();
+            assert!(own_ports(Direction::Output, 12, &two).is_err(), "{renamed}");
+            // Playback and recording are different clients.
+            assert!(own_ports(Direction::Input, 12, &two).unwrap().is_empty());
+        }
     }
 
     /// A JACK graph: what is connected, and ports that refuse connections (they went away).

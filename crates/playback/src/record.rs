@@ -266,6 +266,11 @@ impl Recorder {
         use cpal::traits::{DeviceTrait, StreamTrait};
         let host = crate::devices::host(audio, false);
         let host_name = host.id().name().to_string();
+        if crate::host::unreachable_interface(&host.id().to_string(), audio.input.as_deref()) {
+            return Err(format!(
+                "the chosen input is a JACK interface and the audio system in use is {host_name}. Choose an input in Setup › Playback Engine"
+            ));
+        }
         let device = crate::devices::device(&host, audio.input.as_deref(), false).ok_or("no audio input device")?;
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
         // At the chosen rate when the device offers it, so input and output run together: the
@@ -280,6 +285,9 @@ impl Recorder {
             }
             None => None,
         };
+        let wired = grouped.as_ref().and(audio.input.as_deref());
+        let default_ports = if wired.is_none() { crate::host::default_ports(crate::host::Direction::Input, &host) } else { None };
+        let name = crate::host::stream_name(name, wired, default_ports);
         let at_rate = grouped.or_else(|| configured_rate_config(&configs, audio.sample_rate, &host.id().to_string()));
         let cfg = match at_rate {
             Some(c) => c,

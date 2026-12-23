@@ -197,7 +197,11 @@ pub(crate) fn open_device(want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Re
     // the session plays), so a one-port interface gets a mono stream the mix folds into.
     let ports = crate::host::group_ports(crate::host::Direction::Output, &host, cfg.output.as_deref());
     let wired = wire_target(cfg.output.as_deref(), ports).map(str::to_string);
-    let grouped = ports.and_then(|ports| {
+    // On JACK's default output, one port gets a mono stream too: a stereo one would lose its
+    // right side.
+    let default_ports = if wired.is_none() { crate::host::default_ports(crate::host::Direction::Output, &host) } else { None };
+    let name = crate::host::stream_name(name, wired.as_deref(), default_ports);
+    let grouped = ports.or(default_ports.filter(|n| *n == 1)).and_then(|ports| {
         let rates: Vec<u32> = rates.iter().copied().chain(device.default_output_config().ok().map(|d| d.sample_rate())).collect();
         devices::port_group_config(&configs, &rates, ports.min(want_ch))
     });

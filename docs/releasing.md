@@ -109,15 +109,16 @@ builds a second tarball without them for the bundle, or the bundle manifest prov
 - **Choosing the host and devices** (all platforms): Setup › Playback Engine lists the hosts the build has (remembered
   in the UI prefs); a host named with `--audio-host <id>` or `SOUNDCRAFT_AUDIO_HOST` (`pipewire`,
   `jack`, `alsa`) wins over it for that run, and `auto` there lifts that choice, so the dialog's
-  applies again. Default takes the first host with a default device, in the order
+  applies again (a device applied in such a run is remembered with that host). Default takes the first host with a default device, in the order
   PipeWire, JACK, ALSA on Linux; on macOS and Windows the system host (CoreAudio, WASAPI) first,
-  so ASIO and JACK are used only when chosen. A chosen host with no default device (its server is
+  so ASIO and JACK are used when chosen, or when the system host has no default device. A chosen host with no default device (its server is
   not running) falls back to the automatic order. A host that has a device whose stream cannot
   start does not: playback then runs on the silent clock, and no other host is tried. The same
   dialog picks the output and input device of that host. On JACK, a chosen output interface that
   is not there when the stream opens (it was unplugged) leaves playback on the server's default
   output, and one that goes away while the stream is being wired gives the silent clock. A chosen
-  input interface that cannot be wired to gives no input, not another interface.
+  input interface that cannot be wired to, or that belongs to JACK while another host is in use,
+  gives no input, not another interface.
 - **FreeBSD** playback and recording need a running PulseAudio-compatible server. If the
   output device cannot open, the transport continues using its silent clock.
 - **Flatpak**: alsa-lib and its PulseAudio plugin come with the freedesktop runtime; the

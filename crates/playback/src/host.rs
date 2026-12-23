@@ -6,7 +6,8 @@
 //! Without a preference the first host that has a default device wins. On Linux the order is
 //! PipeWire, JACK, ALSA: the sound server the desktop runs is preferred over the raw device it
 //! holds, and a running JACK server usually owns the interface exclusively. On macOS and Windows
-//! the system host (CoreAudio, WASAPI) comes first, so ASIO and JACK are used only when chosen.
+//! the system host (CoreAudio, WASAPI) comes first: ASIO and JACK are used when chosen, or when
+//! the system host has no default device.
 //!
 //! The preference is [`force_host`] (the command line's `--audio-host`) and then
 //! [`AudioConfig::system`] (the Playback Engine dialog); it holds for both the output
@@ -189,7 +190,9 @@ pub(crate) fn has_default(host: &cpal::Host, direction: Direction, automatic: bo
                 let nodes: Vec<_> = all.filter_map(|d| Some((d.id().ok()?.to_string(), d.supports_output(), d.supports_input()))).collect();
                 pipewire_sink(&nodes)
             }
-            "jack" => jack_default_route(),
+            // cpal connects the stream to the system ports, and succeeds, connected to nothing,
+            // when there are none.
+            "jack" => default_ports(direction, host).is_none_or(|ports| ports > 0),
             _ => true,
         },
     }
@@ -203,13 +206,46 @@ fn pipewire_sink(nodes: &[(String, bool, bool)]) -> bool {
     nodes.iter().any(|(id, plays, records)| *plays && *records && !pipewire_alias(id))
 }
 
-/// Whether a JACK output stream nobody wires gets anywhere: cpal connects it to the server's
-/// `system:playback_*` ports, and succeeds, connected to nothing, when there are none.
-fn jack_default_route() -> bool {
+/// On JACK, how many ports a stream of `direction` that nobody wires is connected to: the
+/// server's `system:*` ones. `None` on other hosts.
+pub(crate) fn default_ports(direction: Direction, host: &cpal::Host) -> Option<u16> {
     #[cfg(all(feature = "jack", not(target_arch = "wasm32")))]
-    return jack_ports::default_route(Direction::Output);
-    #[cfg(not(all(feature = "jack", not(target_arch = "wasm32"))))]
-    true
+    if host.id() == cpal::HostId::Jack {
+        return Some(u16::try_from(jack_ports::default_ports(direction)).unwrap_or(u16::MAX));
+    }
+    let _ = (direction, host);
+    None
+}
+
+/// What to call a stream that was opened on `name`. Every JACK stream opens on the same device
+/// ("JACK Output"), so there it is the interface it is wired to (`wired`), or, on the default
+/// route, whether that has any ports ([`default_ports`]): a stream without them plays to nothing.
+pub(crate) fn stream_name(name: String, wired: Option<&str>, default_ports: Option<u16>) -> String {
+    match (wired.and_then(|id| id.strip_prefix(JACK_PORTS)), default_ports) {
+        (Some(group), _) => tidy_group(group),
+        (None, Some(0)) => format!("{name} (not connected)"),
+        (None, _) => name,
+    }
+}
+
+/// PipeWire names a group of JACK ports after the device and its profile, often saying the
+/// device twice.
+fn tidy_group(group: &str) -> String {
+    let words: Vec<&str> = group.split_whitespace().collect();
+    let mut out: Vec<&str> = Vec::new();
+    for w in words {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    if out.is_empty() { group.to_string() } else { out.join(" ") }
+}
+
+/// Whether `device` is a JACK interface while the input opens on another host (`host`, its id):
+/// the JACK server is not running, or `--audio-host` names another system. That host's default
+/// input would be another microphone than the one that was chosen.
+pub(crate) fn unreachable_interface(host: &str, device: Option<&str>) -> bool {
+    host != "jack" && device.is_some_and(|id| id.starts_with(JACK_PORTS))
 }
 
 /// True for the ids of the stand-ins cpal's PipeWire host makes for "the system default".
@@ -435,6 +471,28 @@ mod tests {
         }
     }
 
+    /// Every JACK stream was called "JACK Output", so a fallback to the default output looked
+    /// like the chosen interface.
+    #[test]
+    fn a_jack_stream_is_called_after_what_it_is_connected_to() {
+        let name = |wired: Option<&str>, ports| stream_name("JACK Output".into(), wired, ports);
+        let (wired, default, nothing) = (name(Some("jack-ports:Scarlett 2i2"), None), name(None, Some(2)), name(None, Some(0)));
+        assert_eq!(wired, "Scarlett 2i2");
+        assert_eq!(default, "JACK Output");
+        assert_ne!(nothing, default, "nothing to play to is said");
+        // Another host: its device's own name.
+        assert_eq!(stream_name("Speakers".into(), None, None), "Speakers");
+    }
+
+    /// With the JACK server stopped, the input opened on another system's default microphone.
+    #[test]
+    fn a_jack_input_is_not_replaced_by_another_systems_default() {
+        let interface = Some("jack-ports:Scarlett 2i2");
+        assert!(unreachable_interface("alsa", interface) && unreachable_interface("pipewire", interface));
+        assert!(!unreachable_interface("jack", interface));
+        assert!(!unreachable_interface("alsa", None) && !unreachable_interface("alsa", Some("alsa:hw:CARD=0,DEV=0")));
+    }
+
     #[test]
     fn forcing_a_host_can_be_lifted() {
         force_host(Some(" Auto "));
@@ -488,7 +546,7 @@ mod tests {
             hosts.sort_by_key(|id| rank_on(id, jack_owns_device));
             hosts
         };
-        // Windows and macOS: ASIO and JACK only when asked for.
+        // Windows and macOS: ASIO and JACK after the system host.
         assert_eq!(sorted(&["asio", "wasapi", "jack"], false), ids(&["wasapi", "asio", "jack"]));
         assert_eq!(sorted(&["jack", "coreaudio"], false), ids(&["coreaudio", "jack"]));
         // Linux: the sound server, then JACK (it owns the device when it runs), then the raw device.
