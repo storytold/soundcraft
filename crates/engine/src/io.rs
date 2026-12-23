@@ -1346,13 +1346,6 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     let ext = opts.format.extension();
     let mut out = Vec::new();
     let mut written: Vec<PathBuf> = Vec::new();
-    // Whether `p` is a file written so far, by this name or another. Asking the disk follows links, so it comes after
-    // the check that refuses one leading out of bounds; the browser has no disk to ask.
-    let is_written = |written: &[PathBuf], p: &Path| -> Result<bool> {
-        crate::file_access::check_write(p).map_err(EngineError::Io)?;
-        let id = file_id(p);
-        Ok(written.iter().any(|w| w == p || (id.is_some() && file_id(w) == id)))
-    };
     let stems: Vec<(TrackId, String)> = s
         .tracks
         .iter()
@@ -1389,8 +1382,20 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         // Two tracks can end up at one file: `Vox?` and `Vox*` give the same file name, and `Kick` and `kick` are one
         // file on a disk that ignores case. The later one is numbered, as Export Clips as Files does. The stems of an
         // earlier bounce are replaced.
+        //
+        // A name is taken when it is a file written so far, by this name or another. Asking the disk follows links, so
+        // it comes after the check that refuses one leading out of bounds; the browser has no disk to ask. The files
+        // written so far are asked for once for this track, and only when a candidate is on the disk at all, not again
+        // for every number tried.
+        let mut earlier: Option<Vec<Option<_>>> = None;
         let mut k = 2u32;
-        while is_written(&written, &path)? {
+        loop {
+            crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+            let taken = written.contains(&path)
+                || file_id(&path).is_some_and(|id| earlier.get_or_insert_with(|| written.iter().map(|w| file_id(w)).collect()).contains(&Some(id)));
+            if !taken {
+                break;
+            }
             path = Path::new(dir).join(format!("{name}-{k}.{ext}"));
             k = k.saturating_add(1);
         }
