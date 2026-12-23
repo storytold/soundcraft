@@ -101,9 +101,8 @@ pub(crate) fn finish(app: &mut SoundApp) {
         app.ui.status = text("An agent tried to change a keyboard shortcut. Only you can change them.").to_owned();
         return;
     }
-    if changed && let Some(dialog) = app.framework_dialogs.get_mut::<HostedShortcuts>() {
-        app.ui.shortcuts.follow(dialog.keymap());
-        keymap::sync(&app.ui.shortcuts);
+    if changed {
+        take_changes(app);
     }
     let Some(answer) = answer else { return };
     let before = app.ui.shortcut_edit.take();
@@ -114,6 +113,17 @@ pub(crate) fn finish(app: &mut SoundApp) {
     }
     app.ui.show_shortcuts = false;
     keymap::sync(&app.ui.shortcuts);
+}
+
+/// Puts what was changed in the open dialog in force. It then lists the commands that keep their keys with the ones they
+/// have now: one of those may have been given away, or come back.
+fn take_changes(app: &mut SoundApp) {
+    let mac = keymap::on_mac(app);
+    let Some(dialog) = app.framework_dialogs.get_mut::<HostedShortcuts>() else { return };
+    app.ui.shortcuts.follow(dialog.keymap());
+    keymap::sync(&app.ui.shortcuts);
+    let blank = HostedShortcuts::new(dialog.keymap().clone());
+    *dialog = std::mem::replace(dialog, blank).options(options(mac));
 }
 
 fn options(mac: bool) -> Options {

@@ -139,11 +139,15 @@ fn dialog(mut app: SoundApp, id: &str) -> Harness<'static, SoundApp> {
 }
 
 fn search(h: &mut Harness<'_, SoundApp>, text: &str) {
+    set_field(h, "search", text);
+}
+
+fn set_field(h: &mut Harness<'_, SoundApp>, field: &str, value: &str) {
     let ctx = h.ctx.clone();
     let host = &mut h.state_mut().framework_dialogs;
     let open = host.open_dialogs();
     let id = open.iter().find(|d| d.key.as_deref() == Some("shortcuts")).expect("the dialog is on the dialog host").id;
-    host.set_json_field(&ctx, id, "search", json!(text)).unwrap();
+    host.set_json_field(&ctx, id, field, json!(value)).unwrap();
     h.run_steps(3);
 }
 
@@ -756,6 +760,26 @@ fn the_dialog_asks_before_it_takes_a_key_from_a_command_with_several() {
     press(&mut h, Modifiers::NONE, Key::F8);
     click(&mut h, "Take It");
     assert_eq!(serde_json::to_value(&h.state().ui.shortcuts).unwrap(), json!({"session.save": ["F8"]}));
+}
+
+/// The dialog lists that command among those that keep their keys, with the ones it has at the time.
+#[test]
+fn the_row_of_a_command_with_several_keys_follows_the_one_taken_from_it() {
+    let mut h = dialog(demo(), "window.shortcuts");
+    let all = cell(&h, "edit.tool");
+    edit(&mut h, "window.shortcuts");
+    press(&mut h, Modifiers::NONE, Key::F8);
+    click(&mut h, "Take It");
+    set_field(&mut h, "area", "fixed");
+    search(&mut h, &keymap::label_of("edit.tool"));
+    let left = cell(&h, "edit.tool");
+    assert_ne!(left, all);
+    assert!(h.query_by_label(&left).is_some() && h.query_by_label(&all).is_none(), "the row is \"{left}\"");
+    // The footer's Undo; the message that says F8 was taken has its own.
+    h.get_all_by_role_and_label(Role::Button, "Undo").last().unwrap().click();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default());
+    assert!(h.query_by_label(&all).is_some(), "it has F8 again");
 }
 
 /// Play, Stop and Play/Stop have Space by default. One of them given other keys, as well as Space or instead of it,
