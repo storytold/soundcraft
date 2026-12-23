@@ -78,6 +78,11 @@ impl RangeRender {
         self.eng.failed_plugins(s, self.bus, self.rendered())
     }
 
+    /// The tracks heard in the render so far ([`MixEngine::tracks_heard`]).
+    pub fn tracks_heard(&self, s: &Session) -> std::collections::HashSet<TrackId> {
+        self.eng.tracks_heard(s, self.bus, self.rendered())
+    }
+
     /// Renders the main mix over `range`, or `bus` when one is named.
     pub fn new(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Self {
         let nch = source_channels(s, bus);

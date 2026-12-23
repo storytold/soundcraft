@@ -1128,3 +1128,76 @@ fn a_plugin_shared_by_stems_is_named_with_the_stems_it_is_missing_from() {
     assert_eq!(r["failed_plugins"], json!([{"plugin": "Gain", "track": "Verb", "files": [file]}]));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A saved session with a clip on each of `tracks` whose file has gone away, opened again.
+fn with_missing_audio(dir: &std::path::Path, tracks: &[&str]) -> soundcraft_engine::Engine {
+    let mut e = soundcraft_engine::Engine::default();
+    let s = e.session_mut();
+    for name in tracks {
+        let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some(name));
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
+        let source = soundcraft_engine::io::add_source(s, &format!("{name} take"), audio, None, FileFormat::Wav);
+        // Two clips of one file.
+        for start in [0, 48_000] {
+            let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "clip", source, 0, start, 48_000);
+            soundcraft_engine::edit::place_clip(s, track, clip);
+        }
+    }
+    let path = dir.join("Song.scraft");
+    soundcraft_engine::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+    std::fs::remove_dir_all(dir.join("Audio Files")).unwrap();
+    let mut e = soundcraft_engine::Engine::default();
+    assert_eq!(soundcraft_engine::io::open_session(&mut e, &path).unwrap().len(), tracks.len());
+    e
+}
+
+/// A bounce plays a clip whose file is missing as silence, and says so.
+#[test]
+fn a_bounce_names_the_audio_it_was_rendered_without() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = with_missing_audio(dir.path(), &["Vox", "Bass"]);
+    let (vox, bass) = (e.session().tracks[0].id, e.session().tracks[1].id);
+    let named = |track: &str| json!({"audio": format!("{track} take"), "track": track});
+    let path = dir.path().join("Mix.wav");
+    let mix = json!({"path": path, "replace": true});
+
+    let r = e.execute("file.bounce_mix", &mix).unwrap();
+    assert_eq!(r["missing_audio"], json!([named("Vox"), named("Bass")]), "each file once");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("Vox take on Vox, Bass take on Bass")), "{r}");
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "target_lufs": -14})).unwrap();
+    assert_eq!(r["missing_audio"].as_array().map(Vec::len), Some(2), "a second pass names nothing twice");
+    let r = e.execute("file.bounce_stems", &json!({"dir": dir.path().join("stems")})).unwrap();
+    assert_eq!(r["missing_audio"], json!([named("Vox"), named("Bass")]));
+
+    // What nobody hears in the file isn't missing from it.
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "start": 96_000, "end": 144_000})).unwrap();
+    assert!(r.get("missing_audio").is_none() && r.get("warning").is_none_or(|w| !w.as_str().unwrap().contains("missing")), "{r}");
+    e.session_mut().track_mut(vox).unwrap().mixer.mute = true;
+    assert_eq!(e.execute("file.bounce_mix", &mix).unwrap()["missing_audio"], json!([named("Bass")]));
+    for clip in &mut e.session_mut().track_mut(bass).unwrap().playlist_mut().unwrap().clips {
+        clip.muted = true;
+    }
+    assert!(e.execute("file.bounce_mix", &mix).unwrap().get("missing_audio").is_none());
+
+    // A plugin's sample counts like a clip's audio, while the plugin is on.
+    let source = e.session().sources[0].id;
+    e.execute("mix.insert", &json!({"track": bass.0, "slot": 0, "plugin": "ir_reverb"})).unwrap();
+    e.session_mut().track_mut(bass).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(source);
+    let r = e.execute("file.bounce_mix", &mix).unwrap();
+    assert_eq!(r["missing_audio"], json!([{"audio": "Vox take", "track": "Bass"}]));
+    e.session_mut().track_mut(bass).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = true;
+    assert!(e.execute("file.bounce_mix", &mix).unwrap().get("missing_audio").is_none());
+}
+
+/// A session copied without its audio can miss hundreds of files: the sentence stays short, the list doesn't.
+#[test]
+fn a_bounce_without_many_files_lists_them_all_in_a_short_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (1..=40).map(|i| format!("Track {i}")).collect();
+    let mut e = with_missing_audio(dir.path(), &names.iter().map(String::as_str).collect::<Vec<_>>());
+    let r = e.execute("file.bounce_mix", &serde_json::json!({"path": dir.path().join("Mix.wav")})).unwrap();
+    assert_eq!(r["missing_audio"].as_array().map(Vec::len), Some(40));
+    let warning = r["warning"].as_str().unwrap();
+    assert!(warning.contains("40 audio files") && warning.contains("Track 1") && !warning.contains("Track 40"), "{warning}");
+}

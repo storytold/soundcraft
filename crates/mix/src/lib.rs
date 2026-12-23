@@ -62,7 +62,7 @@ use soundcraft_model::{
     AutoParam, BusId, ChannelFormat, Clip, ClipContent, Route, Session, SourceAudio, Speaker, SurroundPan, Track, TrackId, TrackKind,
 };
 use soundcraft_time::{Range, Samples, TICKS_PER_QUARTER};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -620,6 +620,13 @@ impl MixEngine {
         }
     }
 
+    /// The tracks of `s` that are heard over `range` in the main mix, or in `bus` when one is
+    /// named, muted as in the last block played.
+    pub fn tracks_heard(&self, s: &Session, bus: Option<BusId>, range: Range) -> HashSet<TrackId> {
+        let muted = |t: &Track| self.strips.get(&t.id).is_some_and(|strip| strip.muted);
+        routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), range, muted)
+    }
+
     /// The plugins of `s` that are out of the signal path since they put out NaN or infinity, each
     /// as its track and slot (an insert index or [`INSTRUMENT_SLOT`]), in track order. Only those
     /// that are heard over `range` in the main mix, or in `bus` when one is named.
@@ -628,8 +635,7 @@ impl MixEngine {
         if !self.strips.values().any(|strip| failed(&strip.instrument) || strip.plugins.iter().any(failed)) {
             return Vec::new();
         }
-        let muted = |t: &Track| self.strips.get(&t.id).is_some_and(|strip| strip.muted);
-        let heard = routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), range, muted);
+        let heard = self.tracks_heard(s, bus, range);
         let mut out = Vec::new();
         for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
             let Some(strip) = self.strips.get(&t.id) else { continue };
