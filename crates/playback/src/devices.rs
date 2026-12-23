@@ -198,8 +198,8 @@ pub fn effective_system<'a>(systems: &'a [AudioSystem], cfg: &AudioConfig, force
         .flatten()
         .filter_map(|want| find_system(systems, &want))
         .collect();
-    let chosen = cfg.device_for(direction).and_then(crate::host::system_of);
-    let by_id = |s: &&AudioSystem| has(s) && chosen.as_ref() == Some(&s.id);
+    let chosen = cfg.device_for(direction).filter(|device| crate::host::system_of(device).is_some());
+    let by_id = |s: &&AudioSystem| chosen.is_some_and(|id| if output { &s.outputs } else { &s.inputs }.iter().any(|d| d.id == id));
     // ASIO lists no input while its output plays, and is taken at its word (see `host::pick`).
     let hidden = |s: &&AudioSystem| !output && s.id == "asio";
     let first_asked = asked.iter().copied().find(|s| has(s) || hidden(s));
@@ -980,9 +980,11 @@ mod tests {
         // An output's monitor can be recorded although PipeWire has no microphone for Default.
         let mut monitors = systems.clone();
         (monitors[0].has_input, monitors[0].input_route) = (true, false);
+        monitors[0].inputs = vec![info("pipewire:alsa_output.usb-X", "Monitor of X", &[])];
         let monitor = AudioConfig { input: Some("pipewire:alsa_output.usb-X".into()), ..Default::default() };
+        let gone = AudioConfig { input: Some("pipewire:alsa_output.usb-Y".into()), ..Default::default() };
         let input = |cfg: &AudioConfig| effective_system(&monitors, cfg, None, false).map(|s| s.id.as_str());
-        assert_eq!((input(&monitor), input(&auto)), (Some("pipewire"), Some("alsa")));
+        assert_eq!((input(&monitor), input(&gone), input(&auto)), (Some("pipewire"), Some("alsa"), Some("alsa")));
         // A chosen or forced JACK whose server has no system playback ports still opens its
         // default output (only the automatic order passes it over): its devices are the ones listed.
         let mut unrouted = systems.clone();

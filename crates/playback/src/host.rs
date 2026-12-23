@@ -151,7 +151,7 @@ fn first_open<T>(order: &[String], mut open: impl FnMut(&str) -> Option<T>) -> O
 
 /// The host to open a `direction` stream on: the forced one, else the one `cfg` names, else the
 /// automatic order; in each case the first that has a default device for `direction`, or with the
-/// automatic order the system of the device chosen by id. `None` when no host has one.
+/// automatic order the one with the device chosen by id. `None` when no host has one.
 pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host> {
     let ids = host_ids();
     let available: Vec<String> = ids.iter().map(ToString::to_string).collect();
@@ -162,7 +162,7 @@ pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host
         }
     }
     let order = order(&available, forced.as_deref(), configured.as_deref());
-    let chosen = cfg.device_for(direction).and_then(system_of);
+    let chosen = cfg.device_for(direction).filter(|device| system_of(device).is_some());
     let what = match direction {
         Direction::Output => "output",
         Direction::Input => "input",
@@ -183,9 +183,10 @@ pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host
         // but the first, no input is found. Taken at its word, that is an error when the input
         // opens; passed over, another system's microphone would be recorded instead.
         let hidden = asked_for && direction == Direction::Input && want == "asio";
-        // Nor must the system of a chosen device: the monitor of an output is there to record
-        // although PipeWire has no microphone.
-        let has_device = hidden || has_default(&host, direction, !asked_for && chosen.as_deref() != Some(want));
+        // Nor must the system of a chosen device that is there: the monitor of an output can be
+        // recorded although PipeWire has no microphone.
+        let has_chosen = || chosen.is_some_and(|id| system_of(id).as_deref() == Some(want) && listed(&host, direction).iter().any(|d| d.id == id));
+        let has_device = hidden || has_default(&host, direction, !asked_for) || (!asked_for && has_chosen());
         if !has_device {
             // Only the host the user asked for is worth a warning; the rest are just probed.
             if asked_for {
