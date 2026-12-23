@@ -1,6 +1,7 @@
 use super::bundle::Bundle;
 use super::events::{
-    Event, HostSet, RawEvent, ReadCursor, Report, hand_over, in_events_get, in_events_size, istream_read, out_events_try_push, transport_event,
+    Event, HostSet, RawEvent, ReadCursor, Report, ReportSink, hand_over, in_events_get, in_events_size, istream_read, out_events_try_push,
+    transport_event,
 };
 use super::gui::GuiLink;
 use super::host::HostState;
@@ -394,8 +395,8 @@ impl Instance {
             size: Some(in_events_size),
             get: Some(in_events_get),
         };
-        let waiting = self.out_params.len();
-        let out_events = clap_output_events { ctx: (&mut self.out_params as *mut Vec<Report>).cast::<c_void>(), try_push: Some(out_events_try_push) };
+        let mut sink = ReportSink { queue: &mut self.out_params, host_set: &self.host_set };
+        let out_events = clap_output_events { ctx: (&mut sink as *mut ReportSink<'_>).cast::<c_void>(), try_push: Some(out_events_try_push) };
         let transport = transport.map(transport_event);
         let p = clap_process {
             steady_time,
@@ -413,10 +414,6 @@ impl Instance {
         // lists and their contexts and the transport live on this stack frame / in `self.raw`,
         // untouched until the call returns.
         let status = unsafe { process(self.plugin, &p) };
-        // Those that wait for room from an earlier block have theirs.
-        if let Some(new) = self.out_params.get_mut(waiting..) {
-            self.host_set.note_begins(new);
-        }
         if !self.out_params.is_empty()
             && let Ok(mut edits) = self.state.edits.try_lock()
         {

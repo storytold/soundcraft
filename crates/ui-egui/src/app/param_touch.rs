@@ -426,6 +426,22 @@ mod tests {
         }
     }
 
+    /// A plugin moved in and taken back by Undo leaves the lane the pass's own.
+    #[test]
+    fn a_move_taken_back_leaves_the_ride_its_lane() {
+        let (mut app, kick, sec) = playing("latch");
+        app.run("mix.insert", json!({"track": kick.0, "slot": 3, "plugin": "compressor"})).unwrap();
+        turn(&mut app, kick, -20.0, true);
+        frames(&mut app, 4);
+        app.run("mix.insert_transfer", json!({"track": kick.0, "slot": 3, "to_track": kick.0, "to_slot": 1})).unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        frames(&mut app, 4);
+        app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor"})).unwrap();
+        let replaced = app.engine.transport.position;
+        frames(&mut app, 4);
+        assert_eq!(at(&app, kick, replaced + sec / 10), OLD, "the old curve plays on");
+    }
+
     /// Its lane may even have a point where the pass wrote last.
     #[test]
     fn a_moved_plugins_lane_is_its_own_also_with_a_point_where_the_ride_was() {

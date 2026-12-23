@@ -51,14 +51,24 @@ impl HostSet {
         v.is_finite().then_some(v)
     }
 
-    /// Gives each begin among `reports` the value its parameter had from the host.
-    pub(super) fn note_begins(&self, reports: &mut [Report]) {
-        for r in reports {
-            if let Report::Begin(id, host) = r {
-                *host = self.take(*id);
+    /// `report` as the plugin makes it: a begin gets the value its parameter had from the host, unless
+    /// the plugin has reported one of its own since.
+    fn note(&self, report: Report) -> Report {
+        match report {
+            Report::Begin(id, _) => Report::Begin(id, self.take(id)),
+            Report::Value(id, _) => {
+                self.take(id);
+                report
             }
+            Report::End(_) => report,
         }
     }
+}
+
+/// Where a plugin's reports go while it processes.
+pub(super) struct ReportSink<'a> {
+    pub(super) queue: &'a mut Vec<Report>,
+    pub(super) host_set: &'a HostSet,
 }
 
 /// Room values leave in a queue of reports, so a begin or end still fits: a lost end would leave
@@ -275,10 +285,10 @@ pub(super) unsafe extern "C" fn out_events_try_push(list: *const clap_output_eve
         }
         _ => return true,
     };
-    // SAFETY: `ctx` is null or the instance's preallocated `out_params` Vec, which `process`
-    // borrows exclusively for the duration of the plugin call.
-    if let Some(v) = unsafe { ((*list).ctx as *mut Vec<Report>).as_mut() } {
-        queue_report(v, report);
+    // SAFETY: `ctx` is null or the `ReportSink` on `process`'s stack frame, alive and borrowed by
+    // nobody else for the duration of the plugin call.
+    if let Some(sink) = unsafe { ((*list).ctx as *mut ReportSink<'_>).as_mut() } {
+        queue_report(sink.queue, sink.host_set.note(report));
     }
     true
 }
@@ -326,7 +336,17 @@ pub(super) unsafe extern "C" fn ostream_write(stream: *const clap_ostream, buffe
 
 #[cfg(test)]
 mod tests {
-    use super::{Report, hand_over, queue_report};
+    use super::{HostSet, Report, hand_over, queue_report};
+
+    #[test]
+    fn a_begin_has_the_hosts_value_unless_the_plugin_gave_one_since() {
+        let host = HostSet::new(&[1, 2]);
+        host.put(1, 0.25);
+        host.put(2, 0.25);
+        host.note(Report::Value(2, 0.75));
+        assert_eq!(host.note(Report::Begin(1, None)), Report::Begin(1, Some(0.25)));
+        assert_eq!(host.note(Report::Begin(2, None)), Report::Begin(2, None));
+    }
 
     #[test]
     fn an_end_always_finds_room_among_the_gestures_of_a_large_preset() {

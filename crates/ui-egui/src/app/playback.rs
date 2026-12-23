@@ -737,7 +737,7 @@ impl SoundApp {
         self.write_pass.levels.remove(key);
     }
 
-    /// How often another plugin has brought its lanes to the slot of a plugin lane; 0 for others.
+    /// Which plugin last brought its lanes to the slot of a plugin lane; 0 for others.
     fn lanes_moved(&self, t: TrackId, param: &str) -> u64 {
         super::param_touch::slot_of(param).map_or(0, |slot| self.engine.lanes_moved(t, slot))
     }

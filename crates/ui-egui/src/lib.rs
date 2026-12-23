@@ -405,9 +405,9 @@ pub(crate) struct WritePass {
     pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
     /// Where each lane being written started: its pin to the old curve sits one sample before.
     pub(crate) began: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
-    /// How often another plugin had brought its lanes to the slot of each plugin lane when the pass
-    /// started writing it (see [`soundcraft_engine::Engine::lanes_moved`]): once more since, and the
-    /// lane is not the one this pass rides.
+    /// Which plugin had last brought its lanes to the slot of each plugin lane when the pass started
+    /// writing it (see [`soundcraft_engine::Engine::lanes_moved`]): with another since, the lane is
+    /// not the one this pass rides.
     pub(crate) lanes_moved: std::collections::HashMap<(TrackId, String), u64>,
     /// Where each lane was last written: with no point there, someone else has rewritten it since.
     pub(crate) last: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
