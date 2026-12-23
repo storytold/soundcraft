@@ -37,5 +37,7 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       os: '["windows-latest", "macos-15"]'
+      # Long runs: keep them apart on main, whatever the shared default is.
+      main-ci-interval-minutes: 30
       cache-name: platform
       command: NEXTEST_PROFILE=platform cargo xtask test
