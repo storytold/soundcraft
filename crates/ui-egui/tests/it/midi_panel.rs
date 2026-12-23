@@ -221,3 +221,397 @@ fn history_keeps_an_unchanged_note_and_drops_a_changed_note_without_reordering()
     assert_eq!(note_order(h.state(), clip), [(58, 0), (62, 300), (66, 500)]);
     assert!(selected_notes(h.state(), clip).is_empty());
 }
+
+#[test]
+fn a_clip_switch_in_the_velocity_click_frame_edits_neither_clip() {
+    for (label, stepped) in [("Vel +10", 110), ("Vel −10", 90)] {
+        a_clip_switch_in_the_click_frame_of(label, stepped);
+    }
+}
+
+/// The velocity button `label` steps the selected note to `stepped`; a click on it that lands
+/// after the editor switched clips edits neither clip.
+fn a_clip_switch_in_the_click_frame_of(label: &str, stepped: u8) {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    let mut clips = Vec::new();
+    for name in ["A", "B"] {
+        app.run("track.new", json!({"name": name, "kind": "midi"})).unwrap();
+        let clip = app.run("midi.new_clip", json!({"track": name, "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
+        app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 240, "velocity": 100})).unwrap();
+        clips.push(ClipId(clip));
+    }
+    let (a, b) = (clips[0], clips[1]);
+    app.run("edit.select", json!({"clips": [a.0]})).unwrap();
+    let mut h = Harness::builder()
+        .with_context_setup(|ctx| {
+            ctx.set_os(OperatingSystem::Windows);
+            soundcraft_ui_egui::framework::install_headless(ctx);
+        })
+        .with_size(vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(6);
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    // A plain click steps A's selected note, so the click below does reach the button.
+    h.get_by_label(label).click();
+    h.step();
+    assert_eq!(notes(h.state(), a)[0].velocity, stepped, "{label}");
+    let before = [notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity];
+    // The control channel retargets the editor after the click arrives and before the frame that handles it.
+    h.get_by_label(label).click();
+    h.state_mut().run("edit.select", json!({"clips": [b.0]})).unwrap();
+    h.step();
+    assert_eq!(
+        [notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity],
+        before,
+        "{label}: a click that lands after the switch edits neither clip"
+    );
+    assert!(h.state().midi.selected.is_empty(), "{label}: the old clip's selection does not carry over");
+}
+
+#[test]
+fn an_undo_that_changes_the_notes_ends_the_velocity_drag() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().run("midi.note_edit", json!({"clip": clip.0, "index": 2, "start_ticks": 600})).unwrap();
+    h.step();
+    let grabbed = notes(h.state(), clip)[1];
+    let st = &mut h.state_mut().midi;
+    st.selected = vec![1];
+    st.vel_drag = Some(midi_editor::VelocityDrag {
+        targets: vec![1],
+        start: vec![grabbed.velocity],
+        press_y: 0.0,
+        notes: 3,
+        expect: vec![grabbed],
+        ..Default::default()
+    });
+    // The control channel undoes an edit to another note while the button is held.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().midi.vel_drag.as_ref().is_some_and(|d| d.targets.is_empty()), "the drag ends but stays until the button comes up");
+}
+
+#[test]
+fn shift_at_the_velocity_press_adds_the_stem_even_if_released_before_the_drag() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let rect = panel(&h.ctx);
+    // The second note's stem (start 300) in the velocity lane along the panel's bottom edge.
+    let x = rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0;
+    let press = pos2(x, rect.bottom() - 20.0);
+    let shift = Modifiers::SHIFT;
+    h.event(Event::ModifiersChanged(shift));
+    h.event(Event::PointerMoved(press));
+    h.event(Event::PointerButton { pos: press, button: PointerButton::Primary, pressed: true, modifiers: shift });
+    h.step();
+    // Shift comes up before the pointer moves far enough to start the drag.
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+    for dy in [10.0, 20.0] {
+        h.event(Event::PointerMoved(press - vec2(0.0, dy)));
+        h.step();
+    }
+    assert_eq!(selected_notes(h.state(), clip), [(58, 0), (62, 300)], "the pressed stem joined the selection");
+    h.event(button(press - vec2(0.0, 20.0), false));
+    h.step();
+}
+
+#[test]
+fn a_velocity_click_picks_the_stem_and_reads_shift_where_the_button_went_down() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let rect = panel(&h.ctx);
+    let stem = |start: f32| rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0) + 1.0;
+    let y = rect.bottom() - 20.0;
+    // A click that drifts off the stem before the button comes up (still a click, not a drag)
+    // picks the stem it went down on, not what lies where it came up.
+    let press = pos2(stem(300.0) - 5.0, y);
+    h.event(Event::PointerMoved(press));
+    h.event(button(press, true));
+    h.step();
+    let release = press - vec2(5.0, 0.0);
+    h.event(Event::PointerMoved(release));
+    h.step();
+    h.event(button(release, false));
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300)], "the pressed stem is picked");
+    // A Shift-click adds the next stem...
+    let shift = Modifiers::SHIFT;
+    let at = pos2(stem(0.0), y);
+    h.event(Event::ModifiersChanged(shift));
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: shift });
+    h.step();
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: shift });
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(58, 0), (62, 300)], "Shift adds the stem");
+    // ...and a plain click pressed and released within one frame does not inherit that Shift.
+    let at = pos2(stem(500.0), y);
+    h.event(Event::PointerMoved(at));
+    h.event(button(at, true));
+    h.event(button(at, false));
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "a plain click makes the stem the only one selected");
+}
+
+#[test]
+fn a_velocity_click_that_drifts_up_selects_without_changing_velocity() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let rect = panel(&h.ctx);
+    let stem = rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0;
+    let press = pos2(stem, rect.bottom() - 20.0);
+    let velocities = |h: &Harness<'_, SoundApp>| notes(h.state(), clip).iter().map(|n| n.velocity).collect::<Vec<_>>();
+    let (before, history) = (velocities(&h), h.state().engine.undo_history());
+    // The pointer drifts up a little between the button going down and coming up: still a click.
+    h.event(Event::PointerMoved(press));
+    h.event(button(press, true));
+    h.step();
+    let release = press - vec2(0.0, 4.0);
+    h.event(Event::PointerMoved(release));
+    h.step();
+    h.event(button(release, false));
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300)], "the click selects the stem");
+    assert_eq!(velocities(&h), before, "no note's velocity changes");
+    assert_eq!(h.state().engine.undo_history(), history, "and no Undo step is added");
+}
+
+#[test]
+fn a_one_frame_velocity_click_takes_place_and_shift_from_its_press_event() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let rect = panel(&h.ctx);
+    let stem = |start: f32| rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0) + 1.0;
+    let y = rect.bottom() - 20.0;
+    // `frame_mods` are the modifiers the frame reports; the press and release carry their own.
+    let click = |h: &mut Harness<'_, SoundApp>, at: Pos2, up: Pos2, frame_mods: Modifiers, down_mods: Modifiers, up_mods: Modifiers| {
+        one_frame(
+            h,
+            vec![
+                Event::ModifiersChanged(frame_mods),
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: down_mods },
+                Event::PointerButton { pos: up, button: PointerButton::Primary, pressed: false, modifiers: up_mods },
+            ],
+        );
+        one_frame(h, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    };
+    // Shift held at the press and let go by the release, all in one frame: the stem joins the
+    // selection. The button comes up off the stem, which must not stand in for where it went down.
+    let at = pos2(stem(300.0), y);
+    click(&mut h, at, at + vec2(20.0, 0.0), Modifiers::NONE, Modifiers::SHIFT, Modifiers::NONE);
+    assert_eq!(selected_notes(h.state(), clip), [(58, 0), (62, 300)], "Shift at the press adds the stem");
+    // Shift only arrives with the release: a plain click, which makes the stem the only one selected.
+    let at = pos2(stem(500.0), y);
+    click(&mut h, at, at, Modifiers::SHIFT, Modifiers::NONE, Modifiers::SHIFT);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "Shift after the press does not add");
+}
+
+/// Delivers `events` to the app in a single frame. `Harness::event` runs one frame per queued
+/// event, so a press and release queued that way arrive in separate frames.
+fn one_frame(h: &mut Harness<'_, SoundApp>, events: Vec<Event>) {
+    h.input_mut().events.extend(events);
+    h.step();
+}
+
+/// The velocities of the clip's notes and the Undo history, to check a gesture left both alone.
+fn velocities_and_history(h: &Harness<'_, SoundApp>, clip: ClipId) -> (Vec<u8>, Vec<String>) {
+    (notes(h.state(), clip).iter().map(|n| n.velocity).collect(), h.state().engine.undo_history())
+}
+
+#[test]
+fn a_velocity_click_that_drifts_off_the_top_of_the_lane_changes_no_velocity() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let rect = panel(&h.ctx);
+    let stem = rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0;
+    // Pressed just inside the lane's top edge, then drifting up out of it by less than a drag.
+    let press = pos2(stem, rect.bottom() - 63.0);
+    let before = velocities_and_history(&h, clip);
+    h.event(Event::PointerMoved(press));
+    h.event(button(press, true));
+    h.step();
+    let release = press - vec2(0.0, 5.0);
+    h.event(Event::PointerMoved(release));
+    h.step();
+    h.event(button(release, false));
+    h.step();
+    assert_eq!(velocities_and_history(&h, clip), before, "a click that leaves the lane edits nothing");
+}
+
+#[test]
+fn a_velocity_click_uses_up_its_press() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let rect = panel(&h.ctx);
+    let at = pos2(rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    h.event(Event::PointerMoved(at));
+    h.event(button(at, true));
+    h.step();
+    h.event(button(at, false));
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300)]);
+    // Nothing is left for a later activation of the lane without a press of its own (Enter or
+    // Space on the focused lane, an accessibility click) to snap the selection back to.
+    assert!(h.state().midi.vel_press.is_none(), "the click used up its press");
+}
+
+#[test]
+fn a_secondary_button_drag_on_the_velocity_lane_changes_nothing() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![1];
+    h.step();
+    let rect = panel(&h.ctx);
+    let press = pos2(rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    let before = velocities_and_history(&h, clip);
+    let right = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(press));
+    h.event(right(press, true));
+    h.step();
+    for dy in [10.0, 20.0, 30.0] {
+        h.event(Event::PointerMoved(press - vec2(0.0, dy)));
+        h.step();
+    }
+    h.event(right(press - vec2(0.0, 30.0), false));
+    h.step();
+    assert_eq!(velocities_and_history(&h, clip), before, "only the primary button edits velocity");
+}
+
+#[test]
+fn a_slow_velocity_drag_that_ends_where_it_began_restores_the_velocity() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![1];
+    h.step();
+    let rect = panel(&h.ctx);
+    let press = pos2(rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    let (before, history) = velocities_and_history(&h, clip);
+    h.event(Event::PointerMoved(press));
+    h.event(button(press, true));
+    h.step();
+    // Held past the longest click, so the press is a drag even though it hardly moves.
+    for _ in 0..5 {
+        h.step();
+    }
+    h.event(Event::PointerMoved(press - vec2(0.0, 4.0)));
+    h.step();
+    assert!(notes(h.state(), clip)[1].velocity > before[1], "the slow drag raises the note");
+    // Back to where it began, and the button comes up there in the same frame.
+    one_frame(&mut h, vec![Event::PointerMoved(press), button(press, false)]);
+    let (after, steps) = velocities_and_history(&h, clip);
+    assert_eq!(after, before, "the release lands the drag where it ended: back at the starting velocity");
+    assert!(steps.len() <= history.len() + 1, "the drag is at most one Undo step: {steps:?}");
+}
+
+/// Presses the velocity lane on the stem of the notes starting at `start` and drags 30 points up,
+/// leaving the button down. Returns where the pointer ended.
+fn drag_stem_up(h: &mut Harness<'_, SoundApp>, start: i64) -> Pos2 {
+    let rect = panel(&h.ctx);
+    let press = pos2(rect.left() + 48.0 + start as f32 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    h.event(Event::PointerMoved(press));
+    h.event(button(press, true));
+    for dy in [10.0, 20.0, 30.0] {
+        h.event(Event::PointerMoved(press - vec2(0.0, dy)));
+    }
+    h.step();
+    press - vec2(0.0, 30.0)
+}
+
+#[test]
+fn escape_takes_a_velocity_drag_back_and_the_rest_of_the_press_does_nothing() {
+    // egui is given the Escape while the session view has the focus. While one of the framework's own widgets has it,
+    // here the panel's tab, the Escape is the window's cancel instead.
+    for tab_focused in [false, true] {
+        let (mut h, clip) = midi_history_harness();
+        // In the second note's place and louder: the drag raises the second past it, so the two change places.
+        h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":62, "start_ticks":300, "length_ticks":140, "velocity":110})).unwrap();
+        // Something to redo.
+        h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":70, "start_ticks":900})).unwrap();
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.state_mut().midi.selected = vec![0, 1, 3];
+        h.step();
+        let state = |h: &Harness<'_, SoundApp>| (notes(h.state(), clip).to_vec(), h.state().midi.selected.clone(), h.state().engine.undo_history());
+        let before = state(&h);
+
+        let at = drag_stem_up(&mut h, 500);
+        let raised = state(&h);
+        assert!(raised.0 != before.0 && raised.1 != before.1, "the drag raises the selected notes and one passes its neighbour");
+        if tab_focused {
+            h.get_by_role_and_label(egui::accesskit::Role::Tab, "MIDI Editor").focus();
+            h.step();
+        }
+        let on_view = h.ctx.memory(|m| m.focused()) == Some(soundcraft_ui_egui::framework::session_view_id(true));
+        assert_ne!(on_view, tab_focused, "the press gave the session view the focus, and the tab took it");
+        history_key(&mut h, Key::Escape, Modifiers::NONE);
+        assert_eq!(state(&h), before, "Escape puts every velocity, the selection and the history back (tab focused: {tab_focused})");
+        for dy in [10.0, -20.0] {
+            h.event(Event::PointerMoved(at - vec2(0.0, dy)));
+            h.step();
+        }
+        h.event(button(at, false));
+        h.step();
+        assert_eq!(state(&h), before, "and nothing more happens until the button comes up (tab focused: {tab_focused})");
+        h.state_mut().run("edit.redo", json!({})).unwrap();
+        assert!(note_order(h.state(), clip).contains(&(70, 900)), "Redo still has its step");
+    }
+}
+
+#[test]
+fn escape_takes_a_velocity_drag_back_when_the_button_comes_up_in_the_same_frame() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![1];
+    h.step();
+    let before = velocities_and_history(&h, clip);
+    let at = drag_stem_up(&mut h, 300);
+    let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    one_frame(&mut h, vec![escape, button(at, false)]);
+    assert_eq!(velocities_and_history(&h, clip), before);
+}
+
+#[test]
+fn escape_leaves_an_earlier_velocity_drag_on_the_clip_alone() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![1];
+    h.step();
+    // While a widget has the keyboard the app does not end the first drag's merge.
+    h.get_by_label("Quantize").focus();
+    h.step();
+    let at = drag_stem_up(&mut h, 300);
+    h.event(button(at, false));
+    h.step();
+    let first = velocities_and_history(&h, clip);
+    h.state_mut().midi.selected = vec![2];
+    drag_stem_up(&mut h, 500);
+    assert_ne!(velocities_and_history(&h, clip).0, first.0, "the second drag raises its note");
+    history_key(&mut h, Key::Escape, Modifiers::NONE);
+    assert_eq!(velocities_and_history(&h, clip), first, "only the second drag is taken back");
+}
+
+#[test]
+fn escape_during_a_velocity_drag_leaves_a_floating_window_open() {
+    let (mut h, clip) = midi_history_harness();
+    let track = h.state().engine.session().find_clip(clip).unwrap().0;
+    h.state_mut().midi.selected = vec![1];
+    h.state_mut().ui.output_window = Some(track);
+    h.run_steps(2);
+    let at = drag_stem_up(&mut h, 300);
+    history_key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().ui.output_window.is_some(), "this Escape was the drag's");
+    h.event(button(at, false));
+    h.step();
+    history_key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().ui.output_window.is_none(), "the next one closes the window");
+}

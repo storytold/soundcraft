@@ -17,9 +17,15 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
         return save_session_bundle(e, path);
     }
     let (fresh, written, p) = write_session(e.session(), path, false)?;
+    let held = e.clipboard.held_sources(e.session());
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     rebind_streams(e.session_mut(), &p);
+    // The session now holds new audio handles for what it played from the old files; the copied
+    // sources it held keep being held, so a paste in this session doesn't add them a second time.
+    let mut clipboard = std::mem::take(&mut e.clipboard);
+    clipboard.rehold(e.session(), &held);
+    e.clipboard = clipboard;
     e.path = Some(p.to_string_lossy().into_owned());
     e.mark_clean();
     Ok(written)
@@ -57,7 +63,8 @@ pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
     write_session(e.session(), path, false).map(|(_, n, _)| n)
 }
 
-/// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).
+/// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
+/// not fatal).
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
     open_session_linked(e, path, path)
@@ -70,13 +77,16 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut missing = Vec::new();
-    let samples: std::collections::HashSet<_> = s.tracks.iter().filter_map(|t| t.instrument.as_ref().and_then(|i| i.sample)).collect();
+    let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
     let mut reader = SourceReader::new(e, s.sample_rate.hz());
     let mut order: Vec<_> = s.sources.iter_mut().collect();
     order.sort_by_key(|x| !samples.contains(&x.id));
     for src in order {
         match reader.read(src, links, samples.contains(&src.id)) {
-            Ok(audio) => s.pool.insert(src.id, audio),
+            Ok(audio) => {
+                missing.extend(cut_short(src, &audio));
+                s.pool.insert(src.id, audio);
+            }
             Err(err) => missing.push(err),
         }
     }
@@ -97,6 +107,41 @@ pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32) -> std::
     let (_, buf) = craft_audio::decode(bytes, ext).map_err(|err| err.to_string())?;
     let buf = at_rate(buf, rate, MAX_IMPORT_SAMPLES).map_err(|e| e.message("too large to load"))?;
     Ok(Arc::new(SourceAudio::new(buf)))
+}
+
+/// What to report of `src` when its file held less audio than the session saved for it, as a file does that
+/// was cut off while it was copied. The audio there is plays; the rest of `src` is silent.
+pub(crate) fn cut_short(src: &Source, audio: &SourceAudio) -> Option<String> {
+    let frames = soundcraft_mix::source_frames(audio) as u64;
+    let (expected, rounding) = expected_frames(src, audio);
+    (frames.saturating_add(rounding) < expected)
+        .then(|| format!("{}: its audio is shorter than the session expects ({frames} of {expected} frames)", src.path))
+}
+
+/// The length to save for `src` when it goes on at the rate of `audio`: that of `audio`. Of a file that was cut off,
+/// the length it should have, so that opening names it again until it is whole. Not of a recording that opens only at
+/// its saved length ([`length_checked`]): with another one it would be offline.
+pub(crate) fn frames_to_save(src: &Source, audio: &SourceAudio) -> u64 {
+    let frames = soundcraft_mix::source_frames(audio) as u64;
+    if length_checked(src) {
+        return frames;
+    }
+    let (expected, rounding) = expected_frames(src, audio);
+    frames.max(expected.saturating_sub(rounding))
+}
+
+/// Whether opening `src` at its own rate takes only a file that holds exactly as many frames as `src` says
+/// (on the desktop: [`SourceReader::read`] verifies it).
+fn length_checked(src: &Source) -> bool {
+    src.media_identity.is_some() || (src.reference.external && src.reference.digest.is_some())
+}
+
+/// The length the session expects of `src` at the rate of `audio`, and how many frames rounding may take from it.
+/// Audio brought into a session at another rate has another length, rounded there and here. Not `resampled_len`,
+/// which ends at the longest audio a conversion in memory gives.
+fn expected_frames(src: &Source, audio: &SourceAudio) -> (u64, u64) {
+    let (from, to) = (u64::from(src.sample_rate), u64::from(audio.buffer.sample_rate));
+    if from == to || from == 0 { (src.frames, 0) } else { (src.frames.saturating_mul(to) / from, to.div_ceil(from) + 1) }
 }
 
 /// Whether a session plays `src` from a file outside it, which saving leaves where it is.
@@ -147,7 +192,7 @@ impl SourceReader {
     fn find(&mut self, src: &Source, links: &Path, whole: bool) -> Found {
         let saved = stored_path(&src.path, links).map_err(|why| format!("{}: {why}", src.path));
         #[cfg(any(unix, windows))]
-        if src.media_identity.is_some() || (src.reference.external && src.reference.digest.is_some()) {
+        if length_checked(src) {
             let key = (src.path.clone(), src.reference.digest);
             let same = |x: &Source| {
                 x.media_identity == src.media_identity && (x.frames, x.channels, x.sample_rate) == (src.frames, src.channels, src.sample_rate)
@@ -264,7 +309,7 @@ pub(super) fn stream_file(p: &Path, rate: u32) -> std::result::Result<Option<Arc
 
 #[cfg(test)]
 mod save_tests {
-    use super::super::{AudioBuffer, ChannelFormat, Clip, Engine, FileFormat, Range, TrackKind, back_up, copy_new};
+    use super::super::{AudioBuffer, BACKUP_RUN_LIMIT, ChannelFormat, Clip, Engine, FileFormat, Range, TrackKind, back_up, copy_new, write_backup};
     use super::*;
     use serde_json::json;
 
@@ -356,6 +401,39 @@ mod save_tests {
         save_session(&mut e, &path).unwrap();
         assert_eq!(open_session(&mut r, &path).unwrap(), Vec::<String>::new());
         assert_eq!(r.session().tracks, e.session().tracks);
+    }
+
+    /// #2920: a file that was cut off behind its header opens with the audio it still holds, and is named.
+    #[test]
+    fn opening_names_a_file_that_was_cut_off() {
+        let dir = Scratch::new("cut-off");
+        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        save_session(&mut with_take(0.5), &path).unwrap();
+        let wav = dir.0.join("Audio Files/Audio 1_02.wav");
+        let whole = std::fs::metadata(&wav).unwrap().len();
+        std::fs::File::options().write(true).open(&wav).unwrap().set_len(whole / 2).unwrap();
+        // Decoded into memory, then played from disk.
+        for streamed in [false, true] {
+            let _threshold = streamed.then(|| StreamThreshold::set(1));
+            let mut e = Engine::default();
+            let missing = open_session(&mut e, &path).unwrap();
+            let audio = e.session().pool.get(e.session().sources[0].id).unwrap();
+            assert_eq!(soundcraft_mix::streamed(audio).is_some(), streamed);
+            let left = soundcraft_mix::source_frames(audio);
+            assert!((1..4_800).contains(&left), "{left}");
+            assert_eq!(missing, [format!("Audio Files/Audio 1_02.wav: its audio is shorter than the session expects ({left} of 4800 frames)")]);
+            assert_eq!(e.execute("session.revert", &json!({})).unwrap()["missing"], json!(missing));
+        }
+    }
+
+    /// Longer than a conversion in memory gives, too.
+    #[test]
+    fn a_file_at_another_rate_is_measured_by_the_length_the_session_has() {
+        let mut src = with_take(0.5).session().sources[0].clone();
+        src.frames = 1 << 30;
+        let audio = SourceAudio::new(AudioBuffer { sample_rate: 2 * src.sample_rate, channels: vec![vec![0.0; 10]] });
+        let named = cut_short(&src, &audio).unwrap();
+        assert!(named.ends_with(&format!("(10 of {} frames)", 1u64 << 31)), "{named}");
     }
 
     #[test]
@@ -616,6 +694,26 @@ mod save_tests {
         assert!(st.path().starts_with(dir.0.join("Moved")), "{}", st.path().display());
         std::fs::remove_dir_all(dir.0.join("Long")).unwrap();
         assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);
+    }
+
+    #[test]
+    fn a_paste_after_save_as_still_finds_the_copied_streamed_take_held() {
+        let dir = Scratch::new("stream-save-as-paste");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let mut e = reopen(&path);
+        let (track, source) = (e.session().tracks[0].id, e.session().sources[0].id);
+        e.execute("edit.copy", &json!({"tracks": [track], "start": 0, "end": 10_000})).unwrap();
+        let before = e.session().pool.get(source).unwrap().clone();
+        let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
+        save_session(&mut e, &moved).unwrap();
+        assert!(!Arc::ptr_eq(&before, e.session().pool.get(source).unwrap()), "the save replaced the audio handle");
+        let n = e.session().sources.len();
+        e.execute("edit.paste", &json!({"tracks": [track], "at": frames as i64 + 48_000})).unwrap();
+        let pasted = e.session().track(track).unwrap().clips().iter().map(|c| c.source()).collect::<Vec<_>>();
+        assert_eq!(e.session().sources.len(), n, "the paste added a second copy of the take");
+        assert!(pasted.iter().all(|s| *s == Some(source)), "{pasted:?}");
     }
     #[cfg(any(unix, windows))]
     #[test]
@@ -925,8 +1023,465 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The contents of every backup of `Song.scraft` in `dir` (every file in `Backups/`), sorted.
+    fn backup_contents(dir: &std::path::Path) -> Vec<Vec<u8>> {
+        let mut found: Vec<Vec<u8>> = std::fs::read_dir(dir.join("Backups"))
+            .unwrap()
+            .flatten()
+            .filter(|f| f.path().is_file())
+            .map(|f| std::fs::read(f.path()).unwrap())
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// #917 review: whatever numbers the backups get, after every save exactly the ten most
+    /// recent versions remain, even long after the first ten names were reused.
     #[test]
-    fn backup_never_overwrites_an_existing_entry_when_numbers_run_out() {
+    fn every_save_keeps_exactly_the_ten_most_recent_versions() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Song.scraft");
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for i in 0..30 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #917 review: numbering that reaches the top of the recognised range starts again from 1
+    /// rather than giving up, and still keeps the ten most recent versions.
+    #[test]
+    fn backup_numbers_wrap_around_instead_of_running_out() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-wrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        let path = dir.join("Song.scraft");
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for n in BACKUP_RUN_LIMIT - 4..=BACKUP_RUN_LIMIT {
+            let version = format!("old {n}").into_bytes();
+            std::fs::write(dir.join(format!("Backups/Song backup {n}.scraft")), &version).unwrap();
+            replaced.push(version);
+        }
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A history from before backups wrapped can have a gap: backups 1 to 9 and one far above them
+    /// (restored from an archive, say). The highest is the newest, so a save keeps it and numbers on
+    /// from it.
+    #[test]
+    fn a_sparse_older_history_keeps_its_newest_backup() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-sparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        let path = dir.join("Song.scraft");
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for n in (1..=9).chain([500_010]) {
+            let version = format!("old {n}").into_bytes();
+            std::fs::write(dir.join(format!("Backups/Song backup {n}.scraft")), &version).unwrap();
+            replaced.push(version);
+        }
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder named like a backup is not one: it can't be pruned, so it must not take one of the
+    /// ten places or make the numbering look wrapped. Every save still keeps the ten most recent
+    /// versions, and the folder is left alone.
+    #[test]
+    fn a_folder_named_like_a_backup_does_not_take_a_place() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let planted = dir.join(format!("Backups/Song backup {}.scraft", BACKUP_RUN_LIMIT));
+        std::fs::create_dir_all(&planted).unwrap();
+        // One at a number the saves would otherwise use, too.
+        std::fs::create_dir_all(dir.join("Backups/Song backup 2.scraft")).unwrap();
+        let path = dir.join("Song.scraft");
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for i in 0..14 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            let mut found: Vec<Vec<u8>> = std::fs::read_dir(dir.join("Backups"))
+                .unwrap()
+                .flatten()
+                .filter(|f| f.path().is_file())
+                .map(|f| std::fs::read(f.path()).unwrap())
+                .collect();
+            found.sort();
+            assert_eq!(found, newest, "after save {i}");
+        }
+        assert!(planted.is_dir(), "the folder is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes backup `n` of `Song.scraft` in `dir` holding `version`, last modified `hours_ago`.
+    fn old_backup(dir: &std::path::Path, n: u32, version: &[u8], hours_ago: u64) {
+        let file = dir.join(format!("Backups/Song backup {n}.scraft"));
+        std::fs::write(&file, version).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(hours_ago * 3600);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+    }
+
+    /// Backups copied in from another project can sit at the top of the range without a million
+    /// saves. They are older than this project's own backups, so they are the ones pruned, and
+    /// every save keeps the ten most recent versions.
+    #[test]
+    fn backups_copied_in_at_the_top_of_the_range_are_pruned_as_the_oldest() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-copied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for n in BACKUP_RUN_LIMIT - 1..=BACKUP_RUN_LIMIT {
+            let version = format!("copied {n}").into_bytes();
+            old_backup(&dir, n, &version, 1000);
+            replaced.push(version);
+        }
+        for n in 20..=29 {
+            let version = format!("ours {n}").into_bytes();
+            old_backup(&dir, n, &version, u64::from(40 - n));
+            replaced.push(version);
+        }
+        let path = dir.join("Song.scraft");
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ten backups dated far in the future (planted, or left by a clock that was later set back)
+    /// used to sort as the newest for good, so each real save pruned the save before it. A time in
+    /// the future is not trusted: those backups rank below every real one and are pruned first.
+    #[test]
+    fn backups_dated_in_the_future_never_outrank_a_real_save() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-future-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(1000 * 3600);
+        for n in 1..=10 {
+            let version = format!("future {n}").into_bytes();
+            let file = dir.join(format!("Backups/Song backup {n}.scraft"));
+            std::fs::write(&file, &version).unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(ahead).unwrap();
+            replaced.push(version);
+        }
+        let path = dir.join("Song.scraft");
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sets every file in `dir`'s `Backups/` to the same modification time, as on a file system
+    /// whose times are too coarse to tell saves apart (or that keeps none).
+    fn same_time_for_all_backups(dir: &std::path::Path) {
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for f in std::fs::read_dir(dir.join("Backups")).unwrap().flatten().filter(|f| f.path().is_file()) {
+            std::fs::File::options().write(true).open(f.path()).unwrap().set_modified(when).unwrap();
+        }
+    }
+
+    /// When times can't tell backups apart, the numbering does. After a wrap, a name the saves had
+    /// to step over and that is later freed leaves a gap in the run from 1: the backups past the gap
+    /// are still newer than the ones before the wrap, so those are the ones pruned.
+    #[test]
+    fn a_freed_name_after_a_wrap_keeps_the_numbering_in_order() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-wrap-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let held = dir.join("Backups/Song backup 2.scraft");
+        std::fs::create_dir_all(&held).unwrap();
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for n in BACKUP_RUN_LIMIT - 9..=BACKUP_RUN_LIMIT {
+            let version = format!("old {n}").into_bytes();
+            std::fs::write(dir.join(format!("Backups/Song backup {n}.scraft")), &version).unwrap();
+            replaced.push(version);
+        }
+        same_time_for_all_backups(&dir);
+        let path = dir.join("Song.scraft");
+        for i in 0..12 {
+            if i == 2 {
+                std::fs::remove_dir(&held).unwrap();
+            }
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            same_time_for_all_backups(&dir);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When times can't tell backups apart and a folder holds the last number, the saves step past
+    /// it and wrap to 1. That run is still the newest: each save keeps the ten most recent versions
+    /// rather than pruning the backup it just wrote, and the folder is left alone.
+    #[test]
+    fn a_wrap_past_a_folder_at_the_last_number_keeps_the_numbering_in_order() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-wrap-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let held = dir.join(format!("Backups/Song backup {BACKUP_RUN_LIMIT}.scraft"));
+        std::fs::create_dir_all(&held).unwrap();
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for n in BACKUP_RUN_LIMIT - 10..BACKUP_RUN_LIMIT {
+            let version = format!("old {n}").into_bytes();
+            std::fs::write(dir.join(format!("Backups/Song backup {n}.scraft")), &version).unwrap();
+            replaced.push(version);
+        }
+        same_time_for_all_backups(&dir);
+        let path = dir.join("Song.scraft");
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            same_time_for_all_backups(&dir);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        assert!(held.is_dir(), "the folder is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A session renamed by case only (`song.scraft` to `Song.scraft`): on a volume that ignores
+    /// case, the old `song backup 1.scraft` holds the name `Song backup 1.scraft` though the scan
+    /// doesn't count it. The save steps past such names instead of giving up, and the old backups
+    /// are left as they were. (On a volume that tells case apart nothing collides, and the same
+    /// holds; `a_backup_steps_past_a_name_taken_behind_the_scan` covers the stepping on any volume.)
+    #[test]
+    fn a_session_renamed_by_case_only_still_gets_a_backup() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lower = dir.join("song.scraft");
+        for i in 0..2 {
+            std::fs::write(&lower, format!("lower {i}")).unwrap();
+            back_up(&lower);
+        }
+        let upper = dir.join("Song.scraft");
+        std::fs::rename(&lower, &upper).unwrap();
+        std::fs::write(&upper, "upper").unwrap();
+        back_up(&upper);
+        let mut contents: Vec<String> =
+            std::fs::read_dir(dir.join("Backups")).unwrap().flatten().map(|f| std::fs::read_to_string(f.path()).unwrap()).collect();
+        contents.sort();
+        assert_eq!(contents, ["lower 0", "lower 1", "upper"], "the renamed session got its backup and the old ones stayed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name the scan didn't count can still turn out taken when the copy opens it (a case-only
+    /// rename on a volume that ignores case, or an entry made after the scan). The backup steps
+    /// past such names to the next free one; any other failure ends it at once, without a retry.
+    #[test]
+    fn a_backup_steps_past_a_name_taken_behind_the_scan() {
+        let none: Vec<(u32, Option<std::time::SystemTime>, ())> = Vec::new();
+        let held = [1, 2];
+        let mut tried = Vec::new();
+        let written = write_backup(&none, &mut std::collections::BTreeSet::new(), |n| {
+            tried.push(n);
+            if held.contains(&n) { Err(std::io::ErrorKind::AlreadyExists.into()) } else { Ok(()) }
+        });
+        assert!(written.is_ok(), "{written:?}");
+        assert!(tried.iter().all(|n| tried.last() == Some(n) || held.contains(n)), "only held names were stepped past: {tried:?}");
+        assert!(!held.contains(tried.last().unwrap()), "the backup landed on a free name: {tried:?}");
+        let mut tries = 0;
+        let failed = write_backup(&none, &mut std::collections::BTreeSet::new(), |_| {
+            tries += 1;
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(tries, 1, "another failure is not retried under the next number");
+    }
+
+    /// A file where `Backups/` should go stops the backup with one message, never the save, and is
+    /// left alone. Making the folder fails with `AlreadyExists` there, which was once taken for a
+    /// held backup name, so every save tried each of the million numbers in turn.
+    #[test]
+    fn a_file_named_backups_stops_the_backup_at_once() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Backups"), b"not a folder").unwrap();
+        let path = dir.join("Song.scraft");
+        std::fs::write(&path, b"session").unwrap();
+        back_up(&path);
+        assert_eq!(std::fs::read(dir.join("Backups")).unwrap(), b"not a folder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On a shared folder the file server stamps each file, and its clock can run well ahead of
+    /// this machine's. A backup a real save wrote is then dated in this machine's future, but not
+    /// past the session file it was copied from, which the same server stamped later. It is never
+    /// taken for a planted time and pruned ahead of older backups.
+    #[test]
+    fn a_file_server_clock_ahead_never_costs_the_newest_backup() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-server-clock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        // Backups from before the project moved to the share, by this machine's clock.
+        for n in 1..=9 {
+            let version = format!("local {n}").into_bytes();
+            old_backup(&dir, n, &version, u64::from(20 - n));
+            replaced.push(version);
+        }
+        let path = dir.join("Song.scraft");
+        let server_now = |i: u64| std::time::SystemTime::now() + std::time::Duration::from_secs(3600 + i * 60);
+        let stamp = |file: &std::path::Path, when| std::fs::File::options().write(true).open(file).unwrap().set_modified(when).unwrap();
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            stamp(&path, server_now(2 * i));
+            back_up(&path);
+            // The server stamps the copy as it writes it.
+            let copy = std::fs::read_dir(dir.join("Backups")).unwrap().flatten().find(|f| std::fs::read(f.path()).unwrap() == version).unwrap();
+            stamp(&copy.path(), server_now(2 * i + 1));
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Song backup 010.scraft` parses to 10 but is not the name a save writes. It is not a
+    /// backup: a save neither counts nor prunes it, and pruning never deletes the real backup 10
+    /// in its place.
+    #[test]
+    fn a_zero_padded_name_is_not_a_backup_and_never_costs_the_real_one() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-padded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        for n in 1..=10 {
+            old_backup(&dir, n, format!("ours {n}").as_bytes(), u64::from(20 - n));
+        }
+        let padded = dir.join("Backups/Song backup 010.scraft");
+        std::fs::write(&padded, b"padded").unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(100 * 3600);
+        std::fs::File::options().write(true).open(&padded).unwrap().set_modified(when).unwrap();
+        let path = dir.join("Song.scraft");
+        std::fs::write(&path, b"version 0").unwrap();
+        back_up(&path);
+        assert_eq!(std::fs::read(dir.join("Backups/Song backup 10.scraft")).unwrap(), b"ours 10", "the newest backup is kept");
+        assert_eq!(std::fs::read(&padded).unwrap(), b"padded", "the padded name is left alone");
+        let mut kept: Vec<Vec<u8>> = (2..=10).map(|n| format!("ours {n}").into_bytes()).chain([b"padded".to_vec(), b"version 0".to_vec()]).collect();
+        kept.sort();
+        assert_eq!(backup_contents(&dir), kept, "the oldest real backup, 1, is the one pruned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After numbering wrapped, a folder at the next number with an older backup just past it used
+    /// to make every save report the numbers exhausted and write nothing. A save now takes the next
+    /// free number, however many names in a row are held.
+    #[test]
+    fn a_held_name_after_a_wrap_does_not_stop_backups() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-wrap-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups/Song backup 3.scraft")).unwrap();
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for (n, hours_ago) in [(4, 50), (5, 49), (BACKUP_RUN_LIMIT, 10), (1, 9), (2, 8)] {
+            let version = format!("old {n}").into_bytes();
+            old_backup(&dir, n, &version, hours_ago);
+            replaced.push(version);
+        }
+        let path = dir.join("Song.scraft");
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            let mut found: Vec<Vec<u8>> = std::fs::read_dir(dir.join("Backups"))
+                .unwrap()
+                .flatten()
+                .filter(|f| f.path().is_file())
+                .map(|f| std::fs::read(f.path()).unwrap())
+                .collect();
+            found.sort();
+            assert_eq!(found, newest, "after save {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `Backups/` that is a link to a folder elsewhere gets no backup and no prune: nothing is
+    /// written or deleted where the link points.
+    #[test]
+    fn a_linked_backups_folder_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-linked-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(dir.join("Project")).unwrap();
+        for n in 1..=12 {
+            std::fs::write(elsewhere.join(format!("Song backup {n}.scraft")), b"theirs").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, dir.join("Project/Backups")).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_dir(&elsewhere, dir.join("Project/Backups")) {
+            // Without Developer Mode or the right to create links (ERROR_PRIVILEGE_NOT_HELD),
+            // Windows refuses the link, so there is no linked folder to test.
+            assert_eq!(err.raw_os_error(), Some(1314), "could not create the link: {err}");
+            eprintln!("skipped: this account may not create links ({err})");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let path = dir.join("Project/Song.scraft");
+        std::fs::write(&path, b"session").unwrap();
+        back_up(&path);
+        let names = |d: &std::path::Path| std::fs::read_dir(d).unwrap().flatten().map(|f| f.file_name()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names(&elsewhere).len(), 12, "nothing was added or pruned through the link");
+        assert!(std::fs::read_dir(&elsewhere).unwrap().flatten().all(|f| std::fs::read(f.path()).unwrap() == b"theirs"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name outside the range (`u32::MAX`) is left alone, and the copy never overwrites an
+    /// entry already at the name it writes.
+    #[test]
+    fn backup_never_overwrites_an_existing_entry() {
         let dir = std::env::temp_dir().join(format!("soundcraft-backups-full-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
@@ -955,10 +1510,62 @@ mod save_tests {
         std::fs::write(&path, b"session").unwrap();
         std::os::unix::fs::symlink(&outside, dir.join(format!("Project/Backups/Song backup {}.scraft", u32::MAX))).unwrap();
         back_up(&path);
-        let link = dir.join("Project/Backups/Song backup 1.scraft");
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
-        assert!(copy_new(&path, &link).is_err());
+        // #917: the planted `u32::MAX` name no longer takes part in numbering, so the backup
+        // lands on the run the app actually writes and the link is left alone.
+        let made = dir.join("Project/Backups/Song backup 1.scraft");
+        assert_eq!(std::fs::read(&made).unwrap(), b"session", "the real backup was written");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"sentinel", "the link target is untouched");
+        // A link at the number this save would use is still refused rather than followed.
+        let taken = dir.join("Project/Backups/Song backup 2.scraft");
+        std::os::unix::fs::symlink(&outside, &taken).unwrap();
+        back_up(&path);
+        assert!(copy_new(&path, &taken).is_err());
         assert_eq!(std::fs::read(&outside).unwrap(), b"sentinel");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #917: a planted `Song backup 4294967295.scraft` in a shared folder used to turn backups
+    /// off silently and permanently — `max().checked_add(1)` overflowed, so every save logged
+    /// "numbers are exhausted" and wrote nothing. Numbering now walks the run from 1.
+    #[test]
+    fn a_planted_high_backup_number_does_not_turn_backups_off() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-planted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        let path = dir.join("Song.scraft");
+        std::fs::write(&path, b"session").unwrap();
+        std::fs::write(dir.join(format!("Backups/Song backup {}.scraft", u32::MAX)), b"planted").unwrap();
+        back_up(&path);
+        assert_eq!(std::fs::read(dir.join("Backups/Song backup 1.scraft")).unwrap(), b"session");
+        assert_eq!(std::fs::read(dir.join(format!("Backups/Song backup {}.scraft", u32::MAX))).unwrap(), b"planted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #917: a planted name inside the range still occupies its number, so a save never
+    /// overwrites it. It counts as one backup, written when it was planted, and pruning still
+    /// keeps the most recent versions around it rather than the highest numbers.
+    #[test]
+    fn a_planted_number_inside_the_run_does_not_prune_the_real_backups() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Backups")).unwrap();
+        let path = dir.join("Song.scraft");
+        for n in 1..=4 {
+            std::fs::write(&path, format!("version {n}").as_bytes()).unwrap();
+            back_up(&path);
+        }
+        std::fs::write(dir.join("Backups/Song backup 900.scraft"), b"planted").unwrap();
+        // Enough saves that pruning runs: 4 + the planted one + 8 makes 13, of which 10 stay.
+        for n in 5..=12 {
+            std::fs::write(&path, format!("version {n}").as_bytes()).unwrap();
+            back_up(&path);
+        }
+        let found = backup_contents(&dir);
+        assert_eq!(found.len(), 10);
+        for n in 4..=12 {
+            assert!(found.contains(&format!("version {n}").into_bytes()), "version {n} was kept");
+        }
+        assert_eq!(std::fs::read(dir.join("Backups/Song backup 900.scraft")).unwrap(), b"planted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

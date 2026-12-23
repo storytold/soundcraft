@@ -42,13 +42,16 @@ mod process;
 /// link's `idle`, once per UI frame (the UI repaints at least every 30 ms while an editor is open).
 #[cfg(all(unix, not(target_os = "macos")))]
 mod run_loop;
+/// Negotiates host-window resizes with the plugin view.
+mod sizer;
 
 pub(crate) use editor::EditorLink;
 pub(crate) use host::HostContext;
-pub(crate) use instance::{Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam};
+pub(crate) use instance::{Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam};
 #[cfg(test)]
 use instance::{apply_transport, split_state};
 pub(crate) use module::{Bundle, exit_modules, hex};
+use process::QUEUE_POINTS;
 pub(crate) use process::{BusBuffers, NoteEvent};
 #[cfg(test)]
 pub(crate) use process::{EventList, MemoryStream, ParamChanges};
@@ -64,7 +67,8 @@ const MAX_BUSES: i32 = 64;
 const MAX_BUS_CHANNELS: u32 = 64;
 /// Capacity of the per-block event lists (preallocated: `process` never allocates).
 pub(crate) const EVENT_CAP: usize = 1024;
-/// Most parameter queues per block (preallocated). Matches [`MAX_PARAMS`] so `requeue_all_values`
+/// Most parameter queues per block (preallocated; the host's side is sized to the plugin, see
+/// `Instance::size_param_queues`). Matches [`MAX_PARAMS`] so `requeue_all_values`
 /// (used by `prepare` and `reactivate`) can never drop an exposed parameter.
 pub(crate) const PARAM_QUEUE_CAP: usize = MAX_PARAMS as usize;
 const _: () = assert!(PARAM_QUEUE_CAP >= MAX_PARAMS as usize);
@@ -91,7 +95,7 @@ fn read_c16(buf: &[u16]) -> String {
 }
 
 /// Writes `s` into a UTF-16 buffer, truncated and always NUL-terminated.
-fn write_c16(s: &str, dst: &mut [u16]) {
+pub(crate) fn write_c16(s: &str, dst: &mut [u16]) {
     let Some(room) = dst.len().checked_sub(1) else { return };
     let mut n = 0;
     for (d, u) in dst.iter_mut().zip(s.encode_utf16().take(room)) {
@@ -101,6 +105,13 @@ fn write_c16(s: &str, dst: &mut [u16]) {
     if let Some(z) = dst.get_mut(n) {
         *z = 0;
     }
+}
+
+/// Whether `text` fits a VST3 `String128`: no embedded NUL, and at most 127 UTF-16 units so the
+/// 128th can be the terminator. A string that does not fit is refused whole. [`write_c16`] would
+/// otherwise pass a truncated prefix to the plugin.
+pub(crate) fn param_text_fits(text: &str) -> bool {
+    !text.contains('\0') && text.encode_utf16().take(128).count() <= 127
 }
 
 fn ok(r: sb::tresult) -> bool {
@@ -137,6 +148,9 @@ mod window;
 #[cfg(not(any(target_os = "macos", windows, unix)))]
 #[path = "ffi/window/other.rs"]
 mod window;
+
+/// Whether this is the thread the controller's text calls are allowed on (see [`window`]).
+pub(crate) use window::on_main_thread;
 
 #[cfg(test)]
 mod tests {
@@ -250,13 +264,67 @@ mod tests {
         write_c16("x", &mut []);
     }
 
+    /// `getParamValueByString` takes a `String128`. Anything that would be cut, or hide a tail
+    /// behind an embedded NUL, is refused rather than passed on.
+    #[test]
+    fn param_text_is_refused_whole_when_it_does_not_fit_a_string128() {
+        assert!(param_text_fits(""));
+        assert!(param_text_fits(&"a".repeat(127)));
+        assert!(!param_text_fits(&"a".repeat(128)), "128 units would drop the last character");
+        assert!(!param_text_fits("cut\0here"), "an embedded NUL would end the string early");
+        assert!(!param_text_fits("\0"));
+        // U+1F600 encodes as two UTF-16 units: 63 fit (126), 64 do not (128, no room for the NUL).
+        assert!(param_text_fits(&"😀".repeat(63)));
+        assert!(!param_text_fits(&"😀".repeat(64)));
+        assert!(param_text_fits(&format!("{}a", "😀".repeat(63))), "126 units plus one BMP character is 127");
+    }
+
+    #[test]
+    fn param_queues_keep_points_in_offset_order_and_the_later_call_at_one_offset() {
+        let points = |pc: &ParamChanges, queue: usize| {
+            let q = pc.queues[queue].as_com_ref::<sv::IParamValueQueue>().unwrap();
+            // SAFETY: test calls through our own implementation.
+            let n = unsafe { q.getPointCount() };
+            (0..n)
+                .map(|i| {
+                    let (mut o, mut v) = (0, 0.0);
+                    // SAFETY: as above.
+                    assert_eq!(unsafe { q.getPoint(i, &mut o, &mut v) }, sb::kResultOk);
+                    (o, v)
+                })
+                .collect::<Vec<_>>()
+        };
+        let pc = ParamChanges::new(2, QUEUE_POINTS);
+        pc.set(5, 40, 0.4, 3);
+        pc.set(6, 7, 0.7, 5);
+        pc.set(5, 0, 0.1, 2);
+        pc.set(5, 0, 0.9, 1);
+        pc.set(5, 63, 0.6, 4);
+        assert_eq!(points(&pc, 0), [(0, 0.1), (40, 0.4), (63, 0.6)], "the earlier call at offset 0 lost");
+        assert_eq!(points(&pc, 1), [(7, 0.7)], "each queue has its own part of the storage");
+        // Full: a new point takes the place of the one just before it; an earliest one is dropped.
+        pc.clear();
+        pc.set(5, 0, 0.0, 0);
+        pc.clear();
+        for i in 0..QUEUE_POINTS {
+            pc.set(5, 10 + i as i32, i as f64, i as u64);
+        }
+        pc.set(6, 1, 0.5, 0);
+        pc.set(5, 1000, 0.5, 100);
+        pc.set(5, 0, 0.25, 101);
+        let mut want: Vec<(i32, f64)> = (0..QUEUE_POINTS).map(|i| (10 + i as i32, i as f64)).collect();
+        want[QUEUE_POINTS - 1] = (1000, 0.5);
+        assert_eq!(points(&pc, 0), want);
+        assert_eq!(points(&pc, 1), [(1, 0.5)], "a full queue leaves its neighbour alone");
+    }
+
     #[test]
     fn host_objects_behave() {
-        let pc = ParamChanges::new(2);
-        pc.set(5, 0, 0.25);
-        pc.set(5, 0, 0.5);
-        pc.set(6, 0, 1.0);
-        pc.set(7, 0, 1.0);
+        let pc = ParamChanges::new(2, 1);
+        pc.set(5, 0, 0.25, 1);
+        pc.set(5, 0, 0.5, 2);
+        pc.set(6, 0, 1.0, 3);
+        pc.set(7, 0, 1.0, 4);
         // SAFETY: test calls through our own implementation.
         unsafe {
             assert_eq!(pc.getParameterCount(), 2, "full pool drops extra params");
@@ -312,9 +380,9 @@ mod tests {
 
     #[test]
     fn param_queue_cap_holds_max_params() {
-        let pc = ParamChanges::new(PARAM_QUEUE_CAP);
+        let pc = ParamChanges::new(PARAM_QUEUE_CAP, 1);
         for id in 0..MAX_PARAMS as u32 {
-            pc.set(id, 0, f64::from(id) / f64::from(MAX_PARAMS));
+            pc.set(id, 0, f64::from(id) / f64::from(MAX_PARAMS), 0);
         }
         // SAFETY: test calls through our own implementation.
         unsafe {

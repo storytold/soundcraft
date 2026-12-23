@@ -19,6 +19,12 @@ Use short, descriptive names for our own features. Built-in processing menus use
 
 The algorithm labels describe the existing behavior. This change does not add a distinct third-party algorithm, synchronization protocol, ARA integration or hosted service.
 
+## New feature names
+
+| Date | Name | Decision |
+| --- | --- | --- |
+| 2026-12-15 | Monitor Input on Record-Enabled Tracks (`options.monitor_record_enabled_input`) | Says what the option does in ordinary words; the incumbent's own name for this option is not used. No trademark register search was run (rule 4 of the naming standard): the name describes the behaviour rather than branding it |
+
 ## Deferred to RFC-0029
 
 Some names are still being decided, so they keep the incumbent's label and nothing here renames them: AudioSuite (the menu, its process window title, `AudioSuite Process`, the task-manager note and the README wording), Elastic Audio, Elastic Properties, "Enable Elastic Audio on New Tracks" and the Preferences section that holds it, TrackPunch, Pitch Shift Legacy and Time Compression Expansion. RFC-0029 settles whether first-party feature names change at all; renaming ahead of it produced labels that had to be withdrawn, so the mapping waits for the RFC instead.
@@ -30,6 +36,8 @@ Their ids, catalog paths, menu rows and saved values were never renamed, so re-a
 Four features we do not have keep their five catalog leaves: Tempo Sync (the incumbent's Ableton Link item), No ARA plug-ins (Track and Clip › ARA Plugins › Melodyne) and Analog Saturation (View › Mix Window Views › HEAT and Options › Activate HEAT). They keep the incumbent's place in the menu, and therefore the parity floor, but they are never interactive: the menu draws them disabled with a "Not available yet." hover, `item_state` refuses them whatever their command would allow, and no label claims the protocol, plug-in format or processor behind them. "No ARA plug-ins" says what the item is: a place where plug-ins of that kind would be listed once a host exists. Preferences already has the same rule for settings without a backend.
 
 Adding a placeholder means adding its catalog path to `PLACEHOLDERS` in `crates/engine/src/catalog.rs`; an engine test checks that each one is still a catalog entry with a descriptive label, and a UI test opens each one and checks that it is still in the menu and stays disabled. A placeholder becomes a feature by wiring a command and removing its path from that list.
+
+The window keeps a second, UI-only list for commands that exist but whose feature does not yet: `NOT_IMPLEMENTED` in `crates/ui-egui/src/menus.rs`. Most are View and Options switches whose setting no code reads; the engine still stores it, and says in the command's help and reply that nothing uses it. Their menu leaves are disabled with the same "Not available yet." hover, Search leaves them out and `ui.menu.invoke` refuses them. A leaf without a command of its own is listed by its path in `NOT_AVAILABLE_YET` beside it (today View › Mix Window Views › Object, until object routing exists). Remove an entry when its feature lands, and `unused` from its line in the engine.
 
 ## Offline processor names
 
@@ -53,6 +61,13 @@ Adding a placeholder means adding its catalog path to `PLACEHOLDERS` in `crates/
 Time Shift here is the incumbent's offline pitch-and-time process, which our `time_stretch` implements. It is not our own Time Shift plug-in (`time_shift`), a millisecond or sample delay that stays under that name; the two share a name and nothing else.
 
 Other offline items already have descriptive names. Multiple legacy entries mapping to the same processor appear once per menu category. Every historical catalog path remains invokable. The catalog remains an observed interoperability/parity record; it is not used verbatim for rendered labels. Changing `lofi`'s display name does not change its id, parameters or audio implementation.
+
+## Name checks (naming.md rule 4)
+
+| Name | Date | Sources | Findings | Decision |
+| --- | --- | --- | --- | --- |
+| Step Grid (Window and Event menu; commands "Set Step" and "Read Step Grid") | 2026-12-11 | Web search only: "Step Grid" trademark music software; "step grid" drum sequencer DAW feature. The USPTO, EUIPO/TMview and WIPO register searches were not run. | Apple Logic Pro and MainStage documentation use "Step Grid" for the step area of Ultrabeat and its Step Sequencer guide, so one company names its own version of the feature this way. No registered mark "Step Grid" turned up in web results; "GridStep" is an app name (different word order). Other products say Step Editor, Pattern Editor or Step Sequencer. Three unrelated descriptive uses were not found. | Unclear, so per rule 5 the name was not used. Replaced by "Step Sequencer" (next row), as suggested in #2394. |
+| Step Sequencer (Event menu; commands "Set Step" and "Read Steps") | 2026-12-16 | Web search only: "step sequencer" DAW feature drum pattern; "Step Sequencer" trademark music software. The USPTO, EUIPO/TMview and WIPO register searches were not run. | A common descriptive term for a kind of sequencer, with its own encyclopedia entry (Wikipedia "Step sequencer"). Unrelated products use it for their own feature: PreSonus Studio One (Impact XT patterns are described as a step sequencer), Native Instruments Maschine+ ("using the step sequencer"), Renoise (a "Step Sequencer" tool), Apple Logic Pro (a "Step Sequencer" window). No registered mark turned up in web results. | Common: more than three unrelated descriptive uses. Used as the label; command ids `midi.step_set`, `midi.step_grid` and `window.step_grid` are unchanged. |
 
 ## Product-name decision
 

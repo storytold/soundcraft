@@ -1,6 +1,6 @@
 # Plugin parity: built-in processors and plugin hosting
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-11-09 · **Change:** trivial (Frequency Shifter; previously minor: editors: VST3 and embedded CLAP editors on Linux/X11; previously trivial: Auto Pan stereo balance) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-22 · **Change:** minor (IR Reverb; previously minor: Editors: AU Cocoa views on macOS (#501); previously minor: resizable plugin editor windows; previously minor: CleanQ, a 24-band dynamic EQ; previously trivial: Frequency Shifter; previously minor: editors: VST3 and embedded CLAP editors on Linux/X11; previously trivial: the desktop app no longer loads a temporary plugin to read parameter text; text values are read in the units `display` shows, also for built-ins; a parameter key may be an id, a number, or a name; in the app, parameter text and `mix.plugin_params` probe read the live plugin instance instead of creating a temporary one; plugin parameters accept text; `mix.plugin_params` parameter discovery; hosted instruments' parameters and automation by command (#1065); previously trivial: Auto Pan stereo balance) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Pro Tools users live in plugins: the bundled set covers everyday mixing, and third-party plugins
 cover the rest. This doc tracks both. Our plugins have our own names and are written from
@@ -13,9 +13,9 @@ scratch (clean-room rule): Avid plugin names are not used here, only categories.
 
 | Category | Pro Tools bundles (approx., by category) | SoundCraft (ids) | Gap |
 |---|---|---|---|
-| EQ | 1-band and 7-band EQ, channel strip, vintage EQ models | `eq_1band`, `eq_7band`, `channel_strip` | Vintage models, linear phase, dynamic EQ; parametric UI (#139) |
+| EQ | 1-band and 7-band EQ, channel strip, vintage EQ models | `eq_1band`, `eq_7band`, `channel_strip`, `cleanq` (24 bands: bell, shelves, cuts at 6 to 96 dB/oct, notch, band pass; stereo, left, right, mid or side; dynamic bells and shelves; solo, auto gain; zero latency) | Vintage models, linear phase; parametric UI (#139); CleanQ's presets and its own window (#2341, #2195) |
 | Dynamics | compressor/limiter, expander/gate, de-esser, maximizer, vintage compressors, multiband | `compressor`, `expander_gate`, `de_esser`, `maximizer` | Vintage/opto models, multiband, sidechain input (no key input anywhere) |
-| Reverb | algorithmic room/plate/hall; convolution (paid tier) | `room_reverb`, `plate_reverb` | Hall/chamber, convolution, early-reflection editor |
+| Reverb | algorithmic room/plate/hall; convolution (paid tier) | `room_reverb`, `plate_reverb`, `ir_reverb` (plays an impulse response loaded from an audio file with `mix.impulse_load` or the window's Load Impulse Response…; mono and stereo responses, their first 30 s; no latency) | Hall/chamber, early-reflection editor; convolution: true-stereo and surround responses, a response library, an AudioSuite process |
 | Delay | modulated delay, tape/analog delays | `mod_delay` | Tape, ping-pong, multi-tap, tempo-sync depth |
 | Modulation | chorus, flanger, phaser, tremolo, ring/frequency shift | `auto_pan`, `chorus`, `flanger`, `phaser`, `ring_mod` (ring, frequency modulation, positive and negative resonators; LFO, envelope or sample-and-hold modulation), `freq_shifter` (single-sideband shift by 0.01 Hz to 5 kHz: up, down, both ways, or down on the left and up on the right of a stereo insert; feedback and mix). Auto Pan moves the balance of a stereo track at constant power, keeping each channel on its own side and the track unchanged at the center, with an LFO (free, single, beat clock, envelope or manual trigger; rate in BPM or linked to the session tempo) or an envelope follower. | Tremolo; Auto Pan on a mono track (inserts on a mono track have one channel), LCR, quad and 5.0 outputs with Angle, Place and Spread, circular surround paths, output meters, side-chain input |
 | Harmonic | lo-fi, rectifier, amp simulation, saturation, tape, subharmonic synthesis | `lofi`, `rectifier`, `saturator`, `subharmonic` (octave-down bass from a lower and an upper band, direct bass, drive characters, HP and LP filters) | Amp and cabinet models, tape; subharmonic MIDI tuning and surround (LFE) version |
@@ -40,13 +40,13 @@ User report #152: a saved instrument level does not reach the bounce.
 | Plugin format | AAX only (Native and DSP) | CLAP, VST3, Audio Units (macOS) | Users' libraries mostly ship VST3/AU too. AAX (#109) needs Avid's SDK licence and PACE signing: owner decision, likely never |
 | VST2, LV2, LADSPA | — | ❌ (#30) | Beyond Pro Tools; VST2 SDK is no longer licensable |
 | Scan, vendor menus, instrument picker | ✅ | ✅ | #23 |
-| Audio, parameters, automation, latency (PDC) | ✅ | ✅ | |
+| Audio, parameters, automation, latency (PDC) | ✅ | ✅ | `mix.plugin_params` lists built-in and hosted plugins' parameter ids and metadata. A parameter key may be an id, a number, or a name (case-insensitive; ids win), at most 200 characters; the session stores the id. An automation slot that is empty, or holds a plugin whose parameters aren't known here, keeps the key as given; `automation.clear` also removes a replaced plugin's lane by its exact stored id. Parameter values may also be text, read in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text, or a built-in's display (`-3 dB`, `1.2 kHz`); a number is the stored value. In the app, text and a probe read the live instance in that slot when it holds the same plugin; otherwise text for a hosted plugin is refused and a probe answers with the session's values and a warning, while the CLI and MCP without the app create a temporary one. `track.view` takes a parameter by name too and stores its id. Hosted instruments too: `mix.insert_param` with `slot: "instrument"`, `plugin:instrument:<id or name>` lanes (#1065) |
 | Notes / MIDI to instruments | ✅ | ✅ | But no live MIDI input (G-02) |
 | State saved in sessions, presets | ✅ | ✅ | |
 | Create/destroy off the audio thread | ✅ | ✅ | |
-| Editors: CLAP | — | 🟡 floating windows; embedded editors on Windows and Linux/X11 (verified with Graillon and Surge XT Effects) | Embedded on macOS missing (#485) |
-| Editors: VST3 | — | ✅ macOS (verified with a commercial pitch editor), Windows (verified with a free JUCE compressor) and Linux/X11 through XWayland on Wayland (verified with Graillon and Surge XT Effects) | |
-| Editors: AU | — | ❌ | Cocoa view hosting missing |
+| Editors: CLAP | — | 🟡 floating windows; embedded editors on Windows and Linux/X11 (verified with Graillon and Surge XT Effects); on Windows the window is resizable when the plugin `can_resize` (`adjust_size`/`set_size`; unit-tested, not yet resized by hand) | Embedded on macOS missing (#485) |
+| Editors: VST3 | — | ✅ macOS (verified with a commercial pitch editor), Windows (verified with a free JUCE compressor) and Linux/X11 through XWayland on Wayland (verified with Graillon and Surge XT Effects); on macOS and Windows, resizable views (`canResize`) get a resizable window, user resizes negotiated through `checkSizeConstraint`/`onSize` (fixture-tested; not yet resized by hand with a commercial plugin) | Resizing on Linux/X11; content scaling (`IPlugViewContentScaleSupport`) |
+| Editors: AU | — | 🟡 Cocoa views (AUv2) in a host window, verified with the Apple units that have one | AUv3 view controllers not hosted (AUv3 extensions are not loaded yet) |
 | Multiple editor pages | ✅ | 🟡 | #6 |
 | macOS hardened-runtime entitlement for third-party code | ✅ | ❌ | #153, #149 — signed builds refuse third-party VST3 |
 | Sidechain / key input | ✅ | ❌ | All three hosts |
@@ -58,9 +58,24 @@ User report #152: a saved instrument level does not reach the bounce.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-22 | minor | Offline renders run hosted instruments on silence for a quarter of a second first, then wait as long in real time, so a note at the very start keeps its attack and is not cut off (#2958) |
+| 2026-12-22 | trivial | Audio Units are told when they render offline, as VST3 and CLAP plugins are |
+| 2026-12-22 | trivial | In the app, `mix.plugin_params` with `probe` no longer loads a hosted plugin that isn't running in its slot; `track.view` stores a plugin parameter given by name under its id, so the lane on show is the one edits write to |
+| 2026-12-21 | minor | Reverb: IR Reverb (`ir_reverb`) plays an impulse response from an audio file (#1118); 29 processors + 3 instruments |
+| 2026-12-10 | trivial | The desktop app no longer loads a temporary plugin to read parameter text; text for a plugin not yet running in its slot (as right after an insert) is refused with a reason, also over an MCP connection to the app; the CLI and MCP without the app still load one |
+| 2026-12-10 | minor | Editors: AU Cocoa views open in a host window on macOS (#501) |
+| 2026-12-10 | minor | Editors: resizable VST3 editor windows (macOS, Windows) and embedded CLAP editor windows (Windows) follow the plugin's size constraints (fixture- and unit-tested) |
 | 2026-11-09 | trivial | Modulation: Frequency Shifter (`freq_shifter`); 28 processors + 3 instruments |
 | 2026-11-02 | minor | Offline renders give hosted plugins main-thread time between blocks: CLAP callbacks and restarts, VST3 latency read again; a latency found on the first block restarts the render (#1287) |
 | 2026-10-27 | minor | Editors: VST3 and embedded CLAP editors on Linux/X11, with the host run loop (VST3 `IRunLoop`, CLAP timer and fd support) (#527) |
+| 2026-11-12 | trivial | Text and a probe use the live instance only when the slot holds the same plugin; otherwise a temporary one |
+| 2026-11-12 | trivial | Text parameter values are read in the units `display` shows: built-ins now accept their own display (`-3 dB`, `1.2 kHz`), as hosted plugins accept theirs |
+| 2026-10-25 | trivial | `automation.clear` removes a replaced plugin's lane by its exact stored id. A plugin key is at most 200 characters, including on an empty slot |
+| 2026-10-25 | trivial | Parameter keys accept an id, a number, or a name (case-insensitive; ids win). The session stores the id. An empty automation slot keeps the parsed key |
+| 2026-10-25 | trivial | In the app, parameter text and mix.plugin_params probe read the live plugin instance instead of creating a temporary one |
+| 2026-10-25 | trivial | Plugin parameters accept text: a Toggle/Choice label or the plugin's own text (`mix.insert`, `mix.insert_param`, `mix.insert_params`, `mix.instrument`, `mix.instrument_param`) |
+| 2026-10-25 | trivial | `mix.plugin_params` lists parameter ids, metadata and stored/default values for built-in and hosted inserts and instruments (#1065) |
+| 2026-10-25 | trivial | Hosted instruments' parameters: `mix.insert_param`/`mix.insert_params` take `slot: "instrument"`, `mix.instrument_param` sets hosted instruments, `plugin:instrument:<id>` automation, numeric parameter ids (#1065) |
 | 2026-10-25 | trivial | Auto Pan: constant-power balance of the left and right channels; stereo passes unchanged at the center |
 | 2026-10-24 | minor | AudioSuite speed ramps (`speed_ramp`): down to a stop and up from one, Fit To or Extend, fades on or off |
 | 2026-10-24 | minor | Auto Pan: LFO and envelope panning of stereo tracks; built-in count 27 processors + 3 instruments |
