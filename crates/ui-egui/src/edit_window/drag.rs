@@ -314,6 +314,9 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
             let _ = app.engine.execute("view.scroll", &json!({"by_px": out.x * k}));
         }
         app.edit_layout.scroll_by(out.y * k, tl.height());
+        // Drawn where it is after the scroll: a release without another move then drops it there.
+        let scrolled = app.engine.session_arc();
+        super::folder_block::drive(app, ctx, &scrolled, tl, Some(p));
         ctx.request_repaint();
     }
 }

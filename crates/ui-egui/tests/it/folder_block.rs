@@ -171,3 +171,70 @@ fn a_block_with_a_locked_clip_stays_and_says_why() {
     assert_eq!(starts(h.state().engine.session()), before);
     assert!(h.state().ui.status.contains("locked"), "{}", h.state().ui.status);
 }
+
+/// Drags the first block's body right by 60 points in Spot mode. Returns the block as it was.
+fn spot_move(h: &mut Harness<'_, SoundApp>) -> Block {
+    let block = first(h);
+    h.state_mut().run("edit.mode", json!({"mode": "spot"})).unwrap();
+    h.run_steps(2);
+    let from = pos2(x(h, block.range.start) + 40.0, lane(h).max.y - 6.0);
+    drag(h, from, from + vec2(60.0, 0.0));
+    block
+}
+
+fn field(h: &Harness<'_, SoundApp>, label: &str) -> String {
+    h.get_by_role_and_label(Role::TextInput, label).value().unwrap_or_default()
+}
+
+/// The first clip of a block may end before the block does (#3111).
+#[test]
+fn spot_mode_shows_and_sets_the_whole_blocks_end_when_it_moves() {
+    let mut h = edit("grabber");
+    // The first clip ends before the rest of its block does.
+    let (id, end) = {
+        let (s, block) = (h.state().engine.session(), first(&h));
+        let c = block.clips.iter().filter_map(|id| s.find_clip(*id)).min_by_key(|(_, c)| c.start).unwrap().1;
+        (c.id.0, c.end())
+    };
+    h.state_mut().run("edit.trim_clip", json!({"clip": id, "end": end - 96_000})).unwrap();
+    let before = starts(h.state().engine.session());
+    let block = spot_move(&mut h);
+    let s = h.state().engine.session_arc();
+    let len = block.range.end - block.range.start;
+    let earliest = block.clips.iter().filter_map(|id| s.find_clip(*id)).min_by_key(|(_, c)| c.start).unwrap().1;
+    assert_ne!(earliest.end(), block.range.end, "the fixture needs a first clip that ends early");
+    assert!(h.query_by_role_and_label(Role::TextInput, "Sync Point").is_none(), "a block has none");
+    let at = |text: String| s.parse_position(&text, s.edit.main_counter).unwrap();
+    let (start, end) = (at(field(&h, "Start")), at(field(&h, "End")));
+    let round = 4_800;
+    assert!((end - start - len).abs() < round && start > block.range.start, "{start}..{end}, the block is {len} long");
+
+    let to = s.format_position(block.range.end + 96_000, s.edit.main_counter);
+    let want = at(to.clone());
+    h.get_by_role_and_label(Role::TextInput, "End").focus();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.event(Event::Text(to));
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    let by = want - block.range.end;
+    let after = starts(h.state().engine.session());
+    for (id, start, end) in &before {
+        let moved = if block.clips.iter().any(|c| c.0 == *id) { by } else { 0 };
+        assert!(after.contains(&(*id, start + moved, end + moved)), "clip {id}: {after:?}");
+    }
+}
+
+/// A clip locked while the dialog is open: nothing moves, so the block stays in line.
+#[test]
+fn a_clip_locked_while_the_spot_dialog_is_open_keeps_the_whole_block() {
+    let mut h = edit("grabber");
+    let block = spot_move(&mut h);
+    h.state_mut().run("clip.edit_lock", json!({"clips": [block.clips[1].0]})).unwrap();
+    let before = starts(h.state().engine.session());
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(starts(h.state().engine.session()), before);
+    assert!(h.state().ui.status.contains("locked"), "{}", h.state().ui.status);
+}

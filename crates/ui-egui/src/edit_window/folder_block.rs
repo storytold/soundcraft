@@ -207,9 +207,56 @@ pub(super) fn release(app: &mut SoundApp, drag: &BlockDrag) {
         let spot = Spot::trim_block(drag.folder, drag.block.clone(), drag.part == Part::Start, drag.edge().saturating_add(drag.by), s);
         spot_or_run(app, Some(spot));
     } else if s.edit.edit_mode == soundcraft_model::EditMode::Spot {
-        let spot = Spot::clips(s, drag.block.clips.clone(), None, drag.by).map(|spot| spot.copying(drag.copy));
-        spot_or_run(app, spot);
+        if let Some(why) = engine::move_refusal(s, &drag.block) {
+            refuse_drop(app, crate::localization::error_text(why));
+            return;
+        }
+        let spot = Spot::move_block(drag.folder, drag.block.clone(), drag.by, drag.copy, s);
+        spot_or_run(app, Some(spot));
     } else {
         let _ = app.run("edit.move_block", json!({"track": track, "at": at, "by": drag.by, "copy": drag.copy}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, accesskit::Role};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    /// Held past the edge, the timeline scrolls: the block is drawn under the pointer as it is after that, where
+    /// letting go drops it.
+    #[test]
+    fn a_block_held_past_the_edge_is_drawn_where_it_would_land() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.run("track.move_to_new_folder", json!({"tracks": ["Kick", "Snare", "Hats"], "name": "Drums"})).unwrap();
+        app.run("track.folder_toggle", json!({"track": "Drums", "open": false})).unwrap();
+        app.run("window.edit", json!({})).unwrap();
+        app.run("edit.mode", json!({"mode": "slip"})).unwrap();
+        app.run("edit.tool", json!({"tool": "grabber"})).unwrap();
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1300.0, 900.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(5);
+        let lane = h.get_by_role_and_label(Role::Image, "Drums clip preview").rect();
+        let (from, to) = (pos2(lane.min.x + 60.0, lane.max.y - 6.0), pos2(lane.max.x + 60.0, lane.max.y - 6.0));
+        h.event(Event::PointerMoved(from));
+        h.run_steps(2);
+        h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        for at in [from + egui::vec2(30.0, 0.0), to] {
+            h.event(Event::PointerMoved(at));
+            h.run_steps(2);
+        }
+        let app = h.state();
+        let s = app.engine.session();
+        let Some(Gesture::Block(drag)) = &app.gesture else { panic!("no block is held") };
+        assert!(s.edit.zoom.scroll > 0, "it scrolled");
+        let tl = crate::edit_window::rect(app.edit_layout.timeline);
+        assert_eq!(drag.by, sample_at(s, tl, to.x) - drag.grab_at);
     }
 }

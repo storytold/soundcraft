@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Folder Block",
             [],
             None,
-            "{track: folder, at: position inside the block, by?: samples, to?: position for the block's start (Grid modes snap it), copy?: bool (copies them there and leaves them)} — a folder's clips that overlap in time are one block, whichever of its tracks they are on; moves them all by the same amount, on their own tracks. Refused in Shuffle, and when one of them is locked",
+            "{track: folder, at: position inside the block, by?: samples, to?: position for the block's start (Grid modes snap it), copy?: bool (copies them there and leaves them), clips?: [[id, start, end]] (the clips the block must still have, where they must still be, or it is refused)} — a folder's clips that overlap in time are one block, whichever of its tracks they are on; moves them all by the same amount, on their own tracks. Refused in Shuffle, and when one of them is locked",
             has_tracks,
             move_block
         ),
@@ -130,12 +130,21 @@ fn block_param(e: &Engine, cmd: &str, p: &Value) -> Result<Block> {
     block_at(e.session(), folder, at).ok_or_else(|| bad(cmd, "the folder has no clips there"))
 }
 
+/// Refuses when `clips` was passed and `block` holds other clips by now, or holds them somewhere else.
+fn unchanged(s: &Session, cmd: &str, block: &Block, p: &Value) -> Result<()> {
+    let Some(expected) = p.get("clips") else { return Ok(()) };
+    let expected: HashSet<&Value> = expected.as_array().into_iter().flatten().collect();
+    let now: Vec<Value> = clips_in(s, block).iter().map(|(_, c)| json!([c.id, c.start, c.end()])).collect();
+    if expected == now.iter().collect() { Ok(()) } else { Err(bad(cmd, "the folder's clips have changed since: try again")) }
+}
+
 fn move_block(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "edit.move_block";
     let block = block_param(e, CMD, p)?;
     let (by, to) = (position_param(e, CMD, p, "by")?, position_param(e, CMD, p, "to")?);
     let copy = flag_param(p, CMD, "copy")?;
     let s = e.session();
+    unchanged(s, CMD, &block, p)?;
     if let Some(why) = move_refusal(s, &block) {
         return Err(bad(CMD, why));
     }
@@ -161,13 +170,7 @@ fn trim_block(e: &mut Engine, p: &Value) -> Result<Value> {
     if start.is_none() && end.is_none() {
         return Err(bad(CMD, "pass `start` and/or `end`"));
     }
-    if let Some(expected) = p.get("clips") {
-        let expected: HashSet<&Value> = expected.as_array().into_iter().flatten().collect();
-        let now: Vec<Value> = clips_in(e.session(), &block).iter().map(|(_, c)| json!([c.id, c.start, c.end()])).collect();
-        if expected != now.iter().collect() {
-            return Err(bad(CMD, "the folder's clips have changed since: try again"));
-        }
-    }
+    unchanged(e.session(), CMD, &block, p)?;
     // Both edges are worked out before the session changes, so a refusal leaves it alone.
     let mut s = e.session().clone();
     let mut changed = HashSet::new();
