@@ -455,16 +455,18 @@ fn step_input(e: &mut Engine, p: &Value) -> Result<Value> {
         // A clip starting at `at` wins over one that merely ends there.
         midi.clone().find(|c| c.range().contains(at)).or_else(|| midi.find(|c| c.end() == at)).map(|c| c.id)
     });
+    // The step's clip ends here at the latest: the one behind it stays whole.
+    let next_start = s.track(t).and_then(|tr| tr.clips().iter().filter(|c| c.start > at && Some(c.id) != host).map(|c| c.start).min());
+    let clip_end = end.min(next_start.unwrap_or(Samples::MAX));
     let host = match host {
         Some(h) => h,
         None => {
             let cid = s.new_clip_id();
             let name = s.track(t).map(|x| x.name.clone()).unwrap_or_default();
-            crate::edit::place_clip(s, t, Clip::midi(cid, name, at, (end - at).max(1), soundcraft_midi::Sequence::default()));
+            crate::edit::place_clip(s, t, Clip::midi(cid, name, at, (clip_end - at).max(1), soundcraft_midi::Sequence::default()));
             cid
         }
     };
-    let next_start = s.track(t).and_then(|tr| tr.clips().iter().filter(|c| c.start > at && c.id != host).map(|c| c.start).min());
     let tempo = s.tempo.clone();
     let mut added = 0;
     if let Some(c) = s.find_clip_mut(host) {
@@ -479,7 +481,7 @@ fn step_input(e: &mut Engine, p: &Value) -> Result<Value> {
             sequence.sort();
         }
         if end > c.end() {
-            c.trim_end_to(end.min(next_start.unwrap_or(Samples::MAX)));
+            c.trim_end_to(clip_end);
         }
     }
     if bool_or(p, "advance", true) {
@@ -952,6 +954,29 @@ mod tests {
             _ => panic!(),
         }
         assert_eq!(e.session().edit.selection.start, 3 * 24_000);
+    }
+
+    #[test]
+    fn step_input_in_front_of_a_clip_leaves_that_clip_whole() {
+        // A quarter note takes 24,000 samples here. One clip begins and one also ends inside the first.
+        for end in [96_000, 18_000] {
+            for rest in [false, true] {
+                let (mut e, t) = midi_engine();
+                let next = e.execute("midi.new_clip", &json!({"track": t.0, "start": 12_000, "end": end})).unwrap()["clip"].clone();
+                let next = ClipId(next.as_u64().unwrap());
+                e.execute("midi.note_add", &json!({"clip": next, "pitch": 72, "start_ticks": 0, "length_ticks": 120})).unwrap();
+                let before = e.session().find_clip(next).unwrap().1.clone();
+                e.execute("edit.select", &json!({"tracks": [t.0], "start": 0})).unwrap();
+                let step = e.execute("event.step_input", &json!({"pitch": 60, "duration": "1/4", "rest": rest})).unwrap();
+                let clips = e.session().track(t).unwrap().clips();
+                assert_eq!(clips.len(), 2);
+                assert_eq!((json!(clips[0].id), clips[0].range()), (step["clip"].clone(), Range::new(0, 12_000)));
+                let ClipContent::Midi { sequence } = &clips[0].content else { panic!("a MIDI clip") };
+                let lengths: Vec<i64> = sequence.notes.iter().map(|n| n.length).collect();
+                assert_eq!(lengths, if rest { vec![] } else { vec![TICKS_PER_QUARTER] }, "the note keeps the step's length");
+                assert_eq!(clips[1], before);
+            }
+        }
     }
 
     #[test]
