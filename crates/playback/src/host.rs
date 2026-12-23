@@ -82,7 +82,7 @@ pub(crate) struct Listed {
     /// What [`AudioConfig::output`] and [`AudioConfig::input`] hold to choose it.
     pub(crate) id: String,
     pub(crate) name: String,
-    /// What tells it apart from its neighbours (`"2 ch · USB"`, `"direct · hw:CARD=0,DEV=0"`);
+    /// What tells it apart from its neighbours (`"2 ch · USB"`, `"direct · hw:CARD=USB,DEV=0"`);
     /// may be empty.
     pub(crate) detail: String,
     /// Every configuration the device offers; for a JACK port group the one the server runs at.
@@ -200,26 +200,24 @@ pub(crate) fn pick(cfg: &AudioConfig, direction: Direction) -> Option<cpal::Host
 }
 
 /// Whether `host` has a default device for `direction`. `automatic` is for a host nobody asked
-/// for (the automatic order, see [`pick`]): PipeWire then also needs a sink to play to. Its
-/// default output is a stand-in that exists as soon as the graph has any audio node, a lone
-/// microphone included, and a stream opened on it would play to nothing while ALSA could play.
+/// for (the automatic order, see [`pick`]): PipeWire then also needs a sink to play to, or a source
+/// to record. Its defaults are stand-ins that exist as soon as the graph has any audio node, a lone
+/// microphone or another application's stream included, and a stream opened on one would play to
+/// nothing, or record silence, while ALSA could do better.
 pub(crate) fn has_default(host: &cpal::Host, direction: Direction, automatic: bool) -> bool {
-    use cpal::traits::{DeviceTrait, HostTrait};
+    use cpal::traits::HostTrait;
     match direction {
         // cpal always has a JACK input. Without the ports Default connects to it would record
         // silence, so JACK then only counts when it was asked for and has an interface to choose.
         Direction::Input => {
             host.default_input_device().is_some()
                 && (default_ports(direction, host).is_none_or(|ports| ports > 0) || (!automatic && !listed(host, direction).is_empty()))
+                && (!automatic || host.id().to_string() != "pipewire" || pipewire_source(&pipewire_nodes(host, direction)))
         }
         Direction::Output if host.default_output_device().is_none() => false,
         Direction::Output if !automatic => true,
         Direction::Output => match host.id().to_string().as_str() {
-            "pipewire" => {
-                let all = host.devices().into_iter().flatten();
-                let nodes: Vec<_> = all.filter_map(|d| Some((d.id().ok()?.to_string(), d.supports_output(), d.supports_input()))).collect();
-                pipewire_sink(&nodes)
-            }
+            "pipewire" => pipewire_sink(&pipewire_nodes(host, direction)),
             // cpal connects the stream to the system ports, and succeeds, connected to nothing,
             // when there are none.
             "jack" => default_ports(direction, host).is_none_or(|ports| ports > 0),
@@ -228,7 +226,22 @@ pub(crate) fn has_default(host: &cpal::Host, direction: Direction, automatic: bo
     }
 }
 
-/// Whether PipeWire has something to play to, from its devices as (id, plays, records). cpal
+/// PipeWire's devices as (id, plays, records). For the input without the nameless ones: those are
+/// streams of other applications, and one that records looks like a source otherwise.
+fn pipewire_nodes(host: &cpal::Host, direction: Direction) -> Vec<(String, bool, bool)> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let named = |d: &cpal::Device| d.description().is_ok_and(|x| !matches!(x.name().trim(), "" | "unknown"));
+    let all = host.devices().into_iter().flatten().filter(|d| direction == Direction::Output || named(d));
+    all.filter_map(|d| Some((d.id().ok()?.to_string(), d.supports_output(), d.supports_input()))).collect()
+}
+
+/// Whether PipeWire has an input of its own to record, from [`pipewire_nodes`]: a source records
+/// only, and recording a sink is a choice to make, not a default.
+fn pipewire_source(nodes: &[(String, bool, bool)]) -> bool {
+    nodes.iter().any(|(id, plays, records)| *records && !*plays && !pipewire_alias(id))
+}
+
+/// Whether PipeWire has something to play to, from [`pipewire_nodes`]. cpal
 /// lists what can be played to (a sink, also an internal one, and a duplex node) as a device
 /// for both directions, since a sink can be recorded; a source records only and another
 /// application's stream plays only. Its stand-ins for the default say nothing.
@@ -307,8 +320,7 @@ pub(crate) fn listed(host: &cpal::Host, direction: Direction) -> Vec<Listed> {
         Direction::Output => host.default_output_device(),
         Direction::Input => host.default_input_device(),
     }
-    .and_then(|d| d.id().ok())
-    .map(|id| id.to_string());
+    .and_then(|d| crate::devices::device_id(&d));
     let mut names: Vec<String> = Vec::new();
     // (monitor of an output, entry): real inputs are listed before monitors.
     let mut out: Vec<(bool, Listed)> = Vec::new();
@@ -317,8 +329,7 @@ pub(crate) fn listed(host: &cpal::Host, direction: Direction) -> Vec<Listed> {
             Direction::Output => d.supports_output(),
             Direction::Input => d.supports_input(),
         };
-        let (Ok(id), true) = (d.id(), fits) else { continue };
-        let id = id.to_string();
+        let (Some(id), true) = (crate::devices::device_id(&d), fits) else { continue };
         if out.iter().any(|(_, x)| x.id == id) {
             continue;
         }
@@ -553,7 +564,10 @@ mod tests {
         // Nothing but the stand-ins, only a microphone, or also another application's stream.
         assert!(!pipewire_sink(&with(&[])));
         assert!(!pipewire_sink(&with(std::slice::from_ref(&microphone))));
-        assert!(!pipewire_sink(&with(&[microphone.clone(), browser])));
+        assert!(!pipewire_sink(&with(&[microphone.clone(), browser.clone()])));
+        // Nor is there an input without a microphone: a sink is recorded only when it is chosen.
+        assert!(!pipewire_source(&with(&[browser, sink.clone()])));
+        assert!(pipewire_source(&with(&[microphone.clone(), sink.clone()])));
         // A sink (cpal lists it for both directions): PipeWire is taken.
         assert!(pipewire_sink(&with(&[microphone, sink])));
     }

@@ -139,7 +139,8 @@ impl AudioConfig {
     /// ([`Self::system_for`]). If it is a name, the next run looks it up on `forced`, as this run
     /// does already; clearing it would lose the choice without a word. When `forced` does not
     /// serve both directions, or the other one is a name or Default, and what was chosen are ids,
-    /// the saved system stays: the ids need no other, and that direction does.
+    /// the saved system stays: the ids need no other, and that direction does. With no system
+    /// saved, `forced` is: the automatic order would pass the chosen ids over.
     fn kept_with(mut self, before: &AudioConfig, forced: &str, serves: impl Fn(crate::host::Direction) -> bool) -> AudioConfig {
         use crate::host::Direction;
         let key = |cfg: &AudioConfig| cfg.system.as_deref().and_then(crate::host::host_key);
@@ -267,8 +268,23 @@ pub(crate) fn device_name(d: &cpal::Device) -> Option<String> {
     }
 }
 
-fn device_id(d: &cpal::Device) -> Option<String> {
-    d.id().ok().map(|id| id.to_string())
+/// The id a device is listed and remembered by.
+pub(crate) fn device_id(d: &cpal::Device) -> Option<String> {
+    let card_id = |number: u32| std::fs::read_to_string(format!("/proc/asound/card{number}/id")).ok();
+    d.id().ok().map(|id| lasting_id(&id.to_string(), card_id))
+}
+
+/// `id` with ALSA's own id of the card (`CARD=USB`) in place of its number, which is the order the
+/// cards turned up in: after a restart another interface can have it. `card_id` finds that id.
+fn lasting_id(id: &str, card_id: impl Fn(u32) -> Option<String>) -> String {
+    let by_card_id = || {
+        let (pcm, card) = id.strip_prefix("alsa:")?.split_once(":CARD=")?;
+        let (number, rest) = card.split_at(card.find(',').unwrap_or(card.len()));
+        let name = card_id(number.parse().ok()?)?;
+        let name = name.trim();
+        (!name.is_empty()).then(|| format!("alsa:{pcm}:CARD={name}{rest}"))
+    };
+    by_card_id().unwrap_or_else(|| id.to_string())
 }
 
 /// What the settings window needs to know about a listed device. Only formats the streams can
@@ -397,7 +413,11 @@ pub(crate) fn device(host: &cpal::Host, want: Option<&str>, output: bool) -> Opt
     if let Some(want) = want.filter(|w| !w.starts_with(crate::host::JACK_PORTS)) {
         let id = want.parse::<cpal::DeviceId>().ok();
         // An id finds any device of the host: a microphone is no output.
-        let by_id = id.as_ref().and_then(|id| host.device_by_id(id)).filter(|d| if output { d.supports_output() } else { d.supports_input() });
+        let fits = |d: &cpal::Device| if output { d.supports_output() } else { d.supports_input() };
+        // As it is listed first: cpal does not know ALSA's `sysdefault:CARD=USB` by its own id, nor
+        // a card's `hw` by the id of the card.
+        let listed = || host.devices().ok()?.find(|d| device_id(d).as_deref() == Some(want) && fits(d));
+        let by_id = id.as_ref().and_then(|id| listed().or_else(|| host.device_by_id(id).filter(fits)));
         let found = by_id.or_else(|| {
             if output { host.output_devices().ok() } else { host.input_devices().ok() }
                 .and_then(|mut ds| ds.find(|d| d.description().is_ok_and(|description| description.name() == want)))
@@ -790,6 +810,25 @@ mod tests {
     }
 
     /// Preferences written before devices had ids hold the system's and the devices' names.
+    /// Card 0 is another interface after a restart; its own id goes with it.
+    #[test]
+    fn an_alsa_device_is_remembered_by_the_id_of_its_card() {
+        let cards = |number: u32| ["USB\n", "Microphone\n", ""].get(number as usize).map(ToString::to_string);
+        for (id, kept) in [
+            ("alsa:hw:CARD=0,DEV=0", "alsa:hw:CARD=USB,DEV=0"),
+            ("alsa:plughw:CARD=1,DEV=2", "alsa:plughw:CARD=Microphone,DEV=2"),
+            ("alsa:sysdefault:CARD=1", "alsa:sysdefault:CARD=Microphone"),
+            // Nothing to put there, or nothing to replace.
+            ("alsa:hw:CARD=2,DEV=0", "alsa:hw:CARD=2,DEV=0"),
+            ("alsa:hw:CARD=7,DEV=0", "alsa:hw:CARD=7,DEV=0"),
+            ("alsa:hw:CARD=USB,DEV=0", "alsa:hw:CARD=USB,DEV=0"),
+            ("alsa:pipewire", "alsa:pipewire"),
+            ("other:hw:CARD=0,DEV=0", "other:hw:CARD=0,DEV=0"),
+        ] {
+            assert_eq!(lasting_id(id, cards), kept);
+        }
+    }
+
     #[test]
     fn names_from_older_preferences_become_ids() {
         let device = |id: &str, name: &str| info(id, name, &[range(2, 48_000, 48_000, cpal::SampleFormat::F32)]);

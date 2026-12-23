@@ -296,13 +296,19 @@ pub(super) fn connect_default_input() -> Result<(), String> {
 }
 
 /// The connections cpal makes for an input stream on Default: its ports (`mine`) on the `system`
-/// ones, first to first. A surplus on either side is left alone.
+/// ones, first to first. A surplus on either side is left alone, except for a mono stream and a
+/// default with one port: the recorder opens the one for the other.
 fn plan_default(mut mine: Vec<String>, system: &[String]) -> Result<Vec<Wire>, String> {
     if system.is_empty() {
         return Err("there is no default input, so this would record silence. Choose an input in Setup › Playback Engine".into());
     }
     if mine.is_empty() {
         return Err("the stream's JACK ports were not found".into());
+    }
+    // The stream was made for another default than the one there is now. In mono it would leave
+    // the other inputs out; with more channels than one, all but the first would be silent.
+    if (mine.len() == 1) != (system.len() == 1) {
+        return Err("the default input changed while it was being opened. Try again".into());
     }
     mine.sort_by_key(|port| channel_index(port));
     Ok(mine.iter().zip(system).map(|(port, hw)| wire(Direction::Input, port, hw)).collect())
@@ -388,7 +394,11 @@ mod tests {
             assert_eq!(graph.sorted(), wires(&all));
         }
         // Nothing to connect: no input, rather than silence.
-        assert!(plan_default(mine, &[]).is_err());
+        assert!(plan_default(mine.clone(), &[]).is_err());
+        // The default became another interface after the stream was made for it.
+        assert!(plan_default(mine.clone(), &system[..1]).is_err());
+        assert!(plan_default(mine[..1].to_vec(), &system).is_err());
+        assert_eq!(plan_default(mine[..1].to_vec(), &system[..1]).map(|wires| wires.len()), Ok(1));
     }
 
     /// What PipeWire's JACK library lists on a laptop with a USB interface.
