@@ -256,6 +256,45 @@ fn a_change_made_by_a_command_while_the_dialog_is_open_is_kept() {
     assert_eq!(h.state().ui.shortcuts.shortcut_of("window.shortcuts").as_deref(), Some("Cmd+Alt+K"));
 }
 
+/// Cancel undoes what the person did in the dialog and nothing a command did meanwhile, also when the dialog is closed
+/// before it was drawn again.
+#[test]
+fn cancel_undoes_the_edits_made_in_the_dialog_and_no_command() {
+    for drawn in [true, false] {
+        let mut h = dialog(demo(), "window.shortcuts");
+        edit(&mut h, "window.shortcuts");
+        press(&mut h, CMD_ALT, Key::K);
+        h.state_mut().run("ui.shortcut", json!({"command": "session.save", "shortcut": "F9"})).unwrap();
+        if drawn {
+            h.run_steps(3);
+            click(&mut h, "Cancel");
+        } else {
+            h.state_mut().run("window.shortcuts", json!({})).unwrap();
+            h.run_steps(3);
+        }
+        assert!(!h.state().ui.show_shortcuts);
+        assert_eq!(h.state().ui.shortcuts.shortcut_of("window.shortcuts"), None, "drawn: {drawn}: the person's edit is undone");
+        assert_eq!(h.state().ui.shortcuts.shortcut_of("session.save").as_deref(), Some("F9"), "drawn: {drawn}: the command's stays");
+    }
+}
+
+/// `ui.set` takes the whole state in and out. What Cancel goes back to is not part of what is saved, and stays; shortcuts
+/// set that way are a command's change like any other.
+#[test]
+fn cancel_still_undoes_the_edits_after_the_ui_state_is_set() {
+    for (patch, after) in
+        [(json!({"narrow_mix": true}), json!({})), (json!({"shortcuts": {"session.save": ["F9"]}}), json!({"session.save": ["F9"]}))]
+    {
+        let mut h = dialog(demo(), "window.shortcuts");
+        edit(&mut h, "window.shortcuts");
+        press(&mut h, CMD_ALT, Key::K);
+        h.state_mut().run("ui.set", patch.clone()).unwrap();
+        h.run_steps(3);
+        click(&mut h, "Cancel");
+        assert_eq!(serde_json::to_value(&h.state().ui.shortcuts).unwrap(), after, "{patch}");
+    }
+}
+
 /// Recalling a window configuration arranges the windows. The shortcuts stay as they are, whether it was saved before
 /// they could be changed or with others, and an open dialog still goes back to what it opened with.
 #[test]

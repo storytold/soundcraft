@@ -20,17 +20,46 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         if app.framework_dialogs.cancel::<HostedShortcuts>(ctx) {
             finish(app);
         }
-        return;
+    } else if !app.framework_dialogs.is_open::<HostedShortcuts>() {
+        app.ui.shortcut_edit = Some(app.ui.shortcuts.clone());
+        open(app, ctx.os().is_mac());
     }
-    let shown = app.ui.shortcut_edit.as_ref().is_some_and(|e| e.shown == app.ui.shortcuts);
-    if shown && app.framework_dialogs.is_open::<HostedShortcuts>() {
-        return;
-    }
-    let mac = ctx.os().is_mac();
+}
+
+/// Opens the dialog with the shortcuts as they are now, in the place of one that is open.
+fn open(app: &mut SoundApp, mac: bool) {
     app.framework_dialogs.open(HostedShortcuts::new(app.ui.shortcuts.shared(mac)).options(options(mac)));
     // The one it took the place of was not answered by the person.
     let _ = app.framework_dialogs.take::<HostedShortcuts>();
-    app.ui.shortcut_edit = Some(keymap::Editing { before: app.ui.shortcuts.clone(), shown: app.ui.shortcuts.clone() });
+}
+
+/// Makes a change to the shortcuts that a command asked for. While the dialog is open the change is made in what Cancel
+/// goes back to as well, so that Cancel undoes only what the person did there, and the dialog opens again with it at
+/// once: no answer to it is from before the change.
+pub(crate) fn change<T>(app: &mut SoundApp, change: impl Fn(&mut keymap::Rebinds) -> T) -> T {
+    finish(app);
+    let was = app.ui.shortcuts.clone();
+    let answer = change(&mut app.ui.shortcuts);
+    keymap::sync(&app.ui.shortcuts);
+    if let Some(before) = &mut app.ui.shortcut_edit {
+        change(before);
+        if app.ui.shortcuts != was {
+            open(app, keymap::on_mac(app));
+        }
+    }
+    answer
+}
+
+/// Puts `state`, which `ui.set` read back from its saved form, in place of the UI state. What Cancel goes back to is not
+/// saved, so it is kept here. Shortcuts the call set (`set`) are a command's change like any other.
+pub(crate) fn put_state(app: &mut SoundApp, state: crate::UiState, set: bool) {
+    let before = app.ui.shortcut_edit.take();
+    app.ui = state;
+    app.ui.shortcut_edit = before;
+    if set {
+        let shortcuts = app.ui.shortcuts.clone();
+        change(app, |r| r.clone_from(&shortcuts));
+    }
 }
 
 /// Puts what was changed in the dialog in force, and takes its answer: right after the dialogs ran.
@@ -39,16 +68,13 @@ pub(crate) fn finish(app: &mut SoundApp) {
         && dialog.take_outcomes().iter().any(|o| matches!(o, Outcome::Changed))
     {
         app.ui.shortcuts.follow(dialog.keymap());
-        if let Some(edit) = &mut app.ui.shortcut_edit {
-            edit.shown = app.ui.shortcuts.clone();
-        }
         keymap::sync(&app.ui.shortcuts);
     }
     let Some(answer) = app.framework_dialogs.take::<HostedShortcuts>() else { return };
-    let edit = app.ui.shortcut_edit.take();
-    match (answer, edit) {
+    let before = app.ui.shortcut_edit.take();
+    match (answer, before) {
         (DialogResult::Ok(answer), _) => app.ui.shortcuts.follow(&answer.keymap),
-        (_, Some(edit)) => app.ui.shortcuts = edit.before,
+        (_, Some(before)) => app.ui.shortcuts = before,
         (_, None) => {}
     }
     app.ui.show_shortcuts = false;

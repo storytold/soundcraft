@@ -326,14 +326,10 @@ fn catalog(mac: bool) -> Vec<CommandDef> {
         .collect()
 }
 
-/// What the Keyboard Shortcuts dialog was opened with. Not saved.
-#[derive(Debug, Clone)]
-pub struct Editing {
-    /// The changes as they were when it opened, which Cancel goes back to.
-    pub before: Rebinds,
-    /// The changes as the dialog has them. Others in [`crate::UiState::shortcuts`] were made while
-    /// it was open, by a command: it opens again with those.
-    pub shown: Rebinds,
+/// Whether the app runs on macOS, for a command, which is given no context (asked of the last one drawn in, so the web
+/// build in a Mac browser agrees).
+pub(crate) fn on_mac(app: &crate::SoundApp) -> bool {
+    app.docking_context.as_ref().map_or_else(egui::os::OperatingSystem::from_target_os, egui::Context::os).is_mac()
 }
 
 /// The label of a command, in the interface language.
@@ -347,6 +343,7 @@ pub fn label_of(id: &str) -> String {
 /// every command, its default back. Returns `{command, shortcut, default, changed, replaced}`:
 /// `replaced` is the command that had those keys before, if any.
 pub fn command(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use crate::panels::keyboard_shortcuts::change;
     use serde_json::{Value, json};
     let id = p.get("command").and_then(Value::as_str);
     let reset = match p.get("reset") {
@@ -360,8 +357,7 @@ pub fn command(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde
         if let Some(id) = id {
             known(id).ok_or_else(|| format!("no command `{id}`"))?;
         }
-        app.ui.shortcuts.reset(id);
-        sync(&app.ui.shortcuts);
+        change(app, |r| r.reset(id));
         let Some(id) = id else { return Ok(json!({"reset": "all"})) };
         return Ok(state(&app.ui.shortcuts, id, None));
     }
@@ -373,9 +369,10 @@ pub fn command(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde
         Value::String(s) => Some(s.as_str()),
         _ => return Err("`shortcut` must be a chord such as \"Cmd+Shift+X\", or null for none".into()),
     };
-    let replaced = chord.and_then(|c| app.ui.shortcuts.holder_of(c, id));
-    app.ui.shortcuts.set(id, chord)?;
-    sync(&app.ui.shortcuts);
+    let replaced = change(app, |r| {
+        let holder = chord.and_then(|c| r.holder_of(c, id));
+        r.set(id, chord).map(|()| holder)
+    })?;
     Ok(state(&app.ui.shortcuts, id, replaced))
 }
 
