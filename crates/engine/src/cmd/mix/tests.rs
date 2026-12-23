@@ -2928,7 +2928,8 @@ fn widening_a_mono_aux_names_the_plugins_made_again() {
     let many = |slot: usize| json!({"tracks": [aux, other], "slot": slot, "plugin": "plate_reverb"});
     assert!(e.plugin_slots_moved("mix.insert", &many(2)).is_empty(), "only the empty track takes it");
     assert_eq!(e.plugin_slots_moved("mix.insert", &many(5)), [(aux, 2)]);
-    for params in [json!(42), json!({"no such parameter": 1})] {
+    let known = super::super::clap::plugin_info("plate_reverb").unwrap().params[0].id;
+    for params in [json!(42), json!({"no such parameter": 1}), json!({ known: true }), json!({ known: null })] {
         let mut refused = many(5);
         refused["params"] = params;
         assert!(e.plugin_slots_moved("mix.insert", &refused).is_empty(), "a call the insert refuses: {refused}");
