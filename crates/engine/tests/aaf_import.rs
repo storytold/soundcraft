@@ -2078,6 +2078,79 @@ fn an_omf_with_embedded_audio_imports_its_edits_gain_and_fades() {
     assert!(pcm.iter().enumerate().all(|(i, s)| *s == f32::from(i as i16) / 32768.0), "the embedded samples come in unchanged");
 }
 
+/// Replaces every `from` in the file at `path` with `to` of the same length: what the shared writer never writes.
+fn patch(path: &std::path::Path, from: &[u8], to: &[u8]) {
+    assert_eq!(from.len(), to.len());
+    let mut bytes = std::fs::read(path).unwrap();
+    let at: Vec<usize> = bytes.windows(from.len()).enumerate().filter(|(_, w)| *w == from).map(|(i, _)| i).collect();
+    assert!(!at.is_empty(), "nothing to replace");
+    for i in at {
+        bytes[i..i + to.len()].copy_from_slice(to);
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The OMF specification writes 29.97 fps as 2997/100. It is the same session as with 30000/1001, start timecode
+/// included.
+#[test]
+fn an_omf_at_2997_over_100_is_a_29_97_session() {
+    use craft_aaf::time::FrameRate;
+    let import = |rate: FrameRate| {
+        let f = DocAaf::new();
+        let mut c = sound_composition("Rate", rate, vec![cut(0, 0, 10)]);
+        c.start_tc = 108_000;
+        let path =
+            write_omf(&f, &craft_aaf::model::Document { compositions: vec![c], sources: vec![f.source("Take", 48000, true)], ..Default::default() });
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+        (e.session().frame_rate, e.session().timecode_start)
+    };
+    let standard = import(FrameRate { num: 30000, den: 1001 });
+    assert_eq!(import(FrameRate { num: 2997, den: 100 }), standard);
+    assert!(standard.1 > 0, "the start timecode is kept");
+}
+
+/// OMF has no clip name of its own: only the shared writer adds one. Without it a clip takes its source's name.
+#[test]
+fn an_omf_clip_without_a_name_takes_its_sources() {
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("Names", FrameRate::FPS_25, vec![cut(0, 0, 10)])],
+        sources: vec![f.source("Boom", 48000, true)],
+        ..Default::default()
+    };
+    let path = write_omf(&f, &doc);
+    patch(&path, b"FilmCraft:SCLP:ClipName", b"FilmCraft:SCLP:NoneName");
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+    let r = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    assert_eq!(e.session().tracks[0].clips()[0].name, "Boom");
+    assert!(r.to_string().contains("\"clip\":\"Boom\""), "the handle report names it too: {r}");
+}
+
+/// A fade a clip carries itself is not read, and the preview says so. A file without one gets no such notice.
+#[test]
+fn an_omf_with_fades_on_its_clips_says_they_were_not_imported() {
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("Fades", FrameRate::FPS_25, vec![cut(0, 0, 10)])],
+        sources: vec![f.source("Take", 48000, true)],
+        ..Default::default()
+    };
+    let path = write_omf(&f, &doc);
+    let noted = || {
+        let p = Engine::default().execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+        p.to_string().contains("clip fades were not imported")
+    };
+    assert!(!noted());
+    // The clip's name property becomes its fade length: any value but zero is a fade.
+    patch(&path, b"FilmCraft:SCLP:ClipName\0", b"OMFI:SCLP:FadeInLength\0\0");
+    assert!(noted());
+}
+
 /// An OMF whose edits use media files beside it, not embedded audio, is refused with a message that
 /// says so, before anything is imported.
 #[test]

@@ -55,6 +55,17 @@ fn number_compositions(doc: &mut Document) {
     }
 }
 
+/// Notes fades an OMF's clips carry themselves (OMF 2.1 `FadeInLength`, `FadeOutLength` and the composition's default):
+/// the shared reader reads only transitions between clips, and says nothing about these.
+fn note_clip_fades(bytes: &[u8], report: &mut craft_aaf::Report) {
+    const FADES: [&str; 3] = ["OMFI:SCLP:FadeInLength", "OMFI:SCLP:FadeOutLength", "OMFI:CMOB:DefFadeLength"];
+    let Ok(file) = craft_aaf::omf::bento::Container::open(bytes) else { return };
+    let set = |object: u32, name: &str| file.get(object, name).is_some_and(|v| v.iter().any(|b| *b != 0));
+    if file.object_ids().any(|object| FADES.iter().any(|name| set(object, name))) {
+        report.warn("clip fades were not imported");
+    }
+}
+
 impl Media {
     fn omf(file: impl std::io::Read, len: u64, report: &mut craft_aaf::Report) -> Result<Self> {
         use std::io::Read;
@@ -68,6 +79,7 @@ impl Media {
         }
         let mut doc = craft_aaf::omf::read(&bytes, report).map_err(|e| bad(format!("not a readable OMF file: {e}")))?;
         number_compositions(&mut doc);
+        note_clip_fades(&bytes, report);
         Ok(Media::Omf { doc, file_bytes: len })
     }
 
@@ -306,14 +318,16 @@ fn session(c: &Composition, warnings: &mut Vec<String>) -> Result<Session> {
         warnings.push(format!("No composition timecode: start=0, frame rate defaults to {}", s.frame_rate.label()));
         return Ok(s);
     }
+    // OMF writes 29.97 fps as 2997/100 (OMF 2.1): take the standard rate a rate this close stands for.
+    let rate = craft_aaf::time::FrameRate::from_f64(c.rate.as_f64());
     s.frame_rate = FrameRate::ALL
         .into_iter()
         .find(|r| {
             let (n, d) = r.rational();
-            i128::from(n) * i128::from(c.rate.den) == i128::from(d) * i128::from(c.rate.num) && r.is_drop() == c.drop
+            i128::from(n) * i128::from(rate.den) == i128::from(d) * i128::from(rate.num) && r.is_drop() == c.drop
         })
         .ok_or_else(|| bad("unsupported composition frame rate"))?;
-    s.timecode_start = Rational(c.start_tc.checked_mul(c.rate.den).ok_or_else(|| bad("timecode overflow"))?, c.rate.num)
+    s.timecode_start = Rational(c.start_tc.checked_mul(rate.den).ok_or_else(|| bad("timecode overflow"))?, rate.num)
         .samples(c.sample_rate)
         .map_err(|e| bad(e.to_string()))?;
     Ok(s)
@@ -603,6 +617,11 @@ fn source_window(reader: &Media, sr: u32, leaf: &mut Leaf, len: &mut i64, exact_
     Ok(frames)
 }
 
+/// The edit's name: the clip's own, or, as OMF has none on a clip, its source's.
+fn clip_name<'a>(reader: &'a Media, edit: &'a Edit) -> &'a str {
+    if edit.clip.name.is_empty() { &reader.document().sources[edit.leaf.index].name } else { &edit.clip.name }
+}
+
 struct Builder<'a> {
     reader: &'a Media,
     session: Session,
@@ -621,7 +640,7 @@ impl Builder<'_> {
         let mut clips = Vec::with_capacity(checked.edits.len());
         for edit in &checked.edits {
             let id = self.source_for_edit(edit)?;
-            let mut clip = Clip::audio(ClipId(self.session.alloc()), &edit.clip.name, id, edit.leaf.first, edit.start, edit.len);
+            let mut clip = Clip::audio(ClipId(self.session.alloc()), clip_name(self.reader, edit), id, edit.leaf.first, edit.start, edit.len);
             clip.muted = edit.leaf.gain == 0.0;
             // `check_track` refused a gain that is not finite or is negative; zero mutes the clip.
             if edit.leaf.gain > 0.0 {
@@ -651,7 +670,7 @@ impl Builder<'_> {
     /// against the decoded import budget of the whole selection.
     fn source_for_edit(&mut self, edit: &Edit) -> Result<SourceId> {
         let end = edit.leaf.first + edit.len;
-        self.handles.push(HandleReport { clip: edit.clip.name.clone(), before: edit.leaf.first, after: edit.frames - end });
+        self.handles.push(HandleReport { clip: clip_name(self.reader, edit).to_owned(), before: edit.leaf.first, after: edit.frames - end });
         if let Some(&id) = self.sources.get(&edit.leaf.index) {
             return Ok(id);
         }
