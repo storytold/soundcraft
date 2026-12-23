@@ -314,11 +314,12 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         let named = rebound_key(key, physical, mods, mac);
         let history = note_grid && history_key(named, mods, mac);
         let chord = passes_focus(key, mods);
+        let starts_edit = !chord && !(note_grid && note_grid_key(key));
         let passes = chord && chords && !covered(app, ctx) || transport && transport_key(named, mods, mac, text) || history;
         // Space aside, a key given to play, stop or record counts here even without Cmd, Ctrl or Alt: it could be text.
         let fields = (mods.command || mods.ctrl || mods.alt || wants_keys) && key != Key::Space || clipboard_chord(key, mods, windows).is_some();
         if wants_keys && !passes || focused && may_edit && fields && !history {
-            may_edit |= !chord;
+            may_edit |= starts_edit;
             kept.push((key, mods));
             continue;
         }
@@ -327,7 +328,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // Cmd moves the edit cursor between clip boundaries, as it does with no window open.
         let focus_tab = key == Key::Tab && !(mods.command || mods.ctrl || mods.alt);
         if floating && (matches!(key, Key::Enter | Key::Escape) || focus_tab || (focused && kept_by_focus(key, mods, typing))) {
-            may_edit |= !chord;
+            may_edit |= starts_edit;
             kept.push((key, mods));
             continue;
         }
@@ -358,7 +359,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if (ran || held_play || wants_keys && repeat) && focused {
             take_key(ctx, key, mods, kept.iter().filter(|press| **press == (key, mods)).count());
         } else {
-            may_edit |= !chord;
+            may_edit |= starts_edit;
             kept.push((key, mods));
         }
     }
@@ -402,6 +403,13 @@ fn passes_focus(key: Key, mods: Modifiers) -> bool {
             | Key::Insert
     );
     (mods.command || mods.ctrl || mods.alt) && !control
+}
+
+/// Whether a step or fret with the focus acts on `key` itself: it moves to another one, or changes the note. None of these
+/// starts a text edit.
+fn note_grid_key(key: Key) -> bool {
+    let moves = matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::PageUp | Key::PageDown);
+    moves || matches!(key, Key::Enter | Key::Plus | Key::Equals | Key::Minus)
 }
 
 /// The keys a focused control in a floating window keeps from the shortcuts: the plain arrows

@@ -154,6 +154,24 @@ fn a_key_given_to_play_plays_from_a_focused_cell() {
     assert_eq!(notes(&h).len(), 1, "with no command it presses the focused cell, as on any control");
 }
 
+/// An arrow key that is held can come in the same pass as the key given to Play. A cell has no text to edit, so that key
+/// still plays. After Tab it may be meant for a field.
+#[test]
+fn a_key_given_to_play_plays_right_after_an_arrow_key() {
+    for (first, plays) in [(Key::ArrowRight, true), (Key::Tab, false)] {
+        let mut h = harness();
+        h.state_mut().run("ui.shortcut", json!({"command": "transport.toggle", "shortcut": "P"})).unwrap();
+        for key in [first, Key::P] {
+            h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(2);
+        assert_eq!(h.state().is_playing(), plays, "{first:?}, then P");
+        if plays {
+            assert_eq!(focused_label(&h), Some(format!("{KICK}, step 2")), "the arrow key moved on");
+        }
+    }
+}
+
 /// While a pattern is programmed Space stays Play/Stop, as everywhere else in the session: it never edits a step.
 #[test]
 fn space_on_a_focused_cell_plays_and_stops_and_leaves_the_step_alone() {
