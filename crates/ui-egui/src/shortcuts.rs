@@ -177,12 +177,13 @@ const REPEATING: [&str; 3] = ["view.zoom_in", "view.zoom_out", "view.waveform_zo
 
 /// Whether a dialog that holds back the shortcuts is open.
 fn dialog_open(app: &SoundApp) -> bool {
-    app.dialogs.open.is_some() || app.ui.show_preferences
+    app.dialogs.open.is_some() || app.ui.show_preferences || app.opening.busy()
 }
 
-/// Whether an open dialog holds back every shortcut: one that does not float, or Preferences.
+/// Whether an open dialog holds back every shortcut: one that does not float, Preferences, or the
+/// progress of a session being opened.
 fn shortcuts_held(app: &SoundApp) -> bool {
-    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.opening.busy()
 }
 
 /// Whether Tab has something to do in the focused session view: the shortcuts run and `edit.tab` has a stop ahead.

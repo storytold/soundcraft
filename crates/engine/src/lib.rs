@@ -341,6 +341,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// A session read off the UI thread, waiting for its `session.open` (see `offer_session`).
+    offered_session: Option<io::LoadedSession>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
     live_plugins: Option<Box<dyn LivePlugins>>,
     /// Whether a command may load a temporary plugin instance to read parameter text (see
@@ -495,6 +497,7 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            offered_session: None,
             live_plugins: None,
             temporary_plugins: true,
             serial: next_session_serial(),
@@ -720,6 +723,11 @@ impl Engine {
         let dirty = !same_document(&self.saved, &self.doc);
         self.dirty_at.set((self.revision, dirty));
         dirty
+    }
+    /// Whether the document changed since `before`, by [`Engine::is_dirty`]'s measure: selecting,
+    /// locating and zooming don't count.
+    pub fn edited_since(&self, before: &Arc<Session>) -> bool {
+        !Arc::ptr_eq(before, &self.doc) && !same_document(before, &self.doc)
     }
     pub fn mark_clean(&mut self) {
         self.dirty = false;

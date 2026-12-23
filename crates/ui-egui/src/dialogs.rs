@@ -1525,7 +1525,7 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
         open_pending_session(app);
         return Ok(Value::Null);
     }
-    app.run(cmd, params)
+    crate::opening::run(app, cmd, params)
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).

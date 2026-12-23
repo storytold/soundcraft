@@ -87,6 +87,22 @@ impl SoundApp {
         }
     }
 
+    /// Why `id` can't run while a session is being opened, if it can't.
+    fn refused_while_opening(&mut self, id: &str) -> Option<String> {
+        if !self.opening.busy() {
+            return None;
+        }
+        // The new session would cut a take short, and a save could replace the file being read.
+        if id == "transport.record" || id.starts_with("session.save") {
+            self.ui.say(crate::opening::wait_for_it().into());
+            return Some(self.ui.status.clone());
+        }
+        // An agent's edit would land in the session about to be replaced.
+        let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
+        (self.remote_request && edits)
+            .then(|| "a session is being opened: wait until `ui.inspect` reports `opening` as null, or run `session.open.cancel`".into())
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -99,6 +115,9 @@ impl SoundApp {
                 self.document_command_status = None;
             }
             return r;
+        }
+        if let Some(why) = self.refused_while_opening(id) {
+            return Err(why);
         }
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
         // automation that goes with it): a drag in progress drops nothing after either.

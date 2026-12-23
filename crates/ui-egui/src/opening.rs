@@ -1,0 +1,410 @@
+//! Opening a session from the window reads it on a worker thread, so a big one doesn't freeze the
+//! app: a progress window with Cancel shows how far it got. When it is read it is handed to the
+//! engine (`Engine::offer_session`) and `session.open` (or `session.revert`) runs as before, now
+//! only putting it in place. A session read within [`QUICK`] opens at once, with no window.
+//! `session.open` from the CLI, MCP and the control channel still answers once it is open.
+
+use crate::SoundApp;
+use crate::theme::{Tokens, bold};
+use serde_json::{Value, json};
+use soundcraft_engine::file_access::{self, AutomationRoots};
+use soundcraft_engine::io::{LoadedSession, OpenProgress, OpenRequest};
+use soundcraft_model::Session;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+/// How long opening waits for the worker before it shows the progress window.
+const QUICK: Duration = Duration::from_millis(150);
+/// How often the progress window is redrawn.
+const REDRAW: Duration = Duration::from_millis(50);
+
+type Worker = Receiver<Result<LoadedSession, String>>;
+
+/// The session being read, and what waits for it.
+#[derive(Default)]
+pub struct Opening {
+    job: Option<Job>,
+    /// Cancelled reads still in the middle of a file: the next one waits for them, so two big
+    /// sessions are never read at once.
+    stopping: Vec<Worker>,
+    /// Files opened meanwhile (given on the command line or dropped), for after it, with the
+    /// folders in force when each was asked for.
+    after: Vec<(PathBuf, Option<Arc<AutomationRoots>>)>,
+}
+
+struct Job {
+    /// `session.open` or `session.revert`, and its parameters.
+    id: String,
+    params: Value,
+    path: PathBuf,
+    roots: Option<Arc<AutomationRoots>>,
+    /// The open session as it was when the read was asked for: its changes are saved, or may go.
+    leaving: Arc<Session>,
+    progress: Arc<OpenProgress>,
+    /// `None` until a cancelled read lets this one start.
+    worker: Option<Worker>,
+}
+
+impl Opening {
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// What `ui.inspect` reports: null, or how far the session being opened got.
+    pub(crate) fn inspect(&self) -> Value {
+        let Some(job) = &self.job else { return Value::Null };
+        let sources = job.progress.sources();
+        json!({
+            "path": job.path,
+            "phase": if sources.is_some() { "audio" } else { "session" },
+            "files_done": sources.map(|s| s.0),
+            "files": sources.map(|s| s.1),
+            "progress": job.progress.fraction(),
+        })
+    }
+
+    /// Keeps `path` for when the session being read is open. False when none is.
+    pub(crate) fn hold(&mut self, path: &Path) -> bool {
+        if self.busy() {
+            self.after.push((path.to_path_buf(), file_access::current()));
+        }
+        self.busy()
+    }
+}
+
+/// Runs `id`, reading the session on a worker when it opens one. Null when it is still being read:
+/// [`step`] finishes it.
+pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
+    let path = match id {
+        "session.open" => params.get("path").and_then(Value::as_str).map(PathBuf::from),
+        "session.revert" => app.engine.path.clone().map(PathBuf::from),
+        _ => None,
+    };
+    // The browser has no threads. Without a path, or while recording, the command says why not.
+    let Some(path) = path.filter(|_| !cfg!(target_arch = "wasm32") && !app.engine.transport.recording) else {
+        return app.run(id, params);
+    };
+    if crate::bounce::refuses_session_switch(app) {
+        return Err(app.ui.status.clone());
+    }
+    app.opening.job = Some(Job {
+        id: id.to_owned(),
+        params,
+        path,
+        roots: file_access::current(),
+        leaving: app.engine.session_arc(),
+        progress: Arc::default(),
+        worker: None,
+    });
+    if let Some(done) = advance(app, QUICK) {
+        return done;
+    }
+    if let Some(job) = &app.opening.job {
+        // Heard, not shown: the status line may hold a notice, and the progress window says it.
+        app.ui.announcement = crate::localized_format!("Opening {name}", name = file_name(&job.path));
+        app.ui.announcements += 1;
+    }
+    Ok(Value::Null)
+}
+
+/// Starts a waiting read and opens a finished one. Called every frame from `logic`.
+pub fn step(app: &mut SoundApp) {
+    // What went wrong is on the status line.
+    let _ = advance(app, Duration::ZERO);
+    // A session with changes made meanwhile asks about them, and where to save them, first: the
+    // files wait for the answer.
+    if !app.opening.busy() && app.dialogs.open.is_none() {
+        for (path, roots) in std::mem::take(&mut app.opening.after) {
+            file_access::confine(roots.as_ref(), || crate::dialogs::open_path(app, &path));
+        }
+    }
+}
+
+/// Moves the read along, waiting up to `wait` for it to end. Returns what the command did once it
+/// has run, or why it couldn't.
+fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> {
+    app.opening.stopping.retain(|rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    let blocked = !app.opening.stopping.is_empty();
+    let job = app.opening.job.as_mut()?;
+    if job.worker.is_none() {
+        if blocked {
+            return None;
+        }
+        job.worker = spawn(&app.engine, job);
+    }
+    let read = match &job.worker {
+        Some(rx) => match rx.recv_timeout(wait) {
+            Ok(read) => Some(read),
+            Err(RecvTimeoutError::Timeout) => return None,
+            Err(RecvTimeoutError::Disconnected) => Some(Err("reading the session stopped".to_owned())),
+        },
+        // No thread to spare: open it on this one rather than not at all.
+        None => None,
+    };
+    let Job { id, params, path, roots, leaving, .. } = app.opening.job.take()?;
+    let name = file_name(&path);
+    match read {
+        Some(Ok(loaded)) => app.engine.offer_session(loaded),
+        Some(Err(e)) => {
+            log::warn!("{}: {e}", path.display());
+            app.ui.say(crate::localized_format!("Could not open {path}: {e}", path = name, e = crate::localization::error_text(&e)));
+            return Some(Err(e));
+        }
+        None => {}
+    }
+    // Changes made since it was asked for (by a plugin's own window, an agent) are not lost.
+    if app.engine.edited_since(&leaving) && crate::dialogs::ask_to_save(app, &id, &params) {
+        app.engine.drop_offered_session();
+        return Some(Ok(Value::Null));
+    }
+    // What this module said about opening one is over.
+    if [wait_for_it(), cancelled()].contains(&app.ui.status.as_str()) {
+        app.ui.status.clear();
+    }
+    let done = file_access::confine(roots.as_ref(), || app.run(&id, params));
+    app.engine.drop_offered_session();
+    let missing = done.as_ref().map(|v| v["missing"].as_array().map_or(0, Vec::len));
+    // A notice already on the status line stays, unless there is missing media to report.
+    if let Ok(missing) = missing
+        && (missing > 0 || app.ui.status.is_empty())
+    {
+        app.ui.say(if missing == 0 {
+            crate::localized_format!("Opened {name}", name = name)
+        } else {
+            crate::localized_format!("Opened {name} ({missing} missing media)", name = name, missing = missing)
+        });
+    }
+    Some(done)
+}
+
+fn spawn(engine: &soundcraft_engine::Engine, job: &Job) -> Option<Worker> {
+    let request = OpenRequest::new(engine, &job.path);
+    let (roots, progress) = (job.roots.clone(), Arc::clone(&job.progress));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let work = move || {
+        let read = file_access::confine(roots.as_ref(), || request.read(&progress));
+        let _ = tx.send(read.map_err(|e| e.to_string()));
+    };
+    // The main thread's usual stack: a session file can be deeply nested.
+    std::thread::Builder::new().name("session-open".into()).stack_size(8 << 20).spawn(work).ok()?;
+    Some(rx)
+}
+
+/// Stops opening the session: the open one stays. False when none is being opened.
+pub fn cancel(app: &mut SoundApp) -> bool {
+    let Some(job) = app.opening.job.take() else { return false };
+    job.progress.cancel();
+    app.opening.stopping.extend(job.worker);
+    // They were for the session that no longer opens.
+    app.opening.after.clear();
+    app.ui.say(cancelled().into());
+    true
+}
+
+/// Shows how far the read got, with Cancel (or Esc).
+pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    let Some(job) = &app.opening.job else { return };
+    ctx.request_repaint_after(REDRAW);
+    let mut stop = crate::framework::escape_pressed(ctx);
+    egui::Modal::new(egui::Id::unique("open_progress")).show(ctx, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        ui.set_width(320.0);
+        let title = ui.label(egui::RichText::new(crate::localized_format!("Opening {name}", name = file_name(&job.path))).font(bold(13.0)));
+        ui.add(egui::ProgressBar::new(job.progress.fraction())).labelled_by(title.id);
+        ui.horizontal(|ui| {
+            stop |= ui.button(crate::localization::text("Cancel")).clicked();
+            let phase = match job.progress.sources() {
+                Some((done, all)) => crate::localized_format!("{done} of {all} audio files", done = done, all = all),
+                None => crate::localization::text("Reading the session").to_owned(),
+            };
+            ui.label(egui::RichText::new(phase).color(Tokens::current().text_dim));
+        });
+    });
+    if stop {
+        cancel(app);
+    }
+}
+
+/// Why something that can't run while a session is being opened didn't.
+pub(crate) fn wait_for_it() -> &'static str {
+    crate::localization::text("Another session is being opened: wait for it or cancel it first")
+}
+
+fn cancelled() -> &'static str {
+    crate::localization::text("Opening the session was cancelled")
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+    use soundcraft_engine::Engine;
+    use std::sync::mpsc::Sender;
+
+    /// A folder with the demo session saved in it as `Song.scraft`, removed when the test ends.
+    struct Saved(PathBuf);
+
+    impl Saved {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("sc-ui-opening-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            soundcraft_engine::demo::demo_engine().execute("session.save", &json!({"path": dir.join("Song.scraft")})).unwrap();
+            Self(dir)
+        }
+
+        fn song(&self) -> PathBuf {
+            self.0.join("Song.scraft")
+        }
+
+        fn read(&self) -> Result<LoadedSession, String> {
+            OpenRequest::new(&Engine::default(), self.song()).read(&OpenProgress::default()).map_err(|e| e.to_string())
+        }
+    }
+
+    impl Drop for Saved {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn app() -> SoundApp {
+        SoundApp::new(Engine::default(), None, Services::default())
+    }
+
+    /// `app` in the middle of opening `song`, read by whoever holds the sender.
+    fn start(app: &mut SoundApp, song: &Path) -> Sender<Result<LoadedSession, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.opening.job = Some(Job {
+            id: "session.open".into(),
+            params: json!({"path": song}),
+            path: song.to_path_buf(),
+            roots: None,
+            leaving: app.engine.session_arc(),
+            progress: Arc::default(),
+            worker: Some(rx),
+        });
+        tx
+    }
+
+    fn settle(app: &mut SoundApp) {
+        let ctx = egui::Context::default();
+        for _ in 0..2_000 {
+            step(app);
+            crate::import::step(app, &ctx);
+            if !app.opening.busy() && app.opening.after.is_empty() && !app.imports.busy() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the session never opened");
+    }
+
+    #[test]
+    fn a_session_opens_once_it_is_read_and_the_open_one_stays_until_then() {
+        let saved = Saved::new("reads");
+        let mut app = app();
+        let tx = start(&mut app, &saved.song());
+        step(&mut app);
+        assert!(app.opening.busy());
+        assert!(app.engine.session().tracks.is_empty());
+        assert_eq!(app.opening.inspect()["phase"], "session");
+        // An agent's edit would be lost with the session it goes to; its other commands run.
+        app.remote_request = true;
+        assert!(app.run("track.new", json!({})).unwrap_err().contains("being opened"));
+        app.run("transport.stop", json!({})).unwrap();
+        // The new session would cut a take short, and a save could replace the file being read.
+        assert!(app.run("transport.record", json!({})).is_err());
+        assert!(app.run("session.save", json!({"path": saved.song(), "replace": true})).is_err());
+        app.remote_request = false;
+        assert!(app.run("session.new", json!({})).is_err(), "another session replaced the one being opened");
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert!(!app.opening.busy());
+        assert!(app.engine.session().track_by_name("Kick").is_some());
+        assert_eq!(app.engine.path.as_deref(), saved.song().to_str());
+        assert_eq!(app.ui.status, "Opened Song.scraft");
+        assert!(app.opening.inspect().is_null());
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_read_says_so_and_changes_nothing() {
+        let saved = Saved::new("broken");
+        std::fs::write(saved.song(), b"{").unwrap();
+        let mut app = app();
+        app.run("track.new", json!({"name": "Mine"})).unwrap();
+        let _ = run(&mut app, "session.open", json!({"path": saved.song()}));
+        settle(&mut app);
+        assert!(app.engine.session().track_by_name("Mine").is_some());
+        assert!(app.ui.status.starts_with("Could not open Song.scraft"), "{}", app.ui.status);
+        app.ui.status.clear();
+        // A worker that panics is a failure too, not a wait without end.
+        drop(start(&mut app, &saved.song()));
+        step(&mut app);
+        assert!(!app.opening.busy());
+        assert!(app.ui.status.starts_with("Could not open Song.scraft"), "{}", app.ui.status);
+    }
+
+    #[test]
+    fn changes_made_while_a_session_is_read_are_asked_about() {
+        let saved = Saved::new("changed");
+        let mut app = app();
+        let tx = start(&mut app, &saved.song());
+        app.run("track.new", json!({"name": "Mine"})).unwrap();
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"));
+        assert!(app.engine.session().track_by_name("Mine").is_some());
+    }
+
+    #[test]
+    fn a_session_whose_changes_may_go_is_not_asked_about_twice() {
+        let saved = Saved::new("discard");
+        let mut app = app();
+        app.run("track.new", json!({"name": "Mine"})).unwrap();
+        let tx = start(&mut app, &saved.song());
+        // Moves the document on, but is no change to save.
+        app.run("edit.select", json!({"start": 0, "end": 48_000})).unwrap();
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert!(app.dialogs.open.is_none());
+        assert!(app.engine.session().track_by_name("Kick").is_some());
+    }
+
+    #[test]
+    fn cancelling_keeps_the_open_session_and_the_next_read_waits_for_the_stopped_one() {
+        let saved = Saved::new("cancel");
+        let mut app = app();
+        let tx = start(&mut app, &saved.song());
+        assert!(cancel(&mut app));
+        assert!(!cancel(&mut app));
+        assert!(run(&mut app, "session.open", json!({"path": saved.song()})).unwrap().is_null());
+        assert!(app.opening.job.as_ref().unwrap().worker.is_none(), "two sessions were read at once");
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        settle(&mut app);
+        assert!(app.engine.session().track_by_name("Kick").is_some());
+    }
+
+    #[test]
+    fn a_file_opened_meanwhile_goes_into_the_new_session() {
+        let saved = Saved::new("after");
+        let wav = saved.0.join("extra.wav");
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 4_800]] };
+        std::fs::write(&wav, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let mut app = app();
+        let tx = start(&mut app, &saved.song());
+        crate::dialogs::open_path(&mut app, &wav);
+        tx.send(saved.read()).unwrap();
+        settle(&mut app);
+        let s = app.engine.session();
+        assert!(s.track_by_name("Kick").is_some());
+        assert!(s.sources.iter().any(|x| x.name.contains("extra")), "the file did not follow the session");
+    }
+}

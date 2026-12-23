@@ -23,7 +23,7 @@ pub fn run_or_ask(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     if ask_to_save(app, id, &params) {
         return Ok(Value::Null);
     }
-    app.run(id, params)
+    crate::opening::run(app, id, params)
 }
 
 /// A path the engine needs as text (its commands take `"path": string`) that is not valid Unicode.
@@ -46,8 +46,11 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
 /// first), an AAF opens the Session Data window, MIDI imports, and anything else imports as audio, decoded in the background so a long
-/// file doesn't freeze the window (#597). A name that is not valid Unicode goes on the status line.
+/// file doesn't freeze the window (#597). While a session is being opened, the file waits for it. A name that is not valid Unicode goes on the status line.
 pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
+    if app.opening.hold(path) {
+        return;
+    }
     let p = match unicode(path) {
         Ok(p) => p,
         Err(e) => {

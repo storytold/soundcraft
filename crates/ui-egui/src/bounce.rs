@@ -41,13 +41,15 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.bounce = None;
 }
 
-/// Refuses to replace the session while a bounce holds its own copy: two large sessions could run
-/// out of memory. True when refused; the status line says why.
+/// Refuses to replace the session while a bounce holds its own copy, or another session is being
+/// opened: two large sessions could run out of memory. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
     if app.bounce.is_some() {
         app.ui.status = crate::localization::text("Finish or cancel the bounce first").into();
+    } else if app.opening.busy() {
+        app.ui.status = crate::opening::wait_for_it().into();
     }
-    app.bounce.is_some()
+    app.bounce.is_some() || app.opening.busy()
 }
 
 /// Whether to render another block in this call: for 30 ms.
