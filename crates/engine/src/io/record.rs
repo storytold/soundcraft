@@ -647,6 +647,18 @@ mod record_tests {
         assert!(!e.has_unsaved_recording());
         e.execute("mix.mute", &json!({"tracks": [vox.0]})).unwrap();
         assert!(e.is_dirty() && !e.has_unsaved_recording(), "a later change leaves the saved take alone");
+
+        // Undo takes back the ids too, and the next take gets them again.
+        while !e.session().sources.is_empty() {
+            assert!(e.undo());
+        }
+        let next = dir.join("Audio Files/Vox_02.wav");
+        write_take(&next, 4_800);
+        add_recording(&mut e, 0, vec![(vox, next)], None);
+        assert!(e.has_unsaved_recording(), "taken for the one saved before");
+        assert!(e.undo());
+        e.execute("file.import_audio", &json!({"path": dir.join("Audio Files/Vox_01.wav")})).unwrap();
+        assert!(e.is_dirty() && !e.has_unsaved_recording(), "an import isn't a recording");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

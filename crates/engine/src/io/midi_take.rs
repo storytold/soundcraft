@@ -376,6 +376,26 @@ mod tests {
         sequence
     }
 
+    /// Its notes are as unsaved as before once an edit gives them to a new clip.
+    #[test]
+    fn a_midi_take_stays_unsaved_when_it_is_consolidated_or_split() {
+        for split in [false, true] {
+            let mut e = Engine::default();
+            let keys = armed(&mut e, "Keys", "none");
+            let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0), ev(80_000, 0, 0x90, 64, 100), ev(90_000, 0, 0x80, 64, 0)];
+            let take = add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false).clips[0];
+            if split {
+                e.execute("edit.separate", &json!({"tracks": [keys.0], "at": 72_000})).unwrap();
+                e.execute("edit.select", &json!({"clips": [take.0]})).unwrap();
+                e.execute("edit.clear", &json!({})).unwrap();
+            } else {
+                e.execute("edit.consolidate", &json!({"tracks": [keys.0], "start": 48_000, "end": 96_000})).unwrap();
+            }
+            assert!(e.session().find_clip(take).is_none() && !e.session().track(keys).unwrap().clips().is_empty());
+            assert!(e.has_unsaved_recording(), "split: {split}");
+        }
+    }
+
     #[test]
     fn midi_played_during_a_pass_becomes_a_clip_on_each_record_enabled_midi_track() {
         let mut e = Engine::default();

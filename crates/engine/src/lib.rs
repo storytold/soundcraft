@@ -255,6 +255,8 @@ struct HistoryEntry {
     after: undo_options::Options,
     /// The plugin-state generations that went with `doc` (see [`Engine::state_generations`]).
     gens: Arc<StateGenerations>,
+    /// The takes that went with `doc` (see [`Engine::note_recorded`]).
+    takes: Arc<Vec<RecordedTake>>,
 }
 
 /// Per plugin slot (track, insert index or `soundcraft_mix::INSTRUMENT_SLOT`), the generation of
@@ -281,20 +283,15 @@ struct MergeStart {
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
 const MAX_OFFERED_IMPORTS: usize = 4;
 
-/// A recorded take, by what stands for it in the session.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Recorded {
-    Audio(SourceId),
-    Midi(ClipId),
-}
-
-impl Recorded {
-    fn is_in(self, s: &Session) -> bool {
-        match self {
-            Self::Audio(id) => s.sources.iter().any(|src| src.id == id),
-            Self::Midi(id) => s.all_clips().any(|c| c.id == id),
-        }
-    }
+/// A take recording placed. Undo hands out the ids of what it takes back again, so a take goes by a
+/// number of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordedTake {
+    number: u64,
+    /// The source of an audio take. It stays in the session when its clip is split, consolidated or
+    /// cleared, and once it is gone there is nothing left to save. Notes have none: editing gives
+    /// them to other clips.
+    source: Option<SourceId>,
 }
 
 /// Engine state: the document, history, clipboard and transport plumbing.
@@ -336,8 +333,12 @@ pub struct Engine {
     dirty: bool,
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
-    /// What recording placed in this session since it was opened, saved or not.
-    recorded: Vec<Recorded>,
+    /// What recording placed in the document since the session was opened, saved or not. Undo and
+    /// Redo move it with the document.
+    takes: Arc<Vec<RecordedTake>>,
+    /// The `takes` of `saved`.
+    saved_takes: Arc<Vec<RecordedTake>>,
+    next_take: u64,
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
@@ -500,7 +501,9 @@ impl Engine {
             #[cfg(any(unix, windows))]
             defer_catalog: false,
             saved: Arc::clone(&doc),
-            recorded: Vec::new(),
+            takes: Arc::default(),
+            saved_takes: Arc::default(),
+            next_take: 0,
             doc,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -724,7 +727,7 @@ impl Engine {
         self.transport_requests.push(TransportRequest::ResetSession);
         self.doc = Arc::new(s);
         self.saved = Arc::clone(&self.doc);
-        self.recorded.clear();
+        (self.takes, self.saved_takes) = Default::default();
         self.undo.clear();
         self.redo.clear();
         self.renew_state_generations();
@@ -775,26 +778,28 @@ impl Engine {
         self.dirty_at.set((self.revision, dirty));
         dirty
     }
-    /// Remembers clips recording just placed, for [`Self::has_unsaved_recording`].
+    /// Remembers the clips recording just placed as takes of the document, for
+    /// [`Self::has_unsaved_recording`]. Call it once their undo step is pushed: that keeps the takes
+    /// there were before, which Undo brings back with its document.
     pub(crate) fn note_recorded(&mut self, clips: &[ClipId]) {
         for id in clips {
             let Some(clip) = self.doc.all_clips().find(|c| c.id == *id) else { continue };
-            // Audio by its source: that stays in the session when its clip is split, consolidated or cleared.
-            let take = clip.source().map_or(Recorded::Midi(*id), Recorded::Audio);
-            if !self.recorded.contains(&take) {
-                self.recorded.push(take);
-            }
+            let take = RecordedTake { number: self.next_take, source: clip.source() };
+            self.next_take = self.next_take.wrapping_add(1);
+            Arc::make_mut(&mut self.takes).push(take);
         }
     }
 
     /// Whether the session holds a recording that the session as last saved doesn't, so closing
     /// without saving loses it.
     pub fn has_unsaved_recording(&self) -> bool {
-        self.recorded.iter().any(|take| take.is_in(&self.doc) && !take.is_in(&self.saved))
+        let there = |take: &RecordedTake| take.source.is_none_or(|id| self.doc.sources.iter().any(|src| src.id == id));
+        self.takes.iter().any(|take| !self.saved_takes.contains(take) && there(take))
     }
 
     pub fn mark_clean(&mut self) {
         self.dirty = false;
+        self.saved_takes = Arc::clone(&self.takes);
         self.saved = Arc::clone(&self.doc);
     }
 
@@ -884,13 +889,14 @@ impl Engine {
         self.tap_step = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
+        let takes = std::mem::replace(&mut self.takes, h.takes);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         let (before, after) = self.keep_options(&cur, &h.before, &h.after);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after });
+        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, takes, before, after });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -904,13 +910,14 @@ impl Engine {
         self.merge_start = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
+        let takes = std::mem::replace(&mut self.takes, h.takes);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         let (after, before) = self.keep_options(&cur, &h.after, &h.before);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after });
+        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, takes, before, after });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -1026,7 +1033,8 @@ impl Engine {
             return;
         }
         let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, before: from, after: to });
+        let takes = Arc::clone(&self.takes);
+        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, takes, before: from, after: to });
         let excess = self.undo.len().saturating_sub(self.history_limit);
         if let Some(key) = self.merge_capture.take() {
             // A gesture's first step: keep what it displaces, for a cancel to put back.
@@ -1272,6 +1280,7 @@ impl Engine {
         let (Some(start), Some(h)) = (self.merge_start.take(), self.undo.pop()) else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.state_gens = h.gens;
+        self.takes = h.takes;
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
