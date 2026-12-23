@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 const LEN: usize = 4_096;
 /// Every curve jumps from one value to another here. Like the delay of the plugin, it is a whole number of blocks, as
-/// sends and plugins take their values once per block.
+/// plugins take their values once per block.
 const JUMP: usize = 2_048;
 const LATE: usize = 256;
 const BLOCK: usize = 64;
@@ -117,6 +117,21 @@ fn a_curve_acts_where_it_is_drawn_behind_a_plugin_that_is_late() {
     });
 }
 
+/// The level of a send is read at every sample, so it may move anywhere in a block, by any delay.
+#[test]
+fn a_moving_send_level_acts_where_it_is_drawn_behind_a_plugin_that_is_late() {
+    let m = mix();
+    let mut prompt = m.session.clone();
+    let lane = prompt.track_mut(m.vox).unwrap().lane_mut(&AutoParam::SendLevel(0));
+    for (at, db) in [(1_000, -24.0), (1_700, 0.0), (1_701, -12.0), (3_000, 6.0)] {
+        lane.set_point(at, db);
+    }
+    let mut late = prompt.clone();
+    late.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(100));
+    let [want, got] = [&prompt, &late].map(|s| render_range(s, Range::new(0, LEN as i64), BLOCK));
+    assert_eq!(differs(&want, &got), None);
+}
+
 /// The end of a loop is still on its way through the plugin when its start is reached again.
 #[test]
 fn what_is_still_on_its_way_at_a_jump_is_not_played_with_the_curve_before_the_new_position() {
@@ -222,6 +237,35 @@ fn while_stopped_a_moved_fader_ramps_behind_a_plugin_that_is_late() {
         out
     });
     assert!(want[0][0] > want[0][BLOCK / 2] + 0.05 && want[0][BLOCK / 2] > want[0][BLOCK - 1] + 0.05, "it ramps");
+    assert_eq!(differs(&want, &got), None);
+}
+
+/// A fader ramps from its old level to its new one also while a curve jumps on the same track, and the jump stays where
+/// it is heard.
+#[test]
+fn a_moved_vca_ramps_beside_a_curve_behind_a_plugin_that_is_late() {
+    let mut m = mix();
+    let lane = m.session.track_mut(m.vox).unwrap().lane_mut(&AutoParam::Volume);
+    lane.set_point(JUMP as i64 - 1, -20.0);
+    lane.set_point(JUMP as i64, 0.0);
+    let mut late = m.session.clone();
+    late.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(LATE));
+    // The fader is moved when the jump is heard, so both mixes play the same, one of them later.
+    let [want, got] = [(m.session, 0), (late, LATE)].map(|(mut s, by)| {
+        let mut eng = MixEngine::new(48_000.0, BLOCK);
+        let mut heard = vec![Vec::new(); 2];
+        for at in (0..JUMP + by + 4 * BLOCK).step_by(BLOCK) {
+            if at == JUMP + by {
+                s.track_mut(m.vca).unwrap().mixer.volume_db = -12.0;
+            }
+            let mut out = vec![vec![0.0f32; BLOCK]; 2];
+            eng.render(&s, at as i64, BLOCK, &mut out);
+            heard.iter_mut().zip(out).for_each(|(h, o)| h.extend(o));
+        }
+        heard.iter().map(|c| c[by + JUMP - BLOCK..].to_vec()).collect::<Vec<_>>()
+    });
+    let left = &want[0];
+    assert!(left[BLOCK] > left[BLOCK - 1] + 0.05 && left[BLOCK] > left[2 * BLOCK - 1] + 0.05, "it jumps up, then ramps down");
     assert_eq!(differs(&want, &got), None);
 }
 

@@ -62,8 +62,9 @@ A supported mute lane can override the static send mute, including unmuting it. 
 sends, track mute and the existing solo/VCA suppression still take precedence. Pre-fader sends
 tap the signal before the track's mute, so those do not silence them: only the send's own mute
 and its lane do. Pre-fader sends use the existing
-pre-fader buffer, and post-fader sends use the existing processed buffer. Send level keeps its
-current reader, once per block, and shares the clock of the send's pan and mute.
+pre-fader buffer, and post-fader sends use the existing processed buffer. The automation of the
+send level is read at every sample too, like the automation of the track's volume, and shares the
+clock of the send's pan and mute.
 
 Mute gating preserves the ordinary matrix for mono folds, stereo and supported surround widths.
 Ambisonic routes and non-bus sends keep their existing handling. Main outputs, master processing,
@@ -94,6 +95,7 @@ This contribution is limited to these send readers and bus-routing branches.
 
 ## Revision history
 
+- 2026-12-22: The automation of the send level is read at every sample.
 - 2026-10-14: Document supported bus-send automation, fallback, stereo compatibility and callback-work limits.
 - 2026-10-14: Account for the actual delayed send tap and known upstream bus ages; retain mixed-age timing limits.
 - 2026-12-23: Send level reads at the time of the sound it is applied to, as the send's pan and mute do. Readers stop at the last jump.
