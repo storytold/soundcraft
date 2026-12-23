@@ -56,12 +56,16 @@ fn gone_files(e: &mut Engine, file: &Path) -> std::collections::HashSet<String> 
 /// it for another source. A session Undo or Redo brings back with one of them has to have its own
 /// audio written again.
 fn write_again_after_undo(e: &mut Engine, saved: &Session, file: &Path, gone: &std::collections::HashSet<String>) {
-    let named: std::collections::HashMap<&str, &Source> =
-        saved.sources.iter().filter(|src| saved_here(src)).map(|src| (src.path.as_str(), src)).collect();
+    // Sources can share a file. One that has it still, or that sounds the same, needs nothing.
+    let mut named: std::collections::HashMap<&str, Vec<&Source>> = std::collections::HashMap::new();
+    for src in saved.sources.iter().filter(|src| saved_here(src)) {
+        named.entry(&src.path).or_default().push(src);
+    }
     for doc in past_sessions_beside(e, file) {
         let again = |s: &Session, src: &Source| {
-            let other = || named.get(src.path.as_str()).is_some_and(|now| now.id != src.id);
-            saved_here(src) && (gone.contains(&src.path) || other()) && s.pool.get(src.id).is_some()
+            let Some(audio) = s.pool.get(src.id).filter(|_| saved_here(src)) else { return false };
+            let same = |now: &&Source| now.id == src.id || saved.pool.get(now.id).is_some_and(|a| Arc::ptr_eq(a, audio));
+            gone.contains(&src.path) || named.get(src.path.as_str()).is_some_and(|now| !now.iter().any(same))
         };
         let ids: Vec<_> = doc.sources.iter().filter(|src| again(doc, src)).map(|src| src.id).collect();
         if !ids.is_empty() {
@@ -471,6 +475,40 @@ mod save_tests {
         assert_eq!(levels(&e), [Some(0.25), Some(0.5)]);
         save_session(&mut e, &path).unwrap();
         assert_eq!(levels(&reopen(&path)), [Some(0.25), Some(0.5)]);
+    }
+
+    /// Two sources can share one file: neither has its audio written again after an Undo while the
+    /// file is there, also when the other one, or the source itself, has left the session.
+    #[test]
+    fn undo_past_a_save_leaves_a_file_that_sources_share_alone() {
+        let dir = Scratch::new("shared-undo");
+        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        let s = e.session_mut();
+        for _ in 0..2 {
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4_800]] };
+            let src = add_source(s, "Vox", audio, None, FileFormat::Wav);
+            let id = s.new_clip_id();
+            crate::edit::place_clip(s, t, Clip::audio(id, "Vox", src, 0, 0, 4_800));
+        }
+        save_session(&mut e, &path).unwrap();
+        let mut e = reopen(&path);
+        let paths: Vec<_> = e.session().sources.iter().map(|src| src.path.clone()).collect();
+        assert_eq!(paths[0], paths[1], "one file for both");
+        let track = e.session().tracks[0].id.0;
+        let ids: Vec<_> = e.session().sources.iter().map(|src| src.id.0).collect();
+        let unsaved = |e: &Engine| e.session().sources.iter().filter(|src| src.unsaved).count();
+        e.execute("mix.volume", &json!({"track": track, "db": -3.0})).unwrap();
+        save_session(&mut e, &path).unwrap();
+        assert!(e.undo());
+        assert_eq!(unsaved(&e), 0, "both are still in the saved session");
+        e.execute("track.delete", &json!({"tracks": [track]})).unwrap();
+        e.execute("clip.clear", &json!({"sources": [ids[0]], "with_clips": true})).unwrap();
+        assert_eq!(e.session().sources.len(), 1);
+        save_session(&mut e, &path).unwrap();
+        assert!(e.undo() && e.undo());
+        assert_eq!((e.session().sources.len(), unsaved(&e)), (2, 0), "the one that left has the same audio");
     }
 
     fn long_takes(dir: &Scratch, tracks: usize, frames: usize) -> String {
