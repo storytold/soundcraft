@@ -873,7 +873,9 @@ const CHECKS: u32 = 17;
 /// How the plugin's normalized value maps to its plain one over `lo..hi` (`plain` is the
 /// controller's `normalizedParamToPlain`): linear, logarithmic (frequency knobs), or the plugin's
 /// own curve. A stepped parameter (`smooth` false) whose steps lie on neither of the first two, or one
-/// whose value falls or stands still on the way, stays linear: the travel could not be read back from the value.
+/// whose value falls or stands still on the way, gets no curve: the travel could not be read back from the
+/// value. It is logarithmic when its middle is (a frequency in whole hertz strays from the exact curve
+/// where one step is a large part of the value), and linear otherwise.
 fn taper_of(plain: impl Fn(f64) -> Option<f64>, (lo, hi): (f64, f64), smooth: bool) -> Taper {
     let close = |to: &dyn Fn(f64) -> f64, tolerance: &dyn Fn(f64) -> f64| {
         (1..CHECKS).map(|i| f64::from(i) / f64::from(CHECKS)).all(|n| plain(n).is_some_and(|v| (v - to(n)).abs() <= tolerance(to(n))))
@@ -884,14 +886,19 @@ fn taper_of(plain: impl Fn(f64) -> Option<f64>, (lo, hi): (f64, f64), smooth: bo
     if lo > 0.0 && close(&|n| lo * (hi / lo).powf(n), &|v| 0.01 * v) {
         return Taper::Log;
     }
+    let mean = (lo * hi).sqrt();
+    let no_curve = match plain(0.5) {
+        Some(mid) if lo > 0.0 && (mid - mean).abs() <= 0.01 * mean && (mid - (lo + hi) / 2.0).abs() > 0.01 * (hi - lo) => Taper::Log,
+        _ => Taper::Linear,
+    };
     if !smooth {
-        return Taper::Linear;
+        return no_curve;
     }
     let points: Option<Vec<f32>> =
         (0..CURVE_POINTS).map(|i| plain(i as f64 / (CURVE_POINTS - 1) as f64).map(|v| v as f32).filter(|v| v.is_finite())).collect();
     match points {
         Some(points) if points.is_sorted_by(|a, b| a < b) => Taper::Curve(Box::leak(points.into_boxed_slice())),
-        _ => Taper::Linear,
+        _ => no_curve,
     }
 }
 
@@ -1128,6 +1135,10 @@ mod tests {
         };
         assert_eq!(info(|n| 3.0 * n - 1.0, true).taper, Taper::Linear);
         assert_eq!(info(|n| 20.0 * 1000f64.powf(n), true).taper, Taper::Log);
+        // Rounded to whole numbers, it strays from the exact curve near its low end, whether it reports steps or not.
+        for smooth in [true, false] {
+            assert_eq!(info(|n| 2000f64.powf(n).round(), smooth).taper, Taper::Log, "smooth: {smooth}");
+        }
         // A time knob from zero, and a frequency knob that is logarithmic only at mid travel.
         let curves: [fn(f64) -> f64; 2] = [|n| 5000.0 * n.powi(3), |n| 100.0 * 100f64.powf(n + 0.2 * (n * std::f64::consts::TAU).sin() / 2.0)];
         for plain in curves {
