@@ -113,23 +113,32 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     Ok(Value::Null)
 }
 
+/// Whether a dialog waits for an answer about the open session. A window that floats over it asks nothing.
+fn asking(app: &SoundApp) -> bool {
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats())
+}
+
 /// Starts a waiting read and opens a finished one. Called every frame from `logic`.
 pub fn step(app: &mut SoundApp) {
-    // What went wrong is on the status line.
-    let failed = matches!(advance(app, Duration::ZERO), Some(Err(_)));
+    // The new session waits for the answer: a question (to save before quitting, say) is about the
+    // one that is open, and would be answered for the other.
+    if asking(app) {
+        return;
+    }
+    // What went wrong is on the status line. The files that waited were for the session that didn't
+    // open, not for the one that stays.
+    if matches!(advance(app, Duration::ZERO), Some(Err(_))) {
+        app.opening.after.clear();
+    }
     // A session with changes made meanwhile asks about them, and where to save them, first: the
-    // files wait for the answer. A window that floats over the session asks nothing.
-    let asking = app.dialogs.open.as_ref().is_some_and(|d| !d.floats());
-    if app.opening.busy() || asking || app.opening.after.is_empty() {
+    // files wait for the answer.
+    if app.opening.busy() || asking(app) || app.opening.after.is_empty() {
         return;
     }
     let after = std::mem::take(&mut app.opening.after);
-    // The new session didn't open (it can't be read, or the question was cancelled): the files
-    // were for that one, not for the one that stays.
+    // The question was cancelled, so the new session didn't open: they were for that one too.
     if app.engine.session_serial() == app.opening.leaving {
-        if !failed {
-            app.ui.say(cancelled().into());
-        }
+        app.ui.say(cancelled().into());
         return;
     }
     for (path, roots) in after {
@@ -222,10 +231,13 @@ pub fn cancel(app: &mut SoundApp) -> bool {
     true
 }
 
-/// Shows how far the read got, with Cancel (or Esc).
+/// Shows how far the read got, with Cancel (or Esc). Out of the way while a dialog asks something.
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(job) = &app.opening.job else { return };
     ctx.request_repaint_after(REDRAW);
+    if asking(app) {
+        return;
+    }
     let mut stop = crate::framework::escape_pressed(ctx);
     egui::Modal::new(egui::Id::unique("open_progress")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
@@ -410,6 +422,57 @@ mod tests {
         step(&mut app);
         settle(&mut app);
         assert!(app.engine.session().track_by_name("Kick").is_some());
+    }
+
+    /// The question to save before quitting is about the open session: the one being read waits for
+    /// the answer, Save saves the open one, and only Cancel lets the other in.
+    #[test]
+    fn quitting_while_a_session_is_read_asks_about_the_open_one() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let saved = Saved::new("quit");
+        let mine = saved.0.join("Mine.scraft");
+        let on_disk = || Session::from_json(&std::fs::read_to_string(&mine).unwrap()).unwrap().track_by_name("Late").is_some();
+        for by_window in [false, true] {
+            for answer in ["Save", "Don't Save", "Cancel"] {
+                let case = format!("closed by the window: {by_window}, {answer}");
+                let mut app = app();
+                app.run("session.save", json!({"path": mine, "replace": true})).unwrap();
+                app.run("track.new", json!({"name": "Late"})).unwrap();
+                let tx = start(&mut app, &saved.song());
+                let mut h = egui_kittest::Harness::builder()
+                    .with_context_setup(crate::framework::install_headless)
+                    .with_size(egui::vec2(1600.0, 1000.0))
+                    .build_ui_state(
+                        |ui, app: &mut SoundApp| {
+                            let ctx = ui.ctx().clone();
+                            app.logic(&ctx);
+                            app.close_path(&ctx);
+                            app.ui(ui);
+                        },
+                        app,
+                    );
+                h.run_steps(2);
+                if by_window {
+                    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+                } else {
+                    crate::dialogs::run_or_ask(h.state_mut(), "app.quit", json!({})).unwrap();
+                }
+                h.run_steps(1);
+                h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.clear();
+                tx.send(saved.read()).unwrap();
+                h.run_steps(3);
+                assert_eq!(h.state().dialogs.open_name(), Some("save_changes"), "{case}");
+                assert!(h.state().engine.session().track_by_name("Late").is_some(), "{case}: the session went from under the question");
+                h.get_by_role_and_label(Role::Button, answer).click();
+                h.run_steps(4);
+                let app = h.state();
+                assert!(app.dialogs.open.is_none() && !app.opening.busy(), "{case}");
+                assert_eq!(app.quit_requested, answer != "Cancel", "{case}");
+                assert_eq!(app.engine.session().track_by_name("Kick").is_some(), answer == "Cancel", "{case}: which session is open");
+                assert_eq!(on_disk(), answer == "Save", "{case}: what was saved");
+            }
+        }
     }
 
     /// A short audio file beside the saved session.

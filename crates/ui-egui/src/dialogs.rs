@@ -1426,6 +1426,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.pending_session = None;
         ctx.memory_mut(|m| m.data.remove::<bool>(egui::Id::unique("dlg_cancel")));
     }
+    // Quitting, saved or not: the session still being read isn't opened, and Save saves this one.
+    if (action.is_some() || save_first.is_some()) && matches!(&d, Dialog::SaveChanges { then } if then.0 == "app.quit") {
+        crate::opening::cancel(app);
+    }
     if let Some(strip) = rename_from
         && keep
     {

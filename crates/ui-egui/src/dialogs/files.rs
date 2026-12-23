@@ -8,6 +8,10 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     {
         return false;
     }
+    // Refused while another session is being opened: the command says so, there is nothing to ask.
+    if id != "app.quit" && app.opening.busy() {
+        return false;
+    }
     if app.engine.transport.recording {
         app.stop_play();
     }
