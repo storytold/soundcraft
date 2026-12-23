@@ -609,6 +609,13 @@ mod tests {
         }
     }
 
+    /// Import and Export of a look are not menu commands, so the tests above and below don't reach them.
+    #[test]
+    fn a_look_is_picked_and_saved_as_a_theme_file() {
+        assert_eq!(super::open_filter("ui.theme.import").1, ["json"]);
+        assert_eq!(super::save_filter("ui.theme.export").map(|(_, extensions)| extensions), Some(&["json"][..]));
+    }
+
     #[test]
     fn the_title_is_sent_only_when_it_changes() {
         let ctx = egui::Context::default();

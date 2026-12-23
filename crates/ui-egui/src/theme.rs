@@ -798,7 +798,22 @@ pub fn mono(size: f32) -> FontId {
 /// Make `light` (or dark) the active palette and apply its visuals. Call only when it changes.
 pub fn apply(ctx: &egui::Context, light: bool) {
     LIGHT_THEME.store(light, Ordering::Relaxed);
-    let t = Tokens::current();
+    let v = visuals(&Tokens::current(), light);
+    // Keep receiving native OS appearance changes even when our palette is manual. On macOS,
+    // pinning egui's theme also pins the window appearance and hides later OS changes.
+    ctx.set_theme(egui::ThemePreference::System);
+    // Both egui style branches must use our resolved palette: egui can select either branch
+    // as the OS changes, including while SoundCraft's manual Light/Dark choice stays fixed.
+    ctx.all_styles_mut(|s| {
+        s.visuals = v.clone();
+        s.spacing.item_spacing = egui::vec2(6.0, 4.0);
+        s.spacing.button_padding = egui::vec2(6.0, 2.0);
+        s.interaction.tooltip_delay = 0.4;
+    });
+}
+
+/// egui's visuals in the colours of `t`.
+fn visuals(t: &Tokens, light: bool) -> egui::Visuals {
     let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.panel_fill = t.panel_bg;
     v.window_fill = t.panel_bg2;
@@ -812,17 +827,12 @@ pub fn apply(ctx: &egui::Context, light: bool) {
     v.widgets.inactive.fg_stroke.color = t.text;
     v.window_corner_radius = egui::CornerRadius::same(6);
     v.menu_corner_radius = egui::CornerRadius::same(4);
-    // Keep receiving native OS appearance changes even when our palette is manual. On macOS,
-    // pinning egui's theme also pins the window appearance and hides later OS changes.
-    ctx.set_theme(egui::ThemePreference::System);
-    // Both egui style branches must use our resolved palette: egui can select either branch
-    // as the OS changes, including while SoundCraft's manual Light/Dark choice stays fixed.
-    ctx.all_styles_mut(|s| {
-        s.visuals = v.clone();
-        s.spacing.item_spacing = egui::vec2(6.0, 4.0);
-        s.spacing.button_padding = egui::vec2(6.0, 2.0);
-        s.interaction.tooltip_delay = 0.4;
-    });
+    v
+}
+
+/// egui's visuals in SoundCraft's own colours for `mode`; see [`builtin_tokens`].
+pub(crate) fn builtin_visuals(mode: Mode) -> egui::Visuals {
+    visuals(&builtin_tokens(mode), mode == Mode::Light)
 }
 
 /// The WCAG contrast ratio of two colours.

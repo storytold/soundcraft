@@ -255,7 +255,7 @@ fn mode_param(p: &Value) -> Result<Option<Mode>, String> {
     }
 }
 
-fn mode_id(mode: Mode) -> &'static str {
+pub(crate) fn mode_id(mode: Mode) -> &'static str {
     match mode {
         Mode::Dark => "dark",
         Mode::Light => "light",
