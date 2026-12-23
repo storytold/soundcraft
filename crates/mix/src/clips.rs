@@ -171,9 +171,22 @@ impl Span<'_> {
         let Span { clip, pos, i0, i1, offset, stretch } = *self;
         // Gain is evaluated every 32 samples and interpolated (fades and envelopes stay smooth).
         const STEP: usize = 32;
+        // A step also ends after the first full-gain sample of the fade-in and before the fade-out
+        // starts, so a fade shorter than a step keeps its set length instead of stretching to the step.
+        let fade_in_end = (clip.fade_in.len > 0).then(|| clip.fade_in.len.saturating_add(1));
+        let fade_out_start = (clip.fade_out.len > 0).then(|| clip.length.saturating_sub(clip.fade_out.len));
         let mut i = i0;
         while i < i1 {
-            let seg_end = (i + STEP).min(i1);
+            let mut seg_end = (i + STEP).min(i1);
+            for rel in [fade_in_end, fade_out_start].into_iter().flatten() {
+                let at_index = rel.saturating_add(clip.start).saturating_sub(pos);
+                if let Ok(b) = usize::try_from(at_index)
+                    && b > i
+                    && b < seg_end
+                {
+                    seg_end = b;
+                }
+            }
             let rel0 = pos.saturating_add(i as i64).saturating_sub(clip.start);
             // The last sample of this step, not the first sample of the next one, so a breakpoint
             // on the boundary does not ramp the audio before it.
