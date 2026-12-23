@@ -29,6 +29,7 @@ mod edit_menu;
 mod edit_modes;
 mod edit_window_headers;
 mod floating_escape;
+mod focused_control_keys;
 mod focused_dialog_buttons;
 mod frame_time_option;
 mod group_dialog;

@@ -71,6 +71,44 @@ fn strip_silence_separate_cuts_the_clips_and_removes_nothing() {
     assert_eq!(covered(&separated), covered(&before));
 }
 
+/// A key the control gets (which may put the focus in a value box that is a text edit at once), then a clipboard chord,
+/// in one pass: the chord is not the session's.
+#[test]
+fn a_clipboard_chord_right_after_a_key_the_window_control_got_stays_off_the_clips() {
+    for chord in [Key::X, Key::C, Key::V] {
+        let (mut h, track, before) = strip_silence_dialog();
+        // A clipboard holding the whole track, and a narrower selection: Copy from the session would replace the
+        // clipboard, Paste would add clips, and Cut would remove them.
+        h.state_mut().run("edit.copy", json!({})).unwrap();
+        h.state_mut().run("edit.select", json!({"tracks": [track.0], "start": before[0].0, "end": before[0].1})).unwrap();
+        let clipboard = h.state().engine.clipboard.clone();
+        assert!(clipboard.tracks.iter().map(Vec::len).sum::<usize>() > 1);
+        let history = h.state().engine.undo_history();
+        h.get_by_role_and_label(Role::Button, "Strip Silence").focus();
+        h.run_steps(2);
+        for (key, modifiers) in [(Key::ArrowDown, Modifiers::NONE), (chord, Modifiers::COMMAND)] {
+            h.input_mut().events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        }
+        h.run_steps(2);
+        assert_eq!(clips(&h, track), before, "{chord:?}");
+        assert_eq!(h.state().engine.undo_history(), history, "{chord:?}");
+        assert_eq!(h.state().engine.clipboard, clipboard, "{chord:?}");
+    }
+}
+
+/// Space plays and never reaches the window's focused control, so it holds back no clipboard chord after it.
+#[test]
+fn a_cut_right_after_space_played_still_cuts_the_clips() {
+    let (mut h, track, before) = strip_silence_dialog();
+    h.get_by_role_and_label(Role::Button, "Strip Silence").focus();
+    h.run_steps(2);
+    for (key, modifiers) in [(Key::Space, Modifiers::NONE), (Key::X, Modifiers::COMMAND)] {
+        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    }
+    h.run_steps(2);
+    assert_ne!(clips(&h, track), before);
+}
+
 #[test]
 fn go_to_end_neither_strips_audio_nor_moves_the_transport_behind_strip_silence() {
     use egui::os::OperatingSystem;
