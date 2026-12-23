@@ -5,7 +5,7 @@ use craft_theme::{
     TextSize, ThemeDef, ThemeId, Variants,
 };
 use egui::class::HasClasses;
-use egui::widget_style::{StyleArgs, TextEditStyle, WidgetState};
+use egui::widget_style::{CheckboxStyle, StyleArgs, TextEditStyle, WidgetState};
 use egui::{Color32, FontFamily, FontId};
 use soundcraft_model::EditMode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -960,7 +960,6 @@ pub fn mono(size: f32) -> FontId {
 pub fn apply(ctx: &egui::Context, light: bool) {
     LIGHT_THEME.store(light, Ordering::Relaxed);
     let v = visuals(&Tokens::current(), light);
-    let focus = if light { egui::Visuals::light() } else { egui::Visuals::dark() }.selection.stroke;
     // Keep receiving native OS appearance changes even when our palette is manual. On macOS,
     // pinning egui's theme also pins the window appearance and hides later OS changes.
     ctx.set_theme(egui::ThemePreference::System);
@@ -972,7 +971,8 @@ pub fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.button_padding = egui::vec2(6.0, 2.0);
         s.interaction.tooltip_delay = 0.4;
     });
-    ctx.replace_widget_theme::<TextEditStyle>(FieldStyle { focus });
+    ctx.replace_widget_theme::<TextEditStyle>(FieldStyle { focus: focus_edge(light) });
+    ctx.replace_widget_theme::<CheckboxStyle>(BoxStyle);
 }
 
 /// egui's visuals in the colours of `t`.
@@ -1004,8 +1004,47 @@ pub(crate) fn builtin_visuals(mode: Mode) -> egui::Visuals {
     visuals(&builtin_tokens(mode), mode == Mode::Light)
 }
 
-/// egui's own text field style, but for the outline of the focused field. egui draws that in the colour of text on
-/// the selection fill, which reads on the accent and is lost on a panel.
+/// The outline of a control at rest, and a slider's rail: the panel mixed toward the text just far enough to stand
+/// out (3:1) from the panels and from the control's own fill. Taken from the visuals in force, so it also fits a
+/// window that keeps SoundCraft's own colours. When custom colours leave the text too close to the panels, it mixes
+/// toward black or white instead.
+pub(crate) fn control_edge(v: &egui::Visuals) -> Color32 {
+    const TARGET: f32 = 3.0;
+    let apart = |c: Color32| [v.panel_fill, v.window_fill, v.extreme_bg_color].into_iter().map(|bg| contrast_ratio(c, bg)).fold(f32::MAX, f32::min);
+    let mut ink = v.widgets.inactive.fg_stroke.color;
+    if apart(ink) < TARGET {
+        ink = if apart(Color32::BLACK) > apart(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
+    }
+    // Halve toward the least mix that reaches the target.
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..8 {
+        let mid = (lo + hi) / 2.0;
+        if apart(v.panel_fill.lerp_to_gamma(ink, mid)) >= TARGET { hi = mid } else { lo = mid }
+    }
+    v.panel_fill.lerp_to_gamma(ink, hi)
+}
+
+/// The outline of the text field or colour swatch that has the keyboard: egui's own.
+pub(crate) fn focus_edge(light: bool) -> egui::Stroke {
+    if light { egui::Visuals::light() } else { egui::Visuals::dark() }.selection.stroke
+}
+
+/// egui's own tick box style, with an outline where egui draws none.
+struct BoxStyle;
+
+impl egui::theme::StyleProvider<CheckboxStyle> for BoxStyle {
+    fn style(&mut self, args: &StyleArgs<'_>) -> CheckboxStyle {
+        let mut style: CheckboxStyle = egui::theme::DefaultStyle.style(args);
+        if style.checkbox_frame.stroke.width == 0.0 {
+            style.checkbox_frame.fill = args.style.visuals.extreme_bg_color;
+            style.checkbox_frame.stroke = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
+        }
+        style
+    }
+}
+
+/// egui's own text field style, but for its outline. egui draws none at rest, and draws the focused field's in the
+/// colour of text on the selection fill, which reads on the accent and is lost on a panel.
 struct FieldStyle {
     focus: egui::Stroke,
 }
@@ -1013,8 +1052,15 @@ struct FieldStyle {
 impl egui::theme::StyleProvider<TextEditStyle> for FieldStyle {
     fn style(&mut self, args: &StyleArgs<'_>) -> TextEditStyle {
         let mut style: TextEditStyle = egui::theme::DefaultStyle.style(args);
-        if args.state == WidgetState::Active && !args.classes.has_class(&egui::TextEdit::CLASS_READ_ONLY) {
-            style.atom_layout.frame.stroke = self.focus;
+        if args.classes.has_class(&egui::TextEdit::CLASS_READ_ONLY) {
+            return style;
+        }
+        let frame = &mut style.atom_layout.frame;
+        if args.state == WidgetState::Active {
+            frame.stroke = self.focus;
+        } else if frame.stroke.width == 0.0 {
+            let edge = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
+            *frame = frame.apply_stroke_and_expansion_without_layout_shift(edge, 0.0);
         }
         style
     }
@@ -1669,5 +1715,56 @@ mod tests {
             }
         }
         apply(&egui::Context::default(), false);
+    }
+
+    /// Tick boxes, radio buttons, text fields and sliders at rest, in both looks.
+    #[test]
+    fn a_controls_edge_stands_out_from_the_panels() {
+        type Add = fn(&mut egui::Ui);
+        let controls: [(&str, Add); 4] = [
+            ("tick box", |ui| {
+                ui.checkbox(&mut false, "Hide");
+            }),
+            ("radio button", |ui| {
+                crate::widgets::radio(ui, false, "Fill");
+            }),
+            ("text field", |ui| {
+                ui.text_edit_singleline(&mut String::new());
+            }),
+            ("slider rail", |ui| {
+                crate::widgets::add_slider(ui, egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(false));
+            }),
+        ];
+        let _palette = lock_test_palette();
+        for light in [false, true] {
+            for (name, add) in controls {
+                // The first visible shape is the box, the field or the rail: its line, or its fill when it has none.
+                let edge = painted(light, add).iter().find_map(|s| {
+                    let (stroke, fill) = match s {
+                        egui::Shape::Rect(r) => (r.stroke, r.fill),
+                        egui::Shape::Circle(c) => (c.stroke, c.fill),
+                        _ => return None,
+                    };
+                    Some(if stroke.width > 0.0 { stroke.color } else { fill }).filter(|c| c.a() > 0)
+                });
+                let edge = edge.expect(name);
+                let t = Tokens::current();
+                for behind in [t.panel_bg, t.panel_bg2] {
+                    let ratio = contrast_ratio(edge, behind);
+                    assert!(ratio >= 3.0, "{name}, light {light}: {edge:?} on {behind:?} is {ratio:.2}");
+                }
+            }
+        }
+        apply(&egui::Context::default(), false);
+    }
+
+    #[test]
+    fn a_controls_edge_stands_out_with_custom_colours() {
+        let grays = || (0..=255).step_by(15).map(Color32::from_gray);
+        for (panel, text) in grays().flat_map(|panel| grays().map(move |text| (panel, text))) {
+            let t = Tokens { panel_bg: panel, panel_bg2: panel, slot_bg: panel, text, ..Tokens::DARK };
+            let edge = control_edge(&visuals(&t, false));
+            assert!(contrast_ratio(edge, panel) >= 3.0, "{edge:?} on {panel:?} with {text:?} text");
+        }
     }
 }

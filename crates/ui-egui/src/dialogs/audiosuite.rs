@@ -54,7 +54,7 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.horizontal(|ui| {
                             ui.label(crate::localization::text(label));
                             for &(value, name) in choices {
-                                ui.radio_value(v, value, crate::localization::text(name));
+                                crate::widgets::radio_value(ui, v, value, crate::localization::text(name));
                             }
                         });
                     }

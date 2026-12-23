@@ -780,7 +780,7 @@ impl<'a> FineSlider<'a> {
         if fine {
             slider = slider.drag_value_speed(speed);
         }
-        let mut resp = ui.add(slider);
+        let mut resp = add_slider(ui, slider);
         if curve.is_some() {
             ui.data_mut(|d| d.insert_temp(rail_id, resp.id));
             let shown = *value;
@@ -827,6 +827,42 @@ impl<'a> FineSlider<'a> {
         });
         resp
     }
+}
+
+/// Adds `slider` with a slim rail that stands out from the panel. egui paints the rail in the fill of a button,
+/// which is close to the panel's own colour. Every slider goes through here.
+pub fn add_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
+    let own = ui.style().clone();
+    let edge = crate::theme::control_edge(ui.visuals());
+    ui.spacing_mut().slider_rail_height = 4.0;
+    let w = &mut ui.visuals_mut().widgets;
+    for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+        state.bg_fill = edge;
+    }
+    let resp = ui.add(slider);
+    ui.set_style(own);
+    resp
+}
+
+/// egui's radio button with the outline of a tick box. Every radio button goes through here.
+pub fn radio(ui: &mut Ui, on: bool, text: impl Into<egui::WidgetText>) -> Response {
+    let own = ui.style().clone();
+    let v = ui.visuals_mut();
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, crate::theme::control_edge(v));
+    v.widgets.inactive.bg_fill = v.extreme_bg_color;
+    let resp = ui.radio(on, text.into());
+    ui.set_style(own);
+    resp
+}
+
+/// [`radio`] for one `choice` of `value`, as [`Ui::radio_value`].
+pub fn radio_value<T: PartialEq>(ui: &mut Ui, value: &mut T, choice: T, text: impl Into<egui::WidgetText>) -> Response {
+    let mut resp = radio(ui, *value == choice, text);
+    if resp.clicked() && *value != choice {
+        *value = choice;
+        resp.mark_changed();
+    }
+    resp
 }
 
 /// A speaker dot on the surround panner: label, square position (-1..1, y up = front), height layer.

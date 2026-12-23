@@ -83,7 +83,8 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         buttons(app, ui);
         ui.scope(|ui| swatches(app, ui));
         ui.separator();
-        ui.add(
+        crate::widgets::add_slider(
+            ui,
             egui::Slider::new(&mut app.ui.track_tint, 0.0..=1.0).show_value(false).text(crate::localization::text("Track tint in the Edit window")),
         );
     });
