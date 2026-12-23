@@ -568,9 +568,8 @@ pub struct SoundApp {
     /// a session replacement should clear. A later command error, an explicit status or a
     /// replacement resets it.
     document_command_status: Option<String>,
-    /// The status line has just said how the session opened, or that it has no audio input: what is wrong with its
-    /// plugins goes behind that.
-    told_of_session: bool,
+    /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer.
+    status_seen: String,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.

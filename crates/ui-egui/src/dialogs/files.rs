@@ -112,7 +112,6 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
-    app.told_of_session = true;
 }
 
 /// A path prompt for any command whose parameters start with a required `path` or `dir` (plus

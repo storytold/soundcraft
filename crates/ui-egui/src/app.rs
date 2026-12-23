@@ -59,7 +59,7 @@ impl SoundApp {
             take_plan: None,
             ui: UiState::default(),
             document_command_status: None,
-            told_of_session: false,
+            status_seen: String::new(),
             audio_health_report: None,
             services,
             native_menu_bar: false,

@@ -45,6 +45,13 @@ fn with_plugins(inserts: &[(&str, Insert)]) -> Engine {
 
 /// The app after such a session, called `name`, was opened.
 fn opened(name: &str, inserts: &[(&str, Insert)]) -> Harness<'static, SoundApp> {
+    let mut h = app();
+    open(&mut h, name, inserts, "");
+    h
+}
+
+/// Opens such a session, called `name`, in `h`. Before the next frame, the status line is given `status`, if any.
+fn open(h: &mut Harness<'_, SoundApp>, name: &str, inserts: &[(&str, Insert)], status: &str) {
     crate::track_preset_state::install_clap_fixture();
     let _hosts = crate::plugin_manager::scanning_hosts();
     let dir = std::env::temp_dir().join(format!("soundcraft-plugin-trouble-{name}-{}", std::process::id()));
@@ -52,11 +59,10 @@ fn opened(name: &str, inserts: &[(&str, Insert)]) -> Harness<'static, SoundApp> 
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.scraft"));
     with_plugins(inserts).execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
-    let mut h = app();
     h.state_mut().run("session.open", json!({"path": path.to_string_lossy()})).unwrap();
+    h.state_mut().ui.status.push_str(status);
     h.run_steps(2);
     let _ = std::fs::remove_dir_all(&dir);
-    h
 }
 
 /// Shown, and heard by a screen reader.
@@ -100,6 +106,21 @@ fn the_plugins_of_an_opened_session_are_named_behind_its_missing_media() {
         &h,
         &format!("Opened Song.scraft (1 missing media). {NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."),
     );
+}
+
+/// It may be said only once, too: that an audio device is gone, say.
+#[test]
+fn the_plugins_are_named_behind_what_else_the_status_line_was_just_given() {
+    let mut h = app();
+    open(&mut h, "meanwhile", &[("Vox", Insert::new(NOT_INSTALLED))], "Audio input: it is gone.");
+    assert_said(&h, &format!("Audio input: it is gone. {NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."));
+}
+
+#[test]
+fn the_plugins_of_the_next_session_are_named_in_place_of_the_last_ones() {
+    let mut h = opened("first", &[("Vox", Insert::new(NOT_INSTALLED))]);
+    open(&mut h, "second", &[("Bass", Insert::new("clap:org.soundcraft.test.not-here"))], "");
+    assert_said(&h, "clap:org.soundcraft.test.not-here on Bass isn't installed or didn't load, so the session plays without it.");
 }
 
 #[test]

@@ -265,12 +265,17 @@ impl SoundApp {
         }
     }
 
-    /// Says which third-party plugins the player couldn't start as the session has them.
+    /// Says which third-party plugins the player couldn't start as the session has them, behind what the status line was
+    /// given since the last frame: how the session opened, or that an audio device is gone, is said only once too.
     pub(crate) fn tell_plugin_trouble(&mut self) {
-        let told_of_session = std::mem::take(&mut self.told_of_session);
-        let Some(p) = &self.player else { return };
-        let Some(message) = plugin_trouble_status(self.engine.session(), &p.take_plugin_trouble()) else { return };
-        self.ui.say(if told_of_session { format!("{}. {message}", self.ui.status.trim_end_matches('.')) } else { message });
+        let trouble = self.player.as_ref().map(soundcraft_playback::Player::take_plugin_trouble).unwrap_or_default();
+        if let Some(message) = plugin_trouble_status(self.engine.session(), &trouble) {
+            let new = !self.ui.status.is_empty() && self.ui.status != self.status_seen;
+            self.ui.say(if new { format!("{}. {message}", self.ui.status.trim_end_matches('.')) } else { message });
+        }
+        if self.status_seen != self.ui.status {
+            self.status_seen.clone_from(&self.ui.status);
+        }
     }
 
     /// Parameter edits made in plugin editors go into the session (one undo step per gesture).
