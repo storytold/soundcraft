@@ -152,12 +152,14 @@ fn notes_show_their_names_until_the_menu_hides_them() {
     assert_eq!(h.state_mut().run("midi.editor_note_names", json!({"value": false})).unwrap()["value"], false);
     assert!(!painted(&h, "C#3"), "hidden");
     assert_eq!(h.state().engine.undo_history().len(), steps, "how the editor looks is no undo step");
-    for command in ["edit.undo", "edit.redo"] {
-        h.state_mut().run(command, json!({})).unwrap();
-        h.run_steps(2);
-        assert!(!painted(&h, "C#3"), "{command} leaves them hidden");
-    }
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(!painted(&h, "C#3"), "edit.undo leaves them hidden");
     h.state_mut().run("midi.editor_note_names", json!({})).unwrap();
     h.run_steps(2);
     assert!(painted(&h, "C#3"), "the command turns them back on");
+    // The step to redo was saved with the names hidden; the newer choice stays.
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(painted(&h, "C#3"), "edit.redo leaves them shown");
 }
