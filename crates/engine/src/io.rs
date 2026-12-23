@@ -698,7 +698,7 @@ impl Bounce {
         } else {
             std::path::absolute(path).map_err(|err| EngineError::Io(err.to_string()))?
         };
-        if !cfg!(target_arch = "wasm32") && bounce_targets_media(&s, &path, None) {
+        if !cfg!(target_arch = "wasm32") && bounce_targets_media(&s, &path, None, false) {
             return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
         }
         let converting = sample_rate != s.sample_rate;
@@ -967,6 +967,9 @@ impl Bounce {
                 crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
                 crate::file_access::confine(self.write_roots.as_ref(), || {
                     crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
+                    if self.replace && bounce_targets_media(&self.session, &self.destination, None, true) {
+                        return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+                    }
                     enc.finish()
                         .map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))?
                         .complete(&self.destination, self.replace)
@@ -986,26 +989,17 @@ impl Bounce {
 }
 
 // Protect both the saved media name and the file a source was actually linked to.
-fn bounce_targets_media(session: &Session, destination: &Path, original_document: Option<&Path>) -> bool {
+fn bounce_targets_media(session: &Session, destination: &Path, original_document: Option<&Path>, replace: bool) -> bool {
+    let matches = |media: &Path| bounce_media_matches(destination, media, replace);
     let document = session.folder.as_deref().unwrap_or(Path::new(".")).join("session.scraft");
     let saved_matches = |stored: &str| {
         !stored.is_empty()
-            && std::iter::once(document.as_path())
-                .chain(original_document)
-                .any(|base| stored_path(stored, base).is_ok_and(|path| same_bounce_destination(destination, &path)))
+            && std::iter::once(document.as_path()).chain(original_document).any(|base| stored_path(stored, base).is_ok_and(|path| matches(&path)))
     };
     session.sources.iter().any(|source| {
         saved_matches(&source.path)
-            || source
-                .reference
-                .location
-                .as_ref()
-                .is_some_and(|location| location.as_ref().is_ok_and(|path| same_bounce_destination(destination, path)))
-            || session
-                .pool
-                .get(source.id)
-                .and_then(|audio| soundcraft_mix::streamed(audio))
-                .is_some_and(|stream| same_bounce_destination(destination, stream.path()))
+            || source.reference.location.as_ref().is_some_and(|location| location.as_ref().is_ok_and(|path| matches(path)))
+            || session.pool.get(source.id).and_then(|audio| soundcraft_mix::streamed(audio)).is_some_and(|stream| matches(stream.path()))
     }) || session.videos.iter().any(|video| saved_matches(&video.path))
 }
 
@@ -1015,7 +1009,7 @@ pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: boo
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     if !cfg!(target_arch = "wasm32") {
         let original_document = e.path.as_deref().map(Path::new);
-        if bounce_targets_media(e.session(), path, original_document) {
+        if bounce_targets_media(e.session(), path, original_document, replace) {
             return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
         }
         if !replace && writable_entry_found(path) {
@@ -1026,8 +1020,24 @@ pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: boo
 }
 
 // Compare the existing target, or its parent and leaf when the leaf is missing.
-fn same_bounce_destination(a: &Path, b: &Path) -> bool {
-    same_path(a, b) || (a.file_name() == b.file_name() && a.parent().zip(b.parent()).is_some_and(|(a, b)| same_path(a, b)))
+fn bounce_media_matches(destination: &Path, media: &Path, replace: bool) -> bool {
+    // Reserve the stored spelling even when the file is absent. Conservatively reserve
+    // ASCII case variants as well, without looking up files unrelated to the destination.
+    let destination = std::path::absolute(destination).unwrap_or_else(|_| destination.to_path_buf());
+    let media = std::path::absolute(media).unwrap_or_else(|_| media.to_path_buf());
+    let same_leaf = destination.file_name().zip(media.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if destination == media || (same_leaf && destination.parent() == media.parent()) {
+        return true;
+    }
+    if let Some(roots) = crate::file_access::current() {
+        let within_read_root = roots.is_local() || roots.read_folders().any(|root| media.starts_with(root));
+        if !within_read_root || crate::file_access::check_read(&media).is_err() {
+            // No-clobber publication needs no inspection of an unrelated inaccessible
+            // source, but explicit replacement must not depend on an unverified comparison.
+            return replace;
+        }
+    }
+    same_path(&destination, &media) || (same_leaf && destination.parent().zip(media.parent()).is_some_and(|(a, b)| same_path(a, b)))
 }
 
 /// A native bounce owns an exclusive temporary file and its private directory. Neither a

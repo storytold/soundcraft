@@ -413,6 +413,23 @@ fn bounce_leaves_a_session_media_destination_reserved() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn bounce_reserves_missing_media_case_variants() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-reserved-case");
+    let session = e.session_mut();
+    session.folder = Some(dir.clone());
+    session.sources[0].path = "Original.wav".into();
+    let path = dir.join("original.wav");
+    for replace in [false, true] {
+        let args = serde_json::json!({"path": path, "start": 0, "end": 1024, "replace": replace});
+        let error = e.execute("file.bounce_mix", &args).unwrap_err();
+        assert!(error.to_string().contains("used by session media"), "{error}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const PINNED: [[u32; 3]; 2] = [[0xc195_6706, 0xc093_0031, 0xc093_0031], [0xc162_e790, 0xbdcc_ccbf, 0xbdcc_ccbf]];
 
 #[test]
