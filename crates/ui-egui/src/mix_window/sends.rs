@@ -400,7 +400,7 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
         && let Some(bus_name) = app.engine.session().bus(bus).map(|b| b.name.clone())
         && ui.button(crate::localization::text("Rename bus…")).clicked()
     {
-        app.dialogs.open_rename_path(true, &bus_name, egui::Id::unique(("send-rename-bus", id.0, slot)));
+        app.dialogs.open_rename_bus(bus, &bus_name, egui::Id::unique(("send-rename-bus", id.0, slot)));
         ui.close();
     }
     ui.separator();

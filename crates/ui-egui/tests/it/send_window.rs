@@ -389,6 +389,49 @@ fn enter_in_the_menus_rename_bus_dialog_on_an_untouched_padded_name_keeps_it() {
     assert_eq!(h.state().engine.session().bus(bus).unwrap().name, " Verb ");
 }
 
+fn open_the_menus_rename_bus_dialog(h: &mut Harness<'static, SoundApp>) {
+    let at = h.get_by_label("Verb, Send A level for Vox").rect().center();
+    h.hover_at(at);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(3);
+    h.get_by_label("Rename bus…").click();
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), Some("rename_path"));
+}
+
+#[test]
+fn the_menus_rename_bus_dialog_renames_its_bus_after_another_bus_takes_its_name() {
+    let (mut h, vox) = harness();
+    let session = |h: &Harness<'static, SoundApp>, name: &str| h.state().engine.session().bus_by_name(name).map(|b| b.id);
+    let (verb, delay) = (session(&h, "Verb").unwrap(), session(&h, "Delay").unwrap());
+    open_the_menus_rename_bus_dialog(&mut h);
+    // The send's bus is renamed and another bus takes its old name while the dialog is open.
+    for (from, to) in [("Verb", "Hall"), ("Delay", "Verb")] {
+        h.state_mut().engine.execute("setup.io", &json!({"action": "rename_bus", "name": from, "new_name": to})).unwrap();
+    }
+    h.run_steps(2);
+    h.event(Event::Text("Room".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    let s = h.state().engine.session();
+    assert_eq!(s.bus(verb).unwrap().name, "Room");
+    assert_eq!(s.bus(delay).unwrap().name, "Verb");
+    assert_eq!(s.track(vox).unwrap().mixer.sends[0].as_ref().unwrap().target, soundcraft_model::Route::Bus(verb));
+}
+
+#[test]
+fn the_menus_rename_bus_dialog_closes_when_its_bus_is_gone() {
+    let (mut h, _) = harness();
+    open_the_menus_rename_bus_dialog(&mut h);
+    h.state_mut().engine.execute("setup.io", &json!({"action": "delete_bus", "name": "Verb"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert!(h.state().engine.session().bus_by_name("Delay").is_some());
+}
+
 #[test]
 fn the_send_menus_rename_bus_opens_the_rename_bus_dialog_without_an_aux() {
     let (mut h, _) = harness();
