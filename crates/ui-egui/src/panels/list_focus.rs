@@ -72,7 +72,7 @@ pub(crate) fn focused_list(app: &SoundApp, ctx: &egui::Context) -> Option<List> 
     let free = !crate::framework::widget_has_keyboard(ctx) || ctx.memory(|m| m.focused()) == Some(button);
     // A key just before this one may have changed the window. Both windows show the Tracks and Groups panel; the
     // Clip List is only in the Edit window.
-    let here = window == app.ui.window || list == List::Groups && app.ui.show_tracks_list;
+    let here = window == app.ui.window || list == List::Groups && crate::docking::tracks_in_front(app);
     (free && here && shown.saturating_add(1) >= ctx.cumulative_pass_nr()).then_some(list)
 }
 

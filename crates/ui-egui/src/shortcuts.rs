@@ -230,21 +230,16 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // particular event was injected.
     let scripted = app.scripted_key_press_indices();
     // Widgets run after this, so a press or a key the focused control gets earlier in the pass can start a text edit
-    // that `chords_only` cannot see yet. A chord text also uses, coming after one, is not the session's (last field).
-    let mut may_edit = false;
-    let events: Vec<(Key, Option<Key>, Modifiers, bool, bool)> = ctx.input(|i| {
+    // that `chords_only` cannot see yet. A chord text also uses, coming after one, is not the session's. `None` is a press.
+    let events: Vec<Option<(Key, Option<Key>, Modifiers, bool)>> = ctx.input(|i| {
         i.events
             .iter()
             .enumerate()
             .filter_map(|(index, e)| match e {
                 egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
-                    may_edit |= !passes_focus(*key, *modifiers);
-                    Some((*key, *physical_key, *modifiers, *repeat && !scripted.contains(&index), may_edit && text_chord(*key, *modifiers)))
+                    Some(Some((*key, *physical_key, *modifiers, *repeat && !scripted.contains(&index))))
                 }
-                egui::Event::PointerButton { pressed: true, .. } => {
-                    may_edit = true;
-                    None
-                }
+                egui::Event::PointerButton { pressed: true, .. } => Some(None),
                 _ => None,
             })
             .collect()
@@ -263,7 +258,12 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let focused = chords_only || floating && crate::framework::widget_has_keyboard(ctx);
     let typing = in_window && ctx.text_edit_focused();
     let search_before = app.ui.show_search;
-    for (key, physical, mods, repeat, may_be_text) in events {
+    let mut may_edit = false;
+    for event in events {
+        let Some((key, physical, mods, repeat)) = event else {
+            may_edit = true;
+            continue;
+        };
         // A shortcut that opened a dialog holding back the shortcuts (Ctrl+S asking where to save
         // a new session) ends the pass: the keys after it belong to that dialog, not to the session
         // behind it, and the focus state read above no longer applies.
@@ -284,6 +284,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             take_key(ctx, key, mods);
             continue;
         }
+        // Not for a letter the list took: no control gets that one.
+        may_edit |= !passes_focus(key, mods);
+        let may_be_text = may_edit && text_chord(key, mods);
         let history = note_grid && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
         if transport_only && key != Key::Space && !history
             || chords_only && (!passes_focus(key, mods) || may_be_text || crate::framework::overlay_open(app, ctx))

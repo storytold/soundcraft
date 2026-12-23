@@ -170,3 +170,60 @@ fn a_group_letter_right_after_a_change_of_window_reaches_the_group() {
     assert_eq!(h.state().ui.window, soundcraft_ui_egui::MainWindow::Mix);
     assert_eq!(drums(&h), !before);
 }
+
+fn key(key: Key, modifiers: Modifiers) -> egui::Event {
+    egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+}
+
+#[test]
+fn a_group_letter_right_after_a_change_of_window_leaves_groups_behind_a_tab_alone() {
+    let mut h = harness();
+    h.state_mut().ui.window = soundcraft_ui_egui::MainWindow::Mix;
+    h.state_mut().ui.show_memory_locations = true;
+    h.run_steps(3);
+    for step in
+        [json!({"operation": "move", "panel": "memory", "target": "tracks", "zone": "tab"}), json!({"operation": "activate", "panel": "memory"})]
+    {
+        h.state_mut().run("ui.dock", step).unwrap();
+        h.run_steps(2);
+    }
+    assert!(h.query_by_role_and_label(Role::Button, GROUPS).is_none(), "Mix has Groups behind another tab");
+    h.state_mut().ui.window = soundcraft_ui_egui::MainWindow::Edit;
+    h.run_steps(3);
+    h.state_mut().run("options.keyboard_focus", json!({"focus": "groups"})).unwrap();
+    h.run_steps(2);
+    let before = drums(&h);
+    h.input_mut().events.extend([key(Key::Equals, Modifiers::COMMAND), key(Key::A, Modifiers::NONE)]);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.window, soundcraft_ui_egui::MainWindow::Mix);
+    assert_eq!(drums(&h), before);
+}
+
+/// A letter the list takes starts no text edit, so an Undo right after it is the session's.
+#[test]
+fn undo_right_after_a_group_letter_takes_it_back() {
+    let mut h = harness();
+    take_focus(&mut h, GROUPS);
+    h.get_by_role_and_label(Role::Button, GROUPS).focus();
+    h.run_steps(1);
+    let before = drums(&h);
+    h.input_mut().events.extend([key(Key::A, Modifiers::NONE), key(Key::Z, Modifiers::COMMAND)]);
+    h.run_steps(2);
+    assert_eq!(drums(&h), before);
+}
+
+#[test]
+fn a_letter_right_after_a_click_in_find_is_not_the_lists() {
+    let mut h = harness();
+    take_focus(&mut h, GROUPS);
+    let before = drums(&h);
+    let pos = h.get_by_role_and_label(Role::TextInput, "Find clips").rect().center();
+    h.event(egui::Event::PointerMoved(pos));
+    h.run_steps(1);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), key(Key::A, Modifiers::NONE)]);
+    h.run_steps(1);
+    h.input_mut().events.push(button(false));
+    h.run_steps(2);
+    assert_eq!(drums(&h), before);
+}
