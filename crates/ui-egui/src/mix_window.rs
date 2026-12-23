@@ -819,7 +819,8 @@ fn instrument_insert(track: &Track) -> Option<usize> {
 }
 
 /// The insert that [`instrument_row`] shows as the instrument of a MIDI track with none of its own, a session
-/// saved with its instrument in an insert. The Track menu's Instrument entry works on that insert too.
+/// saved with its instrument in an insert. The Track menu's Instrument entry only names that instrument, and the
+/// native menu bar refuses a pick made before the track got into this state.
 pub(crate) fn midi_instrument_insert(track: &Track) -> Option<usize> {
     if track.kind == TrackKind::Midi && track.instrument.is_none() { instrument_insert(track) } else { None }
 }
