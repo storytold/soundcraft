@@ -58,6 +58,7 @@ pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 
 mod audition;
 mod callback;
+mod line;
 mod stream;
 
 use callback::{AudioState, Fault, Side, take_meter_snapshot};
@@ -267,10 +268,10 @@ impl Player {
         self.load.snapshot()
     }
 
-    /// Clears the published load and the dropout counts. The in-progress window is dropped on the
-    /// next callback.
-    pub fn reset_audio_load(&self) {
-        self.load.reset();
+    /// [`Player::audio_load`] so far, then count afresh. No dropout is lost between the reading and
+    /// the restart. The in-progress window is dropped on the next callback.
+    pub fn take_audio_load(&self) -> AudioLoad {
+        self.load.take()
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or
@@ -324,7 +325,7 @@ impl Player {
             Arc::new(Mutex::new(side))
         };
         match open_device(want, want_ch, cfg) {
-            Ok((device, config, format, name, buffer_range)) => {
+            Ok((device, config, format, name, buffer_range, host_name)) => {
                 // The chosen buffer size first; if the device refuses it, its default.
                 let mut attempts = vec![config];
                 if config.buffer_size != cpal::BufferSize::Default {
@@ -340,7 +341,7 @@ impl Player {
                         let (back, returned) = channel();
                         let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(&session), f64::from(rate), gtx), back);
                         let fault = Arc::new(Fault::default());
-                        let load = Arc::new(load::LoadMeter::default());
+                        let load = Arc::new(load::LoadMeter::new(Some(host_name)));
                         let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
                         let stream = match format {
                             cpal::SampleFormat::I32 => build_output::<i32>(&device, *config, state, &out),
