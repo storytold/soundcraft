@@ -74,8 +74,11 @@ const MAX_JOURNAL_ENTRY_BYTES: usize = 64 * 1024; // 64 KiB
 
 /// Shuts the third-party plugin hosts down, running the module exit of every plugin binary they
 /// loaded. Call it at the end of `main`, once every plugin instance (mixer, player) is gone: a
-/// plugin that has been used can crash when its module exit only runs from an exit handler.
+/// plugin that has been used can crash when its module exit only runs from an exit handler. It also
+/// stops the CLAP and VST3 scan helper processes that are still running and starts no more, so a
+/// scan the user began just before quitting leaves no helper behind.
 pub fn shutdown_plugin_hosts() {
+    soundcraft_clap_host::shutdown();
     soundcraft_vst3_host::shutdown();
 }
 

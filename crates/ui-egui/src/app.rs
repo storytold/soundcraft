@@ -158,6 +158,7 @@ impl SoundApp {
             editor_corrections: None,
             frame_ms: 0.0,
             last_frame: None,
+            menu_scans: Default::default(),
             last_meter_poll: f64::NEG_INFINITY,
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
@@ -304,6 +305,7 @@ impl SoundApp {
         // A control request may audition a note before `handle_transport` runs.
         self.sync_live_audio();
         crate::control::drain(self, ctx);
+        crate::menus::dynamic::follow_scans(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
