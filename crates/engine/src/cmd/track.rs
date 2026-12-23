@@ -944,8 +944,9 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
 /// The routing folders among `tracks`, each with the bus it sums its members on. One that only tracks outside it feed,
 /// such as a converted effect return, isn't among them: its copy hears them too, like the copy of an Aux Input.
 pub(super) fn summing_folders(s: &Session, tracks: &[TrackId]) -> Vec<(TrackId, soundcraft_model::BusId)> {
+    let feeds = |t: &Track, bus: &Route| t.mixer.output == *bus || t.mixer.sends.iter().flatten().any(|send| send.target == *bus);
     let sums = |folder: TrackId, bus: soundcraft_model::BusId| {
-        s.tracks.iter().any(|t| t.mixer.output == Route::Bus(bus) && in_folder(s, t.id, folder)) || !bus_used_beyond_folder(s, bus, &[folder], folder)
+        s.tracks.iter().any(|t| feeds(t, &Route::Bus(bus)) && in_folder(s, t.id, folder)) || !bus_used_beyond_folder(s, bus, &[folder], folder)
     };
     tracks.iter().filter_map(|t| Some((*t, owned_folder_bus(s, *t)?))).filter(|(folder, bus)| sums(*folder, *bus)).collect()
 }
@@ -969,8 +970,12 @@ fn separate_copied_folders(s: &mut Session, folders: &[(TrackId, soundcraft_mode
         let own = Route::Bus(s.add_bus(&bus_name, format));
         for (_, member) in copies {
             let inside = in_folder(s, *member, copy);
-            if let Some(track) = s.track_mut(*member).filter(|track| inside && track.mixer.output == Route::Bus(*bus)) {
-                track.mixer.output = own.clone();
+            let Some(track) = s.track_mut(*member).filter(|_| inside) else { continue };
+            let sends = track.mixer.sends.iter_mut().flatten().map(|send| &mut send.target);
+            for route in [&mut track.mixer.input, &mut track.mixer.output].into_iter().chain(sends) {
+                if *route == Route::Bus(*bus) {
+                    *route = own.clone();
+                }
             }
         }
         if let Some(track) = s.track_mut(copy) {
@@ -1128,11 +1133,12 @@ fn flag(
     Ok(json!({"value": target, "tracks": tracks}))
 }
 
-/// A routing folder owns its summing bus; never reuse a user bus with the same name.
+/// A routing folder owns its summing bus; never reuse a user bus with the same name, which [`Session::add_bus`] compares
+/// without case.
 pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
     for suffix in 1..=s.busses.len().saturating_add(2) {
         let candidate = if suffix == 1 { base.to_string() } else { format!("{base} {suffix}") };
-        if !s.busses.iter().any(|bus| bus.name == candidate && Some(bus.id) != own) {
+        if !s.busses.iter().any(|bus| bus.name.eq_ignore_ascii_case(&candidate) && Some(bus.id) != own) {
             return candidate;
         }
     }
@@ -1412,6 +1418,13 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"deleted": tracks.len()}))
 }
 
+/// Whether `bus` has its name from another folder than `folder` that hears it too, as with the copy of an effect return.
+fn named_after_another_folder(s: &Session, bus: soundcraft_model::BusId, folder: TrackId) -> bool {
+    let Some(name) = s.bus(bus).map(|bus| &bus.name) else { return false };
+    let mut others = s.tracks.iter().filter(|t| t.id != folder && t.kind == TrackKind::Folder && t.mixer.input == Route::Bus(bus));
+    others.any(|t| name.starts_with(&format!("{} Bus", t.name)))
+}
+
 fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = track_param(e, "track.rename", p, "track")?.ok_or_else(|| bad("track.rename", "`track` required"))?;
     let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad("track.rename", "`name` required"))?;
@@ -1421,10 +1434,7 @@ fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
     if s.tracks.iter().any(|x| x.name == name && x.id != t) {
         return Err(bad("track.rename", format!("a track named `{name}` already exists")));
     }
-    let bus = s.track(t).and_then(|track| match (track.kind, &track.mixer.input) {
-        (TrackKind::Folder, Route::Bus(bus)) => Some(*bus),
-        _ => None,
-    });
+    let bus = owned_folder_bus(s, t).filter(|bus| !named_after_another_folder(s, *bus, t));
     let track = s.track(t).ok_or_else(|| bad("track.rename", "unknown track"))?;
     if track.name == name
         && bus.is_none_or(|id| {

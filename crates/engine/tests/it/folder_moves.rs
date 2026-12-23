@@ -40,8 +40,21 @@ fn output(e: &Engine, name: &str) -> Route {
     e.session().track_by_name(name).unwrap().mixer.output.clone()
 }
 
+fn input(e: &Engine, name: &str) -> Route {
+    e.session().track_by_name(name).unwrap().mixer.input.clone()
+}
+
+fn send(e: &Engine, name: &str) -> Route {
+    e.session().track_by_name(name).unwrap().mixer.sends[0].as_ref().unwrap().target.clone()
+}
+
 fn folder_bus(e: &Engine, folder: &str) -> Route {
-    e.session().track_by_name(folder).unwrap().mixer.input.clone()
+    input(e, folder)
+}
+
+fn folder_bus_name(e: &Engine, folder: &str) -> String {
+    let Route::Bus(bus) = folder_bus(e, folder) else { panic!("{folder} hears no bus") };
+    e.session().bus(bus).unwrap().name.clone()
 }
 
 /// Drop `track` just above `before` (or at the end), as the Edit window and Tracks list do.
@@ -283,6 +296,40 @@ fn copies_of_a_folders_members_go_into_the_copy_of_the_folder() {
     }
 }
 
+/// Also when they don't play into it: a send into the folder, and an Aux Input in it that hears it.
+#[test]
+fn sends_and_inputs_of_a_folders_members_go_to_the_copy_with_them() {
+    let mut e = session();
+    e.execute("track.output", &json!({"tracks": ["T1"], "output": "main"})).unwrap();
+    e.execute("mix.send", &json!({"track": "T1", "slot": 0, "bus": "Folder 1 Bus"})).unwrap();
+    e.execute("track.new", &json!({"name": "Crush", "kind": "aux"})).unwrap();
+    drop_before(&mut e, "Crush", Some("T2"));
+    e.execute("track.input", &json!({"tracks": ["Crush"], "input": "Folder 1 Bus"})).unwrap();
+    e.execute("track.duplicate", &json!({"tracks": ["Folder 1", "T1", "Crush"]})).unwrap();
+    for (suffix, folder) in [("", "Folder 1"), (".dup", "Folder 1.dup")] {
+        assert_eq!(send(&e, &format!("T1{suffix}")), folder_bus(&e, folder));
+        assert_eq!(input(&e, &format!("Crush{suffix}")), folder_bus(&e, folder));
+    }
+}
+
+/// A send plays into the folder as an output does.
+#[test]
+fn the_copy_of_a_folder_that_its_tracks_only_send_to_has_a_bus_of_its_own() {
+    let mut e = session();
+    e.execute("track.output", &json!({"tracks": ["T1", "T2"], "output": "main"})).unwrap();
+    e.execute("mix.send", &json!({"track": "T1", "slot": 0, "bus": "Folder 1 Bus"})).unwrap();
+    e.execute("track.duplicate", &json!({"tracks": ["Folder 1"]})).unwrap();
+    assert_ne!(folder_bus(&e, "Folder 1.dup"), folder_bus(&e, "Folder 1"));
+}
+
+/// A bus is found by its name without case.
+#[test]
+fn folders_whose_names_differ_only_in_case_have_a_bus_each() {
+    let mut e = session();
+    e.execute("track.new", &json!({"name": "FOLDER 1", "kind": "folder"})).unwrap();
+    assert_ne!(folder_bus(&e, "FOLDER 1"), folder_bus(&e, "Folder 1"));
+}
+
 #[test]
 fn a_copied_track_whose_folder_is_not_copied_stays_with_the_original() {
     let mut e = session();
@@ -303,15 +350,32 @@ fn the_copy_of_a_folder_that_only_other_tracks_feed_hears_them_too() {
     assert_eq!(folder_bus(&e, "Return.dup"), folder_bus(&e, "Return"));
 }
 
-/// Imports `tracks` into `e` from a session that has the same tracks, as another song made from one template does.
-fn import_from_a_twin(e: &mut Engine, tracks: &[&str]) {
+#[test]
+fn a_bus_that_two_folders_hear_is_renamed_with_the_one_it_has_its_name_from() {
+    let mut e = session();
+    e.execute("track.new", &json!({"name": "Return", "kind": "folder"})).unwrap();
+    e.execute("track.output", &json!({"tracks": ["T3"], "output": "Return Bus"})).unwrap();
+    e.execute("track.duplicate", &json!({"tracks": ["Return"]})).unwrap();
+    for (folder, name, bus) in [("Return.dup", "Echo", "Return Bus"), ("Return", "Reverb", "Reverb Bus")] {
+        e.execute("track.rename", &json!({"track": folder, "name": name})).unwrap();
+        assert_eq!(folder_bus_name(&e, name), bus);
+    }
+}
+
+/// Imports `tracks` into `e` from the session of `donor`.
+fn import(e: &mut Engine, donor: &Engine, tracks: &[&str]) {
     let dir = std::env::temp_dir().join(format!("sc-import-folder-{}-{}", tracks.join("-"), std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("twin.scraft").to_string_lossy().into_owned();
-    let mut twin = Engine::new(e.session().clone());
-    soundcraft_engine::io::save_session(&mut twin, &path).unwrap();
+    let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+    soundcraft_engine::io::save_session(&mut Engine::new(donor.session().clone()), &path).unwrap();
     e.execute("file.import_session_data", &json!({"path": path, "tracks": tracks})).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Imports `tracks` into `e` from a session that has the same tracks, as another song made from one template does.
+fn import_from_a_twin(e: &mut Engine, tracks: &[&str]) {
+    let twin = Engine::new(e.session().clone());
+    import(e, &twin, tracks);
 }
 
 #[test]
@@ -321,6 +385,35 @@ fn an_imported_folder_does_not_play_the_members_of_one_with_its_name() {
     assert_ne!(folder_bus(&e, "Folder 1 1"), folder_bus(&e, "Folder 1"));
     assert_eq!(output(&e, "T1 1"), folder_bus(&e, "Folder 1 1"));
     assert_eq!(output(&e, "T1"), folder_bus(&e, "Folder 1"));
+}
+
+#[test]
+fn the_bus_of_an_imported_folder_is_named_after_it() {
+    let mut e = session();
+    import_from_a_twin(&mut e, &["Folder 1"]);
+    assert_eq!(folder_bus_name(&e, "Folder 1 1"), "Folder 1 1 Bus");
+}
+
+/// Here, `Song Bus` is taken, so the folder's bus is `Song Bus 2`.
+#[test]
+fn an_imported_track_does_not_play_into_the_new_bus_of_a_folder_that_has_the_name_of_its_own() {
+    let (mut e, mut donor) = (session(), session());
+    e.execute("track.new", &json!({"name": "SONG", "kind": "folder"})).unwrap();
+    donor.execute("track.new", &json!({"name": "Song", "kind": "folder"})).unwrap();
+    donor.execute("track.output", &json!({"tracks": ["T3"], "output": "Song Bus 2"})).unwrap();
+    import(&mut e, &donor, &["Song", "T3"]);
+    assert_ne!(output(&e, "T3 1"), folder_bus(&e, "Song"));
+}
+
+#[test]
+fn two_folders_that_hear_one_bus_still_do_after_an_import() {
+    let mut e = session();
+    e.execute("track.input", &json!({"tracks": ["Folder 2"], "input": "Folder 1 Bus"})).unwrap();
+    e.execute("track.output", &json!({"tracks": ["T5"], "output": "Folder 1 Bus"})).unwrap();
+    let busses = e.session().busses.len();
+    import_from_a_twin(&mut e, &["Folder 1", "T1", "Folder 2", "T5"]);
+    assert_eq!(folder_bus(&e, "Folder 1 1"), folder_bus(&e, "Folder 2 1"));
+    assert_eq!(e.session().busses.len(), busses + 1, "no bus is left over");
 }
 
 /// Like an imported Aux Input.
