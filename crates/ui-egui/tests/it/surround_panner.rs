@@ -201,3 +201,16 @@ fn assistive_technology_sets_two_values_at_once() {
         assert!((got - want).abs() < 1e-3, "{p:?}");
     }
 }
+
+/// Requests that arrive together apply in the order they came.
+#[test]
+fn a_value_set_after_a_step_replaces_it() {
+    let mut h = mix();
+    let (target_node, target_tree) = h.get_by_role_and_label(Role::Slider, DIVERGENCE).accesskit_node().locate();
+    for (action, data) in [(Action::Increment, None), (Action::SetValue, Some(ActionData::NumericValue(40.0)))] {
+        let request = egui::accesskit::ActionRequest { action, target_node, target_tree, data };
+        h.input_mut().events.push(Event::AccessKitActionRequest(request));
+    }
+    h.run_steps(2);
+    assert!((pan(&h).divergence - 0.4).abs() < 1e-3, "{:?}", pan(&h));
+}

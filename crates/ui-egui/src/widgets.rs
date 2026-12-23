@@ -968,12 +968,16 @@ fn slider_input(ui: &Ui, resp: &Response, name: &str, v: f32, min: f32) -> Optio
         ui.data_mut(|d| d.insert_temp(focused_panner_key(), resp.id));
     }
     ui.input(|i| {
-        let set = i.accesskit_action_requests(resp.id, Action::SetValue).filter_map(|r| match r.data {
-            Some(ActionData::NumericValue(p)) if p.is_finite() => Some((p / 100.0).clamp(f64::from(min), 1.0) as f32),
-            _ => None,
+        // In the order they came: a value set after a step replaces it.
+        let to = i.events.iter().fold(v, |v, e| match e {
+            egui::Event::AccessKitActionRequest(r) if r.target_node == resp.id.accesskit_id() => match (r.action, &r.data) {
+                (Action::SetValue, Some(ActionData::NumericValue(p))) if p.is_finite() => (p / 100.0).clamp(f64::from(min), 1.0) as f32,
+                (Action::Increment, _) => nudged(v, 1.0, 0.05, min),
+                (Action::Decrement, _) => nudged(v, -1.0, 0.05, min),
+                _ => v,
+            },
+            _ => v,
         });
-        let asked = |a| i.num_accesskit_action_requests(resp.id, a) as f32;
-        let to = nudged(set.last().unwrap_or(v), asked(Action::Increment) - asked(Action::Decrement), 0.05, min);
         (to != v).then_some(to)
     })
 }
