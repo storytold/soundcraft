@@ -31,6 +31,7 @@ impl SoundApp {
         let player = self.reopen_player();
         player.locate(at);
         self.set_player(Some(player));
+        self.sync_live_audio();
         Ok(())
     }
 
@@ -74,7 +75,7 @@ impl SoundApp {
         };
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
         if recording || playing {
-            self.stop_play();
+            self.stop_play_unasked();
         }
         self.ui.status = if recording {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
@@ -99,7 +100,7 @@ impl SoundApp {
             return;
         };
         if recording {
-            self.stop_play();
+            self.stop_play_unasked();
         }
         let (what, then) = match trouble {
             Trouble::Device(what) => {
@@ -119,12 +120,13 @@ impl SoundApp {
     /// Reopen the audio devices, keeping a take in progress.
     pub fn reconnect_audio(&mut self) {
         if self.is_playing() || self.engine.transport.recording {
-            self.stop_play();
+            self.stop_play_unasked();
         }
         self.recorder = None;
         self.recorder_failed = false;
         let player = self.reopen_player();
         self.set_player(Some(player));
+        self.sync_live_audio();
     }
 
     /// A player on the device of `ui.audio`, for [`Self::set_player`]. The old one is retired first:
