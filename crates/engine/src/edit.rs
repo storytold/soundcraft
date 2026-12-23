@@ -6,7 +6,7 @@
 //! mode also ripples later clips.
 
 use soundcraft_model::{AutoParam, AutomationPoint, Clip, ClipContent, ClipId, Fade, FadeShape, Session, Track, TrackId};
-use soundcraft_time::{Range, SampleRate, Samples, TempoMap};
+use soundcraft_time::{MAX_POSITION, Range, SampleRate, Samples, TempoMap};
 use std::collections::{HashMap, HashSet};
 
 /// Edit-state flag: the Edit cursor and selections snap to the grid in Shuffle, Slip and Spot.
@@ -30,6 +30,109 @@ impl<'a> TimeCtx<'a> {
     fn ticks(&self, s: Samples) -> i64 {
         self.tempo.samples_to_ticks(s, self.sr)
     }
+}
+
+/// The time `at` in samples at `from` Hz, in samples at `to` Hz, rounded as the length of converted audio is.
+fn at_rate(at: Samples, from: u32, to: u32) -> Samples {
+    let there = soundcraft_dsp::offline::converted_len(at.unsigned_abs(), from, to);
+    Samples::try_from(there).unwrap_or(MAX_POSITION).min(MAX_POSITION) * at.signum()
+}
+
+/// [`at_rate`] for the points of a curve, `at` being the time of one. Two that fall on one sample at a lower rate, as the
+/// two of a step can, stay a sample apart. A denser curve loses points, so that none is further than that from its place.
+pub(crate) fn curve_at_rate<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut Samples, from: u32, to: u32) {
+    if from == to {
+        return;
+    }
+    // Whether the last point so far is a sample after its place.
+    let mut late = false;
+    for mut point in std::mem::take(points) {
+        let place = at_rate(*at(&mut point), from, to);
+        let taken = |points: &mut Vec<T>| points.last_mut().is_some_and(|last| *at(last) >= place);
+        if late && taken(points) {
+            points.pop();
+        }
+        late = taken(points);
+        *at(&mut point) = place.saturating_add(Samples::from(late)).min(MAX_POSITION);
+        points.push(point);
+    }
+}
+
+/// Drops the clips of one playlist or lane, at `from` Hz, that [`clip_at_rate`] could not give a place at `to` Hz: one
+/// shorter than a sample there, followed by a clip that begins on its sample or before it. The one sample that
+/// [`clip_at_rate`] gives such a clip would lie under the next clip, which the model does not allow. Clips that overlapped
+/// before, as over a crossfade, are not counted as followers. Call it before the clips are converted.
+pub(crate) fn drop_collapsed_at_rate(clips: &mut Vec<Clip>, from: u32, to: u32) {
+    if from == to {
+        return;
+    }
+    let mut order: Vec<usize> = (0..clips.len()).collect();
+    order.sort_by_key(|&i| clips[i].start);
+    let mut dropped = HashSet::new();
+    for (n, &i) in order.iter().enumerate() {
+        let c = &clips[i];
+        let start = at_rate(c.start, from, to);
+        if at_rate(c.end(), from, to) > start {
+            continue;
+        }
+        let next = order[n + 1..].iter().map(|&j| &clips[j]).find(|d| d.start >= c.end());
+        if next.is_some_and(|d| at_rate(d.start, from, to) <= start) {
+            dropped.insert(i);
+        }
+    }
+    let mut i = 0;
+    clips.retain(|_| {
+        i += 1;
+        !dropped.contains(&(i - 1))
+    });
+}
+
+/// Gives a clip from a session at `from` Hz the same place, length and fades in `s`, which has its file already. Clips
+/// that touch still do, unless the converted file of the first ends a sample too early for that, or the first is shorter
+/// than a sample at the new rate (see [`drop_collapsed_at_rate`], to call first). Returns where the clip ends if its file
+/// is long enough.
+pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) -> Samples {
+    let to = s.sample_rate.hz();
+    if from == to {
+        return c.end();
+    }
+    // The mixer plays a stretch this near to 1 as 1.
+    let stretched = c.stretch.is_finite() && c.stretch > 0.0 && (c.stretch - 1.0).abs() >= 1e-9;
+    let stretch = if stretched { c.stretch } else { 1.0 };
+    // How far into its file the clip plays, as the mixer reads it.
+    let plays_to = |c: &Clip| ((c.source_offset() as f64 + c.length.saturating_sub(1) as f64 / stretch) as Samples).saturating_add(1);
+    let played_to = at_rate(plays_to(c), from, to);
+    // The length of its file, which it keeps to unless it ran past the end before.
+    let file = c.source().and_then(|id| s.source(id));
+    let frames = file.map(|file| at_rate(Samples::try_from(file.frames).unwrap_or(MAX_POSITION), file.sample_rate, to));
+    let frames = frames.filter(|frames| played_to <= *frames).unwrap_or(MAX_POSITION);
+    let end = at_rate(c.end(), from, to);
+    // Where the file would begin on the timeline. It is one place for all pieces of a clip, so each goes on in the file
+    // where the one before it stops.
+    let file_start = at_rate(c.start.saturating_sub(c.source_offset()), from, to);
+    c.start = at_rate(c.start, from, to);
+    c.length = end.saturating_sub(c.start).max(1);
+    // Rounding can put the place where the clip begins in its file at the file's end and, as both ends of the clip are
+    // rounded, make the clip a sample too long for the file.
+    if let ClipContent::Audio { offset, .. } | ClipContent::Video { offset, .. } = &mut c.content {
+        let begins = if stretched { at_rate(*offset, from, to) } else { c.start.saturating_sub(file_start) };
+        *offset = begins.min(frames.saturating_sub(1).max(0));
+    }
+    if plays_to(c) > frames {
+        // The longest that fits: a clip that is stretched can still have a part of a sample left.
+        let whole = (frames.saturating_sub(c.source_offset()) as f64 * stretch) as Samples;
+        c.length = whole.saturating_add(1);
+        if plays_to(c) > frames {
+            c.length = whole.max(1);
+        }
+    }
+    for at in [&mut c.fade_in.len, &mut c.fade_out.len, &mut c.sync_point] {
+        *at = at_rate(*at, from, to);
+    }
+    c.clamp_fades();
+    c.sync_point = c.sync_point.clamp(0, c.length);
+    curve_at_rate(&mut c.gain_env, |(at, _)| at, from, to);
+    end
 }
 
 /// Split `clip` at absolute position `at` (strictly inside). Returns (left, right) where right gets `new_id`.
@@ -628,6 +731,29 @@ pub fn trim_end_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
     n
 }
 
+/// Timeline samples that `n` file samples of a clip with the given `stretch` play for, rounded down
+/// so a clip extended by them never reads past its file.
+fn timeline_len(n: Samples, stretch: f64) -> Samples {
+    if stretch.is_finite() && stretch > 0.0 && (stretch - 1.0).abs() >= 1e-9 { (n as f64 * stretch).floor() as Samples } else { n }
+}
+
+/// Timeline samples a clip with the given `stretch` can play from `n` file samples: every sample
+/// whose first frame (`rel / stretch`, rounded down) is inside them, so the last one counts when
+/// the file ends part-way through its span. [`timeline_len`] rounds that down instead.
+fn playable_len(n: Samples, stretch: f64) -> Samples {
+    if stretch.is_finite() && stretch > 0.0 && (stretch - 1.0).abs() >= 1e-9 { (n as f64 * stretch).ceil() as Samples } else { n }
+}
+
+/// The last file frame a clip plays from: the mixer reads `offset + rel / stretch`.
+fn last_frame(c: &Clip) -> Samples {
+    let rel = c.length.saturating_sub(1);
+    if c.stretch.is_finite() && c.stretch > 0.0 && (c.stretch - 1.0).abs() >= 1e-9 {
+        (c.source_offset() as f64 + rel as f64 / c.stretch).floor() as Samples
+    } else {
+        c.source_offset().saturating_add(rel)
+    }
+}
+
 /// Which piece of `spine` a piece starting at `start` and reading from `offset` was split from,
 /// or None if no split could have made it. A split gives the right piece its parent's offset plus
 /// the parent-relative distance, rounded to a whole source sample when the clip is stretched, and
@@ -879,13 +1005,20 @@ fn join_gain_env(l: &mut Clip, r: &Clip) {
     }
 }
 
+/// `delta` limited so that a clip starting at `first`, the earliest that moves, lands no further left than 0. A `delta`
+/// of 0 stays 0, also for a clip that starts before 0.
+pub fn limited_shift(delta: Samples, first: Samples) -> Samples {
+    if delta == 0 { 0 } else { delta.max(first.saturating_neg()) }
+}
+
 /// Move clips by `delta`, overwriting what they land on; `dest` sends whole tracks of them
-/// elsewhere (see [`destinations`]). Same-track moves clamped to zero leave all material intact.
+/// elsewhere (see [`destinations`]). Same-track moves clamped to zero leave all material intact. A `delta` of 0
+/// changes no time, not even of a clip that starts before 0.
 pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> usize {
     let ids: HashSet<ClipId> = ids.iter().copied().collect();
     // Limit the shift before removing any clips, so a stationary edit cannot overwrite overlaps.
-    let limit = s.tracks.iter().flat_map(|t| t.clips()).filter(|c| ids.contains(&c.id) && !locked(c)).map(|c| c.start.saturating_neg()).max();
-    let delta = delta.max(limit.unwrap_or(0));
+    let first = s.tracks.iter().flat_map(|t| t.clips()).filter(|c| ids.contains(&c.id) && !locked(c)).map(|c| c.start).min();
+    let delta = limited_shift(delta, first.unwrap_or(0));
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return 0;
     }
@@ -928,8 +1061,8 @@ fn copy_sources(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> Vec
 /// paste does. Returns the copies' ids; none when they would land on the originals.
 pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> Vec<ClipId> {
     let mut placed = copy_sources(s, ids, dest);
-    let limit = placed.iter().map(|(_, _, c)| c.start.saturating_neg()).max();
-    let delta = delta.max(limit.unwrap_or(0));
+    let first = placed.iter().map(|(_, _, c)| c.start).min();
+    let delta = limited_shift(delta, first.unwrap_or(0));
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return Vec::new();
     }
@@ -1315,19 +1448,55 @@ fn material_len(s: &Session, c: &Clip) -> Option<Samples> {
     }
 }
 
+/// Why a crossfade can't be made at a boundary: neither clip has audio in its file past it.
+pub const NO_CROSSFADE_AUDIO: &str = "can't create a crossfade here: neither clip has audio past the boundary to overlap";
+
+/// What [`create_fades`] did on a track.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FadesMade {
+    /// Fades and crossfades created.
+    pub made: usize,
+    /// Crossfades made shorter than the selection asked, because a clip has too little audio past
+    /// the boundary.
+    pub shortened: usize,
+    /// Boundaries left as they were because neither clip has audio past them to overlap.
+    pub skipped: usize,
+}
+
 /// Create fades from a selection (the incumbent's Edit › Fades › Create semantics):
 /// a range across a clip boundary makes a crossfade; at a clip start a fade-in; at its end a fade-out.
-pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeShape) -> usize {
+///
+/// A crossfade needs each clip to play on past the boundary, which only the audio in its file
+/// beyond the clip edge (its handle) allows. The crossfade covers the part of the selection both
+/// clips can play: it is shortened on a side whose clip has too little audio, and both clips fade
+/// over that one span. A boundary where neither clip has any is skipped and left as it is.
+pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeShape) -> FadesMade {
+    let mut out = FadesMade::default();
     if range.is_empty() {
-        return 0;
+        return out;
     }
-    let handles: Vec<(ClipId, Samples)> = {
-        let Some(tr) = s.track(track) else { return 0 };
-        tr.clips().iter().map(|c| (c.id, material_len(s, c).map_or(0, |n| n.saturating_sub(c.source_offset()).saturating_sub(c.length)))).collect()
+    // File lengths under each clip; the handles are worked out from the clip as it is when its
+    // boundary comes up, since extending a stretched clip's start rounds its offset.
+    let material: Vec<(ClipId, Option<Samples>)> = {
+        let Some(tr) = s.track(track) else { return out };
+        tr.clips().iter().map(|c| (c.id, material_len(s, c))).collect()
     };
-    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
+    // Handles in timeline samples, (after the end, before the start): the mixer plays a stretched
+    // clip from `offset + rel / stretch`, so each file sample spans `stretch` timeline samples.
+    let handles = |c: &Clip| {
+        let n = material.iter().find(|m| m.0 == c.id).and_then(|m| m.1);
+        let after = n.map_or(0, |n| playable_len(n.saturating_sub(c.source_offset()), c.stretch).saturating_sub(c.length));
+        (after.max(0), timeline_len(c.source_offset(), c.stretch).max(0))
+    };
+    // Whether `c`, extended from `was`, still plays every sample from inside its file. Extending
+    // a stretched clip's start rounds its offset, so a whole handle can shift the end past the
+    // file by a frame; a clip that already read past it may not read further.
+    let inside = |c: &Clip, was: &Clip| {
+        let Some(n) = material.iter().find(|m| m.0 == c.id).and_then(|m| m.1) else { return true };
+        c.source_offset() >= was.source_offset().min(0) && last_frame(c) <= last_frame(was).max(n - 1)
+    };
+    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return out };
     pl.sort();
-    let mut made = 0;
     let mut xfaded: Vec<ClipId> = Vec::new();
     let n = pl.clips.len();
     // Crossfades between adjacent clips whose boundary is inside the range.
@@ -1337,35 +1506,59 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
         if b.start == boundary && range.start < boundary && range.end > boundary {
             let before = boundary - range.start.max(a.start);
             let after = range.end.min(b.end()) - boundary;
-            let a_handle = handles.iter().find(|h| h.0 == a.id).map_or(0, |h| h.1);
-            let b_handle = b.source_offset();
-            // Extend each clip into the other's territory using its handles.
-            let ext_a = after.min(a_handle).max(0);
-            let ext_b = before.min(b_handle).max(0);
+            let a_handle = handles(&a).0;
+            let b_handle = handles(&b).1;
+            // Extend each clip into the other's territory using its handles, as far as it stays
+            // inside its file.
+            let ext_a = (0..=after.min(a_handle).max(0))
+                .rev()
+                .find(|&e| {
+                    let mut t = a.clone();
+                    t.length += e;
+                    inside(&t, &a)
+                })
+                .unwrap_or(0);
+            let ext_b = (0..=before.min(b_handle).max(0))
+                .rev()
+                .find(|&e| {
+                    let mut t = b.clone();
+                    t.trim_start_to(b.start - e);
+                    inside(&t, &b)
+                })
+                .unwrap_or(0);
+            // Neither clip gets a plain fade at this boundary either: that would dip there.
+            xfaded.push(a.id);
+            xfaded.push(b.id);
+            if ext_a + ext_b == 0 {
+                out.skipped += 1;
+                continue;
+            }
+            if ext_a < after || ext_b < before {
+                out.shortened += 1;
+            }
+            let len = ext_a + ext_b;
             if let Some(ca) = pl.clips.get_mut(i) {
                 ca.length += ext_a;
-                ca.fade_out = Fade { len: (ext_a + before).min(ca.length), shape, curvature: 0.0 };
+                ca.fade_out = Fade { len: len.min(ca.length), shape, curvature: 0.0 };
             }
             if let Some(cb) = pl.clips.get_mut(i + 1) {
                 let old = cb.start;
                 cb.trim_start_to(old - ext_b);
-                cb.fade_in = Fade { len: (ext_b + after).min(cb.length), shape, curvature: 0.0 };
+                cb.fade_in = Fade { len: len.min(cb.length), shape, curvature: 0.0 };
             }
-            made += 1;
-            xfaded.push(a.id);
-            xfaded.push(b.id);
+            out.made += 1;
         }
     }
     for c in pl.clips.iter_mut().filter(|c| !xfaded.contains(&c.id)) {
         if range.start <= c.start && range.end > c.start && range.end < c.end() {
             c.fade_in = Fade { len: range.end - c.start, shape, curvature: 0.0 };
-            made += 1;
+            out.made += 1;
         } else if range.end >= c.end() && range.start > c.start && range.start < c.end() {
             c.fade_out = Fade { len: c.end() - range.start, shape, curvature: 0.0 };
-            made += 1;
+            out.made += 1;
         }
     }
-    made
+    out
 }
 
 /// Remove fades on clips touching `range`.

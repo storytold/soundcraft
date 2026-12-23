@@ -9,7 +9,7 @@ use super::more_util::{activate_playlist, toggle_flag};
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipId, EditMode, Fade, FadeShape, Session, TrackId, TrackKind};
+use soundcraft_model::{Clip, ClipContent, ClipId, EditMode, Fade, FadeShape, Session, TrackId, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             repeat_to_fill
         ),
         cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, select_all),
-        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups)}", always, select),
+        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked)}", always, select),
         cmd!(noundo "edit.select_none", "Deselect All", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             s.edit.selected_tracks.clear();
@@ -399,6 +399,9 @@ pub(super) fn clipboard_for_paste(e: &mut Engine, id: &str, dest: usize, until: 
 fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.paste", p)?;
     let given = position_param(e, "edit.paste", p, "at")?;
+    // Refuse before `clipboard_for_paste` takes the session mutably: that would end the undo step an
+    // automation pass holds even though the refusal then changes nothing.
+    check_paste_targets(e.session(), &e.clipboard, &tracks, |_| true).map_err(|why| bad("edit.paste", why))?;
     let cb = clipboard_for_paste(e, "edit.paste", tracks.len(), Samples::MAX)?;
     let s = e.session();
     let at = match given {
@@ -415,12 +418,12 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut pasted = 0;
     for (i, t) in tracks.iter().enumerate() {
-        let Some(clips) = cb.tracks.get(i % cb.tracks.len().max(1)) else { continue };
+        let Some(clips) = cb.tracks.get(i) else { continue };
         if let Some(r) = replace {
             cut_track(s, *t, r, true, follow);
         }
         pasted += ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
-        if follow && let (Some(lanes), Some(tr)) = (cb.automation.get(i % cb.automation.len().max(1)), s.track_mut(*t)) {
+        if follow && let (Some(lanes), Some(tr)) = (cb.automation.get(i), s.track_mut(*t)) {
             for l in lanes {
                 let dst = tr.lane_mut(&l.param);
                 if !l.points.is_empty() {
@@ -439,6 +442,39 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     s.edit.selection = soundcraft_time::Range::new(at, at + cb.length);
     e.clipboard = cb;
     Ok(json!({"pasted": pasted}))
+}
+
+/// What kind of clip a paste would put on a track, for refusing it in words.
+fn clip_kind(c: &Clip) -> &'static str {
+    match c.content {
+        ClipContent::Audio { .. } => "audio",
+        ClipContent::Midi { .. } => "MIDI",
+        ClipContent::Video { .. } => "video",
+    }
+}
+
+/// Whether a track of `kind` can hold clip `c`: audio on audio tracks, MIDI on MIDI and instrument
+/// tracks, video on video tracks. Tracks without a playlist hold no clips.
+fn holds(kind: TrackKind, c: &Clip) -> bool {
+    match c.content {
+        ClipContent::Audio { .. } => kind == TrackKind::Audio,
+        ClipContent::Midi { .. } => kind.is_midi(),
+        ClipContent::Video { .. } => kind == TrackKind::Video,
+    }
+}
+
+/// Clipboard track `i` goes to selected track `i`: copied tracks without a selected track are left
+/// out, and selected tracks without a copied track get nothing. Checked before anything changes, so a
+/// paste that would put clips on a track that can't hold them is refused whole, with the reason. Only
+/// the clips `placed` accepts count: Paste to Fill leaves out those that start past the end of its range.
+fn check_paste_targets(s: &Session, cb: &Clipboard, tracks: &[TrackId], placed: impl Fn(&Clip) -> bool) -> std::result::Result<(), String> {
+    for (t, clips) in tracks.iter().zip(&cb.tracks) {
+        let Some(tr) = s.track(*t) else { continue };
+        if let Some(c) = clips.iter().filter(|c| placed(c)).find(|c| !holds(tr.kind, c)) {
+            return Err(format!("can't paste {} clips onto {} \u{201c}{}\u{201d}; nothing was pasted", clip_kind(c), tr.kind.label(), tr.name));
+        }
+    }
+    Ok(())
 }
 
 fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -511,6 +547,10 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let range = range_param(e, "edit.paste_repeat_to_fill", p)?;
     let len = e.clipboard.length.max(1);
     let tracks = tracks_required(e, "edit.paste_repeat_to_fill", p)?;
+    // Only the clips the first repeat places count (a later repeat starts further right), and none when
+    // the range is empty. Refused before the session is taken mutably, as in `paste`.
+    check_paste_targets(e.session(), &e.clipboard, &tracks, |c| range.start < range.end && range.start + c.start < range.end)
+        .map_err(|why| bad("edit.paste_repeat_to_fill", why))?;
     // The first repeat places the most: the clips that start inside the range.
     let cb = clipboard_for_paste(e, "edit.paste_repeat_to_fill", tracks.len(), range.len())?;
     let s = e.session_mut();
@@ -518,7 +558,7 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut n = 0;
     while at < range.end && n < 10_000 {
         for (i, t) in tracks.iter().enumerate() {
-            if let Some(clips) = cb.tracks.get(i % cb.tracks.len().max(1)) {
+            if let Some(clips) = cb.tracks.get(i) {
                 let trimmed: Vec<_> = clips
                     .iter()
                     .filter(|c| at + c.start < range.end)
@@ -588,10 +628,11 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         p.get("clips").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(soundcraft_model::ClipId).collect::<Vec<_>>());
     let sources =
         p.get("sources").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(soundcraft_model::SourceId).collect::<Vec<_>>());
-    let list_changes = clips.is_some() || sources.is_some() || st.is_some();
     let exact = bool_or(p, "exact", false);
     let s = e.session();
     let mut ed = s.edit.clone();
+    let timeline_only = bool_or(p, "timeline", false) && !ed.link_timeline_edit;
+    let list_changes = clips.is_some() || sources.is_some() || (st.is_some() && !timeline_only);
     if let Some(mut t) = tracks {
         // Active edit groups select all their members together.
         if !exact {
@@ -599,9 +640,10 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         ed.selected_tracks = t;
     }
+    let range = if timeline_only { &mut ed.timeline_selection } else { &mut ed.selection };
     match (st, en) {
-        (Some(a), Some(b)) => ed.selection = soundcraft_time::Range::new(a.max(0), b.max(0)),
-        (Some(a), None) => ed.selection = soundcraft_time::Range::point(a.max(0)),
+        (Some(a), Some(b)) => *range = soundcraft_time::Range::new(a.max(0), b.max(0)),
+        (Some(a), None) => *range = soundcraft_time::Range::point(a.max(0)),
         _ => {}
     }
     if let Some(c) = clips {
@@ -616,7 +658,13 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     if ed.link_timeline_edit {
         ed.timeline_selection = ed.selection;
     }
-    let out = json!({"selection": ed.selection, "tracks": ed.selected_tracks, "clips": ed.selected_clips, "sources": ed.selected_sources});
+    let out = json!({
+        "selection": ed.selection,
+        "timeline_selection": ed.timeline_selection,
+        "tracks": ed.selected_tracks,
+        "clips": ed.selected_clips,
+        "sources": ed.selected_sources,
+    });
     if ed != s.edit {
         e.session_mut().edit = ed;
     }
@@ -1004,11 +1052,18 @@ fn fades_create(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.fades_create", p)?;
     let r = range_param(e, "edit.fades_create", p)?;
     let s = e.session_mut();
-    let n: usize = tracks.iter().map(|t| ops::create_fades(s, *t, r, shape)).sum();
+    let (mut n, mut shortened, mut skipped) = (0, 0, 0);
+    for t in &tracks {
+        let made = ops::create_fades(s, *t, r, shape);
+        (n, shortened, skipped) = (n + made.made, shortened + made.shortened, skipped + made.skipped);
+    }
+    if n == 0 && skipped > 0 {
+        return Err(bad("edit.fades_create", ops::NO_CROSSFADE_AUDIO));
+    }
     if n == 0 {
         return Err(bad("edit.fades_create", "the selection must cover a clip start, end or the boundary between two clips"));
     }
-    Ok(json!({"fades": n}))
+    Ok(json!({"fades": n, "shortened": shortened, "skipped": skipped}))
 }
 
 fn fades_delete(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1032,7 +1087,7 @@ fn fade_to(e: &mut Engine, p: &Value, to_start: bool) -> Result<Value> {
                 .map(|c| if to_start { soundcraft_time::Range::new(c.start, at) } else { soundcraft_time::Range::new(at, c.end()) })
         });
         if let Some(r) = range {
-            n += ops::create_fades(s, *t, r, FadeShape::EqualPower);
+            n += ops::create_fades(s, *t, r, FadeShape::EqualPower).made;
         }
     }
     Ok(json!({"fades": n}))
@@ -1167,7 +1222,7 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(c) if mode.is_grid() && p.get("to").is_some() => ops::grid_delta(s, c, delta, mode == EditMode::GridRelative, excluded),
         _ => delta,
     };
-    let effective_delta = first.map_or(delta, |clip| delta.max(clip.start.saturating_neg()));
+    let effective_delta = first.map_or(delta, |clip| ops::limited_shift(delta, clip.start));
     let stays = dest.iter().all(|(from, to)| from == to);
     if copy {
         let by = if mode == EditMode::Shuffle { delta } else { effective_delta };
@@ -1696,6 +1751,24 @@ mod tests {
             check(&e, expected, 27_000);
             assert_eq!(e.execute("edit.undo", &json!({})).unwrap(), json!({"undone": true}));
             check(&e, original, 30_000);
+        }
+    }
+
+    /// With `timeline`, `edit.select` sets the timeline selection, and the edit selection only while the two are linked. Its
+    /// reply says how both are now (#1925).
+    #[test]
+    fn select_with_timeline_sets_and_reports_the_timeline_selection() {
+        for linked in [true, false] {
+            let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 0)]);
+            e.execute("edit.select", &json!({"clips": ids})).unwrap();
+            e.execute("options.link_timeline_edit", &json!({"value": linked})).unwrap();
+            let reply = e.execute("edit.select", &json!({"start": 1_000, "end": 2_000, "timeline": true})).unwrap();
+            let edit = &e.session().edit;
+            let set = soundcraft_time::Range::new(1_000, 2_000);
+            let (selection, clips) = if linked { (set, vec![]) } else { (soundcraft_time::Range::new(20_000, 30_000), ids) };
+            assert_eq!((edit.timeline_selection, edit.selection, &edit.selected_clips), (set, selection, &clips), "linked: {linked}");
+            let expected = json!({"selection": selection, "timeline_selection": set, "tracks": [t], "clips": clips, "sources": []});
+            assert_eq!(reply, expected, "linked: {linked}");
         }
     }
 
