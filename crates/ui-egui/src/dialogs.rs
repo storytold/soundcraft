@@ -13,6 +13,7 @@ use soundcraft_time::Samples;
 use std::sync::Arc;
 
 mod audiosuite;
+pub mod delete_playlists;
 mod files;
 pub mod memory_location;
 mod strip_silence;
@@ -20,6 +21,7 @@ mod strip_silence;
 #[cfg(test)]
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
+pub(crate) use files::opened;
 pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, default_dir, open_pending_session, path_dialog, templates_folder};
 use strip_silence::{AUTO_NAME_LABELS, STRIP_NAME_LABELS, StripRectangles, StripValues, auto_rename_action, strip_name_fields, strip_silence_action};
@@ -92,6 +94,10 @@ pub enum Dialog {
         tracks: Vec<TrackId>,
         names: Vec<String>,
         message: String,
+    },
+    // A track's playlist menu › Delete Unused…: the unused playlists of all tracks.
+    DeletePlaylists {
+        rows: Vec<delete_playlists::Row>,
     },
     PathPrompt {
         cmd: String,
@@ -325,6 +331,7 @@ impl Dialogs {
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
             Dialog::DeleteTracks { .. } => "delete_tracks",
+            Dialog::DeletePlaylists { .. } => "delete_unused_playlists",
             Dialog::PathPrompt { .. } => "path",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
@@ -372,6 +379,7 @@ impl Dialogs {
                     | Dialog::ClearClips { .. }
                     | Dialog::Unloop { .. }
                     | Dialog::DeleteTracks { .. }
+                    | Dialog::DeletePlaylists { .. }
                     | Dialog::AutoRename { .. }
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
@@ -487,6 +495,7 @@ impl Dialogs {
             self.open,
             Some(
                 Dialog::DeleteTracks { .. }
+                    | Dialog::DeletePlaylists { .. }
                     | Dialog::Group { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
@@ -556,23 +565,31 @@ impl Dialogs {
         true
     }
 
-    /// Open the dialog for a command; false when the command has no dialog.
+    /// Open the dialog for a command; false when it opens none: the command has no dialog, or nothing to show in it. A
+    /// pending Save-then-continue action is then left in place.
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
-        // Unloop with no looped clip opens nothing, so it leaves a pending Save-then-continue action in place.
+        let pending = self.after_save.take();
+        let opened = self.open_command_dialog(e, id);
+        if !opened {
+            self.after_save = pending;
+        }
+        opened
+    }
+
+    fn open_command_dialog(&mut self, e: &Engine, id: &str) -> bool {
+        // Unloop with no looped clip opens nothing.
         let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
         if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
             return false;
         }
         if id == "track.batch_rename" {
             let Some(dialog) = crate::batch_rename::BatchRename::new(e) else { return false };
-            self.after_save = None;
             self.set(Dialog::BatchRename(Box::new(dialog)));
             return true;
         }
         if id == "clip.batch_rename" {
             return self.open_batch_rename_clips(e, &soundcraft_engine::cmd::clip_ids_param(e, &json!({})));
         }
-        self.after_save = None;
         let mut home = default_dir();
         // Save As Template starts in the templates folder New Session lists, made the first time it is needed.
         if id == "session.save_template"
@@ -588,6 +605,7 @@ impl Dialogs {
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
+            "track.playlist_delete_unused" => return self.open_delete_playlists(e, &e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => {
@@ -1136,6 +1154,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Unloop { .. } => "Unloop",
         Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
         Dialog::DeleteTracks { .. } => "Delete Tracks",
+        Dialog::DeletePlaylists { .. } => "Delete Unused Playlists",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
         Dialog::Spot(spot) if spot.copies() => "Spot Copy",
@@ -1328,6 +1347,16 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             // Something replaced the named tracks while the question was open: delete nothing.
                             keep = false;
                             app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
+                        }
+                    }
+                }
+                Dialog::DeletePlaylists { rows } => {
+                    if let Some(params) = delete_playlists::form(ui, rows, enter, first_frame) {
+                        if delete_playlists::unchanged(app.engine.session(), rows) {
+                            action = Some(("track.playlist_delete_unused".into(), params));
+                        } else {
+                            keep = false;
+                            app.ui.status = crate::localization::text("The unused playlists changed since the list opened; nothing was deleted.").to_owned();
                         }
                     }
                 }
@@ -2337,6 +2366,16 @@ mod tests {
         e.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
         assert!(!d.open_for_command(&e, "clip.unloop"));
         assert!(d.after_save.is_some(), "an Unloop that opens nothing must not drop the action waiting on Save");
+    }
+
+    #[test]
+    fn a_command_with_nothing_to_ask_about_keeps_the_pending_save_action() {
+        let e = Engine::default();
+        for id in ["track.playlist_delete_unused", "track.delete", "clip.clear", "clip.rename", "clip.loop", "clip.auto_rename"] {
+            let mut d = Dialogs { after_save: Some(("app.quit".into(), json!({}))), ..Dialogs::default() };
+            assert!(!d.open_for_command(&e, id), "{id}");
+            assert!(d.after_save.is_some(), "{id}");
+        }
     }
 
     #[test]

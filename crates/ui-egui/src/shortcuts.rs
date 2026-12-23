@@ -171,8 +171,7 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
 
 /// Commands a host auto-repeat runs again, so holding a zoom key keeps zooming (#1377). Every other
 /// shortcut ignores auto-repeats (#1063): holding Cmd+Z undoes once. For the registry, decided by the
-/// command a chord resolves to, not by its keys. [`zoom_key`] repeats without this list: a held R / T
-/// that anchors on the selection end repeats `view.zoom_by`, which is not listed.
+/// command a chord resolves to, not by its keys. [`zoom_key`] repeats without this list.
 const REPEATING: [&str; 3] = ["view.zoom_in", "view.zoom_out", "view.waveform_zoom"];
 
 /// Whether a dialog that holds back the shortcuts is open.
@@ -266,7 +265,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         }
         let ran = if repeat {
-            repeating_command(app, key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+            repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else if let Some(id) = legacy_clipboard_command(key, mods, windows) {
             if !crate::menus::invoke_shortcut_dialog(app, id) {
                 let _ = app.run(id, json!({}));
@@ -422,13 +421,12 @@ fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Opti
     })
 }
 
-/// The command a host auto-repeat of this chord runs: whatever [`zoom_key`] gives (which may be
-/// `view.zoom_by`, anchored on the selection end), else a registry command that is one of [`REPEATING`]. A repeat
-/// resolves its chord the way a press falls through to these zooms ([`zoom_key`], then the
-/// registry) without the earlier [`fixed`] / [`fixed_more`] arms, so an arm added there for one of
-/// these chords must keep the two paths in agreement.
-fn repeating_command(app: &SoundApp, key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
-    zoom_key(app, key, mods, mac).or_else(|| command_for(key, mods, mac).filter(|id| REPEATING.contains(id)).map(|id| (id, json!({}))))
+/// The command a host auto-repeat of this chord runs: whatever [`zoom_key`] gives, else a registry
+/// command that is one of [`REPEATING`]. A repeat resolves its chord the way a press falls through to
+/// these zooms ([`zoom_key`], then the registry) without the earlier [`fixed`] / [`fixed_more`] arms,
+/// so an arm added there for one of these chords must keep the two paths in agreement.
+fn repeating_command(key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
+    zoom_key(key, mods, mac).or_else(|| command_for(key, mods, mac).filter(|id| REPEATING.contains(id)).map(|id| (id, json!({}))))
 }
 
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
@@ -584,7 +582,7 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         {
             true
         }
-        _ => match zoom_key(app, key, m, mac) {
+        _ => match zoom_key(key, m, mac) {
             Some((id, params)) => {
                 let _ = app.run(id, params);
                 true
@@ -596,17 +594,10 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
 
 /// The zoom keys [`fixed`] handles, shared with [`repeating_command`]: T / R zoom the timeline in / out
 /// (Commands Focus style) and the registry's "Cmd+Alt+[ / ]", which `parse` can't read, steps the waveform zoom.
-fn zoom_key(app: &SoundApp, key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
+fn zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
-        Key::R | Key::T if plain => {
-            let zoom_in = key == Key::T;
-            if let Some(x) = selection_end_zoom_anchor(app, zoom_in) {
-                let factor = if zoom_in { 2.0 } else { 0.5 };
-                return Some(("view.zoom_by", json!({"factor": factor, "x": x})));
-            }
-            Some((if zoom_in { "view.zoom_in" } else { "view.zoom_out" }, json!({})))
-        }
+        Key::R | Key::T if plain => Some((if key == Key::T { "view.zoom_in" } else { "view.zoom_out" }, json!({}))),
         Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND | Modifiers::ALT, m, mac) => {
             Some(("view.waveform_zoom", json!({"factor": if key == Key::CloseBracket { 2.0 } else { 0.5 }})))
         }
@@ -799,30 +790,6 @@ fn timeline_half_width(app: &SoundApp) -> f64 {
     f64::from((x1 - x0).max(0.0)) / 2.0
 }
 
-/// The zoom anchor, in points from the timeline's left edge, that holds the selection end in place.
-/// Applies when the end sits at the centre of the view (within a sample) and the start is left of the view.
-fn selection_end_zoom_anchor(app: &SoundApp, zoom_in: bool) -> Option<f64> {
-    let edit = &app.engine.session().edit;
-    let (selection, zoom) = (edit.selection, edit.zoom);
-    let half = timeline_half_width(app);
-    if app.ui.window != MainWindow::Edit || half <= 0.0 || selection.is_empty() || selection.start >= zoom.scroll {
-        return None;
-    }
-    let offset = selection.end - zoom.scroll;
-    let middle = soundcraft_time::to_samples(half * zoom.samples_per_px);
-    // Scroll is stored in whole samples, so allow a sample of rounding after zoom.
-    (offset > 0 && offset.abs_diff(middle) <= 1).then(|| {
-        let x = offset as f64 / zoom.samples_per_px;
-        if zoom_in {
-            x
-        } else {
-            // R doubles the samples per point. Reflect x across the midpoint so the
-            // rounded offset does not double its error on each press.
-            2.0 * half - x
-        }
-    })
-}
-
 /// Whether the MIDI editor's body was drawn on the last frame, and is still in front: docking
 /// records its rect only when it draws the body (shortcuts run before the panels draw), and a
 /// layout change since, such as a tab moved over it, has not redrawn the dock yet. Open behind
@@ -912,7 +879,10 @@ mod label_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{Clip, clipboard_chord, clipboard_keys, command_for, mods_match, parse, search_chord};
+    use super::{
+        Clip, PC_CTRL_CHORDS, clipboard_chord, clipboard_keys, command_for, legacy_clipboard_command, mods_match, parse, search_chord,
+        shortcut_label, ui_command_for,
+    };
     use egui::{Key, Modifiers};
 
     /// Ctrl held on Windows or Linux, as egui reports it.
@@ -1178,6 +1148,112 @@ mod tests {
         assert_eq!(command_for(Key::K, Modifiers { shift: true, ..MAC_CMD }, true), Some("file.export_clips"));
         assert_eq!(command_for(Key::K, Modifiers { shift: true, ..PC_CTRL }, false), Some("file.export_clips"));
         assert!(crate::dialogs::takes_path("file.export_clips"));
+    }
+
+    /// The keys that a menu shows run the command they stand beside, and not one that shows the same keys, on macOS and
+    /// off it. Space and Cmd+= are shared on purpose: they switch between the commands that show them. A Mac-only Control
+    /// chord runs neither its command nor any that needs Control off macOS.
+    #[test]
+    fn the_keys_of_a_command_run_that_command() {
+        // The texts that stand for several keys; those have code of their own.
+        const SEVERAL_KEYS: [&str; 9] = [
+            "F1-F4, Alt+1-4, `",
+            "Cmd+Alt+0-5",
+            "Cmd+Ctrl+1-5",
+            "Cmd+Alt+[ / ]",
+            "Shift+=/-",
+            "Alt+Shift+=/-",
+            "Plus/Minus",
+            "F5-F9, F6+F7, F7+F8, Cmd+6-7",
+            "Period + n + Period",
+        ];
+        // None for one of those. Any other text has to name a key.
+        let parse = |shortcut| {
+            let keys = parse(shortcut);
+            assert!(keys.is_some() || SEVERAL_KEYS.contains(&shortcut), "{shortcut:?} names no key");
+            keys
+        };
+        // What egui reports as held: off macOS Ctrl, which stands for Cmd, is both `ctrl` and `command`.
+        let held = |want: Modifiers, mac: bool| {
+            if !mac && (want.command || want.ctrl) { Modifiers { ctrl: true, command: true, ..want } } else { want }
+        };
+        // Whether the command with this id has a shortcut without Ctrl, the Mac Control key.
+        let without_ctrl = |id: &str| {
+            let shortcut = soundcraft_engine::command_specs()
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.shortcut)
+                .or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3));
+            shortcut.and_then(parse).is_some_and(|(m, _)| !m.ctrl)
+        };
+        for mac in [true, false] {
+            let shown = |shortcut: &&str| !shortcut_label(shortcut, mac).is_empty();
+            for command in soundcraft_engine::command_specs() {
+                let Some(shortcut) = command.shortcut else { continue };
+                let Some((want, key)) = parse(shortcut).filter(|keys| *keys != (Modifiers::NONE, Key::Space)) else { continue };
+                let modifiers = held(want, mac);
+                if !shown(&shortcut) {
+                    // A Mac-only Control chord has no key off macOS: the same keys are the chord's Cmd, and run
+                    // what that is, never this command, and no command that needs Control either.
+                    let found = command_for(key, modifiers, mac);
+                    assert_ne!(found, Some(command.id), "{shortcut:?}, mac: {mac}");
+                    assert!(found.is_none_or(without_ctrl), "{shortcut:?} ran {found:?}, mac: {mac}");
+                    let mut app = app_with_selection();
+                    app.engine.journal.clear();
+                    super::fixed(&mut app, key, modifiers, mac);
+                    assert_ne!(app.engine.journal.back().map(|(id, _)| id.as_str()), Some(command.id), "{shortcut:?}, mac: {mac}");
+                    continue;
+                }
+                // Off macOS a shortcut's Ctrl matches nothing in the list, so only code of its own can run these.
+                let not_from_list = !mac && PC_CTRL_CHORDS.contains(&shortcut);
+                if !not_from_list {
+                    assert_eq!(command_for(key, modifiers, mac), Some(command.id), "{shortcut:?}, mac: {mac}");
+                }
+                // Keys with code of their own are asked first, Windows' older clipboard chords before the rest.
+                // (Enter opens the window of a new memory location.)
+                assert!(mac || legacy_clipboard_command(key, modifiers, true).is_none_or(|id| id == command.id), "{shortcut:?}");
+                let mut app = app_with_selection();
+                app.engine.journal.clear();
+                let taken = super::fixed(&mut app, key, modifiers, mac);
+                assert!(taken || !not_from_list, "{shortcut:?}, mac: {mac}");
+                if let Some(opened) = &app.dialogs.open {
+                    // The dialog is the one the command's own menu item opens.
+                    let mut asked = app_with_selection();
+                    assert!(crate::menus::invoke_shortcut_dialog(&mut asked, command.id), "{shortcut:?}, mac: {mac}");
+                    let asked = asked.dialogs.open.as_ref().map(std::mem::discriminant);
+                    assert_eq!(Some(std::mem::discriminant(opened)), asked, "{shortcut:?} opened {opened:?}, mac: {mac}");
+                } else if taken {
+                    assert_eq!(app.engine.journal.back().map(|(id, _)| id.as_str()), Some(command.id), "{shortcut:?}, mac: {mac}");
+                }
+            }
+            for (id, _, _, shortcut) in crate::menus::UI_COMMANDS {
+                let Some(shortcut) = shortcut.filter(|s| *s != "Cmd+=") else { continue };
+                let Some((want, key)) = parse(shortcut) else { continue };
+                let modifiers = held(want, mac);
+                let found = command_for(key, modifiers, mac).or_else(|| ui_command_for(key, modifiers, mac));
+                if !shown(&shortcut) {
+                    // As for the engine's commands: no key of its own off macOS, and none that needs Control.
+                    assert_ne!(found, Some(*id), "{shortcut:?}, mac: {mac}");
+                    assert!(found.is_none_or(without_ctrl), "{shortcut:?} ran {found:?}, mac: {mac}");
+                    if *id == "window.search" {
+                        let mut app = app_with_selection();
+                        super::fixed(&mut app, key, modifiers, mac);
+                        assert!(!app.ui.show_search, "{shortcut:?}, mac: {mac}");
+                    }
+                    continue;
+                }
+                assert_eq!(found, Some(*id), "{shortcut:?}, mac: {mac}");
+                assert!(mac || legacy_clipboard_command(key, modifiers, true).is_none(), "{shortcut:?}");
+                let mut app = app_with_selection();
+                let taken = super::fixed(&mut app, key, modifiers, mac);
+                if *id == "window.search" {
+                    // Search is the one window command run by code of its own: it shows the Search window.
+                    assert!(taken && app.ui.show_search, "{shortcut:?}, mac: {mac}");
+                } else {
+                    assert!(!taken, "{shortcut:?}, mac: {mac}");
+                }
+            }
+        }
     }
 
     fn app_with_selection() -> crate::SoundApp {

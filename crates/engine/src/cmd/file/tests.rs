@@ -357,6 +357,36 @@ fn session_open_reports_missing_media() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Missing audio is named by its old folder in the saved copy. A folder whose name isn't Unicode can't be
+/// written as text without naming another file, so that save is refused and nothing is written.
+#[test]
+fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
+    #[cfg(unix)]
+    let name: std::ffi::OsString = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"old-\xff").to_os_string();
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x6F, 0xD800]);
+    #[cfg(not(any(unix, windows)))]
+    return;
+    let root = std::env::temp_dir().join(format!("soundcraft-save-non-unicode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mut e, _) = tone_engine();
+    e.execute("session.save_as", &json!({"path": root.join("old").join("S.scraft").to_string_lossy()})).unwrap();
+    let old = root.join(name);
+    if std::fs::rename(root.join("old"), &old).is_err() {
+        // The file system takes no such name here.
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    remove_media(&old);
+    let mut r = Engine::default();
+    crate::io::open_session(&mut r, old.join("S.scraft")).unwrap();
+    let copy = root.join("new").join("S.scraft");
+    let err = crate::io::save_session_copy(&r, &copy.to_string_lossy()).unwrap_err();
+    assert!(err.to_string().contains("not valid Unicode"), "{err}");
+    assert!(!copy.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn saving_a_session_without_audio_creates_its_folder() {
     let dir = std::env::temp_dir().join(format!("soundcraft-new-folder-{}", std::process::id()));
@@ -399,6 +429,30 @@ fn same_named_clips_export_as_separate_files() {
     wavs.sort();
     assert_eq!(wavs, vec!["Take-2.wav".to_string(), "Take.wav".to_string()]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_exported_clip_does_not_contain_a_clip_that_overlaps_it() {
+    let (mut e, track) = tone_engine();
+    let first = e.session().tracks[0].clips()[0].id;
+    let src = e.session().tracks[0].clips()[0].source().unwrap();
+    let second = e.session_mut().new_clip_id();
+    // pushed directly: place_clip would trim the first clip, and overlaps come from imports and takes over locked clips
+    let overlapping = soundcraft_model::Clip::audio(second, "other", src, 0, 2_400, 4_800);
+    if let Some(pl) = e.session_mut().track_mut(soundcraft_model::TrackId(track)).and_then(|t| t.playlist_mut()) {
+        pl.clips.push(overlapping);
+        pl.sort();
+    }
+    e.session_mut().find_clip_mut(first).unwrap().name = "Alone".into();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    e.execute("file.export_clips", &json!({"dir": dir.to_string_lossy(), "clips": [first.0]})).unwrap();
+    let bytes = std::fs::read(dir.join("Alone.wav")).unwrap();
+    let (_, decoded) = craft_audio::decode(&bytes, None).unwrap();
+    let expected: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+    let got = &decoded.channels[0];
+    assert_eq!(got.len(), expected.len());
+    assert!(got.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-3), "overlapping clip leaked into the file");
 }
 
 #[test]

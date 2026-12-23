@@ -961,6 +961,54 @@ fn malformed_render_windows_leave_existing_output_and_directory_untouched() {
     }
 }
 
+/// A session of four seconds, silent but for a note in the last one, whose edit selection, from 1 s to 3 s, no bounce
+/// with a `start` of its own may use.
+fn four_seconds() -> soundcraft_engine::Engine {
+    let mut e = soundcraft_engine::Engine::default();
+    for (id, p) in [
+        ("track.new", serde_json::json!({"kind": "instrument", "name": "Keys"})),
+        ("mix.instrument", serde_json::json!({"track": "Keys", "plugin": "subtractive_synth"})),
+        ("midi.new_clip", serde_json::json!({"track": "Keys", "start": 0, "end": {"seconds": 4}})),
+        ("edit.select", serde_json::json!({"start": {"seconds": 1}, "end": {"seconds": 3}})),
+    ] {
+        e.execute(id, &p).unwrap();
+    }
+    let clip = e.session().track_by_name("Keys").unwrap().clips()[0].id.0;
+    // 120 beats a minute, 960 ticks a beat.
+    e.execute("midi.note_add", &serde_json::json!({"clip": clip, "pitch": 60, "start_ticks": 5760, "length_ticks": 960})).unwrap();
+    e
+}
+
+#[test]
+fn a_bounce_with_only_a_start_goes_on_to_the_end_of_the_session() {
+    let mut e = four_seconds();
+    let dir = scratch("bounce-start-only");
+    let start = serde_json::json!({"seconds": 3});
+    let mix = e.execute("file.bounce_mix", &serde_json::json!({"path": dir.join("Mix.wav"), "start": start})).unwrap();
+    assert_eq!(mix["seconds"], 1.0);
+    let stems = e.execute("file.bounce_stems", &serde_json::json!({"dir": dir.join("Stems"), "start": start})).unwrap();
+    for file in [dir.join("Mix.wav"), stems["files"][0].as_str().unwrap().into()] {
+        let (_, audio) = craft_audio::decode(&std::fs::read(&file).unwrap(), None).unwrap();
+        assert_eq!(audio.frames(), e.session().sample_rate.hz() as usize, "{}", file.display());
+        assert!(audio.channels.iter().flatten().any(|x| x.abs() > 0.01), "{}: the second with the note", file.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bounce_that_would_start_where_the_session_ends_is_refused() {
+    let mut e = four_seconds();
+    let dir = scratch("bounce-start-late");
+    for (id, key, name) in [("file.bounce_mix", "path", "Mix.wav"), ("file.bounce_stems", "dir", "Stems")] {
+        let mut params = serde_json::json!({"start": {"seconds": 4}});
+        params[key] = serde_json::json!(dir.join(name));
+        let err = e.execute(id, &params).unwrap_err().to_string();
+        assert!(err.contains("`start` is at or after the end of the session"), "{id}: {err}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing is written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn long_converted_bounce_can_start_without_allocating_the_whole_mix() {
     let e = soundcraft_engine::demo::demo_engine();
