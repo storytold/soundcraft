@@ -9,7 +9,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use craft_audio::ui::response::{NodeOutput, PlotAxis, PlotCurve, PlotKind, PlotNode, ResponsePlot};
-use craft_behavior::Mixed;
+use craft_behavior::{CancelReason, EditEvent, Mixed};
 use craft_ui::contract::{Bind, Show as _, Validity};
 use serde_json::{Map, Value, json};
 use soundcraft_dsp::{EqBand, EqView, PluginInfo};
@@ -69,16 +69,53 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         .nodes(nodes)
         .show(ui);
     let wheeled = wheel_run(ui, (tid, slot), view, &shown.nodes);
-    let changes: Vec<(&EqBand, Change)> =
-        view.bands.iter().zip(&shown.nodes).filter_map(|(band, out)| change(info, band, &params, out).map(|c| (band, c))).collect();
-    for (band, change) in changes {
+    for (band, out) in view.bands.iter().zip(&shown.nodes) {
+        if out.edit.events.began() {
+            let id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
+            ui.data_mut(|d| d.remove::<(bool, bool)>(id));
+        }
+    }
+    let changes: Vec<(&EqBand, &NodeOutput, Change)> =
+        view.bands.iter().zip(&shown.nodes).filter_map(|(band, out)| change(info, band, &params, out).map(|change| (band, out, change))).collect();
+    for (band, out, change) in changes {
         // A change that sets nothing (a drag held at a band's end) is no edit: it only closes the step.
+        // Escape cancels only this node's move gesture. Check it even when the node returned to
+        // its starting value, since the still-open gesture can own a no-op Undo step.
+        let run = if change.what == "q" { wheeled } else { 0 };
+        let merge = format!("eq_node:{}:{slot}:{}:{}:{run}", tid.0, band.freq, change.what);
+        let escaped = change.what == "move" && matches!(out.edit.events.ended(), Some(EditEvent::Cancel { reason: CancelReason::Escape, .. }));
+        let move_id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
+        let (mut wrote_move, mut split_move) = ui.data(|d| d.get_temp::<(bool, bool)>(move_id)).unwrap_or_default();
+        split_move |= change.what == "move" && wrote_move && app.engine.merge_key() != Some(merge.as_str());
+        if escaped && !split_move {
+            let selection = app.engine.session().edit.selection;
+            let zoom = app.engine.session().edit.zoom;
+            if app.engine.cancel_merge(&merge) {
+                // A live playback stop can move the insertion point during this gesture. The
+                // merge restores its starting document, so retain independent selection and view changes.
+                if app.engine.session().edit.selection != selection {
+                    app.engine.session_mut().edit.selection = selection;
+                }
+                if app.engine.session().edit.zoom != zoom {
+                    *app.engine.zoom_mut() = zoom;
+                }
+                ui.data_mut(|d| d.remove::<(bool, bool)>(move_id));
+                continue;
+            }
+        }
         if !change.params.is_empty() {
-            // The wheel's turns are one step for as long as the pointer stays on the node.
-            let run = if change.what == "q" { wheeled } else { 0 };
-            let merge = format!("eq_node:{}:{slot}:{}:{}:{run}", tid.0, band.freq, change.what);
-            if let Err(e) = app.engine.execute_merged("mix.insert_params", &json!({"track": tid.0, "slot": slot, "params": change.params}), &merge) {
-                app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
+            // If the engine no longer owns the merge, keep the plotted restoration as an ordinary change.
+            match app.engine.execute_merged("mix.insert_params", &json!({"track": tid.0, "slot": slot, "params": change.params}), &merge) {
+                Ok(_) if change.what == "move" => wrote_move = true,
+                Err(e) => app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())),
+                _ => {}
+            }
+        }
+        if change.what == "move" {
+            if escaped || change.ends {
+                ui.data_mut(|d| d.remove::<(bool, bool)>(move_id));
+            } else if wrote_move {
+                ui.data_mut(|d| d.insert_temp(move_id, (wrote_move, split_move)));
             }
         }
         if change.ends {

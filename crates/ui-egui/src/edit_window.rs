@@ -120,9 +120,8 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     // Each part capped on its own, so a long session name can't push the message out.
     // The session name is a caption, not an instruction to add rows to the status bar.
     let mut name = s.name.replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
-    let mut status = app.ui.status.clone();
+    let status = capped_status(&app.ui.status);
     soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
-    soundcraft_model::truncate_chars(&mut status, 4 * soundcraft_model::MAX_NAME_CHARS);
     let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
     let right = if app.frame_ms < 50.0 { crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = app.frame_ms) } else { undo };
@@ -131,6 +130,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let height = (left.size().y + 8.0).max(22.0);
     egui::Panel::bottom("edit_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
         let r = ui.max_rect();
+        let left_pos = pos2(r.min.x + 10.0, r.center().y - left.size().y / 2.0);
         // Other controls announce their own messages. Avoid speaking them again in this live region.
         #[cfg(any(unix, windows))]
         if app.engine.media_catalog.enabled {
@@ -143,9 +143,55 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
                 node.set_live(egui::accesskit::Live::Polite);
             });
         }
-        ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - left.size().y / 2.0), left, t.text_dim);
+        if !status.is_empty() {
+            let id = ui.scope_id().with("status_message");
+            let ctx = ui.ctx();
+            ctx.register_accesskit_parent(id, ui.unique_id());
+            let bounds = Rect::from_min_size(left_pos, left.size());
+            let _ = ctx.accesskit_node_builder(id, |node| {
+                node.set_role(egui::accesskit::Role::Label);
+                node.set_value(status.clone());
+                node.set_bounds(egui::accesskit::Rect::new(bounds.min.x as f64, bounds.min.y as f64, bounds.max.x as f64, bounds.max.y as f64));
+            });
+        }
+        ui.painter().galley(left_pos, left, t.text_dim);
         ui.painter().galley(pos2(r.max.x - 10.0 - right.size().x, r.center().y - right.size().y / 2.0), right, t.text_dim);
     });
+}
+
+/// `status` cut to the length either window's status line shows, so a very long one (a summary of
+/// many skipped tracks) isn't copied and laid out whole every frame.
+pub(crate) fn capped_status(status: &str) -> String {
+    let mut status = status.to_owned();
+    soundcraft_model::truncate_chars(&mut status, 4 * soundcraft_model::MAX_NAME_CHARS);
+    status
+}
+
+/// The Mix window's status line: `status`, capped as the Edit window's is ([`capped_status`]), laid
+/// out on one paragraph (a line break in a file name doesn't start a new line), wrapped at `wrap`,
+/// and at most `rows` lines, the rest cut off with an ellipsis.
+pub(crate) fn status_galley(ui: &Ui, status: &str, wrap: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
+    let flat = capped_status(status).replace(['\r', '\n'], " ");
+    let mut job = egui::text::LayoutJob::simple(flat, regular(11.0), Tokens::current().text_dim, wrap);
+    job.wrap.max_rows = rows;
+    job.wrap.overflow_character = Some('…');
+    ui.painter().layout_job(job)
+}
+
+/// Paints the Mix window's status `galley` (from [`status_galley`]) with its left middle at `pos`,
+/// labelled with the status, capped as it is drawn. A status cut short shows all of that on hover.
+/// Screen readers hear a status a feature announces through `app::status_live_region`, not here,
+/// so it isn't read twice.
+pub(crate) fn status_line(app: &SoundApp, ui: &mut Ui, pos: Pos2, galley: std::sync::Arc<egui::Galley>) {
+    let shown = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
+    let elided = galley.elided;
+    ui.painter().galley(shown.min, galley, Tokens::current().text_dim);
+    let mut said = ui.interact(shown, ui.scope_id().with("status"), egui::Sense::hover());
+    let status = capped_status(&app.ui.status);
+    if elided {
+        said = said.on_hover_text(status.as_str());
+    }
+    said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, status.as_str()));
 }
 
 pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {

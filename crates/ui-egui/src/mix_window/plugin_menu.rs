@@ -284,7 +284,7 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
     }
 }
 
-/// The instrument picker of an instrument track: a search field that takes typing at once, then
+/// The instrument picker of an instrument or MIDI track: a search field that takes typing at once, then
 /// (until something is typed) its instrument's editor and the built-in, CLAP, VST3 and Audio Units
 /// instruments.
 pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
@@ -306,7 +306,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             app.show_plugin_window((id, slot), false);
             ui.close();
         }
-        if let Some(p) = &app.player
+        if let Some(p) = app.player()
             && p.has_editor(id, slot)
         {
             if p.editor_open(id, slot) {
@@ -321,6 +321,11 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
                 ui.close();
             }
         }
+        ui.separator();
+    }
+    // A set instrument can move even when its plugin's details aren't known on this system.
+    if current.is_some() {
+        super::instrument_drag::move_or_copy_menus(app, ui, id);
         ui.separator();
     }
     let mut picked = favorites(ui, &marks, true);
@@ -355,7 +360,7 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
     match tracks {
         None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
             Ok(_) => app.defer_open((id, slot), true, false),
-            Err(e) => app.ui.status = e,
+            Err(e) => app.ui.status = crate::localization::error_text(&e),
         },
         Some(tracks) => match app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
             Ok(r) => {
@@ -363,7 +368,7 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
                 app.ui.announcement = app.ui.status.clone();
                 app.ui.announcements += 1;
             }
-            Err(e) => app.ui.status = e,
+            Err(e) => app.ui.status = crate::localization::error_text(&e),
         },
     }
     ui.close();
@@ -437,7 +442,7 @@ fn insert_summary(r: &serde_json::Value) -> String {
 /// Runs a menu's pick, shows its error in the status line and closes the menu.
 fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
     if let Err(e) = app.run(cmd, params) {
-        app.ui.status = e;
+        app.ui.status = crate::localization::error_text(&e);
     }
     ui.close();
 }

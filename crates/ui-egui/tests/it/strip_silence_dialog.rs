@@ -72,6 +72,46 @@ fn strip_silence_separate_cuts_the_clips_and_removes_nothing() {
 }
 
 #[test]
+fn go_to_end_neither_strips_audio_nor_moves_the_transport_behind_strip_silence() {
+    use egui::os::OperatingSystem;
+
+    let (mut h, track, before) = strip_silence_dialog();
+    let selection = h.state().engine.session().edit.selection;
+    let position = h.state().engine.transport.position;
+    let history = h.state().engine.undo_history();
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    if let Some(id) = h.ctx.memory(|m| m.focused()) {
+        h.ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    for focused in [false, true] {
+        if focused {
+            h.get_by_role_and_label(Role::Button, "Strip Silence").focus();
+            h.run_steps(2);
+        }
+        for (os, modifiers) in [(OperatingSystem::Mac, Modifiers::ALT), (OperatingSystem::Windows, ctrl), (OperatingSystem::Nix, ctrl)] {
+            h.ctx.set_os(os);
+            if focused {
+                assert!(h.get_by_role_and_label(Role::Button, "Strip Silence").is_focused());
+            } else {
+                assert!(h.ctx.memory(|m| m.focused()).is_none());
+            }
+            for pressed in [true, false] {
+                h.event(Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers });
+            }
+            h.run_steps(2);
+            assert_eq!(clips(&h, track), before, "{os:?} focused={focused}");
+            assert_eq!(h.state().engine.undo_history(), history);
+            assert_eq!(h.state().engine.session().edit.selection, selection);
+            assert_eq!(h.state().engine.transport.position, position);
+            assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"));
+        }
+    }
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(clips(&h, track), stripped(track), "plain Enter still presses the focused button");
+}
+
+#[test]
 fn enter_on_a_focused_separate_separates_and_does_not_strip() {
     let (mut h, track, before) = strip_silence_dialog();
     h.get_by_role_and_label(Role::Button, "Separate").focus();
