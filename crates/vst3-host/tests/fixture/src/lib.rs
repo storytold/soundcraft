@@ -1,4 +1,4 @@
-//! Test-only VST3 plugin for soundcraft-vst3-host (eight audio module classes):
+//! Test-only VST3 plugin for soundcraft-vst3-host (nine audio module classes):
 //!
 //! - "Fixture Gain" (`Fx`): stereo or mono in → out × gain, with a separate edit controller
 //!   (connected through IConnectionPoint, synced through the component state). Params: 7 "Gain"
@@ -24,6 +24,7 @@
 //!   delay lines and reverb tails there); `setActive` does not.
 //! - "Fixture Mono In" (`Fx`): starts mono in and out, and accepts only a mono input with a stereo
 //!   output; the right output is the input at half level.
+//! - "Fixture Any Layout" (`Fx`): "Fixture Echo", but accepts every bus arrangement it is asked for.
 //!
 //! The module checks the host's module lifecycle the way real plugins depend on it (see "module
 //! lifecycle" below) and aborts the process when it is broken.
@@ -47,6 +48,7 @@ const WIDE65_CID: TUID = uid(0x5C0A1D05, 0x11112222, 0x33334444, 0x55556666);
 const WIDE32_CID: TUID = uid(0x5C0A1D06, 0x11112222, 0x33334444, 0x55556666);
 const ECHO_CID: TUID = uid(0x5C0A1D07, 0x11112222, 0x33334444, 0x55556666);
 const MONO_IN_CID: TUID = uid(0x5C0A1D08, 0x11112222, 0x33334444, 0x55556666);
+const ANY_LAYOUT_CID: TUID = uid(0x5C0A1D09, 0x11112222, 0x33334444, 0x55556666);
 
 fn copy_c8(src: &str, dst: &mut [c_char]) {
     for (d, s) in dst.iter_mut().zip(src.bytes().chain(std::iter::once(0))) {
@@ -832,6 +834,8 @@ struct Echo {
     held: [AtomicU32; 2],
     /// "Fixture Mono In" instead: its output arrangement (its input is always mono).
     mono_in: Option<AtomicU64>,
+    /// "Fixture Any Layout" instead.
+    any_layout: bool,
     _live: Live,
 }
 
@@ -890,6 +894,9 @@ impl IAudioProcessorTrait for Echo {
         // SAFETY: the host passes arrays of `n_in` input and `n_out` output arrangements, valid
         // for this call; both counts are 1 here, so the first entry of each exists.
         let (i, o) = unsafe { (*inputs, *outputs) };
+        if self.any_layout {
+            return kResultTrue;
+        }
         if let Some(out) = &self.mono_in {
             if i != SpeakerArr::kMono || o != SpeakerArr::kStereo {
                 return kResultFalse;
@@ -964,7 +971,7 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str, &str, &str); 9] = [
+const CLASSES: [(TUID, &str, &str, &str); 10] = [
     (GAIN_CID, "Audio Module Class", "Fixture Gain", "Fx"),
     (GAIN_CTRL_CID, "Component Controller Class", "Fixture Gain", ""),
     (SYNTH_CID, "Audio Module Class", "Fixture Synth", "Instrument|Synth"),
@@ -974,6 +981,7 @@ const CLASSES: [(TUID, &str, &str, &str); 9] = [
     (WIDE65_CID, "Audio Module Class", "Fixture Wide 65 channels", "Fx"),
     (ECHO_CID, "Audio Module Class", "Fixture Echo", "Fx"),
     (MONO_IN_CID, "Audio Module Class", "Fixture Mono In", "Fx"),
+    (ANY_LAYOUT_CID, "Audio Module Class", "Fixture Any Layout", "Fx"),
 ];
 
 impl IPluginFactoryTrait for Factory {
@@ -1018,9 +1026,9 @@ impl IPluginFactoryTrait for Factory {
             .to_com_ptr::<FUnknown>()
         } else if cid == SYNTH_CID {
             ComWrapper::new(Synth { level: AtomicU32::new(0), _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
-        } else if cid == ECHO_CID || cid == MONO_IN_CID {
+        } else if cid == ECHO_CID || cid == MONO_IN_CID || cid == ANY_LAYOUT_CID {
             let mono_in = (cid == MONO_IN_CID).then(|| AtomicU64::new(SpeakerArr::kMono));
-            ComWrapper::new(Echo { held: [AtomicU32::new(0), AtomicU32::new(0)], mono_in, _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+            ComWrapper::new(Echo { held: [AtomicU32::new(0), AtomicU32::new(0)], mono_in, any_layout: cid == ANY_LAYOUT_CID, _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()
             .find_map(|(c, layout)| (c == cid).then_some(layout))
