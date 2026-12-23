@@ -5,7 +5,7 @@ use craft_audio::{AudioBuffer, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
-use soundcraft_time::{Range, Samples};
+use soundcraft_time::{Range, SampleRate, Samples};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,7 +29,7 @@ pub use import::{
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, place_decoded};
+pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 pub use midi::{export_midi, import_midi_bytes};
@@ -551,20 +551,37 @@ pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Sample
     }))
 }
 
+fn bounce_error(message: &str) -> EngineError {
+    EngineError::BadParams("file.bounce_mix".into(), message.into())
+}
+
 /// A bounce of the main mix, or of one bus, over a range, written to its file block by block so no
-/// bounce has to fit in memory, and rendered a slice at a time ([`Bounce::step`]) so a UI can show
+/// session-rate bounce has to fit in memory, and rendered a slice at a time ([`Bounce::step`]) so a UI can show
 /// progress. The file appears at its path only once complete; a bounce that fails, or is dropped
 /// unfinished, leaves any older file there alone.
 pub struct Bounce {
     session: Arc<Session>,
-    path: PathBuf,
-    part: PathBuf,
+    destination: PathBuf,
+    requested_path: PathBuf,
+    replace: bool,
+    write_roots: Option<Arc<crate::file_access::AutomationRoots>>,
     range: Range,
+    sample_rate: SampleRate,
+    frames: usize,
+    source_frames: usize,
+    /// Converts one folded render block at a time; reset between normalization passes.
+    conversion: Option<soundcraft_dsp::offline::StreamResampler>,
+    delivered_at: usize,
     bus: Option<BusId>,
     fold: Option<ChannelFormat>,
     normalize: bool,
-    /// Measuring the peak to normalize to, the first of two passes.
+    /// Loudness normalization instead (see [`Bounce::with_loudness`]).
+    loudness: Option<LoudnessTarget>,
+    /// Measuring the peak or the loudness to normalize to, the first of two passes.
     measuring: bool,
+    /// The normalization gain applied (dB) and what a loudness target came to.
+    gain_db: f32,
+    outcome: Option<LoudnessOutcome>,
     render: soundcraft_mix::RangeRender,
     block: Vec<Vec<f32>>,
     done: usize,
@@ -582,18 +599,72 @@ pub struct Bounce {
 
 /// The Broadcast Wave stamp of timeline position `at`: the session's timecode start plus `at`, in
 /// samples since midnight (`bext` TimeReference; 0 before midnight).
-fn time_stamp(s: &Session, at: Samples) -> craft_audio::BwfInfo {
-    let time_reference = u64::try_from(s.timecode_start.saturating_add(at)).unwrap_or(0);
+fn time_stamp(s: &Session, at: Samples, rate: SampleRate) -> craft_audio::BwfInfo {
+    let source = u128::from(u64::try_from(s.timecode_start.saturating_add(at)).unwrap_or(0));
+    let session_hz = u128::from(s.sample_rate.hz().max(1));
+    let scaled = (source * u128::from(rate.hz()) + session_hz / 2) / session_hz;
+    let time_reference = u64::try_from(scaled).unwrap_or(u64::MAX);
     craft_audio::BwfInfo::default().with_time_reference(time_reference)
 }
 
-/// A finished bounce: the size of its file and its levels.
+/// A loudness to normalize a bounce to: integrated loudness (LUFS, ITU-R BS.1770 / EBU R128) and
+/// a true-peak ceiling (dBTP). The ceiling is hard: the written samples' true peak stays at or under
+/// it, even when the loudness cannot be measured (the bounce is then lowered to it, never raised).
+/// Every format a bounce writes is PCM or lossless, so the file holds those samples.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoudnessTarget {
+    pub lufs: f32,
+    pub true_peak_ceiling_db: f32,
+}
+
+/// What a loudness-normalized bounce came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoudnessOutcome {
+    /// The gain brought it to the target.
+    Reached,
+    /// The true-peak ceiling held the gain back, so the file is quieter than the target.
+    CeilingHeld,
+    /// Silence, or too short to measure (under one 400 ms gating block): written at unity gain,
+    /// or lowered to the true-peak ceiling when its true peak is over it.
+    Unmeasured,
+    /// Sound, but every 400 ms block is under the -70 LUFS absolute gate, so it has no
+    /// integrated loudness to move: written at unity gain, or lowered to the true-peak ceiling
+    /// when its true peak is over it.
+    TooQuiet,
+    /// The gain was applied, but the written file measures more than [`LOUDNESS_TOLERANCE_LU`]
+    /// away from the target: blocks it pushed under the -70 LUFS gate no longer count.
+    Missed,
+    /// The written true peak is over the ceiling: the second pass rendered louder than the first
+    /// measured (a plugin that does not render the same twice), so the gain could not hold it.
+    CeilingExceeded,
+}
+
+/// How far over the ceiling the written true peak may measure (float rounding) before it counts as
+/// over.
+const CEILING_TOLERANCE_DB: f32 = 0.001;
+
+/// How far from the target a loudness-normalized bounce may measure and still count as reached.
+pub const LOUDNESS_TOLERANCE_LU: f32 = 0.5;
+
+/// A finished bounce: the size of its file and its levels (`lufs` and `true_peak_db` as written).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bounced {
     pub bytes: u64,
     pub peak_db: f32,
     pub lufs: f32,
     pub true_peak_db: f32,
+    /// The normalization gain applied (0 without normalization).
+    pub gain_db: f32,
+    /// Set when the bounce was normalized to a loudness.
+    pub loudness: Option<LoudnessOutcome>,
+}
+
+/// Settings for the delivered mix; rendering and plugins stay at the session rate.
+#[derive(Debug, Clone, Copy)]
+pub struct BounceDelivery {
+    pub sample_rate: SampleRate,
+    pub normalize: bool,
+    pub fold_stereo: bool,
 }
 
 impl Bounce {
@@ -609,6 +680,14 @@ impl Bounce {
         normalize: bool,
         fold_stereo: bool,
     ) -> Result<Bounce> {
+        let sample_rate = s.sample_rate;
+        Self::new_at_rate(s, path, r, opts, bus, BounceDelivery { sample_rate, normalize, fold_stereo })
+    }
+
+    /// An independently selected delivery rate. Equal rates use the existing incremental path;
+    /// differing rates use a bounded planar conversion.
+    pub fn new_at_rate(s: Arc<Session>, path: &Path, r: Range, opts: &EncodeOptions, bus: Option<BusId>, delivery: BounceDelivery) -> Result<Bounce> {
+        let BounceDelivery { sample_rate, normalize, fold_stereo } = delivery;
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
         let bad = |message: &str| EngineError::BadParams("file.bounce_mix".into(), message.into());
         // Literal ranges can bypass the command parser. Do not allow an invalid window to
@@ -616,41 +695,60 @@ impl Bounce {
         if r.start < -soundcraft_time::MAX_POSITION || r.end > soundcraft_time::MAX_POSITION || r.end < r.start {
             return Err(bad("the bounce range is outside the supported timeline or has its end before its start"));
         }
-        if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
-            return Err(bad("bounces are limited to 4 hours"));
+        let (source_frames, frames, channels) = bounce_plan(&s, r, fold_stereo, bus, sample_rate)?;
+        let (fmt, layout_channels, fold) = bounce_layout(&s, bus, fold_stereo);
+        if layout_channels != channels {
+            return Err(bounce_error("bounce layout differs from its planned channel count"));
         }
-        let (fmt, channels, fold) = bounce_layout(&s, bus, fold_stereo);
-        let name = path.file_name().map_or_else(|| "bounce".into(), |n| n.to_string_lossy().into_owned());
-        let part = path.with_file_name(format!("{name}.part"));
-        crate::file_access::check_write(&part).map_err(EngineError::Io)?;
-        // A WAV bounce says where it starts on the session's timecode, as other DAWs' bounces do,
-        // so post and broadcast tools can place it (only WAV has a `bext` chunk to say it in).
+        let requested_path = path.to_path_buf();
+        let path = if cfg!(target_arch = "wasm32") {
+            path.to_path_buf()
+        } else {
+            std::path::absolute(path).map_err(|err| EngineError::Io(err.to_string()))?
+        };
+        if !cfg!(target_arch = "wasm32") && bounce_targets_media(&s, &path, None, false) {
+            return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+        }
+        let converting = sample_rate != s.sample_rate;
+        let conversion = converting.then(|| soundcraft_dsp::offline::StreamResampler::new(channels, s.sample_rate.hz(), sample_rate.hz()));
+        // Broadcast Wave stores the timeline stamp in samples at the file's delivery rate.
         let mut opts = opts.clone();
-        opts.bwf.get_or_insert_with(|| time_stamp(&s, r.start));
-        // The speakers of the format's channels (none for Ambisonics), for the WAV speaker mask.
+        opts.bwf.get_or_insert_with(|| time_stamp(&s, r.start, sample_rate));
         let wide = u16::try_from(channels).unwrap_or(u16::MAX);
         let opts = &opts.with_layout(craft_audio::ChannelLayout::from_mask_and_channels(fmt.channel_mask(), wide));
         let enc = (|| -> std::result::Result<_, craft_audio::AudioError> {
-            let enc = craft_audio::FileEncoder::new(Out::create(&part)?, opts, s.sample_rate.hz(), wide)?;
-            enc.check_room(u64::try_from(r.len()).unwrap_or(0))?;
+            let enc = craft_audio::FileEncoder::new(Out::create(&path)?, opts, sample_rate.hz(), wide)?;
+            enc.check_room(u64::try_from(frames).unwrap_or(u64::MAX))?;
             Ok(enc)
         })()
-        .map_err(|err| {
-            let _ = std::fs::remove_file(&part);
-            EngineError::Io(format!("{}: {err}", path.display()))
-        })?;
+        .map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
         let reads = soundcraft_mix::read_failures_by_source(&s);
-        let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
+        let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(sample_rate.as_f64() as f32, channels);
+        // The BS.1770 weights of the bounced format's speakers, the same rule the live meter uses. The
+        // meter's own guess goes by channel count alone. Ambisonics has no speakers: all count 1.
+        for (c, sp) in fmt.speakers().iter().enumerate().take(channels) {
+            meter.set_channel_weight(c, soundcraft_mix::loudness_weight(*sp));
+        }
         Ok(Bounce {
             session: s,
-            path: path.to_path_buf(),
-            part,
+            destination: path,
+            requested_path,
+            replace: false,
+            write_roots: crate::file_access::current(),
             range: r,
+            sample_rate,
+            frames,
+            source_frames,
+            conversion,
+            delivered_at: 0,
             bus,
             fold,
             normalize,
+            loudness: None,
             measuring: normalize,
+            gain_db: 0.0,
+            outcome: None,
             render,
             block: Vec::new(),
             done: 0,
@@ -664,8 +762,28 @@ impl Bounce {
         })
     }
 
+    /// Normalizes to `target` instead of the peak: a first pass measures integrated loudness and
+    /// true peak of the delivered samples, and the gain moves the loudness to the target, lowered
+    /// if needed so the true peak stays at or under the ceiling (no limiter: nothing but the level
+    /// changes). Call before the first step.
+    pub fn with_loudness(mut self, target: LoudnessTarget) -> Self {
+        if self.done == 0 && !self.normalize {
+            self.loudness = Some(target);
+            self.measuring = true;
+        }
+        self
+    }
+
+    pub fn sample_rate(&self) -> SampleRate {
+        self.sample_rate
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.requested_path
     }
 
     pub fn range(&self) -> Range {
@@ -675,7 +793,7 @@ impl Bounce {
     /// How far along the bounce is, from 0 to 1.
     pub fn progress(&self) -> f32 {
         let pass = (self.done as f64 / self.range.len().max(1) as f64).min(1.0) as f32;
-        match (self.normalize, self.measuring) {
+        match (self.normalize || self.loudness.is_some(), self.measuring) {
             (false, _) => pass,
             (true, true) => pass / 2.0,
             (true, false) => 0.5 + pass / 2.0,
@@ -699,47 +817,107 @@ impl Bounce {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
-                    fill(&mut self.block, chunk, n, self.fold, self.gain);
-                    // Over what was rendered, not only the range: a plugin's latency flush reads past
-                    // its end, and those samples shape the audio inside it.
+                    fill(&mut self.block, chunk, n, self.fold, if self.conversion.is_some() { 1.0 } else { self.gain });
                     if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
-                        return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
+                        return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.destination.display())));
                     }
                     self.done += n;
-                    if !self.measuring {
-                        // The encoder clips an integer file to full scale and maps a float file's NaN to 0 and
-                        // infinities to +-1, so the report must describe what it writes.
-                        for v in self.block.iter_mut().flatten() {
-                            *v = if v.is_nan() {
-                                0.0
-                            } else if self.integer || v.is_infinite() {
-                                v.clamp(-1.0, 1.0)
-                            } else {
-                                *v
-                            };
-                        }
-                    }
-                    self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
-                    if !self.measuring {
-                        self.meter.process(&self.block, n);
-                        if let Some(enc) = &mut self.enc {
-                            enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?;
-                        }
+                    if let Some(conversion) = &mut self.conversion {
+                        self.block = conversion.push(&self.block);
+                        self.consume_delivery()?;
+                    } else if self.measuring {
+                        self.measure_block(n);
+                    } else {
+                        self.write_delivery_block(n)?;
                     }
                 }
-                None if self.measuring => {
-                    self.gain = if self.peak > 0.0 { soundcraft_dsp::db_to_gain(-0.1) / self.peak } else { 1.0 };
+                None => {
+                    if let Some(conversion) = &mut self.conversion {
+                        self.block = conversion.finish();
+                        self.consume_delivery()?;
+                        if self.done != self.source_frames || self.delivered_at != self.frames {
+                            return Err(bounce_error("resampler did not deliver the planned frame count"));
+                        }
+                    }
+                    if !self.measuring {
+                        return self.finish().map(Some);
+                    }
+                    self.gain = match self.loudness {
+                        Some(t) => self.loudness_gain(t),
+                        None if self.peak > 0.0 => soundcraft_dsp::db_to_gain(-0.1) / self.peak,
+                        None => 1.0,
+                    };
+                    if self.normalize {
+                        self.gain_db = soundcraft_dsp::gain_to_db(self.gain);
+                    }
+                    self.meter.reset();
                     self.peak = 0.0;
                     self.done = 0;
+                    self.delivered_at = 0;
                     self.measuring = false;
                     self.render = soundcraft_mix::RangeRender::new(&self.session, self.bus, self.range, 1024);
+                    if self.conversion.is_some() {
+                        self.conversion = Some(soundcraft_dsp::offline::StreamResampler::new(
+                            self.block.len(),
+                            self.session.sample_rate.hz(),
+                            self.sample_rate.hz(),
+                        ));
+                    }
                 }
-                None => return self.finish().map(Some),
             }
             if !more() {
                 return Ok(None);
             }
         }
+    }
+
+    /// What the first pass sees of one delivered block: its peak and, for a loudness target, the
+    /// meter's input.
+    fn measure_block(&mut self, n: usize) {
+        self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
+        if self.loudness.is_some() && n != 0 {
+            self.meter.process(&self.block, n);
+        }
+    }
+
+    /// The gain that brings the measured loudness to `t`, held back by the true-peak ceiling.
+    fn loudness_gain(&mut self, t: LoudnessTarget) -> f32 {
+        // A range that ends on a transient has inter-sample peaks the meter reaches only with more
+        // input: complete them before the ceiling uses the true peak (the reset after this pass
+        // clears what the flush fed).
+        self.meter.flush_true_peak();
+        let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
+        if lufs <= soundcraft_dsp::MIN_DB {
+            // Gating blocks are 400 ms long: a longer range with any sound had blocks to measure,
+            // and all of them were under the absolute gate.
+            let quiet = self.peak > 0.0 && i64::try_from(self.frames).unwrap_or(i64::MAX) >= self.sample_rate.samples(0.4);
+            self.outcome = Some(if quiet { LoudnessOutcome::TooQuiet } else { LoudnessOutcome::Unmeasured });
+            // Nothing to normalize, but the ceiling still holds: lower to it, never raise.
+            self.gain_db = (t.true_peak_ceiling_db - true_peak).min(0.0);
+            return soundcraft_dsp::db_to_gain(self.gain_db);
+        }
+        let mut gain_db = t.lufs - lufs;
+        self.outcome = Some(LoudnessOutcome::Reached);
+        if true_peak + gain_db > t.true_peak_ceiling_db {
+            gain_db = t.true_peak_ceiling_db - true_peak;
+            self.outcome = Some(LoudnessOutcome::CeilingHeld);
+        }
+        self.gain_db = gain_db;
+        soundcraft_dsp::db_to_gain(gain_db)
+    }
+
+    fn consume_delivery(&mut self) -> Result<()> {
+        let n = self.block.first().map_or(0, Vec::len);
+        self.delivered_at += n;
+        if self.measuring {
+            self.measure_block(n);
+        } else if n != 0 {
+            for sample in self.block.iter_mut().flatten() {
+                *sample *= self.gain;
+            }
+            self.write_delivery_block(n)?;
+        }
+        Ok(())
     }
 
     /// Renders the whole bounce (see [`Bounce::step`]).
@@ -751,68 +929,302 @@ impl Bounce {
         }
     }
 
+    /// Allow replacement only when the caller explicitly confirmed it.
+    pub fn with_replace(mut self, replace: bool) -> Self {
+        self.replace = replace;
+        self
+    }
+
+    fn write_delivery_block(&mut self, n: usize) -> Result<()> {
+        // Match the written PCM: integer output clips, while float keeps finite headroom.
+        for v in self.block.iter_mut().flatten() {
+            *v = if v.is_nan() {
+                0.0
+            } else if self.integer || v.is_infinite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                *v
+            };
+        }
+        self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
+        self.meter.process(&self.block, n);
+        if let Some(enc) = &mut self.enc {
+            enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))?;
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<Bounced> {
+        // The second pass measures what was written: check it before calling the target reached.
+        self.meter.flush_true_peak();
+        let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
+        if let (Some(t), Some(LoudnessOutcome::Reached)) = (self.loudness, self.outcome)
+            && (lufs <= soundcraft_dsp::MIN_DB || (lufs - t.lufs).abs() > LOUDNESS_TOLERANCE_LU)
+        {
+            self.outcome = Some(LoudnessOutcome::Missed);
+        }
+        // The gain comes from the first pass: a mix that renders louder the second time can still
+        // go over the ceiling, and then no other outcome may say it held.
+        if let Some(t) = self.loudness
+            && true_peak > t.true_peak_ceiling_db + CEILING_TOLERANCE_DB
+        {
+            self.outcome = Some(LoudnessOutcome::CeilingExceeded);
+        }
         let bytes = match self.enc.take() {
-            Some(enc) => enc.finish().map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?.complete(&self.part, &self.path)?,
+            Some(enc) => {
+                crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
+                crate::file_access::confine(self.write_roots.as_ref(), || {
+                    crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
+                    if self.replace && bounce_targets_media(&self.session, &self.destination, None, true) {
+                        return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+                    }
+                    enc.finish()
+                        .map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))?
+                        .complete(&self.destination, self.replace)
+                })?
+            }
             None => 0,
         };
         Ok(Bounced {
             bytes,
             peak_db: soundcraft_dsp::gain_to_db(self.peak),
-            lufs: self.meter.integrated_lufs(),
-            true_peak_db: self.meter.true_peak_db(),
+            lufs,
+            true_peak_db: true_peak,
+            gain_db: self.gain_db,
+            loudness: self.outcome,
         })
     }
 }
 
-impl Drop for Bounce {
-    /// Removes the part file unless the bounce completed (which renamed it).
-    fn drop(&mut self) {
-        drop(self.enc.take());
-        let _ = std::fs::remove_file(&self.part);
-    }
+// Protect both the saved media name and the file a source was actually linked to.
+fn bounce_targets_media(session: &Session, destination: &Path, original_document: Option<&Path>, replace: bool) -> bool {
+    let matches = |media: &Path| bounce_media_matches(destination, media, replace);
+    let document = session.folder.as_deref().unwrap_or(Path::new(".")).join("session.scraft");
+    let saved_matches = |stored: &str| {
+        !stored.is_empty()
+            && std::iter::once(document.as_path()).chain(original_document).any(|base| stored_path(stored, base).is_ok_and(|path| matches(&path)))
+    };
+    session.sources.iter().any(|source| {
+        saved_matches(&source.path)
+            || source.reference.location.as_ref().is_some_and(|location| location.as_ref().is_ok_and(|path| matches(path)))
+            || session.pool.get(source.id).and_then(|audio| soundcraft_mix::streamed(audio)).is_some_and(|stream| matches(stream.path()))
+    }) || session.videos.iter().any(|video| saved_matches(&video.path))
 }
 
-/// Where a bounce is written: its part file, or memory in the browser, which has no file system.
+/// The original document supplies the saved-media base after crash recovery; the session folder
+/// can instead be the autosave folder. Check both before preparing a mix or stem export.
+pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: bool) -> Result<()> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    if !cfg!(target_arch = "wasm32") {
+        let original_document = e.path.as_deref().map(Path::new);
+        if bounce_targets_media(e.session(), path, original_document, replace) {
+            return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+        }
+        if !replace && writable_entry_found(path) {
+            return Err(EngineError::Io(format!("{}: {}", path.display(), std::io::Error::from(std::io::ErrorKind::AlreadyExists))));
+        }
+    }
+    Ok(())
+}
+
+// Compare the existing target, or its parent and leaf when the leaf is missing.
+fn bounce_media_matches(destination: &Path, media: &Path, replace: bool) -> bool {
+    // Reserve the stored spelling even when the file is absent. Conservatively reserve
+    // ASCII case variants as well, without looking up files unrelated to the destination.
+    let destination = std::path::absolute(destination).unwrap_or_else(|_| destination.to_path_buf());
+    let media = std::path::absolute(media).unwrap_or_else(|_| media.to_path_buf());
+    let same_leaf = destination.file_name().zip(media.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if destination == media || (same_leaf && destination.parent() == media.parent()) {
+        return true;
+    }
+    if let Some(roots) = crate::file_access::current() {
+        let within_read_root = roots.is_local() || roots.read_folders().any(|root| media.starts_with(root));
+        if !within_read_root || crate::file_access::check_read(&media).is_err() {
+            // No-clobber publication needs no inspection of an unrelated inaccessible
+            // source, but explicit replacement must not depend on an unverified comparison.
+            return replace;
+        }
+    }
+    same_path(&destination, &media) || (same_leaf && destination.parent().zip(media.parent()).is_some_and(|(a, b)| same_path(a, b)))
+}
+
+/// A native bounce owns an exclusive temporary file and its private directory. Neither a
+/// failed constructor nor cancellation unlinks a predictable path in the destination folder.
 enum Out {
-    File(std::io::BufWriter<std::fs::File>),
+    #[cfg(any(unix, windows))]
+    File(std::io::BufWriter<tempfile::NamedTempFile>, tempfile::TempDir),
+    #[cfg(not(any(unix, windows)))]
     Memory(std::io::Cursor<Vec<u8>>),
 }
 
 impl Out {
-    fn create(part: &Path) -> std::io::Result<Out> {
-        if cfg!(target_arch = "wasm32") {
-            return Ok(Out::Memory(std::io::Cursor::new(Vec::new())));
+    fn create(path: &Path) -> std::io::Result<Out> {
+        #[cfg(any(unix, windows))]
+        {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".soundcraft-bounce-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let dir = builder.tempdir_in(parent)?;
+            // Staging remains private because the containing directory is private.
+            // Preserve the normal creation mode (filtered by umask) at publication.
+            let file_builder = &mut tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file_builder.permissions(std::fs::Permissions::from_mode(0o666));
+            }
+            let file = file_builder.tempfile_in(dir.path())?;
+            crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
+            Ok(Out::File(std::io::BufWriter::with_capacity(1 << 20, file), dir))
         }
-        Ok(Out::File(std::io::BufWriter::with_capacity(1 << 20, create_new(part)?)))
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Ok(Out::Memory(std::io::Cursor::new(Vec::new())))
+        }
     }
 
-    /// Puts the finished file at `path` and returns its size: the part file is synced and renamed
-    /// over it; in the browser the bytes are delivered ([`write_file`]).
-    fn complete(self, part: &Path, path: &Path) -> Result<u64> {
-        match self {
-            Out::File(out) => {
-                let mut len = 0;
-                let synced = out.into_inner().map_err(std::io::IntoInnerError::into_error).and_then(|f| {
-                    f.sync_all()?;
-                    len = f.metadata()?.len();
-                    Ok(())
-                });
-                replace_with(part, path, synced).map(|()| len)
-            }
-            Out::Memory(m) => {
-                let bytes = m.into_inner();
-                write_file(&path.to_string_lossy(), &bytes)?;
-                Ok(bytes.len() as u64)
-            }
+    fn complete(self, path: &Path, replace: bool) -> Result<u64> {
+        #[cfg(any(unix, windows))]
+        let result = match self {
+            #[cfg(any(unix, windows))]
+            Out::File(out, _dir) => (|| -> std::io::Result<u64> {
+                let file = out.into_inner().map_err(|err| err.into_error())?;
+                crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
+                file.as_file().sync_all()?;
+                let len = file.as_file().metadata()?.len();
+                if replace {
+                    file.persist(path)?;
+                } else {
+                    publish_new_bounce(file, path, len)?;
+                }
+                sync_dir(path.parent().unwrap_or(Path::new(".")));
+                Ok(len)
+            })(),
+        };
+        #[cfg(any(unix, windows))]
+        {
+            result.map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
         }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = replace;
+            let Out::Memory(m) = self;
+            let bytes = m.into_inner();
+            write_file(&path.to_string_lossy(), &bytes)?;
+            Ok(bytes.len() as u64)
+        }
+    }
+}
+
+/// Prefer an atomic no-replace publish. Some FAT-family filesystems do not support
+/// either exclusive rename or hard links. On those volumes, copy the already-complete
+/// render into a newly and exclusively created file, never rename over a reservation.
+#[cfg(any(unix, windows))]
+fn publish_new_bounce(file: tempfile::NamedTempFile, path: &Path, len: u64) -> std::io::Result<()> {
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        #[cfg(unix)]
+        Err(mut err) if no_replace_unsupported(&err.error) => {
+            use std::io::{Seek, SeekFrom};
+            // The source is our own private staged output, accessed through its open handle.
+            err.file.as_file_mut().seek(SeekFrom::Start(0))?;
+            copy_new_bounce(err.file.as_file_mut(), path, len)
+        }
+        Err(err) => {
+            let _ = len;
+            Err(err.error)
+        }
+    }
+}
+
+/// On macOS ENOTSUP and EOPNOTSUPP are distinct, and std::io::ErrorKind does
+/// not necessarily classify both as Unsupported. Match the native errors, not text.
+#[cfg(unix)]
+fn no_replace_unsupported(error: &std::io::Error) -> bool {
+    use rustix::io::Errno;
+    error.kind() == std::io::ErrorKind::Unsupported
+        || Errno::from_io_error(error).is_some_and(|code| code == Errno::NOTSUP || code == Errno::OPNOTSUPP || code == Errno::NOSYS)
+}
+
+/// The exclusive open is the only operation on the destination name. If another process
+/// creates or replaces that name, we never open its file for writing or unlink it by path.
+/// Unlike atomic publication, the destination is visible while copying. A failed transfer
+/// is explicitly reported and may leave an incomplete new file; it is not safe to delete
+/// that name automatically because another process may have replaced it in the meantime.
+#[cfg(unix)]
+fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> std::io::Result<()> {
+    crate::file_access::check_write(path).map_err(std::io::Error::other)?;
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let copied = (|| {
+        let written = std::io::copy(source, &mut output)?;
+        if written != len {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "staged bounce length changed"));
+        }
+        output.sync_all()
+    })();
+    copied.map_err(|err| std::io::Error::new(err.kind(), format!("bounce copy failed; the new destination may be incomplete: {err}")))
+}
+
+#[cfg(all(test, unix))]
+mod bounce_publication_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_only_for_unsupported_no_replace_operation() {
+        use rustix::io::Errno;
+        for errno in [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS] {
+            assert!(no_replace_unsupported(&errno.into()), "{errno:?}");
+        }
+        for errno in [Errno::EXIST, Errno::PERM, Errno::IO, Errno::NOSPC] {
+            assert!(!no_replace_unsupported(&errno.into()), "{errno:?}");
+        }
+    }
+
+    #[test]
+    fn exclusive_bounce_copy_preserves_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        std::fs::write(&path, b"original audio").unwrap();
+        let mut source = &b"completed bounce"[..];
+        let len = source.len() as u64;
+        let err = copy_new_bounce(&mut source, &path, len).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original audio");
+    }
+
+    #[test]
+    fn exclusive_bounce_copy_delivers_full_bytes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let bytes = vec![0x5a; 1024 * 1024 + 17];
+        copy_new_bounce(&mut bytes.as_slice(), &path, bytes.len() as u64).unwrap();
+        assert!(copy_new_bounce(&mut &b"second"[..], &path, 6).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn exclusive_bounce_copy_reports_an_incomplete_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let err = copy_new_bounce(&mut &b"short"[..], &path, 20).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(err.to_string().contains("may be incomplete"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"short");
     }
 }
 
 impl std::io::Write for Out {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Out::File(f) => f.write(buf),
+            #[cfg(any(unix, windows))]
+            Out::File(f, _) => f.write(buf),
+            #[cfg(not(any(unix, windows)))]
             Out::Memory(m) => {
                 // A long bounce may not fit in the browser's memory: fail instead of aborting.
                 let end = usize::try_from(m.position()).unwrap_or(usize::MAX).saturating_add(buf.len());
@@ -825,7 +1237,9 @@ impl std::io::Write for Out {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Out::File(f) => f.flush(),
+            #[cfg(any(unix, windows))]
+            Out::File(f, _) => f.flush(),
+            #[cfg(not(any(unix, windows)))]
             Out::Memory(_) => Ok(()),
         }
     }
@@ -834,13 +1248,58 @@ impl std::io::Write for Out {
 impl std::io::Seek for Out {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         match self {
-            Out::File(f) => f.seek(pos),
+            #[cfg(any(unix, windows))]
+            Out::File(f, _) => f.seek(pos),
+            #[cfg(not(any(unix, windows)))]
             Out::Memory(m) => m.seek(pos),
         }
     }
 }
 
 const MAX_BOUNCE_SECS: f64 = 4.0 * 3600.0;
+
+fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: SampleRate) -> Result<(usize, usize, usize)> {
+    if rate == s.sample_rate {
+        // The original streaming constructor also permits an empty render. Keep its behavior
+        // independent of the stricter, explicitly selected delivery-buffer plan below.
+        if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
+            return Err(bounce_error("bounces are limited to 4 hours"));
+        }
+        let (_, channels, _) = bounce_layout(s, bus, fold);
+        let frames = usize::try_from(r.len()).unwrap_or(0);
+        return Ok((frames, frames, channels));
+    }
+    // Session deserialization can supply the private rate wrapper without calling its constructor.
+    if SampleRate::new(s.sample_rate.hz()).is_err() || SampleRate::new(rate.hz()).is_err() {
+        return Err(bounce_error("session and delivery sample rates must be within 8000..768000 Hz"));
+    }
+    let length =
+        r.end.checked_sub(r.start).filter(|len| *len > 0).ok_or_else(|| bounce_error("bounce range must have a positive, non-overflowing length"))?;
+    if length > s.sample_rate.samples(4.0 * 3600.0) {
+        return Err(bounce_error("bounces are limited to 4 hours"));
+    }
+    let render_channels = match bus {
+        Some(id) => s.bus(id).ok_or_else(|| bounce_error("unknown bounce bus"))?.format.channels(),
+        None => {
+            if s.outputs.first().is_some_and(|output| output.format.channels() > soundcraft_mix::MAX_CHANNELS) {
+                return Err(bounce_error("bounce rendering supports at most 16 channels"));
+            }
+            soundcraft_mix::main_channels(s)
+        }
+    };
+    if !(1..=soundcraft_mix::MAX_CHANNELS).contains(&render_channels) {
+        return Err(bounce_error("bounce rendering supports at most 16 channels"));
+    }
+    let source_frames = usize::try_from(length).map_err(|_| bounce_error("bounce source length exceeds platform limits"))?;
+    let channels = if fold && render_channels > 2 { 2 } else { render_channels };
+    // The resampler's own length, so the planned count is the one it delivers.
+    let frames = soundcraft_dsp::offline::converted_len(source_frames as u64, s.sample_rate.hz(), rate.hz());
+    let frames = usize::try_from(frames).map_err(|_| bounce_error("bounce output length exceeds platform limits"))?;
+    if frames == 0 {
+        return Err(bounce_error("bounce converts to zero output frames; select a longer range"));
+    }
+    Ok((source_frames, frames, channels))
+}
 
 /// The format, channel count and fold-down source of a bounce of the main mix or `bus`: every
 /// channel (a mono or stereo main mix as stereo), or an ITU stereo fold-down of a surround source
@@ -913,7 +1372,11 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
         let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), sanitize_name(&name)));
-        Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.run()?;
+        // Keep repeat-stem exports compatible, but publish new stems exclusively. A fresh
+        // destination does not require the stronger checks needed to replace existing media.
+        let replace = writable_entry_found(&path);
+        preflight_bounce_destination(e, &path, replace)?;
+        Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).run()?;
         out.push(path.to_string_lossy().into_owned());
     }
     Ok(out)
@@ -1374,14 +1837,32 @@ pub fn session_file(path: &str) -> PathBuf {
     if p.extension().is_none() && !is_file { p.with_extension(soundcraft_model::SESSION_EXTENSION) } else { p }
 }
 
-/// True when `command` would write a session over the existing `file`. Save, Save As and Save
-/// Copy In may write the open session's own file; other commands never ask.
+/// The file `command` writes when given `path`: a session and a clip group file get their extension
+/// when it has none.
+pub fn written_file(command: &str, path: &str) -> PathBuf {
+    match command {
+        "file.export_clip_groups" => crate::clip_group_file::with_extension(path),
+        c if c.starts_with("session.") || c == "file.export_selected_tracks_as_session" => session_file(path),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// True when `command` would write over the existing `file` (see [`written_file`]). Save, Save As and
+/// Save Copy In may write the open session's own file; commands not named here never ask.
 pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
     match command {
         "session.save" | "session.save_as" | "session.save_copy" => {
             file.exists() && !e.path.as_deref().is_some_and(|own| same_path(Path::new(own), file))
         }
-        "session.save_template" | "file.export_selected_tracks_as_session" | "file.export_session_text" => file.exists(),
+        "session.save_template" | "file.export_selected_tracks_as_session" => file.exists(),
+        // Nothing is written over a folder, and in a path prompt it is on the way to a file inside.
+        "file.export_session_text"
+        | "file.export_midi"
+        | "file.export_sibelius"
+        | "file.send_to_sibelius"
+        | "file.print_score"
+        | "file.export_clip_groups"
+        | "track.save_preset" => file.is_file(),
         _ => false,
     }
 }
@@ -1395,7 +1876,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// holds exactly these bytes, so saving never replaces audio; returns the name and whether it was
 /// written. Where the automation roots allow writing in `dir` but not reading (only a write root),
 /// an existing file is never compared, so each save writes a new numbered WAV.
-fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
+pub(crate) fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
     use std::io::Write;
     for k in 0..10_000u32 {
         let name = if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
@@ -4039,6 +4520,58 @@ mod clip_tests {
             super::clip_file(&dir.to_string_lossy(), "Take", &mut names, on_disk).unwrap();
         }
         assert_eq!(looked.get() - before, 1_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod loudness_tests {
+    use super::*;
+
+    /// A session with one stereo track playing a 1 kHz tone of `amp` for 2 s.
+    fn tone_session(amp: f32) -> Session {
+        let mut e = crate::Engine::default();
+        let sr = e.session().sample_rate.hz();
+        let tone: Vec<f32> = (0..96_000).map(|i| amp * (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin()).collect();
+        let s = e.session_mut();
+        let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Tone"));
+        let audio = AudioBuffer { sample_rate: sr, channels: vec![tone.clone(), tone] };
+        let source = add_source(s, "tone", audio, None, FileFormat::Wav);
+        let clip = Clip::audio(s.new_clip_id(), "tone", source, 0, 0, 96_000);
+        crate::edit::place_clip(s, track, clip);
+        s.clone()
+    }
+
+    /// The gain comes from the first pass. When the second pass renders louder (here the session
+    /// changes between the passes, as a plugin that does not render the same twice would), the
+    /// written true peak goes over the ceiling, and the outcome must say so instead of `Reached`.
+    #[test]
+    fn a_second_pass_over_the_ceiling_is_reported() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-io-ceiling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
+        let target = LoudnessTarget { lufs: -16.0, true_peak_ceiling_db: -1.0 };
+        let run = |louder: Option<f32>| {
+            let quiet = Arc::new(tone_session(0.05));
+            let name = if louder.is_some() { "Louder.wav" } else { "Mix.wav" };
+            let mut b = Bounce::new(quiet, &dir.join(name), Range::new(0, 96_000), &opts, None, false, false).unwrap().with_loudness(target);
+            while b.measuring {
+                assert!(b.step(|| false).unwrap().is_none());
+            }
+            if let Some(amp) = louder {
+                b.session = Arc::new(tone_session(amp));
+                b.render = soundcraft_mix::RangeRender::new(&b.session, None, b.range, 1024);
+            }
+            b.run().unwrap()
+        };
+        let same = run(None);
+        assert_eq!(same.loudness, Some(LoudnessOutcome::Reached), "{same:?}");
+        assert!(same.true_peak_db <= -1.0, "{same:?}");
+        // 0.05 measured, 0.5 written: 20 dB louder than the gain was set for.
+        let louder = run(Some(0.5));
+        assert!(louder.true_peak_db > -1.0, "{louder:?}");
+        assert_eq!(louder.loudness, Some(LoudnessOutcome::CeilingExceeded), "{louder:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
