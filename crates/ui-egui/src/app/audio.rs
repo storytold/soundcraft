@@ -77,7 +77,9 @@ impl SoundApp {
         if recording || playing {
             self.stop_play_unasked();
         }
-        self.ui.status = if recording {
+        self.ui.status = if recording && self.take_unread {
+            self.stopped_with_take_unread(&cause)
+        } else if recording {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
         } else if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
@@ -99,6 +101,12 @@ impl SoundApp {
             }
             return;
         };
+        self.input_failed(trouble);
+    }
+
+    /// What [`Self::watch_input`] does once the input can't go on.
+    pub(super) fn input_failed(&mut self, trouble: Trouble) {
+        let recording = self.engine.transport.recording;
         if recording {
             self.stop_play_unasked();
         }
@@ -110,11 +118,18 @@ impl SoundApp {
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
         };
-        self.ui.status = if recording {
+        self.ui.status = if recording && self.take_unread {
+            self.stopped_with_take_unread(&what)
+        } else if recording {
             crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
         } else {
             crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
         };
+    }
+
+    /// Why a recording stopped, in front of what Stop said about the take it couldn't read back.
+    fn stopped_with_take_unread(&self, cause: &str) -> String {
+        format!("{} {}", crate::localized_format!("Recording stopped: {cause}.", cause = cause), self.ui.status)
     }
 
     /// Reopen the audio devices, keeping a take in progress.

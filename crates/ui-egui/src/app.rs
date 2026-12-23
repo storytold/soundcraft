@@ -57,6 +57,7 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            take_unread: false,
             ui: UiState::default(),
             document_command_status: None,
             audio_health_report: None,
