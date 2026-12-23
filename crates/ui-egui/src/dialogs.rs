@@ -8,7 +8,7 @@ use egui::{Align2, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::io::StripNames;
-use soundcraft_model::{Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
+use soundcraft_model::{BitDepthSetting, Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
@@ -623,7 +623,14 @@ impl Dialogs {
                 self.open_group(e, &e.session().edit.selected_tracks);
                 return true;
             }
-            "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
+            "setup.session" => {
+                let bit_depth = match e.session().bit_depth {
+                    BitDepthSetting::Int16 => "16",
+                    BitDepthSetting::Int24 => "24",
+                    BitDepthSetting::Float32 => "32f",
+                };
+                Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: bit_depth.into() }
+            }
             "setup.midi_input_filter" => {
                 let (mode, kinds) = midi_filter_selection(e.session());
                 Dialog::MidiInputFilter { mode: mode.into(), kinds, opened: (mode, kinds), document_epoch: self.document_epoch }
@@ -841,8 +848,18 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
             picked = files.pop();
         }
     }
-    // Save As Template saves a session too, so its Browse asks where to save.
-    let saves = matches!(cmd, "session.save_as" | "session.save_copy" | "session.save_template");
+    // These write the file, which need not exist yet, so their Browse asks where to save.
+    let saves = matches!(
+        cmd,
+        "session.save_as"
+            | "session.save_copy"
+            | "session.save_template"
+            | "file.export_selected_tracks_as_session"
+            | "file.export_sibelius"
+            | "file.print_score"
+            | "file.export_clip_groups"
+            | "track.save_preset"
+    );
     if let Some(pick) = &app.services.pick_open
         && !multi
         && !saves
@@ -871,7 +888,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         Some(Err(e)) => app.ui.status = crate::localization::error_text(&e.to_string()),
         None => {}
     }
-    let file = soundcraft_engine::io::session_file(path);
+    let file = soundcraft_engine::io::written_file(cmd, path);
     let replaces = soundcraft_engine::io::replaces(&app.engine, cmd, &file);
     if replaces {
         ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", file.file_name().unwrap_or_default().to_string_lossy()));
@@ -1236,9 +1253,13 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             .small()
                             .color(Tokens::current().text_dim),
                     );
-                    if buttons(ui, "Bounce", enter) {
-                        let p = bounce_path(path, *format);
-                        let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"});
+                    let p = bounce_path(path, *format);
+                    let replace = !cfg!(target_arch = "wasm32") && std::fs::symlink_metadata(&p).is_ok();
+                    if replace {
+                        ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", p.file_name().unwrap_or_default().to_string_lossy()));
+                    }
+                    if buttons(ui, if replace { "Replace" } else { "Bounce" }, enter && !replace) {
+                        let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
                         if *sample_rate != app.engine.session().sample_rate.hz() {
                             params["sample_rate"] = json!(sample_rate);
                         }
