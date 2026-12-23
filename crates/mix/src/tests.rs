@@ -5023,6 +5023,35 @@ fn the_lfe_low_pass_filters_send_feeds_in_any_block_size() {
     assert!(apart < 1e-6, "block size changes the LFE by {apart}");
 }
 
+/// A Send Mute lane gates the filtered result, not the filter: blocks wholly inside the mute
+/// still pass through the low-pass, so reopening the send sounds the same at any block size.
+#[test]
+fn a_send_mute_gate_does_not_reset_the_lfe_low_pass() {
+    let build = || {
+        let (mut s, t) = surround_session_with_sine(60.0, 16_384);
+        let bus = s.add_bus("Sub", ChannelFormat::Surround51);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Surround51, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+        send.level_db = 0.0;
+        send.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+        let mut lane = soundcraft_model::AutomationLane::new(AutoParam::SendMute(0));
+        for (at, value) in [(0, 0.0), (6_000, 1.0), (12_100, 0.0)] {
+            lane.set_point(at, value);
+        }
+        let tr = s.track_mut(t).unwrap();
+        tr.mixer.sends[0] = Some(send);
+        tr.automation.push(lane);
+        s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+        s
+    };
+    let by_512 = render_range(&build(), Range::new(0, 16_384), 512);
+    let by_8192 = render_range(&build(), Range::new(0, 16_384), 8_192);
+    assert!(settled_rms(&by_512[3][12_288..]) > 0.1, "the reopened send reaches the LFE: {}", settled_rms(&by_512[3][12_288..]));
+    let apart = by_512[3].iter().zip(&by_8192[3]).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    assert!(apart < 1e-6, "block size changes the LFE by {apart}");
+}
+
 /// A feed that sat out some blocks (the low-pass switched off) starts clean when it comes back:
 /// nothing of the audio it filtered before rings on.
 #[test]

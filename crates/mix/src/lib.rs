@@ -1054,11 +1054,14 @@ impl MixEngine {
             let Route::Bus(b) = &snd.target else { continue };
             let Some(dst) = self.busses.get_mut(b) else { continue };
             let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
-            if !send_carries(t, i, snd, ordinary, pos, clock, frames) {
+            let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
+            if mute.is_none() && snd.mute {
                 continue;
             }
-            let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
             let gain = db_to_gain(send_level(t, i, snd.level_db, pos));
+            if gain <= 0.0 {
+                continue;
+            }
             dst.age.include(age);
             let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
                 .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
@@ -1180,10 +1183,11 @@ std::thread_local! {
 
 /// Whether send `i` of `t` can carry anything onto its bus in the block of `frames` at `pos`,
 /// whose source samples sit at `clock` (`ordinary`: neither end is ambisonic, so the send's mute
-/// lane applies): one at no gain
-/// carries nothing, nor one muted throughout the block (by its mute, or by its Send Mute lane
-/// over the same source positions the send's gate reads). [`MixEngine::route_strip`] skips such
-/// a send, and so does the route marking of a stopped engine kept running for hosted instruments.
+/// lane applies): one at no gain carries nothing, nor one muted throughout the block (by its
+/// mute, or by its Send Mute lane over the same source positions the send's gate reads). The
+/// route marking of a stopped engine kept running for hosted instruments skips such a send.
+/// Normal playback and bounces do not: they run the send and gate its result, so stateful
+/// processing such as the LFE low-pass does not reset inside a whole-block mute.
 fn send_carries(
     t: &Track,
     i: usize,
