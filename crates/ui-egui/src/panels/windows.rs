@@ -373,12 +373,26 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.label(egui::RichText::new(&dir).small());
             });
             ui.separator();
-            let entries = workspace_entries(ctx, &dir, read_workspace);
-            if entries.is_none() {
-                ui.label(egui::RichText::new(crate::localization::text("Reading the folder…")).small());
+            let found = workspace_entries(ctx, &dir, read_workspace);
+            match found.as_deref() {
+                None => {
+                    ui.label(egui::RichText::new(crate::localization::text("Reading the folder…")).small());
+                }
+                // A folder that is gone or may not be read is not an empty one.
+                Some(Err(_)) => {
+                    let message = crate::localization::text("The folder can't be read.");
+                    let said = ui.label(egui::RichText::new(message).small());
+                    ui.ctx().accesskit_node_builder(said.id, |node| {
+                        node.set_role(egui::accesskit::Role::Status);
+                        node.set_label(message);
+                        node.set_live(egui::accesskit::Live::Polite);
+                    });
+                }
+                Some(Ok(_)) => {}
             }
+            let entries = found.as_deref().and_then(|found| found.as_ref().ok());
             egui::ScrollArea::vertical().show(ui, |ui| {
-                for (path, name, is_dir) in entries.iter().flat_map(|entries| entries.iter()).take(2000) {
+                for (path, name, is_dir) in entries.into_iter().flatten().take(2000) {
                     let label = if *is_dir { format!("📁 {name}") } else { format!("🔊 {name}") };
                     let r = ui.selectable_label(false, label);
                     if r.double_clicked() {
@@ -405,27 +419,27 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
 /// Names stay paths: a name that is not valid Unicode is shown lossily, and opening it says so.
 type WorkspaceEntries = Vec<(std::path::PathBuf, String, bool)>;
 
+/// What a read of a folder found: its entries, or why it could not be read.
+type WorkspaceRead = std::io::Result<WorkspaceEntries>;
+
 /// The folders in `dir`, then the files a session can take in, each by name.
-fn read_workspace(dir: &str) -> WorkspaceEntries {
-    let mut entries: WorkspaceEntries = std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| {
-                    let path = e.path();
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if name.starts_with('.') {
-                        return None;
-                    }
-                    let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
-                    let ext = path.extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-                    (is_dir || craft_audio::DECODE_EXTENSIONS.contains(&ext.as_str()) || ["mid", "midi", SESSION_EXTENSION].contains(&ext.as_str()))
-                        .then_some((path, name, is_dir))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+fn read_workspace(dir: &str) -> WorkspaceRead {
+    let mut entries = WorkspaceEntries::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+        let ext = path.extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+        if is_dir || craft_audio::DECODE_EXTENSIONS.contains(&ext.as_str()) || ["mid", "midi", SESSION_EXTENSION].contains(&ext.as_str()) {
+            entries.push((path, name, is_dir));
+        }
+    }
     entries.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-    entries
+    Ok(entries)
 }
 
 /// How long the Workspace window shows a folder as it was read, in seconds, before it reads it again.
@@ -435,23 +449,23 @@ const WORKSPACE_TTL: f64 = 2.0;
 #[derive(Clone, Default)]
 struct WorkspaceFolder {
     dir: String,
-    /// What it held when it was last read, and when that came in (egui's input time).
-    read: Option<(Arc<WorkspaceEntries>, f64)>,
+    /// What its last read found, and when that came in (egui's input time).
+    read: Option<(Arc<WorkspaceRead>, f64)>,
     /// The reads that run, of this folder and of those shown before it. Each fills its slot when it is done.
-    reading: Vec<(String, Arc<OnceLock<Arc<WorkspaceEntries>>>)>,
+    reading: Vec<(String, Arc<OnceLock<Arc<WorkspaceRead>>>)>,
     /// The number of the last frame that showed the window.
     frame: u64,
 }
 
-/// What `dir` held when it was last read; nothing until its first read is done. `read` runs on a thread of its own, when
+/// What the last read of `dir` found; nothing until its first read is done. `read` runs on a thread of its own, when
 /// the folder changes or the window opens, and again once [`WORKSPACE_TTL`] has passed since the last read came in, so that
 /// a slow drive or a large folder holds up no frame. A folder has one read at a time, however often the window comes back
 /// to it.
 fn workspace_entries(
     ctx: &egui::Context,
     dir: &str,
-    read: impl FnOnce(&str) -> WorkspaceEntries + Clone + Send + 'static,
-) -> Option<Arc<WorkspaceEntries>> {
+    read: impl FnOnce(&str) -> WorkspaceRead + Clone + Send + 'static,
+) -> Option<Arc<WorkspaceRead>> {
     let id = egui::Id::unique("workspace_folder");
     let (now, frame) = (ctx.input(|i| i.time), ctx.cumulative_frame_nr());
     let mut folder = ctx.data(|d| d.get_temp::<WorkspaceFolder>(id)).unwrap_or_default();
@@ -481,8 +495,11 @@ fn workspace_entries(
         if std::thread::Builder::new().name("workspace-folder".into()).spawn(work.clone()).is_ok() {
             folder.reading.push((folder.dir.clone(), slot));
         } else {
+            // `now` is from before this read, which the time until the next one must not count.
+            let began = web_time::Instant::now();
             work();
-            folder.read = slot.get().map(|entries| (Arc::clone(entries), now));
+            let came_in = now + began.elapsed().as_secs_f64();
+            folder.read = slot.get().map(|entries| (Arc::clone(entries), came_in));
         }
     }
     let entries = folder.read.as_ref().map(|(entries, _)| Arc::clone(entries));
@@ -1341,13 +1358,13 @@ mod workspace_tests {
                 assert_ne!(std::thread::current().id(), frame, "a frame read the folder itself");
                 let number = reads.fetch_add(1, Ordering::SeqCst) + 1;
                 gate.wait();
-                vec![(dir.into(), format!("{dir} {number}"), true)]
+                Ok(vec![(dir.into(), format!("{dir} {number}"), true)])
             };
             let mut shown = None;
             let input = egui::RawInput { time: Some(time), ..Default::default() };
             let mut output = self.ctx.run_ui(input, |ui| shown = workspace_entries(ui.ctx(), dir, read.clone()));
             output.textures_delta.clear();
-            shown.map(|entries| entries[0].1.clone())
+            shown.map(|found| found.as_ref().as_ref().unwrap()[0].1.clone())
         }
 
         /// A frame at `time` in which the window is closed.
@@ -1427,9 +1444,26 @@ mod workspace_tests {
         for name in ["Bass.wav", "Notes.txt"] {
             std::fs::write(dir.path().join(name), []).unwrap();
         }
+        let h = window_showing(dir.path());
+        let top = |label: &str| h.query_by_label(label).map(|entry| entry.rect().top());
+        assert!(top("📁 Takes").unwrap() < top("🔊 Bass.wav").unwrap());
+        assert_eq!(top("🔊 Notes.txt"), None);
+    }
+
+    /// A folder can go away while its row is still listed; opening it then must not show an empty folder.
+    #[test]
+    fn the_workspace_window_says_when_a_folder_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = |h: &Harness<'_, SoundApp>| h.query_by_label("The folder can't be read.").is_some();
+        assert!(!said(&window_showing(dir.path())), "an empty folder can be read");
+        assert!(said(&window_showing(&dir.path().join("Gone"))));
+    }
+
+    /// The Workspace window on `dir`, once the folder has been read.
+    fn window_showing(dir: &std::path::Path) -> Harness<'static, SoundApp> {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.ui.show_workspace = true;
-        app.ui.workspace_dir = dir.path().to_str().unwrap().to_owned();
+        app.ui.workspace_dir = dir.to_str().unwrap().to_owned();
         // The bundled fonts, all a test has, lack the ⬆ of the button.
         let builder = Harness::builder().allow_missing_glyphs().with_context_setup(crate::framework::install_headless);
         let mut h = builder.build_ui_state(|ui, app| workspace(app, ui.ctx()), app);
@@ -1438,9 +1472,7 @@ mod workspace_tests {
             assert!(Instant::now() < give_up, "the folder's content never came");
             h.step();
         }
-        let top = |label: &str| h.query_by_label(label).map(|entry| entry.rect().top());
-        assert!(top("📁 Takes").unwrap() < top("🔊 Bass.wav").unwrap());
-        assert_eq!(top("🔊 Notes.txt"), None);
+        h
     }
 }
 
