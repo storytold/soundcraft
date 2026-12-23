@@ -20,7 +20,8 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
   ever clicked. The first scan, which loads every plugin file, is the exception: it gets an hour, or
   `--timeout` if that is longer, and two minutes for each file.
 - **Your settings and sessions are left alone.** The scan, the settings and the sessions are in a
-  new folder inside the output folder (`run-…`), removed when the run ends, or by the next run if you stopped this one with Ctrl-C. The plugins themselves are the installed ones, with their own files and licences.
+  new folder inside the output folder (`run-…`), removed when the run ends, or by the next run if you stopped this one with Ctrl-C.
+  If one can't be removed, the command says so and the next run tries again. The plugins themselves are the installed ones, with their own files and licences.
 - **Plugin folders you added in SoundCraft aren't searched**, since your settings aren't read: name them
   in `CLAP_PATH` or `VST3_PATH`.
 - **Folders and the plugins' own messages are left out of the table**, but it does list what is

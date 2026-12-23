@@ -8,6 +8,7 @@
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -565,15 +566,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let r = Runner { cli, dir: work, timeout: o.timeout };
     let done = check_all(&r, &o, &dir.join("results.md"));
     drop(running);
-    let _ = std::fs::remove_dir_all(&r.dir);
+    remove_run(&r.dir);
     done
 }
 
 /// The file in a run's folder that the run keeps locked: the system lets go of it however the run ends.
 const RUNNING: &str = "running";
+/// What is in it, which tells a run's folder from somebody's own.
+const OURS: &str = "SoundCraft's plugin check made this folder and deletes it with everything in it.\n";
+/// The folder for the run's settings, in the run's folder.
+const SETTINGS: &str = "settings";
 
 /// Removes the folders in `dir` of runs that were stopped (Ctrl-C, a closed terminal) and couldn't
-/// do it themselves. One without the file isn't ours, one still locked belongs to a run still going,
+/// do it themselves. One without our file isn't ours, one still locked belongs to a run still going,
 /// and one without its settings folder may be a run that is just starting.
 fn remove_stopped_runs(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -581,11 +586,31 @@ fn remove_stopped_runs(dir: &Path) {
         if !entry.file_name().to_string_lossy().starts_with("run-") || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let Ok(running) = std::fs::OpenOptions::new().write(true).open(work.join(RUNNING)) else { continue };
-        if running.try_lock().is_ok() && work.join("settings").is_dir() {
+        let Ok(mut running) = std::fs::OpenOptions::new().read(true).write(true).open(work.join(RUNNING)) else { continue };
+        let mut said = vec![0; OURS.len()];
+        let ours = running.try_lock().is_ok() && running.read_exact(&mut said).is_ok() && said == OURS.as_bytes();
+        if ours && work.join(SETTINGS).is_dir() {
             drop(running);
-            let _ = std::fs::remove_dir_all(&work);
+            remove_run(&work);
         }
+    }
+}
+
+/// Removes a run's folder, or says why it can't. What marks it as a run's goes last, so the next run tries again.
+fn remove_run(work: &Path) {
+    let remove = || -> std::io::Result<()> {
+        for entry in std::fs::read_dir(work)? {
+            let entry = entry?;
+            if entry.file_name() == RUNNING || entry.file_name() == SETTINGS {
+                continue;
+            }
+            if entry.file_type()?.is_dir() { std::fs::remove_dir_all(entry.path())? } else { std::fs::remove_file(entry.path())? }
+        }
+        std::fs::remove_dir_all(work.join(SETTINGS))?;
+        std::fs::remove_dir_all(work)
+    };
+    if let Err(e) = remove() {
+        eprintln!("couldn't remove {}: {e}", work.display());
     }
 }
 
@@ -600,10 +625,11 @@ fn work_folder(dir: &Path) -> Result<(PathBuf, std::fs::File), String> {
             Err(e) => return Err(format!("{}: {e}", work.display())),
             Ok(()) => {
                 let failed = |e: std::io::Error| format!("{}: {e}", work.display());
-                let running = std::fs::File::create(work.join(RUNNING)).map_err(failed)?;
+                let mut running = std::fs::File::create(work.join(RUNNING)).map_err(failed)?;
+                running.write_all(OURS.as_bytes()).map_err(failed)?;
                 // Where files can't be locked, the folder of a stopped run stays.
                 let _ = running.lock();
-                std::fs::create_dir(work.join("settings")).map_err(failed)?;
+                std::fs::create_dir(work.join(SETTINGS)).map_err(failed)?;
                 return Ok((work, running));
             }
         }
@@ -834,6 +860,7 @@ mod tests {
         assert!(a.join("settings").is_dir() && b.join("settings").is_dir());
         let theirs = dir.join("run-1");
         std::fs::create_dir_all(theirs.join("settings")).unwrap();
+        std::fs::write(theirs.join("running"), "5 km\n").unwrap();
         drop(stopped);
         remove_stopped_runs(&dir);
         assert!(!a.exists(), "a stopped run's folder goes");
