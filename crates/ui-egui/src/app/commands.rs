@@ -20,6 +20,45 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Keeps the Fretboard's fingerings in step with a note command that succeeded: an added note
+    /// moves the stored fingerings of the same-pitch notes it sorts ahead of, and a fret write then
+    /// remembers its string for every caller, panel or automation alike (the parameter counts
+    /// strings from 1, high E; the store from 0).
+    fn note_fingering(&mut self, id: &str, params: &Value, v: &Value) {
+        if !matches!(id, "midi.note_add" | "midi.fret_write") {
+            return;
+        }
+        let (Some(clip), Some(index)) = (params["clip"].as_u64(), v["index"].as_u64()) else { return };
+        let key = self.midi.fingering.note_added(self.engine.session(), soundcraft_model::ClipId(clip), index);
+        if id == "midi.fret_write"
+            && let Some(key) = key
+            && let Some(string) = params["string"].as_u64().and_then(|s| usize::try_from(s).ok()).and_then(|s| s.checked_sub(1))
+        {
+            self.midi.fingering.remember(key, string);
+        }
+    }
+
+    /// Hands a note `midi.audition` sent to the host to the player now, if nothing has to go before
+    /// it; `sent` stays true only when it is in the player's queue.
+    fn hand_off_audition(&mut self, id: &str, v: &mut Value) {
+        if id == "midi.audition" && v["sent"] == true {
+            if !self.auditions_can_go_now() {
+                // A transport command or a session update is ahead of it: it goes after
+                // them, at the end of this frame ([`Self::logic`]).
+                v["sent"] = Value::Bool(false);
+                v["pending"] = Value::Bool(true);
+                v["reason"] = Value::from("pending");
+                v["message"] = Value::from("the note goes to the audio engine at the end of this frame, after the commands before it");
+            } else if !self.forward_auditions() {
+                v["sent"] = Value::Bool(false);
+                v["reason"] = Value::from("queue_full");
+                v["message"] = Value::from("too many notes were waiting to sound: this one was dropped, and every auditioned note released");
+                // The note of a key held in the editor may be among those released.
+                midi_editor::audition_dropped(self);
+            }
+        }
+    }
+
     fn announce_clip_mute_inversion(&mut self, result: &Value) {
         let count = result["clips"].as_u64().unwrap_or(0);
         if count == 0 {
@@ -67,6 +106,21 @@ impl SoundApp {
             // A refused drop is heard, like one that lands.
             self.ui.announce_status();
         }
+    }
+
+    /// Stores what a track's comments box holds now, in one undo step with what was typed there before. The box takes
+    /// what a comment can hold and no more, so a pasted text can lose its end there: a full box says so.
+    pub(crate) fn store_track_comments(&mut self, track: soundcraft_model::TrackId, comments: &str) {
+        let max = soundcraft_model::MAX_COMMENT_CHARS;
+        if comments.chars().count() >= max {
+            self.ui.say(crate::localized_format!("Comments can hold {} characters", max));
+        }
+        // The box counts a key as a change also when it is full and takes none.
+        if self.engine.session().track(track).is_none_or(|t| t.comments == comments) {
+            return;
+        }
+        let params = serde_json::json!({"track": track.0, "comments": comments});
+        let _ = self.engine.execute_merged("track.comments", &params, &format!("comments:{}", track.0));
     }
 
     /// Run a command; errors go to the status line. Returns the result.
@@ -122,16 +176,19 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
+        // The piano roll selects notes by index: undo, redo, a fret write and a step edit (from
+        // their view or an agent) can move them.
+        let notes_move = matches!(id, "edit.undo" | "edit.redo" | "midi.fret_write" | "midi.step_set");
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
-        // The piano roll selects notes by index: an undo, a redo or a step edit (from the grid or an agent) can move them.
-        let before_history =
-            (matches!(id, "edit.undo" | "edit.redo" | "midi.step_set") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
+        let before_history = (notes_move && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
-            Ok(v) => {
+            Ok(mut v) => {
+                self.hand_off_audition(id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
+                self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);
                 }
@@ -166,7 +223,7 @@ impl SoundApp {
                     self.midi.band = None;
                 }
                 if let Some(before) = before_history
-                    && (v["undone"] == true || v["redone"] == true || id == "midi.step_set")
+                    && (v["undone"] == true || v["redone"] == true || matches!(id, "midi.fret_write" | "midi.step_set"))
                 {
                     midi_editor::reconcile_note_history(self, &before);
                 }
@@ -231,10 +288,10 @@ impl SoundApp {
         }
     }
 
-    /// Zoom In / Out centre the insertion point on the timeline, whose width only the window knows.
+    /// The zoom commands centre the insertion point on the timeline, whose width only the window knows.
     fn add_timeline_width(&self, id: &str, params: &mut Value) {
         let [x0, _, x1, _] = self.edit_layout.timeline;
-        if matches!(id, "view.zoom_in" | "view.zoom_out")
+        if matches!(id, "view.zoom_in" | "view.zoom_out" | "view.zoom_by")
             && x1 > x0
             && let Some(p) = params.as_object_mut()
         {

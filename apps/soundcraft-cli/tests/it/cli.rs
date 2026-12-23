@@ -377,6 +377,7 @@ fn a_bounce_with_only_a_start_or_only_an_end_takes_the_rest_from_the_session() {
         r#"edit.select={"start":{"seconds":1},"end":{"seconds":2}}"#,
     ];
     for (flag, at, seconds) in [("--start", "3", 1.0), ("--end", "3", 3.0)] {
+        let _ = std::fs::remove_file(&out);
         let mut args = vec!["run"];
         args.extend(commands.iter().flat_map(|c| ["--cmd", *c]));
         args.extend(["--bounce", out.to_str().unwrap(), flag, at]);

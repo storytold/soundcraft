@@ -3,6 +3,9 @@
 //! Tests that switch the process-wide Light/Dark palette, and `recovery.rs` (whose autosave locks
 //! leak into child processes other tests start), are separate binaries in `tests/`.
 
+#[path = "../../../clap-host/tests/common/mod.rs"]
+pub(crate) mod common;
+
 mod appearance;
 mod audio_device;
 mod audio_load;
@@ -19,11 +22,13 @@ mod clip_menu;
 mod color_palette;
 mod command_reachability;
 mod commands_filter;
+mod delete_playlists_dialog;
 mod docking_columns;
 mod docking_workflows;
 mod edit_menu;
 mod edit_modes;
 mod edit_window_headers;
+mod floating_escape;
 mod focused_dialog_buttons;
 mod group_dialog;
 mod groups_list_actions;
@@ -32,6 +37,7 @@ mod hide_floating;
 mod idle;
 mod import_browse;
 mod impulse_window;
+mod input_names;
 mod insert_bypass_gestures;
 mod insert_drag;
 mod insert_on_many_tracks;
@@ -41,10 +47,12 @@ mod lfe_lowpass;
 mod long_menu_scroll;
 mod loudness_window;
 mod marker_dialog;
+mod master_and_vca_strips;
 mod media_catalog;
 mod menu_search;
 mod midi_double_click;
 mod midi_editor_keys;
+mod midi_fretboard;
 mod midi_front_visibility;
 mod midi_header_menus;
 mod midi_inputs;
@@ -87,7 +95,9 @@ mod save_changes;
 mod scroll_into_view;
 mod send_drag;
 mod send_fine_adjustment;
+mod send_views;
 mod send_window;
+mod session_plugin_states;
 mod session_view_focus;
 mod setup_forms;
 mod shared_controls;
@@ -115,6 +125,7 @@ mod tracks_scroll_bar;
 mod undo_history;
 mod unloop_dialog;
 mod value_forms;
+mod vca_menu;
 mod waveform;
 mod window_configurations;
 mod window_shortcuts;

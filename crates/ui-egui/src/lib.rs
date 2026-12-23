@@ -379,6 +379,27 @@ impl MeterDisplay {
     }
 }
 
+/// What an automation pass needs to end a stretch of writing: the curve each lane had before the
+/// pass wrote it, to step or glide back to, and the levels the pass started with.
+#[derive(Default)]
+pub(crate) struct WritePass {
+    /// Lanes being written now, by track and lane id, with the curve they had before.
+    pub(crate) writing: std::collections::HashMap<(TrackId, String), soundcraft_model::AutomationLane>,
+    /// Each track's fader and send levels when the pass started: what a lane with no points played.
+    pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
+    /// Where each lane being written started: its pin to the old curve sits one sample before.
+    pub(crate) began: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
+    /// A fader still held when the loop wrapped writes nothing until it is let go and grabbed again.
+    pub(crate) held_over_wrap: bool,
+    /// Lanes let go of in Touch this round: the curve they had before, and where their glide back
+    /// to it ends. Stop or the loop end cuts a glide still running, and a lane grabbed again
+    /// returns to that same curve.
+    pub(crate) returning: Vec<((TrackId, String), soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
+    /// The pass has written a point: the pass and what is dragged during it stay one undo step
+    /// until Stop, through rounds where nothing is touched.
+    pub(crate) wrote: bool,
+}
+
 /// An in-progress mouse gesture in the Edit window.
 ///
 /// `GainPoint` drags a clip gain breakpoint (`at` is its offset from the clip start); `GainLine` drags the
@@ -473,6 +494,21 @@ pub enum Gesture {
     },
 }
 
+/// One instrument parameter edited in the plugin's own editor, held until the gesture ends.
+///
+/// `session_at_queue` is the value in the instrument's `params` map when this parameter was
+/// first queued (`None` when the map did not hold it). [`SoundApp::logic`] drains control
+/// commands before it polls editor edits, so a command can change that stored value before the
+/// flush. The flush drops the entry when the stored value no longer matches: the command owns
+/// the parameter. Queueing the same parameter again replaces `value` and keeps this first snapshot.
+#[derive(Debug, Clone)]
+pub(crate) struct QueuedInstrumentParam {
+    pub(crate) track: TrackId,
+    pub(crate) param: String,
+    pub(crate) value: f32,
+    pub(crate) session_at_queue: Option<f32>,
+}
+
 /// A plugin window (or a hosted plugin's own editor) to open once the audio engine has the
 /// instance a command just gave `key`. The request holds for that instance only: once the document
 /// is replaced, or the slot is given another state (an Undo, another move onto it), it is dropped.
@@ -499,7 +535,7 @@ pub struct SoundApp {
     recent_changed: bool,
     /// When the recent sessions were last checked for existence, which list, and the result.
     recent_checked: Option<(web_time::Instant, Vec<String>, Vec<bool>)>,
-    pub player: Option<Player>,
+    player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     record_start: Samples,
@@ -580,6 +616,8 @@ pub struct SoundApp {
     synthetic_batch: Option<Vec<egui::Event>>,
     /// A scripted press was injected and its release has not been applied by a UI pass yet.
     synthetic_pointer_active: bool,
+    synthetic_modifiers: Option<egui::Modifiers>,
+    host_modifiers: egui::Modifiers,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
     /// `ui.key` requests waiting for the framework's injected input to run.
@@ -660,6 +698,9 @@ pub struct SoundApp {
     /// A plugin just picked or moved, opened once the audio engine has its instance (see
     /// [`DeferredOpen`]).
     pub(crate) pending_open: Option<DeferredOpen>,
+    /// Slots whose window was shown before the audio engine had their plugin's instance: the
+    /// plugin's own editor opens once it does, if the window is still open.
+    pub(crate) pending_editors: Vec<(TrackId, usize)>,
     /// The document epoch, and what the source held, when the current insert drag
     /// started: a drop after either changed (another session opened, an Undo
     /// mid-drag) moves nothing.
@@ -697,6 +738,8 @@ pub struct SoundApp {
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.
     last_write_at: Samples,
+    /// How the lanes an automation pass writes end: the curve each had before it was written.
+    write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
@@ -709,11 +752,19 @@ pub struct SoundApp {
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    /// Instrument parameters changed in their editors that the session also holds (set by
+    /// command): stored with the instrument's state (see `store_plugin_states`), or by
+    /// `mix.insert_params` when a due capture returns no state. Each entry remembers the
+    /// session value at queue time so a later command is not overwritten (see
+    /// [`QueuedInstrumentParam`]).
+    editor_instrument_params: Vec<QueuedInstrumentParam>,
     /// Tests stand in for an editor that shows host values: the corrections it was given.
     #[cfg(test)]
     editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
+    /// Plugin scans started from the native menu bar that have not finished (#2632).
+    menu_scans: crate::menus::dynamic::MenuScans,
     last_meter_poll: f64,
     /// When a meter take last brought new audio blocks (uptime, seconds).
     last_meter_block: f64,
@@ -735,7 +786,8 @@ pub struct SoundApp {
 }
 
 #[cfg(test)]
-type EditorPollFixture = Box<dyn FnMut(&mut Vec<(TrackId, usize)>) -> (Vec<soundcraft_playback::EditorEdit>, soundcraft_playback::PluginStates)>;
+type EditorPollFixture =
+    Box<dyn FnMut(&mut Vec<(TrackId, usize)>) -> (Vec<soundcraft_playback::EditorEdit>, soundcraft_playback::PluginStates, Vec<TrackId>)>;
 
 #[cfg(test)]
 mod tests;

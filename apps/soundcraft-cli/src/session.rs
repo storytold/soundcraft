@@ -111,7 +111,7 @@ fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), 
     if let Some(path) = &args.bounce {
         // Without --start, from the session's start and not from the edit selection the commands left; without --end,
         // to the session's end.
-        let mut p = json!({"path": unicode(path)?, "start": args.start.as_ref().map_or(json!(0), TimeArg::to_json)});
+        let mut p = json!({"path": unicode(path)?, "replace": args.replace, "start": args.start.as_ref().map_or(json!(0), TimeArg::to_json)});
         if let Some(s) = &args.end {
             p["end"] = s.to_json();
         }
