@@ -397,12 +397,10 @@ fn a_bus_that_two_folders_hear_does_not_have_its_name_from_one_that_only_begins_
 
 /// Imports `tracks` into `e` from the session of `donor`.
 fn import(e: &mut Engine, donor: &Engine, tracks: &[&str]) {
-    let dir = std::env::temp_dir().join(format!("sc-import-folder-{}-{}", tracks.join("-"), std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
     soundcraft_engine::io::save_session(&mut Engine::new(donor.session().clone()), &path).unwrap();
     e.execute("file.import_session_data", &json!({"path": path, "tracks": tracks})).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Imports `tracks` into `e` from a session that has the same tracks, as another song made from one template does.
@@ -427,6 +425,27 @@ fn the_bus_of_an_imported_folder_is_named_after_it() {
     donor.execute("track.new", &json!({"name": "Folder 1 1"})).unwrap();
     import(&mut e, &donor, &["Folder 1 1", "Folder 1"]);
     assert_eq!(folder_bus_name(&e, "Folder 1 2"), "Folder 1 2 Bus");
+}
+
+/// Here, the folder is `Folder 1 1`.
+#[test]
+fn the_bus_of_an_imported_folder_keeps_a_name_of_its_own() {
+    let (mut e, mut donor) = (session(), session());
+    donor.execute("setup.io", &json!({"action": "rename_bus", "name": "Folder 1 Bus", "new_name": "Drums"})).unwrap();
+    import(&mut e, &donor, &["Folder 1"]);
+    assert_eq!(folder_bus_name(&e, "Folder 1 1"), "Drums");
+}
+
+/// It finds the folder's bus by its name then, whatever that is.
+#[test]
+fn a_track_that_is_imported_after_its_folder_still_plays_into_it() {
+    for bus in ["Folder 1 Bus", "Folder 1 Bus 2", "Drums"] {
+        let (mut e, mut donor) = (Engine::default(), session());
+        donor.execute("setup.io", &json!({"action": "rename_bus", "name": "Folder 1 Bus", "new_name": bus})).unwrap();
+        import(&mut e, &donor, &["Folder 1"]);
+        import(&mut e, &donor, &["T1"]);
+        assert_eq!(output(&e, "T1"), folder_bus(&e, "Folder 1"), "{bus}");
+    }
 }
 
 /// Here, `Song Bus` is taken, so the folder's bus is `Song Bus 2`.

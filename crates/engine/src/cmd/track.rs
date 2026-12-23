@@ -1424,13 +1424,18 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// Whether `bus`, which `folder` hears, is renamed with it. If another folder hears it too, as with the copy of an effect
-/// return, that takes a name that it has from this one: `<folder> Bus`, or that with a number.
+/// return, that takes a name that it has from this one.
 fn bus_name_follows(s: &Session, bus: soundcraft_model::BusId, folder: TrackId) -> bool {
     let (Some(bus), Some(track)) = (s.bus(bus), s.track(folder)) else { return false };
     let shared = s.tracks.iter().any(|t| t.id != folder && t.kind == TrackKind::Folder && t.mixer.input == Route::Bus(bus.id));
-    let (name, own) = (bus.name.to_ascii_lowercase(), format!("{} bus", track.name.to_ascii_lowercase()));
+    !shared || bus_named_after(&bus.name, &track.name)
+}
+
+/// Whether a bus called `bus` has its name from a folder called `folder`: `<folder> Bus`, or that with a number.
+pub(super) fn bus_named_after(bus: &str, folder: &str) -> bool {
+    let (bus, own) = (bus.to_ascii_lowercase(), format!("{} bus", folder.to_ascii_lowercase()));
     let number = |rest: &str| rest.strip_prefix(' ').is_some_and(|n| n.parse::<u64>().is_ok());
-    !shared || name.strip_prefix(&own).is_some_and(|rest| rest.is_empty() || number(rest))
+    bus.strip_prefix(&own).is_some_and(|rest| rest.is_empty() || number(rest))
 }
 
 fn rename(e: &mut Engine, p: &Value) -> Result<Value> {

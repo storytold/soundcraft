@@ -735,8 +735,10 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// Points the routes of imported tracks at the busses of this session. They are matched by name (created when missing).
-/// Only a folder sums its tracks on a bus of its own, named after it: one of the same name here may be another folder's,
-/// and one of the donor's may be on its way. `tracks` holds each of the donor's tracks with what it is here.
+/// Only a folder sums its tracks on a bus of its own: one of the same name here may be another folder's, and one of the
+/// donor's may be on its way. It keeps its name, by which a track that is imported after its folder finds it, unless that
+/// comes from the folder's and the folder has another name here. `tracks` holds each of the donor's tracks with what it is
+/// here.
 fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)]) {
     let ids: Vec<TrackId> = tracks.iter().map(|(donors, _)| *donors).collect();
     let folders = super::track::summing_folders(donor, &ids);
@@ -754,10 +756,12 @@ fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)]
     }
     for (folder, b) in folders {
         let here = tracks.iter().find(|(donors, _)| *donors == folder).and_then(|(_, here)| s.track(*here));
-        if let (Some(folder), Some(bus)) = (here, donor.bus(b))
+        if let (Some(here), Some(there), Some(bus)) = (here, donor.track(folder), donor.bus(b))
             && !busses.contains_key(&b.0)
         {
-            let name = super::track::unique_folder_bus_name(s, &format!("{} Bus", folder.name), None);
+            let renamed = here.name != there.name && super::track::bus_named_after(&bus.name, &there.name);
+            let name = if renamed { format!("{} Bus", here.name) } else { bus.name.clone() };
+            let name = super::track::unique_folder_bus_name(s, &name, None);
             busses.insert(b.0, s.add_bus(&name, bus.format));
         }
     }
