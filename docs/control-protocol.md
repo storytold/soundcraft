@@ -47,6 +47,10 @@ Newline-delimited JSON over TCP on `127.0.0.1`. One request per line, one reply 
 
 Errors: `{"id": 1, "ok": false, "error": "bad parameters for `mix.volume`: no track named `Nope`"}`. A line that is not a JSON object with a string `method` gets one error reply, and the connection is closed.
 
+A request that gets no reply in time (90 s with `--control`, 60 s on the agents channel) is answered with an error that starts with
+`timeout`. `timeout: not run` means the request was still waiting for the app: it was dropped, will not run later, and is safe to
+send again. Any other `timeout` means it had started and may still apply, so inspect the session before sending it again.
+
 ### Signing in
 
 Each run of `soundcraft --control <port>` makes a new random token and keeps it in a file only
@@ -122,8 +126,8 @@ computer's own disks:
 | `ui.set` | any `UiState` fields | e.g. `{"window": "Mix", "narrow_mix": true}`. Available to the person's control channel; refused for agents because UI paths can affect later reads outside their folders. |
 | `ui.menu.list` | `{}` | Every catalog menu path and the command that implements it (or null). |
 | `ui.menu.invoke` | `{path}` or `{id}` | Like clicking the menu item: may open its dialog (e.g. `"Track > New..."`). |
-| `ui.click` | `{x, y, button?, count?, cmd?, shift?, alt?, ctrl?}` | Synthetic click (window points). The reply is sent only after a UI pass has applied the press/release. |
-| `ui.drag` | `{x, y, to_x, to_y, steps?}` | Synthetic drag with the primary button. |
+| `ui.click` | `{x, y, button?, count?, cmd?, shift?, alt?, ctrl?}` | Synthetic click (window points). The modifiers are held from the press until the release is applied. On macOS a Ctrl-click is a right-click, so use `button: "right"`: with `ctrl` the request fails with `synthetic input was not delivered`. The reply is sent only after a UI pass has applied the press/release. |
+| `ui.drag` | `{x, y, to_x, to_y, steps?, cmd?, shift?, alt?, ctrl?}` | Synthetic drag with the primary button, holding the modifiers as `ui.click` does. |
 | `ui.scroll` | `{x, y, dx?, dy?, unit?: "point"\|"line", steps?, cmd?, shift?, alt?, ctrl?}` | A two-finger trackpad swipe over `(x, y)`: `dx`/`dy` points spread over `steps` frames (default 8). Positive values move the content right/down (natural scrolling). `unit: "line"` sends mouse-wheel notches instead. With `cmd` it zooms; with `shift` it scrolls sideways. Point scrolling is trackpad-like: egui 0.37 scroll areas may rubber-band at an edge and spring back after the gesture, so a script that needs an exact final offset should use `unit: "line"` or drive the target with a command. |
 | `ui.zoom` | `{x, y, factor, steps?}` | A trackpad pinch around `(x, y)`: `factor` > 1 spreads the fingers (zooms in). |
 | `ui.move` | `{x, y}` | Move the pointer. |
@@ -145,6 +149,8 @@ The `setup.click_countoff` command accepts a `note_value` denominator of 1, 2, 4
 - Positions: samples (`96000`), seconds (`{"seconds": 2.5}`), or a time string in any timebase,
   optionally prefixed: `"bars_beats:5|1|000"`, `"min_secs:0:12.500"`, `"timecode:00:00:10:00"`,
   `"samples:48000"`.
+- MIDI ticks (`start_ticks`, `length_ticks`, and wherever a command's parameters say ticks): 960 per
+  quarter note, so a 4/4 bar is 3840.
 - Ranges: `start` + `end` (or `start` + `length`); omitted = the current edit selection.
 
 ## Examples
