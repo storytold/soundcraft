@@ -1522,7 +1522,32 @@ fn undo_after_the_first_save_plays_the_saved_copy() {
     assert!(only_stream(&e).path().starts_with(dir.join("Song").join("Audio Files")));
     assert!(e.execute("session.save", &json!({"path": session})).unwrap()["warning"].is_null());
     assert_eq!(files_in(&dir.join("Song").join("Audio Files")), 1, "the copy is used again");
+    assert_eq!(crate::io::STREAMED_COMPARES.get(), 0, "without reading all of it");
     assert!(same_samples(&only_stream(&e).decode_whole().unwrap(), &buf));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The copy is known again without reading it only while it is the file the save wrote.
+#[test]
+fn a_save_after_undo_does_not_take_a_replaced_file_for_its_copy() {
+    let dir = fresh_dir("import-stream-replaced");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    e.execute("track.new", &json!({"kind": "audio"})).unwrap();
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    crate::io::save_session(&mut e, &session).unwrap();
+    let copy = only_stream(&e).path().to_path_buf();
+    let len = std::fs::metadata(&copy).unwrap().len();
+    std::fs::rename(&copy, dir.join("moved.wav")).unwrap();
+    std::fs::write(&copy, vec![0; len as usize]).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options().write(true).open(&copy).unwrap().set_modified(later).unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    e.execute("session.save", &json!({"path": session})).unwrap();
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &session).unwrap().is_empty());
+    assert!(same_samples(&only_stream(&back).decode_whole().unwrap(), &buf));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

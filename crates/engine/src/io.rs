@@ -1814,6 +1814,8 @@ fn one_file(_: &Path, _: &Path) -> bool {
 thread_local! {
     /// New files [`store_streamed`] has made on this thread.
     static STREAMED_OUTPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Files compared with a take played from disk on this thread.
+    pub(crate) static STREAMED_COMPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether [`store_streamed`] on this thread treats every folder as one it may not list.
     static UNLISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Names [`store_streamed`] on this thread leaves out of a folder's listing.
@@ -1887,6 +1889,8 @@ fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32) ->
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
         return false;
     }
+    #[cfg(test)]
+    STREAMED_COMPARES.with(|n| n.set(n.get() + 1));
     let Ok(file) = open_read(path) else { return false };
     let Ok(meta) = file.metadata() else { return false };
     let (len, modified) = (meta.len(), meta.modified().ok());
@@ -2039,6 +2043,45 @@ pub(crate) fn note_autosaved(audio: &Arc<SourceAudio>, path: PathBuf) {
     }
 }
 
+/// A file a saved session names, at `rate`, and the audio that has played from it since.
+#[cfg(not(target_arch = "wasm32"))]
+struct SavedCopy {
+    audio: std::sync::Weak<SourceAudio>,
+    path: PathBuf,
+    rate: u32,
+    stamp: Stamp,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static SAVED: std::sync::Mutex<Vec<SavedCopy>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes that `audio` plays from `path`, the copy a save just made of it at `rate`. Undo brings
+/// back a session that still names the original, and the next save would have to read all of the
+/// copy to know it again. `before` is the file's stamp before it was opened: one replaced since
+/// isn't what plays, and isn't noted.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn note_saved(audio: &Arc<SourceAudio>, path: PathBuf, rate: u32, before: Option<Stamp>) {
+    let mut saved = SAVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    saved.retain(|c| c.audio.strong_count() > 0 && !std::ptr::eq(c.audio.as_ptr(), Arc::as_ptr(audio)));
+    if let Some(stamp) = stamp(&path).filter(|now| before == Some(*now)) {
+        saved.push(SavedCopy { audio: Arc::downgrade(audio), path, rate, stamp });
+    }
+}
+
+/// The name of the copy in `dir` that `audio` plays from, written at `rate`, unless the file
+/// changed since the save that wrote it.
+#[cfg(not(target_arch = "wasm32"))]
+fn saved_copy(dir: &Path, audio: &Arc<SourceAudio>, rate: u32) -> Option<String> {
+    let saved = SAVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let copy = saved.iter().rev().find(|c| std::ptr::eq(c.audio.as_ptr(), Arc::as_ptr(audio)))?;
+    let there = copy.rate == rate
+        && copy.path.parent().is_some_and(|p| same_path(p, dir))
+        && file_found(&copy.path)
+        && std::fs::symlink_metadata(&copy.path).is_ok_and(|m| m.is_file())
+        && stamp(&copy.path) == Some(copy.stamp);
+    copy.path.file_name()?.to_str().filter(|_| there).map(str::to_owned)
+}
+
 /// What became of long audio in a save: the file it is in and whether that is new, or, with its
 /// original gone, links to it by the index of the source.
 type Long = std::result::Result<(String, bool), Vec<(usize, Source)>>;
@@ -2057,6 +2100,9 @@ fn store_long(
 ) -> Result<Option<Long>> {
     let Some(st) = soundcraft_mix::streamed(audio) else { return Ok(None) };
     let rate = session.sample_rate.hz();
+    if let Some(name) = saved_copy(dir, audio, rate) {
+        return Ok(Some(Ok((name, false))));
+    }
     let err = match make_dir(dir).and_then(|()| store_streamed(dir, stem, &st, rate)) {
         Ok(stored) => return Ok(Some(Ok(stored))),
         Err(err) => err,

@@ -80,9 +80,13 @@ fn rebind_streams(s: &mut Session, saved: &Path, left_out: &[(usize, Source)]) -
         if super::same_path(st.path(), &abs) {
             continue;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let before = super::stamp(&abs);
         match decode_file(&mut files, &abs, rate, false) {
             Ok(audio) => {
                 s.pool.insert(src.id, Arc::clone(&audio));
+                #[cfg(not(target_arch = "wasm32"))]
+                super::note_saved(&audio, abs, rate, before);
                 moved.push((old, audio));
             }
             Err(err) => stuck.push(format!(
