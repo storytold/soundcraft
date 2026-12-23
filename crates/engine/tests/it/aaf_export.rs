@@ -778,3 +778,17 @@ fn replacing_a_shared_export_shares_its_new_audio_too() {
         assert_eq!(*mode, aaf, "{} has other access than its AAF", file.display());
     }
 }
+
+#[test]
+fn a_track_without_clips_still_holds_a_segment() {
+    let dir = scratch("empty-track");
+    let mut e = engine(ChannelFormat::Mono, &[(500, 1_000, 0)]);
+    e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Spare"));
+    let (reply, document) = export(&mut e, &dir.join("e.aaf"), json!({}));
+    let tracks = &document.compositions[0].tracks;
+    assert_eq!(tracks.len(), 2, "{reply}");
+    let length = |n: usize| tracks[n].items.iter().fold(Tick::ZERO, |at, i| at + i.len());
+    assert!(matches!(tracks[1].items[..], [CItem::Filler(_)]), "`{}`: {:?}", tracks[1].name, tracks[1].items);
+    assert_eq!((samples(length(0)), samples(length(1))), (1_500, 1_500), "silence as long as the other track");
+    std::fs::remove_dir_all(dir).unwrap();
+}

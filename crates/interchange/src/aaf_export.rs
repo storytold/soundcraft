@@ -498,6 +498,12 @@ pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_fra
             TrackKind::Aux | TrackKind::Master | TrackKind::Vca | TrackKind::Folder => {}
         }
     }
+    // An AAF sequence holds at least one segment: a track without clips is silence as long as the longest track.
+    let length = |t: &CTrack| t.items.iter().fold(Tick::ZERO, |at, i| if let CItem::Transition(x) = i { at - x.len } else { at + i.len() });
+    let longest = tracks.iter().map(length).max().unwrap_or(Tick::ZERO);
+    for track in tracks.iter_mut().filter(|t| t.items.is_empty()) {
+        track.items.push(CItem::Filler(longest));
+    }
     let markers = b.markers(&included);
     let rate = frame_rate(session);
     let (num, den) = session.frame_rate.rational();
