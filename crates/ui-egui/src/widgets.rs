@@ -839,9 +839,17 @@ pub fn add_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
     for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
         state.bg_fill = edge;
     }
+    // The outline of the number box beside the rail.
+    w.inactive.bg_stroke = Stroke::new(1.0, edge);
     let resp = ui.add(slider);
     ui.set_style(own);
     resp
+}
+
+/// Gives a number box or a drop-down list the outline of a text field. egui paints both as buttons, so they are told
+/// apart here. The tempo in the toolbar and the trim in the Mix window are painted by their own surroundings.
+pub fn value_box<W: egui::class::HasClasses>(widget: W) -> W {
+    widget.with_class(crate::theme::VALUE_BOX)
 }
 
 /// egui's radio button with the outline of a tick box. Every radio button goes through here.

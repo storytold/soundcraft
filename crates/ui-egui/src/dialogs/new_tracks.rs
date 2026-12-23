@@ -187,7 +187,7 @@ impl NewTracks {
                                 ui.memory_mut(|m| m.request_focus(ui.next_auto_id()));
                                 self.focus_count = false;
                             }
-                            ui.add(egui::DragValue::new(&mut row.count).speed(1.0).range(1..=128)).labelled_by(label.id)
+                            ui.add(crate::widgets::value_box(egui::DragValue::new(&mut row.count)).speed(1.0).range(1..=128)).labelled_by(label.id)
                         })
                         .inner;
                     row.count = row.count.clamp(1, 128);
@@ -200,7 +200,7 @@ impl NewTracks {
                     ui.label(crate::localization::text("new"));
                     let format = if has_format(&row.kind) {
                         Some(
-                            egui::ComboBox::from_id_salt("nt_fmt")
+                            crate::widgets::value_box(egui::ComboBox::from_id_salt("nt_fmt"))
                                 .width(widths.format)
                                 .selected_text(crate::localization::text(&row.format))
                                 .show_ui(ui, |ui| {
@@ -215,7 +215,7 @@ impl NewTracks {
                         ui.allocate_space(vec2(widths.format, ui.spacing().interact_size.y));
                         None
                     };
-                    let kind = egui::ComboBox::from_id_salt("nt_kind")
+                    let kind = crate::widgets::value_box(egui::ComboBox::from_id_salt("nt_kind"))
                         .width(widths.kind)
                         .selected_text(crate::localization::text(TrackKind::from_id(&row.kind).map_or("Audio Track", |k| k.label())))
                         .show_ui(ui, |ui| {
@@ -235,7 +235,7 @@ impl NewTracks {
                     let timebase = if has_timebase(&row.kind) {
                         ui.label(crate::localization::text("in"));
                         Some(
-                            egui::ComboBox::from_id_salt("nt_tb")
+                            crate::widgets::value_box(egui::ComboBox::from_id_salt("nt_tb"))
                                 .width(widths.timebase)
                                 .selected_text(crate::localization::text(if row.timebase == "ticks" { "Ticks" } else { "Samples" }))
                                 .show_ui(ui, |ui| {

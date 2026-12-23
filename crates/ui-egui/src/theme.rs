@@ -5,7 +5,7 @@ use craft_theme::{
     TextSize, ThemeDef, ThemeId, Variants,
 };
 use egui::class::HasClasses;
-use egui::widget_style::{CheckboxStyle, StyleArgs, TextEditStyle, WidgetState};
+use egui::widget_style::{ButtonStyle, CheckboxStyle, StyleArgs, TextEditStyle, WidgetState};
 use egui::{Color32, FontFamily, FontId};
 use soundcraft_model::EditMode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -973,6 +973,7 @@ pub fn apply(ctx: &egui::Context, light: bool) {
     });
     ctx.replace_widget_theme::<TextEditStyle>(FieldStyle { focus: focus_edge(light) });
     ctx.replace_widget_theme::<CheckboxStyle>(BoxStyle);
+    ctx.replace_widget_theme::<ButtonStyle>(ValueStyle);
 }
 
 /// egui's visuals in the colours of `t`.
@@ -1038,6 +1039,30 @@ impl egui::theme::StyleProvider<CheckboxStyle> for BoxStyle {
         if style.checkbox_frame.stroke.width == 0.0 {
             style.checkbox_frame.fill = args.style.visuals.extreme_bg_color;
             style.checkbox_frame.stroke = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
+        }
+        style
+    }
+}
+
+/// Marks a number box or a drop-down list, which egui styles as a button; see [`crate::widgets::value_box`].
+pub(crate) const VALUE_BOX: egui::class::ClassName = egui::class::ClassName::from_static("soundcraft::value_box");
+
+/// egui's own button style, with an outline around a [`VALUE_BOX`]: at rest, where egui draws none, and while its list
+/// is open, where egui's is faint.
+struct ValueStyle;
+
+impl egui::theme::StyleProvider<ButtonStyle> for ValueStyle {
+    fn style(&mut self, args: &StyleArgs<'_>) -> ButtonStyle {
+        let mut style: ButtonStyle = egui::theme::DefaultStyle.style(args);
+        if !args.classes.has_class(&VALUE_BOX) {
+            return style;
+        }
+        let edge = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
+        let frame = &mut style.atom_layout.frame;
+        if frame.stroke.width == 0.0 {
+            *frame = frame.apply_stroke_and_expansion_without_layout_shift(edge, 0.0);
+        } else if args.classes.has_class(&egui::ComboBox::CLASS_OPEN) {
+            frame.stroke.color = edge.color;
         }
         style
     }
@@ -1717,11 +1742,11 @@ mod tests {
         apply(&egui::Context::default(), false);
     }
 
-    /// Tick boxes, radio buttons, text fields and sliders at rest, in both looks.
+    /// Tick boxes, radio buttons, text fields, sliders, number boxes and drop-down lists, in both looks.
     #[test]
     fn a_controls_edge_stands_out_from_the_panels() {
         type Add = fn(&mut egui::Ui);
-        let controls: [(&str, Add); 4] = [
+        let controls: [(&str, Add); 7] = [
             ("tick box", |ui| {
                 ui.checkbox(&mut false, "Hide");
             }),
@@ -1733,6 +1758,16 @@ mod tests {
             }),
             ("slider rail", |ui| {
                 crate::widgets::add_slider(ui, egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(false));
+            }),
+            ("number box", |ui| {
+                ui.add(crate::widgets::value_box(egui::DragValue::new(&mut 4)));
+            }),
+            ("drop-down list", |ui| {
+                crate::widgets::value_box(egui::ComboBox::from_id_salt("list")).show_ui(ui, |_| {});
+            }),
+            ("open drop-down list", |ui| {
+                let list = crate::widgets::value_box(egui::ComboBox::from_id_salt("list"));
+                list.with_class(egui::ComboBox::CLASS_OPEN).show_ui(ui, |_| {});
             }),
         ];
         let _palette = lock_test_palette();

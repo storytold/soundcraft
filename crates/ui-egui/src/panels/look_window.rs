@@ -402,18 +402,20 @@ fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
         let _ = app.run("ui.interface_scale", json!({"scale": scale}));
     }
     let mut chosen_effects = None;
-    egui::ComboBox::from_label(text("Reduce visual effects")).selected_text(text(app.ui.reduce_visual_effects.label())).show_ui(ui, |ui| {
-        for mode in crate::preferences::ReduceVisualEffects::ALL {
-            if ui.selectable_label(app.ui.reduce_visual_effects == mode, text(mode.label())).clicked() {
-                chosen_effects = Some(mode);
+    crate::widgets::value_box(egui::ComboBox::from_label(text("Reduce visual effects")))
+        .selected_text(text(app.ui.reduce_visual_effects.label()))
+        .show_ui(ui, |ui| {
+            for mode in crate::preferences::ReduceVisualEffects::ALL {
+                if ui.selectable_label(app.ui.reduce_visual_effects == mode, text(mode.label())).clicked() {
+                    chosen_effects = Some(mode);
+                }
             }
-        }
-    });
+        });
     if let Some(mode) = chosen_effects {
         let _ = app.run("ui.reduce_visual_effects", json!({"mode": mode.id()}));
     }
     let mut selected_language = None;
-    egui::ComboBox::from_label(text("Language")).selected_text(text(language.native_name())).show_ui(ui, |ui| {
+    crate::widgets::value_box(egui::ComboBox::from_label(text("Language"))).selected_text(text(language.native_name())).show_ui(ui, |ui| {
         for choice in crate::localization::Language::ALL {
             if ui.selectable_label(language == choice, text(choice.native_name())).clicked() {
                 selected_language = Some(choice);
@@ -424,7 +426,7 @@ fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
         let _ = app.run("ui.language", json!({"language": choice.id()}));
     }
     let mut chosen = None;
-    egui::ComboBox::from_label(text("Theme")).selected_text(text(app.ui.theme.label())).show_ui(ui, |ui| {
+    crate::widgets::value_box(egui::ComboBox::from_label(text("Theme"))).selected_text(text(app.ui.theme.label())).show_ui(ui, |ui| {
         for mode in crate::theme::ThemeMode::ALL {
             if ui.selectable_label(app.ui.theme == mode, text(mode.label())).clicked() {
                 chosen = Some(mode);
