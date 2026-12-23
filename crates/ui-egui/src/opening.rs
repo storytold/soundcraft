@@ -384,6 +384,29 @@ mod tests {
         panic!("the session never opened");
     }
 
+    /// The menu bar of macOS stays in reach while the progress window is up.
+    #[test]
+    fn a_bounce_started_while_a_session_is_read_does_not_lose_that_session() {
+        let saved = Saved::new("bounce");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let tx = start(&mut app, &saved.song());
+        crate::menus::invoke_menu(&mut app, "file.bounce_mix", "File > Bounce Mix...");
+        assert_eq!(app.dialogs.open_name(), Some("bounce"));
+        // Bounce in that dialog.
+        app.dialogs.open = None;
+        crate::bounce::start(&mut app, &json!({"path": saved.0.join("mix.wav")}));
+        tx.send(saved.read()).unwrap();
+        let ctx = egui::Context::default();
+        for _ in 0..100_000 {
+            crate::bounce::step(&mut app, &ctx);
+            step(&mut app);
+            if app.bounce.is_none() && !app.opening.busy() {
+                break;
+            }
+        }
+        assert_eq!(app.engine.path.as_deref(), saved.song().to_str(), "{}", app.ui.status);
+    }
+
     #[test]
     fn a_session_opens_once_it_is_read_and_the_open_one_stays_until_then() {
         let saved = Saved::new("reads");
