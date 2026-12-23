@@ -31,6 +31,16 @@ fn the_audio_device_choice_is_kept_only_when_it_is_applied() {
     assert!(r["device"].is_object(), "{r}");
 }
 
+#[test]
+fn the_reported_latency_is_null_until_an_open_stream_reports_one() {
+    // No player and no recorder: nothing is open, so nothing is reported (never a made-up zero).
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let r = app.run("ui.audio_device", json!({})).unwrap();
+    assert_eq!(r["latency"], json!({"output": null, "input": null}), "{r}");
+    let r = app.run("setup.playback_engine", json!({})).unwrap();
+    assert_eq!(r["latency"], json!({"output": null, "input": null}), "{r}");
+}
+
 fn new_app() -> SoundApp {
     SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
 }
@@ -84,7 +94,7 @@ fn playback_engine_applies_the_device_choice_and_reports_the_open_device() {
     assert!(!app.engine.session().edit.delay_compensation);
     assert!(!app.ui.show_playback_engine, "a programmatic call does not open the window");
     assert_eq!(r["delay_compensation"], false);
-    let player = app.player.as_ref().unwrap();
+    let player = app.player().unwrap();
     assert_eq!(r["applied"], !player.silent);
     assert_eq!(r["device"], json!(player.device_name));
     // The buffer in use: the chosen size when the device took it, else (the device runs at its
@@ -234,7 +244,7 @@ fn a_device_default_buffer_is_reported_at_the_size_the_device_runs_at() {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut app = new_app().with_control(rx);
     app.run("ui.audio_device", json!({"buffer_size": null})).unwrap();
-    let player = app.player.as_mut().unwrap();
+    let player = app.player_mut().unwrap();
     (player.silent, player.device_buffer, player.device_buffer_running) = (false, None, Some(512));
 
     let r = app.run("setup.playback_engine", json!({})).unwrap();
@@ -258,7 +268,7 @@ fn a_device_default_buffer_is_reported_at_the_size_the_device_runs_at() {
     assert!(h.query_by_label_contains("Device default (512 samples)").is_some(), "the Output row names the running size");
 
     // A chosen size is reported as chosen, not as the device default.
-    let player = h.state_mut().player.as_mut().unwrap();
+    let player = h.state_mut().player_mut().unwrap();
     (player.device_buffer, player.device_buffer_running) = (Some(64), Some(64));
     let r = h.state_mut().run("setup.playback_engine", json!({})).unwrap();
     assert_eq!((&r["buffer_size"], &r["buffer_default"]), (&json!(64), &json!(false)), "{r}");

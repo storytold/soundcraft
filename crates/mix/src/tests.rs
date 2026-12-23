@@ -4,7 +4,7 @@
 
 use super::*;
 use craft_audio::AudioBuffer;
-use soundcraft_model::{AutomationMode, Insert, SourceAudio, SourceId};
+use soundcraft_model::{AutomationMode, Insert, Mixer, SourceAudio, SourceId};
 use std::sync::Arc;
 
 fn synth_session(level_db: f32) -> Session {
@@ -182,11 +182,19 @@ fn an_unstored_lane_regains_control_after_an_editor_change() {
     assert_eq!(slot.plugin.param("level"), Some(-30.0));
 }
 
-/// Rounds every write to an integer and counts `set_param` calls.
+/// Rounds every write to an integer, keeps one value per parameter id, and counts
+/// `set_param` calls. A write to the wrong parameter shows up in that parameter's value.
 struct Rounding {
     inner: Box<dyn Plugin>,
-    value: f32,
+    values: std::collections::BTreeMap<&'static str, f32>,
     sets: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Rounding {
+    fn new(inner: Box<dyn Plugin>, sets: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        let values = inner.info().params.iter().map(|p| (p.id, inner.param(p.id).unwrap_or(p.default))).collect();
+        Rounding { inner, values, sets }
+    }
 }
 
 impl Plugin for Rounding {
@@ -200,15 +208,13 @@ impl Plugin for Rounding {
         self.inner.reset();
     }
     fn set_param(&mut self, id: &str, v: f32) -> bool {
-        if self.inner.info().param(id).is_none() {
-            return false;
-        }
+        let Some(value) = self.values.get_mut(id) else { return false };
         self.sets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.value = v.round();
+        *value = v.round();
         true
     }
     fn param(&self, id: &str) -> Option<f32> {
-        self.inner.info().param(id).map(|_| self.value)
+        self.values.get(id).copied()
     }
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         self.inner.process(io, frames);
@@ -217,15 +223,16 @@ impl Plugin for Rounding {
 
 #[test]
 fn a_rounding_plugin_is_written_once_while_the_lane_holds_and_an_editor_edit_retakes_it() {
-    let Some(inner) = super::instances::create_plugin("gain") else { return };
+    let Some(inner) = super::instances::create_plugin("eq_7band") else { return };
     let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let value = inner.param("gain").unwrap_or(0.0);
-    let rounding = Rounding { inner, value, sets: Arc::clone(&sets) };
-    let mut slot = super::strip::PluginSlot::new("gain".into(), 1, Box::new(rounding));
-    let ins = Insert::new("gain");
+    let rounding = Rounding::new(inner, Arc::clone(&sets));
+    let others: Vec<_> = rounding.values.iter().filter(|(id, _)| **id != "mid_gain").map(|(id, v)| (*id, *v)).collect();
+    assert!(!others.is_empty(), "the EQ has parameters the lane must leave alone");
+    let mut slot = super::strip::PluginSlot::new("eq_7band".into(), 1, Box::new(rounding));
+    let ins = Insert::new("eq_7band");
     let mut session = Session::default();
     let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 0, param: "gain".into() });
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 0, param: "mid_gain".into() });
     // 0.4 rounds to 0, so the value the plugin settles on is not the lane target.
     lane.set_point(0, 0.4);
     {
@@ -236,23 +243,26 @@ fn a_rounding_plugin_is_written_once_while_the_lane_holds_and_an_editor_edit_ret
         }
     }
     assert_eq!(sets.load(std::sync::atomic::Ordering::Relaxed), 1, "a constant lane writes once");
-    assert_eq!(slot.plugin.param("gain"), Some(0.0));
+    assert_eq!(slot.plugin.param("mid_gain"), Some(0.0));
     assert_eq!(slot.holds.first().map(|h| h.settled), Some(0.0));
     assert_eq!(slot.holds.first().map(|h| h.last), Some(0.4));
 
     // The editor moves the parameter. The lane target is unchanged, so only the live value
     // differs from what the plugin settled on.
-    assert!(slot.plugin.set_param("gain", 3.2));
+    assert!(slot.plugin.set_param("mid_gain", 3.2));
     assert_eq!(sets.load(std::sync::atomic::Ordering::Relaxed), 2);
-    assert_eq!(slot.plugin.param("gain"), Some(3.0));
+    assert_eq!(slot.plugin.param("mid_gain"), Some(3.0));
     let tr = session.track_mut(track).unwrap();
     super::strip::apply_params(&mut slot, &ins, tr, 0, 0);
     assert_eq!(sets.load(std::sync::atomic::Ordering::Relaxed), 3, "the lane takes the parameter back");
-    assert_eq!(slot.plugin.param("gain"), Some(0.0));
+    assert_eq!(slot.plugin.param("mid_gain"), Some(0.0));
     for _ in 0..16 {
         super::strip::apply_params(&mut slot, &ins, tr, 0, 0);
     }
     assert_eq!(sets.load(std::sync::atomic::Ordering::Relaxed), 3, "the retaken lane holds again");
+    for (id, original) in others {
+        assert_eq!(slot.plugin.param(id), Some(original), "{id} was not under automation");
+    }
 }
 
 #[test]
@@ -597,6 +607,30 @@ fn fades_and_clip_gain_apply() {
     assert!(out[0][0].abs() < 1e-3);
     assert!((out[0][500] - 0.5 * g).abs() < 0.02, "{}", out[0][500]);
     assert!((out[0][1500] - g).abs() < 1e-3);
+}
+
+#[test]
+fn fades_shorter_than_a_gain_step_keep_their_length() {
+    let (mut s, t) = session_with_dc(1.0, 48_000);
+    {
+        let c = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+        c.fade_in = soundcraft_model::Fade { len: 5, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+        c.fade_out = soundcraft_model::Fade { len: 5, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+    }
+    let out = render_range(&s, Range::new(0, 48_000), 512);
+    // The steady level is the clip's own full gain; the fades are checked against it.
+    let g = out[0][24_000];
+    assert!((g - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "{g}");
+    for (k, v) in out[0][..=5].iter().enumerate() {
+        let want = k as f32 / 5.0 * g;
+        assert!((v - want).abs() < 1e-4, "fade-in sample {k}: {v} vs {want}");
+    }
+    assert!((out[0][6] - g).abs() < 1e-4, "{}", out[0][6]);
+    assert!((out[0][47_994] - g).abs() < 1e-4, "{}", out[0][47_994]);
+    for k in 0..5 {
+        let want = (5 - k) as f32 / 5.0 * g;
+        assert!((out[0][47_995 + k] - want).abs() < 1e-4, "fade-out sample {k}: {} vs {want}", out[0][47_995 + k]);
+    }
 }
 
 #[test]
@@ -1366,6 +1400,28 @@ fn clip_effects_gain_and_trim_automation_apply() {
     s.track_mut(t).unwrap().lane_mut(&AutoParam::Plugin { slot: u8::MAX, param: "trim".into() }).set_point(0, -12.0);
     let out = render_range(&s, Range::new(0, 4800), 512);
     assert!(out[0][2000] < 0.2, "{}", out[0][2000]);
+}
+
+/// Changing a track's width leaves no channel without the clip effects.
+#[test]
+fn clip_effects_cover_every_channel_after_a_track_gets_wider() {
+    for (param, value) in [("eq.output_gain", 12.0), ("comp.makeup", 12.0)] {
+        let (mut s, t) = session_with_dc(0.1, 9600);
+        s.edit.click = false;
+        let cid = s.track(t).unwrap().clips()[0].id.0;
+        s.edit.values.insert(format!("clip_fx.{cid}.{param}"), value);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.render(&s, 0, 512, &mut out);
+        let track = s.track_mut(t).unwrap();
+        track.format = ChannelFormat::Stereo;
+        track.mixer.pan = Mixer::new(ChannelFormat::Stereo).pan;
+        eng.render(&s, 512, 512, &mut out);
+        let mut fresh = MixEngine::new(48_000.0, 512);
+        let mut expect = vec![vec![0.0f32; 512]; 2];
+        fresh.render(&s, 512, 512, &mut expect);
+        assert_eq!(out, expect, "{param}: the wider track plays as it does in an engine that never saw it mono");
+    }
 }
 
 #[test]
@@ -2159,6 +2215,67 @@ fn click_sounds_on_every_beat_only_in_playback() {
 }
 
 #[test]
+fn dotted_quarter_click_in_six_eight_fires_twice_per_bar_and_preserves_default() {
+    let mut s = Session::default();
+    s.tempo.set_meter(0, 6, 8).unwrap();
+    s.edit.click = true;
+    s.edit.values.insert("click.note_value".into(), 4.0);
+    s.edit.set_flag("click.dotted", true);
+    let out = render_playback(&s, 48_000 * 3, 512, false);
+    for at in [0, 36_000, 72_000, 108_000] {
+        assert!(out[0][at..at + 200].iter().any(|v| v.abs() > 0.1), "expected dotted-quarter click at {at}");
+    }
+    for at in [18_000, 54_000, 90_000] {
+        assert!(out[0][at..at + 200].iter().all(|v| *v == 0.0), "unexpected click at {at}");
+    }
+    let mut legacy = Session::default();
+    legacy.tempo.set_meter(0, 6, 8).unwrap();
+    legacy.edit.click = true;
+    let default = render_playback(&legacy, 48_000, 512, false);
+    for at in [0, 12_000, 24_000, 36_000] {
+        assert!(default[0][at..at + 200].iter().any(|v| v.abs() > 0.1), "legacy denominator click missing at {at}");
+    }
+}
+
+#[test]
+fn eighth_note_click_accents_only_the_bar_downbeat_and_is_block_continuous() {
+    let mut s = Session::default();
+    s.tempo.set_meter(0, 4, 4).unwrap();
+    s.edit.click = true;
+    s.edit.values.insert("click.note_value".into(), 8.0);
+    let whole = render_playback(&s, 48_000, 512, false);
+    let split = render_playback(&s, 48_000, 97, false);
+    assert_eq!(whole, split, "changing callback block size preserves click timing and envelopes");
+    let peak = |start: usize| whole[0][start..start + 200].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    let downbeat = peak(0);
+    let second_subdivision = peak(12_000);
+    let next_beat = peak(24_000);
+    assert!(downbeat > second_subdivision * 1.1, "bar downbeat is accented: {downbeat} vs {second_subdivision}");
+    assert!((second_subdivision - next_beat).abs() < 1e-6, "later subdivisions, including the rest of beat 1, are normal clicks");
+}
+
+#[test]
+fn click_timing_ignores_saturating_bar_numbers_across_meter_changes() {
+    let mut session = Session::default();
+    session.tempo.set_meter(4 * soundcraft_time::TICKS_PER_QUARTER, 6, 8).unwrap();
+    session.edit.click = true;
+    for (denominator, next_click) in [(None, 108_000), (Some(4.0), 132_000)] {
+        if let Some(denominator) = denominator {
+            session.edit.values.insert("click.note_value".into(), denominator);
+            session.edit.set_flag("click.dotted", true);
+        }
+        let ordinary = render_playback(&session, 144_000, 512, false);
+        for at in [0, 96_000, next_click] {
+            assert!(ordinary[0][at..at + 200].iter().any(|sample| sample.abs() > 0.1), "expected click at {at}");
+        }
+        let mut renumbered = session.clone();
+        renumbered.tempo.set_first_bar(i64::MAX);
+        let actual = render_playback(&renumbered, 144_000, 97, false);
+        assert_eq!(actual, ordinary, "display labels must not change the click grid or its accents");
+    }
+}
+
+#[test]
 fn click_only_during_record_follows_recording() {
     let mut s = Session::default();
     s.edit.click = true;
@@ -2908,6 +3025,387 @@ fn live_midi_plays_record_enabled_instruments_while_stopped() {
     assert!(live_peak(&mut eng, &s, &[], 400) < 1e-4);
 }
 
+/// Renders `blocks` stopped blocks with the auditions in the first one and returns the last
+/// block's peak.
+fn audition_peak(eng: &mut MixEngine, s: &Session, auditions: &[Audition], blocks: usize) -> f32 {
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.monitor_only = true;
+    eng.audition.clear();
+    eng.audition.extend_from_slice(auditions);
+    for _ in 0..blocks {
+        eng.render(s, 0, 512, &mut out);
+        eng.audition.clear();
+        eng.audition_lost = false;
+    }
+    peak(&out[0])
+}
+
+#[test]
+fn an_audition_sounds_on_a_track_that_is_neither_armed_nor_monitored() {
+    let s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    assert!(!midi_thru(&s.tracks[0]), "the track does not take live input");
+    let on = |note| Audition { track: t, event: AuditionEvent::On { note, velocity: 100 } };
+    let off = |note| Audition { track: t, event: AuditionEvent::Off { note } };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    assert!(audition_peak(&mut eng, &s, &[on(60)], 8) > 0.01, "the auditioned note sounds while stopped");
+    assert!(audition_peak(&mut eng, &s, &[], 40) > 0.01, "and is held until its release");
+    assert!(eng.auditioning());
+    assert!(audition_peak(&mut eng, &s, &[off(60)], 400) < 1e-4, "its release ends it");
+    // The tail is over: the stopped engine has nothing to render for it any more.
+    assert!(!eng.auditioning());
+    // An audition for another track leaves this one silent.
+    let other = Audition { track: soundcraft_model::TrackId(t.0 + 1000), event: AuditionEvent::On { note: 60, velocity: 100 } };
+    assert_eq!(audition_peak(&mut eng, &s, &[other], 8), 0.0);
+}
+
+#[test]
+fn a_long_release_rings_out_past_the_audition_tail_then_the_instrument_is_reset() {
+    // Unarmed, and record-enabled with no device playing it: the same watch for both.
+    for armed in [false, true] {
+        let mut s = synth_session(-6.0);
+        let t = s.tracks[0].id;
+        s.track_mut(t).unwrap().mixer.record_arm = armed;
+        // A ten-second release: still well heard when the three-second tail is over.
+        s.track_mut(t).unwrap().instrument.as_mut().unwrap().params.insert("amp_release".into(), 10_000.0);
+        assert_eq!(midi_thru(&s.tracks[0]), armed);
+        let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
+        let off = Audition { track: t, event: AuditionEvent::Off { note: 60 } };
+        let mut eng = MixEngine::new(48_000.0, 512);
+        audition_peak(&mut eng, &s, &[on], 40);
+        let blocks = |secs: f64| (secs * 48_000.0 / 512.0) as usize;
+        let past_tail = audition_peak(&mut eng, &s, &[off], blocks(AUDITION_TAIL_SECS + 1.0));
+        assert!(past_tail > 1e-3, "armed {armed}: the release is still rendered after the tail: {past_tail}");
+        assert!(eng.auditioning(), "armed {armed}: and the host keeps rendering for it");
+        // It goes on until it has been silent a while, then the stopped engine rests.
+        let mut rendered = 0;
+        while eng.auditioning() {
+            audition_peak(&mut eng, &s, &[], 1);
+            rendered += 1;
+            assert!(rendered < blocks(AUDITION_RING_CAP_SECS + 1.0), "armed {armed}: the release ends");
+        }
+        assert!(rendered > blocks(AUDITION_QUIET_SECS), "armed {armed}: it rang on past the tail");
+        // Nothing is left in the instrument: rendering again (an armed track does) is silent.
+        let after = audition_peak(&mut eng, &s, &[], 4);
+        assert!(after <= AUDITION_SILENT, "armed {armed}: no voice is left to sound again ({after})");
+    }
+}
+
+/// A reverb fed by an auditioned note is heard long after the instrument is silent, on the track
+/// itself or on the aux it sends to. It must not be frozen there and go on with the next audition.
+#[test]
+fn a_reverb_after_the_instrument_rings_out_and_is_not_resumed_by_the_next_audition() {
+    for on_aux in [false, true] {
+        let mut s = synth_session(-6.0);
+        let t = s.tracks[0].id;
+        let mut plate = Insert::new("plate_reverb");
+        plate.params.insert("decay".into(), 10.0);
+        plate.params.insert("mix".into(), 100.0);
+        if on_aux {
+            let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+            let aux = s.track_mut(aux).unwrap();
+            aux.mixer.input = Route::Bus(bus);
+            aux.mixer.inserts[0] = Some(plate);
+            let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+            send.level_db = 0.0;
+            s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+        } else {
+            s.track_mut(t).unwrap().mixer.inserts[0] = Some(plate);
+        }
+        let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
+        let off = Audition { track: t, event: AuditionEvent::Off { note: 60 } };
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let blocks = |secs: f64| (secs * 48_000.0 / 512.0) as usize;
+        audition_peak(&mut eng, &s, &[on], 40);
+        let past_tail = audition_peak(&mut eng, &s, &[off], blocks(AUDITION_TAIL_SECS + AUDITION_QUIET_SECS * 4.0));
+        assert!(past_tail > AUDITION_SILENT * 10.0, "aux {on_aux}: the reverb is still heard: {past_tail}");
+        assert!(eng.auditioning(), "aux {on_aux}: so the host keeps rendering it");
+        let mut rendered = 0;
+        while eng.auditioning() {
+            audition_peak(&mut eng, &s, &[], 1);
+            rendered += 1;
+            assert!(rendered < blocks(AUDITION_RING_CAP_SECS + 1.0), "aux {on_aux}: the reverb ends");
+        }
+        // What the next audition's first block would resume: an event that strikes nothing.
+        let next = audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::AllOff }], 1);
+        assert!(next <= AUDITION_SILENT * 2.0, "aux {on_aux}: the old reverb plays on with the next audition ({next})");
+    }
+}
+
+/// An instrument whose released note rings for four seconds, whatever its controllers; it logs
+/// the MIDI it is sent, and a reset as `[0xFF, 0, 0]`.
+struct Ringer {
+    inner: Box<dyn Plugin>,
+    held: bool,
+    ring: usize,
+    log: Arc<std::sync::Mutex<Vec<[u8; 3]>>>,
+}
+
+impl Plugin for Ringer {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        (self.held, self.ring) = (false, 0);
+        self.log.lock().unwrap().push([0xFF, 0, 0]);
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let level = if self.held || self.ring > 0 { 0.5 } else { 0.0 };
+        io.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = level));
+        if !self.held {
+            self.ring = self.ring.saturating_sub(frames);
+        }
+    }
+    fn note_on(&mut self, _: usize, _: u8, _: u8) {
+        self.held = true;
+    }
+    fn note_off(&mut self, _: usize, _: u8) {
+        (self.held, self.ring) = (false, 4 * 48_000);
+    }
+    fn all_notes_off(&mut self) {
+        self.held = false;
+    }
+    fn midi(&mut self, _: usize, msg: [u8; 3]) {
+        self.log.lock().unwrap().push(msg);
+    }
+}
+
+/// A session with one instrument track playing a [`Ringer`], and an engine that has it.
+fn ringer_session(armed: bool) -> (Session, TrackId, MixEngine, Arc<std::sync::Mutex<Vec<[u8; 3]>>>) {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.ringer"));
+    s.track_mut(t).unwrap().mixer.record_arm = armed;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ringer = Ringer { inner: soundcraft_dsp::create("gain").unwrap(), held: false, ring: 0, log: Arc::clone(&log) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.ringer".into(), ch: 2, plugin: Box::new(ringer) }]);
+    (s, t, eng, log)
+}
+
+#[test]
+fn a_held_bend_is_sent_again_after_the_ringing_reset() {
+    let (s, t, mut eng, log) = ringer_session(true);
+    let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
+    let off = Audition { track: t, event: AuditionEvent::Off { note: 60 } };
+    // A device bends up and holds it; the editor sounds a note and lets go.
+    let bend = [0xE0, 0, 0x60];
+    live_peak(&mut eng, &s, &[(bend[0], bend[1], bend[2])], 1);
+    audition_peak(&mut eng, &s, &[on], 4);
+    audition_peak(&mut eng, &s, &[off], 1);
+    let mut blocks = 0;
+    while eng.auditioning() {
+        audition_peak(&mut eng, &s, &[], 1);
+        blocks += 1;
+        assert!(blocks < 48_000 * 40 / 512, "the ring ends");
+    }
+    // The blocks after it are monitored too (the track is record-enabled): nothing in them
+    // undoes the bend.
+    audition_peak(&mut eng, &s, &[], 4);
+    let log = log.lock().unwrap();
+    let reset = log.iter().rposition(|m| *m == [0xFF, 0, 0]).expect("the ring ended with a reset");
+    let after = &log[reset..];
+    let bent = after.iter().rposition(|m| *m == bend).expect("the bend still held is sent again after the reset");
+    assert!(
+        !after[bent..].iter().any(|m| *m == [0xB0, 121, 0] || m[0] & 0xF0 == 0xE0 && *m != bend),
+        "and nothing after it resets the controllers or moves the bend: {after:?}"
+    );
+}
+
+#[test]
+fn a_held_bend_comes_back_with_a_track_made_inactive_while_its_audition_rang() {
+    let (mut s, t, mut eng, log) = ringer_session(true);
+    let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
+    let off = Audition { track: t, event: AuditionEvent::Off { note: 60 } };
+    let bend = [0xE0, 0, 0x60];
+    live_peak(&mut eng, &s, &[(bend[0], bend[1], bend[2])], 1);
+    audition_peak(&mut eng, &s, &[on], 4);
+    audition_peak(&mut eng, &s, &[off], 1);
+    log.lock().unwrap().clear();
+    s.track_mut(t).unwrap().inactive = true;
+    audition_peak(&mut eng, &s, &[], 2);
+    assert!(log.lock().unwrap().contains(&[0xFF, 0, 0]), "the release still ringing goes with a reset");
+    // Active again, with the device's bend held as before and nothing new from it.
+    s.track_mut(t).unwrap().inactive = false;
+    audition_peak(&mut eng, &s, &[], 2);
+    let log = log.lock().unwrap();
+    let last = log.iter().rfind(|m| m[0] & 0xF0 == 0xE0 || **m == [0xFF, 0, 0] || **m == [0xB0, 121, 0]);
+    assert_eq!(last, Some(&bend), "the bend is what the instrument was told last: {log:?}");
+}
+
+#[test]
+fn a_release_playback_runs_to_its_end_on_rings_out_then_resets() {
+    let (s, t, mut eng, log) = ringer_session(false);
+    let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
+    let off = Audition { track: t, event: AuditionEvent::Off { note: 60 } };
+    let (mut out, mut pos) = (vec![vec![0.0f32; 512]; 2], 0i64);
+    let mut play = |eng: &mut MixEngine, auditions: &[Audition], blocks: usize| {
+        eng.monitor_only = false;
+        eng.audition.clear();
+        eng.audition.extend_from_slice(auditions);
+        for _ in 0..blocks {
+            eng.render(&s, pos, 512, &mut out);
+            eng.audition.clear();
+            pos += 512;
+        }
+    };
+    // Released while playing, and the playback reaches its end a second later: no Stop, no reset.
+    play(&mut eng, &[on], 4);
+    play(&mut eng, &[off], 48_000 / 512);
+    assert!(eng.auditioning(), "the release is still watched when playback ends");
+    let mut blocks = 0;
+    while eng.auditioning() {
+        audition_peak(&mut eng, &s, &[], 1);
+        blocks += 1;
+        assert!(blocks < 48_000 * 40 / 512, "the ring ends");
+    }
+    assert!(log.lock().unwrap().contains(&[0xFF, 0, 0]), "stopped, it rang out and the instrument was reset");
+    // Nothing is left to sound with the next audition: a new note's release is the only ring.
+    let first = audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::AllOff }], 1);
+    assert!(first <= AUDITION_SILENT, "no frozen voice resumes ({first})");
+}
+
+#[test]
+fn an_auditioned_note_outlasts_a_device_release_and_ends_with_all_off_or_a_loss() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    audition_peak(&mut eng, &s, &[on], 4);
+    // A keyboard plays the same pitch and lets go: the audition still holds it.
+    live_peak(&mut eng, &s, &[(0x90, 60, 100)], 4);
+    assert!(live_peak(&mut eng, &s, &[(0x80, 60, 0)], 40) > 0.01, "the device's release cut the audition");
+    // The track stops taking live input: what the device held goes, the audition stays.
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    assert!(audition_peak(&mut eng, &s, &[], 40) > 0.01, "leaving record cut the audition");
+    assert!(audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::AllOff }], 400) < 1e-4, "all off releases it");
+    // Dropped auditions release what is held, as their release may be among them.
+    audition_peak(&mut eng, &s, &[on], 4);
+    eng.audition_lost = true;
+    assert!(audition_peak(&mut eng, &s, &[], 400) < 1e-4, "a loss leaves the audition held");
+}
+
+#[test]
+fn hostile_auditions_stay_in_range_and_a_stop_ends_what_they_hold() {
+    let s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    // Out-of-range bytes are masked; a release of a note never auditioned does nothing.
+    let hostile = [
+        Audition { track: t, event: AuditionEvent::On { note: 0xFF, velocity: 0 } },
+        Audition { track: t, event: AuditionEvent::Off { note: 200 } },
+        Audition { track: t, event: AuditionEvent::Off { note: 61 } },
+    ];
+    audition_peak(&mut eng, &s, &hostile, 4);
+    // A stop silences the instrument and forgets the audition; its late release is harmless.
+    eng.reset();
+    let late = [Audition { track: t, event: AuditionEvent::Off { note: 0x7F } }];
+    assert!(audition_peak(&mut eng, &s, &late, 400) < 1e-4);
+    assert!(!eng.auditioning());
+}
+
+#[test]
+fn an_audition_that_starts_as_a_clip_note_ends_outlasts_the_clips_note_off() {
+    // The clip plays C4 (60) from 0 to 24 000 samples: its note-off falls in block 46.
+    let s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.monitor_only = false;
+    let mut play = |eng: &mut MixEngine, blocks: std::ops::Range<i64>, at: i64, event: AuditionEvent| {
+        for b in blocks {
+            eng.audition.clear();
+            if b == at {
+                eng.audition.push(Audition { track: t, event });
+            }
+            eng.render(&s, b * 512, 512, &mut out);
+        }
+        eng.audition.clear();
+        peak(&out[0])
+    };
+    let on = AuditionEvent::On { note: 60, velocity: 100 };
+    assert!(play(&mut eng, 0..200, 46, on) > 0.01, "the clip's note-off later in the block ended the audition");
+    assert!(play(&mut eng, 200..600, 200, AuditionEvent::Off { note: 60 }) < 1e-4, "its own release ends it");
+}
+
+#[test]
+fn an_audition_released_in_the_block_of_the_clips_note_off_lets_the_clip_end_its_note() {
+    // The clip plays C4 (60) from 0 to 24 000 samples: its note-off falls 448 frames into block 46.
+    let s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.monitor_only = false;
+    for b in 0..47i64 {
+        eng.audition.clear();
+        match b {
+            10 => eng.audition.push(Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } }),
+            46 => eng.audition.push(Audition { track: t, event: AuditionEvent::Off { note: 60 } }),
+            _ => {}
+        }
+        eng.render(&s, b * 512, 512, &mut out);
+    }
+    eng.audition.clear();
+    assert!(peak(&out[0][..400]) > 0.01, "the audition's release cut the clip's note before its note-off");
+    for b in 47..600i64 {
+        eng.render(&s, b * 512, 512, &mut out);
+    }
+    assert!(peak(&out[0]) < 1e-4, "the clip's note-off in the release's block did not end the note");
+    // Playback renders every block, so the audition's watch waits; stopped (here, as at the
+    // playback's end, without a reset) it ends once the instrument has been silent a while.
+    eng.monitor_only = true;
+    for _ in 0..=(AUDITION_QUIET_SECS * 48_000.0 / 512.0) as usize + 1 {
+        eng.render(&s, 600 * 512, 512, &mut out);
+    }
+    assert!(!eng.auditioning());
+}
+
+#[test]
+fn an_audition_started_in_the_block_of_a_device_release_outlasts_it() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    // A keyboard holds C4; in one block the editor auditions C4 and the keyboard lets go of it.
+    live_peak(&mut eng, &s, &[(0x90, 60, 100)], 4);
+    eng.audition.clear();
+    eng.audition.push(Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } });
+    eng.midi.clear();
+    eng.midi.push(LiveMidi { offset: 100, port: 0, status: 0x80, data1: 60, data2: 0 });
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    eng.audition.clear();
+    eng.midi.clear();
+    assert!(audition_peak(&mut eng, &s, &[], 40) > 0.01, "the device's release in the same block cut the audition");
+    assert!(audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::Off { note: 60 } }], 400) < 1e-4, "its own release ends it");
+}
+
+#[test]
+fn a_release_reaches_an_audition_on_a_track_made_inactive() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } }], 4);
+    s.track_mut(t).unwrap().inactive = true;
+    audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::Off { note: 60 } }], 2);
+    assert!(!eng.auditioning(), "the engine goes on rendering for a release the track never took");
+    // Active again, the instrument holds no note.
+    s.track_mut(t).unwrap().inactive = false;
+    assert!(audition_peak(&mut eng, &s, &[], 400) < 1e-4, "the note came back with the track");
+}
+
 #[test]
 fn live_midi_honours_the_track_input_device_and_channel() {
     let mut s = synth_session(-6.0);
@@ -3410,6 +3908,7 @@ const fn unsorted_param(id: &'static str) -> soundcraft_dsp::ParamInfo {
         unit: soundcraft_dsp::Unit::None,
         taper: soundcraft_dsp::Taper::Linear,
         choices: &[],
+        automatable: true,
     }
 }
 

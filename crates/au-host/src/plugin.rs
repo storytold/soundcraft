@@ -1,7 +1,8 @@
 //! `AuPlugin`: a loaded Audio Unit behind the safe `soundcraft_dsp::Plugin` trait.
 
-use crate::ffi::Instance;
-use soundcraft_dsp::{Plugin, PluginInfo, Transport};
+use crate::ffi::{Instance, StateLink};
+use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport};
+use std::sync::Arc;
 
 /// Most MIDI events queued between two blocks (extra events are dropped).
 const EVENT_CAP: usize = 1024;
@@ -70,6 +71,31 @@ impl AuPlugin {
             latency: 0,
             tail: 0,
         }
+    }
+
+    /// The editor's size in points without showing it (makes the view in a hidden window and
+    /// tears it down, or reads the open one). Main thread only.
+    pub fn editor_size(&self) -> Result<(u32, u32), String> {
+        let link = self.inst.state_link();
+        if !link.has_view() {
+            return Err("this plug-in has no editor".into());
+        }
+        link.probe()
+    }
+
+    /// The unit's link once its view can be shown: the unit has a view, and the edits made in it
+    /// are heard. Every way of opening the view goes through here, because without a listener
+    /// those edits would never reach the session; the plugin window then keeps its generic
+    /// sliders, which do.
+    fn heard_link(&self) -> Result<Arc<StateLink>, String> {
+        let link = self.inst.state_link();
+        if !link.has_view() {
+            return Err("this plug-in has no editor".into());
+        }
+        if !link.listen(&self.ids) {
+            return Err("no parameter listener".into());
+        }
+        Ok(link)
     }
 
     /// Re-reads every parameter value from the unit (after a state load).
@@ -155,6 +181,17 @@ impl Plugin for AuPlugin {
     fn param(&self, id: &str) -> Option<f32> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
         self.known.get(i).copied().unwrap_or(false).then(|| self.values.get(i).copied()).flatten()
+    }
+
+    fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        self.inst.value_text(*self.ids.get(i)?, self.info.params.get(i)?.clamp(value))
+    }
+
+    fn value_from_text(&mut self, id: &str, text: &str) -> Option<f32> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let value = self.inst.value_from_text(*self.ids.get(i)?, text)?;
+        Some(self.info.params.get(i)?.clamp(value))
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
@@ -289,9 +326,105 @@ impl Plugin for AuPlugin {
         ok
     }
 
+    fn open_editor(&mut self) -> Result<(), String> {
+        self.heard_link()?.open(self.info.name)
+    }
+
+    fn close_editor(&mut self) {
+        self.inst.state_link().close();
+    }
+
+    fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
+        // A unit with a view, heard through a listener, gets a handle that opens it. Any other
+        // unit gets a parameter-only handle: it reads and parses parameter text on the UI thread
+        // while this instance renders, but has no window (the plugin window keeps its generic
+        // sliders).
+        let windowed = match self.heard_link() {
+            Ok(_) => true,
+            Err(why) => {
+                if self.inst.state_link().has_view() {
+                    log::warn!("{}: {why}; the unit's own view is not offered", self.info.id);
+                }
+                false
+            }
+        };
+        Some(Box::new(AuEditor { link: self.inst.state_link(), info: self.info, ids: self.ids.clone(), windowed }))
+    }
+
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
         let link = self.inst.state_link();
         Some(Box::new(move || link.save_state()))
+    }
+}
+
+/// An Audio Unit's editor (its Cocoa view in a host window), driven from the main thread, and
+/// its parameter text and current values, usable on the UI thread while the instance renders.
+struct AuEditor {
+    link: Arc<StateLink>,
+    info: &'static PluginInfo,
+    /// Audio Unit id of each `info.params` entry (same order).
+    ids: Vec<u32>,
+    /// The unit has a view and its edits are heard; without it the handle only converts text.
+    windowed: bool,
+}
+
+impl PluginEditor for AuEditor {
+    fn open(&mut self) -> Result<(), String> {
+        if !self.windowed {
+            return Err("this plug-in has no editor".into());
+        }
+        self.link.open(self.info.name)
+    }
+
+    fn close(&mut self) {
+        self.link.close();
+    }
+
+    fn is_open(&self) -> bool {
+        self.link.is_open()
+    }
+
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        self.link.idle();
+        let mut out = Vec::new();
+        for (aid, v) in self.link.take_edits() {
+            let Some(i) = self.ids.iter().position(|&x| x == aid) else { continue };
+            if let Some(p) = self.info.params.get(i) {
+                out.push((p.id.to_string(), p.clamp(v)));
+            }
+        }
+        out
+    }
+
+    fn set_param(&mut self, id: &str, value: f32) {
+        if !self.windowed {
+            return;
+        }
+        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return };
+        if let (Some(p), Some(&aid)) = (self.info.params.get(i), self.ids.get(i)) {
+            self.link.set_param(aid, p.clamp(value));
+        }
+    }
+
+    fn has_window(&self) -> bool {
+        self.windowed
+    }
+
+    fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        self.link.value_text(*self.ids.get(i)?, self.info.params.get(i)?.clamp(value))
+    }
+
+    fn value_from_text(&mut self, id: &str, text: &str) -> Option<f32> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let value = self.link.value_from_text(*self.ids.get(i)?, text)?;
+        Some(self.info.params.get(i)?.clamp(value))
+    }
+
+    fn param(&self, id: &str) -> Option<f32> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let value = self.link.param_value(*self.ids.get(i)?)?;
+        Some(self.info.params.get(i)?.clamp(value))
     }
 }
 
@@ -311,7 +444,17 @@ mod tests {
         };
         // AULowpass has parameters 0 (cutoff) and 1 (resonance), and none with the other id.
         const fn param(id: &'static str) -> ParamInfo {
-            ParamInfo { id, name: "P", min: 0.0, max: 20_000.0, default: 500.0, unit: Unit::Hz, taper: Taper::Linear, choices: &[] }
+            ParamInfo {
+                id,
+                name: "P",
+                min: 0.0,
+                max: 20_000.0,
+                default: 500.0,
+                unit: Unit::Hz,
+                taper: Taper::Linear,
+                choices: &[],
+                automatable: true,
+            }
         }
         static PARAMS: [ParamInfo; 2] = [param("0"), param("4242")];
         static INFO: PluginInfo = PluginInfo {

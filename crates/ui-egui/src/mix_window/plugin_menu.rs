@@ -306,7 +306,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             app.show_plugin_window((id, slot), false);
             ui.close();
         }
-        if let Some(p) = &app.player
+        if let Some(p) = app.player()
             && p.has_editor(id, slot)
         {
             if p.editor_open(id, slot) {
@@ -360,7 +360,7 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
     match tracks {
         None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
             Ok(_) => app.defer_open((id, slot), true, false),
-            Err(e) => app.ui.status = e,
+            Err(e) => app.ui.status = crate::localization::error_text(&e),
         },
         Some(tracks) => match app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
             Ok(r) => {
@@ -368,7 +368,7 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
                 app.ui.announcement = app.ui.status.clone();
                 app.ui.announcements += 1;
             }
-            Err(e) => app.ui.status = e,
+            Err(e) => app.ui.status = crate::localization::error_text(&e),
         },
     }
     ui.close();
@@ -442,7 +442,7 @@ fn insert_summary(r: &serde_json::Value) -> String {
 /// Runs a menu's pick, shows its error in the status line and closes the menu.
 fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
     if let Err(e) = app.run(cmd, params) {
-        app.ui.status = e;
+        app.ui.status = crate::localization::error_text(&e);
     }
     ui.close();
 }
@@ -490,13 +490,33 @@ fn plugin_search(ui: &mut Ui, search: &mut MenuSearch, instruments: bool, marks:
     let vst3 = marks.hosts.vst3.is_none() && marks.on("VST3");
     if clap || vst3 {
         ui.separator();
+        // The note is on screen before the click. The click still closes this menu; reopening it
+        // shows the progress or the list. The scan itself runs in the background, or, without
+        // helper processes, on this thread after the note has been shown.
+        if (clap && soundcraft_clap_host::scans_in_process()) || (vst3 && soundcraft_vst3_host::scans_in_process()) {
+            ui.label(in_process_scan_note());
+        }
         ui.horizontal(|ui| {
-            if clap && ui.small_button(crate::localization::text("Scan CLAP")).clicked() {
-                soundcraft_clap_host::scan();
-            }
-            if vst3 && ui.small_button(crate::localization::text("Scan VST3")).clicked() {
-                soundcraft_vst3_host::scan();
-            }
+            scan_button(
+                ui,
+                clap,
+                crate::localization::text("Scan CLAP"),
+                soundcraft_clap_host::scan_running(),
+                soundcraft_clap_host::scan_progress(),
+                || {
+                    soundcraft_clap_host::scan_in_background();
+                },
+            );
+            scan_button(
+                ui,
+                vst3,
+                crate::localization::text("Scan VST3"),
+                soundcraft_vst3_host::scan_running(),
+                soundcraft_vst3_host::scan_progress(),
+                || {
+                    soundcraft_vst3_host::scan_in_background();
+                },
+            );
         });
     }
     search.remember(ui, &ids);
@@ -624,11 +644,21 @@ pub(super) fn menu_row(ui: &mut Ui, selected: bool, text: &str) -> bool {
 /// the result from its host on the next frame.
 fn hosted_menus(ui: &mut Ui, instruments: bool, marks: &MenuMarks) -> Option<String> {
     let mut picked = None;
-    let mut submenu = |ui: &mut Ui, title: &str, list: Option<&Vec<Hosted>>, scan: fn() -> (usize, usize), none: &str| {
-        ui.menu_button(title, |ui| {
+    // Close when the click is outside, not when it is the Scan row: the default closes on any
+    // click inside, so the list that follows never gets a frame. A plugin pick still closes the
+    // menu that opened this one (`ui.close` after `hosted_menus` returns). Vendor submenus
+    // inherit the same close behavior.
+    let stay = egui::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    // `blocks`: a scan of this format would run in this process. `offer` names the row that starts it.
+    let mut submenu = |ui: &mut Ui, title: &str, list: Option<&Vec<Hosted>>, blocks: bool, offer: &str, scan: fn() -> (usize, usize), none: &str| {
+        egui::menu::SubMenuButton::new(title).config(stay.clone()).ui(ui, |ui| {
             // Not scanned yet: the scan starts in the background (in helper processes) and the submenu says how far
-            // it got; the menu takes the list from its host once it is done.
+            // it got; the menu takes the list from its host once it is done. Without helper processes the scan
+            // would freeze the window, so it waits for a click on the row that offers it.
             let Some(list) = list else {
+                if !scan_now(ui, blocks, offer) {
+                    return;
+                }
                 let (done, total) = scan();
                 scanning_label(ui, done, total);
                 return;
@@ -645,6 +675,8 @@ fn hosted_menus(ui: &mut Ui, instruments: bool, marks: &MenuMarks) -> Option<Str
             ui,
             crate::localization::text("CLAP"),
             marks.hosts.clap.as_ref(),
+            soundcraft_clap_host::scans_in_process() && !soundcraft_clap_host::is_scanned(),
+            "Scan CLAP",
             || match soundcraft_clap_host::scan_in_background() {
                 soundcraft_clap_host::ScanState::Ready(_) => (0, 0),
                 soundcraft_clap_host::ScanState::Scanning { done, total } => (done, total),
@@ -657,6 +689,8 @@ fn hosted_menus(ui: &mut Ui, instruments: bool, marks: &MenuMarks) -> Option<Str
             ui,
             crate::localization::text("VST3"),
             marks.hosts.vst3.as_ref(),
+            soundcraft_vst3_host::scans_in_process() && !soundcraft_vst3_host::is_scanned(),
+            "Scan VST3",
             || match soundcraft_vst3_host::scan_in_background() {
                 soundcraft_vst3_host::ScanState::Ready(_) => (0, 0),
                 soundcraft_vst3_host::ScanState::Scanning { done, total } => (done, total),
@@ -665,16 +699,58 @@ fn hosted_menus(ui: &mut Ui, instruments: bool, marks: &MenuMarks) -> Option<Str
         );
     }
     if cfg!(target_os = "macos") && marks.on("AU") {
-        submenu(ui, crate::localization::text("Audio Units"), Some(&marks.hosts.au), || (0, 0), "No Audio Units found");
+        submenu(ui, crate::localization::text("Audio Units"), Some(&marks.hosts.au), false, "", || (0, 0), "No Audio Units found");
     }
     picked
 }
 
 /// A submenu's placeholder while that format's scan runs in the background; repaints until it ends.
 fn scanning_label(ui: &mut Ui, done: usize, total: usize) {
+    ui.label(scanning_text(done, total));
+    ui.ctx().request_repaint_after(SCAN_REFRESH);
+}
+
+/// Said where a scan would load plugins in this process (no helper processes), before it starts.
+/// The words are a literal passed to `localization::text`, so the string scanner sees them.
+pub(crate) fn in_process_scan_note() -> &'static str {
+    crate::localization::text("Without helper processes, a scan freezes the window until every plugin has loaded")
+}
+
+/// Whether a format's submenu goes on to scan and list. A scan in this process freezes the window
+/// until it ends, so the submenu does not start one by being opened: it says so and offers the
+/// scan, and goes on only when that is clicked (the scan then runs, and the list follows).
+fn scan_now(ui: &mut Ui, blocks: bool, scan: &str) -> bool {
+    if !blocks {
+        return true;
+    }
+    ui.label(in_process_scan_note());
+    menu_row(ui, false, crate::localization::text(scan))
+}
+
+/// The search list's control for one format that has not been scanned: its progress while a scan
+/// runs, otherwise the button that starts one in the background rather than the blocking scan.
+fn scan_button(ui: &mut Ui, missing: bool, label: &str, running: bool, progress: Option<(usize, usize)>, start: impl FnOnce()) {
+    if !missing {
+        return;
+    }
+    if running {
+        let (done, total) = progress.unwrap_or((0, 0));
+        ui.label(scanning_text(done, total));
+        ui.ctx().request_repaint_after(SCAN_REFRESH);
+        return;
+    }
+    if ui.small_button(label).clicked() {
+        start();
+    }
+}
+
+/// How often a scan's progress is redrawn while it runs.
+pub(crate) const SCAN_REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A running scan's progress, as the plugin menus show it.
+pub(crate) fn scanning_text(done: usize, total: usize) -> String {
     let text = crate::localization::text("Scanning plugins…");
-    ui.label(if total == 0 { text.to_string() } else { format!("{text} {done} / {total}") });
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    if total == 0 { text.to_string() } else { format!("{text} {done} / {total}") }
 }
 
 /// One submenu per vendor (as Pro Tools lists plug-ins by manufacturer), each list scrolling
