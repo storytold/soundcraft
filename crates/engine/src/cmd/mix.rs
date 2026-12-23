@@ -1572,11 +1572,14 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
 pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let slots = match id {
         "mix.load_plugin_preset" => match track_plugin_slot(e, p, id) {
-            Ok((t, PluginSlot::Insert(slot))) => {
-                let plugin = plugin_ref(e.session(), t, PluginSlot::Insert(slot), id).map(|i| i.plugin.as_str()).unwrap_or_default();
-                std::iter::once(t).chain(linked_plugin_tracks(e.session(), t, slot, plugin).0).map(|t| (t, slot)).collect()
-            }
-            Ok((t, PluginSlot::Instrument)) => vec![(t, soundcraft_mix::INSTRUMENT_SLOT)],
+            Ok((t, slot)) => match (plugin_ref(e.session(), t, slot, id), slot) {
+                (Ok(ins), _) if !super::plugin_presets::can_load(&ins.plugin, p) => Vec::new(),
+                (Ok(ins), PluginSlot::Insert(slot)) => {
+                    std::iter::once(t).chain(linked_plugin_tracks(e.session(), t, slot, &ins.plugin).0).map(|t| (t, slot)).collect()
+                }
+                (Ok(_), PluginSlot::Instrument) => vec![(t, soundcraft_mix::INSTRUMENT_SLOT)],
+                (Err(_), _) => Vec::new(),
+            },
             Err(_) => Vec::new(),
         },
         "mix.insert_transfer" => insert_transfer_checked(e, p).map(|(src, dst, _)| vec![src, dst]).unwrap_or_default(),

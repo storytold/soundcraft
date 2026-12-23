@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plugin Presets",
             [],
             None,
-            "{track?, slot: 0..9 | a..j | \"instrument\", folder?: look here instead of the standard preset folders, filter?: part of the path, offset?: 0, limit?: 200 (1..1000)} → {plugin, total, offset, limit, next_offset (null on the last page), presets: [{name, path}], folders: [searched], skipped: [{path, reason}]: the first 100 folders and files not looked at, skipped_total, truncated: true when there was too much to look at all of it}. The preset files (.vstpreset for VST3, .aupreset for Audio Units) made for the plugin in the slot. Looks up to eight folders down and follows no links to folders. Under automation roots a folder outside the read roots is skipped. CLAP and built-in plugins have no preset files here.",
+            "{track?, slot: 0..9 | a..j | \"instrument\", folder?: look here instead of the standard preset folders, filter?: part of the path, offset?: 0, limit?: 200 (1..1000)} → {plugin, total, offset, limit, next_offset (null on the last page), presets: [{name, path}], folders: [searched], skipped: [{path, reason}]: the first 100 folders and files not looked at, skipped_total, truncated: true when there was too much to look at all of it}. The preset files (.vstpreset for VST3, .aupreset for Audio Units) made for the plugin in the slot. Looks up to eight folders down and follows no links to folders. Under automation roots a standard folder outside the read roots is skipped, and such a `folder` is an error. CLAP and built-in plugins have no preset files here.",
             has_selection,
             list
         ),
@@ -79,6 +79,11 @@ impl Format {
             Self::Au => soundcraft_au_host::preset_id(data).map(|id| id == plugin),
         }
     }
+}
+
+/// Whether [`LOAD`] with `p` can get as far as reading a file for `plugin`.
+pub(super) fn can_load(plugin: &str, p: &Value) -> bool {
+    Format::of(plugin).is_ok() && str_param(p, "path").is_some()
 }
 
 fn name(path: &Path) -> String {

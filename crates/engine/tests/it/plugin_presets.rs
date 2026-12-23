@@ -96,6 +96,8 @@ fn presets_outside_the_read_roots_are_neither_listed_nor_loaded() {
 fn a_plugin_without_preset_files_says_so() {
     let mut e = engine_with("gain", 200.0);
     assert!(run(&mut e, "mix.plugin_presets", json!({})).unwrap_err().contains("built in"));
+    let load = json!({"track": e.session().tracks[0].id.0, "slot": 0, "path": "a.vstpreset"});
+    assert!(e.plugin_slots_moved("mix.load_plugin_preset", &load).is_empty(), "a refused load names no slot");
 }
 
 #[cfg(target_os = "macos")]

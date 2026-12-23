@@ -33,13 +33,16 @@ pub fn preset_state(data: &[u8]) -> Option<Vec<u8>> {
     let list = data.get(offset(data, 40)?..)?.strip_prefix(b"List")?;
     let count = usize::try_from(u32::from_le_bytes(list.get(..4)?.try_into().ok()?)).ok()?;
     let entries = list.get(4..)?.get(..count.checked_mul(20)?)?.chunks_exact(20);
-    let chunk = |name: &[u8]| {
-        let entry = entries.clone().find(|entry| entry.starts_with(name))?;
+    let find = |name: &[u8]| entries.clone().find(|entry| entry.starts_with(name));
+    let chunk = |entry: &[u8]| {
         let (start, size) = (offset(entry, 4)?, offset(entry, 12)?);
-        Some(data.get(start..start.checked_add(size)?))
+        data.get(start..start.checked_add(size)?)
     };
-    let component = chunk(b"Comp")??;
-    let controller = chunk(b"Cont").unwrap_or(Some(&[]))?;
+    let component = chunk(find(b"Comp")?)?;
+    let controller = match find(b"Cont") {
+        Some(entry) => chunk(entry)?,
+        None => &[],
+    };
     let mut state = STATE_MAGIC.to_vec();
     for part in [component, controller] {
         state.extend_from_slice(&u32::try_from(part.len()).ok()?.to_le_bytes());
@@ -106,6 +109,10 @@ mod tests {
                 preset_state(&bad);
             }
         }
+        let mut bad = good.clone();
+        let cont = good.len() - 20;
+        bad[cont + 4..cont + 12].copy_from_slice(&(-1i64).to_le_bytes());
+        assert_eq!(preset_state(&bad), None, "a damaged controller entry isn't a missing one");
         assert_eq!(preset_is_for(b"RIFF", ID), None);
     }
 }
