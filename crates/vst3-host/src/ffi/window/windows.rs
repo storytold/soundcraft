@@ -348,10 +348,12 @@ pub fn deliver_waiting(code: *const c_void) {
                 && GetWindowLongPtrW(h, GWLP_HINSTANCE) == module as isize
                 && IsWindowVisible(h) == 0
         };
-        // A window that keeps sending itself messages must not hold the app up.
-        let mut left = 1000;
-        while own && left > 0 && started.elapsed() < DELIVER_FOR && dispatch(h, 0, 1) {
-            left -= 1;
+        // A window that keeps sending itself messages must not hold the app up, nor use up the time
+        // of the ones after it: each gets what a plugin leaves waiting for one, whatever the time.
+        const ALWAYS: usize = 16;
+        let mut done = 0;
+        while own && done < 1000 && (done < ALWAYS || started.elapsed() < DELIVER_FOR) && dispatch(h, 0, 1) {
+            done += 1;
         }
     }
 }
