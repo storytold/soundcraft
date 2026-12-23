@@ -627,14 +627,17 @@ fn a_command_that_leaves_the_notes_alone_leaves_the_selection_and_gestures_alone
     click_note(&mut h, 62, 300);
     let origin = panel(&h.ctx).center();
     h.state_mut().midi.band = Some(origin);
+    h.state_mut().midi.erasing = Some(midi_editor::EraseDrag { notes: Vec::new(), last: origin });
     h.state_mut().run("transport.locate", json!({"at": 1000})).unwrap();
     h.state_mut().run("track.new", json!({"name": "Bass", "kind": "midi"})).unwrap();
     assert_eq!(selected_notes(h.state(), clip), [(62, 300)]);
     assert_eq!(h.state().midi.band, Some(origin), "a rubber band in progress goes on");
+    assert!(h.state().midi.erasing.is_some(), "so does an Erase drag");
     // One that does change them ends the gesture: it began on the old notes.
     h.state_mut().run("midi.note_add", json!({"clip": clip.0, "pitch": 60, "start_ticks": 100, "length_ticks": 140})).unwrap();
     assert_eq!(selected_notes(h.state(), clip), [(62, 300)]);
     assert!(h.state().midi.band.is_none());
+    assert!(h.state().midi.erasing.is_none(), "an Erase drag marked notes by their old indices");
 }
 
 #[test]
