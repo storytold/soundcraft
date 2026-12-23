@@ -225,7 +225,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 let tracks = tracks_param(e, id, p)?;
                 let named = ["track", "tracks"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null()));
                 let placed = crate::clip_group_file::import(e, &path, &tracks, named, at)?;
-                e.session_mut().edit.selected_clips.clone_from(&placed);
+                // A group with nothing to place changes nothing: no dirty session, no undo step, the selection stays.
+                if !placed.is_empty() {
+                    e.session_mut().edit.selected_clips.clone_from(&placed);
+                }
                 Ok(json!({"clips": placed.iter().map(|c| c.0).collect::<Vec<_>>()}))
             }
         ),

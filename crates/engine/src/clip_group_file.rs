@@ -358,6 +358,30 @@ mod tests {
     }
 
     #[test]
+    fn a_group_with_nothing_to_place_changes_nothing() {
+        let mut e = crate::demo::demo_engine();
+        let s = e.session_mut();
+        let movie = s.add_track(soundcraft_model::TrackKind::Video, soundcraft_model::ChannelFormat::Stereo, Some("Movie"));
+        let clip = s.new_clip_id();
+        crate::edit::place_clip(s, movie, soundcraft_model::Clip::video(clip, "movie", soundcraft_model::SourceId(1), 0, 0, 100));
+        let (dir, path) = group_of(&mut e, "nothing", &["Movie"]);
+        // The file lists audio that no clip plays, as a file edited by hand may.
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
+        std::fs::write(dir.join("k.wav"), craft_audio::encode(&audio, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file["audio"] = json!({"1": "k.wav"});
+        std::fs::write(&path, file.to_string()).unwrap();
+        let (before, dirty, undo, selected) =
+            (e.session().clone(), e.is_dirty(), e.undo_label().map(str::to_string), e.session().edit.selected_clips.clone());
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+        assert!(r["clips"].as_array().unwrap().is_empty());
+        assert_eq!(*e.session(), before);
+        assert_eq!((e.is_dirty(), e.undo_label().map(str::to_string)), (dirty, undo));
+        assert_eq!(e.session().edit.selected_clips, selected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_lane_that_mixes_audio_and_midi_places_only_what_the_track_plays() {
         let mut e = crate::demo::demo_engine();
         let (dir, path) = group_of(&mut e, "mixed", &["Kick"]);
