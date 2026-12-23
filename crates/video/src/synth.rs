@@ -1,7 +1,7 @@
 //! Tiny synthetic movies, generated in code (for tests, demos and screenshots; nothing binary is
 //! committed). H.264 pictures are made of I_PCM macroblocks, so their decoded samples are known
-//! exactly; ProRes comes from the bundled encoder and Motion JPEG from craft-video's `mjpeg` encoder. All
-//! are muxed with the bundled MP4/MOV writer.
+//! exactly; ProRes comes from the bundled encoder and Motion JPEG from craft-video's `mjpeg` encoder.
+//! The bundled MP4/MOV and Matroska writers wrap the pictures.
 
 use crate::bitstream::{BitWriter, escape_rbsp};
 use crate::isobmff::{AvcConfig, Brand, FourCc, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
@@ -22,9 +22,9 @@ fn nal_body(ref_idc: u8, t: u8, rbsp: &[u8]) -> Vec<u8> {
     v
 }
 
-fn sps(mb_w: usize, mb_h: usize) -> Vec<u8> {
+pub(crate) fn sps(mb_w: usize, mb_h: usize, progressive: bool) -> Vec<u8> {
     let mut w = BitWriter::new();
-    w.write_bits(66, 8); // Baseline
+    w.write_bits(if progressive { 66 } else { 77 }, 8); // Baseline or Main
     w.write_bits(0, 8);
     w.write_bits(30, 8);
     w.write_ue(0); // sps id
@@ -33,8 +33,12 @@ fn sps(mb_w: usize, mb_h: usize) -> Vec<u8> {
     w.write_ue(1); // max_num_ref_frames
     w.write_bit(false);
     w.write_ue(mb_w.saturating_sub(1) as u32);
-    w.write_ue(mb_h.saturating_sub(1) as u32);
-    w.write_bit(true); // frame_mbs_only
+    let map_units = if progressive { mb_h } else { mb_h / 2 };
+    w.write_ue(map_units.saturating_sub(1) as u32);
+    w.write_bit(progressive); // frame_mbs_only
+    if !progressive {
+        w.write_bit(false); // mb_adaptive_frame_field_flag
+    }
     w.write_bit(true); // direct_8x8_inference
     w.write_bit(false); // cropping
     w.write_bit(false); // vui
@@ -64,12 +68,15 @@ fn pps() -> Vec<u8> {
 }
 
 /// One I picture (IDR or non-IDR reference) of I_PCM macroblocks, each a solid Y'CbCr colour.
-fn pcm_picture(idr: bool, frame_num: u32, mb_w: usize, mb_h: usize, color: &dyn Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {
+fn pcm_picture(idr: bool, frame_num: u32, mb_w: usize, mb_h: usize, progressive: bool, color: &dyn Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.write_ue(0); // first_mb_in_slice
     w.write_ue(7); // I (all slices)
     w.write_ue(0); // pps id
     w.write_bits(frame_num % 16, 4);
+    if !progressive {
+        w.write_bit(false); // field_pic_flag: a frame in a field-capable sequence
+    }
     if idr {
         w.write_ue(0); // idr_pic_id
         w.write_bit(false);
@@ -113,7 +120,7 @@ pub fn frame_color(i: usize) -> [u8; 3] {
 pub fn h264_mp4_with(n: usize, gop: usize, mb_w: usize, mb_h: usize, fps: u32, color: &dyn Fn(usize, usize, usize) -> [u8; 3]) -> Result<Vec<u8>> {
     let (mb_w, mb_h) = (mb_w.clamp(1, 120), mb_h.clamp(1, 68));
     let fps = fps.clamp(1, 240);
-    let avcc = AvcConfig::new(vec![sps(mb_w, mb_h)], vec![pps()], 4);
+    let avcc = AvcConfig::new(vec![sps(mb_w, mb_h, true)], vec![pps()], 4);
     let mut mw = Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).map_err(err)?;
     let entry = SampleEntry::avc(avcc, (mb_w * 16) as u16, (mb_h * 16) as u16);
     let t = mw.add_track(TrackConfig::new(entry, fps * 100)).map_err(err)?;
@@ -123,7 +130,7 @@ pub fn h264_mp4_with(n: usize, gop: usize, mb_w: usize, mb_h: usize, fps: u32, c
         if idr {
             frame_num = 0;
         }
-        let au = length_prefixed(&pcm_picture(idr, frame_num, mb_w, mb_h, &|x, y| color(i, x, y)));
+        let au = length_prefixed(&pcm_picture(idr, frame_num, mb_w, mb_h, true, &|x, y| color(i, x, y)));
         frame_num += 1;
         mw.write_sample(t, WriteSample { data: &au, duration: 100, composition_offset: 0, is_sync: idr }).map_err(err)?;
     }
@@ -133,6 +140,40 @@ pub fn h264_mp4_with(n: usize, gop: usize, mb_w: usize, mb_h: usize, fps: u32, c
 /// 64x48 H.264 MP4, `n` solid frames ([`frame_color`]) at 24 fps, an IDR every `gop` frames.
 pub fn h264_mp4(n: usize, gop: usize) -> Result<Vec<u8>> {
     h264_mp4_with(n, gop, MB_W, MB_H, 24, &|i, _, _| frame_color(i))
+}
+
+/// Three distinct Matroska H.264 pictures at 25 fps, optionally with 120 ms of mono 48 kHz PCM.
+pub fn h264_mkv(picture_start_ns: i64, audio_start_ns: Option<i64>) -> Result<Vec<u8>> {
+    h264_mkv_with_frame_coding(picture_start_ns, audio_start_ns, true)
+}
+
+pub(crate) fn h264_mkv_with_frame_coding(picture_start_ns: i64, audio_start_ns: Option<i64>, progressive: bool) -> Result<Vec<u8>> {
+    use craft_media::matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
+
+    const FRAME_NS: i64 = 40_000_000;
+    let mut video = TrackSpec::new(TrackKind::Video, "V_MPEG4/ISO/AVC");
+    let mb_h = if progressive { MB_H } else { MB_H.next_multiple_of(2) };
+    video.video_size = Some(((MB_W * 16) as u32, (mb_h * 16) as u32));
+    video.codec_private = AvcConfig::new(vec![sps(MB_W, mb_h, progressive)], vec![pps()], 4).to_bytes();
+    video.default_duration_ns = Some(FRAME_NS as u64);
+    let mut tracks = vec![video];
+    if audio_start_ns.is_some() {
+        let mut audio = TrackSpec::new(TrackKind::Audio, "A_PCM/INT/LIT");
+        audio.audio = Some((48_000.0, 1, Some(16)));
+        tracks.push(audio);
+    }
+
+    let mut writer = MkvWriter::new(Cursor::new(Vec::new()), tracks, MuxOptions::default()).map_err(err)?;
+    for index in 0..3 {
+        let picture = pcm_picture(true, 0, MB_W, mb_h, progressive, &|_, _| frame_color(index));
+        let picture_time = picture_start_ns + index as i64 * FRAME_NS;
+        writer.write_frame(0, picture_time, true, &length_prefixed(&picture), None).map_err(err)?;
+    }
+    if let Some(audio_start_ns) = audio_start_ns {
+        let pcm = 1000i16.to_le_bytes().repeat(5_760);
+        writer.write_frame(1, audio_start_ns, true, &pcm, Some(3 * FRAME_NS as u64)).map_err(err)?;
+    }
+    Ok(writer.finish().map_err(err)?.into_inner())
 }
 
 /// A colour-bar test movie for demos and screenshots: `secs` seconds at 24 fps, 320x192, bars with
