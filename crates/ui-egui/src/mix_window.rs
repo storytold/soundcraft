@@ -1236,13 +1236,14 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     if track.kind.has_playlist() {
         let input_label = crate::localized_format!("Input monitoring for {}", track.name);
         let input = text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, &input_label);
-        if input.on_hover_text(crate::solo_mute::record_input_hint()).clicked() {
+        let video = track.kind == TrackKind::Video;
+        if input.on_hover_text(crate::solo_mute::record_input_hint(video)).clicked() {
             let mods = row.input(|i| i.modifiers);
             crate::solo_mute::record_input_click(app, id, mods, "mix.input_monitor", track.mixer.input_monitor);
         }
         let record_label = crate::localized_format!("Record enable for {}", track.name);
         let record = rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label);
-        if record.on_hover_text(crate::solo_mute::record_input_hint()).clicked() {
+        if record.on_hover_text(crate::solo_mute::record_input_hint(video)).clicked() {
             let mods = row.input(|i| i.modifiers);
             crate::solo_mute::record_input_click(app, id, mods, "mix.record_arm", track.mixer.record_arm);
         }
