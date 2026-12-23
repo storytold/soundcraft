@@ -292,10 +292,11 @@ fn linking(params: &Value) -> bool {
     params.get("link").and_then(Value::as_bool) == Some(true)
 }
 
-/// Runs `file.import_audio` on this thread; the status line shows a failure. True on success.
+/// Runs `file.import_audio` on this thread; the status line shows a failure or a warning. True when
+/// there is neither.
 fn run_now(app: &mut SoundApp, params: Value) -> bool {
     match app.run("file.import_audio", params) {
-        Ok(_) => true,
+        Ok(v) => v["warning"].is_null(),
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
             false

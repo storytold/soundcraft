@@ -60,8 +60,9 @@ snapshots through a channel).
 Device I/O today is the system's *default* output and *default* input device, opened as two
 separate cpal streams; the mix renders 512-sample blocks and resamples to the device rate when
 they differ. There is no device or buffer-size selection, no ASIO, and no MIDI device layer yet
-(see [`hardware-parity.md`](hardware-parity.md)). Sources are decoded whole into the `SourcePool`
-while recordings are written to disk as they record, a long take going on in a new file.
+(see [`hardware-parity.md`](hardware-parity.md)). Long PCM WAV and AIFF sources at the session's
+rate play from disk, a few blocks at a time in memory; other sources are decoded whole into the
+`SourcePool`. Recordings are written to disk as they record, a long take going on in a new file.
 
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and

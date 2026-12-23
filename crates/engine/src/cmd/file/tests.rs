@@ -1367,3 +1367,179 @@ fn selected_tracks_as_new_session_drops_the_markers_of_tracks_it_leaves_out() {
     assert!(markers.iter().any(|m| m.name == "Kept" && m.track == Some(kept)), "a kept track's marker stays on it");
     assert!(markers.iter().any(|m| m.name == "Song" && m.track.is_none()), "ruler markers stay");
 }
+
+/// A WAV of a second of stereo at 48 kHz, its samples, and the stream threshold lowered so it
+/// counts as long until the guard is dropped.
+fn long_wav(dir: &std::path::Path) -> (String, AudioBuffer, crate::io::StreamThreshold) {
+    let left: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.03).sin() * 0.3).collect();
+    let buf = AudioBuffer { sample_rate: 48_000, channels: vec![left.iter().map(|v| -v * 0.5).collect(), left] };
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    let path = dir.join("long.wav");
+    std::fs::write(&path, craft_audio::encode(&buf, &opts).unwrap()).unwrap();
+    (path.to_string_lossy().into_owned(), buf, crate::io::StreamThreshold::set(10_000))
+}
+
+/// The stream the session's only source plays from.
+fn only_stream(e: &Engine) -> std::sync::Arc<soundcraft_mix::StreamedAudio> {
+    soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).expect("played from disk")
+}
+
+/// Roadmap 6.3: a long file imported into a saved session is copied into it at once and plays from
+/// that copy, never held whole in memory, so the original can go away before the next save.
+#[test]
+fn a_long_import_into_a_saved_session_plays_from_its_copy_at_once() {
+    let dir = fresh_dir("import-stream-saved");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    let mut e = Engine::default();
+    crate::io::save_session(&mut e, &session).unwrap();
+    let read_whole = crate::io::WHOLE_READS.get();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    assert_eq!(crate::io::WHOLE_READS.get(), read_whole, "the file was read whole");
+    let audio_dir = dir.join("Song").join("Audio Files");
+    assert!(only_stream(&e).path().starts_with(&audio_dir));
+    std::fs::remove_file(&wav).unwrap();
+    crate::io::save_session(&mut e, &session).unwrap();
+    assert_eq!(files_in(&audio_dir), 1, "the save writes no second copy");
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &session).unwrap().is_empty());
+    assert!(same_samples(&only_stream(&back).decode_whole().unwrap(), &buf));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A session never saved has no folder to copy into: it plays the original, and the first save
+/// (after an autosave of its own) copies it. The original is only read.
+#[test]
+fn a_long_import_into_a_session_never_saved_is_copied_by_the_first_save() {
+    let dir = fresh_dir("import-stream-unsaved");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let original = std::fs::read(&wav).unwrap();
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let st = only_stream(&e);
+    assert_eq!(st.path(), std::path::Path::new(&wav));
+
+    let autosaver = crate::autosave::Autosaver::new(dir.join("Autosave"));
+    autosaver.write(e.session_arc(), None, None);
+    autosaver.flush().unwrap();
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    crate::io::save_session(&mut e, &session).unwrap();
+    assert_eq!(st.whole_reads(), 0, "saving held the whole file in memory");
+    assert!(only_stream(&e).path().starts_with(dir.join("Song").join("Audio Files")), "the session plays its own copy once saved");
+    assert_eq!(std::fs::read(&wav).unwrap(), original);
+    std::fs::remove_file(&wav).unwrap();
+    drop(autosaver);
+    let left = crate::autosave::leftovers(&dir.join("Autosave"));
+    let mut recovered = Engine::default();
+    assert!(crate::autosave::recover(&mut recovered, &left[0]).unwrap().is_empty());
+    for e in [&e, &recovered] {
+        assert!(same_samples(&only_stream(e).decode_whole().unwrap(), &buf));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An original that changes or goes away before the first save must neither put other audio in the
+/// session nor keep the rest of it from being saved or autosaved.
+#[test]
+fn an_import_whose_original_goes_away_before_the_first_save_does_not_block_it() {
+    let dir = fresh_dir("import-stream-changed");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let short = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 100]] };
+    let bytes = craft_audio::encode(&short, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
+    crate::io::import_audio_bytes(&mut e, "take.wav", &bytes, None, None, 0).unwrap();
+    let original = std::fs::read(&wav).unwrap();
+    let mut changed = original.clone();
+    let end = changed.len() - 1_000;
+    changed[end..].fill(0);
+    std::fs::write(&wav, changed).unwrap();
+
+    let autosaver = crate::autosave::Autosaver::new(dir.join("Autosave"));
+    autosaver.write(e.session_arc(), None, None);
+    autosaver.flush().unwrap();
+    drop(autosaver);
+    let left = crate::autosave::leftovers(&dir.join("Autosave"));
+    let mut recovered = Engine::default();
+    assert_eq!(crate::autosave::recover(&mut recovered, &left[0]).unwrap().len(), 1, "only the changed file is missing");
+
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    let saved = e.execute("session.save", &json!({"path": session})).unwrap();
+    assert!(saved["warning"].as_str().is_some_and(|w| w.contains("long.wav")), "{saved}");
+    assert!(e.is_dirty(), "work left out of the save is still unsaved");
+    let steps = std::iter::from_fn(|| e.undo().then_some(())).count();
+    assert!(e.is_dirty(), "the empty session is not what the file holds");
+    (0..steps).for_each(|_| assert!(e.redo()));
+    assert_eq!(files_in(&dir.join("Song").join("Audio Files")), 1, "only the readable take was copied");
+    let mut back = Engine::default();
+    assert_eq!(crate::io::open_session(&mut back, &session).unwrap().len(), 1, "the changed file is not played as the import");
+
+    // Back as another file, as on a drive plugged in again: what was open stays unreadable.
+    std::fs::remove_file(&wav).unwrap();
+    std::fs::write(&wav, original).unwrap();
+    assert!(crate::io::open_session(&mut back, &session).unwrap().is_empty());
+    assert!(same_samples(&only_stream(&back).decode_whole().unwrap(), &buf));
+    assert!(e.execute("session.save", &json!({"path": session})).unwrap()["warning"].is_null(), "the next save copies it");
+    assert!(!e.is_dirty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The autosave's copy stands in for an original that is gone for good.
+#[test]
+fn the_first_save_uses_the_autosaves_copy_of_an_original_that_is_gone() {
+    let dir = fresh_dir("import-stream-autosaved");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let autosaver = crate::autosave::Autosaver::new(dir.join("Autosave"));
+    autosaver.write(e.session_arc(), None, None);
+    autosaver.flush().unwrap();
+    std::fs::write(&wav, b"gone").unwrap();
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    assert!(e.execute("session.save", &json!({"path": session})).unwrap()["warning"].is_null());
+    assert!(!e.is_dirty());
+    drop(autosaver);
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &session).unwrap().is_empty());
+    for e in [&e, &back] {
+        assert!(same_samples(&only_stream(e).decode_whole().unwrap(), &buf));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Once saved, Undo and Redo play the session's copy too: the original may be gone by then.
+#[test]
+fn undo_after_the_first_save_plays_the_saved_copy() {
+    let dir = fresh_dir("import-stream-undo");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    e.execute("track.new", &json!({"kind": "audio"})).unwrap();
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    crate::io::save_session(&mut e, &session).unwrap();
+    std::fs::write(&wav, b"gone").unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!(only_stream(&e).path().starts_with(dir.join("Song").join("Audio Files")));
+    assert!(e.execute("session.save", &json!({"path": session})).unwrap()["warning"].is_null());
+    assert_eq!(files_in(&dir.join("Song").join("Audio Files")), 1, "the copy is used again");
+    assert!(same_samples(&only_stream(&e).decode_whole().unwrap(), &buf));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A session folder that can't be written still takes imports, as it did when they were held in
+/// memory: Save As can put them somewhere else.
+#[test]
+fn a_long_import_plays_its_original_when_the_session_folder_cannot_be_written() {
+    let dir = fresh_dir("import-stream-refused");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    crate::io::save_session(&mut e, &dir.join("Song").join("Song.scraft").to_string_lossy()).unwrap();
+    std::fs::write(dir.join("Song").join("Audio Files"), b"in the way").unwrap();
+    let imported = e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    assert!(imported["warning"].as_str().is_some_and(|w| w.contains("long.wav")), "{imported}");
+    assert_eq!(only_stream(&e).path(), std::path::Path::new(&wav));
+    crate::io::save_session(&mut e, &dir.join("Other").join("Other.scraft").to_string_lossy()).unwrap();
+    std::fs::remove_file(&wav).unwrap();
+    assert!(same_samples(&only_stream(&e).decode_whole().unwrap(), &buf));
+    let _ = std::fs::remove_dir_all(&dir);
+}

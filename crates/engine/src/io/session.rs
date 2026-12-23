@@ -16,23 +16,54 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     if cfg!(target_arch = "wasm32") {
         return save_session_bundle(e, path);
     }
-    let (fresh, written, p) = write_session(e.session(), path, false)?;
+    let mut offline = Vec::new();
+    let (mut fresh, written, p) = write_session(e.session(), path, false, Some(&mut offline))?;
+    let written_doc = (!offline.is_empty()).then(|| Arc::new(fresh.clone()));
+    // A source saved as a link to its unreadable original stays an import here, so the next save
+    // tries to copy it again.
+    for (i, _) in &offline {
+        if let (Some(now), Some(was)) = (fresh.sources.get_mut(*i), e.session().sources.get(*i)) {
+            now.clone_from(was);
+        }
+    }
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
-    rebind_streams(e.session_mut(), &p);
+    let left_out: Vec<usize> = offline.iter().map(|(i, _)| *i).collect();
+    let moved = rebind_streams(e.session_mut(), &p, &left_out);
+    // Undo and Redo hold the session as it was: they play the copies too, not files that may go away.
+    let copy_of = |s: &Session, src: &Source| {
+        let audio = s.pool.get(src.id)?;
+        moved.iter().find(|(old, _)| Arc::ptr_eq(old, audio)).map(|(_, new)| (src.id, Arc::clone(new)))
+    };
+    e.update_media(
+        |s| s.sources.iter().any(|src| copy_of(s, src).is_some()),
+        |s| {
+            let copies: Vec<_> = s.sources.iter().filter_map(|src| copy_of(s, src)).collect();
+            copies.into_iter().for_each(|(id, audio)| s.pool.insert(id, audio));
+        },
+    );
     e.path = Some(p.to_string_lossy().into_owned());
-    e.mark_clean();
+    match written_doc {
+        // With audio left out the session still has unsaved work, and keeps its autosave.
+        Some(doc) => e.saved = doc,
+        None => e.mark_clean(),
+    }
+    offline.into_iter().for_each(|(_, why)| e.message(why));
     Ok(written)
 }
 
-fn rebind_streams(s: &mut Session, saved: &Path) {
+/// Makes the streamed sources of `s` play the files the save at `saved` names. Returns the audio
+/// replaced, each with what plays instead. The sources at the indices `left_out` were not saved.
+fn rebind_streams(s: &mut Session, saved: &Path, left_out: &[usize]) -> Vec<(Arc<SourceAudio>, Arc<SourceAudio>)> {
+    let mut moved = Vec::new();
     let rate = s.sample_rate.hz();
     let mut files = DecodedFiles::new();
-    for src in s.sources.clone() {
-        if linked(&src) {
+    for (i, src) in s.sources.clone().into_iter().enumerate() {
+        if linked(&src) || left_out.contains(&i) {
             continue;
         }
-        let Some(st) = s.pool.get(src.id).and_then(|a| soundcraft_mix::streamed(a)) else { continue };
+        let Some(old) = s.pool.get(src.id).cloned() else { continue };
+        let Some(st) = soundcraft_mix::streamed(&old) else { continue };
         let Ok(abs) = stored_path(&src.path, saved) else { continue };
         // A save that left the media where it was keeps the take that was opened, even when
         // another program has replaced the file since; Save As plays the copy it wrote.
@@ -40,21 +71,23 @@ fn rebind_streams(s: &mut Session, saved: &Path) {
             continue;
         }
         if let Ok(audio) = decode_file(&mut files, &abs, rate, false) {
-            s.pool.insert(src.id, audio);
+            s.pool.insert(src.id, Arc::clone(&audio));
+            moved.push((old, audio));
         }
     }
+    moved
 }
 
 /// Write a copy of the session (and any audio it needs) without touching the open document —
 /// used for autosave / crash recovery. Audio already written for a source is reused.
 pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, true).map(|(_, n, _)| n)
+    write_session(e.session(), path, true, None).map(|(_, n, _)| n)
 }
 
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, false).map(|(_, n, _)| n)
+    write_session(e.session(), path, false, None).map(|(_, n, _)| n)
 }
 
 /// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).
