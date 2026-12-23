@@ -36,11 +36,10 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
                 done.lufs
             );
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
-            match failed_plugins(&failed) {
-                // First, so a narrow window doesn't cut it off.
-                Some(failed) => format!("{failed} {bounced}"),
-                None => bounced,
-            }
+            let off = app.engine.switched_off_plugins();
+            let off: Vec<&str> = off.iter().map(String::as_str).collect();
+            // What is missing comes first, so a narrow window doesn't cut it off.
+            [failed_plugins(&failed), switched_off(&off), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" ")
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
@@ -69,11 +68,24 @@ fn failed_plugins(failed: &[(&str, &str)]) -> Option<String> {
     }
 }
 
-/// Puts the plugins that a command's `reply` says dropped out of what it rendered on the status line.
-pub(crate) fn explain_failed_plugins(app: &mut SoundApp, reply: &Value) {
+/// The status line about plugins a render went without because they are switched off after a crash.
+fn switched_off(names: &[&str]) -> Option<String> {
+    (!names.is_empty()).then(|| crate::localized_format!("Rendered without {plugins}, switched off after a crash.", plugins = names.join(", ")))
+}
+
+/// Puts the plugins that command `id` says it went without, or left alone, on the status line.
+pub(crate) fn explain_missing_plugins(app: &mut SoundApp, id: &str, reply: &Value) {
     let named = reply["failed_plugins"].as_array().into_iter().flatten();
     let failed: Vec<(&str, &str)> = named.filter_map(|f| Some((f["plugin"].as_str()?, f["track"].as_str()?))).collect();
-    if let Some(status) = failed_plugins(&failed) {
+    let off: Vec<&str> = reply["left_out"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let off = match (id, off.as_slice()) {
+        ("automation.write_to_all" | "edit.automation_trim_to_all" | "edit.automation_glide_to_all", [_, ..]) => {
+            Some(crate::localized_format!("The automation of {plugins} stays as it is: switched off after a crash.", plugins = off.join(", ")))
+        }
+        (_, off) => switched_off(off),
+    };
+    let status = [failed_plugins(&failed), off].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    if !status.is_empty() {
         app.ui.say(status);
     }
 }

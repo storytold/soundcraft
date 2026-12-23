@@ -759,6 +759,16 @@ impl Engine {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
 
+    /// The names of the session's plugins that are kept switched off after a crash: a bounce goes without them.
+    pub fn switched_off_plugins(&self) -> Vec<String> {
+        cmd::clap::held_in(&self.doc)
+    }
+
+    /// Those of [`Engine::switched_off_plugins`] on one track, and whether each is its instrument.
+    pub fn switched_off_on(&self, track: TrackId) -> Vec<(String, bool)> {
+        self.doc.track(track).map(cmd::clap::held_heard).unwrap_or_default()
+    }
+
     /// Which plugin state each slot's live instance should hold. A captured state stored back on
     /// its insert keeps the slot's generation; a state given to a slot on purpose (a copied or
     /// moved insert, a new plugin, a state stored by a caller) gets a new one, and Undo and Redo

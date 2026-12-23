@@ -36,10 +36,19 @@ pub enum Action {
     SaveState,
     OpenWindow,
     CloseWindow,
+    /// Something it asked the host to call it for, on the main thread.
+    Callback,
 }
 
 impl Action {
-    const ALL: [Action; 6] = [Action::Load, Action::SetUp, Action::RestoreState, Action::SaveState, Action::OpenWindow, Action::CloseWindow];
+    const ALL: [Action; 7] =
+        [Action::Load, Action::SetUp, Action::RestoreState, Action::SaveState, Action::OpenWindow, Action::CloseWindow, Action::Callback];
+
+    /// Whether opening and saving a session asks the plugin for this again without anyone choosing to. A
+    /// plugin's window opens only when somebody opens it.
+    fn comes_with_the_session(self) -> bool {
+        !matches!(self, Action::OpenWindow | Action::CloseWindow)
+    }
 
     fn word(self) -> &'static str {
         match self {
@@ -49,6 +58,7 @@ impl Action {
             Action::SaveState => "save_state",
             Action::OpenWindow => "open_window",
             Action::CloseWindow => "close_window",
+            Action::Callback => "callback",
         }
     }
 }
@@ -62,6 +72,12 @@ pub struct Note {
     pub action: Action,
 }
 
+impl Note {
+    fn is(&self, format: &str, plugin: &str) -> bool {
+        self.format == format && self.plugin == one_line(plugin)
+    }
+}
+
 struct Active {
     id: u64,
     thread: ThreadId,
@@ -72,6 +88,9 @@ struct Journal {
     file: File,
     path: PathBuf,
     active: Vec<Active>,
+    /// The plugins this process keeps switched off. If it crashes too, the next one must hold them as well: with
+    /// two bad plugins in a session, each launch would else hold one and end inside the other.
+    held: Vec<Note>,
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -94,7 +113,7 @@ impl Journal {
             let _ = std::fs::remove_file(&path);
             return Err(e);
         }
-        Ok(Journal { file, path, active: Vec::new() })
+        Ok(Journal { file, path, active: Vec::new(), held: Vec::new() })
     }
 
     /// Writes the innermost activity of each thread. No flush to the disk itself: the system keeps what a
@@ -107,6 +126,9 @@ impl Journal {
                 continue;
             }
             text.push_str(&format!("{}\t{}\t{}\n", a.note.action.word(), a.note.format, a.note.plugin));
+        }
+        for n in &self.held {
+            text.push_str(&format!("{HELD_MARK}{}\t{}\t{}\n", n.action.word(), n.format, n.plugin));
         }
         let len = text.len();
         let old = usize::try_from(self.file.metadata()?.len()).unwrap_or(len);
@@ -175,11 +197,81 @@ pub fn note(format: &str, plugin: &str, action: Action) -> Activity {
     }
 }
 
+/// Starts the line of a plugin that was held, before what it was doing at the crash it is held for.
+const HELD_MARK: &str = "held:";
+
+/// The plugins this process doesn't load, with what they were doing at the crash.
+static HELD: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+fn held() -> MutexGuard<'static, Vec<Note>> {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why a host doesn't load a plugin [`hold`] keeps switched off.
+pub const HELD_REASON: &str = "it is switched off because SoundCraft closed unexpectedly while using it";
+
+/// Keeps the plugins of `notes` (from [`take_previous`]) switched off in this process, so that opening the
+/// session again doesn't end it again: the hosts refuse to load them until [`release`]. One that ended the
+/// program only with its window is left on. Plugins that share a name and format are held together.
+pub fn hold(notes: &[Note]) {
+    {
+        let mut held = held();
+        for n in notes.iter().filter(|n| n.action.comes_with_the_session()) {
+            if !held.iter().any(|h| h.is(&n.format, &n.plugin)) {
+                held.push(n.clone());
+            }
+        }
+    }
+    note_held();
+}
+
+/// Whether [`hold`] keeps this plugin switched off.
+pub fn is_held(format: &str, plugin: &str) -> bool {
+    held().iter().any(|h| h.is(format, plugin))
+}
+
+/// Whether [`hold`] keeps any plugin of this format switched off.
+pub fn any_held(format: &str) -> bool {
+    held().iter().any(|h| h.format == format)
+}
+
+/// Lets the hosts load the plugin again. `false` when it wasn't held.
+pub fn release(format: &str, plugin: &str) -> bool {
+    let released = {
+        let mut held = held();
+        let before = held.len();
+        held.retain(|h| !h.is(format, plugin));
+        held.len() != before
+    };
+    if released {
+        note_held();
+        RELEASES.fetch_add(1, Ordering::Release);
+    }
+    released
+}
+
+/// Puts the held plugins on record, if a journal is kept.
+fn note_held() {
+    if let Some(j) = journal().as_mut() {
+        j.held.clone_from(&held());
+        if let Err(e) = j.write() {
+            log::debug!("held plugins not noted: {e}");
+        }
+    }
+}
+
+/// Grows with each [`release`], for whoever remembers that a plugin couldn't be made.
+pub fn releases() -> u64 {
+    RELEASES.load(Ordering::Acquire)
+}
+
 /// Starts keeping notes in a new file in `dir`, for this process.
 pub fn start(dir: &Path) -> io::Result<()> {
     let new = Journal::create(dir)?;
     finish();
     *journal() = Some(new);
+    note_held();
     ON.store(true, Ordering::Release);
     Ok(())
 }
@@ -243,18 +335,26 @@ fn take_one(path: &Path, modified: SystemTime) -> io::Result<Vec<Note>> {
     Ok(parse(&String::from_utf8_lossy(&bytes)))
 }
 
-/// Reads whole lines only: the file may have been cut off by the crash, or edited.
+/// Reads whole lines only: the file may have been cut off by the crash, or edited. The plugins that were held
+/// count only when the process ended inside another one; after any other end they get their next try.
 fn parse(text: &str) -> Vec<Note> {
     let whole = text.rfind('\n').map_or("", |end| &text[..end]);
-    whole
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            let (word, format, plugin) = (parts.next()?, one_line(parts.next()?), one_line(parts.next()?));
-            let action = Action::ALL.into_iter().find(|a| a.word() == word)?;
-            (!plugin.is_empty()).then_some(Note { plugin, format, action })
-        })
-        .collect()
+    let (mut notes, mut held) = (Vec::new(), Vec::new());
+    for line in whole.lines() {
+        let (line, list) = line.strip_prefix(HELD_MARK).map_or((line, &mut notes), |rest| (rest, &mut held));
+        list.extend(parse_line(line));
+    }
+    if !notes.is_empty() {
+        notes.append(&mut held);
+    }
+    notes
+}
+
+fn parse_line(line: &str) -> Option<Note> {
+    let mut parts = line.splitn(3, '\t');
+    let (word, format, plugin) = (parts.next()?, one_line(parts.next()?), one_line(parts.next()?));
+    let action = Action::ALL.into_iter().find(|a| a.word() == word)?;
+    (!plugin.is_empty()).then_some(Note { plugin, format, action })
 }
 
 #[cfg(test)]
@@ -340,9 +440,46 @@ mod tests {
         }
     }
 
-    /// The only test of the process-wide journal, which the others stay away from.
+    #[test]
+    fn two_plugins_that_crash_in_turn_are_both_held_in_the_end() {
+        let dir = folder("two");
+        let mut second = Journal::create(&dir).unwrap();
+        second.held = vec![n("Bad Reverb", Action::RestoreState)];
+        second.begin(1, n("Bad Delay", Action::Load)).unwrap();
+        drop(second);
+        assert_eq!(take_previous(&dir), [n("Bad Delay", Action::Load), n("Bad Reverb", Action::RestoreState)]);
+
+        let mut other_end = Journal::create(&dir).unwrap();
+        other_end.held = vec![n("Bad Reverb", Action::RestoreState)];
+        other_end.begin(1, n("Fine", Action::Load)).unwrap();
+        other_end.end(1).unwrap();
+        drop(other_end);
+        assert!(take_previous(&dir).is_empty(), "a power cut later on blames nobody");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The tests of the process-wide journal and list take turns.
+    static PROCESS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_plugin_that_would_crash_with_the_session_is_held_until_it_is_released() {
+        let _turn = PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
+        let long = "Held Reverb ".repeat(40);
+        let noted = |action| Note { plugin: one_line(&long), ..n("", action) };
+        hold(&[noted(Action::RestoreState), noted(Action::SetUp), n("Held Window", Action::OpenWindow)]);
+        assert!(is_held("VST3", &long), "by the name the plugin gives, which the note may have cut");
+        assert!(!is_held("CLAP", &long), "the same plugin in another format is another file");
+        assert!(!is_held("VST3", "Held Window"), "it loads and plays; only its window is trouble");
+        let before = releases();
+        assert!(release("VST3", &long) && !is_held("VST3", &long));
+        assert!(releases() > before);
+        assert!(!release("VST3", &long));
+    }
+
+    /// The only test that starts the process-wide journal.
     #[test]
     fn notes_are_kept_only_between_start_and_finish() {
+        let _turn = PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = folder("process");
         drop(note("VST3", "Early", Action::Load));
         assert!(!dir.exists());
@@ -357,6 +494,22 @@ mod tests {
         drop(open);
         finish();
         assert!(!path.exists() && take_previous(&dir).is_empty(), "a normal exit blames nothing");
+
+        // Held before or after the journal starts, a plugin is on record until it is let go.
+        hold(&[n("Held Early", Action::Load)]);
+        start(&dir).unwrap();
+        hold(&[n("Held Late", Action::Load)]);
+        let path = journal().as_ref().unwrap().path.clone();
+        // Through the journal's own handle: on Windows its lock keeps every other one from reading.
+        let mut text = String::new();
+        if let Some(j) = journal().as_mut() {
+            j.file.seek(SeekFrom::Start(0)).unwrap();
+            j.file.read_to_string(&mut text).unwrap();
+        }
+        assert!(text.contains("Held Early") && text.contains("Held Late"), "{text}");
+        assert!(release("VST3", "Held Early") && release("VST3", "Held Late"));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        finish();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

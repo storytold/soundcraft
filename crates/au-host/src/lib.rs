@@ -222,6 +222,9 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn held_name(id: &str) -> Option<String> {
+        registry::held_name(id)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -238,6 +241,9 @@ mod api {
         Err(AuError::Unsupported)
     }
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
+        None
+    }
+    pub fn held_name(_id: &str) -> Option<String> {
         None
     }
 }
@@ -275,6 +281,12 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
             None
         }
     }
+}
+
+/// The name of this plugin while it is kept switched off because an earlier run ended inside it
+/// (`soundcraft_dsp::plugin_activity::hold`).
+pub fn held_name(id: &str) -> Option<String> {
+    api::held_name(id)
 }
 
 /// The value of a metadata lookup's instantiation. A missing Audio Unit (`NotFound`, e.g. a

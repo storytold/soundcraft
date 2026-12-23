@@ -1140,6 +1140,26 @@ fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_b
     assert_eq!(side.capture_states(), vec![(t, 0, a)], "the next read stores the copy's state, not B");
 }
 
+/// A plugin kept switched off after a crash gets no instance, and gets one with its settings once it is let go.
+#[test]
+fn a_held_plugin_is_made_with_its_state_once_it_is_released() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    // Holds are for the whole process: a plugin no other test here loads.
+    let name = "Fixture Synth";
+    hold(&[Note { plugin: name.into(), format: "CLAP".into(), action: Action::SetUp }]);
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.synth"));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
+    assert!(side.prepare(&s, &Default::default()).is_empty() && side.prepare(&s, &Default::default()).is_empty());
+    assert!(release("CLAP", name));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1, "though nothing in the session changed");
+    assert!(side.prepare(&s, &Default::default()).is_empty(), "once");
+}
+
 /// A slot given a new state whose new instance can't be made: the audio thread, which still runs
 /// an instance of the same plugin there, is told to stop playing it.
 #[test]

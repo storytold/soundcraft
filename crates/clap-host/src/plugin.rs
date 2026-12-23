@@ -387,6 +387,7 @@ impl Plugin for ClapPlugin {
             if !self.inst.state().callback.load(Ordering::Relaxed) {
                 break;
             }
+            let _activity = note(crate::FORMAT, self.info.name, Action::Callback);
             self.inst.service_callback();
         }
         if self.inst.state().restart.swap(false, Ordering::Relaxed) {
@@ -486,7 +487,7 @@ struct ClapEditor {
 impl PluginEditor for ClapEditor {
     fn open(&mut self) -> Result<(), String> {
         // Edits reported before the editor opened are stale.
-        let _ = self.link.idle();
+        let _ = self.link.idle(self.info.name);
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         self.link.open(self.info.name)
     }
@@ -500,7 +501,7 @@ impl PluginEditor for ClapEditor {
     }
 
     fn idle(&mut self) -> Vec<(String, f32)> {
-        let raw = self.link.idle();
+        let raw = self.link.idle(self.info.name);
         let mut out: Vec<(String, f32)> = Vec::new();
         for (cid, v) in raw {
             let Some(i) = self.ids.iter().position(|&x| x == cid) else { continue };

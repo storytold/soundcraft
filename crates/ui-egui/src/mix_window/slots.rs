@@ -1,5 +1,5 @@
 use super::modifiers::{self, BypassClick, BypassDrag, OPEN_EXTRA_WINDOW};
-use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint};
+use super::plugin_menu::{held_name, held_text, instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint};
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
@@ -12,11 +12,17 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let (id, slot) = (track.id, soundcraft_mix::INSTRUMENT_SLOT);
     let ins = track.instrument.as_ref();
     let info = ins.and_then(|i| plugin_info(&i.plugin));
+    let held = ins.filter(|_| info.is_none()).and_then(|i| held_name(&i.plugin));
     let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), super::insert_drag::sense(ins.is_some()));
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Instrument for {}", track.name)));
-    match info {
-        Some(info) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, info.short_name, t.text, None),
-        None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
+    resp.widget_info(|| {
+        let mut w = egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Instrument for {}", track.name));
+        w.current_text_value = held.as_ref().map(|name| crate::localized_format!("{}, switched off after a crash", name));
+        w
+    });
+    match (info, &held) {
+        (Some(info), _) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, info.short_name, t.text, None),
+        (None, Some(name)) => used_slot(ui.painter(), r, t.slot_bypassed, Mark::Dot, name, t.text, None),
+        (None, None) => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
     }
     let used = ins.is_some();
     if used {
@@ -27,7 +33,9 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         crate::plugin_windows::slot_click(app, (id, slot), keep, resp.id);
     }
     super::instrument_drag::drag_and_drop(app, ui, &resp, r, crate::InstrumentDrag { track: id }, used);
-    let menu_resp = if used {
+    let menu_resp = if let Some(name) = &held {
+        resp.clone().on_hover_text(held_text(name))
+    } else if used {
         let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
         resp.clone().on_hover_text(crate::localized_format!(
             "Click: open instrument · right-click: change · drag to another instrument or MIDI track to move it · {alt}drag to copy it",
@@ -144,19 +152,22 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     // A short track's square is all mark: it stays one button, with the list on right-click.
     let dot = (ins.is_some() && r.width() >= COMPACT_SLOT).then(|| insert_dot(ui, track, slot, r));
     let info = ins.as_ref().and_then(|i| plugin_info(&i.plugin));
-    let name = ins.as_ref().map(|i| info.map_or(i.plugin.as_str(), |p| p.short_name)).unwrap_or_default();
+    let held = ins.as_ref().filter(|_| info.is_none()).and_then(|i| held_name(&i.plugin));
+    let name = ins.as_ref().map(|i| info.map_or(held.as_deref().unwrap_or(&i.plugin), |p| p.short_name)).unwrap_or_default();
     resp.widget_info(|| {
         let mut w = egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Insert {} for {}", slot_letter(slot), track.name));
-        w.current_text_value = ins
-            .as_ref()
-            .map(|i| if i.bypass { crate::localized_format!("{}, bypassed", name) } else { crate::localized_format!("{}, active", name) });
+        w.current_text_value = ins.as_ref().map(|i| match i.bypass {
+            _ if held.is_some() => crate::localized_format!("{}, switched off after a crash", name),
+            true => crate::localized_format!("{}, bypassed", name),
+            false => crate::localized_format!("{}, active", name),
+        });
         w
     });
     match &ins {
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
         Some(i) => {
-            let faces = if i.bypass { t.slot_bypassed } else { t.slot_face };
-            let color = if info.is_some() { t.text } else { t.text_dim };
+            let faces = if i.bypass || held.is_some() { t.slot_bypassed } else { t.slot_face };
+            let color = if info.is_some() || held.is_some() { t.text } else { t.text_dim };
             used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
         }
     }
@@ -209,6 +220,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         let many = quick_menu_many_tracks_hint(mac);
         let tip = match &ins {
             None => crate::localized_format!("Click to choose a plugin. Right-click for the quick menu. {many}", many = many),
+            Some(_) if held.is_some() => held_text(name),
             Some(_) => slot_tip(name, mac, &many),
         };
         ui.label(tip);

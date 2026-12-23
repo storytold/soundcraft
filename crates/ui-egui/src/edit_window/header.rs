@@ -485,11 +485,10 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
             };
             crate::plugin_browser::drop_target(app, ui, &resp, target);
             if track.kind == TrackKind::Instrument {
-                let name = track
-                    .instrument
-                    .as_ref()
-                    .and_then(|i| crate::mix_window::plugin_info(&i.plugin))
-                    .map_or_else(|| crate::localization::text("no instrument"), |p| p.short_name);
+                let plugin = track.instrument.as_ref().map(|i| i.plugin.as_str());
+                let held = plugin.and_then(crate::mix_window::held_name);
+                let name = held.as_deref().or_else(|| plugin.and_then(crate::mix_window::plugin_info).map(|p| p.short_name));
+                let name = name.unwrap_or_else(|| crate::localization::text("no instrument"));
                 ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), t.text);
                 egui::Popup::menu(&resp.on_hover_text(crate::localization::text("Instrument")))
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)

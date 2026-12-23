@@ -182,7 +182,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Commit...",
             ["Track"],
             Some("Alt+Shift+C"),
-            "{tracks?} → tracks; a warning and failed_plugins as file.bounce_mix gives them",
+            "{tracks?} → tracks; a warning and failed_plugins and left_out as file.bounce_mix gives them",
             has_selection,
             commit
         ),
@@ -403,7 +403,7 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
         Some(value) => {
             let id = value.as_str().ok_or_else(|| bad("track.new", "`instrument` must be a plugin id string"))?;
             if kind == TrackKind::Instrument {
-                let info = super::clap::plugin_info(id).ok_or_else(|| bad("track.new", format!("unknown plugin `{id}`")))?;
+                let info = super::clap::plugin_info(id).ok_or_else(|| super::clap::unknown_plugin("track.new", id))?;
                 if !info.is_instrument {
                     return Err(bad("track.new", format!("`{id}` is not an instrument")));
                 }
@@ -1647,14 +1647,20 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
-    let (mut out, mut failed) = (Vec::new(), Vec::new());
+    let (mut out, mut held, mut failed) = (Vec::new(), std::collections::BTreeSet::new(), Vec::new());
     for t in tracks {
+        // Asked first: committing leaves the track inactive.
+        let without = e.switched_off_on(t);
         if let Some(id) = crate::io::commit_track(e, t, &mut failed)? {
             out.push(id);
+            held.extend(without.into_iter().map(|(name, _)| name));
         }
     }
     let mut reply = json!({"tracks": out});
     crate::io::report_failed_plugins(&mut reply, &failed);
+    if !held.is_empty() {
+        reply["left_out"] = json!(held);
+    }
     Ok(reply)
 }
 

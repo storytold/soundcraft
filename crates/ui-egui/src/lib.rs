@@ -712,6 +712,8 @@ pub struct SoundApp {
     last_rev: u64,
     /// `Engine::state_generation_count` as of the last session handed to the player.
     last_gen_count: u64,
+    /// The player was last given the session with this many crashed plugins switched on again.
+    last_releases: u64,
     fonts_ready: bool,
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.

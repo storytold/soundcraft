@@ -34,6 +34,44 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         .or_else(|| soundcraft_au_host::plugin_info(id))
 }
 
+/// The name of a hosted plugin that is kept switched off because an earlier run ended inside it.
+pub(crate) fn held_name(id: &str) -> Option<String> {
+    soundcraft_clap_host::held_name(id).or_else(|| soundcraft_vst3_host::held_name(id)).or_else(|| soundcraft_au_host::held_name(id))
+}
+
+/// The error for a plugin [`plugin_info`] doesn't know: not installed, or kept switched off.
+pub(super) fn unknown_plugin(cmd: &str, id: &str) -> crate::EngineError {
+    held_error(cmd, id).unwrap_or_else(|| super::bad(cmd, format!("unknown plugin `{id}`")))
+}
+
+pub(super) fn held_error(cmd: &str, id: &str) -> Option<crate::EngineError> {
+    let name = held_name(id)?;
+    let why = soundcraft_dsp::plugin_activity::HELD_REASON;
+    Some(super::bad(cmd, format!("`{name}` isn't loaded: {why} (plugins.load_again loads it)")))
+}
+
+/// The names of the plugins in `s` that are kept switched off, so that whoever renders it can say what is missing.
+pub(crate) fn held_in(s: &soundcraft_model::Session) -> Vec<String> {
+    let names: std::collections::BTreeSet<String> = s.tracks.iter().flat_map(held_heard).map(|(name, _)| name).collect();
+    names.into_iter().collect()
+}
+
+/// The switched-off plugins `t` would be heard through, and whether each is its instrument. Not those of an inactive
+/// track, or an insert that is bypassed or inactive itself: they would add nothing if they were loaded.
+pub(crate) fn held_heard(t: &soundcraft_model::Track) -> Vec<(String, bool)> {
+    let inserts = t.mixer.inserts.iter().flatten().filter(|i| i.active && !i.bypass).map(|i| (i, false));
+    let all = t.instrument.iter().map(|i| (i, true)).chain(inserts).filter(|_| !t.inactive);
+    all.filter_map(|(i, instrument)| Some((held_name(&i.plugin)?, instrument))).collect()
+}
+
+/// The name of the switched-off plugin whose setting `param` automates on `t`. The value it stands at isn't known,
+/// so a command that writes current values leaves its lanes as they are.
+pub(crate) fn held_lane(t: &soundcraft_model::Track, param: &soundcraft_model::AutoParam) -> Option<String> {
+    use soundcraft_model::TrackPlugins as _;
+    let soundcraft_model::AutoParam::Plugin { slot, .. } = param else { return None };
+    held_name(&t.plugin_at(*slot)?.plugin)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::Engine;

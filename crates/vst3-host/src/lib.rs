@@ -198,6 +198,9 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn held_name(id: &str) -> Option<String> {
+        registry::held_name(id)
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
         ffi::exit_modules();
@@ -266,6 +269,9 @@ mod api {
         Err(Vst3Error::Unsupported)
     }
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
+        None
+    }
+    pub fn held_name(_id: &str) -> Option<String> {
         None
     }
     pub fn shutdown() {}
@@ -451,6 +457,12 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
 /// to read its parameters; the result is cached (and leaked, see the crate docs).
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
+}
+
+/// The name of this plugin while it is kept switched off because an earlier run ended inside it
+/// (`soundcraft_dsp::plugin_activity::hold`).
+pub fn held_name(id: &str) -> Option<String> {
+    api::held_name(id)
 }
 
 /// Whether this thread may ask a VST3 plugin to turn text into a value. The plugin's parser is

@@ -132,6 +132,7 @@ impl SoundApp {
             drag_origin: None,
             last_rev: 0,
             last_gen_count: 0,
+            last_releases: soundcraft_dsp::plugin_activity::releases(),
             fonts_ready: false,
             fonts_installed: false,
             system_fonts: true,
@@ -338,7 +339,9 @@ impl SoundApp {
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
         // A state given again unchanged moves only the generations, which the player must have too.
-        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
+        let releases = soundcraft_dsp::plugin_activity::releases();
+        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count || releases != self.last_releases {
+            self.last_releases = releases;
             self.last_rev = self.engine.revision;
             self.last_gen_count = self.engine.state_generation_count();
             if let Some(p) = &self.player {

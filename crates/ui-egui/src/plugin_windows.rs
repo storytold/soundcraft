@@ -180,7 +180,10 @@ impl SoundApp {
     /// replace the instance (a track's width, another document), so only the player being up to
     /// date, not the generations alone, tells that the instance is the session's.
     fn player_behind(&self) -> bool {
-        self.player.is_some() && (self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count)
+        self.player.is_some()
+            && (self.engine.revision != self.last_rev
+                || self.engine.state_generation_count() != self.last_gen_count
+                || soundcraft_dsp::plugin_activity::releases() != self.last_releases)
     }
 
     /// Whether the player's instance in `at` is one it drops or replaces when it takes the
@@ -306,6 +309,10 @@ impl SoundApp {
 /// shows it in the reusable window, or closes that window when it already shows this slot. A
 /// kept window comes to the front. `opener` is the slot's widget, which focus returns to.
 pub(crate) fn slot_click(app: &mut SoundApp, at: Slot, keep: bool, opener: egui::Id) {
+    if let Some(name) = slot_plugin(app, at).and_then(|p| crate::mix_window::held_name(&p)) {
+        app.ui.status = crate::mix_window::held_text(&name);
+        return;
+    }
     let p = json!({"track": at.0.0, "slot": slot_value(at.1), "keep": keep});
     let r = if !keep && app.plugin_window_role(at) == Some(Role::Reusable) {
         app.run("window.plugin_close", p)
@@ -395,6 +402,9 @@ fn run(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String> {
             let plugin = slot_plugin(app, at).ok_or_else(|| format!("{id}: no plugin in that slot"))?;
             // A window shows the plugin's parameters: without the plugin there is nothing to show.
             if crate::mix_window::plugin_info(&plugin).is_none() {
+                if let Some(name) = crate::mix_window::held_name(&plugin) {
+                    return Err(format!("{id}: `{name}` is switched off after a crash, so it has no window to show (plugins.load_again loads it)"));
+                }
                 return Err(format!("{id}: `{plugin}` is not installed, so it has no window to show"));
             }
             let (role, replaced) = app.show_plugin_window(at, keep);

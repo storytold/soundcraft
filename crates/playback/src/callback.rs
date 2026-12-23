@@ -1288,6 +1288,8 @@ pub(crate) struct Side {
     /// Slots `prepare` was to give a new instance of the plugin they already run but could not:
     /// the audio thread must stop playing the old one (see [`Side::take_failed`]).
     failed: Vec<(TrackId, usize)>,
+    /// [`soundcraft_dsp::plugin_activity::releases`] when the instances were last made.
+    releases: u64,
 }
 
 impl Side {
@@ -1304,6 +1306,7 @@ impl Side {
             old_sessions: None,
             tracks: HashSet::new(),
             failed: Vec::new(),
+            releases: soundcraft_dsp::plugin_activity::releases(),
         }
     }
 
@@ -1478,6 +1481,14 @@ impl Side {
                 self.forget(k);
             }
             self.rate = sr;
+        }
+        let releases = soundcraft_dsp::plugin_activity::releases();
+        if releases != std::mem::replace(&mut self.releases, releases) {
+            // A plugin that was kept switched off may load now: what couldn't be made is tried again.
+            let keys: Vec<(TrackId, usize)> = self.shadow.iter().filter(|(_, (_, _, made))| !made).map(|(k, _)| *k).collect();
+            for k in keys {
+                self.forget(k);
+            }
         }
         let specs = soundcraft_mix::instance_specs(s);
         self.forget_stale(&specs, true);

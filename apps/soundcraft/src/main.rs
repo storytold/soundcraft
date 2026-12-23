@@ -487,6 +487,7 @@ fn main() -> eframe::Result {
                     log::warn!("a plugin that crashes SoundCraft won't be named at the next launch: {e}");
                 }
             }
+            plugin_activity::hold(&engine.plugin_crashes);
             for n in &engine.plugin_crashes {
                 log::warn!("the last run ended inside plugin {} ({}): {:?}", n.plugin, n.format, n.action);
             }

@@ -185,6 +185,8 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.commit",
+    "track.bounce",
     "markers.add",
     "track.new",
     "file.bounce_mix",
