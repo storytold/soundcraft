@@ -2,7 +2,7 @@
 //! shortcuts, MIDI setup) and File › Import › Session Data.
 use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_param, tracks_param};
 
-use super::more_util::{set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
+use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{BusId, ChannelFormat, ClipContent, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
@@ -662,6 +662,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     if picked.is_empty() {
         return Err(bad(id, "nothing to import"));
     }
+    // Each track with its folder and its VCA Master, by the donor's ids.
+    let links: Vec<(TrackId, Option<TrackId>, Option<u64>)> = picked.iter().map(|t| (t.id, t.folder, t.mixer.vca)).collect();
     let mut needed: Vec<SourceId> =
         picked.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.source()))).collect();
     // What a plugin plays (a Sampler's sample, an IR Reverb's impulse response) is session audio too.
@@ -683,7 +685,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         match read {
             Ok(audio) => {
-                ns.frames = soundcraft_mix::source_frames(&audio) as u64;
+                missing.extend(crate::io::cut_short(&ns, &audio));
+                ns.frames = crate::io::frames_to_save(&ns, &audio);
                 ns.sample_rate = sr;
                 // A linked file stays linked; other audio is copied into this session on Save.
                 ns.unsaved = !crate::io::linked(&ns);
@@ -700,8 +703,10 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut out = Vec::new();
     // The donor's Auto Rename schemes come along under new keys, shared as they were.
     let mut names: std::collections::BTreeMap<u64, u64> = Default::default();
+    let rate = s.sample_rate.as_f64() / other.sample_rate.as_f64().max(1.0);
     for mut tr in picked {
-        tr.id = TrackId(s.alloc());
+        let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
+        s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
         tr.name = s.unique_track_name(&tr.name);
         tr.folder = None;
         tr.mixer.vca = None;
@@ -742,6 +747,14 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         let pos = s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len());
         out.push(tr.id);
         s.tracks.insert(pos, tr);
+    }
+    // A track stays in its folder and on its VCA Master where these came along.
+    let here: std::collections::BTreeMap<u64, TrackId> = links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)).collect();
+    for ((_, folder, vca), id) in links.iter().zip(&out) {
+        if let Some(tr) = s.track_mut(*id) {
+            tr.folder = folder.and_then(|f| here.get(&f.0).copied());
+            tr.mixer.vca = vca.and_then(|v| here.get(&v)).map(|v| v.0);
+        }
     }
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
@@ -1109,6 +1122,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #2920: as when that session is opened, also when this one runs at another rate, and again when this one is opened.
+    #[test]
+    fn import_session_data_names_a_file_that_was_cut_off() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        // A linked file at a rate of its own, whose length is rounded one way at 48 kHz and another at 96.
+        let take = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.25; 4_416]] };
+        std::fs::write(dir.join("take.wav"), craft_audio::encode(&take, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        donor.execute("file.import_audio", &json!({"path": dir.join("take.wav"), "link": true})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let kick = donor.session().track_by_name("Kick").unwrap().clips()[0].source().unwrap();
+        let wav = dir.join(&donor.session().source(kick).unwrap().path);
+        let rates = [44_100, 48_000, 96_000];
+        // The files named by the import, and by opening the session it went into, which is saved in a folder of its own.
+        let named = |folder: &str, rate: u32| {
+            let mut e = Engine::default();
+            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            let missing = e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "take"]})).unwrap()["missing"].clone();
+            let saved = dir.join(format!("{folder} {rate}/Song.scraft")).to_string_lossy().into_owned();
+            crate::io::save_session(&mut e, &saved).unwrap();
+            [missing, json!(crate::io::open_session(&mut Engine::default(), saved).unwrap())]
+        };
+        for rate in rates {
+            assert_eq!(named("whole", rate), [json!([]), json!([])], "a whole file is as long as expected at {rate} Hz");
+        }
+        let whole = std::fs::metadata(&wav).unwrap().len();
+        std::fs::File::options().write(true).open(&wav).unwrap().set_len(whole / 2).unwrap();
+        for named in rates.into_iter().flat_map(|rate| named("cut off", rate)) {
+            let [named] = named.as_array().unwrap().as_slice() else { panic!("one file was cut off: {named}") };
+            assert!(named.as_str().unwrap().contains("Kick.wav: its audio is shorter than the session expects"), "{named}");
+        }
+    }
+
+    /// A linked recording with a digest opens only at exactly its saved length, so the session it is imported into saves
+    /// the length it plays, not a longer one that the session it came from expected.
+    #[test]
+    fn a_verified_recording_imported_at_another_rate_still_opens() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let take = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4_800]] };
+        std::fs::write(dir.join("take.wav"), craft_audio::encode(&take, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let mut donor = Engine::default();
+        donor.execute("file.import_audio", &json!({"path": dir.join("take.wav"), "link": true})).unwrap();
+        donor.session_mut().sources[0].frames *= 2;
+        let path = dir.join("Donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut donor, &path).unwrap();
+
+        let mut e = Engine::default();
+        e.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        let reply = e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        assert_eq!(reply["missing"].as_array().unwrap().len(), 1, "{reply}");
+        let saved = dir.join("Mix/Song.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut e, &saved).unwrap();
+        let mut again = Engine::default();
+        assert_eq!(crate::io::open_session(&mut again, saved).unwrap(), Vec::<String>::new());
+        assert!(again.session().pool.get(again.session().sources[0].id).is_some());
+    }
+
     #[test]
     fn import_session_data_brings_auto_rename_schemes_under_new_keys() {
         let dir = std::env::temp_dir().join(format!("sc-import-names-{}", std::process::id()));
@@ -1152,5 +1225,46 @@ mod tests {
         assert_eq!(src.name, "hit");
         assert!(e.session().pool.get(sample).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `tracks` of `donor`, imported into a session that has a track already.
+    fn import_from(donor: &mut Engine, name: &str, tracks: &[&str]) -> Engine {
+        let dir = std::env::temp_dir().join(format!("sc-import-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Vox"})).unwrap();
+        e.execute("file.import_session_data", &json!({"path": path, "tracks": tracks})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        e
+    }
+
+    #[test]
+    fn import_session_data_keeps_tracks_in_the_folders_that_come_along() {
+        let mut donor = Engine::default();
+        for name in ["Kick", "Snare", "Bass"] {
+            donor.execute("track.new", &json!({"name": name})).unwrap();
+        }
+        donor.execute("track.move_to_new_folder", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+        donor.execute("track.move_to_new_folder", &json!({"tracks": ["Drums", "Bass"], "name": "Rhythm"})).unwrap();
+        let e = import_from(&mut donor, "folders", &["Bass", "Kick", "Snare", "Drums"]);
+        let s = e.session();
+        let tracks: Vec<_> = s.tracks.iter().map(|t| (t.name.as_str(), t.folder.map(|f| s.track(f).unwrap().name.as_str()))).collect();
+        assert_eq!(tracks, [("Vox", None), ("Bass", None), ("Drums", None), ("Kick", Some("Drums")), ("Snare", Some("Drums"))]);
+    }
+
+    #[test]
+    fn import_session_data_keeps_tracks_on_the_vca_masters_that_come_along() {
+        let mut donor = Engine::default();
+        for (name, kind) in [("Kick", "audio"), ("Bass", "audio"), ("Drums", "vca"), ("Low", "vca")] {
+            donor.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+        }
+        donor.execute("track.vca", &json!({"tracks": ["Kick"], "vca": "Drums"})).unwrap();
+        donor.execute("track.vca", &json!({"tracks": ["Bass"], "vca": "Low"})).unwrap();
+        let e = import_from(&mut donor, "vcas", &["Kick", "Bass", "Drums"]);
+        let track = |name| e.session().track_by_name(name).unwrap();
+        assert_eq!(track("Kick").mixer.vca, Some(track("Drums").id.0));
+        assert_eq!(track("Bass").mixer.vca, None);
     }
 }
