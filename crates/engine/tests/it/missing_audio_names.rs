@@ -95,3 +95,29 @@ fn undo_after_files_were_written_again_keeps_each_sources_audio() {
     let levels: Vec<_> = s.sources.iter().map(|src| s.pool.get(src.id).map(|a| a.buffer.channels[0][0])).collect();
     assert_eq!(levels, [Some(0.5), Some(0.25)]);
 }
+
+/// Saved into another folder, a missing file is still looked for in the old one: its name is free here.
+#[test]
+fn a_missing_file_keeps_no_name_in_another_folder() {
+    let dir = Folder::new("missing-name-elsewhere");
+    let mut e = with_a_missing_file(&dir.0.join("Old/Song.scraft"), "Vox");
+    add(&mut e, "Vox", -0.25);
+    save(&mut e, &dir.0.join("New/Song.scraft"));
+    assert!(dir.0.join("New/Audio Files/Vox.wav").is_file());
+}
+
+/// The last name there is can still be used: no source has it yet while the save looks for one.
+#[test]
+fn a_save_can_use_the_last_free_name() {
+    let dir = Folder::new("missing-name-last");
+    let audio = dir.0.join("Audio Files");
+    std::fs::create_dir_all(&audio).unwrap();
+    std::fs::write(audio.join("Vox.wav"), "").unwrap();
+    for k in 1..9_999 {
+        std::fs::write(audio.join(format!("Vox_{k:02}.wav")), "").unwrap();
+    }
+    let mut e = Engine::default();
+    add(&mut e, "Vox", 0.5);
+    save(&mut e, &dir.0.join("Song.scraft"));
+    assert!(audio.join("Vox_9999.wav").is_file());
+}

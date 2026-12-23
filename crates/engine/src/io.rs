@@ -1344,15 +1344,25 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
         session_size(p.display(), size, true)?;
         None
     };
-    let named = named_files(&s);
-    // A file that went away while the session is open is written again below. Undo can go back to the
-    // name it had, so only its own source gets that name.
-    let had = |(i, src): (usize, &Source)| (same_dir && !src.unsaved && !linked(src)).then(|| Some((i, file_name(src)?))).flatten();
-    let had: Vec<(usize, String)> = session.sources.iter().enumerate().filter_map(had).collect();
+    // The names in the new folder that sources (by their place in the list) play from, on disk or missing.
+    let mut names: HashMap<String, Vec<usize>> = HashMap::new();
+    let to_write: HashSet<usize> = pending.iter().flat_map(|(_, _, sources)| sources.iter().copied()).collect();
+    for (i, (src, before)) in s.sources.iter().zip(&session.sources).enumerate().filter(|(_, (src, _))| !linked(src)) {
+        // A file that went away while the session is open is written again below. Undo can go back to
+        // the name it had, so only its own source gets that name.
+        let (src, here) = if to_write.contains(&i) {
+            (before, same_dir && !before.unsaved)
+        } else {
+            let path = Path::new(&src.path);
+            (src, same_dir || path.is_relative() || path.parent().is_some_and(|d| same_path(d, &audio_dir)))
+        };
+        if let Some(name) = file_name(src).filter(|_| here) {
+            names.entry(name).or_default().push(i);
+        }
+    }
     let mut written = 0;
     for (stem, audio, sources) in &pending {
-        let mut named = named.clone();
-        named.extend(had.iter().filter(|(i, _)| !sources.contains(i)).map(|(_, name)| name.clone()));
+        let named = |name: &str| names.get(&fold_case(name)).is_some_and(|by| by.iter().any(|i| !sources.contains(i)));
         make_dir(&audio_dir)?;
         let (name, new) = match soundcraft_mix::streamed(audio) {
             // A take played from disk (a long import, a long recording) can be larger than memory:
@@ -1649,14 +1659,14 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// Store `bytes` as the first of `<stem>.wav`, `<stem>_01.wav`, … in `dir` that is free or already
 /// holds exactly these bytes, so saving never replaces audio; returns the name and whether it was
-/// written. Where the automation roots allow writing in `dir` but not reading (only a write root),
+/// written. A name that is `named` by other audio isn't free while its file is missing. Where the automation roots allow writing in `dir` but not reading (only a write root),
 /// an existing file is never compared, so each save writes a new numbered WAV.
-fn store_wav(dir: &Path, stem: &str, bytes: &[u8], named: &std::collections::HashSet<String>) -> Result<(String, bool)> {
+fn store_wav(dir: &Path, stem: &str, bytes: &[u8], named: &dyn Fn(&str) -> bool) -> Result<(String, bool)> {
     use std::io::Write;
     for k in 0..10_000u32 {
         let name = if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
         let path = dir.join(&name);
-        if named.contains(&fold_case(&name)) && std::fs::symlink_metadata(&path).is_err() {
+        if named(&name) && std::fs::symlink_metadata(&path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
             continue;
         }
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -1695,13 +1705,7 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8], named: &std::collections::Has
 /// free name, through the write roots' check and never over an existing one; a failure removes the
 /// part written. Returns the file's name and whether it is new.
 #[cfg(not(target_arch = "wasm32"))]
-fn store_streamed(
-    dir: &Path,
-    stem: &str,
-    st: &soundcraft_mix::StreamedAudio,
-    rate: u32,
-    named: &std::collections::HashSet<String>,
-) -> Result<(String, bool)> {
+fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32, named: &dyn Fn(&str) -> bool) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
     // A copy already there is reused under the spelling it has on disk, which the session then
     // records, so the folder still opens on a volume that tells names apart by case. The listing
@@ -1750,7 +1754,7 @@ fn store_streamed(
     }
     for k in 0..10_000u32 {
         let path = dir.join(name(k));
-        if std::fs::symlink_metadata(&path).is_ok() || named.contains(&fold_case(&name(k))) {
+        if std::fs::symlink_metadata(&path).is_ok() || named(&name(k)) {
             continue;
         }
         let Some(f) = create_new_file(&path)? else { continue };
