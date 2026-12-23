@@ -187,7 +187,8 @@ pub(crate) struct Picked {
 pub(crate) fn open_device(want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Result<Picked, String> {
     use cpal::traits::DeviceTrait;
     let host = devices::host(cfg, true);
-    let device = devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?;
+    let output = crate::host::interface_id(crate::host::Direction::Output, &host, cfg.output.as_deref());
+    let device = devices::device(&host, output.as_deref(), true).ok_or_else(|| "no output device".to_string())?;
     let name = devices::device_name(&device).unwrap_or_else(|| "Audio device".into());
     // Prefer a config at the chosen (else session) rate; else the device default (we resample).
     let want_ch = want_ch.max(2);
@@ -195,8 +196,8 @@ pub(crate) fn open_device(want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Re
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
     // On JACK with an interface chosen: as many channels as the interface has ports (up to what
     // the session plays), so a one-port interface gets a mono stream the mix folds into.
-    let ports = crate::host::group_ports(crate::host::Direction::Output, &host, cfg.output.as_deref());
-    let wired = wire_target(cfg.output.as_deref(), ports).map(str::to_string);
+    let ports = crate::host::group_ports(crate::host::Direction::Output, &host, output.as_deref());
+    let wired = wire_target(output.as_deref(), ports).map(str::to_string);
     // On JACK's default output, one port gets a mono stream too: a stereo one would lose its
     // right side.
     let default_ports = if wired.is_none() { crate::host::default_ports(crate::host::Direction::Output, &host) } else { None };

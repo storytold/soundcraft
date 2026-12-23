@@ -271,14 +271,15 @@ impl Recorder {
                 "the chosen input is a JACK interface and the audio system in use is {host_name}. Choose an input in Setup › Playback Engine"
             ));
         }
-        let device = crate::devices::device(&host, audio.input.as_deref(), false).ok_or("no audio input device")?;
+        let input = crate::host::interface_id(crate::host::Direction::Input, &host, audio.input.as_deref());
+        let device = crate::devices::device(&host, input.as_deref(), false).ok_or("no audio input device")?;
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
         // At the chosen rate when the device offers it, so input and output run together: the
         // best format first, then the most channels.
         let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
         // On JACK with an interface chosen: one channel per port of it, so every input of the
         // interface is recorded from its own port and none of another's.
-        let grouped = match crate::host::group_ports(crate::host::Direction::Input, &host, audio.input.as_deref()) {
+        let grouped = match crate::host::group_ports(crate::host::Direction::Input, &host, input.as_deref()) {
             Some(ports) => {
                 let rates: Vec<u32> = audio.sample_rate.into_iter().chain(device.default_input_config().ok().map(|d| d.sample_rate())).collect();
                 Some(port_group_input_config(&configs, &rates, ports)?)
@@ -329,9 +330,9 @@ impl Recorder {
         // stream that is not on it would record another input: no input, rather than that.
         // Before it starts (its ports are there once it is built), so the monitor never hears
         // the system ports first.
-        crate::host::wire_stream(crate::host::Direction::Input, &host, audio.input.as_deref())?;
+        crate::host::wire_stream(crate::host::Direction::Input, &host, input.as_deref())?;
         // Named only now: an interface that was plugged in meanwhile is wired too.
-        let name = crate::host::stream_name(name, audio.input.as_deref(), crate::host::default_ports(crate::host::Direction::Input, &host));
+        let name = crate::host::stream_name(name, input.as_deref(), crate::host::default_ports(crate::host::Direction::Input, &host));
         stream.play().map_err(|e| e.to_string())?;
         log::info!("audio input: {name} ({host_name}) @ {} Hz, {channels} ch, {format}", config.sample_rate);
         let seen = (0, Instant::now());

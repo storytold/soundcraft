@@ -84,6 +84,16 @@ pub(crate) fn server_config(ports: usize, rate: u32, buffer: u32) -> cpal::Suppo
     cpal::SupportedStreamConfigRange::new(channels, rate, rate, size, cpal::SampleFormat::F32)
 }
 
+/// The id of the interface listed as `name` now, if one is.
+pub(super) fn id_of(direction: Direction, name: &str) -> Option<String> {
+    let client = client().ok()?;
+    id_among(&hardware_ports(&client, direction), name)
+}
+
+fn id_among(ports: &[String], name: &str) -> Option<String> {
+    grouped(ports).into_iter().find(|(group, _)| tidy_group(group) == name).map(|(group, _)| format!("{JACK_PORTS}{group}"))
+}
+
 /// How many ports the group `id` names has now; `None` when it has none (the interface is
 /// unplugged) or `id` names no group.
 pub(super) fn port_count(direction: Direction, id: &str) -> Option<usize> {
@@ -334,6 +344,14 @@ mod tests {
         let mixed = names(&["b:1", "a:1", "b:2", "b:1", "a:1"]);
         assert_eq!(grouped(&mixed), [("b", 2), ("a", 1)]);
         assert!(grouped(&[]).is_empty());
+    }
+
+    /// `setup.hardware` takes the name a device is listed under: on JACK it played on the default.
+    #[test]
+    fn an_interface_is_found_by_the_name_it_is_listed_under() {
+        let ports = names(&["Webcam: Mono:capture_MONO", "Scarlett 2i2 Direct Scarlett 2i2 USB:capture_FL"]);
+        assert_eq!(id_among(&ports, "Scarlett 2i2 Direct USB").as_deref(), Some("jack-ports:Scarlett 2i2 Direct Scarlett 2i2 USB"));
+        assert_eq!(id_among(&ports, "Scarlett"), None);
     }
 
     #[test]

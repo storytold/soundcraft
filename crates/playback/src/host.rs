@@ -356,6 +356,19 @@ fn tidy(raw: &Raw, direction: Direction) -> Option<(String, Vec<String>, bool)> 
     Some((name, detail, monitor))
 }
 
+/// `device` as streams open it: on JACK, the name an interface is listed under becomes its id,
+/// since commands may give either and cpal knows neither. Anything else stays as it is.
+pub(crate) fn interface_id(direction: Direction, host: &cpal::Host, device: Option<&str>) -> Option<String> {
+    #[cfg(all(feature = "jack", not(target_arch = "wasm32")))]
+    if host.id() == cpal::HostId::Jack
+        && let Some(id) = device.and_then(|name| jack_ports::id_of(direction, name))
+    {
+        return Some(id);
+    }
+    let _ = (direction, host);
+    device.map(str::to_string)
+}
+
 /// Before a stream of `direction` opens on `host`: how many ports the JACK interface `device`
 /// names has, which is how many channels the stream should have. A stream with more would leave
 /// channels unconnected (a stereo mix on a one-port interface would lose its right side) and one
