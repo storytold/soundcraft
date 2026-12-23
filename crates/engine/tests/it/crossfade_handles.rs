@@ -207,3 +207,23 @@ fn extending_a_stretched_clip_start_never_leaves_its_file() {
         }
     }
 }
+
+#[test]
+fn a_fast_clip_whose_file_ends_inside_a_sample_s_span_counts_that_sample_as_handle() {
+    // A plays 500 timeline samples at double speed from a 1001-frame file: the sample at 500 reads
+    // frame 1000, the file's last, so one sample of audio remains past A's end.
+    let mut e = Engine::default();
+    let t = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+    let s = e.session_mut();
+    s.sources.push(source(1, 1001));
+    s.sources.push(source(2, 1000));
+    let (a, b) = (s.new_clip_id(), s.new_clip_id());
+    let mut ca = Clip::audio(a, "a", SourceId(1), 0, 0, 500);
+    ca.stretch = 0.5;
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips = vec![ca, Clip::audio(b, "b", SourceId(2), 0, 500, 500)];
+    let r = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 400, "end": 600})).unwrap();
+    assert_eq!(r["skipped"].as_u64().unwrap_or(0), 0, "{r}");
+    assert_eq!(fade_spans(&e, [a, b]), ((500, 501), (500, 501)));
+    let ca = e.session().find_clip(a).unwrap().1.clone();
+    assert!(last_frame(&ca) < 1001, "A reads past its file: {ca:?}");
+}

@@ -582,6 +582,13 @@ fn timeline_len(n: Samples, stretch: f64) -> Samples {
     if stretch.is_finite() && stretch > 0.0 && (stretch - 1.0).abs() >= 1e-9 { (n as f64 * stretch).floor() as Samples } else { n }
 }
 
+/// Timeline samples a clip with the given `stretch` can play from `n` file samples: every sample
+/// whose first frame (`rel / stretch`, rounded down) is inside them, so the last one counts when
+/// the file ends part-way through its span. [`timeline_len`] rounds that down instead.
+fn playable_len(n: Samples, stretch: f64) -> Samples {
+    if stretch.is_finite() && stretch > 0.0 && (stretch - 1.0).abs() >= 1e-9 { (n as f64 * stretch).ceil() as Samples } else { n }
+}
+
 /// The last file frame a clip plays from: the mixer reads `offset + rel / stretch`.
 fn last_frame(c: &Clip) -> Samples {
     let rel = c.length.saturating_sub(1);
@@ -1305,7 +1312,7 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
     // clip from `offset + rel / stretch`, so each file sample spans `stretch` timeline samples.
     let handles = |c: &Clip| {
         let n = material.iter().find(|m| m.0 == c.id).and_then(|m| m.1);
-        let after = n.map_or(0, |n| timeline_len(n.saturating_sub(c.source_offset()), c.stretch).saturating_sub(c.length));
+        let after = n.map_or(0, |n| playable_len(n.saturating_sub(c.source_offset()), c.stretch).saturating_sub(c.length));
         (after.max(0), timeline_len(c.source_offset(), c.stretch).max(0))
     };
     // Whether `c`, extended from `was`, still plays every sample from inside its file. Extending
