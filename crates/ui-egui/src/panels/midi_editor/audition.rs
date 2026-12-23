@@ -534,6 +534,31 @@ mod tests {
         assert_eq!(ons, 1, "and not struck again: {:?}", calls(&app));
     }
 
+    /// The audio device is reopened (lost, reconnected, changed) while a key is held: the old
+    /// player's Stop silenced the note, and the new player never had it.
+    #[test]
+    fn a_key_held_while_the_player_is_replaced_goes_dark_and_is_not_struck_again() {
+        let (mut app, a, _) = app();
+        with_player(&mut app);
+        app.engine.live_audio = true;
+        app.last_rev = app.engine.revision;
+        let ctx = egui::Context::default();
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert_eq!(app.midi.audition.sounding(a), Some(60));
+        let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+        player.silent = false;
+        app.set_player(Some(player));
+        assert_eq!(app.midi.audition.sounding(a), None, "the old player's Stop cut the note, so its key is not lit");
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert_eq!(app.midi.audition.sounding(a), None, "still dark while the pointer holds it");
+        let ons = calls(&app).iter().filter(|c| c.1 == Some(60) && c.2).count();
+        assert_eq!(ons, 1, "and not struck again: {:?}", calls(&app));
+        // Let go, press again: it sounds on the new player.
+        pass(&mut app, &ctx, true, |_| {});
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert_eq!(app.midi.audition.sounding(a), Some(60));
+    }
+
     #[test]
     fn a_stop_darkens_a_held_key_whose_note_it_cut_and_does_not_strike_it_again() {
         let (mut app, a, _) = app();
