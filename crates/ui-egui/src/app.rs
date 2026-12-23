@@ -352,10 +352,7 @@ impl SoundApp {
             self.last_gen_count = self.engine.state_generation_count();
             // Auditions that changed with the session (an insert moved while auditioned) go in the
             // same message, so playback never pairs the new session with the old slots.
-            let auditions = (self.engine.auditions_rev() != self.last_audition_rev).then(|| {
-                self.last_audition_rev = self.engine.auditions_rev();
-                self.engine.auditions()
-            });
+            let auditions = self.audition_changes();
             if let Some(p) = &self.player {
                 p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
             }
@@ -619,6 +616,15 @@ impl SoundApp {
                 let _ = self.engine.execute("mix.insert_audition", &serde_json::json!({"track": t.0, "insert": slot}));
             }
         }
+    }
+
+    /// The auditions if they changed since playback was last given them, taken as given: they go in
+    /// the same message as a session, so playback never pairs a session with the old slots.
+    pub(crate) fn audition_changes(&mut self) -> Option<soundcraft_mix::Auditions> {
+        (self.engine.auditions_rev() != self.last_audition_rev).then(|| {
+            self.last_audition_rev = self.engine.auditions_rev();
+            self.engine.auditions()
+        })
     }
 
     /// A plugin window that closed, by any path, stops its insert's audition (a band held soloed
