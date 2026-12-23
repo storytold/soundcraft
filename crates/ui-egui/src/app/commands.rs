@@ -271,6 +271,7 @@ impl SoundApp {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
+                    "edit.fades_create" => self.report_fades(&v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
@@ -322,6 +323,20 @@ impl SoundApp {
             && let Some(p) = params.as_object_mut()
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
+        }
+    }
+
+    /// Says when Create Fades made a crossfade shorter than the selection, or left a boundary
+    /// alone, because a clip has too little audio past it. The message is also heard through the
+    /// status line's live region, as a repeat of it is.
+    fn report_fades(&mut self, v: &Value) {
+        let count = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
+        if count("skipped") > 0 {
+            self.ui.status = crate::localization::text("Some crossfades were not created: neither clip has audio past the boundary").to_string();
+            self.ui.announce_status();
+        } else if count("shortened") > 0 {
+            self.ui.status = crate::localization::text("Crossfade shortened to the audio both clips have past the boundary").to_string();
+            self.ui.announce_status();
         }
     }
 }
