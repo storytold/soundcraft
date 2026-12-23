@@ -206,6 +206,24 @@ mod tests {
         assert_eq!(e.session().tracks[0].mixer.inserts[2].as_ref().unwrap().state, None);
     }
 
+    /// The session open before can have had the same plugin in the same slot of the same track, with other settings.
+    #[test]
+    fn a_session_opened_gives_each_of_its_plugin_slots_a_generation_not_seen_before() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        e.execute("mix.instrument", &json!({"track": "Keys", "plugin": "sampler"})).unwrap();
+        e.execute("mix.insert", &json!({"track": "Keys", "plugin": "gain", "slot": 2})).unwrap();
+        let (saved, track) = (e.session().clone(), e.session().tracks[0].id);
+        let slots = [2, soundcraft_mix::INSTRUMENT_SLOT];
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..3 {
+            for slot in slots {
+                assert!(seen.insert((slot, e.state_generation(track, slot))), "slot {slot} goes on with the last session's instance");
+            }
+            e.replace_session(saved.clone());
+        }
+    }
+
     #[test]
     fn held_params_share_the_state_revision_and_one_undo_step() {
         let mut e = Engine::default();

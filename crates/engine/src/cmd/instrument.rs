@@ -363,6 +363,27 @@ mod tests {
         assert!(played > silent + 1e-3, "the MIDI track's instrument sounds: {silent} -> {played}");
     }
 
+    /// *Track › Commit* did nothing for a MIDI track, whose instrument sounds as that of an instrument track does.
+    #[test]
+    fn committing_a_midi_track_keeps_the_sound_of_its_instrument() {
+        let mut e = Engine::default();
+        let t = track(&mut e, "midi");
+        let commit = |e: &mut Engine| e.execute("track.commit", &json!({"tracks": [t.0]})).unwrap()["tracks"].clone();
+        rms_of_a_note(&mut e, t, 1);
+        assert_eq!(commit(&mut e), json!([]), "without an instrument there is no sound to commit");
+        e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth"})).unwrap();
+        let sound = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, 96_000), 1024);
+        let before = sound(&e);
+        let committed = commit(&mut e);
+        assert_eq!(committed.as_array().map(Vec::len), Some(1), "{committed}");
+        assert!(e.session().track(t).unwrap().inactive, "the audio track plays instead of the MIDI track");
+        let after = sound(&e);
+        let loudest = before.iter().flatten().fold(0.0f32, |max, x| max.max(x.abs()));
+        assert!(loudest > 0.01, "the note sounds: {loudest}");
+        let apart = before.iter().flatten().zip(after.iter().flatten()).fold(0.0f32, |max, (a, b)| max.max((a - b).abs()));
+        assert!(apart < loudest * 0.005, "{apart} of {loudest}");
+    }
+
     /// Instrument and MIDI tracks both have an instrument slot, so an instrument goes between any
     /// two of them (#2886).
     #[test]

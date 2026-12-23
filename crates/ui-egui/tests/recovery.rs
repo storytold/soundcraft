@@ -291,7 +291,7 @@ fn a_session_opens_with_the_crashed_plugin_switched_off_and_its_settings_kept() 
         let refused = h.state_mut().run(command, point).unwrap_err();
         assert!(refused.contains("plugins.load_again"), "a value its range isn't known for: {refused}");
     }
-    let bounce = json!({"path": dir.join("Mix.wav"), "end": 4800});
+    let bounce = json!({"path": dir.join("Mix.wav"), "end": 4800, "replace": true});
     assert_eq!(h.state_mut().run("file.bounce_mix", bounce.clone()).unwrap()["left_out"], json!(["Fixture Gain"]));
     h.state_mut().run("session.save", json!({})).unwrap();
     let mut again = launch(&dir.join("Autosave"));
@@ -367,7 +367,7 @@ fn a_switched_off_instrument_is_not_committed_unasked_nor_written_over() {
     let without = "Rendered without Fixture Synth, switched off after a crash.";
     assert_eq!(h.state().ui.status, without);
     h.state_mut().run("edit.undo", json!({})).unwrap();
-    soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav"), "end": 4800}));
+    soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav"), "end": 4800, "replace": true}));
     for _ in 0..500 {
         h.run_steps(1);
         if h.state().bounce.is_none() {
@@ -422,7 +422,7 @@ fn a_switched_off_plugin_that_plays_no_part_is_not_missed() {
         (insert.bypass, insert.active) = (bypass, active);
         let case = format!("bypass {bypass}, active {active}, track inactive {inactive}");
         assert_eq!(app.dialogs.open_commit(&app.engine, "track.commit", vec![soundcraft_model::TrackId(id)]), missed, "{case}");
-        let reply = app.run("file.bounce_mix", json!({"path": dir.join("Mix.wav"), "end": 4800})).unwrap();
+        let reply = app.run("file.bounce_mix", json!({"path": dir.join("Mix.wav"), "end": 4800, "replace": true})).unwrap();
         assert_eq!(reply.get("left_out").is_some(), missed, "{case}");
     }
     release("CLAP", "Fixture Gain");

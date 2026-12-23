@@ -170,6 +170,9 @@ mod api {
     pub fn held_name(id: &str) -> Option<String> {
         registry::held_name(id)
     }
+    pub fn mono_to_stereo(id: &str) -> bool {
+        registry::mono_to_stereo(id)
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
     }
@@ -241,6 +244,9 @@ mod api {
     }
     pub fn held_name(_id: &str) -> Option<String> {
         None
+    }
+    pub fn mono_to_stereo(_id: &str) -> bool {
+        false
     }
     pub fn shutdown() {}
 }
@@ -412,6 +418,12 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 /// (`soundcraft_dsp::plugin_activity::hold`).
 pub fn held_name(id: &str) -> Option<String> {
     api::held_name(id)
+}
+
+/// Whether a `clap:<id>` plugin turns a mono input into a stereo output. Learned with its
+/// [`plugin_info`]; false for one that can't be loaded.
+pub fn mono_to_stereo(id: &str) -> bool {
+    api::mono_to_stereo(id)
 }
 
 /// For the app's exit: stops the scan helper processes that are running and starts no more, so a
