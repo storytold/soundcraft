@@ -96,6 +96,34 @@ fn a_cut_after_undoing_a_duplicate_takes_no_other_note() {
     assert_eq!(notes(&clip(&h).0), notes(&before), "the cut took notes the selection never showed");
 }
 
+/// A paste by an agent or another caller of the command moves the notes behind it: the selection stays on its notes.
+#[test]
+fn a_paste_from_outside_the_roll_keeps_the_selection_on_its_notes() {
+    let mut h = harness();
+    let last = notes(&clip(&h).0).len() - 1;
+    let id = clip(&h).0.id.0;
+    let app = h.state_mut();
+    app.midi.selected = vec![last];
+    app.run("midi.notes_copy", json!({"clip": id, "indices": [0]})).unwrap();
+    let selected = notes(&clip(&h).0)[last];
+    h.state_mut().run("midi.notes_paste", json!({"clip": id, "at_ticks": 7})).unwrap();
+    let now: Vec<_> = h.state().midi.selected.iter().map(|&i| notes(&clip(&h).0)[i]).collect();
+    assert_eq!(now, [selected]);
+}
+
+/// On a Mac, Cmd+Ctrl+D is Fade to Start, not Duplicate.
+#[test]
+fn the_mac_fade_chord_duplicates_no_note() {
+    let mut h = harness();
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let before = notes(&clip(&h).0).len();
+    let command = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
+    press(&mut h, Key::D, command);
+    assert_eq!(notes(&clip(&h).0).len(), before + 2, "Cmd+D duplicates");
+    press(&mut h, Key::D, Modifiers { ctrl: true, ..command });
+    assert_eq!(notes(&clip(&h).0).len(), before + 2, "Cmd+Ctrl+D duplicated the notes");
+}
+
 #[test]
 fn alt_right_lengthens_and_plus_nudges_the_selected_notes_only() {
     let mut h = harness();

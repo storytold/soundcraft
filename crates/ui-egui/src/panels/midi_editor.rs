@@ -354,6 +354,22 @@ impl Fingerings {
         Some(key)
     }
 
+    /// Notes were added to `clip` at `indices` (ascending) by one command: see [`Self::note_added`]. Only those that
+    /// share a tick and pitch with a remembered string matter.
+    pub(crate) fn notes_added(&mut self, s: &Session, clip: ClipId, indices: impl Iterator<Item = u64>) {
+        let known: std::collections::HashSet<(i64, u8)> = self.order.iter().filter(|k| k.0 == clip.0).map(|k| (k.1, k.2)).collect();
+        if known.is_empty() {
+            return;
+        }
+        let Some(notes) = clip_notes(s, clip) else { return };
+        for index in indices {
+            let note = usize::try_from(index).ok().and_then(|i| notes.get(i));
+            if note.is_some_and(|n| known.contains(&(n.start, n.pitch))) {
+                self.note_added(s, clip, index);
+            }
+        }
+    }
+
     /// Remember `string` for `key`, as the newest entry.
     pub(crate) fn remember(&mut self, key: FingerKey, string: usize) {
         if self.strings.insert(key, string).is_some()
@@ -1861,6 +1877,26 @@ mod tests {
         // One key per note, each the note's place among those at its tick: no note looks back.
         assert!(keys.iter().enumerate().all(|(i, k)| k.3 as usize == i));
         assert_eq!(Fingerings::key(ClipId(1), &notes, 4321), Some(keys[4321]), "the one-note key agrees");
+    }
+
+    /// A pasted note may sort ahead of a fretted one of the same pitch and tick: the string stays with the fretted note.
+    #[test]
+    fn a_pasted_note_does_not_take_the_string_of_the_note_it_lands_on() {
+        for shorter_by in [-10, 0, 10] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let track = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].clone();
+            let clip = app.run("midi.new_clip", json!({"track": track})).unwrap()["clip"].as_u64().unwrap();
+            app.run("midi.fret_write", json!({"clip": clip, "string": 2, "fret": 5, "start_ticks": 0, "length_ticks": 480})).unwrap();
+            app.run("midi.notes_copy", json!({"clip": clip, "indices": [0]})).unwrap();
+            let fretted = clip_notes(app.engine.session(), ClipId(clip)).unwrap()[0];
+            let copied = &mut app.engine.note_clipboard.notes[0];
+            (copied.velocity, copied.length) = (1, fretted.length - shorter_by);
+            app.run("midi.notes_paste", json!({"clip": clip, "at_ticks": 0})).unwrap();
+            let notes = clip_notes(app.engine.session(), ClipId(clip)).unwrap();
+            let strings: Vec<_> =
+                notes.iter().zip(Fingerings::keys(ClipId(clip), notes)).map(|(n, k)| (n.velocity, app.midi.fingering.get(&k))).collect();
+            assert!(strings.contains(&(fretted.velocity, Some(1))) && strings.contains(&(1, None)), "{shorter_by}: {strings:?}");
+        }
     }
 
     #[test]

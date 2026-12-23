@@ -25,6 +25,13 @@ impl SoundApp {
     /// remembers its string for every caller, panel or automation alike (the parameter counts
     /// strings from 1, high E; the store from 0).
     fn note_fingering(&mut self, id: &str, params: &Value, v: &Value) {
+        if matches!(id, "midi.notes_paste" | "midi.notes_duplicate") {
+            let added = v["indices"].as_array().into_iter().flatten().filter_map(Value::as_u64);
+            if let Some(clip) = params["clip"].as_u64() {
+                self.midi.fingering.notes_added(self.engine.session(), soundcraft_model::ClipId(clip), added);
+            }
+            return;
+        }
         if !matches!(id, "midi.note_add" | "midi.fret_write") {
             return;
         }
@@ -161,9 +168,24 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
-        // The piano roll selects notes by index: undo, redo, a fret write and a step edit (from
-        // their view or an agent) can move them.
-        let notes_move = matches!(id, "edit.undo" | "edit.redo" | "midi.fret_write" | "midi.step_set");
+        // The piano roll selects notes by index: undo, redo, a fret write, a step edit and the note and range edits
+        // (from their view or an agent) can move them. The roll's own edits then select what the command returns.
+        let edits_notes = matches!(
+            id,
+            "midi.fret_write"
+                | "midi.step_set"
+                | "midi.notes_cut"
+                | "midi.notes_paste"
+                | "midi.notes_duplicate"
+                | "midi.notes_split"
+                | "midi.notes_join"
+                | "midi.notes_fix_overlaps"
+                | "midi.notes_set"
+                | "midi.range_cut"
+                | "midi.range_delete"
+                | "midi.range_insert"
+        );
+        let notes_move = edits_notes || matches!(id, "edit.undo" | "edit.redo");
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
@@ -208,7 +230,7 @@ impl SoundApp {
                     self.midi.band = None;
                 }
                 if let Some(before) = before_history
-                    && (v["undone"] == true || v["redone"] == true || matches!(id, "midi.fret_write" | "midi.step_set"))
+                    && (v["undone"] == true || v["redone"] == true || edits_notes)
                 {
                     midi_editor::reconcile_note_history(self, &before);
                 }
