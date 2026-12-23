@@ -1,8 +1,9 @@
+use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
-use soundcraft_model::{AutoParam, Route, Track, TrackId};
+use soundcraft_model::{AutoParam, Insert, Route, Track, TrackId};
 use soundcraft_ui_egui::edit_window::HEADER_W;
 use soundcraft_ui_egui::{Gesture, MainWindow, Services, SoundApp};
 
@@ -114,8 +115,15 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
     click(&mut h, remove);
     assert_eq!(insert(&h, 1), None);
 
-    let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    // A click on an empty slot opens the slot panel for it; the quick menu is on right-click.
     click(&mut h, slot(2));
+    assert!(h.state().ui.show_plugin_slot);
+    assert_eq!(h.state().plugin_slot.slot, Some((kick, 2)));
+    h.state_mut().ui.show_plugin_slot = false;
+    step(&mut h);
+
+    let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    press(&mut h, slot(2), PointerButton::Secondary, Modifiers::NONE);
     let category = h.get_by_label(&format!("{:?}", plugin.category)).rect().center();
     h.state_mut().synthetic.push(Event::PointerMoved(category));
     for _ in 0..10 {
@@ -126,7 +134,7 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
     assert_eq!(insert(&h, 2).as_deref(), Some(plugin.id));
 }
 
-/// Short tracks draw insert slots as squares that still open, bypass and open the add-plugin menu.
+/// Short tracks draw insert slots as squares that still open, bypass, open the slot panel and the quick menu.
 #[test]
 fn short_tracks_show_insert_slots_as_squares() {
     let (mut h, kick, row) = harness("Kick", "small", "view.edit_inserts_ae");
@@ -139,8 +147,91 @@ fn short_tracks_show_insert_slots_as_squares() {
     assert!(bypassed(&h, 0));
 
     click(&mut h, square(4));
+    assert_eq!(h.state().plugin_slot.slot, Some((kick, 4)), "a click opens the slot panel for the square");
+    h.state_mut().ui.show_plugin_slot = false;
+    step(&mut h);
+    press(&mut h, square(4), PointerButton::Secondary, Modifiers::NONE);
     let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     assert!(h.query_by_label(&format!("{:?}", plugin.category)).is_some());
+}
+
+/// A plugin's parameter submenu in the track view selector is a bounded scroll list, so a
+/// parameter near the end of a long table stays reachable (the #1703 review's window-height case).
+#[test]
+fn a_long_param_submenu_scrolls_to_its_last_item() {
+    let size = vec2(1600.0, 420.0);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("view.edit_inserts_ae", json!({})).unwrap();
+    app.run("track.height", json!({"tracks": ["Kick"], "height": "medium"})).unwrap();
+    let id = app.engine.session().track_by_name("Kick").unwrap().id;
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(size).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).map(|(_, r)| *r).unwrap();
+    let last = soundcraft_dsp::plugin_info("eq_7band").unwrap().params.last().unwrap().name;
+
+    click(&mut h, pos2(row[0] + 69.5, row[1] + 47.5));
+    let item = h.get_by_label("EQ 7-Band").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(item));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let bottom = |h: &Harness<'_, SoundApp>| h.query_by_label_contains(last).map(|n| n.rect().bottom());
+    assert!(bottom(&h).is_none_or(|b| b > size.y), "`{last}` starts out of view: {bottom:?}", bottom = bottom(&h));
+
+    // Scroll inside the submenu, whose first row is the pointer's hover target.
+    let over = h.get_by_label("Input").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(over));
+    step(&mut h);
+    for _ in 0..40 {
+        h.state_mut().synthetic.push(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -3.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        step(&mut h);
+    }
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(bottom(&h).is_some_and(|b| b <= size.y), "scrolling the submenu brings `{last}` into view");
+
+    let at = h.get_by_label(last).rect().center();
+    click(&mut h, at);
+    assert_eq!(kick(&h).view, format!("plugin:a:{}", soundcraft_dsp::plugin_info("eq_7band").unwrap().params.last().unwrap().id));
+}
+
+#[test]
+fn hosted_param_menu_lists_only_automatable_params() {
+    crate::track_preset_state::install_clap_fixture();
+    let (mut h, kick_id, row) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().engine.session_mut().track_mut(kick_id).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+
+    click(&mut h, pos2(row[0] + 69.5, row[1] + 47.5));
+    let item = h.get_by_label("Fixture Gain").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(item));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(h.query_by_label("Gain").is_some());
+    assert!(h.query_by_label("Mode").is_none());
+
+    let gain = h.get_by_label("Gain").rect().center();
+    click(&mut h, gain);
+    assert_eq!(kick(&h).view, "plugin:a:7");
 }
 
 #[test]
@@ -589,4 +680,29 @@ fn a_track_on_a_surround_output_keeps_a_text_only_pan() {
     press(&mut h, pan_at(row), PointerButton::Primary, ALT);
     assert_eq!(kick(&h).mixer.pan, [0.5]);
     assert_eq!(undo_steps(&h), before);
+}
+
+/// The Instruments column has the MIDI input of an instrument track, the one its Input selector in the I/O column has (#1921).
+#[test]
+fn an_instrument_tracks_midi_input_is_picked_in_the_instruments_column() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Pad".into()]));
+    for (name, kind) in [("Keys", "instrument"), ("Vox", "audio")] {
+        app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
+    }
+    app.run("view.edit_io", json!({})).unwrap();
+    let (mut h, ..) = header_harness(app, "Keys", "medium", "view.edit_instruments");
+    let shown = |h: &Harness<'_, SoundApp>, name: &str| h.get_by_role_and_label(Role::ComboBox, name).accesskit_node().value();
+    assert_eq!(shown(&h, "MIDI input for Keys").as_deref(), Some("All MIDI"));
+    assert!(h.query_by_label("MIDI input for Vox").is_none(), "an audio track has none");
+
+    let selector = h.get_by_label("MIDI input for Keys").rect().center();
+    click(&mut h, selector);
+    for choice in ["Pad", "10"] {
+        let at = h.get_by_label(choice).rect().center();
+        click(&mut h, at);
+    }
+    for name in ["MIDI input for Keys", "Input for Keys"] {
+        assert_eq!(shown(&h, name).as_deref(), Some("Pad ch 10"), "{name}");
+    }
 }

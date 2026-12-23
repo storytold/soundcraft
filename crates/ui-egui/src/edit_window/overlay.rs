@@ -1,4 +1,4 @@
-use super::drag::move_landings;
+use super::drag::ghost_landings;
 use super::input::midi_clip_span;
 use super::layout::x_of;
 use super::rulers::{is_ruler_point_marker, marker_colour, marker_lane, stripe};
@@ -10,6 +10,19 @@ use soundcraft_model::MemoryLocation;
 /// grey, apart from the insertion colour of the edit cursor that stands beside it.
 pub(super) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
     if recording { t.playhead } else { t.playback }
+}
+
+/// The plus in the top-left corner of a clip copy's drop outline, or of the part of it the
+/// timeline `tl` shows, so it stays in view.
+fn copy_badge(painter: &egui::Painter, t: &Tokens, outline: Rect, tl: Rect) {
+    let side = 16.0_f32.min(outline.height() - 4.0).max(8.0);
+    let left = outline.min.x.max(tl.min.x).min((outline.max.x - side - 3.0).max(outline.min.x));
+    let badge = Rect::from_min_size(egui::pos2(left + 3.0, outline.min.y + 3.0), egui::vec2(side, side));
+    painter.rect(badge, 3.0, t.accent_dark, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+    let (c, arm) = (badge.center(), side * 0.28);
+    let stroke = Stroke::new(2.0, Color32::WHITE);
+    painter.line_segment([c - egui::vec2(arm, 0.0), c + egui::vec2(arm, 0.0)], stroke);
+    painter.line_segment([c - egui::vec2(0.0, arm), c + egui::vec2(0.0, arm)], stroke);
 }
 
 /// The marker lines of one frame, when View > Marker Displays > Ruler Lines is on: the ruler
@@ -114,21 +127,23 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         layout.last_follow_to = follow_to;
         scroll_to = follow_to;
     }
-    // Outline of where a clip move lands (the lanes draw the clips themselves there).
+    // Outline of where a clip move lands (the lanes draw the clips themselves there). A copy
+    // also marks each outline with a plus and shows the copy pointer, so it doesn't rest on colour.
     if let Some(Gesture::MoveClips(drag)) = &app.gesture {
-        let plan = &drag.plan;
-        for (clip, (_, d, start)) in plan.moving.iter().zip(move_landings(plan, drag.delta)) {
+        for (clip, d, start) in ghost_landings(drag) {
             let len = clip.length;
             if let Some((_, r)) = app.edit_layout.rows.iter().find(|(i, _)| *i == d.0) {
                 let x0 = x_of(s, tl, start);
                 let x1 = x_of(s, tl, start + len);
-                painter.rect_stroke(
-                    Rect::from_min_max(pos2(x0, r[1] + 1.0), pos2(x1, r[3] - 1.0)),
-                    2.0,
-                    Stroke::new(2.0, Color32::WHITE),
-                    StrokeKind::Inside,
-                );
+                let outline = Rect::from_min_max(pos2(x0, r[1] + 1.0), pos2(x1, r[3] - 1.0));
+                painter.rect_stroke(outline, 2.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
+                if drag.copy {
+                    copy_badge(&painter, &t, outline, tl);
+                }
             }
+        }
+        if drag.copy {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
         }
     }
     if let Some(Gesture::MidiClip { track, from, to }) = &app.gesture
