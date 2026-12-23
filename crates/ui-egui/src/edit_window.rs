@@ -306,7 +306,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     if empty.height() > 4.0 {
         let resp = ui.interact(empty, ui.scope_id().with("empty"), Sense::click());
         if resp.double_clicked() {
-            let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+            let _ = crate::dialogs::open_or_refuse(app, "track.new");
         } else if resp.clicked() {
             let _ = app.run("edit.select_none", json!({}));
         }
