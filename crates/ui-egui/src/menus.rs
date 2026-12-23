@@ -313,6 +313,9 @@ pub fn tree() -> Vec<MenuNode> {
         let at = options.children.iter().position(|n| n.path == "Options > Low Latency Monitoring").map_or(options.children.len(), |i| i + 1);
         options.children.insert(at, MenuNode { label: label.into(), path: format!("Options > {label}"), children: Vec::new() });
     }
+    // Not in the incumbent catalog either: hopping from marker to marker (#2893).
+    insert_path(&mut roots, "Event > Go to Next Marker");
+    insert_path(&mut roots, "Event > Go to Previous Marker");
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
     }
@@ -465,11 +468,21 @@ pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[("track.object", "object routing 
 
 /// Menu leaves kept, disabled, for a feature that isn't implemented yet, with what is missing: they
 /// say so on hover, as the catalog's placeholders do, and `ui.menu.invoke` refuses them.
-const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
+const NOT_AVAILABLE_YET: &[(&str, &str)] = &[
+    ("View > Mix Window Views > Object", "object routing isn't implemented"),
+    ("Options > Markers Follow Edit", "edits don't move markers yet"),
+    ("View > Marker Displays > Folder Lines", "folder tracks don't show marker lines yet"),
+    ("View > Marker Displays > Ruler Lane Color", "marker rulers have no lane color yet"),
+];
+
+/// Whether the menu leaf at `path` is kept for a feature that isn't implemented yet.
+pub(crate) fn is_not_available_yet(path: &str) -> bool {
+    NOT_AVAILABLE_YET.iter().any(|(p, _)| *p == path)
+}
 
 /// Whether a disabled menu leaf says "Not available yet." on hover.
 fn says_not_available_yet(path: &str) -> bool {
-    catalog::is_placeholder(path) || NOT_AVAILABLE_YET.iter().any(|(p, _)| *p == path)
+    catalog::is_placeholder(path) || is_not_available_yet(path)
 }
 
 /// Why the window doesn't run command `id` reached through menu leaf `path`, if either belongs to a
@@ -491,6 +504,10 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
 
 /// Enabled and checked state shared by all menu presentations.
 pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) {
+    // Not checked either, even when an older session has the switch on: it does nothing.
+    if is_not_available_yet(path) {
+        return (false, false);
+    }
     let enabled = if app.ui.show_preferences || catalog::is_placeholder(path) {
         false
     } else {
@@ -1589,6 +1606,24 @@ mod tests {
         assert_eq!(app.ui.mix_views, before);
         assert!(says_not_available_yet(path), "the disabled Object item says why on hover");
         assert!(!says_not_available_yet(comments));
+    }
+
+    /// #2895: three marker switches changed nothing you see, so their menu items are off and say so.
+    #[test]
+    fn marker_options_that_do_nothing_are_not_available() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("options.markers_follow_edit", &json!({"value": true})).unwrap();
+        let app = SoundApp::new(engine, None, Services::default());
+        let state = |path: &str| item_state(&app, path, command_for_path(path, &ui_aliases()).as_deref());
+        for path in ["Options > Markers Follow Edit", "View > Marker Displays > Folder Lines", "View > Marker Displays > Ruler Lane Color"] {
+            let id = command_for_path(path, &ui_aliases()).expect(path);
+            assert_eq!(state(path), (false, false), "{path}");
+            assert!(says_not_available_yet(path), "{path} says why on hover");
+            assert!(unavailable(&id, path).is_some(), "`ui.menu.invoke` refuses {path}");
+        }
+        for path in ["View > Marker Displays > Track Lane", "View > Marker Displays > Track Lane Color"] {
+            assert!(state(path).0, "{path} works, so it stays available");
+        }
     }
 
     /// Views › All turns on every view the menu offers, leaves the unavailable ones off, and

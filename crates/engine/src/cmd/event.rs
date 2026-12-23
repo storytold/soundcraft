@@ -116,8 +116,8 @@ pub fn specs() -> Vec<CommandSpec> {
             edit_marker
         ),
         cmd!(noundo "markers.recall", "Recall Memory Location", [], Some("Period + n + Period"), "{number}", always, recall_marker),
-        cmd!(noundo "markers.next", "Go to Next Marker", [], None, "{}", always, |e, _| step_marker(e, 1)),
-        cmd!(noundo "markers.previous", "Go to Previous Marker", [], None, "{}", always, |e, _| step_marker(e, -1)),
+        cmd!(noundo "markers.next", "Go to Next Marker", ["Event"], Some("Alt+."), "{}", always, |e, _| step_marker(e, 1)),
+        cmd!(noundo "markers.previous", "Go to Previous Marker", ["Event"], Some("Alt+,"), "{}", always, |e, _| step_marker(e, -1)),
     ]
 }
 
@@ -568,6 +568,9 @@ fn number_param(e: &Engine, p: &Value, key: &str, cmd: &str, own: Option<soundcr
     Ok(Some(n))
 }
 
+/// How long after a marker, while playing, Previous Marker goes to the one before it.
+const JUST_PASSED_SECS: f64 = 0.5;
+
 fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let i = marker_index(e, p, "markers.recall")?;
     let s = e.session();
@@ -583,13 +586,27 @@ fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"at": m.start}))
 }
 
+/// Goes to the next (`dir` > 0) or previous marker, counted from the playhead while playing and
+/// from the insertion point while stopped.
 fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
-    let cur = e.session().edit.selection.start;
     let s = e.session();
-    let target = if dir > 0 {
-        s.markers.iter().map(|m| m.start).filter(|t| *t > cur).min()
+    let playing = e.transport.playing;
+    let cur = if playing {
+        // A jump the host hasn't made yet counts, so two quick steps go two markers on.
+        let pending = e.transport_requests.iter().rev().find_map(|r| if let crate::TransportRequest::Locate(at) = r { Some(*at) } else { None });
+        pending.unwrap_or(e.transport.position)
     } else {
-        s.markers.iter().map(|m| m.start).filter(|t| *t < cur).max()
+        s.edit.selection.start
+    };
+    let starts = || s.markers.iter().map(|m| m.start);
+    let before = |at: i64| starts().filter(|t| *t < at).max();
+    let target = if dir > 0 {
+        starts().filter(|t| *t > cur).min()
+    } else {
+        // Playback has moved on since the last step back: a marker only just passed is where that
+        // step went, so go to the one before it when there is one.
+        let just_passed = if playing { s.sample_rate.samples(JUST_PASSED_SECS) } else { 0 };
+        before(cur.saturating_sub(just_passed)).or_else(|| before(cur))
     };
     let Some(t) = target else { return Ok(json!({"moved": false})) };
     let s = e.session_mut();
@@ -865,6 +882,39 @@ mod tests {
         reopened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
         assert_eq!(track_of(&reopened), Some(a), "save and reopen keep the marker on its track");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2893: while playing, Next and Previous Marker count from what is heard, not from the edit cursor.
+    #[test]
+    fn next_and_previous_marker_count_from_the_playhead_while_playing() {
+        let mut e = crate::Engine::default();
+        let second = e.session().sample_rate.samples(1.0);
+        for at in [2, 6, 10] {
+            e.execute("markers.add", &json!({"at": at * second})).unwrap();
+        }
+        e.session_mut().edit.selection = soundcraft_time::Range::point(0);
+        e.transport.playing = true;
+        let mut step = |id: &str, position: i64| {
+            e.transport_requests.clear();
+            e.transport.position = position;
+            e.execute(id, &json!({})).unwrap()["at"].as_i64().map(|at| at / second)
+        };
+        assert_eq!(step("markers.next", 4 * second), Some(6), "not back to 2");
+        assert_eq!(step("markers.previous", 9 * second), Some(6));
+        assert_eq!(step("markers.previous", 6 * second + second / 4), Some(2), "a repeated step back isn't caught by playback moving on");
+        assert_eq!(step("markers.previous", 2 * second + second / 4), Some(2), "the first marker has none before it");
+        assert_eq!(step("markers.next", 11 * second), None, "nothing after the last marker");
+
+        // Two steps before the host moves the playhead go two markers on.
+        e.transport_requests.clear();
+        e.transport.position = 0;
+        e.execute("markers.next", &json!({})).unwrap();
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
+
+        // Stopped, they count from the edit cursor as before, however close the marker is.
+        e.transport.playing = false;
+        e.session_mut().edit.selection = soundcraft_time::Range::point(6 * second + 1);
+        assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(6 * second));
     }
 
     fn marker(e: &crate::Engine, r: &serde_json::Value) -> soundcraft_model::MemoryLocation {

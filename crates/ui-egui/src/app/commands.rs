@@ -207,6 +207,12 @@ impl SoundApp {
                 match id {
                     "edit.move_clips" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    // Playback has its own way of following the playhead.
+                    "markers.recall" | "markers.next" | "markers.previous" if !self.is_playing() => {
+                        if let Some(at) = v["at"].as_i64() {
+                            self.scroll_into_view(at, 0.25);
+                        }
+                    }
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     _ => {}
                 }

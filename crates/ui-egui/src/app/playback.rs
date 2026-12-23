@@ -116,18 +116,22 @@ impl SoundApp {
             // After Playback never scrolls while playing, so bring the stopped
             // position into view now (only if it is off-screen); every other
             // mode keeps its view.
-            let at = stop_at.max(0);
-            let (scroll, spp) = {
-                let z = &self.engine.session().edit.zoom;
-                (z.scroll, z.samples_per_px.max(0.01))
-            };
-            let width = f64::from(self.edit_layout.timeline[2] - self.edit_layout.timeline[0]).max(0.0);
-            let end = scroll.saturating_add((width * spp) as Samples);
-            if at < scroll || at >= end {
-                let _ = self.engine.execute("view.scroll", &json!({ "to": at }));
-            }
+            self.scroll_into_view(stop_at, 0.0);
         }
         self.edit_layout.follow_hold = false;
+    }
+
+    /// Scrolls the timeline to show `at`, unless it is in view already. `lead` is how much of the
+    /// view stays before it: 0.0 puts it at the left edge.
+    pub(super) fn scroll_into_view(&mut self, at: Samples, lead: f64) {
+        let at = at.max(0);
+        let z = &self.engine.session().edit.zoom;
+        let width = f64::from(self.edit_layout.timeline[2] - self.edit_layout.timeline[0]).max(0.0);
+        let shown = width * z.samples_per_px.max(0.01);
+        if at < z.scroll || at >= z.scroll.saturating_add(shown as Samples) {
+            let to = at.saturating_sub((shown * lead) as Samples).max(0);
+            let _ = self.engine.execute("view.scroll", &json!({ "to": to }));
+        }
     }
 
     fn start_recording(&mut self) {
