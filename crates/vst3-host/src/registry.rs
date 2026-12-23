@@ -872,8 +872,8 @@ const CHECKS: u32 = 17;
 
 /// How the plugin's normalized value maps to its plain one over `lo..hi` (`plain` is the
 /// controller's `normalizedParamToPlain`): linear, logarithmic (frequency knobs), or the plugin's
-/// own curve. A stepped parameter (`smooth` false) or one whose value falls or stands still on
-/// the way has no curve and stays linear: the travel could not be read back from the value.
+/// own curve. A stepped parameter (`smooth` false) whose steps lie on neither of the first two, or one
+/// whose value falls or stands still on the way, stays linear: the travel could not be read back from the value.
 fn taper_of(plain: impl Fn(f64) -> Option<f64>, (lo, hi): (f64, f64), smooth: bool) -> Taper {
     let close = |to: &dyn Fn(f64) -> f64, tolerance: &dyn Fn(f64) -> f64| {
         (1..CHECKS).map(|i| f64::from(i) / f64::from(CHECKS)).all(|n| plain(n).is_some_and(|v| (v - to(n)).abs() <= tolerance(to(n))))

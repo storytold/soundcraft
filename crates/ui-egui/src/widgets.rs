@@ -642,10 +642,10 @@ impl<'a> FineSlider<'a> {
     }
 
     /// The rail follows the parameter's own travel ([`soundcraft_dsp::Taper::Curve`]) instead of a
-    /// linear or logarithmic one. The slider's range must be the parameter's. It shows no value box.
+    /// linear or logarithmic one, whatever [`Self::logarithmic`] says. The slider's range must be the parameter's. It never
+    /// shows a value box.
     pub fn curve(mut self, param: &'a soundcraft_dsp::ParamInfo) -> Self {
         self.curve = Some(param);
-        self.show_value = false;
         self
     }
 
@@ -658,7 +658,9 @@ impl<'a> FineSlider<'a> {
 
     pub fn show(self, ui: &mut Ui) -> Response {
         let Self { value, range, text, id_salt, show_value, logarithmic, integer, default, suffix, curve } = self;
-        let integer = integer && curve.is_none();
+        // The rail is the curve's travel then, 0 to 1: egui must not round it, bend it or show it as the value.
+        let straight = curve.is_none();
+        let (integer, logarithmic, show_value) = (integer && straight, logarithmic && straight, show_value && straight);
         let id = ui.scope_id().with(("fine_slider", id_salt.unwrap_or(text)));
         let before = *value;
         let (fine, x) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.pointer.interact_pos().map(|p| p.x)));

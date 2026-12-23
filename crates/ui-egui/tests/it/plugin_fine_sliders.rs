@@ -420,3 +420,31 @@ fn a_slider_follows_the_plugins_own_curve() {
         assert_eq!(changes.get(), before + 1, "the same value again changes nothing");
     }
 }
+
+/// The curve wins over a logarithmic rail and a value box asked for as well, in either order.
+#[test]
+fn a_curve_overrides_a_logarithmic_rail_and_a_value_box() {
+    use egui::accesskit::Role;
+    use soundcraft_dsp::{ParamInfo, Taper, Unit};
+    let points: Vec<f32> = (0..=128).map(|i| 20.0 + 5000.0 * (i as f32 / 128.0).powi(3)).collect();
+    let taper = Taper::Curve(Box::leak(points.into_boxed_slice()));
+    let p = ParamInfo { id: "1", name: "Time", min: 20.0, max: 5020.0, default: 20.0, unit: Unit::Ms, taper, choices: &[], automatable: true };
+    let shown = p.clone();
+    let mut h = Harness::builder().with_size(egui::vec2(400.0, 100.0)).build_ui_state(
+        move |ui, value: &mut f64| {
+            soundcraft_ui_egui::widgets::FineSlider::new(value, 20.0..=5020.0).text("Time").curve(&shown).logarithmic(true).show_value(true).show(ui);
+        },
+        40.0,
+    );
+    h.run_steps(2);
+    assert!(h.query_by_role(Role::SpinButton).is_none(), "a value box would show the travel");
+    let rect = h.get_by_role_and_label(Role::Slider, "Time").rect();
+    let middle = egui::pos2(rect.min.x + h.ctx.global_style().spacing.slider_width / 2.0, rect.center().y);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerMoved(middle));
+        h.event(egui::Event::PointerButton { pos: middle, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run_steps(1);
+    }
+    let at = p.to_normalized(*h.state() as f32);
+    assert!((at - 0.5).abs() < 0.03, "the middle of the rail gives {at} of the travel");
+}
