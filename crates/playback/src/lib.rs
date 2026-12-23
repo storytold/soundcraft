@@ -39,7 +39,7 @@ pub use devices::AudioConfig;
 pub use load::AudioLoad;
 
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
-use soundcraft_mix::{Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
+use soundcraft_mix::{Auditions, Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
 use soundcraft_model::{LivePlugins, LiveSlot, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -155,8 +155,9 @@ pub type StateGenerations = BTreeMap<(TrackId, usize), u64>;
 pub type EditorEdit = (TrackId, usize, String, f32);
 
 enum Cmd {
-    /// A new snapshot plus the third-party instances it needs (created on the UI thread).
-    Session(Arc<Session>, Vec<PreparedInstance>),
+    /// A new snapshot plus the third-party instances it needs (created on the UI thread), and the
+    /// auditions that changed with it, taken in the same step.
+    Session(Arc<Session>, Vec<PreparedInstance>, Option<Auditions>),
     /// Where the callback sends the snapshots it replaces (freeing one takes thousands of frees).
     OldSessions(SyncSender<Arc<Session>>),
     /// Where the callback counts the Play, Stop and Locate commands it has taken ([`asked`]).
@@ -180,6 +181,8 @@ enum Cmd {
     CutAuditions(usize),
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
+    /// Bands held soloed for listening, outside the session (see [`soundcraft_mix::BandAudition`]).
+    Auditions(Auditions),
     /// Start the loudness measurement of the main mix again from nothing.
     ResetLoudness,
     /// Slots given a new state whose new instance could not be made: their old one goes.
@@ -233,10 +236,14 @@ pub struct Player {
     /// That state once it has come back: the output is gone, nothing renders sessions any more.
     held: Mutex<Option<AudioState>>,
     pub device_name: String,
+    /// The open device's id in [`devices::DeviceInfo::id`]: another device can have the same name
+    /// (empty for the silent clock, and when the system gives none).
+    pub device_id: String,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
     pub device_channels: u16,
-    /// The device buffer in frames when one was chosen (`None`: the device default).
+    /// The buffer in frames the device was opened with when one was chosen, which is longer than a
+    /// choice too short to run (`None`: the device default).
     pub device_buffer: Option<u32>,
     /// The buffer range the output device's driver reports, when it reports one.
     pub device_buffer_range: Option<(u32, u32)>,
@@ -386,6 +393,7 @@ impl Player {
                             returned,
                             held: Mutex::new(None),
                             device_name: name,
+                            device_id: devices::device_id(&device),
                             device_rate: rate,
                             device_channels: config.channels,
                             device_buffer: buffer,
@@ -479,6 +487,7 @@ impl Player {
             returned,
             held: Mutex::new(None),
             device_name: "No audio device (silent)".into(),
+            device_id: String::new(),
             device_rate: rate,
             device_channels: 0,
             device_buffer: None,
@@ -509,6 +518,7 @@ impl Player {
             returned: channel().1,
             held: Mutex::new(None),
             device_name: "No audio device".into(),
+            device_id: String::new(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
             device_buffer: None,
@@ -523,6 +533,13 @@ impl Player {
     /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
     /// state read back. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
+        self.update_session_with(s, gens, None);
+    }
+
+    /// [`Player::update_session`], with the auditions that changed with it (`Some`). The callback
+    /// takes both at once, so it never plays an audition on the slot the old session had (an insert
+    /// moved while it is auditioned).
+    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) {
         if self.output_released() {
             // Nothing would take the snapshot or its instances; they would pile up until the
             // player goes. A reconnect makes a new player for the current session. The editors
@@ -535,7 +552,7 @@ impl Player {
             let instances = side.prepare(&s, gens);
             (instances, side.take_failed(), side.gone_tracks(&s))
         };
-        let _ = self.tx.send(Cmd::Session(s, instances));
+        let _ = self.tx.send(Cmd::Session(s, instances, auditions));
         if !failed.is_empty() {
             let _ = self.tx.send(Cmd::Unload(failed));
         }
@@ -724,6 +741,12 @@ impl Player {
     pub fn stop(&self) {
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         self.asked.ask(&self.tx, Some(false), None, Cmd::Stop);
+    }
+
+    /// Hold `a` over the instances it names (see [`soundcraft_mix::BandAudition`]) until the next
+    /// call; the session is not touched.
+    pub fn set_auditions(&self, a: Auditions) {
+        let _ = self.tx.send(Cmd::Auditions(a));
     }
 
     /// Start the loudness measurement of the main mix ([`MeterSnapshot::loudness`]) again from
