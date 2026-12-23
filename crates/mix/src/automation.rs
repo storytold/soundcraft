@@ -19,7 +19,8 @@ pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: 
         seconds: pos as f64 / sr.as_f64().max(1.0),
         quarters: ticks / q,
         bar_start: s.tempo.bar_start_tick(bar) as f64 / q,
-        bar: bar - 1,
+        // A session file can number its first bar anything, up to the ends of the range.
+        bar: bar.saturating_sub(1),
     }
 }
 
@@ -28,6 +29,13 @@ pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: 
 pub(crate) enum Level<'a> {
     Fixed(f32),
     Lane(&'a AutomationLane, f32),
+    /// A straight line in dB from `start` at sample `from` to `end` at sample `to`, then `end`.
+    Ramp {
+        from: Samples,
+        to: Samples,
+        start: f32,
+        end: f32,
+    },
 }
 
 impl Level<'_> {
@@ -35,6 +43,15 @@ impl Level<'_> {
         match self {
             Level::Fixed(v) => *v,
             Level::Lane(l, default) => l.value_at(pos, *default),
+            Level::Ramp { from, to, start, end } => {
+                if pos <= *from || to <= from {
+                    *start
+                } else if pos >= *to {
+                    *end
+                } else {
+                    *start + (*end - *start) * (pos.saturating_sub(*from) as f64 / to.saturating_sub(*from) as f64) as f32
+                }
+            }
         }
     }
 
@@ -43,6 +60,7 @@ impl Level<'_> {
         match self {
             Level::Fixed(_) => None,
             Level::Lane(l, _) => l.points.get(l.points.partition_point(|p| p.at <= pos)).map(|p| p.at),
+            Level::Ramp { to, .. } => (*to > pos).then_some(*to),
         }
     }
 }

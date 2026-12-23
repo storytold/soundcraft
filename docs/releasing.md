@@ -44,7 +44,7 @@ web build and are checked, the signing jobs are refused, and no release is draft
 
 | Platform | Artifacts | Built on |
 |---|---|---|
-| macOS 11+ (universal: Apple silicon + Intel) | `soundcraft-<v>-macos-universal.dmg`, `soundcraft-cli-<v>-macos-universal.zip` | `macos-15` |
+| macOS 11+ (Apple silicon, Intel, and universal) | `soundcraft-<v>-macos-<arch>.dmg`, `soundcraft-cli-<v>-macos-<arch>.zip` | `macos-15` |
 | Windows 10+ x64 | `soundcraft-<v>-windows-x64.msi`, `soundcraft-<v>-windows-x64-portable.zip` | `windows-latest` |
 | Windows 10+ x86 (32-bit) | `soundcraft-<v>-windows-x86.msi`, `soundcraft-<v>-windows-x86-portable.zip` | `windows-latest` |
 | Windows 11 ARM64 | `soundcraft-<v>-windows-arm64.msi`, `soundcraft-<v>-windows-arm64-portable.zip` | `windows-latest` (cross-compiled; `windows-arm64.yml` installs and runs it on ARM64) |
@@ -53,8 +53,10 @@ web build and are checked, the signing jobs are refused, and no release is draft
 | Linux riscv64 | `soundcraft-<v>-linux-riscv64.tar.gz` (glibc 2.39+) | `ubuntu-24.04` (cross-compiled; CLI smoke-tested under QEMU) |
 | AppImage updates | `soundcraft-<v>-linux-{x86_64,aarch64}.AppImage.zsync` | with the AppImage |
 | Flatpak x86_64, aarch64 | `soundcraft-<v>-linux-{x86_64,aarch64}.flatpak` | `ubuntu-24.04`, `ubuntu-24.04-arm` (repackages the Linux tarball) |
-| FreeBSD 14 x86_64 | `soundcraft-<v>-freebsd-x86_64.tar.gz` (a `/usr/local` tree) | FreeBSD 14.3 VM on `ubuntu-latest` |
+| FreeBSD 15.1+ x86_64 | `soundcraft-<v>-freebsd-x86_64.tar.gz` (a `/usr/local` tree) | FreeBSD 15.1 release target on `ubuntu-latest` |
 | Web | `soundcraft-web-<v>.zip` (static site; see [`packaging/web/README.md`](../packaging/web/README.md)) | `ubuntu-latest` |
+
+For macOS, `<arch>` is `aarch64` for Apple silicon, `x86_64` for Intel, or `universal` during the transition.
 
 The from-source Flatpak manifest (`packaging/linux/flatpak/ai.storyteller.soundcraft.yml`) is
 kept ready for a Flathub submission; the release's `.flatpak` bundles come from
@@ -63,8 +65,8 @@ kept ready for a Flathub submission; the release's `.flatpak` bundles come from
 ### Audio libraries
 
 SoundCraft plays and records through [cpal](https://github.com/RustAudio/cpal): CoreAudio on
-macOS, WASAPI on Windows, ALSA on Linux and FreeBSD (PulseAudio and PipeWire through their ALSA
-plugins), and WebAudio in the browser. Two more hosts are opt-in
+macOS, WASAPI on Windows, ALSA on Linux (PulseAudio and PipeWire through their ALSA plugins),
+PulseAudio on FreeBSD, and WebAudio in the browser. Two more hosts are opt-in
 cargo features of `apps/soundcraft` (`soundcraft_playback::host`): native PipeWire (`pipewire`),
 which is then the automatic choice on Linux when it is running, and JACK (`jack`):
 `cargo run --release -p soundcraft --features jack,pipewire`. A build without them still reaches
@@ -114,9 +116,8 @@ builds a second tarball without them for the bundle, or the bundle manifest prov
   start does not: playback then runs on the silent clock, and no other host is tried. The same
   dialog picks the output and input device of that host; on JACK, an interface that cannot be
   wired to (it was unplugged) gives the silent clock and no input, not another interface.
-- **FreeBSD** builds need `alsa-lib` (`pkg install alsa-lib`); at runtime `alsa-plugins-oss`
-  routes ALSA to the OSS `sound(4)` devices. Without a device the player falls back to its
-  silent clock, so the transport still runs.
+- **FreeBSD** playback and recording need a running PulseAudio-compatible server. If the
+  output device cannot open, the transport continues using its silent clock.
 - **Flatpak**: alsa-lib and its PulseAudio plugin come with the freedesktop runtime; the
   manifests grant `--socket=pulseaudio` (PipeWire's pulse server answers on it). No raw ALSA
   devices and no JACK: SoundCraft doesn't use either.
@@ -135,8 +136,12 @@ builds a second tarball without them for the bundle, or the bundle manifest prov
   the default player. `NSMicrophoneUsageDescription` explains the recording prompt.
 - **Signing** goes inside-out with the hardened runtime and a secure timestamp. The executable is
   signed first, then the bundle. There's no `--deep` on the final signature. `entitlements.plist`
-  holds a single exception, `com.apple.security.device.audio-input`, without which the hardened
-  runtime blocks recording.
+  holds three exceptions: `com.apple.security.device.audio-input`, without which the hardened
+  runtime blocks recording; `com.apple.security.cs.disable-library-validation`, without which
+  `dlopen` refuses every third-party VST3/CLAP/AU bundle (signed by another Team ID); and
+  `com.apple.security.cs.allow-unsigned-executable-memory`, without which plugin runtimes that
+  create executable memory without `MAP_JIT` (UADx/PACE) are killed at load. The CLI is signed
+  with the same entitlements because it hosts plugins too.
 - **Notarization:** the app is zipped and sent with `xcrun notarytool submit --wait`, then the
   ticket is stapled to the app. The app goes on a DMG (`hdiutil`, with an `Applications` link).
   The DMG is signed, notarized and stapled too.
@@ -218,7 +223,7 @@ Locally (on Linux): install nfpm, then `packaging/linux/package.sh` (or `--forma
 
 ### FreeBSD
 
-GitHub has no FreeBSD runners, so the `freebsd` job builds inside a FreeBSD 14.3 VM
+GitHub has no FreeBSD runners, so the `freebsd` job builds inside a FreeBSD 15.1 VM (shared 15.1-STABLE target)
 (`vmactions/freebsd-vm`, pinned by commit) and runs `packaging/freebsd/package.sh`, which stages
 a `/usr/local`-style tree (binaries, desktop entry, MIME type, metainfo, icons, docs, and
 `soundcraft-cli`'s man pages and shell completions) as a
@@ -270,3 +275,15 @@ those tools. `apps/soundcraft/src/main.rs` sets the runtime window/Dock/taskbar 
 workflows or the icons: actionlint, shellcheck, a PowerShell parse, xmllint (WiX, plists,
 AppStream, MIME), `desktop-file-validate`, `appstreamcli validate`, and a check that the two
 Flatpak manifests agree on runtime, finish-args and plugin extensions.
+
+## Flatpak OCI images
+
+The release run builds and signs the Flatpak OCI images but pushes no registry tag
+(`stage-flatpak-oci: true`, storytold/craft-common-actions#536). Publishing the draft starts the
+Release workflow's `flatpak-oci` job, which pushes the staged images to
+`ghcr.io/storytold/soundcraft` (`<version>-<arch>` and, for a stable version, `stable-<arch>`), so
+nothing reaches Flatpak users while the release is a draft. Publish in the GitHub UI or with `gh`
+as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `release` event. If
+the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
+set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
+so publish before then, or push to `release` again to rebuild the draft.
