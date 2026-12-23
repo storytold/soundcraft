@@ -53,6 +53,7 @@ mod insert_on_many_tracks;
 mod instrument_drag;
 mod io_setup_names;
 mod key_families;
+mod key_input_menu;
 mod left_out_automation;
 mod lfe_lowpass;
 mod list_keyboard_focus;

@@ -178,6 +178,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 super::impulse_window::impulse_strip(app, ui, tid, slot, &ins);
                 ui.add_space(4.0);
             }
+            if !instrument && soundcraft_dsp::takes_key(&ins.plugin) {
+                key_input_menu(app, ui, tid, slot, &ins, |layer| popups.push((layer, at)));
+                ui.add_space(4.0);
+            }
             match info.view() {
                 // CleanQ's own editor, alone: its top bar, graph and band cards reach every
                 // parameter (and `mix.insert_params` does headlessly), so no generic list.
@@ -768,6 +772,41 @@ fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::Tr
         app.ui.announce_status();
     }
     ui.close();
+}
+
+/// The key input (sidechain) of a dynamics insert: none, or one of the session's busses. A bus that
+/// already carries this track's signal is greyed out: keying from it would feed back.
+fn key_input_menu(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &soundcraft_model::Insert, popup: impl FnOnce(egui::LayerId)) {
+    let s = app.engine.session();
+    let on_master = s.track(tid).is_some_and(|t| t.kind == soundcraft_model::TrackKind::Master);
+    if on_master {
+        return;
+    }
+    let none = crate::localization::text("No Key Input");
+    let current = ins.key.and_then(|b| s.bus(b)).map_or(none, |b| b.name.as_str()).to_string();
+    let busses: Vec<_> = s.busses.iter().map(|b| (b.id, b.name.clone(), !soundcraft_mix::key_feeds_back(s, tid, b.id))).collect();
+    let mut pick = None;
+    ui.horizontal(|ui| {
+        let label = ui.label(crate::localization::text("Key Input"));
+        let menu = egui::ComboBox::from_id_salt(("key", tid.0, slot)).width(180.0).truncate().selected_text(current).show_ui(ui, |ui| {
+            popup(ui.layer_id());
+            // The picked bus reads on the selection's fill in every theme.
+            ui.visuals_mut().selection.stroke.color = Tokens::current().on_selection;
+            if ui.selectable_label(ins.key.is_none(), none).clicked() {
+                pick = Some(json!(null));
+            }
+            for (id, name, ok) in &busses {
+                let bus = ui.add_enabled(*ok, egui::Button::selectable(ins.key == Some(*id), name.as_str()));
+                if bus.on_disabled_hover_text(crate::localization::text("This bus carries this track's own signal")).clicked() {
+                    pick = Some(json!(name));
+                }
+            }
+        });
+        menu.response.labelled_by(label.id).on_hover_text(crate::localization::text("The bus this plugin listens to instead of its own track"));
+    });
+    if let Some(bus) = pick {
+        let _ = app.run("mix.insert_key", json!({"track": tid.0, "slot": slot, "bus": bus}));
+    }
 }
 
 /// Factory default plus user presets for a plugin insert; user presets need a desktop preset directory.
