@@ -107,3 +107,32 @@ fn redo_of_writing_them_into_the_notes_never_plays_them_twice() {
     undo(&mut e);
     assert_eq!(settings(&e, t).1, 3.0, "the new setting comes back with the old notes");
 }
+
+/// Undo of the write gives the transpose back, also after an Undo and Redo with the same value set on the track.
+#[test]
+fn undoing_the_write_later_still_gives_the_transpose_back() {
+    let mut e = Engine::default();
+    let t = new_track(&mut e);
+    let clip = run(&mut e, "midi.new_clip", json!({"track": t, "start": 0, "length": 96_000}))["clip"].clone();
+    run(&mut e, "midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 960, "velocity": 100}));
+    set(&mut e, t, 0, 7);
+    run(&mut e, "track.write_midi_rtp", json!({"tracks": [t]}));
+    set(&mut e, t, 0, 7);
+    undo(&mut e);
+    redo(&mut e);
+    run(&mut e, "event.midi_rtp", json!({"track": t, "clear": true}));
+    undo(&mut e);
+    assert_eq!(settings(&e, t).1, 7.0, "back on the track with the old notes");
+}
+
+/// A deleted track comes back with its own settings, also when all edit settings were reset meanwhile.
+#[test]
+fn a_track_that_comes_back_has_its_settings_after_a_reset() {
+    let mut e = Engine::default();
+    let t = new_track(&mut e);
+    set(&mut e, t, 100, 5);
+    run(&mut e, "track.delete", json!({"tracks": [t]}));
+    run(&mut e, "setup.reset_edit_state", json!({}));
+    undo(&mut e);
+    assert_eq!(settings(&e, t), (100.0, 5.0));
+}

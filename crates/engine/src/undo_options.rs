@@ -36,6 +36,9 @@ fn fold_change<T: Clone + PartialEq>(start: &mut T, end: &mut T, before: &T, aft
     }
 }
 
+/// Names of tracks' MIDI settings, as in the edit values.
+pub(crate) type MidiNames = BTreeSet<String>;
+
 /// The MIDI Track Offset (`midi.offset.<track>`) and MIDI Real-Time Properties (`rtp.<track>.<name>`)
 /// of every track, by their names in the edit values.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,15 +64,17 @@ impl TrackMidi {
 
     /// As [`Options::across`], but what the step changed always moves with it, also when it was set
     /// since: the step wrote the properties into the notes, so with both the track would play them
-    /// twice. A track that is not in `doc`, the restored session, keeps what that session holds for
-    /// it: Undo frees the track's number for a new track, which must not take over these settings.
-    fn across(&self, from: &Self, now: &Self, doc: &Session) -> Self {
+    /// twice. What it changed is added to `moved`, which knows it from then on. A track that is not
+    /// in both `left`, the session the step leaves, and `doc`, the one it restores, gets what `doc`
+    /// holds for it: Undo frees the track's number for a new track, which must not take over these
+    /// settings, and a track that comes back has its own.
+    fn across(&self, from: &Self, now: &Self, moved: &mut MidiNames, left: &Session, doc: &Session) -> Self {
+        moved.extend(self.0.keys().chain(from.0.keys()).filter(|name| self.0.get(*name) != from.0.get(*name)).cloned());
         let held = Self::of(&doc.edit);
         let names: BTreeSet<&String> = [self, from, now, &held].into_iter().flat_map(|m| m.0.keys()).collect();
         let value = |name: &String| {
-            if Self::track(name).is_some_and(|t| doc.track(t).is_some()) {
-                let (to, from) = (self.0.get(name), from.0.get(name));
-                if to != from { to } else { now.0.get(name) }
+            if Self::track(name).is_some_and(|t| left.track(t).is_some() && doc.track(t).is_some()) {
+                if moved.contains(name) { self.0.get(name) } else { now.0.get(name) }
             } else {
                 held.0.get(name)
             }
@@ -121,12 +126,13 @@ macro_rules! options {
 
             /// The settings after Undo or Redo of a step from `from` to `self`: each as it is
             /// `now`, except one the step changed that is still as the step left it, which moves
-            /// with the step. `doc` is the session the step restores.
-            pub(crate) fn across(&self, from: &Self, now: &Self, doc: &Session) -> Self {
+            /// with the step. The tracks' MIDI settings go by [`TrackMidi::across`] instead. The step
+            /// leaves the session `left` and restores `doc`.
+            pub(crate) fn across(&self, from: &Self, now: &Self, midi_moved: &mut MidiNames, left: &Session, doc: &Session) -> Self {
                 Options {
                     $($field: pick(&self.$field, &from.$field, &now.$field).clone(),)*
                     flags: std::array::from_fn(|i| *pick(&self.flags[i], &from.flags[i], &now.flags[i])),
-                    track_midi: self.track_midi.across(&from.track_midi, &now.track_midi, doc),
+                    track_midi: self.track_midi.across(&from.track_midi, &now.track_midi, midi_moved, left, doc),
                 }
             }
 
