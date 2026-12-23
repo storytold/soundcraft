@@ -1472,11 +1472,15 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     for (i, src) in s.sources.iter_mut().enumerate() {
         if linked(src) {
             // Its file stays where it is. A path from the session's old folder still names it.
+            // A path saved on another system, which this one can't use (`C:\take.mxf` counts as
+            // relative on Unix, `/Volumes/take.mxf` on Windows), is kept as it was written.
+            let stored = Path::new(&src.path);
             if !same_dir
-                && Path::new(&src.path).is_relative()
+                && stored.is_relative()
+                && !stored.has_root()
                 && let Some(f) = &from
+                && let Ok(original) = stored_path(&src.path, &f.join("session.scraft"))
             {
-                let original = stored_path(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?;
                 src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
             }
             continue;
