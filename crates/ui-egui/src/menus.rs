@@ -210,6 +210,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.auto_rename",
     "clip.rename",
     "clip.loop",
+    "clip.elastic_properties",
 ];
 
 /// Shared menu hierarchy for egui and native desktop hosts.
@@ -862,8 +863,7 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
-    if id == "track.playlist_delete_unused" {
-        crate::dialogs::delete_playlists::say_none(app);
+    if nothing_to_ask_about(app, id) {
         return;
     }
     // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
@@ -899,11 +899,21 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return true;
     }
-    if id == "track.playlist_delete_unused" {
-        crate::dialogs::delete_playlists::say_none(app);
+    if nothing_to_ask_about(app, id) {
         return true;
     }
     crate::dialogs::ask_to_save(app, id, &json!({}))
+}
+
+/// Says so when the dialog of `id` had nothing to show, for a command that must not run without its dialog. Returns
+/// whether `id` is one.
+fn nothing_to_ask_about(app: &mut SoundApp, id: &str) -> bool {
+    match id {
+        "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
+        "clip.elastic_properties" => app.ui.say(app.ui.language.text("Select an audio clip.").to_owned()),
+        _ => return false,
+    }
+    true
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.

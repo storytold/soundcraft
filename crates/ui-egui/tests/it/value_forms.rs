@@ -1,10 +1,13 @@
 //! The one-value dialogs drawn by craft-ui's shared parameter dialog: Repeat (and the other `Dialog::Number` forms),
-//! Tempo Change and Fades. Each is a dialog named by its title whose controls are named by their visible labels and
-//! reached by Tab; Enter runs the dialog's command with the shown value, Escape closes it without running anything.
+//! Tempo Change, Fades and Elastic Properties. Each is a dialog named by its title whose controls are named by their
+//! visible labels and reached by Tab; Enter runs the dialog's command with the shown value, Escape closes it without
+//! running anything.
 
-use egui::accesskit::{Role, Toggled};
+use egui::accesskit::{Live, Role, Toggled};
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
+use serde_json::json;
+use soundcraft_model::ClipId;
 use soundcraft_ui_egui::dialogs::Dialog;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
@@ -298,4 +301,146 @@ fn shift_keeps_a_typed_fraction_of_a_second() {
     h.run_steps(2);
     press(&mut h, Key::Tab);
     assert!(matches!(h.state().dialogs.open, Some(Dialog::Number { value, .. }) if (value - 0.25).abs() < 1e-9), "Shift keeps 0.25 s");
+}
+
+/// Opens Elastic Properties from its menu item for the first clips of the demo's `tracks`, once `before` has run on them.
+fn elastic_form(tracks: &[&str], before: impl FnOnce(&mut SoundApp, &[ClipId])) -> (AppHarness, Vec<ClipId>) {
+    let mut clips = Vec::new();
+    let h = harness(|app| {
+        clips = tracks.iter().map(|t| app.engine.session().track_by_name(t).unwrap().clips()[0].id).collect();
+        before(app, &clips);
+        app.run("edit.select", json!({"clips": clips})).unwrap();
+        menus::invoke_menu(app, "clip.elastic_properties", "Clip > Elastic Properties");
+    });
+    (h, clips)
+}
+
+/// Sets `track` to stretch its clips with their pitch kept.
+fn polyphonic(app: &mut SoundApp, track: &str) {
+    app.run("track.elastic", json!({"track": track, "algorithm": "polyphonic"})).unwrap();
+}
+
+fn length(app: &SoundApp, id: ClipId) -> i64 {
+    app.engine.session().find_clip(id).unwrap().1.length
+}
+
+/// The number shown in the Stretch ratio field; none while it is blank.
+fn shown_ratio(h: &AppHarness) -> Option<f64> {
+    h.get_by_role_and_label(Role::SpinButton, "Stretch ratio").accesskit_node().value().and_then(|v| v.parse().ok())
+}
+
+fn type_over(h: &mut AppHarness, text: &str) {
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(Event::Text(text.into()));
+    h.run_steps(2);
+}
+
+#[test]
+fn elastic_properties_opens_with_the_present_ratio_and_ok_stretches_the_clip_in_one_step() {
+    let mut original = 0;
+    let (mut h, clips) = elastic_form(&["Pad"], |app, clips| {
+        original = length(app, clips[0]);
+        polyphonic(app, "Pad");
+        app.run("clip.elastic_properties", json!({"clips": clips, "ratio": 1.5})).unwrap();
+    });
+    assert_eq!(h.state().dialogs.open_name(), Some("elastic_properties"));
+    let warped = length(h.state(), clips[0]);
+    assert!(warped > original, "opening the dialog changed nothing");
+    assert_eq!(shown_ratio(&h), Some(1.5));
+    assert!(h.ctx.text_edit_focused(), "the field has the keyboard when the dialog opens");
+    assert!(h.query_by_label_contains("longer and slower").is_some(), "it says which way the ratio goes");
+
+    type_over(&mut h, "0.5");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "Enter closes the dialog");
+    assert!(length(h.state(), clips[0]) < original, "0.5 is shorter than the original");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(length(h.state(), clips[0]), warped, "one Undo takes it back");
+}
+
+/// #3319: the menu item set the ratio back to 1. The last case has clips that differ, which the field leaves blank.
+#[test]
+fn elastic_properties_left_unchanged_changes_nothing() {
+    type Before = fn(&mut SoundApp, &[ClipId]);
+    let warped: Before = |app, clips| {
+        polyphonic(app, "Pad");
+        app.run("clip.elastic_properties", json!({"clips": [clips[0]], "ratio": 1.5})).unwrap();
+    };
+    let conformed: Before = |app, clips| {
+        app.run("clip.conform_to_tempo", json!({"clips": clips, "source_bpm": 60.0})).unwrap();
+    };
+    for (tracks, before, blank) in [(&["Pad"][..], warped, false), (&["Pad"], conformed, false), (&["Pad", "Kick"], warped, true)] {
+        for key in [Key::Enter, Key::Escape] {
+            let (mut h, clips) = elastic_form(tracks, before);
+            let session = h.state().engine.session().to_json().unwrap();
+            let ratio = shown_ratio(&h);
+            assert_eq!(ratio.is_none(), blank, "{tracks:?}: {ratio:?}");
+            assert_ne!(ratio, Some(1.0), "the clips' own ratio, not the command's default");
+            assert_eq!(h.query_by_label_contains("different ratios").is_some(), blank, "a blank field says why");
+            press(&mut h, key);
+            assert_eq!(h.state().dialogs.open_name(), None, "{key:?} closes the dialog");
+            assert_eq!(h.state().engine.session().to_json().unwrap(), session, "{key:?} left {clips:?} as they were");
+        }
+    }
+}
+
+#[test]
+fn elastic_properties_sets_clips_that_differ_to_the_typed_ratio_and_leaves_midi_clips_out() {
+    let (mut h, clips) = elastic_form(&["Pad", "Kick", "Keys"], |app, clips| {
+        app.run("clip.elastic_properties", json!({"clips": [clips[0]], "ratio": 1.5})).unwrap();
+    });
+    let stretch = |h: &AppHarness| clips.iter().map(|id| h.state().engine.session().find_clip(*id).unwrap().1.stretch).collect::<Vec<_>>();
+    assert_eq!(stretch(&h), [1.5, 1.0, 1.0]);
+    type_over(&mut h, "2");
+    press(&mut h, Key::Enter);
+    assert_eq!(stretch(&h), [2.0, 2.0, 1.0]);
+}
+
+/// The menu item is on while a track is selected, and its shortcut always runs.
+#[test]
+fn elastic_properties_without_an_audio_clip_says_so_and_runs_nothing() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let midi = app.engine.session().track_by_name("Keys").unwrap().clips()[0].id;
+    for clips in [vec![], vec![midi]] {
+        app.run("edit.select_none", json!({})).unwrap();
+        app.run("edit.select", json!({"clips": clips})).unwrap();
+        for shortcut in [false, true] {
+            app.ui.status.clear();
+            let before = app.engine.session().to_json().unwrap();
+            if shortcut {
+                assert!(menus::invoke_shortcut_dialog(&mut app, "clip.elastic_properties"), "the command doesn't run after it");
+            } else {
+                menus::invoke_menu(&mut app, "clip.elastic_properties", "Clip > Elastic Properties");
+            }
+            assert_eq!(app.dialogs.open_name(), None, "{clips:?}");
+            assert_eq!(app.ui.status, "Select an audio clip.", "{clips:?}");
+            assert_eq!(app.engine.session().to_json().unwrap(), before, "{clips:?}");
+        }
+    }
+}
+
+/// An Elastic Audio track can't stretch as far as the field goes.
+#[test]
+fn elastic_properties_stays_open_with_the_reason_when_the_command_refuses_the_ratio() {
+    let (mut h, clips) = elastic_form(&["Pad"], |app, _| polyphonic(app, "Pad"));
+    let before = h.state().engine.session().to_json().unwrap();
+    let original = length(h.state(), clips[0]);
+    type_over(&mut h, "0.05");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), Some("elastic_properties"), "the dialog stays open");
+    assert_eq!(h.state().engine.session().to_json().unwrap(), before, "and nothing changed");
+    let names = names_under(&h, "Elastic Properties");
+    assert!(names.iter().any(|(_, name)| name.contains("outside 0.1..10") && !name.contains("clip.")), "it says why: {names:?}");
+    let heard = |n: &egui_kittest::Node<'_>| {
+        n.accesskit_node().live() == Live::Polite && n.accesskit_node().label().is_some_and(|l| l.contains("outside 0.1..10"))
+    };
+    assert!(h.query_all_by_role(Role::Status).any(|n| heard(&n)), "a screen reader hears why");
+
+    h.get_by_role_and_label(Role::SpinButton, "Stretch ratio").focus();
+    h.run_steps(2);
+    type_over(&mut h, "0.5");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "a ratio it takes goes through");
+    assert!(!h.state().ui.status.contains("outside"), "and the status line drops the reason: {}", h.state().ui.status);
+    assert!(length(h.state(), clips[0]) < original);
 }

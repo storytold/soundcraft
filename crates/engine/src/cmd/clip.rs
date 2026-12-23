@@ -287,6 +287,24 @@ fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<(soundcraf
     Some((src, v("off")? as i64, v("len")? as i64))
 }
 
+/// The ratio `clip.elastic_properties` would be given to leave clip `id` as long and as fast as it is, within the range
+/// the command takes. None when it isn't an audio clip.
+pub fn elastic_ratio(s: &soundcraft_model::Session, id: ClipId) -> Option<f64> {
+    let (t, c) = s.find_clip(id).filter(|(_, c)| c.is_audio())?;
+    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+    let renders = s.track(t).and_then(|x| x.elastic.as_deref()).is_some_and(|a| a != "varispeed");
+    let ratio = if !renders {
+        stretch
+    } else if warp_original(s, id).is_some() {
+        // Counted from the audio before the warp; Conform to Tempo may have stretched the warped clip since.
+        s.edit.value(&format!("elastic.{}.ratio", id.0), 1.0) * stretch
+    } else {
+        // The first warp starts from the clip as it is, conformed or not.
+        1.0
+    };
+    Some(ratio.clamp(0.05, 20.0))
+}
+
 fn flag(e: &mut Engine, p: &Value, get: fn(&soundcraft_model::Clip) -> bool, set: fn(&mut soundcraft_model::Clip, bool)) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let s = e.session_mut();
@@ -583,6 +601,29 @@ mod tests {
             let (mut e, _, cid) = elastic_clip(20_000, 10_000, 20_000);
             e.execute("clip.elastic_properties", &json!({"clips": [cid.0], "ratio": ratio})).unwrap();
             assert_eq!(e.session().find_clip(cid).unwrap().1.length, len, "ratio {ratio}");
+        }
+    }
+
+    /// On an Elastic Audio track and on a plain one, before and after a warp and Conform to Tempo.
+    #[test]
+    fn a_clips_own_elastic_ratio_keeps_its_length_and_speed() {
+        let steps: [&[&str]; 4] = [&[], &["warp"], &["conform"], &["warp", "conform"]];
+        for (algorithm, before) in ["polyphonic", "none"].into_iter().flat_map(|a| steps.map(|b| (a, b))) {
+            let (mut e, t, cid) = elastic_clip(20_000, 10_000, 20_000);
+            e.execute("track.elastic", &json!({"track": t.0, "algorithm": algorithm})).unwrap();
+            for step in before {
+                match *step {
+                    "warp" => e.execute("clip.elastic_properties", &json!({"clips": [cid], "ratio": 1.5})).unwrap(),
+                    _ => e.execute("clip.conform_to_tempo", &json!({"clips": [cid], "source_bpm": 60.0})).unwrap(),
+                };
+            }
+            let shape = |e: &crate::Engine| e.session().find_clip(cid).map(|(_, c)| (c.length, c.stretch)).unwrap();
+            let (length, stretch) = shape(&e);
+            let ratio = super::elastic_ratio(e.session(), cid).unwrap();
+            e.execute("clip.elastic_properties", &json!({"clips": [cid], "ratio": ratio})).unwrap();
+            assert_eq!(shape(&e).0, length, "{algorithm} after {before:?}: {ratio}");
+            // On the Elastic Audio track the stretch is in the rendered audio.
+            assert_eq!(shape(&e).1, if algorithm == "none" { stretch } else { 1.0 }, "{algorithm} after {before:?}: {ratio}");
         }
     }
 
