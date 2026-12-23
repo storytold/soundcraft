@@ -1059,42 +1059,59 @@ fn curves_under(t: &Track, c: &Clip) -> Vec<(AutoParam, Vec<AutomationPoint>)> {
 /// moved (`None` or 0 leaves it where it is), as Snap to Next and Previous do. Automation follows as
 /// in [`move_clips`], but for all of them at once: every curve is read before any clip moves, every
 /// place they leave becomes a line, and each curve is then written where its clip landed, so no
-/// clip picks up a curve another one has already moved or flattened. A clip that a later one landed
-/// on and cut short gets its curve only over what is left of it. Returns how many clips moved.
+/// clip picks up a curve another one has already moved or flattened. A clip that another one landed
+/// on gets its curve only over what is left of it: what is before that clip, and what is after it,
+/// which is a clip of its own from then on. Returns how many clips moved.
 pub fn move_clips_in_turn(s: &mut Session, order: &[ClipId], mut delta: impl FnMut(&Session, ClipId) -> Option<Samples>) -> usize {
     let follow = follows_moves(s);
-    let mut before: Vec<(ClipId, TrackId, Samples, Samples, Vec<(AutoParam, Vec<AutomationPoint>)>)> = Vec::new();
+    let mut before: Vec<(TrackId, Samples, Samples, Vec<(AutoParam, Vec<AutomationPoint>)>)> = Vec::new();
+    // Every clip that is all or part of one of those, with its place in `before` and how far it has moved.
+    let mut pieces: Vec<(ClipId, usize, Samples)> = Vec::new();
     if follow {
         for t in &s.tracks {
             for c in t.clips().iter().filter(|c| order.contains(&c.id) && !locked(c)) {
-                before.push((c.id, t.id, c.start, c.end(), curves_under(t, c)));
+                pieces.push((c.id, before.len(), 0));
+                before.push((t.id, c.start, c.end(), curves_under(t, c)));
             }
         }
     }
     let mut moved = 0;
-    let mut landed: Vec<(ClipId, Samples)> = Vec::new();
     for id in order {
         let Some(d) = delta(s, *id).filter(|d| *d != 0) else { continue };
-        let was = s.find_clip(*id).map(|(_, c)| c.start);
+        let Some((track, was)) = s.find_clip(*id).map(|(t, c)| (t, c.start)) else { continue };
+        let ends = |s: &Session| -> Vec<(ClipId, Samples)> {
+            if follow { s.track(track).map(|t| t.clips().iter().map(|c| (c.id, c.end())).collect()).unwrap_or_default() } else { Vec::new() }
+        };
+        let old = ends(s);
         moved += move_clips_with(s, &[*id], d, &[], false);
-        if let (Some(was), Some(now)) = (was, s.find_clip(*id).map(|(_, c)| c.start))
-            && now != was
-        {
-            landed.push((*id, now - was));
+        if let (Some(piece), Some(now)) = (pieces.iter_mut().find(|p| p.0 == *id), s.find_clip(*id).map(|(_, c)| c.start)) {
+            piece.2 = piece.2.saturating_add(now.saturating_sub(was));
+        }
+        // Landing inside a clip splits it: the part after goes on to the same end under a new id.
+        let known: HashSet<ClipId> = old.iter().map(|(c, _)| *c).collect();
+        for (new, end) in ends(s).into_iter().filter(|(c, _)| !known.contains(c)) {
+            let whole = pieces.iter().find(|p| p.0 != *id && old.contains(&(p.0, end))).copied();
+            pieces.extend(whole.map(|(_, of, by)| (new, of, by)));
         }
     }
-    let moved_curves: Vec<_> = landed.iter().filter_map(|(id, by)| before.iter().find(|b| b.0 == *id).map(|b| (b, *by))).collect();
-    let mut left: Vec<TrackId> = moved_curves.iter().map(|(b, _)| b.1).collect();
+    let went: HashSet<usize> = pieces.iter().filter(|p| p.2 != 0).map(|p| p.1).collect();
+    let mut left: Vec<TrackId> = went.iter().filter_map(|i| before.get(*i)).map(|b| b.0).collect();
     left.sort_unstable_by_key(|t| t.0);
     left.dedup();
     for t in left {
-        flatten_spans(s, t, moved_curves.iter().filter(|(b, _)| b.1 == t).map(|(b, _)| (b.2, b.3)).collect(), &HashSet::new());
+        let mut spans: Vec<(Samples, Samples)> = went.iter().filter_map(|i| before.get(*i)).filter(|b| b.0 == t).map(|b| (b.1, b.2)).collect();
+        // A piece that was cut off before the rest of its clip moved is still there, so its automation is too.
+        for (id, ..) in pieces.iter().filter(|p| p.2 == 0 && went.contains(&p.1)) {
+            if let Some((from, until)) = s.find_clip(*id).filter(|(on, _)| *on == t).map(|(_, c)| (c.start, c.end())) {
+                spans = spans.into_iter().flat_map(|(a, b)| [(a, b.min(from)), (a.max(until), b)]).filter(|(a, b)| a < b).collect();
+            }
+        }
+        flatten_spans(s, t, spans, &HashSet::new());
     }
-    for ((id, t, start, end, lanes), by) in moved_curves {
-        // A later clip may have landed over this one and cut it short: the curve goes only where
-        // the clip still is, so it never overwrites the curve of the clip that took its place.
+    for (id, of, by) in pieces.into_iter().filter(|p| p.2 != 0) {
+        let Some((t, start, end, lanes)) = before.get(of) else { continue };
         let (at, to) = (start.saturating_add(by), end.saturating_add(by));
-        let Some((from, until)) = s.find_clip(*id).map(|(_, c)| (c.start.max(at), c.end().min(to))).filter(|(from, until)| from < until) else {
+        let Some((from, until)) = s.find_clip(id).map(|(_, c)| (c.start.max(at), c.end().min(to))).filter(|(from, until)| from < until) else {
             continue;
         };
         for (param, curve) in lanes {

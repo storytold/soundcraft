@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
-use soundcraft_model::{AutoParam, Clip, ClipId, Source, SourceId, TrackId};
+use soundcraft_model::{AutoParam, Clip, ClipContent, ClipId, Source, SourceId, TrackId};
 
 const CLIP: (i64, i64) = (48_000, 96_000);
 /// Volume breakpoints: a dip inside the clip, back up after it.
@@ -587,6 +587,34 @@ fn quantize_to_grid_with_the_later_clip_first_keeps_its_curve_off_the_cut_clip()
     let starts: Vec<i64> = ids.iter().map(|id| e.session().find_clip(*id).map(|c| c.1.start).unwrap_or(-1)).collect();
     assert_eq!(starts, [48_000, 96_000], "both clips snap onto the grid: {all:?}");
     assert!(same(&heard_by(&e, t, &ids[1..]), &b_heard), "the later clip hears {:?}, it heard {b_heard:?}", heard_by(&e, t, &ids[1..]));
+}
+
+/// One clip lands inside the other and splits it, whichever moves first. The part after it is a new clip, and it hears
+/// what it heard before, as the part in front and the clip that landed do.
+#[test]
+fn quantize_to_grid_keeps_the_curve_of_both_parts_of_a_clip_another_one_lands_inside() {
+    for order in [[0, 1], [1, 0]] {
+        let (mut e, t, ids) = setup_pair([0, 1]);
+        for (id, start, end) in [(ids[0], 48_100, 139_000), (ids[1], 139_100, 139_600)] {
+            let c = e.session_mut().find_clip_mut(id).unwrap();
+            (c.start, c.length, c.name) = (start, end - start, format!("{start}"));
+        }
+        // Each moment of a clip's material, with the volume it is heard at.
+        let offset = |c: &Clip| if let ClipContent::Audio { offset, .. } = &c.content { *offset } else { 0 };
+        let heard = |e: &Engine, name: &str| -> std::collections::BTreeMap<i64, f32> {
+            let clips = e.session().track(t).unwrap().clips().iter().filter(|c| c.name.starts_with(name));
+            clips.flat_map(|c| (0..c.length).step_by(100).map(|o| (offset(c) + o, value(e, t, c.start + o)))).collect()
+        };
+        let was = [heard(&e, "48100"), heard(&e, "139100")];
+        run(&mut e, "clip.quantize_to_grid", json!({"clips": order.map(|i| ids[i].0)}));
+        let all: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.name.clone(), c.start, c.end())).collect();
+        assert_eq!(all.len(), 3, "{order:?}: the long clip is in two parts: {all:?}");
+        for (name, was) in ["48100", "139100"].iter().zip(&was) {
+            for (at, v) in heard(&e, name) {
+                assert!(close(v, was[&at]), "{order:?}: clip {name} hears {v} at {at} of its material, it heard {}: {all:?}", was[&at]);
+            }
+        }
+    }
 }
 
 /// Move to Track Below keeps the clip's time, so it takes the same curve as a move by the mouse: read before any of
