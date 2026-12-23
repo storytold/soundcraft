@@ -27,7 +27,6 @@ const KNOWN_UNREACHED: &[&str] = &[
     "track.load_preset",
     "track.pin",
     "track.trim_automation_write",
-    "track.vca",
     "transport.pause",
     "transport.status",
     "video.offset",
@@ -163,4 +162,15 @@ fn monitor_input_on_record_enabled_tracks_follows_low_latency_monitoring_and_sho
     assert!(!checked, "off by default");
     app.engine.execute(id, &serde_json::json!({})).unwrap();
     assert!(menus::item_state(&app, path, Some(id)).1, "the check mark follows the option");
+}
+
+#[test]
+fn clip_mute_actions_are_distinct_in_the_edit_menu() {
+    let extra = menus::ui_aliases();
+    let tree = menus::tree();
+    let edit = tree.iter().find(|n| n.label == "Edit").unwrap();
+    for (label, id) in [("Mute", "edit.mute_clips"), ("Invert Clip Mute", "edit.invert_clip_mute")] {
+        let leaf = edit.children.iter().find(|n| n.label == label).unwrap();
+        assert_eq!(menus::command_for_path(&leaf.path, &extra).as_deref(), Some(id));
+    }
 }
