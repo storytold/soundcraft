@@ -1087,7 +1087,8 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode, view, Options settings and live input flags.
+    /// Restore the previous document while retaining current edit mode, view, Options settings, tracks' MIDI
+    /// settings and live input flags.
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
@@ -1109,7 +1110,8 @@ impl Engine {
         true
     }
 
-    /// Restore the next document while retaining current edit mode, view, Options settings and live input flags.
+    /// Restore the next document while retaining current edit mode, view, Options settings, tracks' MIDI
+    /// settings and live input flags.
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
@@ -1159,9 +1161,10 @@ impl Engine {
         }
     }
 
-    /// The `options.*` commands make no undo step, so Undo and Redo keep each Options setting as
-    /// it is now, unless the step itself changed it (Create Click Track turns Click on) and it is
-    /// still as the step left it: then it moves with the step. The step goes from `from` to `to`.
+    /// The `options.*` commands, MIDI Track Offsets and MIDI Real-Time Properties make no undo step,
+    /// so Undo and Redo keep each of these settings as it is now, unless the step itself changed it
+    /// (Create Click Track turns Click on) and it is still as the step left it: then it moves with
+    /// the step. The step goes from `from` to `to`.
     /// Return the actual destination and source so reversing this step only reverses settings
     /// it moved. A manual override preserved here must survive the return trip too.
     fn keep_options(
@@ -1171,7 +1174,7 @@ impl Engine {
         from: &undo_options::Options,
     ) -> (undo_options::Options, undo_options::Options) {
         let current = undo_options::Options::of(&now.edit);
-        let want = to.across(from, &current);
+        let want = to.across(from, &current, &self.doc);
         // Copy only when some setting has to change, so shared snapshots stay shared.
         if undo_options::Options::of(&self.doc.edit) != want {
             want.apply(&mut Arc::make_mut(&mut self.doc).edit);
