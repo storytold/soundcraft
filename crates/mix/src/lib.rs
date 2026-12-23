@@ -75,6 +75,7 @@ mod meter;
 mod midi;
 mod offline;
 mod pan;
+mod param_steps;
 mod routing;
 mod send_automation;
 #[cfg(not(target_arch = "wasm32"))]
@@ -103,6 +104,7 @@ pub use offline::{
 };
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
+use param_steps::run_plugin;
 use routing::{any_solo, processing_order, structure_fingerprint};
 pub use routing::{reads_bus, solo_mutes};
 #[cfg(not(target_arch = "wasm32"))]
@@ -510,6 +512,8 @@ impl MixEngine {
             }
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
                 strip.buf = vec![vec![0.0; mb]; ch];
+                // An instrument plays in stereo on a mono track too.
+                strip.steps = vec![vec![0.0; param_steps::PARAM_STEP]; ch.max(2)];
             }
             // An inactive track is left out of every block, so nothing settles its LFE feeds:
             // they forget here what they filtered, and none of it rings on when it is active
@@ -844,7 +848,7 @@ impl MixEngine {
                     {
                         apply_params(slot, ins, t, i, pos);
                         slot.plugin.set_transport(&transport);
-                        slot.plugin.process(&mut strip.buf, frames);
+                        run_plugin(slot, ins, t, i, (pos, frames, transport.playing), &mut strip.buf, &mut strip.steps);
                         if contain_failure(slot, &mut strip.buf, frames) {
                             strip.failures.record(i);
                         }

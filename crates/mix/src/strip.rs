@@ -4,6 +4,7 @@ use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
+use super::param_steps::{run_plugin, step_at};
 use super::routing::solo_muted;
 use super::send_automation::SignalAge;
 use super::{
@@ -90,6 +91,16 @@ impl PluginSlot {
             impulse: None,
         }
     }
+
+    /// The lanes that drove this slot's parameters at the last [`apply_params`].
+    pub(crate) fn driving<'a>(&'a self, t: &'a Track) -> impl Iterator<Item = &'a AutomationLane> + Clone {
+        driving(&self.lanes, &t.automation)
+    }
+}
+
+/// The `lanes` that `order` names and that have breakpoints.
+fn driving<'a>(order: &'a [usize], lanes: &'a [AutomationLane]) -> impl Iterator<Item = &'a AutomationLane> + Clone {
+    order.iter().filter_map(|&j| lanes.get(j)).filter(|l| !l.points.is_empty())
 }
 
 #[cfg(test)]
@@ -104,6 +115,8 @@ pub(crate) struct Strip {
     /// Pre-fader copy for pre-fader sends.
     pub(crate) pre: Vec<Vec<f32>>,
     pub(crate) scratch: Vec<f32>,
+    /// Where a plugin runs one step of a block in which its automation moves ([`run_plugin`]).
+    pub(crate) steps: Vec<Vec<f32>>,
     pub(crate) plugins: Vec<Option<PluginSlot>>,
     pub(crate) instrument: Option<PluginSlot>,
     /// The pool audio handed to the instrument with `set_sample` (sample-playing instruments).
@@ -233,6 +246,7 @@ impl Strip {
             buf: Vec::new(),
             pre: Vec::new(),
             scratch: Vec::new(),
+            steps: Vec::new(),
             plugins: Vec::new(),
             instrument: None,
             sample: None,
@@ -536,12 +550,19 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // Live controllers moved the instrument: the next block sets them from the clips.
             strip.restore_controllers = true;
         }
+        let steps = &mut strip.steps;
+        let mut run = |inst: &mut PluginSlot, buf: &mut [Vec<f32>]| match &t.instrument {
+            Some(ins) => {
+                run_plugin(inst, ins, t, INSTRUMENT_SLOT, (pos, frames, transport.playing), buf, steps);
+            }
+            None => inst.plugin.process(buf, frames),
+        };
         if strip.buf.len() >= 2 {
-            inst.plugin.process(&mut strip.buf, frames);
+            run(inst, &mut strip.buf);
         } else if let Some(c0) = strip.buf.first_mut() {
             // Mono MIDI track: render the instrument in stereo and fold.
             let mut st = [std::mem::take(c0), std::mem::take(&mut strip.scratch)];
-            inst.plugin.process(&mut st, frames);
+            run(inst, &mut st);
             let [a, b] = st;
             *c0 = a;
             strip.scratch = b;
@@ -601,16 +622,15 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
         }
         apply_params(slot, ins, t, i, pos);
         slot.plugin.set_transport(transport);
-        slot.plugin.process(&mut strip.buf, frames);
+        let ran = run_plugin(slot, ins, t, i, (pos, frames, transport.playing), &mut strip.buf, &mut strip.steps);
         if contain_failure(slot, &mut strip.buf, frames) {
             strip.failures.record(i);
             continue;
         }
-        let declared_latency = slot.plugin.latency();
-        latency = latency.saturating_add(declared_latency);
-        send_age = send_age.delayed(declared_latency);
+        latency = latency.saturating_add(ran.latency);
+        send_age = send_age.delayed(ran.latency);
         if gr == 0.0 {
-            gr = slot.plugin.gain_reduction_db();
+            gr = ran.gain_reduction_db;
         }
     }
     strip.gr = gr;
@@ -828,6 +848,11 @@ pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, pos: Samples) {
 }
 
 pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
+    apply_params_at(slot, ins, t, i, pos, pos);
+}
+
+/// Sets the parameters for `pos`, inside a block that starts at `block`.
+pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, block: Samples, pos: Samples) {
     // Automation lanes address insert slots by index and the instrument (`INSTRUMENT_SLOT`) by
     // `INSTRUMENT_AUTO_SLOT`, so the instrument never picks up slot A's lanes.
     let slot_u8 = match u8::try_from(i) {
@@ -859,6 +884,11 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
         order.sort_unstable_by(|&a, &b| name(a).cmp(name(b)).then(a.cmp(&b)));
         order.dedup_by(|later, kept| name(*later) == name(*kept));
     }
+    // A hosted plugin gets the whole block at once, so it keeps the value at the block's start.
+    let pos = if super::is_third_party(&ins.plugin) { pos } else { step_at(driving(&order, lanes), pos).0 };
+    // The strip was lined up with the latency at the block's start.
+    let latency_params = slot.plugin.latency_params();
+    let pos = |param: &str| if latency_params.contains(&param) { block } else { pos };
     if !slot.holds.is_empty() {
         // A hold stays while a lane with points still drives its parameter and the insert does
         // not store that parameter; otherwise the plugin gets back the value it had before.
@@ -875,7 +905,7 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     apply_values(slot, ins, |k, val| {
         while next.next_if(|&j| name(j) < k).is_some() {}
         if let Some(l) = next.peek().filter(|&&j| name(j) == k).and_then(|&j| active(j)) {
-            return l.value_at(pos, val);
+            return l.value_at(pos(k), val);
         }
         val
     });
@@ -887,7 +917,7 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
         let n = name(j);
         while keys.next_if(|k| *k < n).is_some() {}
         if keys.peek() != Some(&n) {
-            drive_unstored_lane(slot, n, lane, pos);
+            drive_unstored_lane(slot, n, lane, pos(n));
         }
     }
     slot.lanes = order;
