@@ -126,6 +126,58 @@ fn a_slip_cut_and_paste_carries_the_curve_and_keeps_the_rest() {
 }
 
 #[test]
+fn a_slip_paste_over_a_locked_clip_leaves_the_curve_under_it_alone() {
+    // A locked clip over [300k, 348k) with points under it; the paste lands over its tail, so the
+    // pasted curve is written only past the clip's end.
+    for time in [true, false] {
+        let what = format!("{} lock", if time { "time" } else { "edit" });
+        let (mut e, t, _) = setup(true);
+        let s = e.session_mut();
+        let other = s.new_clip_id();
+        s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.push(Clip::audio(other, "d", SourceId(8), 300_000, 300_000, 48_000));
+        for (at, v) in [(310_000, -5.0), (330_000, -15.0)] {
+            run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": at, "value": v}));
+        }
+        lock(&mut e, other, time);
+        run(&mut e, "edit.copy", json!({"tracks": [t.0], "start": CLIP.0, "end": CLIP.1}));
+        let at = 320_000;
+        let under: Vec<(i64, f32)> = (300_000..348_000).step_by(4_000).chain([347_999]).map(|p| (p, value(&e, t, p))).collect();
+        let kept: Vec<(i64, f32)> = points(&e, t).into_iter().filter(|(p, _)| (300_000..348_000).contains(p)).collect();
+        let heard: Vec<(i64, f32)> = (28_000..CLIP.1 - CLIP.0).step_by(1_000).map(|o| (o, value(&e, t, CLIP.0 + o))).collect();
+        let before = points(&e, t);
+        run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": at}));
+        assert!(e.session().find_clip(other).is_some_and(|(_, c)| (c.start, c.end()) == (300_000, 348_000)), "{what}: the locked clip stays whole");
+        for (p, v) in &under {
+            assert!(close(value(&e, t, *p), *v), "{what}: under the locked clip, {p} reads {} instead of {v}", value(&e, t, *p));
+        }
+        for p in &kept {
+            assert!(points(&e, t).contains(p), "{what}: the point {p:?} under the locked clip went: {:?}", points(&e, t));
+        }
+        for (o, h) in &heard {
+            assert!(close(value(&e, t, at + o), *h), "{what}: past the locked clip, {} reads {} instead of {h}", at + o, value(&e, t, at + o));
+        }
+        run(&mut e, "edit.undo", json!({}));
+        assert_eq!(points(&e, t), before, "{what}: one undo puts the curve back");
+    }
+}
+
+#[test]
+fn a_slip_paste_of_a_locked_clip_still_writes_its_curve() {
+    // The locked copy that a paste lands is its own clip: it holds nothing back.
+    for time in [true, false] {
+        let (mut e, t, id) = setup(true);
+        lock(&mut e, id, time);
+        run(&mut e, "edit.copy", json!({"tracks": [t.0], "start": CLIP.0, "end": CLIP.1}));
+        let at = 200_000;
+        let heard: Vec<(i64, f32)> = OFFSETS.iter().map(|&o| (o, value(&e, t, CLIP.0 + o))).collect();
+        run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": at}));
+        for (o, h) in &heard {
+            assert!(close(value(&e, t, at + o), *h), "the pasted copy hears {} at offset {o}, it heard {h}", value(&e, t, at + o));
+        }
+    }
+}
+
+#[test]
 fn without_automation_follows_edit_slip_edits_leave_the_curve() {
     let (mut e, t, id) = setup(false);
     let before = points(&e, t);

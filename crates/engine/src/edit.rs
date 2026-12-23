@@ -581,11 +581,20 @@ fn flatten_spans(s: &mut Session, track: TrackId, mut spans: Vec<(Samples, Sampl
 }
 
 /// [`write_curve`] over the parts of `[at, at + len)` on `track` that no time- or edit-locked clip
-/// covers: a clip a move lands over stays whole, so it keeps the automation it had. Each part gets
-/// the curve's values over it.
-fn write_curve_unlocked(s: &mut Session, track: TrackId, param: &AutoParam, at: Samples, len: Samples, curve: &[AutomationPoint]) {
+/// covers: a clip a move or paste lands over stays whole, so it keeps the automation it had. Each
+/// part gets the curve's values over it. The clips `placed` are the ones that just landed (a paste
+/// of a locked clip lands a locked copy): they hold nothing back.
+pub fn write_curve_unlocked(
+    s: &mut Session,
+    track: TrackId,
+    param: &AutoParam,
+    at: Samples,
+    len: Samples,
+    curve: &[AutomationPoint],
+    placed: &HashSet<ClipId>,
+) {
     let end = at.saturating_add(len);
-    let parts = unlocked_spans(s, track, at, end);
+    let parts = spans_clear_of_locks(s, track, at, end, placed);
     let Some(tr) = s.track_mut(track) else { return };
     if parts.as_slice() == [(at, end)] {
         write_curve(tr, param, at, len, curve);
@@ -1014,7 +1023,7 @@ pub fn move_clips_in_turn(s: &mut Session, order: &[ClipId], mut delta: impl FnM
     }
     for ((_, t, start, end, lanes), by) in moved_curves {
         for (param, curve) in lanes {
-            write_curve_unlocked(s, *t, param, start.saturating_add(by), end.saturating_sub(*start), curve);
+            write_curve_unlocked(s, *t, param, start.saturating_add(by), end.saturating_sub(*start), curve, &HashSet::new());
         }
     }
     moved
@@ -1063,7 +1072,7 @@ fn move_clips_with(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tra
     }
     for (t, start, end, lanes) in &curves {
         for (param, curve) in lanes {
-            write_curve_unlocked(s, lands(dest, *t), param, start.saturating_add(delta), end.saturating_sub(*start), curve);
+            write_curve_unlocked(s, lands(dest, *t), param, start.saturating_add(delta), end.saturating_sub(*start), curve, &HashSet::new());
         }
     }
     n

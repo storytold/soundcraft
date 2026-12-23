@@ -384,22 +384,26 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some(r) = replace {
             cut_track(s, *t, r, true, follow);
         }
-        pasted += ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
+        let placed: std::collections::HashSet<_> =
+            ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.into_iter().collect();
+        pasted += placed.len();
         // Outside Shuffle, the curve over the copied range when Cut or Copy took one; every other
         // automation paste writes the copied breakpoints as before.
         let curve = !sh && !cb.automation_curves.is_empty();
         let from = if curve { &cb.automation_curves } else { &cb.automation };
-        if follow && let (Some(lanes), Some(tr)) = (from.get(i % from.len().max(1)), s.track_mut(*t)) {
+        if follow && let Some(lanes) = from.get(i % from.len().max(1)) {
             for l in lanes.iter().filter(|l| !l.points.is_empty()) {
                 if !curve {
+                    let Some(tr) = s.track_mut(*t) else { continue };
                     let dst = tr.lane_mut(&l.param);
                     dst.clear_range(at, at + cb.length);
                     for pt in &l.points {
                         dst.set_point(pt.at + at, pt.value);
                     }
                 } else {
-                    // The curve around the pasted range plays as it did.
-                    ops::write_curve(tr, &l.param, at, cb.length, &l.points);
+                    // The curve around the pasted range plays as it did, and a locked clip the paste
+                    // lands over keeps the curve it hears.
+                    ops::write_curve_unlocked(s, *t, &l.param, at, cb.length, &l.points, &placed);
                 }
             }
         }
