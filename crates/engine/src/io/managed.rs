@@ -393,6 +393,7 @@ fn load_open(
     let bytes = Arc::new(verified);
     let threshold = super::session::stream_min_samples();
     let other = "this is a different recording from the one the session used";
+    let mut decoded = None;
     let (audio, metadata) = match identity {
         Some(MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. }) => {
             let file = mxf::open(&bytes).map_err(|e| fail(&e))?;
@@ -429,13 +430,13 @@ fn load_open(
         Some(MediaIdentity::BroadcastWave(_)) | None => {
             let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
             let mut dec = craft_audio::Decoder::open(bytes.clone(), ext.as_deref(), &Default::default()).map_err(|e| fail(&e))?;
-            let info = dec.info();
+            let info = dec.info().clone();
             if let Some(MediaIdentity::BroadcastWave(id)) = identity
                 && info.bwf.as_ref().and_then(|b| b.umid.as_deref()) != Some(id)
             {
                 return Err(fail(&other));
             }
-            let metadata = super::import::metadata(info, rate);
+            let metadata = super::import::metadata(&info, rate);
             let samples = info.frames.saturating_mul(u64::from(info.channels));
             if !whole
                 && info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS
@@ -461,6 +462,7 @@ fn load_open(
                     out.extend(samples);
                 }
             }
+            decoded = Some(info);
             (audio, metadata)
         }
     };
@@ -468,7 +470,11 @@ fn load_open(
     if audio.frames() == 0 {
         return Err(fail(&"no audio"));
     }
-    Ok(Loaded { audio: Arc::new(SourceAudio::new(audio)), digest, metadata })
+    let audio = Arc::new(SourceAudio::new(audio));
+    if let Some(info) = decoded {
+        super::in_memory::note(&audio, &info, rate);
+    }
+    Ok(Loaded { audio, digest, metadata })
 }
 
 /// [`load`] for a source of a session at `rate`: the recording must be as long and wide as the

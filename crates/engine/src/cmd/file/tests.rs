@@ -1543,3 +1543,78 @@ fn a_long_import_plays_its_original_when_the_session_folder_cannot_be_written() 
     assert!(same_samples(&only_stream(&e).decode_whole().unwrap(), &buf));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Roadmap 6.7: a script can tell which sources play from disk and why each other one does not.
+#[test]
+fn each_source_reports_whether_it_plays_from_disk_and_why_not() {
+    let dir = fresh_dir("report-streams");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let write = |name: &str, format, buf: &AudioBuffer| {
+        let path = dir.join(name);
+        std::fs::write(&path, craft_audio::encode(buf, &EncodeOptions::new(format)).unwrap()).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let flac = write("packed.flac", craft_audio::EncodeFormat::Flac, &buf);
+    let slow = write("slow.wav", craft_audio::EncodeFormat::Wav, &AudioBuffer { sample_rate: 44_100, channels: buf.channels.clone() });
+    let short = write("short.wav", craft_audio::EncodeFormat::Wav, &AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 100]] });
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    let mut e = Engine::default();
+    crate::io::save_session(&mut e, &session).unwrap();
+    for path in [&wav, &flac, &slow, &short] {
+        e.execute("file.import_audio", &json!({"path": path})).unwrap();
+    }
+    let track = e.execute("track.new", &json!({"kind": "instrument"})).unwrap()["tracks"][0].clone();
+    e.execute("mix.sampler_load", &json!({"track": track, "path": wav})).unwrap();
+
+    let sources = crate::inspect::session(&e, false)["sources"].clone();
+    let streamed: Vec<bool> = sources.as_array().unwrap().iter().map(|s| s["streamed"].as_bool().unwrap()).collect();
+    assert_eq!(streamed, [true, false, false, false, false], "{sources:#}");
+    assert!(sources[0]["overview_bytes"].as_u64().unwrap() > 0 && sources[0].get("in_memory").is_none(), "{sources:#}");
+    let why: Vec<&str> = (1..5).map(|i| sources[i]["in_memory"]["code"].as_str().unwrap()).collect();
+    assert_eq!(why, ["format", "sample_rate", "short", "plugin_sample"]);
+    let rates = sources[2]["in_memory"]["message"].as_str().unwrap();
+    assert!(rates.contains("44100") && rates.contains("48000"), "{rates}");
+    #[cfg(any(unix, windows))]
+    {
+        let media = e.execute("media.sources", &json!({})).unwrap();
+        for i in 0..5 {
+            assert_eq!((&media[i]["streamed"], &media[i]["in_memory"]), (&sources[i]["streamed"], &sources[i]["in_memory"]));
+        }
+    }
+
+    let health = e.execute("session.audio_health", &json!({})).unwrap()["streaming"].clone();
+    assert_eq!(health["streamed_sources"], 1);
+    assert_eq!(health["overview_bytes"], sources[0]["overview_bytes"]);
+    assert!(health["cache_bytes"].as_u64() <= health["cache_limit_bytes"].as_u64(), "{health}");
+
+    // The save wrote the converted files as WAV at the session's rate, so they now play from disk.
+    // The first source and the sampler's share one file, which the sampler keeps in memory.
+    crate::io::save_session(&mut e, &session).unwrap();
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &session).unwrap().is_empty());
+    let sources = crate::inspect::session(&back, false)["sources"].clone();
+    let streamed: Vec<bool> = sources.as_array().unwrap().iter().map(|s| s["streamed"].as_bool().unwrap()).collect();
+    assert_eq!(streamed, [false, true, true, false, false], "{sources:#}");
+    assert_eq!(sources[0]["in_memory"]["code"], "plugin_sample");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stream whose file can no longer be read says so in both reports.
+#[test]
+fn a_streamed_source_that_cannot_be_read_is_reported() {
+    let dir = fresh_dir("report-stream-fails");
+    let (wav, _, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let healthy = e.execute("session.audio_health", &json!({})).unwrap();
+    assert_eq!(healthy["streaming"]["read_failures"], 0);
+    let len = std::fs::metadata(&wav).unwrap().len() as usize;
+    std::fs::write(&wav, vec![7; len]).unwrap();
+    soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(0, 4_096), 1_024);
+    let source = crate::inspect::session(&e, false)["sources"][0].clone();
+    assert!(source["read_failures"].as_u64().unwrap() > 0, "{source}");
+    let health = e.execute("session.audio_health", &json!({})).unwrap();
+    assert_eq!(health["streaming"]["read_failures"], source["read_failures"]);
+    assert_eq!((healthy["healthy"].as_bool(), health["healthy"].as_bool()), (Some(true), Some(false)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

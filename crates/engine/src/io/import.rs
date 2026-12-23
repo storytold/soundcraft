@@ -587,7 +587,9 @@ fn decode_in_memory(name: &str, bytes: &[u8], rate: u32) -> std::result::Result<
     if buf.frames() == 0 {
         return Err(Decoded::Failed(EngineError::Io(format!("{name}: no audio"))));
     }
-    Ok((info, Arc::new(SourceAudio::new(buf))))
+    let audio = Arc::new(SourceAudio::new(buf));
+    super::in_memory::note(&audio, &info, rate);
+    Ok((info, audio))
 }
 
 /// What a file's header says about the length of its audio at a session rate.
@@ -813,7 +815,9 @@ fn decode_streaming(
         if buf.frames() == 0 {
             return Err(io("no audio".into()));
         }
-        return Ok((info, Arc::new(SourceAudio::new(buf)), None));
+        let audio = Arc::new(SourceAudio::new(buf));
+        super::in_memory::note(&audio, &info, rate);
+        return Ok((info, audio, None));
     };
     let out = s.path.clone();
     // A cancel is checked up to the end: while the last of the file is written, and through the
