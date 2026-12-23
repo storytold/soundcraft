@@ -1158,12 +1158,14 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
         if boundary && app.engine.merge_key() == Some(merge.as_str()) {
             app.engine.end_merge();
         }
-        if let Some(edit) = edit {
-            let params = match edit {
-                PannerEdit::Position(x, y) => json!({"track": id.0, "x": x, "y": y}),
-                PannerEdit::Divergence(d) => json!({"track": id.0, "divergence": d}),
-                PannerEdit::Height(h) => json!({"track": id.0, "z": h}),
-            };
+        if edit != PannerEdit::default() {
+            let mut params = json!({"track": id.0});
+            let (x, y) = edit.position.unzip();
+            for (key, value) in [("x", x), ("y", y), ("divergence", edit.divergence), ("z", edit.height)] {
+                if let Some(value) = value {
+                    params[key] = json!(value);
+                }
+            }
             let _ = app.engine.execute_merged("mix.surround_pan", &params, &merge);
         }
         y += size + rows * 11.0 + 6.0;

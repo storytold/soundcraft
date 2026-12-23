@@ -754,15 +754,15 @@ pub struct PannerSpeaker {
     pub height: bool,
 }
 
-/// What the user did on a [`surround_panner`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PannerEdit {
-    /// The puck moved (x, y).
-    Position(f32, f32),
-    /// Divergence changed (Alt-drag on the square, or the slider).
-    Divergence(f32),
-    /// Elevation changed (height formats).
-    Height(f32),
+/// The values the user changed on a [`surround_panner`] in one pass. Assistive technology can set several at once.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PannerEdit {
+    /// Where the puck moved (x, y).
+    pub position: Option<(f32, f32)>,
+    /// Divergence (Alt-drag on the square, or the slider).
+    pub divergence: Option<f32>,
+    /// Elevation (height formats).
+    pub height: Option<f32>,
 }
 
 /// Pro Tools-style X/Y surround panner: a square room with speaker dots and a draggable puck.
@@ -773,7 +773,7 @@ pub enum PannerEdit {
 /// front, divergence and height, in percent. On the square the arrow keys move the puck both ways whichever of its two
 /// sliders has the focus.
 ///
-/// Returns the edit, if any, and whether a gesture on the panner begins or ends here, so that what came before it is
+/// Returns what was changed, and whether a gesture on the panner begins or ends here, so that what came before it is
 /// an undo step of its own.
 pub fn surround_panner(
     ui: &mut Ui,
@@ -783,9 +783,9 @@ pub fn surround_panner(
     divergence: f32,
     z: Option<f32>,
     track: &str,
-) -> (Option<PannerEdit>, bool) {
+) -> (PannerEdit, bool) {
     let t = Tokens::current();
-    let mut edit = None;
+    let mut edit = PannerEdit::default();
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
     let depth = ui.interact(r, resp.id.with("depth"), Sense::focusable_noninteractive());
     let mut boundary = gesture_boundary(&resp) || gesture_boundary(&depth);
@@ -796,11 +796,12 @@ pub fn surround_panner(
     if across.is_some() || along.is_some() || resp.has_focus() || depth.has_focus() {
         let (mut x, mut y) = (across.unwrap_or(puck.0), along.unwrap_or(puck.1));
         if resp.has_focus() || depth.has_focus() {
-            let (right, up, step) = arrow_presses(ui);
-            (x, y) = (nudged(x, right, step, -1.0), nudged(y, up, step, -1.0));
+            for (right, up, step) in arrow_presses(ui) {
+                (x, y) = (nudged(x, right, step, -1.0), nudged(y, up, step, -1.0));
+            }
         }
         if (x, y) != puck {
-            edit = Some(PannerEdit::Position(x, y));
+            edit.position = Some((x, y));
         }
     }
     let half = size * 0.5 - 6.0;
@@ -830,27 +831,21 @@ pub fn surround_panner(
     }
     let alt = ui.input(|i| i.modifiers.alt);
     if resp.double_clicked() {
-        edit = Some(PannerEdit::Position(0.0, 1.0));
+        edit.position = Some((0.0, 1.0));
     } else if resp.dragged() && alt {
         let d = (divergence - resp.drag_delta().y * 0.01).clamp(0.0, 1.0);
-        edit = Some(PannerEdit::Divergence(d));
+        edit.divergence = Some(d);
     } else if (resp.dragged() || resp.clicked())
         && !alt
         && let Some(p) = resp.interact_pointer_pos()
     {
         let x = ((p.x - c.x) / half).clamp(-1.0, 1.0);
         let y = ((c.y - p.y) / half).clamp(-1.0, 1.0);
-        edit = Some(PannerEdit::Position(x, y));
+        edit.position = Some((x, y));
     }
-    let (px, py) = match edit {
-        Some(PannerEdit::Position(x, y)) => (x, y),
-        _ => puck,
-    };
+    let (px, py) = edit.position.unwrap_or(puck);
     let pp = to_screen(px, py);
-    let div = match edit {
-        Some(PannerEdit::Divergence(d)) => d,
-        _ => divergence,
-    };
+    let div = edit.divergence.unwrap_or(divergence);
     if div > 0.01 {
         painter.circle(pp, 5.0 + div * half, Color32::from_rgba_unmultiplied(80, 160, 230, 28), Stroke::new(1.0, Color32::from_rgb(70, 130, 190)));
     }
@@ -872,14 +867,15 @@ pub fn surround_panner(
         if sresp.has_focus() {
             // Close round the rail, clear of the label of the slider above.
             focus_ring(ui.painter(), sr.shrink2(vec2(2.0, 2.0)));
-            let (right, up, step) = arrow_presses(ui);
-            let to = nudged(v, right + up, step, 0.0);
-            if to != v {
+            let from = entered.unwrap_or(v);
+            let to = arrow_presses(ui).into_iter().fold(from, |v, (right, up, step)| nudged(v, right + up, step, 0.0));
+            if to != from {
                 entered = Some(to);
             }
         }
-        if let Some(nv) = entered {
-            edit = Some(if kind == 0 { PannerEdit::Divergence(nv) } else { PannerEdit::Height(nv) });
+        let value = if kind == 0 { &mut edit.divergence } else { &mut edit.height };
+        if entered.is_some() {
+            *value = entered;
         }
         let track = Rect::from_min_max(pos2(sr.min.x + 16.0, sr.center().y - 2.0), pos2(sr.max.x - 2.0, sr.center().y + 2.0));
         ui.painter().text(pos2(sr.min.x + 1.0, sr.center().y), Align2::LEFT_CENTER, label, regular(8.0), t.text_dim);
@@ -893,10 +889,10 @@ pub fn surround_panner(
             && let Some(p) = sresp.interact_pointer_pos()
         {
             let nv = ((p.x - track.min.x) / track.width().max(1.0)).clamp(0.0, 1.0);
-            edit = Some(if kind == 0 { PannerEdit::Divergence(nv) } else { PannerEdit::Height(nv) });
+            *value = Some(nv);
         }
         if sresp.double_clicked() {
-            edit = Some(if kind == 0 { PannerEdit::Divergence(0.0) } else { PannerEdit::Height(0.0) });
+            *value = Some(0.0);
         }
         let _ =
             sresp.on_hover_text(crate::localization::text(if kind == 0 { "Divergence (0 = point source)" } else { "Elevation (height speakers)" }));
@@ -909,13 +905,25 @@ fn gesture_boundary(resp: &Response) -> bool {
     resp.drag_started() || resp.drag_stopped() || resp.clicked() || resp.gained_focus()
 }
 
-/// The arrow keys pressed this pass, right and up counted positive, and the step each takes: a fifth of the usual one
-/// while Ctrl (Command on a Mac) is held.
-fn arrow_presses(ui: &Ui) -> (f32, f32, f32) {
+/// The arrow keys pressed this pass, in order: one right, one up (left and down are negative), and the step it takes,
+/// a fifth of the usual one with Ctrl (Command on a Mac). Each press has its own modifiers, as Ctrl may be let go in
+/// the same pass.
+fn arrow_presses(ui: &Ui) -> Vec<(f32, f32, f32)> {
     ui.input(|i| {
-        let net = |more, less| i.num_presses(more) as f32 - i.num_presses(less) as f32;
-        let step = if i.modifiers.command || i.modifiers.ctrl { 0.01 } else { 0.05 };
-        (net(egui::Key::ArrowRight, egui::Key::ArrowLeft), net(egui::Key::ArrowUp, egui::Key::ArrowDown), step)
+        i.events
+            .iter()
+            .filter_map(|e| {
+                let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return None };
+                let (right, up) = match key {
+                    egui::Key::ArrowRight => (1.0, 0.0),
+                    egui::Key::ArrowLeft => (-1.0, 0.0),
+                    egui::Key::ArrowUp => (0.0, 1.0),
+                    egui::Key::ArrowDown => (0.0, -1.0),
+                    _ => return None,
+                };
+                Some((right, up, if modifiers.command || modifiers.ctrl { 0.01 } else { 0.05 }))
+            })
+            .collect()
     })
 }
 

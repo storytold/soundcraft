@@ -136,6 +136,27 @@ fn each_click_and_the_keys_after_it_are_undo_steps_of_their_own() {
     assert_eq!(h.state().engine.undo_history().len(), steps + 3);
 }
 
+/// Ctrl let go in the same pass as the arrow it was held for still makes that arrow a fine step.
+#[test]
+fn an_arrow_takes_the_step_of_its_own_modifiers() {
+    let moved = |let_go_at_once: bool| {
+        let mut h = mix();
+        h.get_by_role_and_label(Role::Slider, DIVERGENCE).focus();
+        h.run_steps(2);
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let events = &mut h.input_mut().events;
+        events.push(Event::ModifiersChanged(ctrl));
+        events.push(Event::Key { key: Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: ctrl });
+        if let_go_at_once {
+            events.push(Event::ModifiersChanged(Modifiers::NONE));
+        }
+        h.run_steps(2);
+        pan(&h).divergence
+    };
+    assert!(moved(false) > 0.0);
+    assert_eq!(moved(true), moved(false));
+}
+
 #[test]
 fn assistive_technology_reads_and_sets_the_surround_field() {
     let mut h = mix();
@@ -162,4 +183,21 @@ fn assistive_technology_reads_and_sets_the_surround_field() {
     let p = pan(&h);
     assert!((p.x - 0.4).abs() < 1e-3 && p.y < y && p.divergence > 0.0, "{p:?}");
     assert_eq!(p.z, 1.0, "a value past the end stops there");
+}
+
+/// Values set on several sliders in one pass all arrive.
+#[test]
+fn assistive_technology_sets_two_values_at_once() {
+    let mut h = mix();
+    for (name, value) in [(ACROSS, 40.0), (HEIGHT, 80.0), (DIVERGENCE, 20.0)] {
+        let (target_node, target_tree) = h.get_by_role_and_label(Role::Slider, name).accesskit_node().locate();
+        let data = Some(ActionData::NumericValue(value));
+        let request = egui::accesskit::ActionRequest { action: Action::SetValue, target_node, target_tree, data };
+        h.input_mut().events.push(Event::AccessKitActionRequest(request));
+    }
+    h.run_steps(2);
+    let p = pan(&h);
+    for (got, want) in [(p.x, 0.4), (p.z, 0.8), (p.divergence, 0.2)] {
+        assert!((got - want).abs() < 1e-3, "{p:?}");
+    }
 }
