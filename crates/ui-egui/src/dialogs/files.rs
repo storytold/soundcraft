@@ -9,7 +9,7 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
         return false;
     }
     if app.engine.transport.recording {
-        app.stop_play();
+        app.stop_play_unasked();
     }
     if !app.engine.is_dirty() {
         return false;

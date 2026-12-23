@@ -24,6 +24,49 @@ fn clips_markers_trim_ignores_the_trimmed_clip() {
     assert_eq!(super::drag::trim_drag_snap(&s, clip_id, 2_000, false, false), 2_000);
 }
 
+/// The height at which the line of a lane whose value never changes is drawn.
+fn lane_line(s: &Session, track: soundcraft_model::TrackId, param: &AutoParam) -> f32 {
+    let lane = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
+    let h = Harness::builder()
+        .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+        .build_ui(|ui| super::draw_automation(ui.painter(), s, s.track(track).unwrap(), param, lane, lane));
+    let lines = h.output().shapes.iter().filter_map(|x| if let egui::Shape::Path(line) = &x.shape { Some(&line.points) } else { None });
+    let heights: Vec<f32> = lines.flatten().map(|p| p.y).collect();
+    assert!(heights.iter().all(|y| *y == heights[0]), "{param:?}: {heights:?}");
+    heights[0]
+}
+
+#[test]
+fn a_lane_without_automation_runs_at_the_value_of_its_control() {
+    let mut s = Session::default();
+    let bus = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
+    let id = s.add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+    let mixer = &mut s.track_mut(id).unwrap().mixer;
+    (mixer.volume_db, mixer.pan[0], mixer.mute) = (-6.0, 0.5, true);
+    let send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(bus));
+    mixer.sends[1] = Some(soundcraft_model::SendSlot { level_db: -24.0, pan: -0.5, mute: true, ..send });
+    let mut insert = soundcraft_model::Insert::new("compressor");
+    insert.params.insert("threshold".into(), -30.0);
+    mixer.inserts[2] = Some(insert);
+    let plugin = |param: &str| AutoParam::Plugin { slot: 2, param: param.into() };
+    let release = soundcraft_dsp::plugin_info("compressor").unwrap().param("release").unwrap().default;
+    for (param, value) in [
+        (AutoParam::Volume, -6.0),
+        (AutoParam::Pan(0), 0.5),
+        (AutoParam::Mute, 1.0),
+        (AutoParam::SendLevel(1), -24.0),
+        (AutoParam::SendPan(1), -0.5),
+        (AutoParam::SendMute(1), 1.0),
+        (plugin("threshold"), -30.0),
+        // Not stored with the insert, so the plugin runs at its default.
+        (plugin("release"), release),
+    ] {
+        let mut written = s.clone();
+        written.track_mut(id).unwrap().lane_mut(&param).set_point(0, value);
+        assert_eq!(lane_line(&s, id, &param), lane_line(&written, id, &param), "{param:?}");
+    }
+}
+
 /// The painted header selectors are interactive controls; their accessible name is the field
 /// they edit, not the short value text ("Read", "Waveform") painted inside them.
 #[test]
@@ -4956,6 +4999,36 @@ fn coarse_bar_grid_measures_visible_lines_when_scrolled_into_a_short_bar() {
     // Starting at zero still rejects the short first bar.
     let view = Range::new(0, soundcraft_time::to_samples(width * spp));
     assert_eq!(&super::clips::visible_grid(&s, view, width as usize)[..2], [bar(0), bar(2)]);
+}
+
+/// A session file can number its first bar anything; the ruler and the bar lines must still draw.
+#[test]
+fn first_bar_numbers_at_the_ends_of_the_range_draw() {
+    for first_bar in [i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX] {
+        let mut engine = soundcraft_engine::demo::demo_engine();
+        let mut v = serde_json::to_value(engine.session()).unwrap();
+        *v.pointer_mut("/tempo/first_bar").unwrap() = json!(first_bar);
+        let mut s = Session::from_json(&v.to_string()).unwrap();
+        s.pool = engine.session().pool.clone();
+        // Zoomed out, so the ruler labels every nth bar.
+        s.edit.zoom.samples_per_px = 20_000.0;
+        assert_eq!(s.tempo.first_bar(), first_bar);
+        engine = soundcraft_engine::Engine::new(s);
+        let mut h = harness_with(engine);
+        h.run();
+    }
+}
+
+/// The ruler's bars stay on one grid wherever the view starts, also at the lowest bar number.
+#[test]
+fn ruler_bars_stay_on_the_grid_at_the_lowest_bar_number() {
+    for every in [1i64, 2, 4, 16, 256] {
+        for first in [i64::MIN, i64::MIN + 1, i64::MIN + 2, -3, 0, 1, 5, i64::MAX - 1, i64::MAX] {
+            let bar = super::rulers::first_ruler_bar(first, every);
+            assert_eq!((i128::from(bar) - 1).rem_euclid(i128::from(every)), 0, "first {first}, every {every}: {bar}");
+            assert!((i128::from(first) - i128::from(bar)).abs() < i128::from(every), "first {first}, every {every}: {bar}");
+        }
+    }
 }
 
 fn point_marker(s: &mut Session, name: &str, at: Samples, ruler: u8, color: [u8; 3]) {

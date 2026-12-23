@@ -159,6 +159,7 @@ impl SoundApp {
             editor_corrections: None,
             frame_ms: 0.0,
             last_frame: None,
+            menu_scans: Default::default(),
             last_meter_poll: f64::NEG_INFINITY,
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
@@ -192,11 +193,19 @@ impl SoundApp {
     /// Get the player ready to be dropped: the engine lets go of its live plugins, it stops, and its
     /// plugin editor windows close. That must happen here, on the main thread: the instances may be
     /// dropped on another one, which can't close a window and would leave it on screen.
+    ///
+    /// The old player's Stop silences a note the MIDI Editor holds, and its replacement never gets
+    /// that note-on: the editor treats it as cut by a Stop (its key goes dark, and is not struck
+    /// again until let go). A note-on still waiting in the transport requests goes to the new
+    /// player, so that note stays held.
     pub(crate) fn retire_player(&mut self) {
         self.engine.set_live_plugins(None);
         if let Some(old) = &self.player {
             old.stop();
             old.close_editors();
+            let waiting = std::mem::take(&mut self.engine.transport_requests);
+            crate::panels::midi_editor::audition_cancelled(self, &waiting);
+            self.engine.transport_requests = waiting;
         }
     }
 
@@ -299,8 +308,13 @@ impl SoundApp {
         // Frame pacing and the transport simulation use a monotonic host clock instead.
         let dt = self.tick_dt();
         self.last_frame = Some(self.uptime);
+        // No UI pass comes while the window is hidden: a note the MIDI Editor sounds ends here then.
+        crate::midi_editor::tick_audition(self, hidden);
         crate::control::expire_gestures(self, ctx);
+        // A control request may audition a note before `handle_transport` runs.
+        self.sync_live_audio();
         crate::control::drain(self, ctx);
+        crate::menus::dynamic::follow_scans(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
@@ -330,6 +344,8 @@ impl SoundApp {
                 p.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }
+        // Auditions go after the session that has their track.
+        self.forward_auditions_in_frame();
         self.open_inserted();
         self.autosave_changes();
         self.write_automation();
@@ -509,6 +525,8 @@ impl SoundApp {
         self.route_dropped_files(&ctx, ctx.input(|i| i.modifiers.command));
         // After the drop was routed: a file still hovering shows where it would land.
         edit_window::file_drop::show(self, &ctx);
+        // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.
+        crate::midi_editor::settle_audition(self, &ctx);
         // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host
         // injects (`ui.key`) can still change a field's selection, which egui reports for the system PRIMARY
         // selection. What automation selects or copies stays in the app.
