@@ -280,11 +280,20 @@ impl Clipboard {
 
     /// Why the audio that a paste onto `dest` tracks places can't go into `s`, the session of the
     /// file `file`: it was copied at another sample rate (positions count samples, and a paste
-    /// doesn't convert them or the audio), or it is a linked file without an identity whose stored
-    /// path `s` would refuse to open again ([`crate::io::stored_path`]). Audio on tracks that the
+    /// doesn't convert them or the audio), or it is a linked file whose stored path `s` would
+    /// refuse to open again ([`crate::io::stored_path`]) and that reopening couldn't find another
+    /// way: a recording with an identity is looked for in the Media Folders then, which `in_folders`
+    /// says whether they hold; one without an identity has no other way. Audio on tracks that the
     /// paste doesn't reach, clips that start `until` or later, and sources `s` already holds don't
     /// count.
-    pub fn paste_refusal(&self, s: &Session, file: Option<&str>, dest: usize, until: Samples) -> Option<String> {
+    pub fn paste_refusal(
+        &self,
+        s: &Session,
+        file: Option<&str>,
+        dest: usize,
+        until: Samples,
+        in_folders: &dyn Fn(&soundcraft_model::Source) -> bool,
+    ) -> Option<String> {
         let placed = self.placed_sources(dest, until);
         if placed.is_empty() {
             return None;
@@ -294,11 +303,19 @@ impl Clipboard {
             return Some(format!("the audio was copied at {from} Hz and this session is at {rate} Hz"));
         }
         self.sources.iter().filter(|c| placed.contains(&c.source.id) && c.audio.is_some() && !held_in(c, s)).find_map(|c| {
-            if !crate::io::linked(&c.source) || c.source.media_identity.is_some() {
+            if !crate::io::linked(&c.source) {
                 return None;
             }
             let why = crate::io::stored_path(&c.source.path, std::path::Path::new(file.unwrap_or_default())).err()?;
-            Some(format!("this session couldn't open {} again ({why}): import it instead of pasting it", c.source.path))
+            if c.source.media_identity.is_none() {
+                return Some(format!("this session couldn't open {} again ({why}): import it instead of pasting it", c.source.path));
+            }
+            (!in_folders(&c.source)).then(|| {
+                format!(
+                    "this session couldn't open {} again ({why}) and the Media Folders don't hold it: import it instead of pasting it",
+                    c.source.path
+                )
+            })
         })
     }
 

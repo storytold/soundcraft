@@ -330,10 +330,10 @@ fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, f
 /// paste goes to, and it places the clips that start less than `until` after the paste point: only
 /// the audio it places counts, so only that audio is added to the session, and only that audio can
 /// make the paste refused ([`Clipboard::paste_refusal`]: another sample rate, or a linked file the
-/// session couldn't open again).
+/// session couldn't open again, that the Media Folders don't hold either when it has an identity).
 pub(super) fn clipboard_for_paste(e: &mut Engine, id: &str, dest: usize, until: Samples) -> Result<Clipboard> {
     let mut cb = e.clipboard.clone();
-    if let Some(why) = cb.paste_refusal(e.session(), e.path.as_deref(), dest, until) {
+    if let Some(why) = cb.paste_refusal(e.session(), e.path.as_deref(), dest, until, &|src| crate::io::media_folders_hold(e, src)) {
         return Err(bad(id, why));
     }
     if cb.tracks.iter().flatten().any(|c| c.auto_name.is_some()) {
@@ -1543,6 +1543,38 @@ mod tests {
         let n = s.sources.len();
         e.execute("edit.paste", &json!({"tracks": [track], "at": at + len + 48_000})).unwrap();
         assert_eq!(e.session().sources.len(), n);
+    }
+
+    /// A linked recording with an identity is only found again by the Media Folders when the session
+    /// can't open its saved path, so a paste they don't hold it for is refused like one without.
+    #[test]
+    fn a_paste_of_an_identified_link_the_session_cannot_reopen_needs_the_media_folders() {
+        let mut e = crate::demo::demo_engine();
+        let t = e.session().track_by_name("Kick").unwrap();
+        let (track, start, len, clips) = (t.id, t.clips()[0].start, t.clips()[0].length, t.clips().len());
+        let source = t.clips()[0].source().unwrap();
+        for src in e.session_mut().sources.iter_mut().filter(|src| src.id == source) {
+            src.media_identity = Some(soundcraft_model::MediaIdentity::BroadcastWave(craft_audio::BwfUmid::from_material_uuid([4; 16])));
+            // A path the session's stored-path rule refuses on this system.
+            src.path = if cfg!(windows) { "Audio Files/take:2.wav" } else { r"C:\Audio\k.wav" }.into();
+        }
+        e.execute("edit.copy", &json!({"tracks": [track], "start": start, "end": start + len})).unwrap();
+        // The other session: the same number holds another file.
+        let s = e.session_mut();
+        let other = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.25; 4_800]] };
+        s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(other)));
+        let n = s.sources.len();
+        let at = s.content_end() + 48_000;
+        let dir = std::env::temp_dir().join(format!("soundcraft-paste-folders-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for folders in [json!({"enabled": false}), json!({"enabled": true, "folders": [&dir]})] {
+            e.execute("media.configure", &folders).unwrap();
+            let err = e.execute("edit.paste", &json!({"tracks": [track], "at": at})).unwrap_err();
+            assert!(err.to_string().contains("Media Folders don't hold it"), "{err}");
+            assert_eq!(e.session().track(track).unwrap().clips().len(), clips);
+            assert_eq!(e.session().sources.len(), n, "a refused paste added a source");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An offline source of the same name and path is another recording when its digest differs.
