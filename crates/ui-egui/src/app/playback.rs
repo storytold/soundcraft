@@ -1,6 +1,7 @@
 use super::audio::{age_meters, feed_meter};
 use super::plugins::failed_plugin_status;
 use super::{Gesture, MainWindow, MeterDisplay, Range, Samples, SoundApp, TrackId, TransportRequest, json};
+use soundcraft_engine::io::Stop;
 
 /// Whether another automation-write pass is due: the transport moved at least
 /// `step` since `last` in either direction. `last == i64::MIN` marks "never
@@ -116,10 +117,11 @@ impl SoundApp {
     /// went, a file action ended a recording). The player's Stop resets the instruments, so a note
     /// the editor shows as sounding is not heard any more: its key goes dark, as after a Stop
     /// request ([`crate::panels::midi_editor::audition_cancelled`]). A note-on still waiting among
-    /// the transport requests goes out after the Stop, so that note stays held.
+    /// the transport requests goes out after the Stop, so that note stays held. A loop take is kept
+    /// even when it hasn't passed the middle of its first pass.
     pub(crate) fn stop_play_unasked(&mut self) {
         let cuts = self.audition_cuts();
-        self.stop_play();
+        self.stop_play_as(Stop::Unasked);
         if self.audition_cuts() != cuts {
             let waiting = std::mem::take(&mut self.engine.transport_requests);
             crate::panels::midi_editor::audition_cancelled(self, &waiting);
@@ -128,6 +130,10 @@ impl SoundApp {
     }
 
     pub(crate) fn stop_play(&mut self) {
+        self.stop_play_as(Stop::Asked);
+    }
+
+    fn stop_play_as(&mut self, stop: Stop) {
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
             p.set_speed(1.0);
@@ -137,7 +143,7 @@ impl SoundApp {
         // engine opens only once the transport no longer runs.
         self.engine.transport.playing = false;
         if self.engine.transport.recording {
-            self.finish_recording();
+            self.finish_recording(stop);
         }
         self.sim = None;
         self.play_loop = None;
@@ -369,7 +375,7 @@ impl SoundApp {
 
     /// Ends recording, clears the punch state and places the recorded takes
     /// (from the recorder or the take plan when the recorder is already gone).
-    fn finish_recording(&mut self) {
+    fn finish_recording(&mut self, stop: Stop) {
         self.engine.transport.recording = false;
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
@@ -404,11 +410,11 @@ impl SoundApp {
             rate: 0,
             takes: Vec::new(),
         });
-        // A loop take stopped before the middle of its first pass is discarded.
+        // A loop take the user stopped before the middle of its first pass is discarded.
         let loop_audio = plan.pass.is_some() && !takes.is_empty();
         // A take in a Media Folder that couldn't be read keeps its plan, for recovery to place it
         // once the folder is back: the autosaves after this Stop still hold it.
-        let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &plan, takes);
+        let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &plan, takes, stop);
         self.take_plan = kept;
         // With no autosave folder the plan can't be kept past this Stop either.
         let unkept = self.drop_plan_without_autosave();
@@ -1066,7 +1072,7 @@ impl SoundApp {
                         // running, like QuickPunch. `finish_recording` places the take
                         // without touching playback.
                         if self.is_playing() {
-                            self.finish_recording();
+                            self.finish_recording(Stop::Asked);
                         } else {
                             self.stop_play();
                         }
@@ -1556,7 +1562,7 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: clip.clone(), channels: 1 }],
         });
         app.engine.transport.recording = true;
-        app.finish_recording();
+        app.finish_recording(Stop::Asked);
         assert_eq!(app.engine.session().track(track).unwrap().clips().len(), 1, "the earlier take is placed");
         // Loop 3 s..4 s after 2 s of pre-roll, with the track armed and no input open.
         app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
@@ -1610,7 +1616,7 @@ mod tests {
             });
             app.engine.transport.recording = true;
             app.engine.transport.position = stopped_at;
-            app.finish_recording();
+            app.finish_recording(Stop::Asked);
             assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "no clip is placed");
             assert_eq!(app.engine.undo_label().map(str::to_string), undo_before, "nothing to undo");
             app.ui.status.clone()
@@ -1636,6 +1642,41 @@ mod tests {
         assert!(status.starts_with(not_loaded), "{status}");
         assert!(!status.contains("discarded"), "{status}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The audio interface drops out, or SoundCraft quits, 40 % into the first loop pass: the
+    /// take is placed and its file stays. Pressing Stop there discards it.
+    #[test]
+    fn a_loop_take_cut_off_early_in_its_first_pass_is_kept() {
+        for asked in [false, true] {
+            let take = std::env::temp_dir().join(format!("soundcraft-loop-cut-off-{asked}-{}.wav", std::process::id()));
+            let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+            let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 19_200]] };
+            std::fs::write(&take, craft_audio::encode(&buf, &opts).unwrap()).unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            app.record_start = 48_000;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 48_000,
+                pass: Some(48_000),
+                punch: Some(Range { start: 48_000, end: 96_000 }),
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+            });
+            app.engine.transport.recording = true;
+            app.engine.transport.position = 67_200;
+            if asked {
+                app.stop_play();
+            } else {
+                app.stop_play_unasked();
+            }
+            let clips: Vec<_> = app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+            let kept = take.exists();
+            let _ = std::fs::remove_file(&take);
+            assert_eq!(kept, !asked, "the take's file, asked: {asked}");
+            assert_eq!(clips, if asked { vec![] } else { vec![(48_000, 19_200)] }, "asked: {asked}");
+        }
     }
 
     /// A take as long as the engine plays from disk (2^23 samples) does so once Stop places it,
