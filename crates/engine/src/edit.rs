@@ -485,30 +485,39 @@ fn take_automation(
 
 /// [`move_clips`] to other tracks at the same time; with Automation Follows Edit the clips' automation
 /// goes with them and replaces what the destination had there, except under a locked clip: that clip
-/// stays, so its automation does too, on the track it leaves as well as the one it lands on.
+/// stays, so its automation does too, on the track it leaves as well as the one it lands on. A lane that the
+/// destination can't take (see `leave_out`) stays on the track the clip leaves, and the destination keeps what it has
+/// of that lane. Returns how many clips moved.
 pub fn move_clips_across(s: &mut Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> usize {
     let moving: Vec<(TrackId, Samples, Samples)> =
         ids.iter().filter_map(|id| s.find_clip(*id)).filter(|(_, c)| !locked(c)).map(|(t, c)| (t, c.start, c.end())).collect();
+    let mut left_out = LeftOut::new();
     // All of it is taken before any is put down: a track can be left by one clip and reached by another.
     // What a locked clip on the source track covers stays, as that clip does.
     let points: Vec<_> = moving
         .iter()
         .map(|(t, start, end)| {
+            let to = lands(dest, *t);
+            // Nothing is looked up unless automation follows, and a clip that stays on its track keeps what is there.
+            let stay = if to != *t && s.edit.automation_follows_edit { refused_lanes(s, (*t, to)) } else { HashSet::new() };
             let mut taken = Vec::new();
-            for (a, b) in spans_off_locked_clips(s, *t, *start, *end) {
-                taken.extend(take_automation(s, *t, a, b, *start));
+            for span in spans_off_locked_clips(s, *t, *start, *end) {
+                taken.extend(take_automation(s, *t, span, *start, &stay));
             }
-            (lands(dest, *t), *start, *end, taken)
+            if to != *t {
+                leave_out(s, (*t, to), &mut taken, &mut left_out);
+            }
+            (to, *start, *end, taken, stay)
         })
         .collect();
-    let free: Vec<_> = points.iter().map(|(to, start, end, _)| spans_off_locked_clips(s, *to, *start, *end)).collect();
-    for ((to, ..), free) in points.iter().zip(&free) {
+    let free: Vec<_> = points.iter().map(|(to, start, end, ..)| spans_off_locked_clips(s, *to, *start, *end)).collect();
+    for ((to, _, _, _, stay), free) in points.iter().zip(&free) {
         for (a, b) in free {
-            take_automation(s, *to, *a, *b, *a);
+            take_automation(s, *to, (*a, *b), *a, stay);
         }
     }
     let n = move_clips(s, ids, 0, dest);
-    for ((to, start, _, points), free) in points.into_iter().zip(&free) {
+    for ((to, start, _, points, _), free) in points.into_iter().zip(&free) {
         let lands: Vec<_> = points.into_iter().filter(|(_, p)| free.iter().any(|(a, b)| (*a..*b).contains(&start.saturating_add(p.at)))).collect();
         put_automation(s, to, start, &lands);
     }

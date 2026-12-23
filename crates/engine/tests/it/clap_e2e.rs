@@ -206,6 +206,19 @@ fn a_clip_shuffled_to_another_track_leaves_behind_what_the_plugin_there_does_not
     }
 }
 
+/// Move to Track Below, in every Edit mode: the clip keeps its time, what the plugin there can't take stays behind.
+#[test]
+fn a_clip_moved_to_the_track_below_leaves_behind_what_the_plugin_there_does_not_automate() {
+    for mode in ["slip", "grid", "shuffle"] {
+        let (mut e, [from, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+        e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        let r = e.execute("edit.move_clips_down", &json!({"clips": [clip.0]})).unwrap();
+        assert_eq!(r["moved"], 1, "{mode}");
+        assert_eq!(mode_and_gain_points(&e, to, 0), [None, Some(1)], "{mode}");
+        assert_eq!(mode_and_gain_points(&e, from, 0), [Some(1), Some(0)], "{mode}");
+    }
+}
+
 /// Such automation can be there from before the plugin was, and it stays with the clip it is under.
 #[test]
 fn a_clip_shuffled_along_its_track_keeps_automation_of_a_parameter_the_plugin_there_does_not_automate() {
