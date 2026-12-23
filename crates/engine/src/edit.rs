@@ -595,15 +595,18 @@ fn take_automation(
 /// goes with them and replaces what the destination had there, except under a locked clip: that clip
 /// stays, so its automation does too, on the track it leaves as well as the one it lands on. A lane that the
 /// destination can't take (see `leave_out`) stays on the track the clip leaves, and the destination keeps what it has
-/// of that lane. Returns how many clips moved.
-pub fn move_clips_across(s: &mut Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> usize {
+/// of that lane. What stays behind like that also stays where another moving clip lands on it, unless that clip brings
+/// points for the same lane. Returns how many clips moved, and how many automation lanes didn't come along.
+pub fn move_clips_across(s: &mut Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> (usize, usize) {
     // Outside Shuffle `move_clips` carries the curves itself, and has to read them before they change.
     if follows_moves(s) {
-        return move_clips(s, ids, 0, dest);
+        return move_clips_counted(s, ids, 0, dest);
     }
     let moving: Vec<(TrackId, Samples, Samples)> =
         ids.iter().filter_map(|id| s.find_clip(*id)).filter(|(_, c)| !locked(c)).map(|(t, c)| (t, c.start, c.end())).collect();
     let mut left_out = LeftOut::new();
+    // The points that stay on a track their clip leaves, at their own times.
+    let mut behind: Vec<(TrackId, AutoParam, AutomationPoint)> = Vec::new();
     // All of it is taken before any is put down: a track can be left by one clip and reached by another.
     // What a locked clip on the source track covers stays, as that clip does.
     let points: Vec<_> = moving
@@ -617,6 +620,8 @@ pub fn move_clips_across(s: &mut Session, ids: &[ClipId], dest: &[(TrackId, Trac
                 taken.extend(take_automation(s, *t, span, *start, &stay));
             }
             if to != *t {
+                let kept = taken.iter().filter(|(param, _)| stay.contains(param));
+                behind.extend(kept.map(|(param, p)| (*t, param.clone(), AutomationPoint { at: start.saturating_add(p.at), value: p.value })));
                 leave_out(s, (*t, to), &mut taken, &mut left_out);
             }
             (to, *start, *end, taken, stay)
@@ -629,11 +634,28 @@ pub fn move_clips_across(s: &mut Session, ids: &[ClipId], dest: &[(TrackId, Trac
         }
     }
     let n = move_clips(s, ids, 0, dest);
-    for ((to, start, _, points, _), free) in points.into_iter().zip(&free) {
-        let lands: Vec<_> = points.into_iter().filter(|(_, p)| free.iter().any(|(a, b)| (*a..*b).contains(&start.saturating_add(p.at)))).collect();
-        put_automation(s, to, start, &lands);
+    let landing: Vec<_> = points
+        .into_iter()
+        .zip(&free)
+        .map(|((to, start, end, points, _), free)| {
+            let lands: Vec<_> =
+                points.into_iter().filter(|(_, p)| free.iter().any(|(a, b)| (*a..*b).contains(&start.saturating_add(p.at)))).collect();
+            (to, start, end, lands)
+        })
+        .collect();
+    // Clearing for a clip that lands can have taken what another left behind there: it goes back.
+    let brought: Vec<HashSet<&AutoParam>> = landing.iter().map(|(.., points)| points.iter().map(|(param, _)| param).collect()).collect();
+    for (t, param, p) in behind {
+        let replaced =
+            landing.iter().zip(&brought).any(|((to, start, end, _), params)| *to == t && (*start..*end).contains(&p.at) && params.contains(&param));
+        if !replaced && let Some(track) = s.track_mut(t) {
+            track.lane_mut(&param).set_point(p.at, p.value);
+        }
     }
-    n
+    for (to, start, _, points) in &landing {
+        put_automation(s, *to, *start, points);
+    }
+    (n, left_out.len())
 }
 
 /// The parts of `[start, end)` on a track that no locked clip covers, in order.

@@ -219,9 +219,34 @@ fn a_clip_moved_to_the_track_below_leaves_behind_what_the_plugin_there_does_not_
         let (mut e, [from, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
         e.execute("edit.mode", &json!({"mode": mode})).unwrap();
         let r = e.execute("edit.move_clips_down", &json!({"clips": [clip.0]})).unwrap();
-        assert_eq!(r["moved"], 1, "{mode}");
+        assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(1)), "{mode}");
         assert_only_gain_came_along(&e, to, 0, mode);
         assert_eq!(mode_and_gain_points(&e, from, 0)[0], Some(1), "{mode}");
+    }
+}
+
+/// Two clips move down a row at once, so the middle track is left by one and reached by the other. What the bottom track
+/// can't take stays on the middle one, unless the clip that lands there brings a curve for the same parameter.
+#[test]
+fn a_track_that_is_left_and_reached_at_once_keeps_what_its_clip_could_not_take_along() {
+    for (brings, left) in [(false, (250, 0.0)), (true, (500, 1.0))] {
+        let (mut e, [top, middle], upper) = a_clip_with_plugin_automation_beside_the_fixture();
+        let s = e.session_mut();
+        let bottom = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(bottom).unwrap().mixer.inserts = std::mem::take(&mut s.track_mut(middle).unwrap().mixer.inserts);
+        let lower = s.new_clip_id();
+        s.track_mut(middle).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(lower, "dc", SourceId(77), 0, 0, 1000));
+        e.execute("automation.set_point", &json!({"track": middle.0, "param": "plugin:a:3", "at": 250, "value": 0.0})).unwrap();
+        let mode = AutoParam::Plugin { slot: 0, param: "3".into() };
+        if !brings {
+            e.session_mut().track_mut(top).unwrap().automation.retain(|l| l.param != mode);
+        }
+        let r = e.execute("edit.move_clips_down", &json!({"clips": [upper.0, lower.0]})).unwrap();
+        assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(2), &json!(1)), "brings: {brings}");
+        let points = &e.session().track(middle).unwrap().lane(&mode).unwrap().points;
+        let under: Vec<_> = points.iter().map(|p| (p.at, p.value)).filter(|(at, _)| *at < 1000).collect();
+        assert!(under.contains(&left) && under.iter().all(|(_, value)| *value == left.1), "brings: {brings}: {under:?}");
+        assert_eq!(mode_and_gain_points(&e, bottom, 0)[0], None, "brings: {brings}");
     }
 }
 

@@ -114,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Track Above",
             ["Edit"],
             None,
-            "{clips?: [id]} — to the nearest shown track that can hold the clips, at the same time in every Edit mode; without selected clips, the part of each clip inside the edit selection moves",
+            "{clips?: [id]} — to the nearest shown track that can hold the clips, at the same time in every Edit mode; without selected clips, the part of each clip inside the edit selection moves. `skipped_lanes` counts the automation left out, as for `edit.paste`",
             has_selection,
             |e, p| move_to_track(e, p, "edit.move_clips_up", false)
         ),
@@ -123,7 +123,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Track Below",
             ["Edit"],
             None,
-            "{clips?: [id]} — to the nearest shown track that can hold the clips, at the same time in every Edit mode; without selected clips, the part of each clip inside the edit selection moves",
+            "{clips?: [id]} — to the nearest shown track that can hold the clips, at the same time in every Edit mode; without selected clips, the part of each clip inside the edit selection moves. `skipped_lanes` counts the automation left out, as for `edit.paste`",
             has_selection,
             |e, p| move_to_track(e, p, "edit.move_clips_down", true)
         ),
@@ -1104,7 +1104,7 @@ fn move_to_track(e: &mut Engine, p: &Value, cmd: &str, down: bool) -> Result<Val
         ids = movable(e.session(), clip_ids_param(e, p));
     }
     let s = e.session_mut();
-    let n = ops::move_clips_across(s, &ids, &dest);
+    let (n, skipped_lanes) = ops::move_clips_across(s, &ids, &dest);
     if by_range {
         let mut tracks: Vec<TrackId> = Vec::new();
         for t in s.edit.selected_tracks.iter().map(|t| ops::lands(&dest, *t)) {
@@ -1122,7 +1122,8 @@ fn move_to_track(e: &mut Engine, p: &Value, cmd: &str, down: bool) -> Result<Val
         }
         s.edit = ed;
     }
-    Ok(json!({"moved": n, "tracks": dest.iter().map(|(_, to)| to.0).collect::<Vec<_>>()}))
+    let tracks: Vec<u64> = dest.iter().map(|(_, to)| to.0).collect();
+    Ok(json!({"moved": n, "tracks": tracks, "skipped_lanes": skipped_lanes}))
 }
 
 /// Nudge the material in `range` on the selected tracks by `step`: the clips it only partly covers
