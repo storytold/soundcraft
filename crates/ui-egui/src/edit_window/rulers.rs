@@ -92,13 +92,15 @@ const MARKER_SLIDE: f32 = 3.0;
 /// Dragging a marker on its ruler: a line shows where it lands (snapped to the grid), and the
 /// release moves it there with `markers.edit`. The marker keeps its offset from the pointer, so
 /// grabbing it off-centre does not jump it. The press picks the marker a click there would, by its
-/// flag or its name. Only the primary button drags a marker.
+/// flag or its name, but only a marker whose pin was drawn in view (even in part, or cut short by a
+/// neighbour) is grabbed: a name held at the view's edge may stand for one scrolled out of sight. Only the primary button drags a marker.
 fn marker_drag(app: &mut SoundApp, ui: &mut Ui, s: &Session, shown: &MarkerRow, place: &RulerRow, ruler: &str, resp: &egui::Response) {
     let RulerRow { tl, row, .. } = *place;
     let key = ui.scope_id().with(("marker_drag", ruler));
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         && let Some(m) = shown.label_at(origin)
+        && shown.stops.iter().position(|stop| stop.markers.iter().any(|l| l.id == m.id)).is_some_and(|i| shown.pins[i].is_some())
     {
         let grab = MarkerGrab { id: m.id.0, start: m.start, from: sample_at(s, tl, origin.x), origin_x: origin.x, slid: false, at: m.start };
         ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
