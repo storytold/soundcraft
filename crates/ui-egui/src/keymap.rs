@@ -149,11 +149,7 @@ impl Rebinds {
         };
         let (mods, key) = parse(chord).ok_or_else(|| format!("`{chord}` is not a shortcut: write it like Cmd+Shift+X"))?;
         let chord = chord_text(mods, key);
-        for chords in self.0.values_mut() {
-            chords.retain(|c| !same_chord(c, &chord));
-        }
-        // A command left with nothing by that and with no default has no change to keep.
-        self.0.retain(|other, chords| !chords.is_empty() || default_of(other).is_some());
+        self.take(&chord, id);
         if default_of(id).is_some_and(|d| same_chord(d, &chord)) {
             self.0.remove(id);
         } else {
@@ -162,14 +158,32 @@ impl Rebinds {
         Ok(())
     }
 
-    /// Give `id` its default back, or every command when `id` is `None`.
-    pub fn reset(&mut self, id: Option<&str>) {
-        match id {
-            Some(id) => {
-                self.0.remove(id);
+    /// Take `chord` from the commands that have it by a change, for `id` to have. One that shares it with `id` by
+    /// default (Play and Stop) keeps it.
+    fn take(&mut self, chord: &str, id: &str) {
+        let default = |id: &str| default_of(id).is_some_and(|d| same_chord(d, chord));
+        let shared = default(id);
+        self.0.retain(|other, chords| {
+            if !(shared && default(other)) {
+                chords.retain(|c| !same_chord(c, chord));
             }
-            None => self.0.clear(),
-        }
+            // A command left with nothing by that and with no default has no change to keep.
+            !chords.is_empty() || default_of(other).is_some()
+        });
+    }
+
+    /// Give `id` its default back, or every command when `id` is `None`. A command that was given those keys loses
+    /// them, and is the answer.
+    pub fn reset(&mut self, id: Option<&str>) -> Option<&'static str> {
+        let Some(id) = id else {
+            self.0.clear();
+            return None;
+        };
+        self.0.remove(id);
+        let default = default_of(id)?;
+        let holder = self.taker_of(default, id).and_then(known);
+        self.take(default, id);
+        holder
     }
 
     /// Whether `id` has something other than its default.
@@ -357,9 +371,9 @@ pub fn command(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde
         if let Some(id) = id {
             known(id).ok_or_else(|| format!("no command `{id}`"))?;
         }
-        change(app, |r| r.reset(id));
+        let replaced = change(app, |r| r.reset(id));
         let Some(id) = id else { return Ok(json!({"reset": "all"})) };
-        return Ok(state(&app.ui.shortcuts, id, None));
+        return Ok(state(&app.ui.shortcuts, id, replaced));
     }
     let id = id.ok_or("`command` required: a command id, as engine.commands lists them")?;
     let id = known(id).ok_or_else(|| format!("no command `{id}`"))?;
@@ -439,6 +453,25 @@ mod tests {
         assert_eq!(r.holder_of(save, "session.save"), Some(other));
         r.reset(Some(other));
         assert_eq!(r.shortcut_of("session.save").as_deref(), Some(save), "and are its own again");
+    }
+
+    #[test]
+    fn reset_takes_the_default_back_and_leaves_one_that_is_shared() {
+        let mut r = Rebinds::default();
+        let save = default_of("session.save").unwrap();
+        // The command that was given Save's keys has others too, which stay.
+        r.0.insert("window.shortcuts".into(), vec!["F9".into(), save.into()]);
+        r.set("session.save", None).unwrap();
+        assert_eq!(r.reset(Some("session.save")), Some("window.shortcuts"));
+        assert_eq!(r.shortcut_of("session.save").as_deref(), Some(save));
+        assert_eq!(r.0["window.shortcuts"], ["F9"]);
+
+        // Play and Stop both have Space by default: neither takes it from the other.
+        let kept = vec!["Space".to_owned(), "Cmd+Alt+K".to_owned()];
+        r.0.insert("transport.play".into(), kept.clone());
+        r.set("transport.stop", Some("F9")).unwrap();
+        assert_eq!(r.reset(Some("transport.stop")), None);
+        assert_eq!(r.0["transport.play"], kept);
     }
 
     #[test]

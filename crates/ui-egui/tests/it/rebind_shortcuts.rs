@@ -224,6 +224,13 @@ fn a_command_given_its_default_back_takes_the_keys_from_the_one_that_had_them() 
     let mut h = dialog(app, "session.save");
     click(&mut h, &format!("Restore the default for {}", keymap::label_of("session.save")));
     assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default(), "Save has its keys, and the other command none");
+
+    // The command does the same, and says whose keys they were.
+    let mut app = demo();
+    app.run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": save})).unwrap();
+    let r = app.run("ui.shortcut", json!({"command": "session.save", "reset": true})).unwrap();
+    assert_eq!((&r["shortcut"], &r["replaced"]), (&json!(save), &json!("window.shortcuts")));
+    assert_eq!(app.ui.shortcuts, keymap::Rebinds::default());
 }
 
 #[test]
