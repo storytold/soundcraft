@@ -597,7 +597,7 @@ fn not_recording(e: &Engine) -> std::result::Result<(), String> {
 fn after_requests(e: &Engine) -> (bool, i64, bool) {
     use crate::TransportRequest as R;
     let edit = &e.session().edit;
-    let insertion = edit.selection.start;
+    let mut insertion = edit.selection.start;
     let (mut playing, mut moving) = (e.transport.playing, e.transport.playing);
     // By one of the requests: a jump after it is still to come, also when Stop leaves the insertion point elsewhere.
     let mut stopped = false;
@@ -613,7 +613,9 @@ fn after_requests(e: &Engine) -> (bool, i64, bool) {
             R::Stop | R::Pause | R::TogglePlay if playing => {
                 (playing, stopped) = (false, true);
                 // Play starts at the insertion point again, unless that stays where playback stopped.
-                if !edit.insertion_follows_playback {
+                if edit.insertion_follows_playback {
+                    insertion = at;
+                } else {
                     at = insertion;
                 }
             }
@@ -966,6 +968,11 @@ mod tests {
         };
         assert_eq!(restart(&mut e, false), Some(2));
         assert_eq!(restart(&mut e, true), Some(10), "the insertion point stays where playback stopped");
+        // Play Selection after it starts where that Stop left the insertion point, too.
+        e.session_mut().edit.selection = soundcraft_time::Range::point(0);
+        e.transport.position = 9 * second;
+        e.transport_requests = vec![crate::TransportRequest::Stop, crate::TransportRequest::Play, crate::TransportRequest::PlaySelection];
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(10 * second));
         // Only a Stop: two steps still go two markers on.
         e.transport_requests = vec![crate::TransportRequest::Stop];
         e.session_mut().edit.insertion_follows_playback = true;

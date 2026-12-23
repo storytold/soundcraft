@@ -815,6 +815,7 @@ impl SoundApp {
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
                         self.stop_play();
+                        stopped = true;
                     } else {
                         self.play_from_selection();
                     }

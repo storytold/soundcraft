@@ -2378,7 +2378,7 @@ fn a_marker_jump_during_a_latch_pass_keeps_the_ride_before_it_whole() {
 /// Stop and Next Marker in one frame: playback is about to stop, so the marker is brought into view.
 #[test]
 fn a_marker_step_right_after_stop_shows_the_marker() {
-    for scrolling in ["after_playback", "none"] {
+    for (scrolling, stop) in [("after_playback", "transport.stop"), ("none", "transport.stop"), ("after_playback", "transport.toggle")] {
         let (mut app, _, sec) = kick_ride("latch");
         app.run("markers.add", json!({"at": 900 * sec, "name": "Far"})).unwrap();
         app.run("transport.locate", json!({"at": 800 * sec})).unwrap();
@@ -2387,13 +2387,13 @@ fn a_marker_step_right_after_stop_shows_the_marker() {
         app.run("transport.play", json!({})).unwrap();
         play_frames(&mut app, 4);
         app.run("view.scroll", json!({"to": 0})).unwrap();
-        app.run("transport.stop", json!({})).unwrap();
+        app.run(stop, json!({})).unwrap();
         app.run("markers.next", json!({})).unwrap();
         play_frames(&mut app, 2);
         assert!(!app.is_playing());
         let zoom = &app.engine.session().edit.zoom;
         let x = (900 * sec - zoom.scroll) as f64 / zoom.samples_per_px;
-        assert!((0.0..2_000.0).contains(&x), "{scrolling}: the marker is in view ({x})");
+        assert!((0.0..2_000.0).contains(&x), "{scrolling}, {stop}: the marker is in view ({x})");
     }
 }
 
