@@ -444,15 +444,23 @@ pub(crate) fn try_lock_file(path: impl AsRef<Path>) -> Result<Option<FileLock>> 
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
     let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(err)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(FileLock { _held: file })),
+        Ok(()) => Ok(Some(FileLock { file })),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(err(e)),
     }
 }
 
-/// A lock [`try_lock_file`] took; let go when dropped.
+/// A file this process has locked; let go when dropped. Closing it alone is not enough on Unix: a program another
+/// thread is starting at that moment has the file open too until it runs, and would keep the lock until then.
 pub(crate) struct FileLock {
-    _held: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Fails where the file system has no locks: nothing was held there.
+        let _ = self.file.unlock();
+    }
 }
 
 /// Reads the file at `path`, inside the automation read root when there is one, but never more
@@ -1338,6 +1346,19 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
     }
 }
 
+/// How the system identifies the file at `path`: the same whichever of the file's names is asked for, and `None` when
+/// there is no such file. Compare two right away: some disks give a file a new number after a while.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
 /// into `dir`. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
@@ -1354,6 +1375,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     make_dir(dir)?;
     let ext = opts.format.extension();
     let (mut out, mut failed) = (Vec::new(), Vec::<FailedPlugin>::new());
+    let mut written: Vec<PathBuf> = Vec::new();
     let stems: Vec<(TrackId, String)> = s
         .tracks
         .iter()
@@ -1385,7 +1407,28 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
-        let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), sanitize_name(&name)));
+        let name = format!("{} - {}", sanitize_name(&s.name), sanitize_name(&name));
+        let mut path = Path::new(dir).join(format!("{name}.{ext}"));
+        // Two tracks can end up at one file: `Vox?` and `Vox*` give the same file name, and `Kick` and `kick` are one
+        // file on a disk that ignores case. The later one is numbered, as Export Clips as Files does. The stems of an
+        // earlier bounce are replaced.
+        //
+        // A name is taken when it is a file written so far, by this name or another. Asking the disk follows links, so
+        // it comes after the check that refuses one leading out of bounds; the browser has no disk to ask. The files
+        // written so far are asked for once for this track, and only when a candidate is on the disk at all, not again
+        // for every number tried.
+        let mut earlier: Option<Vec<Option<_>>> = None;
+        let mut k = 2u32;
+        loop {
+            crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+            let taken = written.contains(&path)
+                || file_id(&path).is_some_and(|id| earlier.get_or_insert_with(|| written.iter().map(|w| file_id(w)).collect()).contains(&Some(id)));
+            if !taken {
+                break;
+            }
+            path = Path::new(dir).join(format!("{name}-{k}.{ext}"));
+            k = k.saturating_add(1);
+        }
         // Keep repeat-stem exports compatible, but publish new stems exclusively. A fresh
         // destination does not require the stronger checks needed to replace existing media.
         let replace = writable_entry_found(&path);
@@ -1403,6 +1446,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             }
         }
         out.push(path.to_string_lossy().into_owned());
+        written.push(path);
     }
     Ok((out, failed))
 }
@@ -2751,15 +2795,17 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
         }
         Ok(f)
     });
-    let mut target = opened.map_err(|err| failed(&err))?;
+    let target = opened.map_err(|err| failed(&err))?;
     // A save already writing this file is waited for by nobody: this one is refused. Where the file
     // system has no locks, the length set after the write still leaves no older bytes behind.
     if let Err(std::fs::TryLockError::WouldBlock) = target.try_lock() {
         return Err(failed(&"another save of this file is still running"));
     }
+    let mut lock = FileLock { file: target };
+    let target = &mut lock.file;
     // A save that stopped partway left the old contents beside the file: they go back first, so
     // the copy made below is of a whole file.
-    restore_saving_backup(&mut target, file)?;
+    restore_saving_backup(target, file)?;
     target.rewind().map_err(|err| failed(&err))?;
     let mut old = Vec::new();
     target.read_to_end(&mut old).map_err(|err| failed(&err))?;
@@ -2806,10 +2852,10 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
         target.set_len(end)?;
         target.sync_all()
     };
-    let Err(err) = rewrite(&mut target, bytes, &write) else {
+    let Err(err) = rewrite(target, bytes, &write) else {
         return drop_backup(Ok(()));
     };
-    match rewrite(&mut target, &old, &|f, contents| f.write_all(contents)) {
+    match rewrite(target, &old, &|f, contents| f.write_all(contents)) {
         Ok(()) => drop_backup(Err(failed(&err))),
         Err(lost) => Err(failed(&format!("{err}; putting the old contents back failed too ({lost}), so they are kept in {}", backup.display()))),
     }
@@ -2877,7 +2923,7 @@ pub(crate) fn recover_interrupted_save(path: impl AsRef<Path>) -> Result<()> {
     crate::file_access::check_write(named).map_err(EngineError::Io)?;
     crate::file_access::check_read(named).map_err(EngineError::Io)?;
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
-    let mut target = std::fs::OpenOptions::new().read(true).write(true).open(&file).map_err(|err| failed(&err))?;
+    let target = std::fs::OpenOptions::new().read(true).write(true).open(&file).map_err(|err| failed(&err))?;
     // The same checks as a save: only this one regular file is written back.
     let m = target.metadata().map_err(|err| failed(&err))?;
     if !m.is_file() || std::os::unix::fs::MetadataExt::nlink(&m) > 1 {
@@ -2887,7 +2933,7 @@ pub(crate) fn recover_interrupted_save(path: impl AsRef<Path>) -> Result<()> {
         // The save that made the copy is still running and removes it itself.
         Err(std::fs::TryLockError::WouldBlock) => Ok(()),
         // Where the file system has no locks, the copy is settled anyway, as a save goes ahead.
-        Ok(()) | Err(std::fs::TryLockError::Error(_)) => restore_saving_backup(&mut target, &file),
+        Ok(()) | Err(std::fs::TryLockError::Error(_)) => restore_saving_backup(&mut FileLock { file: target }.file, &file),
     }
 }
 
@@ -4428,7 +4474,8 @@ mod export_replacement_tests {
         let held = std::fs::File::open(&file).unwrap();
         held.lock().unwrap();
         assert!(write_in_place(&file, b"new", |f, bytes| f.write_all(bytes)).is_err(), "a save in progress turns this one away");
-        drop(held);
+        // Unlocked, not only closed: a program another test is starting may have it open as well ([`FileLock`]).
+        held.unlock().unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"the old preset");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing was left beside the preset");
 
@@ -4445,6 +4492,30 @@ mod export_replacement_tests {
         let copied = crate::file_access::confine(roots.as_ref(), || write_in_place(&file, b"new", |f, bytes| f.write_all(bytes)));
         assert!(copied.is_err(), "a file outside the read root is not read to keep a copy");
         assert_eq!(std::fs::read(&file).unwrap(), b"short");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program started while a file is being saved has that file open too until it runs. The next save is not
+    /// turned away because of it: the one before let the lock go, and did not only close the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_lets_its_lock_go_while_a_program_being_started_has_the_file() {
+        use std::io::Write as _;
+        let dir = scratch("in-place-inherited");
+        let file = dir.join("vox.json");
+        std::fs::write(&file, b"the old preset").unwrap();
+        // What such a program holds is a second handle on the same open file.
+        let inherited = std::cell::RefCell::new(Vec::new());
+        let save = |bytes: &[u8]| {
+            write_in_place(&file, bytes, |f, bytes| {
+                inherited.borrow_mut().push(f.try_clone()?);
+                f.write_all(bytes)
+            })
+        };
+        save(b"first").unwrap();
+        save(b"second").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
+        assert_eq!(inherited.borrow().len(), 2, "both are still open");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

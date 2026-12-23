@@ -1,4 +1,5 @@
-//! The Step Sequencer view of the MIDI Editor (#2394): it edits a MIDI clip only through `midi.step_set`, and works by keyboard.
+//! The Step Sequencer view of the MIDI Editor (#2394): it edits a MIDI clip through `midi.step_set` and, from the velocity lane,
+//! `midi.notes_velocity`, and works by keyboard.
 use egui::accesskit::{Role, Toggled};
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::{
@@ -338,6 +339,305 @@ fn many_rows_scroll_and_the_focused_row_stays_in_view() {
     }
     let focused = h.query_all_by_role(Role::Cell).find(|n| n.is_focused()).expect("a cell has focus").rect();
     assert!(focused.min.y < top + 10.0 * 29.0, "the grid scrolled the focused row up to {} (first row was at {top})", focused.min.y);
+}
+
+/// Steps 1, 5 and 9 of the bass drum row on, at velocity 100.
+fn lane_harness() -> Harness<'static, SoundApp> {
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    for step in [0, 4, 8] {
+        h.state_mut().engine.execute("midi.step_set", &json!({"clip": clip.0, "pitch": 36, "step": step, "on": true})).unwrap();
+    }
+    h.run_steps(3);
+    h
+}
+
+fn bar_rect(h: &Harness<'_, SoundApp>, step: u32) -> egui::Rect {
+    h.get_by_role_and_label(Role::Meter, &format!("{KICK}, step {step} velocity")).rect()
+}
+
+fn bar_value(h: &Harness<'_, SoundApp>, step: u32) -> Option<f64> {
+    h.get_by_role_and_label(Role::Meter, &format!("{KICK}, step {step} velocity")).accesskit_node().numeric_value()
+}
+
+fn velocities(h: &Harness<'_, SoundApp>) -> Vec<(i64, u8)> {
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    match h.state().engine.session().find_clip(clip).map(|(_, c)| &c.content) {
+        Some(soundcraft_model::ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| (n.start, n.velocity)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// One frame with the pointer at `pos`, optionally pressing or releasing the primary button.
+fn pointer(h: &mut Harness<'_, SoundApp>, pos: egui::Pos2, pressed: Option<bool>) {
+    h.input_mut().events.push(egui::Event::PointerMoved(pos));
+    if let Some(pressed) = pressed {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(2);
+}
+
+/// The pointer at the height that is `fraction` of the lane, over the column of the bar of `step`.
+fn lane_point(h: &Harness<'_, SoundApp>, step: u32, fraction: f32) -> egui::Pos2 {
+    let r = bar_rect(h, step);
+    egui::pos2(r.center().x, r.max.y - r.height() * fraction)
+}
+
+#[test]
+fn the_lane_shows_one_bar_per_on_step_of_the_cursor_row() {
+    let h = lane_harness();
+    assert_eq!(h.query_all_by_role(Role::Meter).count(), 3, "off steps have no bar");
+    assert_eq!(bar_value(&h, 5), Some(100.0));
+}
+
+#[test]
+fn pressing_in_the_lane_sets_the_velocity_of_that_step_only() {
+    let mut h = lane_harness();
+    let p = lane_point(&h, 5, 0.5);
+    pointer(&mut h, p, Some(true));
+    pointer(&mut h, p, Some(false));
+    let v = bar_value(&h, 5).unwrap();
+    assert!((127.0 / 3.0..127.0 * 2.0 / 3.0).contains(&v), "half the lane height is a middle velocity, got {v}");
+    assert_eq!(velocities(&h).iter().filter(|(_, v)| *v == 100).count(), 2, "the other steps keep 100");
+    assert_eq!(velocities(&h).len(), 3);
+}
+
+/// `pointer` over the bar of `step` at `fraction` of the lane height.
+fn pointer_at(h: &mut Harness<'_, SoundApp>, step: u32, fraction: f32, pressed: Option<bool>) {
+    let p = lane_point(h, step, fraction);
+    pointer(h, p, pressed);
+}
+
+fn undo(h: &mut Harness<'_, SoundApp>) {
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+}
+
+#[test]
+fn a_jump_across_columns_fills_the_on_steps_in_between_as_one_undo_step() {
+    let mut h = lane_harness();
+    pointer_at(&mut h, 1, 0.8, Some(true));
+    // One frame from step 1 straight to step 9: step 5 lies in between and is never under the pointer.
+    pointer_at(&mut h, 9, 0.2, None);
+    pointer_at(&mut h, 9, 0.2, Some(false));
+    let notes = velocities(&h);
+    assert_eq!(notes.len(), 3, "off steps stayed off");
+    assert!(notes.iter().all(|(_, v)| *v != 100), "every on step the pointer crossed changed: {notes:?}");
+    assert!(notes[0].1 > notes[1].1 && notes[1].1 > notes[2].1, "the skipped step lies between the ends: {notes:?}");
+    // One undo step puts all three back; the next one undoes the setup, which proves the drag was a single step.
+    undo(&mut h);
+    assert_eq!(velocities(&h).iter().map(|(_, v)| *v).collect::<Vec<_>>(), [100, 100, 100]);
+    undo(&mut h);
+    assert_eq!(velocities(&h).len(), 2, "the next undo is the last step that was switched on");
+}
+
+#[test]
+fn drawing_across_sixteen_on_steps_is_one_undo_step() {
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    for step in 0..16 {
+        h.state_mut().engine.execute("midi.step_set", &json!({"clip": clip.0, "pitch": 36, "step": step, "on": true})).unwrap();
+    }
+    h.run_steps(3);
+    pointer_at(&mut h, 1, 0.3, Some(true));
+    for step in 2..=16 {
+        pointer_at(&mut h, step, 0.3, None);
+    }
+    pointer_at(&mut h, 16, 0.3, Some(false));
+    let changed = velocities(&h).iter().filter(|(_, v)| *v != 100).count();
+    assert_eq!(changed, 16, "all sixteen changed: {:?}", velocities(&h));
+    undo(&mut h);
+    assert!(velocities(&h).iter().all(|(_, v)| *v == 100), "one undo restores all sixteen");
+    assert_eq!(velocities(&h).len(), 16);
+}
+
+#[test]
+fn the_lane_follows_the_page_and_edits_a_step_beyond_the_first_sixteen() {
+    let mut h = harness_with(288_000, true);
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().engine.execute("midi.step_set", &json!({"clip": clip.0, "pitch": 36, "step": 19, "on": true})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_role(Role::Meter).count(), 0, "page 1 has no bar for a step on page 2");
+    h.get_by_role_and_label(Role::Button, "Next steps").click();
+    h.run_steps(3);
+    let p = lane_point(&h, 20, 0.5);
+    pointer(&mut h, p, Some(true));
+    pointer(&mut h, p, Some(false));
+    let v = bar_value(&h, 20).unwrap();
+    assert!((127.0 / 3.0..127.0 * 2.0 / 3.0).contains(&v), "a middle velocity, got {v}");
+    assert_eq!(velocities(&h).len(), 1);
+}
+
+#[test]
+fn two_separate_presses_are_two_undo_steps() {
+    let mut h = lane_harness();
+    for step in [1, 5] {
+        let p = lane_point(&h, step, 0.5);
+        pointer(&mut h, p, Some(true));
+        pointer(&mut h, p, Some(false));
+    }
+    let changed = |h: &Harness<'_, SoundApp>| velocities(h).iter().filter(|(_, v)| *v != 100).count();
+    assert_eq!(changed(&h), 2);
+    undo(&mut h);
+    assert_eq!(changed(&h), 1, "one undo takes back the second press only");
+}
+
+#[test]
+fn a_second_press_right_after_the_first_is_its_own_undo_step() {
+    let mut h = lane_harness();
+    for step in [1, 5] {
+        let pos = lane_point(&h, step, 0.5);
+        for pressed in [true, false] {
+            let modifiers = Modifiers::NONE;
+            h.input_mut().events.push(egui::Event::PointerMoved(pos));
+            h.input_mut().events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers });
+            h.step();
+        }
+    }
+    h.run_steps(2);
+    let changed = |h: &Harness<'_, SoundApp>| velocities(h).iter().filter(|(_, v)| *v != 100).count();
+    assert_eq!(changed(&h), 2);
+    undo(&mut h);
+    assert_eq!(changed(&h), 1);
+}
+
+#[test]
+fn a_velocity_drag_keeps_the_piano_roll_selection_on_its_note() {
+    let mut h = lane_harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    // Two notes at the same place: the lane changes the first, and past the other's velocity it sorts behind it.
+    let p = json!({"clip": clip.0, "pitch": 36, "start_ticks": 0, "length_ticks": 240, "velocity": 110});
+    h.state_mut().engine.execute("midi.note_add", &p).unwrap();
+    h.state_mut().midi.clip = Some(clip);
+    let of = |h: &Harness<'_, SoundApp>, i: usize| velocities(h)[i].1;
+    let other = (0..2).find(|i| of(&h, *i) == 110).unwrap();
+    h.state_mut().midi.selected = vec![other];
+    h.run_steps(2);
+    // Up past the other note's velocity, down again and up, all in one drag on the step.
+    pointer_at(&mut h, 1, 1.0, Some(true));
+    pointer_at(&mut h, 1, 0.3, None);
+    // Level with the other note, where the two differ in nothing.
+    pointer_at(&mut h, 1, 110.0 / 127.0, None);
+    pointer_at(&mut h, 1, 1.0, None);
+    pointer_at(&mut h, 1, 1.0, Some(false));
+    let selected = h.state().midi.selected.clone();
+    assert_eq!(selected.len(), 1, "{selected:?} of {:?}", velocities(&h));
+    assert_eq!(of(&h, selected[0]), 110, "the other note keeps its velocity: {:?}", velocities(&h));
+    assert!(velocities(&h).iter().any(|(start, v)| *start == 0 && *v > 110), "the first one followed the pointer: {:?}", velocities(&h));
+}
+
+/// An edit from outside that moves the note a held drag wrote leaves the step's other notes alone.
+#[test]
+fn a_held_drag_does_not_change_another_note_once_its_own_has_moved() {
+    let mut h = lane_harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    for velocity in [110, 120] {
+        let p = json!({"clip": clip.0, "pitch": 36, "start_ticks": 0, "length_ticks": 240, "velocity": velocity});
+        h.state_mut().engine.execute("midi.note_add", &p).unwrap();
+    }
+    h.run_steps(2);
+    // The drag writes the step's first note (100) and it sorts behind the other two.
+    pointer_at(&mut h, 1, 1.0, Some(true));
+    assert_eq!(velocities(&h)[..3], [(0, 110), (0, 120), (0, 127)], "{:?}", velocities(&h));
+    // Another edit removes the first note, so the drag's index points elsewhere.
+    h.state_mut().engine.execute("midi.note_delete", &json!({"clip": clip.0, "indices": [0]})).unwrap();
+    pointer_at(&mut h, 1, 0.3, None);
+    assert_eq!(velocities(&h)[..2], [(0, 120), (0, 127)], "the held drag left the other notes alone: {:?}", velocities(&h));
+    pointer_at(&mut h, 1, 0.3, Some(false));
+}
+
+/// Pointer events that all arrive in one frame.
+fn one_frame(h: &mut Harness<'_, SoundApp>, button: egui::PointerButton, events: &[(egui::Pos2, Option<bool>)]) {
+    for &(pos, pressed) in events {
+        h.input_mut().events.push(egui::Event::PointerMoved(pos));
+        if let Some(pressed) = pressed {
+            h.input_mut().events.push(egui::Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE });
+        }
+    }
+    h.step();
+}
+
+#[test]
+fn the_last_movement_before_the_release_counts() {
+    let mut h = lane_harness();
+    let (low, high) = (lane_point(&h, 1, 0.2), lane_point(&h, 1, 0.8));
+    pointer(&mut h, low, Some(true));
+    one_frame(&mut h, egui::PointerButton::Primary, &[(high, Some(false))]);
+    h.run_steps(2);
+    let v = bar_value(&h, 1).unwrap();
+    assert!(v > 127.0 * 2.0 / 3.0, "the release height, got {v}");
+}
+
+#[test]
+fn the_secondary_and_middle_buttons_leave_the_lane_alone() {
+    let mut h = lane_harness();
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+        let (from, to) = (lane_point(&h, 1, 0.5), lane_point(&h, 9, 0.2));
+        one_frame(&mut h, button, &[(from, Some(true))]);
+        h.run_steps(2);
+        one_frame(&mut h, button, &[(to, None)]);
+        h.run_steps(2);
+        one_frame(&mut h, button, &[(to, Some(false))]);
+        h.run_steps(2);
+        assert!(velocities(&h).iter().all(|(_, v)| *v == 100), "{button:?}: {:?}", velocities(&h));
+    }
+}
+
+#[test]
+fn tab_from_the_grid_does_not_stop_on_the_lane() {
+    let mut h = lane_harness();
+    press(&mut h, Key::Tab);
+    assert_eq!(focused_label(&h), None, "Tab left the grid");
+    let label = format!("Velocity, {KICK}");
+    assert!(!h.get_by_role_and_label(Role::Group, &label).is_focused());
+}
+
+#[test]
+fn a_primary_press_elsewhere_with_another_button_held_on_the_lane_sets_nothing() {
+    let mut h = lane_harness();
+    let p = lane_point(&h, 1, 0.3);
+    one_frame(&mut h, egui::PointerButton::Secondary, &[(p, Some(true))]);
+    // Above the lane, in the grid's name column: nothing there takes the press.
+    let away = egui::pos2(p.x - 60.0, p.y - 60.0);
+    pointer(&mut h, away, Some(true));
+    pointer(&mut h, away, Some(false));
+    assert!(velocities(&h).iter().all(|(_, v)| *v == 100), "{:?}", velocities(&h));
+}
+
+#[test]
+fn a_drag_that_left_its_row_stays_ended_back_on_it() {
+    let mut h = lane_harness();
+    pointer_at(&mut h, 1, 0.3, Some(true));
+    let after = velocities(&h);
+    let far = lane_point(&h, 9, 0.9);
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(h.query_all_by_role(Role::Meter).count(), 0, "a row without notes");
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(h.query_all_by_role(Role::Meter).count(), 3, "back on the row with the notes");
+    pointer(&mut h, far, None);
+    pointer(&mut h, far, Some(false));
+    assert_eq!(velocities(&h), after);
+}
+
+#[test]
+fn a_press_that_changes_nothing_adds_no_undo_step() {
+    let mut h = lane_harness();
+    // Pointer height of 100 on a lane where the full height is 127: the velocity stays 100.
+    let p = lane_point(&h, 1, 100.0 / 127.0);
+    pointer(&mut h, p, Some(true));
+    pointer(&mut h, p, Some(false));
+    // A press over an off step changes nothing either.
+    let on = lane_point(&h, 1, 0.5);
+    let off = egui::pos2(on.x + 29.0, on.y);
+    pointer(&mut h, off, Some(true));
+    pointer(&mut h, off, Some(false));
+    assert_eq!(velocities(&h).iter().map(|(_, v)| *v).collect::<Vec<_>>(), [100, 100, 100]);
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(velocities(&h).len(), 2, "the only undo step is still the last step switched on");
 }
 
 #[test]

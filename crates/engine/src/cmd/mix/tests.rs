@@ -258,6 +258,37 @@ fn automation_writes_reject_a_parameter_the_plugin_does_not_have() {
 }
 
 #[test]
+fn write_to_all_enabled_writes_every_panner_the_track_has() {
+    let mut e = Engine::default();
+    for (format, panners) in [("mono", 1), ("stereo", 2)] {
+        e.execute("track.new", &json!({"format": format})).unwrap();
+        let t = e.session().tracks.last().unwrap().id;
+        let pans = &[0.25, -0.5][..panners];
+        for (index, pan) in pans.iter().enumerate() {
+            e.execute("mix.pan", &json!({"track": t.0, "index": index, "pan": pan})).unwrap();
+        }
+        e.execute("edit.select", &json!({"start": 0, "end": 48_000})).unwrap();
+        e.execute("automation.write_to_all", &json!({"track": t.0})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let written: Vec<_> = (0..2).map(|i| tr.lane(&AutoParam::Pan(i)).map(|l| l.value_at(24_000, 0.0))).collect();
+        let expected: Vec<_> = (0..2).map(|i| pans.get(i).copied()).collect();
+        assert_eq!(written, expected, "{format}");
+    }
+}
+
+#[test]
+fn write_to_all_enabled_adds_no_right_panner_lane_to_a_track_the_mix_does_not_pan() {
+    for kind in ["master", "vca"] {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": kind, "format": "stereo"})).unwrap();
+        let t = e.session().tracks.last().unwrap().id;
+        e.execute("edit.select", &json!({"start": 0, "end": 48_000})).unwrap();
+        e.execute("automation.write_to_all", &json!({"track": t.0})).unwrap();
+        assert!(e.session().track(t).unwrap().lane(&AutoParam::Pan(1)).is_none(), "{kind}");
+    }
+}
+
+#[test]
 fn copy_to_send_rejects_an_invalid_send_slot() {
     let mut e = crate::demo::demo_engine();
     let history = e.undo_history().len();
