@@ -1,4 +1,5 @@
 //! Track menu commands.
+use super::more_util::activate_playlist;
 use super::{
     CommandSpec, always, bad, bool_or, comments_param, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param,
     tracks_required, validate_automation_target,
@@ -1691,7 +1692,8 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| format!("{}.{:02}", tr.name, tr.playlists.len() + 1));
             tr.playlists.push(Playlist { name: n, clips });
-            tr.active_playlist = tr.playlists.len() - 1;
+            let last = tr.playlists.len() - 1;
+            activate_playlist(s, *t, last);
         }
     }
     Ok(json!({"tracks": tracks}))
@@ -1703,12 +1705,10 @@ fn select_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").map(str::to_string);
     let s = e.session_mut();
     for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
+        if let Some(tr) = s.track(*t) {
             let i = idx.or_else(|| name.as_ref().and_then(|n| tr.playlists.iter().position(|p| &p.name == n)));
-            match i {
-                Some(i) if i < tr.playlists.len() => tr.active_playlist = i,
-                _ => return Err(bad("track.playlist_select", "no such playlist")),
-            }
+            let i = i.filter(|i| *i < tr.playlists.len()).ok_or_else(|| bad("track.playlist_select", "no such playlist"))?;
+            activate_playlist(s, *t, i);
         }
     }
     Ok(json!({}))

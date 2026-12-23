@@ -1225,4 +1225,40 @@ mod tests {
         e.execute("track.designate_target_playlist", &json!({"index": null})).unwrap();
         assert_eq!(target_playlist(e.session(), kick), Some(0));
     }
+
+    #[test]
+    fn toggle_recent_playlist_goes_back_however_the_shown_playlist_was_chosen() {
+        let shown = |e: &Engine| e.session().track_by_name("Kick").unwrap().active_playlist;
+        for (id, params) in [
+            ("track.playlist_select", json!({"index": 0})),
+            ("track.playlist_new", json!({})),
+            ("track.playlist_duplicate", json!({})),
+            ("edit.copy_to_new_playlist", json!({"start": 0, "end": 48_000})),
+        ] {
+            let mut e = crate::demo::demo_engine();
+            e.execute("edit.select", &json!({"tracks": ["Kick"]})).unwrap();
+            for _ in 0..2 {
+                e.execute("track.playlist_new", &json!({})).unwrap();
+            }
+            let before = shown(&e);
+            e.execute(id, &params).unwrap();
+            let chosen = shown(&e);
+            assert_ne!(chosen, before, "{id}");
+            for want in [before, chosen] {
+                e.execute("track.toggle_recent_playlist", &json!({})).unwrap();
+                assert_eq!(shown(&e), want, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_at_another_playlist_leaves_nothing_to_save() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.playlist_new", &json!({"tracks": ["Kick"]})).unwrap();
+        e.mark_clean();
+        for (index, changed) in [(0, true), (1, false)] {
+            e.execute("track.playlist_select", &json!({"tracks": ["Kick"], "index": index})).unwrap();
+            assert_eq!(e.is_dirty(), changed, "playlist {index}");
+        }
+    }
 }
