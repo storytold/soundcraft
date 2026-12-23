@@ -24,6 +24,7 @@ mod live;
 #[cfg(any(unix, windows))]
 pub use io::managed;
 pub mod no_input;
+pub mod open_files;
 pub mod plugin_catalog;
 pub mod score;
 mod selection_repeat;
