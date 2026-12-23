@@ -1250,11 +1250,15 @@ fn shared_delta(notes: &[soundcraft_midi::Note], selected: &[usize], dx: i64) ->
     selected.iter().filter_map(|&i| notes.get(i)).map(|n| n.start).min().map_or(dx, |earliest| dx.max(earliest.saturating_neg().min(0)))
 }
 
-/// Whether a drag of the selection by `dx` ticks and `dy` semitones moves any note once it is held
-/// back at tick 0 and at the pitch range's edges, as the engine holds it.
-fn moves_any(notes: &[soundcraft_midi::Note], selected: &[usize], dx: i64, dy: i64) -> bool {
-    shared_delta(notes, selected, dx) != 0
-        || selected.iter().filter_map(|&i| notes.get(i)).any(|n| (i64::from(n.pitch) + dy).clamp(0, 127) != i64::from(n.pitch))
+/// Whether a copy drag of the selection by `dx` ticks and `dy` semitones adds any note, as the
+/// engine adds them: a copy held back at tick 0 or at the pitch range's edges onto its own note, or
+/// one that starts at or past the clip's end (`len_ticks`), is left out.
+fn moves_any(notes: &[soundcraft_midi::Note], selected: &[usize], dx: i64, dy: i64, len_ticks: i64) -> bool {
+    let dx = shared_delta(notes, selected, dx);
+    selected
+        .iter()
+        .filter_map(|&i| notes.get(i))
+        .any(|n| (dx != 0 || (i64::from(n.pitch) + dy).clamp(0, 127) != i64::from(n.pitch)) && n.start.saturating_add(dx).max(0) < len_ticks)
 }
 
 /// Pointer interaction on the roll: note and band selection, drags and clicks.
@@ -1363,7 +1367,7 @@ fn note_pointer(
         } else if ui.input(|i| i.modifiers.alt) {
             // Alt as it is on release decides: the frame that ends a drag is not a dragged frame.
             // A copy drag that moves nothing sends no command, so no empty undo step.
-            if moves_any(&sequence.notes, &app.midi.selected, d.dx_ticks, d.dy_semi) {
+            if moves_any(&sequence.notes, &app.midi.selected, d.dx_ticks, d.dy_semi, g.len_ticks) {
                 let copied = app.run(
                     "midi.notes_move",
                     json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi, "copy": true}),
@@ -2273,10 +2277,12 @@ mod tests {
     fn a_drag_held_back_at_the_edges_moves_nothing() {
         let note = |pitch, start| soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 };
         let notes = [note(60, 0), note(127, 480)];
-        assert!(!moves_any(&notes, &[0], -480, 0), "held at tick 0");
-        assert!(!moves_any(&notes, &[1], 0, 3), "held at the top pitch");
-        assert!(moves_any(&notes, &[0, 1], 0, 3), "one note still moves up");
-        assert!(moves_any(&notes, &[1], 0, -1));
+        assert!(!moves_any(&notes, &[0], -480, 0, 3840), "held at tick 0");
+        assert!(!moves_any(&notes, &[1], 0, 3, 3840), "held at the top pitch");
+        assert!(moves_any(&notes, &[0, 1], 0, 3, 3840), "one note still moves up");
+        assert!(moves_any(&notes, &[1], 0, -1, 3840));
+        assert!(!moves_any(&notes, &[1], 3360, 0, 3840), "the copy would start at the clip's end");
+        assert!(moves_any(&notes, &[0, 1], 3360, 0, 3840), "the first note's copy still lands in the clip");
     }
 
     #[test]
