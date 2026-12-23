@@ -40,7 +40,15 @@ fn ui_fonts() -> UiFonts<'static> {
     UiFonts::new(&SCRIPTS).system_fonts(SystemFonts::Off)
 }
 
+/// `shell` without a system menu bar. SoundCraft builds the Mac's itself, and draws the bar in the window only without one
+/// (`SoundApp::native_menu_bar`). Told the shell has one, the shared bar in the window would stay empty.
+fn without_system_menu(shell: ShellInfo) -> ShellInfo {
+    let caps = shell.caps.difference(craft_host::target::Caps::NATIVE_MENU_BAR);
+    shell.caps(caps)
+}
+
 fn install_with(ctx: &egui::Context, shell: ShellInfo, windows: Arc<dyn WindowSystem>) -> Result<(), String> {
+    let shell = without_system_menu(shell);
     let spec = craft_ui::InstallSpec::new(shell, windows).app_id(crate::os_window::app_id());
     embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"))
 }
@@ -67,6 +75,13 @@ pub fn install_headless(ctx: &egui::Context) {
     if let Err(error) = install_with(ctx, ShellInfo::default().os(os), Arc::new(craft_window::system::NoWindows)) {
         log::warn!("{error}");
     }
+}
+
+/// [`install_headless`] as on Linux, for tests of keys and menus a Mac has in another form: its bar takes no F10 or Alt.
+#[doc(hidden)]
+pub fn install_headless_linux(ctx: &egui::Context) {
+    ctx.set_os(egui::os::OperatingSystem::Nix);
+    install_headless(ctx);
 }
 
 /// Who SoundCraft is to the framework's dialogs (the update dialogs show its name and icon).
@@ -226,4 +241,17 @@ fn window_cancel_pending(ctx: &egui::Context) -> bool {
         false
     });
     pending
+}
+
+#[cfg(test)]
+mod tests {
+    /// The bar SoundCraft draws in the window is not left empty for a system menu bar, in a Mac build either.
+    #[test]
+    fn the_menu_bar_is_in_the_window_on_every_system() {
+        use craft_host::target::{Caps, MenuPlacement, Os};
+        for os in [Os::Mac, Os::Windows, Os::Linux] {
+            let shell = super::without_system_menu(super::ShellInfo::default().os(os).caps(Caps::native(os)));
+            assert_eq!(shell.menu(), MenuPlacement::InWindow, "{os:?}");
+        }
+    }
 }

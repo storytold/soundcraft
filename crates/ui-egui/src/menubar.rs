@@ -314,6 +314,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::current();
     let mac = ui.ctx().os().is_mac();
     refresh_model(app, ui.ctx(), mac);
+    // A dialog that holds back the shortcuts keeps F10, Alt and Alt with a letter from the bar too.
+    let keyboard = !crate::shortcuts::shortcuts_held(app);
     // Out of the app while the bar draws, which borrows the app for Track › Instrument's body.
     let Some(cache) = app.menu_model.take() else { return };
     let bar = &cache.bar;
@@ -326,7 +328,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 instrument_body(&mut picker.borrow_mut(), ui);
             }
         };
-        let out = MenuBarUi::new(bar).custom_content(&draw).show(ui);
+        let out = MenuBarUi::new(bar).custom_content(&draw).keyboard(keyboard).show(ui);
         let title = format!(
             "{}{}  —  {}",
             app.engine.session().name,
@@ -543,26 +545,27 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         app.control_rx = Some(rx);
         let rig = ClickRig { app, ran, agent, click: None, tx, after: None, saw_row: None, repeated: false };
-        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1400.0, 2000.0)).build_ui_state(
-            |ui, rig: &mut ClickRig| {
-                let ctx = ui.ctx().clone();
-                rig.repeated |= rig.after.is_some() && rig.saw_row.is_none() && ctx.current_pass_index() > 0;
-                rig.app.logic(&ctx);
-                if rig.saw_row.is_none() && rig.after.as_ref().is_some_and(|rx| rx.try_recv().is_ok()) {
-                    rig.saw_row = Some((rig.ran)(&rig.app));
-                }
-                rig.app.ui(ui);
-                if rig.click.as_ref().is_some_and(|rx| rx.try_recv().is_ok()) {
-                    rig.click = None;
-                    let (mut request, answer) = crate::control::ControlRequest::new("ui.inspect", json!({}));
-                    request.agent = rig.agent.clone();
-                    rig.tx.send(request).unwrap();
-                    rig.after = Some(answer);
-                    ctx.request_discard("the pass that applied the click is repeated");
-                }
-            },
-            rig,
-        );
+        let mut h =
+            Harness::builder().with_context_setup(crate::framework::install_headless_linux).with_size(egui::vec2(1400.0, 2000.0)).build_ui_state(
+                |ui, rig: &mut ClickRig| {
+                    let ctx = ui.ctx().clone();
+                    rig.repeated |= rig.after.is_some() && rig.saw_row.is_none() && ctx.current_pass_index() > 0;
+                    rig.app.logic(&ctx);
+                    if rig.saw_row.is_none() && rig.after.as_ref().is_some_and(|rx| rx.try_recv().is_ok()) {
+                        rig.saw_row = Some((rig.ran)(&rig.app));
+                    }
+                    rig.app.ui(ui);
+                    if rig.click.as_ref().is_some_and(|rx| rx.try_recv().is_ok()) {
+                        rig.click = None;
+                        let (mut request, answer) = crate::control::ControlRequest::new("ui.inspect", json!({}));
+                        request.agent = rig.agent.clone();
+                        rig.tx.send(request).unwrap();
+                        rig.after = Some(answer);
+                        ctx.request_discard("the pass that applied the click is repeated");
+                    }
+                },
+                rig,
+            );
         let step = |h: &mut Harness<'_, ClickRig>| {
             let mut raw = std::mem::take(h.input_mut());
             let ctx = h.ctx.clone();

@@ -14,7 +14,7 @@ fn harness() -> Harness<'static, SoundApp> {
 /// A window of `size`: tall enough, a long menu shows every row unclipped.
 fn harness_sized(size: egui::Vec2) -> Harness<'static, SoundApp> {
     let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(size).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless_linux).with_size(size).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -298,4 +298,19 @@ fn a_picked_row_runs_before_the_next_frames_logic() {
     h.state_mut().raw_input_hook(&ctx, &mut raw);
     h.state_mut().before_input(&ctx, &raw);
     assert!(h.state().ui.mix_separate, "the row ran before the frame's passes");
+}
+
+/// F10, Alt and Alt with a letter stay with an open dialog.
+#[test]
+fn a_dialog_keeps_the_keyboard_from_the_menu_bar() {
+    let mut h = harness();
+    let app = h.state_mut();
+    assert!(app.dialogs.open_for_command(&app.engine, "track.new"));
+    run(&mut h, 3);
+    assert_eq!(h.state().dialogs.open_name(), Some("new_tracks"));
+    key(&mut h, Key::E, Modifiers::ALT);
+    assert!(!shown(&h, "Cut Special"), "Alt+E opens no menu while a dialog is open");
+    key(&mut h, Key::F10, Modifiers::NONE);
+    assert_eq!(focused_title(&h), None, "F10 leaves the focus in the dialog");
+    assert_eq!(h.state().dialogs.open_name(), Some("new_tracks"), "the dialog is still open");
 }

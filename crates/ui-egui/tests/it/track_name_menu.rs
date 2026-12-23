@@ -23,7 +23,7 @@ fn right_click_on_a_track_name_opens_the_track_menu() {
     engine.execute("track.new", &serde_json::json!({"name": "Voice"})).unwrap();
     let app = SoundApp::new(engine, None, Services::default());
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless_linux)
         .with_size(vec2(1400.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -58,7 +58,7 @@ fn activation_harness(window: MainWindow) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = window;
     Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless_linux)
         .with_size(vec2(1400.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
