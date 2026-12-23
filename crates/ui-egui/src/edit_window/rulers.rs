@@ -811,6 +811,18 @@ pub(super) fn go_to_and_say(app: &mut SoundApp, s: &Session, m: &MemoryLocation)
     app.ui.announce_status();
 }
 
+/// Where the id of the marker that last had the keyboard is kept.
+fn focused_marker_key() -> egui::Id {
+    egui::Id::unique("marker_ruler_focused")
+}
+
+/// Whether a marker has the keyboard, which leaves Undo and Redo to the shortcuts: a nudge can be
+/// taken back from where it was made.
+pub(crate) fn marker_has_keyboard(ctx: &egui::Context) -> bool {
+    let marker = ctx.data(|d| d.get_temp::<egui::Id>(focused_marker_key()));
+    marker.is_some() && ctx.memory(|m| m.focused()) == marker
+}
+
 /// The Nudge steps this pass's keys ask of the focused marker, in order: 1 (later) for a press of
 /// plus, -1 (earlier) for minus. Shift doesn't matter (on many layouts plus is Shift and equals),
 /// and a held key counts once, as it does when it nudges the edit selection.
@@ -836,7 +848,9 @@ fn nudge_marker(app: &mut SoundApp, tl: Rect, id: MarkerId, dir: i64) {
     let s = app.engine.session_arc();
     let Some(m) = s.markers.iter().find(|m| m.id == id) else { return };
     let step = s.edit.nudge.step_samples(m.start, s.sample_rate, &s.tempo, s.frame_rate);
-    let at = m.start.saturating_add(step.saturating_mul(dir)).clamp(0, soundcraft_time::MAX_POSITION);
+    // A selection marker's end moves along, so it has to stay in range too.
+    let latest = soundcraft_time::MAX_POSITION.saturating_sub(m.end.saturating_sub(m.start).max(0)).max(0);
+    let at = m.start.saturating_add(step.saturating_mul(dir)).clamp(0, latest);
     // At the session's start there is no earlier to go: it says where it is and leaves no undo step.
     // A refused move leaves its own message on the status line.
     if at == m.start || app.run("markers.edit", json!({"id": id.0, "at": at})).is_ok() {
@@ -911,18 +925,19 @@ fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, ro
         let control = group.interact(bounds, control_id(m), Sense::FOCUSABLE);
         control.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, super::track_markers::position_line(s, m)));
         group.ctx().accesskit_node_builder(control.id, |node| node.add_action(egui::accesskit::Action::Click));
-        let keyed = focused == Some(control.id)
-            && !crate::widgets::context_menu_by_key(&control)
-            && group.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+        // The key that opens the menu leaves the other keys of its pass to the menu.
+        let takes_keys = focused == Some(control.id) && !crate::widgets::context_menu_by_key(&control);
+        let keyed = takes_keys && group.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
         if keyed || group.input(|i| i.has_accesskit_action_request(control.id, egui::accesskit::Action::Click)) {
             go_to_and_say(app, s, m);
         }
-        if focused == Some(control.id) {
+        if takes_keys {
             for dir in nudge_presses(&group) {
                 nudge_marker(app, area, m.id, dir);
             }
         }
         if control.has_focus() {
+            group.data_mut(|d| d.insert_temp(focused_marker_key(), control.id));
             // Inside the marker's edges, as the rows above and below leave no room outside them.
             crate::widgets::focus_ring(&group.painter().with_clip_rect(area), bounds.shrink(3.0));
         }

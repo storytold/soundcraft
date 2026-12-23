@@ -213,7 +213,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo.
     let note_grid = wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx));
     let transport_only = note_grid || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
-    if wants_keys && !transport_only {
+    // A marker on the ruler leaves only Undo and Redo: Space and Enter go to it.
+    let marker = wants_keys && !transport_only && crate::edit_window::marker_has_keyboard(ctx);
+    if wants_keys && !transport_only && !marker {
         return;
     }
     // A scripted press is identified by its exact position in this pass's events, not by matching
@@ -254,8 +256,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        let history = note_grid && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
-        if transport_only && key != Key::Space && !history {
+        let history = (note_grid || marker) && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
+        if (marker || (transport_only && key != Key::Space)) && !history {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do

@@ -5860,14 +5860,19 @@ fn the_nudge_keys_move_the_focused_marker() {
     h.run_steps(2);
     press(&mut h, egui::Key::Equals);
     let later = start(&h);
-    assert!(later > verse, "plus moves it later");
     let s = h.state().engine.session();
+    assert_eq!(later, verse + s.edit.nudge.step_samples(verse, s.sample_rate, &s.tempo, s.frame_rate), "plus moves it later by the Nudge value");
     let at = s.format_position(later, s.edit.main_counter);
     assert_eq!(h.state().ui.announcement, format!("Verse at {at}."), "a screen reader hears its new place");
     press(&mut h, egui::Key::Minus);
     assert_eq!(start(&h), verse, "minus moves it back");
-    h.state_mut().run("edit.undo", json!({})).unwrap();
-    assert_eq!(start(&h), later, "each press is one undo step");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(4);
+    assert_eq!(start(&h), later, "each press is one undo step, and the marker lets Undo through");
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+    h.run_steps(4);
+    assert_eq!(start(&h), verse, "and Redo");
+    assert!(marker_control(&h, "Verse").is_focused());
 
     h.state_mut().run("view.nudge", json!({"value": {"seconds": 1000.0}})).unwrap();
     h.run_steps(2);
