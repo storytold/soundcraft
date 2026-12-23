@@ -3763,6 +3763,7 @@ fn opened_output(closed: &Arc<AtomicBool>) -> (Tried, Receiver<Cmd>, Sender<Vec<
         fault: Arc::default(),
         load: Arc::default(),
         name: "Slow Interface".into(),
+        id: "slow".into(),
         config: cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default },
         buffer_range: None,
         running: Some(512),

@@ -44,7 +44,9 @@ fn the_app_says_the_device_has_not_answered_and_takes_it_up_when_it_does() {
     assert!(frames_until(&mut app, |app| app.player().is_some_and(|p| !p.silent)), "the device that answered is not in use");
     assert!(app.ui.status.contains("“Late device” has answered and is in use"), "status: {}", app.ui.status);
     let r = app.run("ui.audio_device", json!({})).unwrap();
-    assert_eq!((&r["device"]["name"], &r["device"]["silent"], &r["device"]["pending"]), (&json!("Late device"), &json!(false), &json!(false)), "{r}");
+    let device = &r["device"];
+    assert_eq!((&device["name"], &device["id"]), (&json!("Late device"), &json!("late")), "{r}");
+    assert_eq!((&device["silent"], &device["pending"]), (&json!(false), &json!(false)), "{r}");
 }
 
 #[test]

@@ -6,7 +6,7 @@ use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
 use soundcraft_playback::AudioConfig;
-use soundcraft_playback::devices::{AudioSystem, DeviceInfo};
+use soundcraft_playback::devices::{AudioSystem, DeviceInfo, open_name};
 use std::sync::{Arc, OnceLock};
 
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
@@ -606,7 +606,7 @@ fn chosen_system<'a>(systems: &'a [AudioSystem], cfg: &AudioConfig) -> Option<&'
 
 /// The device a config means (by name, else the system default).
 fn chosen_device<'a>(devices: &'a [DeviceInfo], name: Option<&str>) -> Option<&'a DeviceInfo> {
-    name.and_then(|n| devices.iter().find(|d| d.name == n)).or_else(|| devices.iter().find(|d| d.is_default))
+    name.and_then(|n| soundcraft_playback::devices::saved_device(devices, n)).or_else(|| devices.iter().find(|d| d.is_default))
 }
 
 /// Device picker with a Default entry and channel counts, labelled for accessibility.
@@ -851,7 +851,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                         (None, Some(n)) => crate::localized_format!("Device default ({} samples)", n),
                         (None, None) => crate::localization::text("default buffer").to_string(),
                     };
-                    crate::localized_format!("{} · {} Hz · {} ch · {}", p.device_name, p.device_rate, p.device_channels, buf)
+                    let name = open_name(&p.device_name, &p.device_id, app.ui.audio.output.as_deref());
+                    crate::localized_format!("{} · {} Hz · {} ch · {}", name, p.device_rate, p.device_channels, buf)
                 }
             }));
             ui.end_row();
@@ -862,7 +863,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             }
             ui.label(crate::localization::text("Input"));
             ui.label(app.recorder.as_ref().map_or(crate::localization::text("opened on first record or monitor").to_string(), |r| {
-                crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
+                let name = open_name(&r.device_name, &r.device_id, app.ui.audio.input.as_deref());
+                crate::localized_format!("{} · {} Hz · {} ch", name, r.sample_rate, r.channels)
             }));
             ui.end_row();
             if let Some(note) = input_buffer_note(app) {
@@ -936,7 +938,7 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. Always returns the choice, the open device (with the
+/// the choice and reopens the devices. Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
 /// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size
 /// (`input_buffer_note` for the open input), and the `latency` the backend reports for the output
@@ -966,11 +968,14 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     }
     let device = app.player().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "pending": pl.output_pending()})
+        json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "pending": pl.output_pending()})
     });
+    let input = app.recorder.as_ref().map(|r| json!({"name": r.device_name, "id": r.device_id}));
     let mut out = json!({
         "config": app.ui.audio,
         "device": device,
+        // The open input: null until the first record or monitor opens it.
+        "input_device": input,
         "buffer_note": buffer_note(app).map(|n| n.english()),
         "input_buffer_note": input_buffer_note(app).map(|n| n.english()),
         "latency": latency_json(app),
@@ -1100,6 +1105,8 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     Ok(json!({
         "applied": applied,
         "device": device,
+        // Which one is open when two have that name, or when the default replaced the chosen one.
+        "device_id": app.player.as_ref().map(|player| &player.device_id),
         "buffer_size": buffer_size,
         "buffer_default": buffer_default,
         "buffer_note": buffer_note(app).map(|n| n.english()),

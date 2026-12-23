@@ -247,6 +247,9 @@ pub struct Player {
     /// That state once it has come back: the output is gone, nothing renders sessions any more.
     held: Mutex<Option<AudioState>>,
     pub device_name: String,
+    /// The open device's id in [`devices::DeviceInfo::id`]: another device can have the same name
+    /// (empty for the silent clock, and when the system gives none).
+    pub device_id: String,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
     pub device_channels: u16,
@@ -287,6 +290,8 @@ struct OpenOutput {
     fault: Arc<Fault>,
     load: Arc<load::LoadMeter>,
     name: String,
+    /// For [`Player::device_id`].
+    id: String,
     config: cpal::StreamConfig,
     buffer_range: Option<(u32, u32)>,
     running: Option<u32>,
@@ -444,10 +449,24 @@ impl Player {
             let (_, grx) = channel();
             let config = cpal::StreamConfig { channels: 2, sample_rate: rate, buffer_size: cpal::BufferSize::Default };
             let stream: Held = Box::new(());
-            let (shared, fault, load, name) = (Shared::new(), Arc::default(), Arc::default(), "Late device".to_string());
+            let (shared, fault, load) = (Shared::new(), Arc::default(), Arc::default());
+            let (name, id) = ("Late device".to_string(), "late".to_string());
             // No callback has an audio state to hand back: the sender is gone already, so nobody waits for one.
             let returned = channel().1;
-            Tried::Opened(Box::new(OpenOutput { shared, stream, returned, tx, grx, fault, load, name, config, buffer_range: None, running: None }))
+            Tried::Opened(Box::new(OpenOutput {
+                shared,
+                stream,
+                returned,
+                tx,
+                grx,
+                fault,
+                load,
+                name,
+                id,
+                config,
+                buffer_range: None,
+                running: None,
+            }))
         };
         Player::open_within(Arc::clone(&session), std::time::Duration::ZERO, open).started(session, &StateGenerations::new())
     }
@@ -521,7 +540,7 @@ impl Player {
         };
         match tried {
             Tried::Opened(output) => {
-                let OpenOutput { shared, stream, returned, tx, grx, fault, load, name, config, buffer_range, running } = *output;
+                let OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, buffer_range, running } = *output;
                 Player {
                     shared,
                     asked: asked::Asked::new(&tx),
@@ -538,6 +557,7 @@ impl Player {
                     returned,
                     held: Mutex::new(None),
                     device_name: name,
+                    device_id: id,
                     device_rate: config.sample_rate,
                     device_channels: config.channels,
                     device_buffer: match config.buffer_size {
@@ -631,6 +651,7 @@ impl Player {
             returned,
             held: Mutex::new(None),
             device_name: "No audio device (silent)".into(),
+            device_id: String::new(),
             device_rate: rate,
             device_channels: 0,
             device_buffer: None,
@@ -661,6 +682,7 @@ impl Player {
             returned: channel().1,
             held: Mutex::new(None),
             device_name: "No audio device".into(),
+            device_id: String::new(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
             device_buffer: None,
@@ -1079,7 +1101,8 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     let Opened { stream, tx, grx, fault, load, returned } = opened;
     #[cfg(not(target_arch = "wasm32"))]
     let stream: Held = Box::new(stream);
-    Tried::Opened(Box::new(OpenOutput { shared, stream, returned, tx, grx, fault, load, name, config, buffer_range, running }))
+    let id = devices::device_id(&device);
+    Tried::Opened(Box::new(OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, buffer_range, running }))
 }
 
 /// How long a dropped player waits for its stream to hand the audio state back.
