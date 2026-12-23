@@ -226,6 +226,7 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
+                bounce::explain_failed_plugins(self, &v);
                 match id {
                     "edit.move_clips" => self.announce_clip_move(&v),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),

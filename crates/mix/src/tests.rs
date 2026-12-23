@@ -1224,6 +1224,41 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     assert_eq!(render_block(&mut eng, &s, 512), 0.0);
     assert_eq!(eng.meters[&m].plugin_failures, PluginFailures { count: 1, last: 0 });
     assert_eq!(render_block(&mut eng, &s, 1024), only_b);
+    assert_eq!(eng.failed_plugins(&s, None), [(synth, INSTRUMENT_SLOT), (m, 0)]);
+    // Muted, the synth is heard only by a send before its fader.
+    s.track_mut(synth).unwrap().mixer.mute = true;
+    render_block(&mut eng, &s, 1536);
+    assert_eq!(eng.failed_plugins(&s, None), [(m, 0)]);
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.track_mut(synth).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    let send = |s: &mut Session, change: fn(&mut soundcraft_model::SendSlot)| change(s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap());
+    send(&mut s, |x| x.pre_fader = true);
+    render_block(&mut eng, &s, 2048);
+    assert_eq!(eng.failed_plugins(&s, Some(bus)), [], "a new send is all the way down");
+    send(&mut s, |x| x.level_db = 0.0);
+    assert_eq!(eng.failed_plugins(&s, None), [(m, 0)], "nothing plays the bus");
+    assert_eq!(eng.failed_plugins(&s, Some(bus)), [(synth, INSTRUMENT_SLOT)], "the master fader comes after the busses");
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    render_block(&mut eng, &s, 2560);
+    assert_eq!(eng.failed_plugins(&s, None), [(synth, INSTRUMENT_SLOT), (m, 0)]);
+    s.track_mut(aux).unwrap().mixer.volume_db = -144.0;
+    assert_eq!(eng.failed_plugins(&s, None), [(m, 0)], "a fader all the way down");
+    s.track_mut(aux).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(aux).unwrap().mixer.mute = true;
+    render_block(&mut eng, &s, 3072);
+    assert_eq!(eng.failed_plugins(&s, None), [(m, 0)]);
+    // A muted send counts again once a mute lane is read, and not by a lane the mixer skips.
+    let heard = [(synth, INSTRUMENT_SLOT)];
+    send(&mut s, |x| x.mute = true);
+    assert_eq!(eng.failed_plugins(&s, Some(bus)), []);
+    s.track_mut(synth).unwrap().lane_mut(&AutoParam::SendMute(0)).points.push(soundcraft_model::AutomationPoint { at: 0, value: 0.0 });
+    assert_eq!(eng.failed_plugins(&s, Some(bus)), heard);
+    s.track_mut(synth).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
+    assert_eq!(eng.failed_plugins(&s, Some(bus)), []);
+    // The mixer plays no send to the main mix.
+    send(&mut s, |x| (x.mute, x.target) = (false, Route::Main));
+    assert_eq!(eng.failed_plugins(&s, None), [(m, 0)]);
 }
 
 #[test]
