@@ -238,3 +238,56 @@ fn a_search_typed_in_the_dot_list_does_not_carry_into_the_slot_menu() {
     assert!(h.query_by_label("Bypass").is_some(), "the slot's menu opens with an empty search");
     assert!(h.query_by_label("no insert").is_some());
 }
+
+#[test]
+fn picking_the_plugin_the_slot_holds_keeps_its_settings() {
+    let (category, first, _) = two_effects();
+    let (engine, param, tweaked) = filled_with_a_tweak(first);
+    let mut h = harness(engine, MainWindow::Mix);
+    let track = vox_id(&h);
+    let revision = h.state().engine.revision;
+    h.get_by_label("Replace Insert A for Vox").click();
+    h.run_steps(3);
+    h.get_by_label(&category).hover();
+    h.run_steps(3);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, first.name).click();
+    h.run_steps(3);
+    let ins = h.state().engine.session().tracks[0].mixer.inserts[0].clone().unwrap();
+    assert_eq!((ins.plugin.as_str(), ins.params.get(&param).copied()), (first.id, Some(tweaked)));
+    assert_eq!(h.state().engine.revision, revision, "the document is untouched");
+    assert_eq!(h.state().ui.plugin_windows, vec![(track, 0)]);
+}
+
+/// #2680: the CLAP and VST3 submenus of an insert menu open on hover, like the categories next
+/// to them. Without a scan, each shows the in-process scan note and its Scan row; once another
+/// test in this binary has filled the shared registry (the CLAP fixture), it shows vendor rows.
+#[test]
+fn the_hosted_format_submenus_open_on_hover() {
+    // The registry is read twice (by the menu, then here): a scan in another test must not land between.
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let effect_vendors = |list: Option<Vec<(String, bool)>>| -> Vec<String> {
+        list.unwrap_or_default()
+            .into_iter()
+            .filter(|(_, instrument)| !instrument)
+            .map(|(vendor, _)| if vendor.is_empty() { "Unknown vendor".to_string() } else { vendor })
+            .collect()
+    };
+    let mut h = harness(vox(), MainWindow::Mix);
+    // A right-click opens the quick menu (a click on an empty slot opens the slot panel instead).
+    h.get_by_label("Insert A for Vox").click_secondary();
+    h.run_steps(3);
+    for (format, empty) in [("CLAP", "No CLAP plugins found"), ("VST3", "No VST3 plugins found")] {
+        h.get_by_label(format).hover();
+        h.run_steps(3);
+        let vendors = match format {
+            "CLAP" => effect_vendors(soundcraft_clap_host::cached().map(|l| l.into_iter().map(|d| (d.vendor, d.is_instrument)).collect())),
+            _ => effect_vendors(soundcraft_vst3_host::cached().map(|l| l.into_iter().map(|d| (d.vendor, d.is_instrument)).collect())),
+        };
+        let scan = format!("Scan {format}");
+        let shown = h.query_by_label(&scan).is_some()
+            || h.query_by_label(empty).is_some()
+            || h.query_by_label_contains("Scanning").is_some()
+            || vendors.iter().any(|v| h.query_by_label(v).is_some());
+        assert!(shown, "hovering {format} opens its submenu");
+    }
+}
