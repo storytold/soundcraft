@@ -12,13 +12,22 @@ pub(crate) fn explained(why: String) -> String {
 
 /// What to say when the bundle at `path` holds no binary this computer can load.
 pub(crate) fn no_binary(path: &std::path::Path) -> String {
-    let only_32_bit = cfg!(all(windows, not(target_arch = "x86"))) && path.join("Contents").join("x86-win").is_dir();
+    let only_32_bit = cfg!(all(windows, not(target_arch = "x86"))) && only_32_bit(path);
     let kind = if cfg!(target_arch = "aarch64") { "ARM64" } else { "64-bit" };
     if only_32_bit {
         format!("no loadable binary: it has only a 32-bit Windows version. Install its {kind} version.")
     } else {
         "no loadable binary".into()
     }
+}
+
+/// Whether the bundle at `path` holds a 32-bit Windows binary and no folder for any other Windows.
+fn only_32_bit(path: &std::path::Path) -> bool {
+    let contents = path.join("Contents");
+    let others = ["x86_64-win", "arm64-win", "arm64ec-win", "arm64x-win"];
+    let binaries = std::fs::read_dir(contents.join("x86-win")).into_iter().flatten().flatten();
+    binaries.map(|file| file.path()).any(|file| crate::scan::is_vst3_path(&file) && file.is_file())
+        && !others.iter().any(|dir| contents.join(dir).exists())
 }
 
 /// The number in the "(os error 126)" that ends the text of a system error.
@@ -44,6 +53,9 @@ fn advice(code: u32) -> Option<&'static str> {
         // ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH
         193 | 216 if cfg!(target_arch = "aarch64") => {
             "it, or a file it needs, isn't for ARM64 Windows or is damaged. Install its ARM64 version, then retry it."
+        }
+        193 | 216 if cfg!(target_arch = "x86") => {
+            "it, or a file it needs, isn't for a 32-bit program or is damaged. Install its 32-bit version, then retry it."
         }
         193 | 216 => "it, or a file it needs, isn't for 64-bit Windows or is damaged. Install its 64-bit version, then retry it.",
         // ERROR_VIRUS_INFECTED, ERROR_VIRUS_DELETED
@@ -86,8 +98,14 @@ mod tests {
     fn a_bundle_with_only_a_32_bit_binary_says_so() {
         let dir = std::env::temp_dir().join(format!("sc-vst3-32-bit-{}.vst3", std::process::id()));
         assert_eq!(no_binary(&dir), "no loadable binary");
-        std::fs::create_dir_all(dir.join("Contents").join("x86-win")).unwrap();
+        let old = dir.join("Contents").join("x86-win");
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(no_binary(&dir), "no loadable binary", "an empty folder is no version");
+        std::fs::write(old.join("P.vst3"), b"MZ").unwrap();
         assert_eq!(no_binary(&dir).contains("32-bit"), cfg!(all(windows, not(target_arch = "x86"))));
+        // (as an ARM64 computer meets it)
+        std::fs::create_dir_all(dir.join("Contents").join("x86_64-win")).unwrap();
+        assert_eq!(no_binary(&dir), "no loadable binary", "there is another version");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

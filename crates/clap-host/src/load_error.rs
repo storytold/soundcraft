@@ -34,6 +34,9 @@ fn advice(code: u32) -> Option<&'static str> {
         193 | 216 if cfg!(target_arch = "aarch64") => {
             "it, or a file it needs, isn't for ARM64 Windows or is damaged. Install its ARM64 version, then retry it."
         }
+        193 | 216 if cfg!(target_arch = "x86") => {
+            "it, or a file it needs, isn't for a 32-bit program or is damaged. Install its 32-bit version, then retry it."
+        }
         193 | 216 => "it, or a file it needs, isn't for 64-bit Windows or is damaged. Install its 64-bit version, then retry it.",
         // ERROR_VIRUS_INFECTED, ERROR_VIRUS_DELETED
         225 | 226 => "your security software blocked it. Check what it says about this file.",
