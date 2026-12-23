@@ -77,10 +77,14 @@ pub enum Dialog {
         name: String,
         origin: egui::Id,
     },
+    // Clip List › Clear: the clips and files `clip.clear` takes, the question that names what they bring down with them
+    // (it is worded again when a command changes the session), and the question as the last pass drew it, which is
+    // what a Remove in this pass answers.
     ClearClips {
         clips: Vec<ClipId>,
         sources: Vec<SourceId>,
         message: String,
+        shown: String,
     },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
     Unloop {
@@ -458,7 +462,7 @@ impl Dialogs {
     /// Clip List › Clear: confirm before clips and files leave the session. False when there is nothing to clear.
     pub fn open_clear(&mut self, e: &Engine, clips: Vec<ClipId>, sources: Vec<SourceId>) -> bool {
         let Some(message) = clear_message(e.session(), &clips, &sources) else { return false };
-        self.set(Dialog::ClearClips { clips, sources, message });
+        self.set(Dialog::ClearClips { clips, sources, shown: message.clone(), message });
         true
     }
 
@@ -530,7 +534,7 @@ impl Dialogs {
     pub(crate) fn session_changed(&mut self, s: &Session) {
         match &mut self.open {
             Some(Dialog::MemoryLocation(l)) => l.recheck(s),
-            Some(Dialog::ClearClips { clips, sources, message }) => {
+            Some(Dialog::ClearClips { clips, sources, message, .. }) => {
                 if let Some(now) = clear_message(s, clips, sources) {
                     *message = now;
                 }
@@ -1268,12 +1272,24 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 }
                 Dialog::ClipGain { .. } => {} // Drawn as its own modal above.
                 Dialog::RenamePath { bus, old, name, .. } => action = rename_path_action(ui, *bus, old, name, enter),
-                Dialog::ClearClips { clips, sources, message } => {
+                Dialog::ClearClips { clips, sources, message, shown } => {
                     ui.set_max_width(340.0);
                     ui.label(message.as_str());
                     if buttons(ui, "Remove", enter) {
-                        action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
+                        // Remove answers the question the last pass drew. When a command reworded it since, or the
+                        // session now brings down something else, nothing is removed: the new question is shown.
+                        let current = clear_message(app.engine.session(), clips, sources);
+                        if *message == *shown && current.as_ref().is_none_or(|c| c == message) {
+                            action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
+                        } else {
+                            if let Some(c) = current {
+                                *message = c;
+                            }
+                            app.ui.status = crate::localization::text("The question changed since Clear was chosen; read it again. Nothing was removed.").to_owned();
+                            ctx.request_repaint();
+                        }
                     }
+                    *shown = message.clone();
                 }
                 Dialog::DeleteTracks { tracks, names, message } => {
                     ui.set_max_width(340.0);
@@ -2303,7 +2319,7 @@ mod tests {
         app.dialogs.set(Dialog::Unloop { clips: vec![ClipId(1)] });
         app.document_replaced();
         assert!(app.dialogs.open.is_none(), "Unloop must not act on clips of the new session");
-        app.dialogs.set(Dialog::ClearClips { clips: vec![ClipId(1)], sources: Vec::new(), message: String::new() });
+        app.dialogs.set(Dialog::ClearClips { clips: vec![ClipId(1)], sources: Vec::new(), message: String::new(), shown: String::new() });
         app.document_replaced();
         assert!(app.dialogs.open.is_none());
         app.dialogs.set(Dialog::Group {
@@ -2865,6 +2881,36 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(app.engine.session().track(kick).is_some(), "Delete must not remove a track the question did not name");
         assert!(!app.ui.status.is_empty(), "the refusal is reported");
+    }
+
+    /// A command that changes what Clear brings down, such as a client duplicating a track whose Sampler plays the file,
+    /// rewords the question; a Remove given in the same pass answered the old words, so it removes nothing.
+    #[test]
+    fn a_remove_given_as_the_clear_question_changes_removes_nothing() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let kick = app.engine.session().sources.iter().find(|f| f.name == "Kick").map(|f| f.id).unwrap();
+        let clips: Vec<ClipId> = app.engine.session().clips_using(kick).map(|c| c.id).collect();
+        let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+        app.engine.session_mut().track_mut(keys).unwrap().instrument =
+            Some(soundcraft_model::Insert { sample: Some(kick), ..soundcraft_model::Insert::new("sampler") });
+        assert!(app.dialogs.open_clear(&app.engine, clips, vec![kick]));
+        dialog_frame(&ctx, &mut app, vec![]);
+        app.run("track.duplicate", json!({"track": keys.0})).unwrap();
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(app.dialogs.open_name(), Some("clear_clips"), "the reworded question stays open");
+        assert!(app.engine.session().source(kick).is_some(), "Remove must not answer a question the user did not see");
+        assert!(!app.ui.status.is_empty(), "the refusal is reported");
+        match &app.dialogs.open {
+            Some(Dialog::ClearClips { message, .. }) => assert!(message.contains("These plugins lose the audio they play"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        let release = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
+        dialog_frame(&ctx, &mut app, vec![release]);
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none(), "{:?} {}", app.dialogs.open, app.ui.status);
+        assert!(app.engine.session().source(kick).is_none(), "a Remove on the question as drawn removes the file");
     }
 
     /// An Enter still held from the action that opened Delete Track repeats into the dialog; only a fresh press deletes.
