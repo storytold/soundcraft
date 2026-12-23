@@ -1340,18 +1340,18 @@ fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
-/// Takes the plugin out of an insert slot, and its automation with it.
+/// Takes the plugin out of an insert slot, and its automation with it. A slot that is empty already has nothing taken
+/// out: a curve a script wrote for it stays.
 pub(super) fn empty_insert_slot(tr: &mut soundcraft_model::Track, slot: usize) {
-    if let Some(s) = tr.mixer.inserts.get_mut(slot) {
-        *s = None;
+    if tr.mixer.inserts.get_mut(slot).is_some_and(|s| s.take().is_some()) {
         drop_insert_lanes(tr, slot);
     }
 }
 
-/// Takes the send out of a send slot, and its automation with it.
+/// Takes the send out of a send slot, and its automation with it. A slot that is empty already has nothing taken out:
+/// a curve a script wrote for it stays.
 pub(super) fn empty_send_slot(tr: &mut soundcraft_model::Track, slot: usize) {
-    if let Some(s) = tr.mixer.sends.get_mut(slot) {
-        *s = None;
+    if tr.mixer.sends.get_mut(slot).is_some_and(|s| s.take().is_some()) {
         drop_lanes(tr, |a| send_transfer::send_of(a).map(usize::from) == Some(slot));
     }
 }
@@ -1641,22 +1641,31 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let slot8 = |k: usize| u8::try_from(k).map_err(|_| bad("mix.insert_move", "slot"));
     let (from8, to8) = (slot8(from)?, slot8(to)?);
     if let Some(tr) = e.session_mut().track_mut(t) {
+        let used = |k: usize| tr.mixer.inserts.get(k).is_some_and(Option::is_some);
+        let (from_used, to_used) = (used(from), used(to));
         tr.mixer.inserts.swap(from, to);
-        // Automation is keyed by slot: each plugin's goes with it, the lane on show too.
-        let moved = |k: u8| match k {
-            k if k == from8 => to8,
-            k if k == to8 => from8,
-            k => k,
-        };
-        for l in &mut tr.automation {
-            if let AutoParam::Plugin { slot, .. } = &mut l.param {
-                *slot = moved(*slot);
-            }
+        // Automation is keyed by slot: each plugin's goes with it, the lane on show too. A slot with no plugin has
+        // nothing to hand over: moving a plugin into it replaces the curves there, as a drag does, and when both are
+        // empty the curves stay where they are.
+        if from_used != to_used {
+            drop_insert_lanes(tr, if from_used { to } else { from });
         }
-        if let Some(AutoParam::Plugin { slot, param }) = AutoParam::parse(&tr.view)
-            && moved(slot) != slot
-        {
-            tr.view = format!("plugin:{}:{param}", char::from(b'a' + moved(slot)));
+        if from_used || to_used {
+            let moved = |k: u8| match k {
+                k if k == from8 => to8,
+                k if k == to8 => from8,
+                k => k,
+            };
+            for l in &mut tr.automation {
+                if let AutoParam::Plugin { slot, .. } = &mut l.param {
+                    *slot = moved(*slot);
+                }
+            }
+            if let Some(AutoParam::Plugin { slot, param }) = AutoParam::parse(&tr.view)
+                && moved(slot) != slot
+            {
+                tr.view = format!("plugin:{}:{param}", char::from(b'a' + moved(slot)));
+            }
         }
     }
     // Two instances of one plugin swapped must swap their live settings too.

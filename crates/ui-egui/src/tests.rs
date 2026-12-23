@@ -2680,6 +2680,30 @@ fn a_latch_locate_back_keeps_the_fader_and_send_rides_flat() {
     }
 }
 
+/// A send taken out during a pass takes its lane along, and Stop writes nothing more for it: a point there would be
+/// a curve for whatever send comes into the slot next.
+#[test]
+fn stop_after_a_send_was_removed_in_the_pass_writes_no_lane_for_it() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let sec = i64::from(app.engine.session().sample_rate.hz());
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "touch"})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 0 });
+    app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 0, "db": -20.0}), &format!("send:{}:0", lead.0)).unwrap();
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    play_frames(&mut app, 1); // the glide back is running
+    app.run("mix.send_remove", json!({"track": "Lead", "slot": 0})).unwrap();
+    stop_pass(&mut app);
+    let lane = app.engine.session().track(lead).unwrap().lane(&AutoParam::SendLevel(0)).cloned();
+    assert!(lane.is_none_or(|l| l.points.is_empty()), "nothing of the pass is left for the emptied slot");
+}
+
 /// Play Edit while playing starts over like a locate: a Touch glide still running is cut where the
 /// playhead leaves, and a Latch lane ends there.
 #[test]

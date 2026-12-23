@@ -2443,6 +2443,39 @@ fn inserts_that_change_places_keep_their_automation() {
     assert_eq!(view_of(&e, "Gtr"), "plugin:e:ratio", "the shown lane follows its insert");
 }
 
+/// Nothing is taken out of a slot that is empty: a curve a script wrote for it stays.
+#[test]
+fn removing_from_an_empty_slot_keeps_the_curves_written_for_it() {
+    let (mut e, _, _) = two_compressors();
+    let id = e.session().track_by_name("Gtr").unwrap().id;
+    e.session_mut().track_mut(id).unwrap().lane_mut(&AutoParam::Plugin { slot: 2, param: "threshold".into() }).set_point(400, -50.0);
+    e.session_mut().track_mut(id).unwrap().lane_mut(&AutoParam::SendLevel(2)).set_point(400, -9.0);
+    let (insert, send) = (lanes(&e, "Gtr", 2), e.session().track(id).unwrap().automation.len());
+    assert_eq!(insert.len(), 1);
+    e.execute("mix.insert_remove", &json!({"track": "Gtr", "slot": "c"})).unwrap();
+    e.execute("mix.send_remove", &json!({"track": "Gtr", "slot": "c"})).unwrap();
+    assert_eq!((lanes(&e, "Gtr", 2), e.session().track(id).unwrap().automation.len()), (insert, send));
+}
+
+/// A move hands a plugin's curves to its new slot. A slot with no plugin has none to hand over: the curves written for
+/// it are replaced by the moved plugin's, and when both slots are empty they stay where they are.
+#[test]
+fn an_insert_moved_with_an_empty_slot_takes_only_its_own_automation() {
+    let (mut e, _, b) = two_compressors();
+    let id = e.session().track_by_name("Gtr").unwrap().id;
+    let gtr = lanes(&e, "Gtr", 1);
+    let threshold = |slot| AutoParam::Plugin { slot, param: "threshold".into() };
+    e.session_mut().track_mut(id).unwrap().lane_mut(&threshold(4)).set_point(400, -50.0);
+    e.session_mut().track_mut(id).unwrap().lane_mut(&threshold(2)).set_point(500, -40.0);
+    let empty = lanes(&e, "Gtr", 2);
+    e.execute("mix.insert_move", &json!({"track": "Gtr", "from": "c", "to": "d"})).unwrap();
+    assert_eq!(lanes(&e, "Gtr", 2), empty, "no plugin moved");
+    e.execute("mix.insert_move", &json!({"track": "Gtr", "from": "b", "to": "e"})).unwrap();
+    assert_eq!(insert_at(&e, "Gtr", 4), Some(b));
+    assert_eq!((lanes(&e, "Gtr", 4), lanes(&e, "Gtr", 1)), (gtr, vec![]), "the plugin's own curves, and none for the slot it left");
+    assert_eq!(lanes(&e, "Gtr", 2), empty, "other slots keep theirs");
+}
+
 #[test]
 fn a_removed_send_takes_its_automation_along() {
     let (mut e, vox, _, _) = send_session();
