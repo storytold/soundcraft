@@ -553,8 +553,10 @@ fn bounce_error(message: &str) -> EngineError {
 /// unfinished, leaves any older file there alone.
 pub struct Bounce {
     session: Arc<Session>,
-    path: PathBuf,
-    part: PathBuf,
+    destination: PathBuf,
+    requested_path: PathBuf,
+    replace: bool,
+    write_roots: Option<Arc<crate::file_access::AutomationRoots>>,
     range: Range,
     sample_rate: SampleRate,
     frames: usize,
@@ -690,30 +692,28 @@ impl Bounce {
         if layout_channels != channels {
             return Err(bounce_error("bounce layout differs from its planned channel count"));
         }
+        let requested_path = path.to_path_buf();
+        let path = if cfg!(target_arch = "wasm32") {
+            path.to_path_buf()
+        } else {
+            std::path::absolute(path).map_err(|err| EngineError::Io(err.to_string()))?
+        };
+        if !cfg!(target_arch = "wasm32") && bounce_targets_media(&s, &path, None, false) {
+            return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+        }
         let converting = sample_rate != s.sample_rate;
-        let name = path.file_name().map_or_else(|| "bounce".into(), |n| n.to_string_lossy().into_owned());
-        let part = path.with_file_name(format!("{name}.part"));
-        crate::file_access::check_write(&part).map_err(EngineError::Io)?;
         let conversion = converting.then(|| soundcraft_dsp::offline::StreamResampler::new(channels, s.sample_rate.hz(), sample_rate.hz()));
         // Broadcast Wave stores the timeline stamp in samples at the file's delivery rate.
         let mut opts = opts.clone();
         opts.bwf.get_or_insert_with(|| time_stamp(&s, r.start, sample_rate));
         let wide = u16::try_from(channels).unwrap_or(u16::MAX);
         let opts = &opts.with_layout(craft_audio::ChannelLayout::from_mask_and_channels(fmt.channel_mask(), wide));
-        let mut owns_part = false;
         let enc = (|| -> std::result::Result<_, craft_audio::AudioError> {
-            let out = Out::create(&part)?;
-            owns_part = matches!(&out, Out::File(_));
-            let enc = craft_audio::FileEncoder::new(out, opts, sample_rate.hz(), wide)?;
+            let enc = craft_audio::FileEncoder::new(Out::create(&path)?, opts, sample_rate.hz(), wide)?;
             enc.check_room(u64::try_from(frames).unwrap_or(u64::MAX))?;
             Ok(enc)
         })()
-        .map_err(|err| {
-            if owns_part {
-                let _ = std::fs::remove_file(&part);
-            }
-            EngineError::Io(format!("{}: {err}", path.display()))
-        })?;
+        .map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
         let reads = soundcraft_mix::read_failures_by_source(&s);
         let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(sample_rate.as_f64() as f32, channels);
@@ -724,8 +724,10 @@ impl Bounce {
         }
         Ok(Bounce {
             session: s,
-            path: path.to_path_buf(),
-            part,
+            destination: path,
+            requested_path,
+            replace: false,
+            write_roots: crate::file_access::current(),
             range: r,
             sample_rate,
             frames,
@@ -773,7 +775,7 @@ impl Bounce {
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.requested_path
     }
 
     pub fn range(&self) -> Range {
@@ -809,7 +811,7 @@ impl Bounce {
                 Some((chunk, n)) => {
                     fill(&mut self.block, chunk, n, self.fold, if self.conversion.is_some() { 1.0 } else { self.gain });
                     if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
-                        return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
+                        return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.destination.display())));
                     }
                     self.done += n;
                     if let Some(conversion) = &mut self.conversion {
@@ -919,6 +921,12 @@ impl Bounce {
         }
     }
 
+    /// Allow replacement only when the caller explicitly confirmed it.
+    pub fn with_replace(mut self, replace: bool) -> Self {
+        self.replace = replace;
+        self
+    }
+
     fn write_delivery_block(&mut self, n: usize) -> Result<()> {
         // Match the written PCM: integer output clips, while float keeps finite headroom.
         for v in self.block.iter_mut().flatten() {
@@ -933,7 +941,7 @@ impl Bounce {
         self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
         self.meter.process(&self.block, n);
         if let Some(enc) = &mut self.enc {
-            enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?;
+            enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))?;
         }
         Ok(())
     }
@@ -955,7 +963,18 @@ impl Bounce {
             self.outcome = Some(LoudnessOutcome::CeilingExceeded);
         }
         let bytes = match self.enc.take() {
-            Some(enc) => enc.finish().map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?.complete(&self.part, &self.path)?,
+            Some(enc) => {
+                crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
+                crate::file_access::confine(self.write_roots.as_ref(), || {
+                    crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
+                    if self.replace && bounce_targets_media(&self.session, &self.destination, None, true) {
+                        return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+                    }
+                    enc.finish()
+                        .map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))?
+                        .complete(&self.destination, self.replace)
+                })?
+            }
             None => 0,
         };
         Ok(Bounced {
@@ -969,56 +988,235 @@ impl Bounce {
     }
 }
 
-impl Drop for Bounce {
-    /// Removes the part file unless the bounce completed (which renamed it).
-    fn drop(&mut self) {
-        drop(self.enc.take());
-        if cfg!(not(target_arch = "wasm32")) {
-            let _ = std::fs::remove_file(&self.part);
-        }
-    }
+// Protect both the saved media name and the file a source was actually linked to.
+fn bounce_targets_media(session: &Session, destination: &Path, original_document: Option<&Path>, replace: bool) -> bool {
+    let matches = |media: &Path| bounce_media_matches(destination, media, replace);
+    let document = session.folder.as_deref().unwrap_or(Path::new(".")).join("session.scraft");
+    let saved_matches = |stored: &str| {
+        !stored.is_empty()
+            && std::iter::once(document.as_path()).chain(original_document).any(|base| stored_path(stored, base).is_ok_and(|path| matches(&path)))
+    };
+    session.sources.iter().any(|source| {
+        saved_matches(&source.path)
+            || source.reference.location.as_ref().is_some_and(|location| location.as_ref().is_ok_and(|path| matches(path)))
+            || session.pool.get(source.id).and_then(|audio| soundcraft_mix::streamed(audio)).is_some_and(|stream| matches(stream.path()))
+    }) || session.videos.iter().any(|video| saved_matches(&video.path))
 }
 
-/// Where a bounce is written: its part file, or memory in the browser, which has no file system.
+/// The original document supplies the saved-media base after crash recovery; the session folder
+/// can instead be the autosave folder. Check both before preparing a mix or stem export.
+pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: bool) -> Result<()> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    if !cfg!(target_arch = "wasm32") {
+        let original_document = e.path.as_deref().map(Path::new);
+        if bounce_targets_media(e.session(), path, original_document, replace) {
+            return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+        }
+        if !replace && writable_entry_found(path) {
+            return Err(EngineError::Io(format!("{}: {}", path.display(), std::io::Error::from(std::io::ErrorKind::AlreadyExists))));
+        }
+    }
+    Ok(())
+}
+
+// Compare the existing target, or its parent and leaf when the leaf is missing.
+fn bounce_media_matches(destination: &Path, media: &Path, replace: bool) -> bool {
+    // Reserve the stored spelling even when the file is absent. Conservatively reserve
+    // ASCII case variants as well, without looking up files unrelated to the destination.
+    let destination = std::path::absolute(destination).unwrap_or_else(|_| destination.to_path_buf());
+    let media = std::path::absolute(media).unwrap_or_else(|_| media.to_path_buf());
+    let same_leaf = destination.file_name().zip(media.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if destination == media || (same_leaf && destination.parent() == media.parent()) {
+        return true;
+    }
+    if let Some(roots) = crate::file_access::current() {
+        let within_read_root = roots.is_local() || roots.read_folders().any(|root| media.starts_with(root));
+        if !within_read_root || crate::file_access::check_read(&media).is_err() {
+            // No-clobber publication needs no inspection of an unrelated inaccessible
+            // source, but explicit replacement must not depend on an unverified comparison.
+            return replace;
+        }
+    }
+    same_path(&destination, &media) || (same_leaf && destination.parent().zip(media.parent()).is_some_and(|(a, b)| same_path(a, b)))
+}
+
+/// A native bounce owns an exclusive temporary file and its private directory. Neither a
+/// failed constructor nor cancellation unlinks a predictable path in the destination folder.
 enum Out {
-    File(std::io::BufWriter<std::fs::File>),
+    #[cfg(any(unix, windows))]
+    File(std::io::BufWriter<tempfile::NamedTempFile>, tempfile::TempDir),
+    #[cfg(not(any(unix, windows)))]
     Memory(std::io::Cursor<Vec<u8>>),
 }
 
 impl Out {
-    fn create(part: &Path) -> std::io::Result<Out> {
-        if cfg!(target_arch = "wasm32") {
-            return Ok(Out::Memory(std::io::Cursor::new(Vec::new())));
+    fn create(path: &Path) -> std::io::Result<Out> {
+        #[cfg(any(unix, windows))]
+        {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".soundcraft-bounce-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let dir = builder.tempdir_in(parent)?;
+            // Staging remains private because the containing directory is private.
+            // Preserve the normal creation mode (filtered by umask) at publication.
+            let file_builder = &mut tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file_builder.permissions(std::fs::Permissions::from_mode(0o666));
+            }
+            let file = file_builder.tempfile_in(dir.path())?;
+            crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
+            Ok(Out::File(std::io::BufWriter::with_capacity(1 << 20, file), dir))
         }
-        Ok(Out::File(std::io::BufWriter::with_capacity(1 << 20, create_new(part)?)))
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Ok(Out::Memory(std::io::Cursor::new(Vec::new())))
+        }
     }
 
-    /// Puts the finished file at `path` and returns its size: the part file is synced and renamed
-    /// over it; in the browser the bytes are delivered ([`write_file`]).
-    fn complete(self, part: &Path, path: &Path) -> Result<u64> {
-        match self {
-            Out::File(out) => {
-                let mut len = 0;
-                let synced = out.into_inner().map_err(std::io::IntoInnerError::into_error).and_then(|f| {
-                    f.sync_all()?;
-                    len = f.metadata()?.len();
-                    Ok(())
-                });
-                replace_with(part, path, synced).map(|()| len)
-            }
-            Out::Memory(m) => {
-                let bytes = m.into_inner();
-                write_file(&path.to_string_lossy(), &bytes)?;
-                Ok(bytes.len() as u64)
-            }
+    fn complete(self, path: &Path, replace: bool) -> Result<u64> {
+        #[cfg(any(unix, windows))]
+        let result = match self {
+            #[cfg(any(unix, windows))]
+            Out::File(out, _dir) => (|| -> std::io::Result<u64> {
+                let file = out.into_inner().map_err(|err| err.into_error())?;
+                crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
+                file.as_file().sync_all()?;
+                let len = file.as_file().metadata()?.len();
+                if replace {
+                    file.persist(path)?;
+                } else {
+                    publish_new_bounce(file, path, len)?;
+                }
+                sync_dir(path.parent().unwrap_or(Path::new(".")));
+                Ok(len)
+            })(),
+        };
+        #[cfg(any(unix, windows))]
+        {
+            result.map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
         }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = replace;
+            let Out::Memory(m) = self;
+            let bytes = m.into_inner();
+            write_file(&path.to_string_lossy(), &bytes)?;
+            Ok(bytes.len() as u64)
+        }
+    }
+}
+
+/// Prefer an atomic no-replace publish. Some FAT-family filesystems do not support
+/// either exclusive rename or hard links. On those volumes, copy the already-complete
+/// render into a newly and exclusively created file, never rename over a reservation.
+#[cfg(any(unix, windows))]
+fn publish_new_bounce(file: tempfile::NamedTempFile, path: &Path, len: u64) -> std::io::Result<()> {
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        #[cfg(unix)]
+        Err(mut err) if no_replace_unsupported(&err.error) => {
+            use std::io::{Seek, SeekFrom};
+            // The source is our own private staged output, accessed through its open handle.
+            err.file.as_file_mut().seek(SeekFrom::Start(0))?;
+            copy_new_bounce(err.file.as_file_mut(), path, len)
+        }
+        Err(err) => {
+            let _ = len;
+            Err(err.error)
+        }
+    }
+}
+
+/// On macOS ENOTSUP and EOPNOTSUPP are distinct, and std::io::ErrorKind does
+/// not necessarily classify both as Unsupported. Match the native errors, not text.
+#[cfg(unix)]
+fn no_replace_unsupported(error: &std::io::Error) -> bool {
+    use rustix::io::Errno;
+    error.kind() == std::io::ErrorKind::Unsupported
+        || Errno::from_io_error(error).is_some_and(|code| code == Errno::NOTSUP || code == Errno::OPNOTSUPP || code == Errno::NOSYS)
+}
+
+/// The exclusive open is the only operation on the destination name. If another process
+/// creates or replaces that name, we never open its file for writing or unlink it by path.
+/// Unlike atomic publication, the destination is visible while copying. A failed transfer
+/// is explicitly reported and may leave an incomplete new file; it is not safe to delete
+/// that name automatically because another process may have replaced it in the meantime.
+#[cfg(unix)]
+fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> std::io::Result<()> {
+    crate::file_access::check_write(path).map_err(std::io::Error::other)?;
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let copied = (|| {
+        let written = std::io::copy(source, &mut output)?;
+        if written != len {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "staged bounce length changed"));
+        }
+        output.sync_all()
+    })();
+    copied.map_err(|err| std::io::Error::new(err.kind(), format!("bounce copy failed; the new destination may be incomplete: {err}")))
+}
+
+#[cfg(all(test, unix))]
+mod bounce_publication_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_only_for_unsupported_no_replace_operation() {
+        use rustix::io::Errno;
+        for errno in [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS] {
+            assert!(no_replace_unsupported(&errno.into()), "{errno:?}");
+        }
+        for errno in [Errno::EXIST, Errno::PERM, Errno::IO, Errno::NOSPC] {
+            assert!(!no_replace_unsupported(&errno.into()), "{errno:?}");
+        }
+    }
+
+    #[test]
+    fn exclusive_bounce_copy_preserves_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        std::fs::write(&path, b"original audio").unwrap();
+        let mut source = &b"completed bounce"[..];
+        let len = source.len() as u64;
+        let err = copy_new_bounce(&mut source, &path, len).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original audio");
+    }
+
+    #[test]
+    fn exclusive_bounce_copy_delivers_full_bytes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let bytes = vec![0x5a; 1024 * 1024 + 17];
+        copy_new_bounce(&mut bytes.as_slice(), &path, bytes.len() as u64).unwrap();
+        assert!(copy_new_bounce(&mut &b"second"[..], &path, 6).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn exclusive_bounce_copy_reports_an_incomplete_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let err = copy_new_bounce(&mut &b"short"[..], &path, 20).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(err.to_string().contains("may be incomplete"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"short");
     }
 }
 
 impl std::io::Write for Out {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Out::File(f) => f.write(buf),
+            #[cfg(any(unix, windows))]
+            Out::File(f, _) => f.write(buf),
+            #[cfg(not(any(unix, windows)))]
             Out::Memory(m) => {
                 // A long bounce may not fit in the browser's memory: fail instead of aborting.
                 let end = usize::try_from(m.position()).unwrap_or(usize::MAX).saturating_add(buf.len());
@@ -1031,7 +1229,9 @@ impl std::io::Write for Out {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Out::File(f) => f.flush(),
+            #[cfg(any(unix, windows))]
+            Out::File(f, _) => f.flush(),
+            #[cfg(not(any(unix, windows)))]
             Out::Memory(_) => Ok(()),
         }
     }
@@ -1040,7 +1240,9 @@ impl std::io::Write for Out {
 impl std::io::Seek for Out {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         match self {
-            Out::File(f) => f.seek(pos),
+            #[cfg(any(unix, windows))]
+            Out::File(f, _) => f.seek(pos),
+            #[cfg(not(any(unix, windows)))]
             Out::Memory(m) => m.seek(pos),
         }
     }
@@ -1162,7 +1364,11 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
         let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), sanitize_name(&name)));
-        Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.run()?;
+        // Keep repeat-stem exports compatible, but publish new stems exclusively. A fresh
+        // destination does not require the stronger checks needed to replace existing media.
+        let replace = writable_entry_found(&path);
+        preflight_bounce_destination(e, &path, replace)?;
+        Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).run()?;
         out.push(path.to_string_lossy().into_owned());
     }
     Ok(out)
@@ -4295,7 +4501,8 @@ mod loudness_tests {
         let target = LoudnessTarget { lufs: -16.0, true_peak_ceiling_db: -1.0 };
         let run = |louder: Option<f32>| {
             let quiet = Arc::new(tone_session(0.05));
-            let mut b = Bounce::new(quiet, &dir.join("Mix.wav"), Range::new(0, 96_000), &opts, None, false, false).unwrap().with_loudness(target);
+            let name = if louder.is_some() { "Louder.wav" } else { "Mix.wav" };
+            let mut b = Bounce::new(quiet, &dir.join(name), Range::new(0, 96_000), &opts, None, false, false).unwrap().with_loudness(target);
             while b.measuring {
                 assert!(b.step(|| false).unwrap().is_none());
             }
