@@ -771,6 +771,8 @@ pub struct SoundApp {
     editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
+    /// Plugin scans started from the native menu bar that have not finished (#2632).
+    menu_scans: crate::menus::dynamic::MenuScans,
     last_meter_poll: f64,
     /// When a meter take last brought new audio blocks (uptime, seconds).
     last_meter_block: f64,

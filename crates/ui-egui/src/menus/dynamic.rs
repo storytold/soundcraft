@@ -123,12 +123,58 @@ pub fn run(app: &mut SoundApp, action: &Action) {
                 app.ui.plugin_windows.push(w);
             }
         }
+        // The scan runs in helper processes while the window keeps drawing; the submenu shows how
+        // far it got and lists the plugins once it is done, like the in-window menus (#2632).
         Action::ScanClap => {
-            soundcraft_clap_host::scan();
+            app.menu_scans.clap = true;
+            soundcraft_clap_host::scan_in_background();
         }
         Action::ScanVst3 => {
-            soundcraft_vst3_host::scan();
+            app.menu_scans.vst3 = true;
+            soundcraft_vst3_host::scan_in_background();
         }
+    }
+}
+
+/// Which plugin scans the native menu bar started and that have not finished yet.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MenuScans {
+    clap: bool,
+    vst3: bool,
+}
+
+/// Once per frame: forgets a scan once it stops running (its list cached, or none if it failed,
+/// so the scan entry comes back instead of a retry every refresh), and keeps frames coming while
+/// one runs, so the host's menu sync sees the progress and then the list. Asks the hosts only
+/// while a scan is followed, and copies no plugin list. When one stops, asks for one more frame:
+/// the menu bar syncs on its own interval and may have skipped this one, and an idle window would
+/// otherwise keep the progress row.
+pub(crate) fn follow_scans(app: &mut SoundApp, ctx: &egui::Context) {
+    let scans = &mut app.menu_scans;
+    let mut stopped = false;
+    if scans.clap && !soundcraft_clap_host::scan_running() {
+        scans.clap = false;
+        stopped = true;
+    }
+    if scans.vst3 && !soundcraft_vst3_host::scan_running() {
+        scans.vst3 = false;
+        stopped = true;
+    }
+    if scans.clap || scans.vst3 || stopped {
+        ctx.request_repaint_after(crate::mix_window::SCAN_REFRESH);
+    }
+}
+
+/// The entries a format's submenu shows before its first scan: the scan's progress while one runs
+/// (`progress` only reports; it must not start a scan, so one that ended without a list is not
+/// started again here), otherwise the entry that starts it. When the scan would run in this
+/// process (`in_process`), a note above that entry says the window freezes until it ends, as in
+/// the in-window menus.
+fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>, in_process: bool, label: &str, action: Action) -> Vec<Entry> {
+    match running.then(progress).flatten() {
+        Some((done, total)) => vec![Entry::disabled(&crate::mix_window::scanning_text(done, total))],
+        None if in_process => vec![Entry::disabled(crate::mix_window::in_process_scan_note()), Entry::item(label, action)],
+        None => vec![Entry::item(label, action)],
     }
 }
 
@@ -163,14 +209,28 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
     // listed without creating instances, as the egui menu does.
     let clap = soundcraft_clap_host::cached()
         .map(|l| l.into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect());
-    out.push(hosted(text("CLAP"), clap, Some((text("Scan CLAP"), Action::ScanClap)), text("No CLAP plugins found"), &pick));
+    let clap_scan = before_scan(
+        app.menu_scans.clap && soundcraft_clap_host::scan_running(),
+        soundcraft_clap_host::scan_progress,
+        soundcraft_clap_host::scans_in_process(),
+        text("Scan CLAP"),
+        Action::ScanClap,
+    );
+    out.push(hosted(text("CLAP"), clap, clap_scan, text("No CLAP plugins found"), &pick));
     let vst3 = soundcraft_vst3_host::cached()
         .map(|l| l.into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect());
-    out.push(hosted(text("VST3"), vst3, Some((text("Scan VST3"), Action::ScanVst3)), text("No VST3 plugins found"), &pick));
+    let vst3_scan = before_scan(
+        app.menu_scans.vst3 && soundcraft_vst3_host::scan_running(),
+        soundcraft_vst3_host::scan_progress,
+        soundcraft_vst3_host::scans_in_process(),
+        text("Scan VST3"),
+        Action::ScanVst3,
+    );
+    out.push(hosted(text("VST3"), vst3, vst3_scan, text("No VST3 plugins found"), &pick));
     if cfg!(target_os = "macos") {
         let au =
             soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect();
-        out.push(hosted(text("Audio Units"), Some(au), None, text("No Audio Units found"), &pick));
+        out.push(hosted(text("Audio Units"), Some(au), Vec::new(), text("No Audio Units found"), &pick));
     }
     (true, out)
 }
@@ -182,12 +242,12 @@ struct Hosted {
     vendor: String,
 }
 
-/// One plugin format's submenu: a scan entry until it has been scanned, then one submenu per
-/// vendor, as the egui menu lists them.
-fn hosted(label: &str, list: Option<Vec<Hosted>>, scan: Option<(&str, Action)>, none: &str, pick: &dyn Fn(&str, &str) -> Entry) -> Entry {
-    let entries = match (list, scan) {
-        (None, Some((scan_label, action))) => vec![Entry::item(scan_label, action)],
-        (None, None) => vec![Entry::disabled(none)],
+/// One plugin format's submenu: `before_scan` (the scan entry or its progress) until it has been
+/// scanned, then one submenu per vendor, as the egui menu lists them.
+fn hosted(label: &str, list: Option<Vec<Hosted>>, before_scan: Vec<Entry>, none: &str, pick: &dyn Fn(&str, &str) -> Entry) -> Entry {
+    let entries = match (list, before_scan) {
+        (None, before) if before.is_empty() => vec![Entry::disabled(none)],
+        (None, before) => before,
         (Some(list), _) if list.is_empty() => vec![Entry::disabled(none)],
         (Some(mut list), _) => {
             list.sort_by_cached_key(|p| (p.vendor.to_lowercase(), p.name.to_lowercase()));
@@ -376,5 +436,53 @@ mod tests {
             assert_ne!(e.title, o.title, "the title is translated");
         }
         assert_ne!(english[0].entries, other[0].entries, "so are the entries (here: No Recent Sessions)");
+    }
+
+    /// #2632: while a scan the menu started runs, the format's submenu shows how far it got and
+    /// offers no second scan; before one runs, or once it is done, it offers the scan entry.
+    #[test]
+    fn a_running_menu_scan_shows_its_progress_instead_of_the_scan_entry() {
+        let offers_scan = |e: &[Entry]| e.iter().any(|e| matches!(e, Entry::Item { enabled: true, action: Some(Action::ScanClap), .. }));
+        assert!(offers_scan(&before_scan(false, || Some((3, 10)), false, "Scan CLAP", Action::ScanClap)), "not started: the scan entry");
+        let running = before_scan(true, || Some((3, 10)), false, "Scan CLAP", Action::ScanClap);
+        assert!(!offers_scan(&running), "a running scan is not offered again");
+        assert!(matches!(&running[..], [Entry::Item { label, enabled: false, action: None, .. }] if label.contains('3') && label.contains("10")));
+        assert!(offers_scan(&before_scan(true, || None, false, "Scan CLAP", Action::ScanClap)), "finished: the list replaces this entry");
+    }
+
+    /// #2679: when the scan would run in this process, the submenu still offers it, and says above
+    /// it that the window freezes until it ends; with helper processes it does not.
+    #[test]
+    fn an_in_process_scan_is_announced_before_it_starts() {
+        let note = crate::mix_window::in_process_scan_note();
+        let is_note = |e: &Entry| matches!(e, Entry::Item { label, enabled: false, action: None, .. } if label == note);
+        let is_scan = |e: &Entry| matches!(e, Entry::Item { enabled: true, action: Some(Action::ScanClap), .. });
+        let helpers = before_scan(false, || None, false, "Scan CLAP", Action::ScanClap);
+        let in_process = before_scan(false, || None, true, "Scan CLAP", Action::ScanClap);
+        let note_at = in_process.iter().position(is_note);
+        let scan_at = in_process.iter().position(is_scan);
+        assert!(note_at.is_some_and(|n| scan_at.is_some_and(|s| n < s)), "the note is the disabled row above the scan: {in_process:?}");
+        assert!(!helpers.iter().any(is_note), "helper processes do not freeze the window");
+    }
+
+    /// A followed scan that is no longer running is forgotten even without a list (a scan that
+    /// unwound stores none), so the menu offers the scan again instead of restarting it on every
+    /// refresh. Forgetting it also asks for one more frame: the menu bar syncs on its own
+    /// interval and would otherwise keep the progress row.
+    #[test]
+    fn a_menu_scan_that_ended_without_a_list_is_no_longer_followed() {
+        let mut app = app();
+        app.menu_scans = MenuScans { clap: true, vst3: true };
+        let ctx = egui::Context::default();
+        // A fresh context already owes a repaint, so `has_requested_repaint` cannot tell ours
+        // apart. The observer sees the request `follow_scans` makes, and only that one.
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&asked);
+        ctx.set_repaint_observer(move |_| {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        follow_scans(&mut app, &ctx);
+        assert!(!app.menu_scans.clap && !app.menu_scans.vst3, "no scan runs here, so neither is followed");
+        assert!(asked.load(std::sync::atomic::Ordering::Relaxed), "the menu bar gets another frame to drop the progress row");
     }
 }
