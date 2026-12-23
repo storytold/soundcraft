@@ -98,8 +98,8 @@ fn header_keys_freeze_silence_and_show_automation() {
 /// A stereo track pans each channel, and each panner has an automation lane of its own to pick (#2850).
 #[test]
 fn the_track_view_menu_offers_a_lane_for_each_panner() {
-    // The mix doesn't pan a master fader.
-    for (kind, format, stereo) in [("audio", "mono", false), ("audio", "stereo", true), ("master", "stereo", false)] {
+    // The mix doesn't pan a master fader or a VCA.
+    for (kind, format, stereo) in [("audio", "mono", false), ("audio", "stereo", true), ("master", "stereo", false), ("vca", "stereo", false)] {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         app.run("track.new", json!({"name": "Pad", "kind": kind, "format": format})).unwrap();
         let (mut h, _, _) = header_harness(app, "Pad", "medium", "view.edit_io");

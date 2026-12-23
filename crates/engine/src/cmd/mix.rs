@@ -2019,8 +2019,8 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
         let tr = e.session().track(*t).ok_or_else(|| bad(cmd, "no track"))?;
         let params = if all {
             let mut v = vec![AutoParam::Volume, AutoParam::Pan(0), AutoParam::Mute];
-            // A stereo track's right panner.
-            if tr.mixer.pan.len() > 1 {
+            // A stereo track's right panner. A master fader and a VCA aren't panned, so they get no new lane.
+            if tr.mixer.pan.len() > 1 && soundcraft_mix::has_pan_and_sends(tr.kind) {
                 v.push(AutoParam::Pan(1));
             }
             v.extend(tr.automation.iter().map(|l| l.param.clone()));

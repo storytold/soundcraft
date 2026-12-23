@@ -277,6 +277,18 @@ fn write_to_all_enabled_writes_every_panner_the_track_has() {
 }
 
 #[test]
+fn write_to_all_enabled_adds_no_right_panner_lane_to_a_track_the_mix_does_not_pan() {
+    for kind in ["master", "vca"] {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": kind, "format": "stereo"})).unwrap();
+        let t = e.session().tracks.last().unwrap().id;
+        e.execute("edit.select", &json!({"start": 0, "end": 48_000})).unwrap();
+        e.execute("automation.write_to_all", &json!({"track": t.0})).unwrap();
+        assert!(e.session().track(t).unwrap().lane(&AutoParam::Pan(1)).is_none(), "{kind}");
+    }
+}
+
+#[test]
 fn copy_to_send_rejects_an_invalid_send_slot() {
     let mut e = crate::demo::demo_engine();
     let history = e.undo_history().len();

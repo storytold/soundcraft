@@ -620,8 +620,8 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
     opts.extend(["volume", "pan"]);
     // A stereo track has a panner for each channel: `pan` is the left one's lane, `pan2` the right one's. The mix
-    // doesn't pan a master fader.
-    if track.mixer.pan.len() > 1 && track.kind != TrackKind::Master {
+    // doesn't pan a master fader or a VCA.
+    if track.mixer.pan.len() > 1 && soundcraft_mix::has_pan_and_sends(track.kind) {
         opts.push("pan2");
     }
     opts.push("mute");
