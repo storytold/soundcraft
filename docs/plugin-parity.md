@@ -58,6 +58,7 @@ User report #152: a saved instrument level does not reach the bounce.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-22 | trivial | Audio Units are told when they render offline, as VST3 and CLAP plugins are |
 | 2026-12-22 | trivial | In the app, `mix.plugin_params` with `probe` no longer loads a hosted plugin that isn't running in its slot; `track.view` stores a plugin parameter given by name under its id, so the lane on show is the one edits write to |
 | 2026-12-21 | minor | Reverb: IR Reverb (`ir_reverb`) plays an impulse response from an audio file (#1118); 29 processors + 3 instruments |
 | 2026-12-10 | trivial | The desktop app no longer loads a temporary plugin to read parameter text; text for a plugin not yet running in its slot (as right after an insert) is refused with a reason, also over an MCP connection to the app; the CLI and MCP without the app still load one |

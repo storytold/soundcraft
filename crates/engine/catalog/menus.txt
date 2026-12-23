@@ -300,6 +300,7 @@ Track > Mute Sends > Sends A-E
 Track > Mute Sends > Sends F-J
 Track > Write MIDI Real-Time Properties
 Track > Set Record Tracks to Input Only
+Track > Set Record Tracks to Auto Input
 Track > Scroll to Track...
 Track > Clear All Clip Indicators
 Track > Coalesce VCA Controller Automation
