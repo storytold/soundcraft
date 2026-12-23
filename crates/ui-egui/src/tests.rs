@@ -1473,10 +1473,15 @@ fn app_for_keys() -> (egui::Context, SoundApp) {
 
 /// A host press of `key` and then two host auto-repeats of it, each in its own pass, as holding the key gives.
 fn hold_key(ctx: &egui::Context, app: &mut SoundApp, key: egui::Key, modifiers: egui::Modifiers) {
+    hold_layout_key(ctx, app, key, key, modifiers);
+}
+
+/// [`hold_key`] for the key in US `physical`'s place that types `key` on this layout.
+fn hold_layout_key(ctx: &egui::Context, app: &mut SoundApp, key: egui::Key, physical: egui::Key, modifiers: egui::Modifiers) {
     for repeat in [false, true, true] {
-        key_pass(ctx, app, vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers }]);
+        key_pass(ctx, app, vec![egui::Event::Key { key, physical_key: Some(physical), pressed: true, repeat, modifiers }]);
     }
-    key_pass(ctx, app, vec![egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers }]);
+    key_pass(ctx, app, vec![egui::Event::Key { key, physical_key: Some(physical), pressed: false, repeat: false, modifiers }]);
 }
 
 /// #1377: holding a zoom key keeps zooming, one step per auto-repeat.
@@ -1503,6 +1508,23 @@ fn holding_a_zoom_chord_keeps_zooming() {
     let waveform = app.engine.session().edit.zoom.waveform_zoom;
     hold_key(&ctx, &mut app, egui::Key::CloseBracket, egui::Modifiers { alt: true, ..cmd });
     assert_eq!(app.engine.session().edit.zoom.waveform_zoom, waveform * 8.0, "Cmd+Alt+] and two repeats raise the waveform three steps");
+}
+
+/// #1441: on German, Spanish and Italian keyboards the key in US ]'s place types +, so egui reports
+/// Cmd/Ctrl++ there. It zooms in like Cmd+], one step per press or repeat, and Cmd+Alt on it steps
+/// the waveform zoom. A + from elsewhere (the numeric keypad) doesn't.
+#[test]
+fn the_zoom_keys_work_where_the_bracket_key_types_plus() {
+    let (ctx, mut app) = app_for_keys();
+    let cmd = egui::Modifiers { command: true, ..egui::Modifiers::NONE };
+    let start = app.engine.session().edit.zoom.samples_per_px;
+    hold_layout_key(&ctx, &mut app, egui::Key::Plus, egui::Key::CloseBracket, cmd);
+    assert_eq!(app.engine.session().edit.zoom.samples_per_px, start / 8.0, "Cmd++ and two repeats zoom in three steps");
+    let waveform = app.engine.session().edit.zoom.waveform_zoom;
+    hold_layout_key(&ctx, &mut app, egui::Key::Plus, egui::Key::CloseBracket, egui::Modifiers { alt: true, ..cmd });
+    assert_eq!(app.engine.session().edit.zoom.waveform_zoom, waveform * 8.0, "Cmd+Alt++ and two repeats raise the waveform three steps");
+    hold_layout_key(&ctx, &mut app, egui::Key::Plus, egui::Key::Plus, cmd);
+    assert_eq!(app.engine.session().edit.zoom.samples_per_px, start / 8.0);
 }
 
 /// Only the zoom commands repeat: a held registry chord (Cmd+Z) still undoes once, and a held
