@@ -344,6 +344,20 @@ fn play_timeline_plays_the_timeline_selection() {
     }
 }
 
+/// Play Timeline while playing moves the playhead and also takes the timeline selection's end or loop.
+#[test]
+fn play_timeline_while_playing_takes_the_timeline_selection_end() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("transport.play", json!({"from": 12_000})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.sim, Some((12_000, None, None)));
+    app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
+    app.run("edit.play_timeline", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    assert_eq!(app.sim, Some((48_000, Some(96_000), None)));
+}
+
 #[test]
 fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -2811,6 +2825,191 @@ fn a_latch_locate_back_keeps_the_fader_and_send_rides_flat() {
         assert!((lane(&AutoParam::Volume, at) - -30.0).abs() < 0.5, "the fader ride at {at} reads {}", lane(&AutoParam::Volume, at));
         assert!((lane(&AutoParam::SendLevel(0), at) - -20.0).abs() < 0.5, "the send ride at {at} reads {}", lane(&AutoParam::SendLevel(0), at));
     }
+}
+
+/// A send taken out during a pass takes its lane along, and Stop writes nothing more for it: a point there would be
+/// a curve for whatever send comes into the slot next.
+#[test]
+fn stop_after_a_send_was_removed_in_the_pass_writes_no_lane_for_it() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let sec = i64::from(app.engine.session().sample_rate.hz());
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "touch"})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 0 });
+    app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 0, "db": -20.0}), &format!("send:{}:0", lead.0)).unwrap();
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    play_frames(&mut app, 1); // the glide back is running
+    app.run("mix.send_remove", json!({"track": "Lead", "slot": 0})).unwrap();
+    stop_pass(&mut app);
+    let lane = app.engine.session().track(lead).unwrap().lane(&AutoParam::SendLevel(0)).cloned();
+    assert!(lane.is_none_or(|l| l.points.is_empty()), "nothing of the pass is left for the emptied slot");
+}
+
+/// A send that comes into the slot of one taken out during the pass is not the one that was ridden: Stop writes
+/// nothing for it, neither from the Touch glide the removed send had running nor from the Latch touch it held, whether
+/// or not a write came between the removal and the new send.
+#[test]
+fn stop_after_a_send_was_replaced_in_the_pass_writes_no_lane_for_the_new_one() {
+    use soundcraft_model::AutoParam;
+    for (mode, tick_between) in [("touch", true), ("latch", true), ("touch", false), ("latch", false)] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+        let sec = i64::from(app.engine.session().sample_rate.hz());
+        let bus = app.engine.session().busses[0].name.clone();
+        app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": mode})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        app.pointer_down = true;
+        app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 0 });
+        app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 0, "db": -20.0}), &format!("send:{}:0", lead.0)).unwrap();
+        play_frames(&mut app, 4);
+        let_go(&mut app);
+        play_frames(&mut app, 1); // Touch: the glide back is running
+        app.run("mix.send_remove", json!({"track": "Lead", "slot": 0})).unwrap();
+        if tick_between {
+            play_frames(&mut app, 1);
+        }
+        app.run("mix.send", json!({"track": "Lead", "slot": 0, "bus": bus, "level_db": -6.0})).unwrap();
+        play_frames(&mut app, 2);
+        stop_pass(&mut app);
+        let lane = app.engine.session().track(lead).unwrap().lane(&AutoParam::SendLevel(0)).cloned();
+        assert!(
+            lane.is_none_or(|l| l.points.is_empty()),
+            "{mode}, a write between: {tick_between}: nothing of the removed send's pass is written for the new one"
+        );
+    }
+}
+
+/// A send dragged onto a used slot (the slot is never empty) is another send there: Stop writes nothing of the ride
+/// the replaced one had over the automation the moved send brought along.
+#[test]
+fn stop_after_a_send_was_moved_onto_a_ridden_one_writes_nothing_for_the_replaced_ride() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let sec = i64::from(app.engine.session().sample_rate.hz());
+    let bus = app.engine.session().busses[0].name.clone();
+    app.run("mix.send", json!({"track": "Lead", "slot": 1, "bus": bus, "level_db": -6.0})).unwrap();
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "latch"})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 1 });
+    app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 1, "db": -20.0}), &format!("send:{}:1", lead.0)).unwrap();
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    app.run("mix.send_transfer", json!({"track": "Lead", "slot": 0, "to_slot": 1})).unwrap();
+    play_frames(&mut app, 2);
+    stop_pass(&mut app);
+    let lane = app.engine.session().track(lead).unwrap().lane(&AutoParam::SendLevel(1)).cloned();
+    assert!(lane.is_none_or(|l| l.points.is_empty()), "the ride of the send it replaced is not written over what the moved send brought");
+}
+
+/// A send put into a slot during the pass, then ridden, plays the level it was set to before the ride and steps back to it
+/// at Stop, not the ridden level.
+#[test]
+fn a_send_added_during_the_pass_keeps_its_own_level_before_and_after_its_ride() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let sec = i64::from(app.engine.session().sample_rate.hz());
+    let bus = app.engine.session().busses[0].name.clone();
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "latch"})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    app.run("mix.send", json!({"track": "Lead", "slot": 1, "bus": bus, "level_db": -6.0})).unwrap();
+    play_frames(&mut app, 2);
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 1 });
+    app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 1, "db": -20.0}), &format!("send:{}:1", lead.0)).unwrap();
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    play_frames(&mut app, 2);
+    let stop = stop_pass(&mut app);
+    let value = |at| app.engine.session().track(lead).unwrap().lane(&AutoParam::SendLevel(1)).map(|l| l.value_at(at, 0.0));
+    let (before, after) = (value(2 * sec), value(stop + sec / 10));
+    assert!(before.is_some_and(|v| (v - -6.0).abs() < 0.5), "before the ride the level it was set to plays ({before:?})");
+    assert!(after.is_some_and(|v| (v - -6.0).abs() < 0.5), "after the stop point it plays that level again ({after:?})");
+}
+
+/// Another send taking the slot of a ridden one, by a drag onto it or by a removal and a new send, does not end the
+/// ride for good: Undo brings the ridden send back, and the pass goes on with it, so Stop steps its ride back.
+#[test]
+fn stop_after_undoing_another_send_taking_the_slot_of_a_ridden_one_steps_its_ride_back() {
+    use soundcraft_model::AutoParam;
+    for drag in [true, false] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+        let sec = i64::from(app.engine.session().sample_rate.hz());
+        let bus = app.engine.session().busses[0].name.clone();
+        app.run("mix.send", json!({"track": "Lead", "slot": 1, "bus": bus, "level_db": -6.0})).unwrap();
+        let start = app.engine.session().track(lead).unwrap().mixer.sends[0].as_ref().unwrap().level_db;
+        app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "latch"})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        app.pointer_down = true;
+        app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 0 });
+        app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 0, "db": -33.0}), &format!("send:{}:0", lead.0)).unwrap();
+        play_frames(&mut app, 4);
+        let_go(&mut app);
+        let steps = if drag {
+            app.run("mix.send_transfer", json!({"track": "Lead", "slot": 1, "to_slot": 0})).unwrap();
+            1
+        } else {
+            app.run("mix.send_remove", json!({"track": "Lead", "slot": 0})).unwrap();
+            app.run("mix.send", json!({"track": "Lead", "slot": 0, "bus": bus})).unwrap();
+            2
+        };
+        play_frames(&mut app, 2);
+        for _ in 0..steps {
+            assert!(app.engine.undo());
+        }
+        assert_eq!(app.engine.session().track(lead).unwrap().mixer.sends[0].as_ref().map(|s| s.level_db), Some(-33.0), "the send is back");
+        play_frames(&mut app, 2);
+        let stop = stop_pass(&mut app);
+        let after = app.engine.session().track(lead).unwrap().lane(&AutoParam::SendLevel(0)).map(|l| l.value_at(stop + sec / 10, 0.0));
+        assert!(
+            after.is_some_and(|v| (v - start).abs() < 0.5),
+            "drag: {drag}: the level it had plays again after the stop point ({after:?}, was {start})"
+        );
+    }
+}
+
+/// Undo of a removal brings the send back, and the pass goes on with it: Stop steps its ride back to the curve it had.
+#[test]
+fn stop_after_undoing_the_removal_of_a_ridden_send_steps_its_ride_back() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let sec = i64::from(app.engine.session().sample_rate.hz());
+    let start = app.engine.session().track(lead).unwrap().mixer.sends[0].as_ref().unwrap().level_db;
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "latch"})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 0 });
+    app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 0, "db": -33.0}), &format!("send:{}:0", lead.0)).unwrap();
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    app.run("mix.send_remove", json!({"track": "Lead", "slot": 0})).unwrap();
+    play_frames(&mut app, 1);
+    assert!(app.engine.undo());
+    assert!(app.engine.session().track(lead).unwrap().mixer.sends[0].is_some(), "the send is back");
+    play_frames(&mut app, 1);
+    let stop = stop_pass(&mut app);
+    let after = app.engine.session().track(lead).unwrap().lane(&AutoParam::SendLevel(0)).map(|l| l.value_at(stop + sec / 10, 0.0));
+    assert!(after.is_some_and(|v| (v - start).abs() < 0.5), "just after the stop point the level it had plays again ({after:?}, was {start})");
 }
 
 /// Play Edit while playing starts over like a locate: a Touch glide still running is cut where the
