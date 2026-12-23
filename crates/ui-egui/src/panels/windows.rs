@@ -516,6 +516,12 @@ fn chosen_device<'a>(devices: &'a [DeviceInfo], id: Option<&str>) -> Option<&'a 
     id.and_then(|n| devices.iter().find(|d| d.id == n)).or_else(|| devices.iter().find(|d| d.is_default))
 }
 
+/// The output whose rates and buffer sizes the pickers offer. A JACK server runs everything at one
+/// rate and size, so any of its interfaces tells them for Default, which is none of the listed.
+fn offering<'a>(sys: &'a AudioSystem, output: Option<&str>) -> Option<&'a DeviceInfo> {
+    chosen_device(&sys.outputs, output).or_else(|| sys.outputs.first().filter(|_| sys.id == "jack"))
+}
+
 /// Device picker with a Default entry and what tells the devices apart, labelled for accessibility.
 /// `route` is what Default opens when it is not one of `devices` (see [`default_route`]).
 fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<String>, devices: &[DeviceInfo], route: Option<String>) {
@@ -720,7 +726,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Input device"));
             device_combo(ui, "pe-in", "Input device", &mut draft.input, sys_in.map_or(&[][..], |s| &s.inputs), default_route(sys_in, false));
             ui.end_row();
-            let out = sys.and_then(|s| chosen_device(&s.outputs, draft.output.as_deref()));
+            let out = sys.and_then(|s| offering(s, draft.output.as_deref()));
             ui.label(crate::localization::text("Sample rate"));
             number_combo(ui, "pe-rate", "Sample rate", &mut draft.sample_rate, out.map_or(&[][..], |d| &d.sample_rates), "Hz");
             ui.end_row();
@@ -730,6 +736,11 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             let buffers = out.map(DeviceInfo::buffer_sizes).unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
             number_combo(ui, "pe-buffer", "Buffer size", &mut draft.buffer_size, &buffers, "samples");
             ui.end_row();
+            if sys.is_some_and(|s| s.id == "jack") {
+                ui.label("");
+                ui.label(crate::localization::text("JACK sets the sample rate and buffer size for every program. Change them in the JACK server."));
+                ui.end_row();
+            }
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -1273,6 +1284,16 @@ mod playback_engine_tests {
         assert_eq!(default_route(Some(&pipewire), false), None);
         assert_eq!(default_route(Some(&system("jack", (false, false), (false, false), Vec::new())), true), None);
         assert_eq!(default_route(None, true), None);
+    }
+
+    #[test]
+    fn jacks_default_offers_the_servers_rate_and_buffer_too() {
+        let scarlett = DeviceInfo { buffer_min: Some(128), buffer_max: Some(128), ..device("jack-ports:Scarlett", "Scarlett", false) };
+        let jack = system("jack", (true, true), (true, true), vec![scarlett.clone()]);
+        assert_eq!(offering(&jack, None), Some(&scarlett));
+        // Elsewhere devices differ: one that is not the default says nothing about it.
+        let alsa = system("alsa", (true, true), (true, true), vec![device("alsa:hw:CARD=USB,DEV=0", "Scarlett", false)]);
+        assert_eq!(offering(&alsa, None), None);
     }
 
     #[test]

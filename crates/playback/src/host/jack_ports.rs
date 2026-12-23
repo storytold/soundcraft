@@ -64,10 +64,24 @@ fn grouped(ports: &[String]) -> Vec<(&str, usize)> {
 pub(super) fn groups(direction: Direction) -> Vec<Listed> {
     let Ok(client) = client() else { return Vec::new() };
     let ports = hardware_ports(&client, direction);
+    let (rate, buffer) = (client.sample_rate(), client.buffer_size());
     grouped(&ports)
         .into_iter()
-        .map(|(group, n)| Listed { id: format!("{JACK_PORTS}{group}"), name: tidy_group(group), detail: format!("{n} ch"), ranges: Vec::new() })
+        .map(|(group, n)| Listed {
+            id: format!("{JACK_PORTS}{group}"),
+            name: tidy_group(group),
+            detail: format!("{n} ch"),
+            ranges: vec![server_config(n, rate, buffer)],
+        })
         .collect()
+}
+
+/// What an interface of `ports` ports can be opened with: the server's rate and buffer size, which
+/// all its clients share, and nothing else.
+pub(crate) fn server_config(ports: usize, rate: u32, buffer: u32) -> cpal::SupportedStreamConfigRange {
+    let channels = u16::try_from(ports).unwrap_or(u16::MAX);
+    let size = cpal::SupportedBufferSize::Range { min: buffer, max: buffer };
+    cpal::SupportedStreamConfigRange::new(channels, rate, rate, size, cpal::SampleFormat::F32)
 }
 
 /// PipeWire names a group after the device and its profile, often saying the device twice.
@@ -327,6 +341,10 @@ mod tests {
         let hardware = names(&CAPTURE);
         let mine = names(&["cpal_client_1_in:in_0", "cpal_client_1_in:in_1"]);
         assert_eq!(
+        // What cpal connects a stream to when nobody wires it: the server's own ports.
+        assert!(system_route(Direction::Output, &names(&["system:capture_1", "system:playback_1"])));
+        assert!(!system_route(Direction::Output, &names(&["system:capture_1", "usb:playback_1"])));
+        assert!(system_route(Direction::Input, &names(&["system:capture_1"])) && !system_route(Direction::Input, &[]));
             plan(Direction::Input, &mine, &hardware, "Scarlett 2i2 USB").unwrap(),
             wires(&[("Scarlett 2i2 USB:capture_FL", "cpal_client_1_in:in_0"), ("Scarlett 2i2 USB:capture_FR", "cpal_client_1_in:in_1")])
         );
@@ -341,10 +359,6 @@ mod tests {
         // An output that lost a port would drop a channel of the mix.
         let stereo = names(&["cpal_client_1_out:out_0", "cpal_client_1_out:out_1"]);
         assert!(plan(Direction::Output, &stereo, &names(&["usb:playback_1"]), "usb").is_err());
-        // What cpal connects a stream to when nobody wires it: the server's own ports.
-        assert!(system_route(Direction::Output, &names(&["system:capture_1", "system:playback_1"])));
-        assert!(!system_route(Direction::Output, &names(&["system:capture_1", "usb:playback_1"])));
-        assert!(system_route(Direction::Input, &names(&["system:capture_1"])) && !system_route(Direction::Input, &[]));
         // More hardware ports than the stream has, and the audio flows the other way.
         let playback = names(&["system:playback_1", "system:playback_2", "system:playback_3", "system:playback_1"]);
         let out = names(&["cpal_client_1_out:out_0", "cpal_client_1_out:out_1"]);

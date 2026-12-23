@@ -66,8 +66,7 @@ pub(crate) struct Listed {
     /// What tells it apart from its neighbours (`"2 ch · USB"`, `"direct · hw:CARD=0,DEV=0"`);
     /// may be empty.
     pub(crate) detail: String,
-    /// Every configuration the device offers; none for a JACK port group, whose rate and buffer
-    /// are the server's.
+    /// Every configuration the device offers; for a JACK port group the one the server runs at.
     pub(crate) ranges: Vec<cpal::SupportedStreamConfigRange>,
 }
 

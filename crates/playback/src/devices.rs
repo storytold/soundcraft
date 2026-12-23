@@ -163,8 +163,7 @@ fn device_id(d: &cpal::Device) -> Option<String> {
 }
 
 /// What the settings window needs to know about a listed device. Only formats the streams can
-/// convert count towards its channels, rates and buffer range. A JACK port group has no
-/// configurations (its rate and buffer are the server's) and is listed all the same.
+/// convert count towards its channels, rates and buffer range.
 fn describe(listed: crate::host::Listed, default_id: Option<&str>) -> DeviceInfo {
     let ranges: Vec<&cpal::SupportedStreamConfigRange> = listed.ranges.iter().filter(|c| format_rank(c.sample_format()).is_some()).collect();
     let max_channels = ranges.iter().map(|c| c.channels()).max().unwrap_or(0);
@@ -593,13 +592,18 @@ mod tests {
     }
 
     #[test]
-    fn a_jack_port_group_is_listed_without_configurations() {
-        // No cpal device stands behind it: the rate and the buffer are the server's.
+    fn a_jack_port_group_offers_what_the_server_runs_at() {
+        // No cpal device stands behind it: the rate and the buffer are the server's. The dialog
+        // offered no rate at all, and every buffer size, none of which could be had.
         let id = format!("{}Scarlett 2i2", crate::host::JACK_PORTS);
-        let d = info(&id, "Scarlett 2i2", &[]);
-        assert_eq!((d.id.as_str(), d.max_channels, d.sample_rates.len(), d.buffer_min, d.buffer_max), (id.as_str(), 0, 0, None, None));
-        // Every standard buffer size stays on offer, and the group can be chosen.
-        assert_eq!(d.buffer_sizes().len(), STANDARD_BUFFERS.len());
+        let at = |buffer| {
+            let size = cpal::SupportedBufferSize::Range { min: buffer, max: buffer };
+            info(&id, "Scarlett 2i2", &[cpal::SupportedStreamConfigRange::new(2, 48_000, 48_000, size, cpal::SampleFormat::F32)])
+        };
+        let d = at(128);
+        assert_eq!((d.id.as_str(), d.max_channels, d.sample_rates.as_slice()), (id.as_str(), 2, &[48_000][..]));
+        assert_eq!(d.buffer_sizes(), [128]);
+        assert!(at(96).buffer_sizes().is_empty(), "not a size the list has: only the device default is left");
         let systems = [system("jack", "JACK", true, vec![d], Vec::new())];
         let chosen = AudioConfig { system: Some("jack".into()), output: Some(id.clone()), ..Default::default() };
         assert_eq!(chosen.with_ids(&systems), chosen);
