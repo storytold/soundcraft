@@ -1684,7 +1684,7 @@ mod tests {
         let [voice, keys] = [0, 1].map(|i| engine.session().tracks[i].id);
         engine.execute("mix.insert", &serde_json::json!({"track": voice.0, "slot": 2, "plugin": "gain"})).unwrap();
         engine.execute("mix.instrument", &serde_json::json!({"track": keys.0, "plugin": "sampler"})).unwrap();
-        let missing = "clap:no.such.plugin";
+        let missing = "au:no.such.plugin";
         let set_state = |engine: &mut soundcraft_engine::Engine, state: &str| {
             let s = engine.session_mut();
             let insert = s.track_mut(voice).unwrap().mixer.inserts[2].as_mut().unwrap();

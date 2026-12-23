@@ -874,7 +874,7 @@ mod tests {
         for slot in [0, 1, 2] {
             engine.execute("mix.insert", &json!({"track": track.0, "slot": slot, "plugin": "gain", "params": {"gain": -14.0}})).unwrap();
         }
-        let missing = "clap:no.such.plugin";
+        let missing = "au:no.such.plugin";
         for (slot, state) in [(1, "c3RhdGU="), (2, "not base64!")] {
             let ins = engine.session_mut().tracks[0].mixer.inserts[slot].as_mut().unwrap();
             (ins.plugin, ins.state) = (missing.into(), Some(state.into()));
@@ -902,7 +902,7 @@ mod tests {
         engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
         let track = engine.session().tracks[0].id;
         engine.execute("mix.instrument", &json!({"track": track.0, "plugin": "sampler"})).unwrap();
-        let missing = "clap:no.such.plugin";
+        let missing = "au:no.such.plugin";
         let ins = engine.session_mut().tracks[0].instrument.as_mut().unwrap();
         (ins.plugin, ins.state) = (missing.into(), Some("c3RhdGU=".into()));
         let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
