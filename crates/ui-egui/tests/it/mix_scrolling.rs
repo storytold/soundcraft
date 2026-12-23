@@ -127,7 +127,8 @@ fn tab_reveals_a_clipped_mix_control_without_changing_horizontal_scroll() {
 
 #[test]
 fn a_tall_mix_still_scrolls_horizontally_when_the_strips_overflow() {
-    let size = vec2(1000.0, 1000.0);
+    // Tall enough for a strip with every view on (All), so only the width overflows.
+    let size = vec2(1000.0, 1400.0);
     let mut h = mix(size, 14);
     let first = h.get_by_label("Insert A for Channel 1").rect().center();
     let last = "Insert A for Channel 14";

@@ -1,6 +1,7 @@
 //! Event menu: time/tempo operations, MIDI operations, markers.
 use super::{
-    CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
+    CommandSpec, always, bad, clip_ids_param, comments_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param,
+    str_param, track_param,
 };
 
 use crate::{Engine, Result, cmd};
@@ -8,6 +9,7 @@ use serde_json::{Value, json};
 use soundcraft_midi::ops::{DurationOp, QuantizeOptions, VelocityOp};
 use soundcraft_model::{ClipContent, MarkerKind};
 use soundcraft_time::TICKS_PER_QUARTER;
+use std::sync::Arc;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -18,12 +20,25 @@ pub fn specs() -> Vec<CommandSpec> {
             let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
             Ok(json!({"removed": s.tempo.remove_tempo(tick)}))
         }),
+        cmd!(
+            noundo "event.tap_tempo",
+            "Tap Tempo",
+            [],
+            None,
+            "{time_ms: tap time in ms on any steady clock, at?: position (default playhead)}",
+            always,
+            tap_tempo
+        ),
         cmd!("event.meter", "Change Meter...", ["Event", "Time Operations"], None, "{numerator, denominator, at?: position}", always, meter),
-        cmd!("event.tempo_scale", "Scale...", ["Event", "Tempo Operations"], None, "{factor}", always, |e, p| {
-            let f = f64_or(p, "factor", 1.0);
-            e.session_mut().tempo.scale_tempos(f).map_err(|err| bad("event.tempo_scale", err.to_string()))?;
-            Ok(json!({}))
-        }),
+        cmd!(
+            "event.tempo_scale",
+            "Scale...",
+            ["Event", "Tempo Operations"],
+            None,
+            "{factor, start?, end?} — multiplies the tempos inside the selection by `factor`; all of the session's when nothing is selected",
+            always,
+            super::event_more::tempo_scale
+        ),
         cmd!("event.tempo_constant", "Constant...", ["Event", "Tempo Operations"], None, "{bpm, start?, end?}", always, tempo_constant),
         cmd!("event.insert_time", "Insert Time...", ["Event", "Time Operations"], None, "{start?, length | end}", has_tracks, insert_time),
         cmd!("event.cut_time", "Cut Time...", ["Event", "Time Operations"], None, "{start?, end?}", has_tracks, cut_time),
@@ -32,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Quantize...",
             ["Event", "MIDI Operations"],
             Some("Alt+0"),
-            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?}",
+            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?} — 960 ticks per quarter note",
             has_selection,
             quantize
         ),
@@ -54,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Duration...",
             ["Event", "MIDI Operations"],
             Some("Alt+P"),
-            "{set?|add?|scale?|legato?: gap, clips?}",
+            "{set?: ticks|add?: ticks|scale?: factor|legato?: gap in ticks, clips?} — 960 ticks per quarter note",
             has_selection,
             duration
         ),
@@ -85,13 +100,21 @@ pub fn specs() -> Vec<CommandSpec> {
             e.transport_requests.push(crate::TransportRequest::AllNotesOff);
             Ok(json!({}))
         }),
-        cmd!("event.midi_note", "Add MIDI Note", [], None, "{clip, pitch, start_ticks, length_ticks, velocity?: 100}", has_selection, add_note),
+        cmd!(
+            "event.midi_note",
+            "Add MIDI Note",
+            [],
+            None,
+            "{clip, pitch, start_ticks, length_ticks, velocity?: 100} — 960 ticks per quarter note",
+            has_selection,
+            add_note
+        ),
         cmd!(
             "markers.add",
             "New Memory Location",
             [],
             Some("Enter"),
-            "{name?, at?, start?, end?, kind?: marker|selection|none, ruler?: 1..5, number?: unused n >= 1, comments?, color?: [r,g,b], track?: id | name — puts the marker in that track's marker lane instead of a ruler}",
+            "{name?, at?, start?, end?, kind?: marker|selection|none, ruler?: 1..5, number?: unused n >= 1, comments?: at most 4096 characters, color?: [r,g,b], track?: id | name — puts the marker in that track's marker lane instead of a ruler}",
             always,
             add_marker
         ),
@@ -101,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Memory Location",
             [],
             None,
-            "{number | id, name?, renumber?: unused n >= 1, kind?: marker|selection|none, comments?, at?, start?, end?, ruler?: 1..5, color?: [r,g,b] | null, track?: id | name | null — moves it to that track's marker lane, or back to its ruler with null}",
+            "{number | id, name?, renumber?: unused n >= 1, kind?: marker|selection|none, comments?: at most 4096 characters, at?, start?, end?, ruler?: 1..5, color?: [r,g,b] | null, track?: id | name | null — moves it to that track's marker lane, or back to its ruler with null}",
             always,
             edit_marker
         ),
@@ -118,6 +141,66 @@ fn tempo(e: &mut Engine, p: &Value) -> Result<Value> {
     let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
     s.tempo.set_tempo(tick, bpm).map_err(|err| bad("event.tempo", err.to_string()))?;
     Ok(json!({"tick": tick, "bpm": bpm}))
+}
+
+/// A tap this long after the previous one (or earlier than it) starts a new series.
+pub const TAP_RESET_MS: f64 = 2_000.0;
+/// The tempo comes from the intervals between at most this many recent taps.
+pub const TAP_WINDOW: usize = 8;
+
+/// Records a tap; from the second tap of a series on, sets the tempo change in effect at `at`
+/// (default the playhead) to the average of the recent intervals, clamped to the tempo range.
+/// A series is one undo step; a tap that lands on another tempo change than the series has been setting starts a new series.
+fn tap_tempo(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "event.tap_tempo";
+    let now = f64_or(p, "time_ms", f64::NAN);
+    if !now.is_finite() {
+        return Err(bad(id, "time_ms (a finite number) is required"));
+    }
+    let at = position_param(e, id, p, "at")?.unwrap_or(e.transport.position);
+    let s = e.session();
+    let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
+    let event = s.tempo.tempos().iter().rev().find(|x| x.tick <= tick).map_or(0, |x| x.tick);
+    // A tap that lands on another tempo change than the series has been setting (playback crossed it) starts a
+    // new series there: it changes that section only after a second tap inside it, in its own undo step.
+    let fresh = e.tap_times.last().is_none_or(|&last| now <= last || now - last > TAP_RESET_MS) || e.tap_event.is_some_and(|prev| prev != event);
+    if fresh {
+        e.tap_times.clear();
+        e.tap_step = None;
+    }
+    e.tap_event = Some(event);
+    e.tap_times.push(now);
+    if e.tap_times.len() > TAP_WINDOW {
+        let excess = e.tap_times.len() - TAP_WINDOW;
+        e.tap_times.drain(..excess);
+    }
+    let taps = e.tap_times.len();
+    // One tap alone only starts the count.
+    let [first, .., last] = e.tap_times[..] else {
+        return Ok(json!({"taps": taps}));
+    };
+    let interval = (last - first) / (taps - 1) as f64;
+    let bpm = (60_000.0 / interval).clamp(5.0, 1000.0);
+    if e.session().tempo.tempo_at_tick(event) == bpm {
+        return Ok(json!({"taps": taps, "tick": event, "bpm": bpm}));
+    }
+    let before = Arc::clone(&e.doc);
+    e.session_mut().tempo.set_tempo(event, bpm).map_err(|err| bad(id, err.to_string()))?;
+    // The first change of a series is an undo step; later taps join it while that step is still the
+    // last one, no undone edit waits in redo and the document is as the last tap left it. Navigation in
+    // between (follow-scroll during playback) doesn't split the series; any other change does.
+    let joined = e.tap_step.take().filter(|(step, left)| {
+        e.redo.is_empty() && e.undo.last().is_some_and(|last| Arc::ptr_eq(&last.doc, step)) && crate::same_document(left, &before)
+    });
+    let step = joined.map_or_else(
+        || {
+            e.push_undo("Tap Tempo", Arc::clone(&before));
+            Arc::clone(&before)
+        },
+        |(step, _)| step,
+    );
+    e.tap_step = Some((step, Arc::clone(&e.doc)));
+    Ok(json!({"taps": taps, "tick": event, "bpm": bpm}))
 }
 
 fn tempo_constant(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -326,6 +409,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let kind = kind_param(p, "markers.add")?.unwrap_or(MarkerKind::Marker);
     let number = number_param(e, p, "number", "markers.add", None)?;
     let color = color_param(p, "markers.add")?;
+    let comments = comments_param("markers.add", p)?;
     let (a, b) = match (at, st, en) {
         (Some(a), _, _) => (a, a),
         (None, Some(a), Some(b)) => (a, b),
@@ -348,7 +432,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
         m.ruler = i64_or(p, "ruler", 1).clamp(1, 5) as u8;
         m.track = track;
         m.number = number;
-        if let Some(c) = str_param(p, "comments") {
+        if let Some(c) = comments {
             m.comments = c.to_string();
         }
         if let Some(c) = color {
@@ -411,7 +495,7 @@ fn edit_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(n) = str_param(p, "rename").or_else(|| str_param(p, "name")) {
         m.name = n.to_string();
     }
-    if let Some(c) = str_param(p, "comments") {
+    if let Some(c) = comments_param(cmd, p)? {
         m.comments = c.to_string();
     }
     if let Some(n) = number {
@@ -724,6 +808,62 @@ mod tests {
         assert_eq!(tempo.tempo_at_tick(mid), 90.0, "the interior change is replaced");
         assert_eq!(tempo.tempo_at_tick(t1), after, "the old tempo resumes at the end");
         assert_eq!(after, 140.0);
+    }
+
+    /// The Tempo Operations window says that it works on the edit selection, and Scale changed every tempo of the session.
+    #[test]
+    fn tempo_scale_is_bounded_by_its_range() {
+        for given in [false, true] {
+            let mut e = crate::Engine::default();
+            for (bpm, at) in [(100.0, 0), (140.0, 48_000), (90.0, 480_000)] {
+                e.execute("event.tempo", &json!({"bpm": bpm, "at": at})).unwrap();
+            }
+            let old = e.session().tempo.clone();
+            let tick = |at: i64| old.samples_to_ticks(at, e.session().sample_rate);
+            let (start, change, end, last) = (tick(24_000), tick(48_000), tick(96_000), tick(480_000));
+            let mut range = json!({"factor": 0.5});
+            if given {
+                range["start"] = json!(24_000);
+                range["end"] = json!(96_000);
+            } else {
+                e.session_mut().edit.selection = soundcraft_time::Range::new(24_000, 96_000);
+            }
+            e.execute("event.tempo_scale", &range).unwrap();
+            let at = |tick: i64| e.session().tempo.tempo_at_tick(tick);
+            assert_eq!([at(0), at(start - 1)], [100.0, 100.0], "before the range");
+            assert_eq!([at(start), at(change - 1), at(change), at(end - 1)], [50.0, 50.0, 70.0, 70.0], "inside");
+            assert_eq!([at(end), at(last - 1), at(last)], [140.0, 140.0, 90.0], "behind it");
+        }
+    }
+
+    #[test]
+    fn tempo_scale_changes_every_tempo_when_nothing_is_selected() {
+        let mut e = crate::Engine::default();
+        e.execute("event.tempo", &json!({"bpm": 100.0, "at": 0})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 140.0, "at": 48_000})).unwrap();
+        e.session_mut().edit.selection = soundcraft_time::Range::point(96_000);
+        e.execute("event.tempo_scale", &json!({"factor": 0.5})).unwrap();
+        assert_eq!(e.session().tempo.tempos().iter().map(|t| t.bpm).collect::<Vec<_>>(), [50.0, 70.0]);
+    }
+
+    /// A start without an end is a point, and a null end is no position. Neither is "nothing is selected", which changes
+    /// every tempo. Before the start of the session there is no tempo to change.
+    #[test]
+    fn tempo_scale_refuses_a_range_without_a_tempo() {
+        let mut e = crate::Engine::default();
+        e.execute("event.tempo", &json!({"bpm": 140.0, "at": 48_000})).unwrap();
+        let before = e.session().tempo.clone();
+        for mut range in [
+            json!({"start": 24_000}),
+            json!({"start": 24_000, "end": 24_000}),
+            json!({"end": null}),
+            json!({"length": null}),
+            json!({"start": -48_000, "end": 0}),
+        ] {
+            range["factor"] = json!(0.5);
+            e.execute("event.tempo_scale", &range).unwrap_err();
+            assert_eq!(e.session().tempo, before, "{range}");
+        }
     }
 
     /// `markers.add`/`markers.edit` take a `track`: the marker belongs to that track, `null` moves it
