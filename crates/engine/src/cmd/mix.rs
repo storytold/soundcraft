@@ -167,10 +167,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("mix.send_remove", "Remove Send", [], None, "{track?, slot}", has_selection, |e, p| {
             let (t, slot) = track_slot(e, p, "mix.send_remove", SEND_SLOTS)?;
-            if let Some(tr) = e.session_mut().track_mut(t)
-                && let Some(s) = tr.mixer.sends.get_mut(slot)
-            {
-                *s = None
+            if e.session_mut().track_mut(t).is_some_and(|tr| empty_send_slot(tr, slot)) {
+                e.replace_send(t, slot);
             }
             Ok(json!({}))
         }),
@@ -199,7 +197,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Automation Breakpoint",
             [],
             None,
-            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param: volume|pan|pan2 (a stereo track's right panner)|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             set_point
         ),
@@ -1372,7 +1370,11 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
             let ins = new_insert(e, p, info, rate, Some((t, slot)))?;
             let tr = e.session_mut().track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
             if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
+                let other = sl.as_ref().is_some_and(|old| old.plugin != ins.plugin);
                 *sl = Some(ins);
+                if other {
+                    drop_insert_lanes(tr, slot);
+                }
             }
             let widened = widen_mono_aux(tr, wide);
             // A new insert is a new instance, even of the plugin the slot held.
@@ -1428,12 +1430,42 @@ fn with_recent(e: &mut Engine, plugin: &str, mut reply: Value) -> Value {
 
 fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = track_slot(e, p, "mix.insert_remove", INSERT_SLOTS)?;
-    if let Some(tr) = e.session_mut().track_mut(t)
-        && let Some(s) = tr.mixer.inserts.get_mut(slot)
-    {
-        *s = None;
+    if let Some(tr) = e.session_mut().track_mut(t) {
+        empty_insert_slot(tr, slot);
     }
     Ok(json!({}))
+}
+
+/// Takes the plugin out of an insert slot, and its automation with it. A slot that is empty already has nothing taken
+/// out: a curve a script wrote for it stays.
+pub(super) fn empty_insert_slot(tr: &mut soundcraft_model::Track, slot: usize) {
+    if tr.mixer.inserts.get_mut(slot).is_some_and(|s| s.take().is_some()) {
+        drop_insert_lanes(tr, slot);
+    }
+}
+
+/// Takes the send out of a send slot, and its automation with it. A slot that is empty already has nothing taken out:
+/// a curve a script wrote for it stays. Returns whether a send was taken out: the caller then marks the slot with
+/// [`Engine::replace_send`], so a send that comes into it is not taken for this one.
+pub(super) fn empty_send_slot(tr: &mut soundcraft_model::Track, slot: usize) -> bool {
+    let emptied = tr.mixer.sends.get_mut(slot).is_some_and(|s| s.take().is_some());
+    if emptied {
+        drop_lanes(tr, |a| send_transfer::send_of(a).map(usize::from) == Some(slot));
+    }
+    emptied
+}
+
+/// Takes a slot's automation away with what it drove, or whatever comes into the slot next would follow a curve that
+/// was drawn for something else. A lane on show gives way to the volume's, as in a transfer.
+pub(super) fn drop_lanes(tr: &mut soundcraft_model::Track, of_slot: impl Fn(&AutoParam) -> bool) {
+    tr.automation.retain(|l| !of_slot(&l.param));
+    if soundcraft_model::parse_auto_param(&tr.view).is_some_and(|a| of_slot(&a)) {
+        tr.view = "volume".into();
+    }
+}
+
+fn drop_insert_lanes(tr: &mut soundcraft_model::Track, slot: usize) {
+    drop_lanes(tr, |a| matches!(a, AutoParam::Plugin { slot: s, .. } if usize::from(*s) == slot));
 }
 
 const BYPASS: &str = "mix.insert_bypass";
@@ -1711,8 +1743,35 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     if from == to {
         return Ok(json!({}));
     }
+    let slot8 = |k: usize| u8::try_from(k).map_err(|_| bad("mix.insert_move", "slot"));
+    let (from8, to8) = (slot8(from)?, slot8(to)?);
     if let Some(tr) = e.session_mut().track_mut(t) {
+        let used = |k: usize| tr.mixer.inserts.get(k).is_some_and(Option::is_some);
+        let (from_used, to_used) = (used(from), used(to));
         tr.mixer.inserts.swap(from, to);
+        // Automation is keyed by slot: each plugin's goes with it, the lane on show too. A slot with no plugin has
+        // nothing to hand over: moving a plugin into it replaces the curves there, as a drag does, and when both are
+        // empty the curves stay where they are.
+        if from_used != to_used {
+            drop_insert_lanes(tr, if from_used { to } else { from });
+        }
+        if from_used || to_used {
+            let moved = |k: u8| match k {
+                k if k == from8 => to8,
+                k if k == to8 => from8,
+                k => k,
+            };
+            for l in &mut tr.automation {
+                if let AutoParam::Plugin { slot, .. } = &mut l.param {
+                    *slot = moved(*slot);
+                }
+            }
+            if let Some(AutoParam::Plugin { slot, param }) = AutoParam::parse(&tr.view)
+                && moved(slot) != slot
+            {
+                tr.view = format!("plugin:{}:{param}", char::from(b'a' + moved(slot)));
+            }
+        }
     }
     // Two instances of one plugin swapped must swap their live settings too.
     e.replace_plugin_state(t, from);
@@ -2107,6 +2166,10 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
         let tr = e.session().track(*t).ok_or_else(|| bad(cmd, "no track"))?;
         let params = if all {
             let mut v = vec![AutoParam::Volume, AutoParam::Pan(0), AutoParam::Mute];
+            // A stereo track's right panner. A master fader and a VCA aren't panned, so they get no new lane.
+            if tr.mixer.pan.len() > 1 && soundcraft_mix::has_pan_and_sends(tr.kind) {
+                v.push(AutoParam::Pan(1));
+            }
             v.extend(tr.automation.iter().map(|l| l.param.clone()));
             v.sort();
             v.dedup();
