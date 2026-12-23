@@ -966,9 +966,8 @@ mod tests {
     /// #2920: as when that session is opened, also when this one runs at another rate, and again when this one is opened.
     #[test]
     fn import_session_data_names_a_file_that_was_cut_off() {
-        let dir = std::env::temp_dir().join(format!("sc-import-cut-off-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         let path = dir.join("donor.scraft").to_string_lossy().into_owned();
         let mut donor = crate::demo::demo_engine();
         // A linked file at a rate of its own, whose length is rounded one way at 48 kHz and another at 96.
@@ -997,7 +996,31 @@ mod tests {
             let [named] = named.as_array().unwrap().as_slice() else { panic!("one file was cut off: {named}") };
             assert!(named.as_str().unwrap().contains("Kick.wav: its audio is shorter than the session expects"), "{named}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A linked recording with a digest opens only at exactly its saved length, so the session it is imported into saves
+    /// the length it plays, not a longer one that the session it came from expected.
+    #[test]
+    fn a_verified_recording_imported_at_another_rate_still_opens() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let take = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4_800]] };
+        std::fs::write(dir.join("take.wav"), craft_audio::encode(&take, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let mut donor = Engine::default();
+        donor.execute("file.import_audio", &json!({"path": dir.join("take.wav"), "link": true})).unwrap();
+        donor.session_mut().sources[0].frames *= 2;
+        let path = dir.join("Donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut donor, &path).unwrap();
+
+        let mut e = Engine::default();
+        e.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        let reply = e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        assert_eq!(reply["missing"].as_array().unwrap().len(), 1, "{reply}");
+        let saved = dir.join("Mix/Song.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut e, &saved).unwrap();
+        let mut again = Engine::default();
+        assert_eq!(crate::io::open_session(&mut again, saved).unwrap(), Vec::<String>::new());
+        assert!(again.session().pool.get(again.session().sources[0].id).is_some());
     }
 
     #[test]

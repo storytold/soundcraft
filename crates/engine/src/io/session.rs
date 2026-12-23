@@ -113,10 +113,21 @@ pub(crate) fn cut_short(src: &Source, audio: &SourceAudio) -> Option<String> {
 }
 
 /// The length to save for `src` when it goes on at the rate of `audio`: that of `audio`. Of a file that was cut off,
-/// the length it should have, so that opening names it again until it is whole.
+/// the length it should have, so that opening names it again until it is whole. Not of a recording that opens only at
+/// its saved length ([`length_checked`]): with another one it would be offline.
 pub(crate) fn frames_to_save(src: &Source, audio: &SourceAudio) -> u64 {
+    let frames = soundcraft_mix::source_frames(audio) as u64;
+    if length_checked(src) {
+        return frames;
+    }
     let (expected, rounding) = expected_frames(src, audio);
-    (soundcraft_mix::source_frames(audio) as u64).max(expected.saturating_sub(rounding))
+    frames.max(expected.saturating_sub(rounding))
+}
+
+/// Whether opening `src` at its own rate takes only a file that holds exactly as many frames as `src` says
+/// (on the desktop: [`SourceReader::read`] verifies it).
+fn length_checked(src: &Source) -> bool {
+    src.media_identity.is_some() || (src.reference.external && src.reference.digest.is_some())
 }
 
 /// The length the session expects of `src` at the rate of `audio`, and how many frames rounding may take from it.
@@ -175,7 +186,7 @@ impl SourceReader {
     fn find(&mut self, src: &Source, links: &Path, whole: bool) -> Found {
         let saved = stored_path(&src.path, links).map_err(|why| format!("{}: {why}", src.path));
         #[cfg(any(unix, windows))]
-        if src.media_identity.is_some() || (src.reference.external && src.reference.digest.is_some()) {
+        if length_checked(src) {
             let key = (src.path.clone(), src.reference.digest);
             let same = |x: &Source| {
                 x.media_identity == src.media_identity && (x.frames, x.channels, x.sample_rate) == (src.frames, src.channels, src.sample_rate)

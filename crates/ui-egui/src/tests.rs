@@ -65,8 +65,8 @@ fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
 /// (#2920).
 #[test]
 fn opening_a_session_that_lacks_audio_says_so() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-ui-lacks-audio-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let path = dir.join("Song.scraft");
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("session.save_as", json!({"path": path})).unwrap();
@@ -78,21 +78,24 @@ fn opening_a_session_that_lacks_audio_says_so() {
     std::fs::File::options().write(true).open(&files[1]).unwrap().set_len(1_000).unwrap();
     for (command, params) in [("session.open", json!({"path": path})), ("session.revert", json!({}))] {
         app.ui.status.clear();
+        let before = app.ui.announcements;
         app.run(command, params).unwrap();
         assert_eq!(app.ui.status, "Opened Song (2 missing media)", "{command}");
-        assert_eq!(app.ui.announcement, app.ui.status, "{command}: heard as well as seen");
+        assert!(app.ui.announcements > before && app.ui.announcement == app.ui.status, "{command}: heard as well as seen");
     }
     for (file, bytes) in files.iter().zip(whole) {
         std::fs::write(file, bytes).unwrap();
     }
+    let before = app.ui.announcements;
     app.run("session.revert", json!({})).unwrap();
     assert_eq!(app.ui.status, "Opened Song", "the files are back");
+    assert!(app.ui.announcements > before && app.ui.announcement == app.ui.status, "the files are back: heard as well as seen");
     // As the browser opens it: a session file alone brings no audio.
     let bytes = app.engine.session().to_json().unwrap().into_bytes();
+    let before = app.ui.announcements;
     crate::dialogs::open_session_bytes(&mut app, "Song.scraft".into(), bytes);
     assert_eq!(app.ui.status, format!("Opened Song.scraft ({} missing media)", files.len()));
-    assert_eq!(app.ui.announcement, app.ui.status, "read in the browser: heard as well as seen");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(app.ui.announcements > before && app.ui.announcement == app.ui.status, "read in the browser: heard as well as seen");
 }
 
 /// *Import Session Data* names such a file too, but there is no recording to find for it, also when the session lacks
@@ -100,8 +103,8 @@ fn opening_a_session_that_lacks_audio_says_so() {
 #[cfg(any(unix, windows))]
 #[test]
 fn importing_a_file_that_was_cut_off_leaves_a_search_of_the_media_folders_alone() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-ui-import-cut-off-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     std::fs::create_dir_all(dir.join("Media")).unwrap();
     let mut donor = soundcraft_engine::demo::demo_engine();
     let path = dir.join("Donor.scraft").to_string_lossy().into_owned();
@@ -124,7 +127,6 @@ fn importing_a_file_that_was_cut_off_leaves_a_search_of_the_media_folders_alone(
     let reply = app.run("file.import_session_data", json!({"path": path, "tracks": ["Kick"]})).unwrap();
     assert_eq!(reply["missing"].as_array().unwrap().len(), 1, "{reply}");
     assert!(app.media.scanning(), "the search goes on");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -773,9 +773,8 @@ mod tests {
     #[test]
     fn opening_a_session_keeps_the_note_that_a_waiting_take_is_not_placed() {
         use soundcraft_engine::io::{Recording, Take};
-        let dir = std::env::temp_dir().join(format!("soundcraft-waiting-take-note-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("Song.scraft");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.scraft");
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.autosave_dir = None;
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
@@ -794,7 +793,6 @@ mod tests {
             }
             said.push((how, app.ui.status.clone(), app.ui.announcements > before && app.ui.announcement == app.ui.status));
         }
-        let _ = std::fs::remove_dir_all(&dir);
         for (how, status, heard) in said {
             assert!(status.starts_with("Opened Song. ") && status.contains("won't be placed"), "{how}: {status}");
             assert!(heard, "{how}: heard as well as seen");
