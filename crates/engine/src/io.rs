@@ -1799,9 +1799,10 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 /// On Linux and Windows the new file is written beside the old one and takes its place, so the
 /// old file is never written where it is. On macOS and the BSDs it is written where it is
 /// ([`write_in_place`]) with its old contents kept beside it meanwhile: a write that fails puts
-/// them back at once, but if the app stops mid-export the file stays cut short, with the copy
-/// beside it, until the next export to that name puts the old contents back first. Nothing
-/// reopens an export the way a preset is reopened.
+/// them back at once, but if that fails too (the error then names the copy) or the app stops
+/// mid-export, the file stays cut short, with the copy beside it, until the next export to that
+/// name puts the old contents back first. Nothing reopens an export the way a preset is reopened.
+/// The copy holds the old and the new contents, so the disk needs room for both beside the file.
 ///
 /// On Windows the swap needs the old file free to be renamed: a program that holds it open
 /// without sharing deletion blocks the export (the old file stays), where writing in place only
