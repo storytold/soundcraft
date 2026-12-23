@@ -532,6 +532,53 @@ fn a_drag_of_a_clip_effects_slider_is_one_undo_step_also_with_another_button_pre
     assert_eq!(stored(&h, &key), before);
 }
 
+/// A slow frame can hold the release of one drag and the press of the next.
+#[test]
+fn a_drag_that_begins_in_the_frame_the_last_one_ended_is_an_undo_step_of_its_own() {
+    let (mut h, key) = kick_clip_effects();
+    let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();
+    let at = |x: f32| rail.left_center() + vec2(x, 0.0);
+    let button = |pressed| Event::PointerButton { pos: at(40.0), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let steps = undo_steps(&h);
+    move_to(&mut h, at(20.0));
+    press(&mut h, at(20.0), true, Modifiers::NONE);
+    move_to(&mut h, at(40.0));
+    let first = stored(&h, &key);
+    h.input_mut().events.extend([button(false), button(true)]);
+    h.run_steps(1);
+    move_to(&mut h, at(60.0));
+    press(&mut h, at(60.0), false, Modifiers::NONE);
+    h.run_steps(2);
+    assert_ne!(stored(&h, &key), first);
+    assert_eq!(undo_steps(&h), steps + 2, "each drag is an undo step");
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), first);
+}
+
+#[test]
+fn typing_after_a_press_in_the_box_in_the_frame_a_drag_ended_is_an_undo_step_of_its_own() {
+    let (mut h, key) = kick_clip_effects();
+    let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();
+    let open = value_box(&h, rail);
+    plain_click(&mut h, open);
+    let at = rail.left_center() + vec2(20.0, 0.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let end = at + vec2(20.0, 0.0);
+    move_to(&mut h, at);
+    press(&mut h, at, true, Modifiers::NONE);
+    move_to(&mut h, end);
+    let dragged = stored(&h, &key);
+    h.input_mut().events.extend([button(end, false), Event::PointerMoved(open), button(open, true)]);
+    h.run_steps(1);
+    press(&mut h, open, false, Modifiers::NONE);
+    h.event(Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
+    h.event(Event::Text("-7".into()));
+    h.run_steps(2);
+    assert_eq!(stored(&h, &key), Some(-7.0));
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), dragged);
+}
+
 /// An Alt-click on a clip effects slider during an automation pass joins the pass's undo step:
 /// the automation written before and after the reset, and the reset, undo together.
 #[test]

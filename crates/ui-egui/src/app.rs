@@ -409,16 +409,19 @@ impl SoundApp {
         }
         // Input preparation: remember this pass's real pointer/keyboard state, which `logic` (run
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
-        let was_down = std::mem::replace(&mut self.pointer_down, ctx.input(|i| i.pointer.any_down()));
+        self.pointer_down = ctx.input(|i| i.pointer.any_down());
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
         // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
         // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.
         let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
         let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
-        if !was_down && !over_it && ctx.input(|i| i.pointer.any_pressed()) {
+        let drag_over = ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in);
+        // A drag that ended in this pass is over, also when the press after it is in the field. A bypass gesture ends
+        // its own step at its release, after writing what the pointer crossed before it.
+        if (drag_over || !over_it) && ctx.input(starts_gesture) && !crate::mix_window::gesture_holds_merge(&self.engine) {
             self.end_idle_merge();
         }
-        if ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in) {
+        if drag_over {
             self.wants_keyboard = false;
         }
         // The integration creates this Ui before logic resolves the current frame's palette.
@@ -535,6 +538,18 @@ impl SoundApp {
             ctx.request_repaint();
         }
     }
+}
+
+/// Whether this pass presses a mouse button with no other one down, which starts a new gesture, also when the last one
+/// was let go in this same pass. The framework lets one press into a pass, as its last pointer event, so the buttons
+/// down now are those down at the press.
+fn starts_gesture(input: &egui::InputState) -> bool {
+    use egui::PointerButton as Button;
+    let alone = |pressed: Button| {
+        let all = [Button::Primary, Button::Secondary, Button::Middle, Button::Extra1, Button::Extra2];
+        all.into_iter().all(|other| other == pressed || !input.pointer.button_down(other))
+    };
+    input.events.iter().any(|e| matches!(*e, egui::Event::PointerButton { button, pressed: true, .. } if alone(button)))
 }
 
 /// The status line's message as a polite live region while it is one a feature asked screen
