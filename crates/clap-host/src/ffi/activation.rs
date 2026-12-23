@@ -45,6 +45,9 @@ pub(crate) struct Activation {
     taken: AtomicBool,
     pub(super) active: AtomicBool,
     pub(super) processing: AtomicBool,
+    /// The owner deactivated the plugin or a restart failed, until it is activated again. Unlike
+    /// `active`, an ordinary restart leaves this alone.
+    pub(super) off: AtomicBool,
     /// A `reset` that came during a restart: the next block does it.
     pub(super) reset_wanted: AtomicBool,
     /// The latency the plugin reported when it was last activated or last said it changed.
@@ -104,6 +107,7 @@ impl Turn {
             return Err(ClapError::Process("activate failed".into()));
         }
         self.0.activation.active.store(true, Ordering::Relaxed);
+        self.0.activation.off.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -212,6 +216,7 @@ pub(super) unsafe fn service_restart(
         // SAFETY: live plugin and its extension (contract).
         Ok(()) => unsafe { plugin_latency(plugin, latency) },
         Err(e) => {
+            a.off.store(true, Ordering::Relaxed);
             log::warn!("clap: restart: {e}; the plugin is off until a later restart works or it is loaded again");
             0
         }

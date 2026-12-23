@@ -343,6 +343,11 @@ impl Instance {
         self.state.activation.active.load(Ordering::Relaxed)
     }
 
+    /// The plugin stays inactive until something activates it: this is not just a restart under way.
+    pub fn is_off(&self) -> bool {
+        self.state.activation.off.load(Ordering::Relaxed)
+    }
+
     /// The turn a block of processing needs; `None` while the main thread restarts the plugin.
     /// Never blocks.
     pub fn turn(&self) -> Option<Turn> {
@@ -363,6 +368,7 @@ impl Instance {
     pub fn deactivate(&mut self) {
         let turn = Turn::wait(&self.state);
         self.state.activation.note_setup(None);
+        self.state.activation.off.store(true, Ordering::Relaxed);
         // SAFETY: valid instance.
         unsafe { turn.deactivate(self.plugin) };
     }
