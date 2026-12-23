@@ -4,6 +4,8 @@ use craft_theme::{
     Appearance, ColorToken, ColorTokens, Contrast, ContrastIntent, Mode, ModePins, ModeSeeds, Pins, Rgba, SeedOverrides, Seeds, Size, Status,
     TextSize, ThemeDef, ThemeId, Variants,
 };
+use egui::class::HasClasses;
+use egui::widget_style::{StyleArgs, TextEditStyle, WidgetState};
 use egui::{Color32, FontFamily, FontId};
 use soundcraft_model::EditMode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -952,6 +954,7 @@ pub fn mono(size: f32) -> FontId {
 pub fn apply(ctx: &egui::Context, light: bool) {
     LIGHT_THEME.store(light, Ordering::Relaxed);
     let v = visuals(&Tokens::current(), light);
+    let focus = if light { egui::Visuals::light() } else { egui::Visuals::dark() }.selection.stroke;
     // Keep receiving native OS appearance changes even when our palette is manual. On macOS,
     // pinning egui's theme also pins the window appearance and hides later OS changes.
     ctx.set_theme(egui::ThemePreference::System);
@@ -963,6 +966,7 @@ pub fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.button_padding = egui::vec2(6.0, 2.0);
         s.interaction.tooltip_delay = 0.4;
     });
+    ctx.replace_widget_theme::<TextEditStyle>(FieldStyle { focus });
 }
 
 /// egui's visuals in the colours of `t`.
@@ -973,6 +977,7 @@ fn visuals(t: &Tokens, light: bool) -> egui::Visuals {
     v.extreme_bg_color = t.slot_bg;
     v.faint_bg_color = t.panel_bg2;
     v.selection.bg_fill = t.accent;
+    v.selection.stroke.color = t.on_selection;
     v.widgets.inactive.weak_bg_fill = t.button;
     v.widgets.inactive.bg_fill = t.button;
     v.widgets.hovered.weak_bg_fill = t.button_hi;
@@ -986,6 +991,22 @@ fn visuals(t: &Tokens, light: bool) -> egui::Visuals {
 /// egui's visuals in SoundCraft's own colours for `mode`; see [`builtin_tokens`].
 pub(crate) fn builtin_visuals(mode: Mode) -> egui::Visuals {
     visuals(&builtin_tokens(mode), mode == Mode::Light)
+}
+
+/// egui's own text field style, but for the outline of the focused field. egui draws that in the colour of text on
+/// the selection fill, which reads on the accent and is lost on a panel.
+struct FieldStyle {
+    focus: egui::Stroke,
+}
+
+impl egui::theme::StyleProvider<TextEditStyle> for FieldStyle {
+    fn style(&mut self, args: &StyleArgs<'_>) -> TextEditStyle {
+        let mut style: TextEditStyle = egui::theme::DefaultStyle.style(args);
+        if args.state == WidgetState::Active && !args.classes.has_class(&egui::TextEdit::CLASS_READ_ONLY) {
+            style.atom_layout.frame.stroke = self.focus;
+        }
+        style
+    }
 }
 
 /// The WCAG contrast ratio of two colours.
@@ -1534,5 +1555,50 @@ mod tests {
         }
         let light = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
         assert!(light(Tokens::LIGHT.on_selection) > light(Tokens::LIGHT.accent), "Light puts light text on the accent, not dark");
+    }
+
+    /// The shapes `add` paints with `light`'s visuals, once focus has settled.
+    fn painted(light: bool, mut add: impl FnMut(&mut egui::Ui)) -> Vec<egui::Shape> {
+        let ctx = egui::Context::default();
+        apply(&ctx, light);
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), &mut add);
+            out.textures_delta.clear();
+            shapes = out.shapes.into_iter().map(|s| s.shape).collect();
+        }
+        shapes
+    }
+
+    /// egui's own selected rows (tabs, page lists, menus of choices) in every window.
+    #[test]
+    fn a_selected_rows_text_reads_on_its_fill() {
+        let _palette = lock_test_palette();
+        for light in [false, true] {
+            let shapes = painted(light, |ui| {
+                let _ = ui.selectable_label(true, "Selected");
+            });
+            let text =
+                shapes.iter().find_map(|s| if let egui::Shape::Text(t) = s { Some(t.override_text_color.unwrap_or(t.fallback_color)) } else { None });
+            let ratio = contrast_ratio(text.expect("the row's text"), Tokens::current().accent);
+            assert!(ratio >= 4.5, "light {light}: {ratio:.2}");
+        }
+        apply(&egui::Context::default(), false);
+    }
+
+    /// The text colour on the accent is close to the panels' own, so the focused field is not outlined in it.
+    #[test]
+    fn a_focused_text_fields_outline_stands_out() {
+        let _palette = lock_test_palette();
+        for light in [false, true] {
+            let shapes = painted(light, |ui| ui.text_edit_singleline(&mut String::new()).request_focus());
+            let t = Tokens::current();
+            let edge = shapes.iter().find_map(|s| if let egui::Shape::Rect(r) = s { Some(r.stroke.color).filter(|c| c.a() > 0) } else { None });
+            let edge = edge.expect("the field's outline");
+            for behind in [t.panel_bg, t.panel_bg2, t.slot_bg] {
+                assert!(contrast_ratio(edge, behind) >= 3.0, "light {light}: {edge:?} on {behind:?}");
+            }
+        }
+        apply(&egui::Context::default(), false);
     }
 }

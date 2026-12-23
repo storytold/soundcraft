@@ -164,7 +164,8 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localized_format!("Audio load: {} of {:.1} ms", load_pct(load.average), load.buffer_ms));
             let overload = load.peak > 1.0 || load.late > 0;
             let peak = if load.peak.is_finite() { load.peak.clamp(0.0, 1.0) } else { 0.0 };
-            let mut bar = egui::ProgressBar::new(peak).text(crate::localized_format!("peak {}", load_pct(load.peak)));
+            let peak_text = crate::localized_format!("peak {}", load_pct(load.peak));
+            let mut bar = egui::ProgressBar::new(peak).text(egui::RichText::new(peak_text).color(t.text));
             if overload {
                 bar = bar.fill(t.meter_red);
             }
