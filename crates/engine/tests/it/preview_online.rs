@@ -23,5 +23,6 @@ fn a_file_kept_online_plays_only_when_it_may_be_downloaded() {
     assert!(!kept_online(&std::fs::metadata(&here).unwrap()) && kept_online(&std::fs::metadata(&away).unwrap()));
     let opens = |path, download| PreviewSource::later(path).downloading(download).decoder(|| true).is_ok();
     assert!(opens(&here, false) && opens(&away, true));
-    assert!(!opens(&away, false));
+    let left = PreviewSource::later(&away).downloading(false).decoder(|| true).err().unwrap();
+    assert!(PreviewSource::left_online(&left), "{left}");
 }
