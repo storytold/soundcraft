@@ -1355,7 +1355,8 @@ mod playback_engine_tests {
 
     /// Preferences from before devices had ids hold a name. The draft starts from the id, so
     /// comparing it with the name offered Apply and Revert for a dialog nobody had touched,
-    /// and Revert put the name back, which the picker reads as a device that is gone.
+    /// and Revert put the name back, which the picker read as a device that is gone. A name can
+    /// still be in a draft (under `--audio-host`, or edited before Refresh): it finds the device.
     #[test]
     fn a_remembered_device_name_is_not_an_unapplied_change() {
         let systems = [system("alsa", (true, true), (true, true), vec![device("alsa:hw:CARD=USB,DEV=0", "Scarlett 2i2", false)])];
@@ -1366,7 +1367,7 @@ mod playback_engine_tests {
         // What the dialog compares the draft with and reverts to is that same baseline.
         assert_eq!(baseline.with_ids(&systems), baseline);
         assert!(chosen_device(&systems[0].outputs, baseline.output.as_deref()).is_some());
-        assert!(chosen_device(&systems[0].outputs, saved.output.as_deref()).is_none(), "the name finds no device");
+        assert_eq!(chosen_device(&systems[0].outputs, saved.output.as_deref()), chosen_device(&systems[0].outputs, baseline.output.as_deref()));
     }
 }
 
