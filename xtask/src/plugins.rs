@@ -17,6 +17,8 @@ const RATE: u32 = 48_000;
 const FRAMES: usize = 3 * RATE as usize;
 /// How far apart two renders may be, sample by sample, and still count as the same.
 const SAME: f32 = 1e-4;
+/// The folder of the run's own files, inside the one named: emptied by each run.
+const WORK: &str = "soundcraft-plugin-check";
 /// How far the sound may be moved before it is looked for no further.
 const MAX_LAG: usize = 8_192;
 
@@ -37,7 +39,11 @@ impl Options {
                 "--cli" => o.cli = Some(value.into()),
                 "--out" => o.out = value.into(),
                 "--only" => o.only = Some(value.to_lowercase()),
-                "--timeout" => o.timeout = Duration::from_secs(value.parse::<u64>().ok().filter(|s| *s > 0).ok_or("--timeout is in whole seconds")?),
+                "--timeout" => {
+                    o.timeout = Duration::from_secs(
+                        value.parse::<u64>().ok().filter(|s| (1..=86_400).contains(s)).ok_or("--timeout is in whole seconds, a day at most")?,
+                    )
+                }
                 _ => return Err(format!("unknown option {flag}\n{USAGE}")),
             }
         }
@@ -88,9 +94,6 @@ impl Runner {
     fn wait(&self, mut c: Command, timeout: Duration) -> Result<Ended, String> {
         let (out, err) = (self.file("out.txt"), self.file("err.txt"));
         let create = |p: &Path| std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()));
-        // A group of its own, for [`stop`].
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut c, 0);
         let mut child =
             c.stdin(Stdio::null()).stdout(create(&out)?).stderr(create(&err)?).spawn().map_err(|e| format!("{}: {e}", self.cli.display()))?;
         let end = Instant::now() + timeout;
@@ -106,28 +109,32 @@ impl Runner {
             std::thread::sleep(Duration::from_millis(20));
         };
         let read = |p: &Path| std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-        Ok(ended(status, read(&out), &read(&err)))
+        Ok(ended(status, read(&out), &replace_folder(&read(&err), &self.dir.to_string_lossy())))
     }
 }
 
 /// Ends `child` and what it started: a plugin is first loaded in a helper process, and that one can
 /// be the one that hangs. Either may have ended by itself just now, so nothing here can fail.
+/// They stay in the terminal's own process group, so Ctrl-C ends them with the run.
 fn stop(child: &mut Child) {
-    let id = child.id();
-    let mut all = if cfg!(windows) { Command::new("taskkill") } else { Command::new("kill") };
+    let id = child.id().to_string();
+    let quietly = |program: &str, args: &[&str]| {
+        let _ = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    };
     if cfg!(windows) {
-        all.args(["/T", "/F", "/PID", &id.to_string()]);
+        quietly("taskkill", &["/T", "/F", "/PID", &id]);
     } else {
-        all.args(["-KILL", "--", &format!("-{id}")]);
+        // Held first, so it can't start another helper in between.
+        quietly("kill", &["-STOP", &id]);
+        quietly("pkill", &["-KILL", "-P", &id]);
     }
-    let _ = all.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     let _ = child.kill();
 }
 
 /// `soundcraft-cli` exits with 0 or, having said why, 1 or 2. Anything else is a crash.
 fn ended(status: ExitStatus, out: String, err: &str) -> Ended {
     // (a plugin's own messages come the same way)
-    let said = err.lines().rev().find_map(|l| l.strip_prefix("error: ")).filter(|l| !l.starts_with("clap plugin: "));
+    let said = err.lines().rev().filter_map(|l| l.strip_prefix("error: ")).find(|l| !l.starts_with("clap plugin: "));
     match (status.code(), said) {
         (Some(0), _) => {
             let warned = err.lines().filter_map(|l| l.strip_prefix("warning: "));
@@ -423,7 +430,11 @@ fn parse_wav(bytes: &[u8]) -> Option<Vec<Vec<f32>>> {
         let len = usize::try_from(u32::from_le_bytes(head[4..].try_into().ok()?)).ok()?;
         let chunk = body.get(..len)?;
         match &head[..4] {
-            b"fmt " => channels = (u16_at(chunk, 14)? == 32).then(|| usize::from(u16_at(chunk, 2).unwrap_or(0)))?,
+            b"fmt " => {
+                // 3 is float; 0xFFFE says that the real tag comes later.
+                let tag = u16_at(chunk, if u16_at(chunk, 0)? == 0xFFFE { 24 } else { 0 })?;
+                channels = (tag == 3 && u16_at(chunk, 14)? == 32).then(|| usize::from(u16_at(chunk, 2).unwrap_or(0)))?;
+            }
             b"data" if channels > 0 => {
                 let samples: Vec<f32> = chunk.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
                 return Some((0..channels).map(|c| samples.iter().skip(c).step_by(channels).copied().collect()).collect());
@@ -514,22 +525,37 @@ fn cli(named: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(cli) = named {
         return std::path::absolute(cli).map_err(|e| e.to_string());
     }
-    super::cargo(&["build", "--release", "-p", "soundcraft-cli"])?;
     let out = Command::new(super::cargo_bin())
-        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .args(["build", "--release", "-p", "soundcraft-cli", "--message-format=json-render-diagnostics"])
         .current_dir(super::root())
+        .stderr(Stdio::inherit())
         .output()
         .map_err(|e| e.to_string())?;
-    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    let target = v["target_directory"].as_str().ok_or("cargo metadata names no target folder")?;
-    Ok(Path::new(target).join("release").join(format!("soundcraft-cli{}", std::env::consts::EXE_SUFFIX)))
+    if !out.status.success() {
+        return Err("soundcraft-cli couldn't be built".into());
+    }
+    built(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| "cargo names no soundcraft-cli it built".into())
+}
+
+/// Where cargo says it put `soundcraft-cli`: its settings can name another folder or target.
+fn built(messages: &str) -> Option<PathBuf> {
+    messages.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find_map(|m| {
+        let ours = m["reason"] == "compiler-artifact" && m["target"]["name"] == "soundcraft-cli";
+        ours.then(|| m["executable"].as_str().map(PathBuf::from))?
+    })
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let o = Options::parse(args)?;
     let dir = std::path::absolute(&o.out).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(dir.join("settings")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let r = Runner { cli: cli(o.cli)?, dir, timeout: o.timeout };
+    let table = dir.join("results.md");
+    let r = Runner { cli: cli(o.cli)?, dir: dir.join(WORK), timeout: o.timeout };
+    // Begun anew: with the last run's scan, a plugin that couldn't load then would be left out now.
+    match std::fs::remove_dir_all(&r.dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", r.dir.display())),
+        _ => {}
+    }
+    std::fs::create_dir_all(r.file("settings")).map_err(|e| format!("{}: {e}", r.dir.display()))?;
     let dry = prepare(&r)?;
     // The first scan loads every plugin file; its result is kept for the processes that follow.
     println!("scanning");
@@ -546,12 +572,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     plugins.sort_by(|a, b| (&a.vendor, &a.name, &a.format).cmp(&(&b.vendor, &b.name, &b.format)));
-    let table = r.file("results.md");
     let mut text = format!("{} {}\n\n{HEADER}", std::env::consts::OS, std::env::consts::ARCH);
     let mut suspects = Vec::new();
     let count = plugins.len();
     for (i, p) in plugins.iter().enumerate() {
-        let row = check(&r, p, &dry).unwrap_or_else(|e| Row { loads: format!("couldn't be checked: {}", without_folders(&e, p)), ..Row::default() });
+        let row = check(&r, p, &dry).unwrap_or_else(|e| Row {
+            loads: format!("couldn't be checked: {}", without_folders(&replace_folder(&e, &r.dir.to_string_lossy()), p)),
+            ..Row::default()
+        });
         let line = line(p, &row);
         println!("{}/{count} {line}", i + 1);
         let _ = writeln!(text, "{line}");
@@ -640,6 +668,8 @@ mod tests {
             assert_eq!(parse_wav(&wav[..end]), None, "{end} bytes");
         }
         assert_eq!(parse_wav(&test_sound()), None, "16-bit");
+        wav[20] = 1;
+        assert_eq!(parse_wav(&wav), None, "32-bit whole numbers");
     }
 
     #[test]
@@ -685,20 +715,53 @@ mod tests {
         assert_eq!(without_folders(r"no D:\Elsewhere\x.dll", &plugin()), "(names a folder)");
     }
 
-    /// What a run does with a process that hangs, using this test program as the process.
+    #[test]
+    fn the_reason_is_the_clis_own_and_the_built_one_is_cargos() {
+        #[cfg(unix)]
+        let one: ExitStatus = std::os::unix::process::ExitStatusExt::from_raw(1 << 8);
+        #[cfg(windows)]
+        let one: ExitStatus = std::os::windows::process::ExitStatusExt::from_raw(1);
+        let err = "warning: x\nerror: no such plugin\nerror: clap plugin: bye\n";
+        assert_eq!(ended(one, String::new(), err), Ended::Error("no such plugin".into()));
+        assert_eq!(ended(one, String::new(), "error: clap plugin: bye\n"), Ended::Crashed("exit code 0x1".into()));
+        let messages = r#"{"reason":"compiler-artifact","target":{"name":"serde"},"executable":null}
+{"reason":"compiler-artifact","target":{"name":"soundcraft-cli"},"executable":null}
+{"reason":"compiler-artifact","target":{"name":"soundcraft-cli"},"executable":"/t/x/release/soundcraft-cli"}
+{"reason":"build-finished","success":true}"#;
+        assert_eq!(built(messages), Some("/t/x/release/soundcraft-cli".into()));
+        assert_eq!(built("{}"), None);
+    }
+
+    /// What a run does with a process that hangs and its helper, using this test program as both.
     #[test]
     fn a_process_that_hangs_is_stopped() {
-        if std::env::var_os("XTASK_TEST_HANG").is_some() {
-            std::thread::sleep(Duration::from_secs(60));
+        const TEST: [&str; 2] = ["--exact", "plugins::tests::a_process_that_hangs_is_stopped"];
+        match std::env::var("XTASK_TEST_HANG").as_deref() {
+            Ok("helper") => {
+                for i in 0..600 {
+                    std::fs::write("beat.txt", i.to_string()).unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                return;
+            }
+            Ok(_) => {
+                Command::new(std::env::current_exe().unwrap()).args(TEST).env("XTASK_TEST_HANG", "helper").status().unwrap();
+                return;
+            }
+            Err(_) => {}
         }
         let dir = std::env::temp_dir().join(format!("xtask-plugins-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let r = Runner { cli: std::env::current_exe().unwrap(), dir: dir.clone(), timeout: Duration::ZERO };
         let mut c = Command::new(&r.cli);
-        c.args(["--exact", "plugins::tests::a_process_that_hangs_is_stopped"]).env("XTASK_TEST_HANG", "1");
+        c.args(TEST).env("XTASK_TEST_HANG", "1").current_dir(&dir);
         let began = Instant::now();
-        assert_eq!(r.wait(c, Duration::from_millis(300)).unwrap(), Ended::TimedOut);
+        assert_eq!(r.wait(c, Duration::from_secs(3)).unwrap(), Ended::TimedOut);
         assert!(began.elapsed() < Duration::from_secs(30));
+        let beat = || std::fs::read(dir.join("beat.txt")).expect("the helper ran");
+        let last = beat();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(beat(), last, "the helper still runs");
         let mut c = Command::new(&r.cli);
         c.arg("--no-such-option");
         assert!(matches!(r.wait(c, Duration::from_secs(30)).unwrap(), Ended::Crashed(_) | Ended::Error(_)));
@@ -710,7 +773,7 @@ mod tests {
         let args = |a: &[&str]| Options::parse(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
         let o = args(&["--only", "Reverb", "--timeout", "5"]).unwrap();
         assert_eq!((o.only.as_deref(), o.timeout), (Some("reverb"), Duration::from_secs(5)));
-        for bad in [&["--timeout", "0"][..], &["--timeout"], &["--wat", "1"]] {
+        for bad in [&["--timeout", "0"][..], &["--timeout", "18446744073709551615"], &["--timeout"], &["--wat", "1"]] {
             assert!(args(bad).is_err(), "{bad:?}");
         }
     }
