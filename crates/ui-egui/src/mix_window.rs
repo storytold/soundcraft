@@ -783,29 +783,51 @@ fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y:
     if cx.shows("instruments") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
         inset(ui.painter(), sec, t.strip_section);
-        let slot = track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)));
-        let hosts = matches!(track.kind, TrackKind::Instrument | TrackKind::Midi) || slot.is_some();
-        if hosts {
+        if instrument_row(app, ui, track, Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0))) {
             section_label(ui, sec, "INSTRUMENT", narrow);
-            let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
-            // Instrument and MIDI tracks pick the track's own instrument here; a MIDI track whose
-            // only instrument sits in an insert slot (and any other strip with one) shows that insert.
-            let own = track.kind == TrackKind::Instrument || (track.kind == TrackKind::Midi && (track.instrument.is_some() || slot.is_none()));
-            match slot {
-                _ if own => instrument_slot(app, ui, track, sr),
-                // The insert also shows in its Inserts row: this copy gets its own id scope so the two
-                // don't share egui's interaction and focus state.
-                Some(k) => {
-                    // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
-                    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(sr));
-                    insert_slot(app, &mut child, track, k, sr);
-                }
-                None => {}
-            }
         }
         y = sec.max.y + 4.0;
     }
     y
+}
+
+/// A track's instrument in `r`, here and in the Edit window's Instruments column. False, with nothing drawn, on a
+/// track that has none and can't pick one.
+pub(crate) fn instrument_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) -> bool {
+    let slot = instrument_insert(track);
+    // Instrument and MIDI tracks pick the track's own instrument here; a MIDI track whose
+    // only instrument sits in an insert slot (and any other strip with one) shows that insert.
+    let own = track.kind == TrackKind::Instrument || (track.kind == TrackKind::Midi && (track.instrument.is_some() || slot.is_none()));
+    match slot {
+        _ if own => instrument_slot(app, ui, track, r),
+        // The insert also shows in its Inserts row: this copy gets its own id scope so the two
+        // don't share egui's interaction and focus state.
+        Some(k) => {
+            // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
+            let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(r));
+            insert_slot(app, &mut child, track, k, r);
+        }
+        None => return false,
+    }
+    true
+}
+
+/// The first insert of `track` that holds an instrument plugin.
+fn instrument_insert(track: &Track) -> Option<usize> {
+    track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)))
+}
+
+/// The insert that [`instrument_row`] shows as the instrument of a MIDI track with none of its own, a session
+/// saved with its instrument in an insert. The Track menu's Instrument entry only names that instrument, and the
+/// native menu bar refuses a pick made before the track got into this state.
+pub(crate) fn midi_instrument_insert(track: &Track) -> Option<usize> {
+    if track.kind == TrackKind::Midi && track.instrument.is_none() { instrument_insert(track) } else { None }
+}
+
+/// The name of the instrument that [`midi_instrument_insert`] finds in `track`, as the plugin list names it.
+pub(crate) fn midi_instrument_insert_name(track: &Track) -> Option<String> {
+    let held = track.mixer.inserts[midi_instrument_insert(track)?].as_ref()?;
+    Some(plugin_info(&held.plugin).map_or(held.plugin.as_str(), |p| p.name).to_string())
 }
 
 /// The insert and send sections.
