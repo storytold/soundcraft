@@ -305,3 +305,18 @@ fn retargeting_a_send_discards_its_bus_rename_draft() {
     h.run_steps(3);
     assert_eq!(h.get_by_label("Bus name").value().as_deref(), Some("Verb"));
 }
+
+#[test]
+fn enter_on_an_untouched_padded_bus_name_keeps_it() {
+    let (mut h, vox) = harness();
+    let bus = h.state().engine.session().bus_by_name("Verb").unwrap().id;
+    h.state_mut().engine.session_mut().busses.iter_mut().find(|b| b.id == bus).unwrap().name = " Verb ".into();
+    h.state_mut().ui.send_window = Some((vox, 0));
+    h.run_steps(3);
+    h.get_by_label("Rename bus...").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Bus name").is_some());
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().bus(bus).unwrap().name, " Verb ");
+}

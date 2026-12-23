@@ -256,6 +256,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                             if still_targeted
                                 && let Some(current) = session.bus(bus).map(|b| b.name.clone())
                                 && !edit.trim().is_empty()
+                                && edit != current
                                 && edit.trim() != current
                                 && app.run("setup.io", json!({"action": "rename_bus", "name": current, "new_name": edit})).is_err()
                             {
