@@ -46,7 +46,11 @@ fn line(param: &str, from: f64, to: f64) -> Vec<(&'static str, Value)> {
 /// Whether the mixes of two sessions differ by more than the 0.01 dB that Commit adds to a mono track
 /// (docs/commit-multichannel.md).
 fn far_apart(a: &Engine, b: &Engine) -> bool {
-    let mix = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, FRAMES as i64), 1_024).concat();
+    far_apart_in_blocks(a, b, 1_024)
+}
+
+fn far_apart_in_blocks(a: &Engine, b: &Engine, block: usize) -> bool {
+    let mix = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, FRAMES as i64), block).concat();
     mix(a).iter().zip(mix(b)).any(|(a, b)| (a - b).abs() > 1e-3)
 }
 
@@ -110,6 +114,106 @@ fn the_sends_sound_the_same_after_commit_without_delay_compensation() {
         run(&mut after, &[("track.commit", json!({"tracks": ["Vox"]}))]);
         assert!(!far_apart(&before, &after), "{} track", format.label());
     }
+}
+
+/// Behind a late insert the mixer reads the curves of a track early. With the insert in the clip it no longer does, so
+/// Commit moves their points.
+#[test]
+fn the_curves_sound_the_same_after_commit_behind_a_late_insert() {
+    // Steep, so that a few samples are heard.
+    let steps = |param: &str, from: f64, to: f64| {
+        let point = |at: usize, value: f64| ("automation.set_point", json!({"track": "Vox", "param": param, "at": at, "value": value}));
+        [point(2_000, from), point(2_016, to)]
+    };
+    let curves = [
+        ("volume", steps("volume", -30.0, 0.0)),
+        ("trim", steps("plugin:255:trim", -30.0, 0.0)),
+        ("mute", steps("mute", 0.0, 1.0)),
+        ("pan", steps("pan", -1.0, 1.0)),
+        ("send level", steps("send_a_level", -60.0, 6.0)),
+    ];
+    // The Compressor's lookahead makes a track 64 samples late: as many as the mixer reads pan in steps of, and as the
+    // blocks here, once in each of which it reads a send level.
+    let late = |track: &str, slot: usize, param: &str| {
+        [
+            ("mix.insert", json!({"track": track, "slot": slot, "plugin": "compressor"})),
+            ("automation.set_point", json!({"track": track, "param": param, "at": 0, "value": 8.0})),
+        ]
+    };
+    // "Band" as late as "Vox" keeps the tracks waiting as long as before, unless it is committed too. Without Delay
+    // Compensation a late "Band" would be heard at another time than "Vox.cm".
+    for (delay_compensation, band_is_late, committed) in
+        [(true, false, vec!["Vox"]), (true, true, vec!["Vox"]), (true, true, vec!["Vox", "Band"]), (false, false, vec!["Vox"])]
+    {
+        for (what, steps) in &curves {
+            let mut before = session(ChannelFormat::Stereo);
+            run(&mut before, &[("setup.playback_engine", json!({"delay_compensation": delay_compensation}))]);
+            run(&mut before, &late("Vox", 1, "plugin:b:lookahead"));
+            if band_is_late {
+                run(&mut before, &late("Band", 0, "plugin:a:lookahead"));
+            }
+            run(&mut before, steps);
+            let mut after = Engine::new(before.session().clone());
+            run(&mut after, &[("track.commit", json!({"tracks": committed}))]);
+            assert!(
+                !far_apart_in_blocks(&before, &after, 64),
+                "{what}, {committed:?}, Band late: {band_is_late}, compensation: {delay_compensation}"
+            );
+        }
+    }
+}
+
+/// The lookahead of the Compressor makes the sound later from where its curve raises it.
+#[test]
+fn the_curves_follow_a_delay_that_changes_along_the_timeline() {
+    let point = |param: &str, at: usize, value: f64| ("automation.set_point", json!({"track": "Vox", "param": param, "at": at, "value": value}));
+    for delay_compensation in [true, false] {
+        let mut before = session(ChannelFormat::Mono);
+        run(
+            &mut before,
+            &[
+                ("setup.playback_engine", json!({"delay_compensation": delay_compensation})),
+                // It would wait for "Vox" only in the old mix.
+                ("mix.mute", json!({"track": "Band", "value": true})),
+                ("mix.insert", json!({"track": "Vox", "slot": 1, "plugin": "compressor"})),
+                point("plugin:b:lookahead", 2_047, 0.0),
+                point("plugin:b:lookahead", 2_048, 8.0),
+                point("pan", 3_000, -1.0),
+                point("pan", 3_001, 1.0),
+                point("send_a_level", 3_000, -60.0),
+                point("send_a_level", 3_001, 6.0),
+                point("send_a_pan", 3_200, -1.0),
+                point("send_a_pan", 3_201, 1.0),
+                point("send_a_mute", 0, 0.0),
+                point("send_a_mute", 3_500, 1.0),
+            ],
+        );
+        let mut after = Engine::new(before.session().clone());
+        run(&mut after, &[("track.commit", json!({"tracks": ["Vox"]}))]);
+        assert!(!far_apart_in_blocks(&before, &after, 64), "compensation: {delay_compensation}");
+    }
+}
+
+/// Points that would move past the end of the timeline must not come to the same time, which editing refuses.
+#[test]
+fn points_moved_past_the_end_of_the_timeline_stay_apart() {
+    let mut e = session(ChannelFormat::Mono);
+    let end = soundcraft_time::MAX_POSITION;
+    let point = |at: i64, value: f64| ("automation.set_point", json!({"track": "Vox", "param": "send_a_mute", "at": at, "value": value}));
+    run(
+        &mut e,
+        &[
+            ("setup.playback_engine", json!({"delay_compensation": false})),
+            ("mix.insert", json!({"track": "Vox", "slot": 1, "plugin": "maximizer"})),
+            point(0, 0.0),
+            point(end - 1, 1.0),
+            point(end, 0.0),
+        ],
+    );
+    run(&mut e, &[("track.commit", json!({"tracks": ["Vox"]}))]);
+    let new = e.session().tracks.iter().find(|t| t.name == "Vox.cm").unwrap();
+    let points = &new.automation[0].points;
+    assert!(points.windows(2).all(|w| w[0].at < w[1].at) && points.iter().all(|p| p.at <= end), "{points:?}");
 }
 
 /// They are not in the new clip, so they can still be changed.

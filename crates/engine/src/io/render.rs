@@ -2,7 +2,7 @@ use super::import::add_source;
 #[cfg(test)]
 use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi_bytes};
 use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
-use soundcraft_model::{AutoParam, Mixer};
+use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, Mixer};
 
 /// Render one track and reject unreadable streamed media before replacing or exporting audio.
 pub(crate) fn render_track_checked(
@@ -150,8 +150,103 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     Ok(true)
 }
 
-/// Commit a track's inserts into a new audio track (Track › Commit).
-pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
+/// The mixer reads these behind Delay Compensation, so when they act depends on the slowest track of the mix.
+fn read_behind_compensation(param: &AutoParam) -> bool {
+    matches!(param, AutoParam::Pan(_) | AutoParam::SendLevel(_))
+}
+
+/// Move the curve of `lane` along with the sound it acts on. Each `(from, by)` holds from sample `from` to the next one's:
+/// there the lane takes the value that it had `by` samples earlier. The first is at 0. What ends up before 0 or past
+/// the end of the timeline is cut off there, so that no two points come to the same time.
+fn move_curve(lane: &mut AutomationLane, moves: &[(Samples, Samples)]) {
+    let points = &lane.points;
+    // A lane that the mixer can't read in order stays as it is.
+    if moves.iter().all(|&(_, by)| by == 0)
+        || points.is_empty()
+        || points.iter().any(|p| !p.value.is_finite())
+        || points.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| a.at > b.at))
+    {
+        return;
+    }
+    let mut moved = Vec::with_capacity(points.len());
+    for (i, &(from, by)) in moves.iter().enumerate() {
+        let next = moves.get(i + 1).map(|&(next, _)| next);
+        let last = next.map_or(soundcraft_time::MAX_POSITION, |next| next.saturating_sub(1).min(soundcraft_time::MAX_POSITION));
+        if from > last {
+            continue;
+        }
+        let to = |p: &AutomationPoint| p.at.saturating_add(by);
+        let start = points.partition_point(|p| to(p) < from);
+        let end = points.partition_point(|p| to(p) <= last);
+        let inside = points.get(start..end).unwrap_or_default();
+        let held = |at: Samples| AutomationPoint { at, value: lane.value_at(at.saturating_sub(by), 0.0) };
+        // The curve is held at an edge where it jumps to another delay, or where points were cut off.
+        if (i > 0 || start > 0) && inside.first().is_none_or(|p| to(p) != from) {
+            moved.push(held(from));
+        }
+        moved.extend(inside.iter().map(|p| AutomationPoint { at: to(p), value: p.value }));
+        if (next.is_some() || end < points.len()) && last > from && inside.last().is_none_or(|p| to(p) != last) {
+            moved.push(held(last));
+        }
+    }
+    lane.points = moved;
+}
+
+/// Commit the inserts of each of `tracks` into a new audio track (Track › Commit). Returns the new tracks.
+pub fn commit_tracks(e: &mut Engine, tracks: &[TrackId]) -> Result<Vec<TrackId>> {
+    let mut committed = Vec::new();
+    for &t in tracks {
+        committed.extend(commit_track(e, t)?);
+    }
+    follow_compensation(e, &committed);
+    Ok(committed.iter().map(|c| c.track).collect())
+}
+
+/// A new track of a Commit, and the delay that its clip is made of (see [`soundcraft_mix::PreFader`]).
+struct Committed {
+    track: TrackId,
+    head: Samples,
+    late: Vec<(Samples, Samples)>,
+}
+
+/// Move the curves that are read behind Delay Compensation. That is known only now that all of the Commit is done: the
+/// tracks wait for the slowest one, which may have been committed.
+fn follow_compensation(e: &mut Engine, committed: &[Committed]) {
+    let s = e.session();
+    let routed = |c: &Committed| {
+        s.track(c.track).is_some_and(|t| t.automation.iter().any(|lane| read_behind_compensation(&lane.param) && !lane.points.is_empty()))
+    };
+    let delayed = committed.iter().any(|c| c.head != 0 || c.late.iter().any(|&(_, by)| by != 0));
+    // Without Delay Compensation nothing waits, and these curves act where they did.
+    if !s.edit.delay_compensation || !delayed || !committed.iter().any(routed) {
+        return;
+    }
+    // How long the tracks wait now, and how long they waited for a track other than the one at hand.
+    let now = soundcraft_mix::compensation_delay(s);
+    let waited: Vec<Samples> =
+        (0..committed.len()).map(|i| committed.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, c)| c.head).fold(now, Samples::max)).collect();
+    let s = e.session_mut();
+    for (c, waited) in committed.iter().zip(waited) {
+        let mut moves: Vec<(Samples, Samples)> = c
+            .late
+            .iter()
+            .enumerate()
+            .map(|(i, &(from, late))| {
+                let own = c.head.saturating_add(late);
+                let by = own.min(waited).saturating_sub(c.head).saturating_sub(waited.saturating_sub(now));
+                // The mixer reads these `now` samples behind the clip.
+                (if i == 0 { 0 } else { from.saturating_add(now) }, by)
+            })
+            .collect();
+        moves.dedup_by_key(|&mut (_, by)| by);
+        let Some(track) = s.track_mut(c.track) else { continue };
+        for lane in track.automation.iter_mut().filter(|lane| read_behind_compensation(&lane.param)) {
+            move_curve(lane, &moves);
+        }
+    }
+}
+
+fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<Committed>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
     // A MIDI track with an instrument of its own sounds as an instrument track does.
@@ -181,19 +276,27 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         return Err(too_long());
     }
     let range = Range::new(0, end);
-    let audio = render_track_checked(s, t, range, &tr.name, soundcraft_mix::render_track_pre_fader)?;
+    let (mut head, mut late) = (0, Vec::new());
+    let audio = render_track_checked(s, t, range, &tr.name, |s, t, range| {
+        let render = soundcraft_mix::render_track_pre_fader(s, t, range);
+        (head, late) = (render.head, render.late);
+        render.audio
+    })?;
     if audio.len() != fmt.channels() || audio.iter().any(|channel| channel.len() != frames) {
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }
     let name = format!("{}.cm", tr.name);
     let (mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
-    // With Delay Compensation off the clip keeps the delay of the inserts. The mixer read the pan and mute of sends
-    // where the sound comes from (docs/send-automation.md), which it can't tell from a clip: move their points along.
-    let of_a_send = |param: &AutoParam| matches!(param, AutoParam::SendPan(_) | AutoParam::SendMute(_));
-    if automation.iter().any(|lane| of_a_send(&lane.param)) {
-        let delay = soundcraft_mix::pre_fader_delay(s, t);
-        for point in automation.iter_mut().filter(|lane| of_a_send(&lane.param)).flat_map(|lane| &mut lane.points) {
-            point.at = point.at.saturating_add(delay).min(soundcraft_time::MAX_POSITION);
+    automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
+    // The curves stay on the same sound. The mixer reads the pan and mute of sends where the sound comes from
+    // (docs/send-automation.md), which it can't tell from a clip, so they move by how late the clip is. Volume, trim
+    // and mute it reads at the fader, behind the inserts: they move by what was taken off the head of the clip.
+    for lane in &mut automation {
+        match lane.param {
+            AutoParam::SendPan(_) | AutoParam::SendMute(_) => move_curve(lane, &late),
+            // See `follow_compensation`.
+            _ if read_behind_compensation(&lane.param) => {}
+            _ => move_curve(lane, &[(0, head.saturating_neg())]),
         }
     }
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
@@ -210,7 +313,6 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         // fader on goes to the new track, with its automation (the trim lane has a slot of its own).
         let Mixer { input, record_arm, input_monitor, trim_db, phase_invert, inserts, .. } = ntr.mixer.clone();
         ntr.mixer = Mixer { input, record_arm, input_monitor, trim_db, phase_invert, inserts, ..mixer };
-        automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
         ntr.automation = automation;
         if let Some(pl) = ntr.playlist_mut() {
             pl.clips.push(Clip::audio(cid, name, src, 0, 0, range.len()));
@@ -220,7 +322,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         old.inactive = true;
         old.hidden = true;
     }
-    Ok(Some(nt))
+    Ok(Some(Committed { track: nt, head, late }))
 }
 
 pub fn sanitize_name(n: &str) -> String {

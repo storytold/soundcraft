@@ -12,25 +12,29 @@ pub const MAX_RENDER_SAMPLES: usize = 1 << 29;
 /// order). The mix's delay-compensation latency is removed, so the result lines up with the
 /// timeline.
 pub fn render_range(s: &Session, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, None, range, block)
+    render_in_memory(s, None, range, block, |_, _| {})
 }
 
 /// Offline render of one bus over `range` (planar, the bus format's channel count).
 /// The compensation delay written onto the bus is removed (track inserts, and the aux returns
 /// when an aux returns onto it), so the bus lines up with the timeline. An unknown bus is silent.
 pub fn render_bus(s: &Session, bus: BusId, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, Some(bus), range, block)
+    render_in_memory(s, Some(bus), range, block, |_, _| {})
 }
 
-fn render_in_memory(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Vec<Vec<f32>> {
+/// `after` is called behind each block, with the render and the number of samples rendered before the block.
+fn render_in_memory(s: &Session, bus: Option<BusId>, range: Range, block: usize, mut after: impl FnMut(&RangeRender, usize)) -> Vec<Vec<f32>> {
     let nch = source_channels(s, bus);
     let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / nch.max(1));
     let mut out: Vec<Vec<f32>> = (0..nch).map(|_| Vec::with_capacity(len)).collect();
     let mut render = RangeRender::new(s, bus, Range::new(range.start, range.start + len as i64), block);
+    let mut before = 0;
     while let Some((chunk, n)) = render.next_block(s) {
         for (o, c) in out.iter_mut().zip(chunk) {
             o.extend_from_slice(c.get(..n).unwrap_or_default());
         }
+        after(&render, before);
+        before = render.done;
     }
     out
 }
@@ -264,33 +268,57 @@ fn render_selected_clips(s: &Session, track: TrackId, range: Range, only: Option
     out
 }
 
-/// Render one track through its inserts (pre-fader) — Commit / Freeze.
-pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> {
-    let mut out = render_range(&pre_fader_session(s, track), range, 1024);
-    // Mono tracks: fold back to one channel (undo the centre pan law).
-    if s.track(track).is_some_and(|t| t.channels() == 1)
-        && let Some(l) = out.first().cloned()
-    {
-        let g = std::f32::consts::SQRT_2;
-        out = vec![l.iter().map(|x| x * g).collect()];
-    }
-    out
+/// The audio of [`render_track_pre_fader`], and how it lies against the timeline.
+pub struct PreFader {
+    /// Planar, in the track's channel format.
+    pub audio: Vec<Vec<f32>>,
+    /// The delay taken off the head of the render: that of the first block while Delay Compensation is on, else 0.
+    pub head: Samples,
+    /// `(from, by)`: from sample `from` of the audio on, it is `by` samples behind the timeline. The first is at 0 and
+    /// each further one is a change of the delay of the instrument and inserts. With Delay Compensation off `by` is
+    /// that delay; with it on, how far the delay is from [`PreFader::head`].
+    pub late: Vec<(Samples, Samples)>,
 }
 
-/// How many samples behind the timeline the audio of [`render_track_pre_fader`] is: the delay of the track's
-/// instrument and inserts, which stays in the render while Delay Compensation is off. 0 while it is on.
-pub fn pre_fader_delay(s: &Session, track: TrackId) -> Samples {
-    if s.edit.delay_compensation {
+/// Render one track through its inserts (pre-fader) — Commit / Freeze.
+pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreFader {
+    let mut head = 0;
+    let mut late: Vec<(Samples, Samples)> = Vec::new();
+    let mut audio = render_in_memory(&pre_fader_session(s, track), None, range, 1024, |render, before| {
+        // A block that ends inside the head that is taken off left nothing in the audio.
+        if render.done <= render.latency {
+            return;
+        }
+        head = Samples::try_from(render.latency).unwrap_or(Samples::MAX);
+        let age = match render.eng.strips.get(&track).map(|strip| strip.send_post_age) {
+            Some(SignalAge::Known(age)) => Samples::try_from(age).unwrap_or(Samples::MAX),
+            _ => 0,
+        };
+        let by = age.saturating_sub(head);
+        if late.last().is_none_or(|&(_, last)| last != by) {
+            late.push((Samples::try_from(before.saturating_sub(render.latency)).unwrap_or(Samples::MAX), by));
+        }
+    });
+    // Mono tracks: fold back to one channel (undo the centre pan law).
+    if s.track(track).is_some_and(|t| t.channels() == 1)
+        && let Some(l) = audio.first().cloned()
+    {
+        let g = std::f32::consts::SQRT_2;
+        audio = vec![l.iter().map(|x| x * g).collect()];
+    }
+    PreFader { audio, head, late }
+}
+
+/// How long Delay Compensation makes the tracks of the mix of `s` wait at the start of the timeline: as long as the
+/// slowest of them needs. 0 while it is off.
+pub fn compensation_delay(s: &Session) -> Samples {
+    if !s.edit.delay_compensation {
         return 0;
     }
-    let solo = pre_fader_session(s, track);
-    // One block: it settles the latency of the plugins, as for the render.
-    let mut first = RangeRender::new(&solo, None, Range::new(0, 1024), 1024);
-    first.next_block(&solo);
-    match first.eng.strips.get(&track).map(|strip| strip.send_post_age) {
-        Some(SignalAge::Known(age)) => Samples::try_from(age).unwrap_or(Samples::MAX),
-        _ => 0,
-    }
+    // One block: it settles the latency of the plugins, as for a render.
+    let mut first = RangeRender::new(s, None, Range::new(0, 1024), 1024);
+    first.next_block(s);
+    Samples::try_from(first.eng.track_latency).unwrap_or(Samples::MAX)
 }
 
 /// The session in which only `track` plays, and only up to its fader.

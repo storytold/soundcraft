@@ -1717,13 +1717,7 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
-    let mut out = Vec::new();
-    for t in tracks {
-        if let Some(id) = crate::io::commit_track(e, t)? {
-            out.push(id);
-        }
-    }
-    Ok(json!({"tracks": out}))
+    Ok(json!({"tracks": crate::io::commit_tracks(e, &tracks)?}))
 }
 
 fn bypass_inserts(e: &mut Engine, p: &Value) -> Result<Value> {
