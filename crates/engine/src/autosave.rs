@@ -395,7 +395,11 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     let origin = left.origin.clone().filter(|o| !saved_since(Path::new(o), left.saved, origin_len));
     if let Some(home) = origin.as_deref().and_then(|o| Path::new(o).parent()) {
         for src in s.sources.iter_mut().filter(|src| !src.unsaved && !crate::io::linked(src)) {
-            if let Ok(rel) = Path::new(&src.path).strip_prefix(home) {
+            // A folder saved in before can lie inside this one: its audio keeps its full path, so
+            // the next save copies it in.
+            if let Ok(rel) = Path::new(&src.path).strip_prefix(home)
+                && rel.starts_with("Audio Files")
+            {
                 src.path = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
             }
         }
@@ -868,6 +872,37 @@ mod tests {
         let mut r = Engine::default();
         assert_eq!(recover(&mut r, &leftovers(&dir.0.join("Autosave"))[0]).unwrap(), Vec::<String>::new());
         assert_eq!(levels(&r), [0.5, -0.25]);
+    }
+
+    /// The folder saved in before can lie inside the new one. The recovered session, saved again,
+    /// has its audio in its own `Audio Files`, so the old folder can go.
+    #[test]
+    fn a_session_undone_past_a_save_as_to_the_folder_above_keeps_its_audio() {
+        let dir = Gone(folder("autosave-undone-to-above"));
+        let old = dir.0.join("Film/Old");
+        let above = dir.0.join("Film/Song.scraft");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &old.join("Song.scraft").to_string_lossy()).unwrap();
+        let before = e.session_arc();
+        e.session_mut().comments = "an edit".into();
+        e.push_undo("Edit", before);
+        crate::io::save_session(&mut e, &above.to_string_lossy()).unwrap();
+        backdate(&above);
+        e.undo();
+
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let left = leftovers(&dir.0.join("Autosave")).remove(0);
+        let mut r = Engine::default();
+        recover(&mut r, &left).unwrap();
+        crate::io::save_session(&mut r, &above.to_string_lossy()).unwrap();
+
+        std::fs::remove_dir_all(&old).unwrap();
+        let mut again = Engine::default();
+        assert_eq!(open_session(&mut again, &above).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&again), [0.5]);
     }
 
     /// Audio away on a drive during a crash is found again once the drive is back, also after the
