@@ -1445,6 +1445,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     } else {
                         ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
+                        if app.engine.has_unsaved_recording() {
+                            let lost = crate::localization::text("The new recording isn't saved yet. If you don't save, it will be lost.");
+                            ui.label(egui::RichText::new(lost).font(bold(13.0)));
+                        }
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button(crate::localization::text("Don't Save")).clicked() {

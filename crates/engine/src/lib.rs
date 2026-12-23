@@ -30,7 +30,7 @@ mod selection_repeat;
 mod undo_options;
 
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, Session, Track, TrackHeight, TrackId, ZoomState};
+use soundcraft_model::{Clip, ClipId, Session, SourceId, Track, TrackHeight, TrackId, ZoomState};
 use soundcraft_time::Samples;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -281,6 +281,22 @@ struct MergeStart {
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
 const MAX_OFFERED_IMPORTS: usize = 4;
 
+/// A recorded take, by what stands for it in the session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    Audio(SourceId),
+    Midi(ClipId),
+}
+
+impl Recorded {
+    fn is_in(self, s: &Session) -> bool {
+        match self {
+            Self::Audio(id) => s.sources.iter().any(|src| src.id == id),
+            Self::Midi(id) => s.all_clips().any(|c| c.id == id),
+        }
+    }
+}
+
 /// Engine state: the document, history, clipboard and transport plumbing.
 pub struct Engine {
     /// This computer's Media Folders, from its preferences.
@@ -320,6 +336,8 @@ pub struct Engine {
     dirty: bool,
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
+    /// What recording placed in this session since it was opened, saved or not.
+    recorded: Vec<Recorded>,
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
@@ -482,6 +500,7 @@ impl Engine {
             #[cfg(any(unix, windows))]
             defer_catalog: false,
             saved: Arc::clone(&doc),
+            recorded: Vec::new(),
             doc,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -705,6 +724,7 @@ impl Engine {
         self.transport_requests.push(TransportRequest::ResetSession);
         self.doc = Arc::new(s);
         self.saved = Arc::clone(&self.doc);
+        self.recorded.clear();
         self.undo.clear();
         self.redo.clear();
         self.renew_state_generations();
@@ -755,6 +775,24 @@ impl Engine {
         self.dirty_at.set((self.revision, dirty));
         dirty
     }
+    /// Remembers clips recording just placed, for [`Self::has_unsaved_recording`].
+    pub(crate) fn note_recorded(&mut self, clips: &[ClipId]) {
+        for id in clips {
+            let Some(clip) = self.doc.all_clips().find(|c| c.id == *id) else { continue };
+            // Audio by its source: that stays in the session when its clip is split, consolidated or cleared.
+            let take = clip.source().map_or(Recorded::Midi(*id), Recorded::Audio);
+            if !self.recorded.contains(&take) {
+                self.recorded.push(take);
+            }
+        }
+    }
+
+    /// Whether the session holds a recording that the session as last saved doesn't, so closing
+    /// without saving loses it.
+    pub fn has_unsaved_recording(&self) -> bool {
+        self.recorded.iter().any(|take| take.is_in(&self.doc) && !take.is_in(&self.saved))
+    }
+
     pub fn mark_clean(&mut self) {
         self.dirty = false;
         self.saved = Arc::clone(&self.doc);

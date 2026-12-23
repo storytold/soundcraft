@@ -337,6 +337,7 @@ pub fn add_midi_recording_from(
     if !out.clips.is_empty() && !same_pass {
         e.push_undo("Record", before);
     }
+    e.note_recorded(&out.clips);
     out
 }
 
@@ -399,6 +400,7 @@ mod tests {
         let range = Range::new(48_000, 96_000);
         let before = e.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
         let take = add_midi_recording(&mut e, range, &events, &devices, false);
+        assert!(e.has_unsaved_recording());
         assert_eq!((before, take.clips.len(), take.gaps), (0, 2, 0), "the track whose device was silent gets no clip");
         let keys = sequence(&e, all, range);
         let notes: Vec<(u8, u8, i64, i64, u8)> = keys.notes.iter().map(|n| (n.channel, n.pitch, n.start, n.length, n.release_velocity)).collect();
