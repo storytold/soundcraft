@@ -1,5 +1,7 @@
 use super::bundle::Bundle;
-use super::events::{Event, RawEvent, ReadCursor, in_events_get, in_events_size, istream_read, out_events_try_push, transport_event};
+use super::events::{
+    Event, RawEvent, ReadCursor, Report, in_events_get, in_events_size, istream_read, out_events_try_push, queue_report, transport_event,
+};
 use super::gui::GuiLink;
 use super::host::HostState;
 use super::{
@@ -104,7 +106,7 @@ pub(crate) struct Instance {
     pub(super) gui: Arc<GuiLink>,
     pub(super) raw: Vec<RawEvent>,
     /// Parameter values the plugin reported through output events in the current `process`.
-    pub(super) out_params: Vec<(u32, f64)>,
+    pub(super) out_params: Vec<Report>,
     pub(super) active: bool,
     pub(super) processing: bool,
     pub(super) max_frames: usize,
@@ -379,9 +381,7 @@ impl Instance {
             size: Some(in_events_size),
             get: Some(in_events_get),
         };
-        self.out_params.clear();
-        let out_events =
-            clap_output_events { ctx: (&mut self.out_params as *mut Vec<(u32, f64)>).cast::<c_void>(), try_push: Some(out_events_try_push) };
+        let out_events = clap_output_events { ctx: (&mut self.out_params as *mut Vec<Report>).cast::<c_void>(), try_push: Some(out_events_try_push) };
         let transport = transport.map(transport_event);
         let p = clap_process {
             steady_time,
@@ -402,14 +402,9 @@ impl Instance {
         if !self.out_params.is_empty()
             && let Ok(mut edits) = self.state.edits.try_lock()
         {
-            // Never blocks or grows: a busy UI or a full queue drops the edits.
-            for &e in &self.out_params {
-                if edits.len() < edits.capacity() {
-                    edits.push(e);
-                }
-            }
+            // Never blocks or grows. A full queue drops values, and keeps gestures for the next block.
+            self.out_params.retain(|&e| !queue_report(&mut edits, e) && !matches!(e, Report::Value(..)));
         }
-        self.out_params.clear();
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }
     }
 }

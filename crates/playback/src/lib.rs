@@ -595,6 +595,20 @@ impl Player {
         out
     }
 
+    /// The parameters someone is moving in an open plugin editor, or let go of since the last call
+    /// (see `PluginEditor::gestures`). Call after [`Player::idle`]. Nobody can hold a control of a
+    /// closed editor, so whatever its plugin says about one is dropped.
+    pub fn gestures(&self) -> Vec<(TrackId, usize, soundcraft_dsp::ParamGesture)> {
+        let mut out = Vec::new();
+        for (&(t, slot), e) in self.side().editors.iter_mut() {
+            let gestures = e.gestures();
+            if e.is_open() {
+                out.extend(gestures.into_iter().map(|g| (t, slot, g)));
+            }
+        }
+        out
+    }
+
     /// True when the plugin in this slot has an editor window. Parameter-only handles (Audio Units)
     /// stay in the map so text can be read, and do not count.
     pub fn has_editor(&self, track: TrackId, slot: usize) -> bool {
@@ -652,6 +666,12 @@ impl Player {
     /// (see `PluginEditor::value_text`). Main thread only.
     pub fn editor_value_text(&self, track: TrackId, slot: usize, id: &str, value: f32) -> Option<String> {
         self.side().editors.get_mut(&(track, slot))?.value_text(id, value)
+    }
+
+    /// A parameter's value in the live plugin, as its editor handle reads it (`None` for a built-in
+    /// plugin, which has none). Main thread only.
+    pub fn editor_param(&self, track: TrackId, slot: usize, id: &str) -> Option<f32> {
+        self.side().editors.get(&(track, slot))?.param(id)
     }
 
     /// Start playback at `from`, stopping at `end`, or looping `looped`. Like [`Player::stop`], it

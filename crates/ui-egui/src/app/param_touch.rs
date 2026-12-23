@@ -1,0 +1,491 @@
+//! Plugin parameters under someone's hand, for the automation pass ([`SoundApp::write_automation`]).
+//!
+//! Only two things count as a hand: a gesture a plugin reports from its own open editor, and a
+//! control moved in SoundCraft's plugin windows. A value that changes any other way (the plugin's
+//! modulation, a preset, a command, automation playing back) is never written into a lane.
+
+use super::{SoundApp, TrackId};
+use crate::edit_window::automation_id;
+use soundcraft_model::{AutoParam, AutomationMode, INSTRUMENT_AUTO_SLOT, TrackPlugins as _};
+
+/// One parameter someone moved, by track and lane id, while it matters to the pass.
+#[derive(Debug, Clone)]
+pub(crate) struct ParamTouch {
+    /// The plugin it was moved on, by id and state generation: another one in the slot since may
+    /// well have a parameter of the same id.
+    plugin: (String, u64),
+    /// The last value it was given by hand.
+    pub(crate) value: f32,
+    /// What it was before that: what a lane with no points plays.
+    pub(crate) before: f32,
+    held: bool,
+    /// Moved since the pass last wrote, so a click shorter than a write step is still written.
+    fresh: bool,
+    /// Written in this pass: Latch and Write go on writing it.
+    latched: bool,
+    /// Still held from before a loop wrap: writes nothing until it is let go, like a fader.
+    muted: bool,
+    /// Moved in one of SoundCraft's own windows, where it is held while the pointer is down.
+    panel: bool,
+}
+
+pub(crate) type ParamTouches = std::collections::HashMap<(TrackId, String), ParamTouch>;
+
+/// The lane of a parameter of the plugin in `slot` (an insert, or [`soundcraft_mix::INSTRUMENT_SLOT`]).
+fn lane_of(slot: usize, param: &str) -> Option<AutoParam> {
+    let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { INSTRUMENT_AUTO_SLOT } else { u8::try_from(slot).ok()? };
+    Some(AutoParam::Plugin { slot, param: param.to_string() })
+}
+
+impl SoundApp {
+    /// Takes in what is held in the plugins' own editors. Call before the edits that came with it
+    /// reach the session, while that still has each parameter's earlier value.
+    pub(crate) fn note_editor_gestures(&mut self, gestures: Vec<(TrackId, usize, soundcraft_dsp::ParamGesture)>) {
+        let mut held = std::collections::HashSet::new();
+        for (t, slot, g) in gestures {
+            // From the editor of an instance this slot has since been given a new one for.
+            let live = self.player.as_ref().and_then(|p| p.state_generation(t, slot));
+            if !g.value.is_finite() || live.is_some_and(|l| l != self.engine.state_generation(t, slot)) {
+                continue;
+            }
+            let Some(lane) = lane_of(slot, &g.id) else { continue };
+            let key = (t, automation_id(&lane));
+            // A group member's plugin may answer a linked value with a whole gesture of its own.
+            let held_until_now = self.touched_params.get(&key).is_some_and(|p| p.held);
+            if !g.held && !held_until_now && self.linked_echoes.is_echo(&(t, slot, g.id.clone()), g.value) {
+                continue;
+            }
+            if g.held {
+                held.insert(key.clone());
+            }
+            self.touch(key, (slot, &lane), (g.before, g.value), g.held, false);
+        }
+        // Not reported any more: the editor closed, or its plugin was replaced.
+        for (key, touch) in &mut self.touched_params {
+            if !touch.panel && !held.contains(key) {
+                touch.let_go();
+            }
+        }
+    }
+
+    /// A parameter's control was moved to `value` in one of SoundCraft's own plugin windows. Call
+    /// before the edit reaches the session.
+    pub(crate) fn touch_panel_param(&mut self, t: TrackId, slot: usize, param: &str, value: f32) {
+        if let Some(lane) = lane_of(slot, param) {
+            let before = self.player.as_ref().and_then(|p| p.editor_param(t, slot, param));
+            self.touch((t, automation_id(&lane)), (slot, &lane), (before, value), self.pointer_down, true);
+        }
+    }
+
+    /// `values` are the parameter's before the move, as far as the live plugin tells, and now.
+    fn touch(&mut self, key: (TrackId, String), (slot, lane): (usize, &AutoParam), values: (Option<f32>, f32), held: bool, panel: bool) {
+        let (before, value) = values;
+        let Some(plugin) = self.plugin_in(key.0, slot) else { return };
+        if let Some(touch) = self.touched_params.get_mut(&key).filter(|p| p.plugin == plugin && (p.held || p.latched)) {
+            // A control that only stays where it is has nothing new to write once it is let go.
+            touch.fresh |= !touch.muted && (held || !touch.held || touch.value != value);
+            (touch.value, touch.panel) = (value, panel);
+            if held {
+                touch.held = true;
+            } else {
+                touch.let_go();
+            }
+            return;
+        }
+        let before = self.stored_param(key.0, lane).or(before).unwrap_or(value);
+        self.touched_params.insert(key, ParamTouch { plugin, value, before, held, fresh: true, latched: false, muted: false, panel });
+    }
+
+    /// Which plugin is in `slot`: its id and state generation.
+    fn plugin_in(&self, t: TrackId, slot: usize) -> Option<(String, u64)> {
+        let track = self.engine.session().track(t)?;
+        let plugin = if slot == soundcraft_mix::INSTRUMENT_SLOT { track.instrument.as_ref() } else { track.mixer.inserts.get(slot)?.as_ref() }?;
+        Some((plugin.plugin.clone(), self.engine.state_generation(t, slot)))
+    }
+
+    /// Ends the lanes of parameters whose plugin was taken out or replaced: the curve from before
+    /// the pass plays on from `at`, and nothing the old plugin was given is written for the new one.
+    pub(crate) fn drop_replaced_params(&mut self, at: soundcraft_time::Samples) {
+        let slot_of = |id: &str| match soundcraft_model::parse_auto_param(id)? {
+            AutoParam::Plugin { slot: INSTRUMENT_AUTO_SLOT, .. } => Some(soundcraft_mix::INSTRUMENT_SLOT),
+            AutoParam::Plugin { slot, .. } => Some(usize::from(slot)),
+            _ => None,
+        };
+        let same = |(t, id): &(TrackId, String), p: &ParamTouch| slot_of(id).and_then(|s| self.plugin_in(*t, s)).is_some_and(|now| now == p.plugin);
+        let gone: Vec<(TrackId, String)> = self.touched_params.iter().filter(|(k, p)| !same(k, p)).map(|(k, _)| k.clone()).collect();
+        for key in gone {
+            self.touched_params.remove(&key);
+            self.end_lane(&key, at);
+        }
+    }
+
+    /// A plugin parameter's value in the session; a built-in plugin plays its default for one it
+    /// doesn't store. A third-party plugin's own value is not known here, and its default may be
+    /// far from it.
+    fn stored_param(&self, t: TrackId, lane: &AutoParam) -> Option<f32> {
+        let AutoParam::Plugin { slot, param } = lane else { return None };
+        let plugin = self.engine.session().track(t)?.plugin_at(*slot)?;
+        plugin.params.get(param).copied().or_else(|| Some(soundcraft_dsp::plugin_info(&plugin.plugin)?.param(param)?.default))
+    }
+
+    /// The value the pass has for a plugin lane now.
+    pub(crate) fn plugin_level_now(&self, t: TrackId, param: &str) -> Option<f32> {
+        let touched = self.touched_params.get(&(t, param.to_string())).map(|p| p.value);
+        touched.or_else(|| self.stored_param(t, &soundcraft_model::parse_auto_param(param)?))
+    }
+
+    /// The pointer is up: nothing in SoundCraft's own windows is held.
+    pub(crate) fn release_panel_params(&mut self) {
+        if !self.pointer_down {
+            self.touched_params.values_mut().filter(|p| p.panel).for_each(ParamTouch::let_go);
+        }
+    }
+
+    /// The plugin lanes the pass writes now, by the track's mode. Unlike a fader, a parameter
+    /// nobody touched is not written in Write: a plugin has hundreds, and most have no lane.
+    pub(crate) fn plugin_points(&mut self, points: &mut Vec<(TrackId, String, f32, AutomationMode)>) {
+        use AutomationMode as M;
+        let session = self.engine.session();
+        self.touched_params.retain(|(t, id), touch| {
+            let Some(AutoParam::Plugin { slot, param }) = soundcraft_model::parse_auto_param(id) else { return false };
+            let Some(track) = session.track(*t) else { return false };
+            let Some(info) = track.plugin_at(slot).and_then(|i| crate::mix_window::plugin_info(&i.plugin)) else { return false };
+            let Some(info) = info.param(&param) else { return false };
+            let now = !touch.muted && (touch.held || touch.fresh);
+            touch.fresh = false;
+            let mode = track.mixer.automation_mode;
+            let writes = match mode {
+                M::Touch => now,
+                M::Write | M::Latch | M::TouchLatch => now || touch.latched,
+                _ => false,
+            };
+            if writes && info.automatable {
+                touch.latched = true;
+                points.push((*t, id.to_string(), touch.value, mode));
+            } else if mode != M::Touch {
+                // Not a writing mode: one switched to later starts from what is held then.
+                (touch.before, touch.latched) = (touch.value, false);
+            }
+            true
+        });
+    }
+
+    /// No pass is running: only what is still held is kept, and starts the next pass from the
+    /// value it has.
+    pub(crate) fn settle_params(&mut self) {
+        self.touched_params.retain(|_, p| p.held);
+        for p in self.touched_params.values_mut() {
+            (p.before, p.fresh, p.latched, p.muted) = (p.value, false, false, false);
+        }
+    }
+
+    /// Whether the pass wrote a plugin lane, so Stop has it to finish.
+    pub(crate) fn params_written(&self) -> bool {
+        self.touched_params.values().any(|p| p.latched)
+    }
+
+    /// The loop wrapped: outside Write, a lane is written again only once touched again.
+    pub(crate) fn wrap_params(&mut self) {
+        let session = self.engine.session();
+        for ((t, _), p) in &mut self.touched_params {
+            if session.track(*t).is_none_or(|t| t.mixer.automation_mode != AutomationMode::Write) {
+                (p.latched, p.fresh, p.muted) = (false, false, p.held);
+            }
+        }
+    }
+}
+
+impl ParamTouch {
+    fn let_go(&mut self) {
+        (self.held, self.muted) = (false, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SoundApp, TrackId};
+    use serde_json::json;
+    use soundcraft_dsp::ParamGesture;
+    use soundcraft_mix::INSTRUMENT_SLOT;
+    use soundcraft_model::{AutomationLane, parse_auto_param};
+    use soundcraft_time::Samples;
+    use std::sync::{Arc, Mutex};
+
+    const THRESHOLD: &str = "plugin:b:threshold";
+    /// The old curve, and the static value under it.
+    const OLD: f32 = -40.0;
+
+    /// The demo's Kick in `mode`, playing from 1 s, with a compressor in insert B whose threshold
+    /// has a flat lane. Returns the samples per second too.
+    fn playing(mode: &str) -> (SoundApp, TrackId, Samples) {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+        let sec = i64::from(app.engine.session().sample_rate.hz());
+        app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor", "params": {"threshold": OLD}})).unwrap();
+        for at in [0, 16 * sec] {
+            app.run("automation.set_point", json!({"track": kick.0, "param": THRESHOLD, "at": at, "value": OLD})).unwrap();
+        }
+        app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": mode})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        frames(&mut app, 20);
+        (app, kick, sec)
+    }
+
+    /// Plays on for `n` UI frames of 50 ms.
+    fn frames(app: &mut SoundApp, n: usize) {
+        for _ in 0..n {
+            app.handle_transport(0.05);
+            app.write_automation();
+        }
+    }
+
+    fn stop(app: &mut SoundApp) -> Samples {
+        app.run("transport.stop", json!({})).unwrap();
+        frames(app, 1);
+        app.engine.transport.position
+    }
+
+    /// What one poll of a plugin's editor brings while a hand moves its threshold.
+    fn turn(app: &mut SoundApp, t: TrackId, value: f32, held: bool) {
+        app.note_editor_gestures(vec![(t, 1, ParamGesture { id: "threshold".into(), value, before: None, held })]);
+        app.store_editor_changes(vec![(t, 1, "threshold".into(), value)], Vec::new());
+    }
+
+    fn lane(app: &SoundApp, t: TrackId, id: &str) -> Option<AutomationLane> {
+        app.engine.session().track(t).unwrap().lane(&parse_auto_param(id).unwrap()).cloned()
+    }
+
+    fn at(app: &SoundApp, t: TrackId, pos: Samples) -> f32 {
+        lane(app, t, THRESHOLD).unwrap().value_at(pos, 0.0)
+    }
+
+    #[test]
+    fn touch_writes_a_knob_only_while_it_is_held() {
+        let (mut app, kick, sec) = playing("touch");
+        let steps = app.engine.undo_history().len();
+        let grabbed = app.engine.transport.position;
+        turn(&mut app, kick, -20.0, true);
+        frames(&mut app, 10);
+        turn(&mut app, kick, -10.0, true);
+        frames(&mut app, 10);
+        turn(&mut app, kick, -10.0, false);
+        let released = app.engine.transport.position;
+        frames(&mut app, 20);
+        stop(&mut app);
+        assert_eq!(at(&app, kick, grabbed - 1), OLD);
+        assert_eq!(at(&app, kick, grabbed + sec / 4), -20.0);
+        assert_eq!(at(&app, kick, released), -10.0);
+        assert_eq!(at(&app, kick, released + sec / 2), OLD, "back on the old curve");
+        assert_eq!(app.engine.undo_history().len(), steps + 1, "the pass and the turn driving it are one step");
+    }
+
+    #[test]
+    fn latch_and_write_go_on_from_the_first_move() {
+        for mode in ["latch", "write"] {
+            let (mut app, kick, sec) = playing(mode);
+            let before = lane(&app, kick, THRESHOLD);
+            frames(&mut app, 5);
+            assert_eq!(lane(&app, kick, THRESHOLD), before, "{mode}: nothing is written before a hand moves it");
+            turn(&mut app, kick, -20.0, true);
+            frames(&mut app, 4);
+            turn(&mut app, kick, -20.0, false);
+            frames(&mut app, 20);
+            let end = stop(&mut app);
+            assert_eq!(at(&app, kick, end - sec / 4), -20.0, "{mode}");
+            if mode == "latch" {
+                assert_eq!(at(&app, kick, end + 1), OLD, "the old curve plays on after Stop");
+            }
+            assert!(lane(&app, kick, "plugin:b:ratio").is_none(), "{mode}: a parameter nobody moved gets no lane");
+        }
+    }
+
+    #[test]
+    fn a_value_no_hand_moved_is_never_written() {
+        for mode in ["touch", "latch", "write"] {
+            let (mut app, kick, _) = playing(mode);
+            let before = lane(&app, kick, THRESHOLD);
+            for v in [-30.0, -5.0, -25.0] {
+                // The plugin's own modulation, then a command.
+                app.store_editor_changes(vec![(kick, 1, "threshold".into(), v)], Vec::new());
+                frames(&mut app, 2);
+                app.run("mix.insert_param", json!({"track": kick.0, "slot": 1, "param": "threshold", "value": v - 1.0})).unwrap();
+                frames(&mut app, 2);
+            }
+            stop(&mut app);
+            assert_eq!(lane(&app, kick, THRESHOLD), before, "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_knob_turned_while_stopped_or_in_read_does_not_start_a_later_pass() {
+        let (mut app, kick, _) = playing("read");
+        let before = lane(&app, kick, THRESHOLD);
+        turn(&mut app, kick, -20.0, true);
+        frames(&mut app, 2);
+        turn(&mut app, kick, -20.0, false);
+        frames(&mut app, 2);
+        app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "latch"})).unwrap();
+        frames(&mut app, 4);
+        stop(&mut app);
+        turn(&mut app, kick, -15.0, true);
+        turn(&mut app, kick, -15.0, false);
+        frames(&mut app, 1);
+        app.run("transport.play", json!({})).unwrap();
+        frames(&mut app, 4);
+        stop(&mut app);
+        assert_eq!(lane(&app, kick, THRESHOLD), before);
+    }
+
+    #[test]
+    fn a_knob_held_over_the_loop_end_writes_nothing_until_it_is_grabbed_again() {
+        let (mut app, kick, sec) = playing("touch");
+        stop(&mut app);
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": 2 * sec, "end": 4 * sec})).unwrap();
+        app.run("options.loop_playback", json!({"value": true})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        frames(&mut app, 30);
+        turn(&mut app, kick, -20.0, true);
+        frames(&mut app, 20);
+        assert!(app.engine.transport.position < 3 * sec, "the loop wrapped");
+        turn(&mut app, kick, -15.0, true);
+        frames(&mut app, 4);
+        let wrapped = app.engine.transport.position;
+        assert_eq!(at(&app, kick, wrapped - sec / 10), OLD);
+        turn(&mut app, kick, -15.0, false);
+        turn(&mut app, kick, -12.0, true);
+        frames(&mut app, 4);
+        assert_eq!(at(&app, kick, app.engine.transport.position), -12.0, "grabbed again");
+    }
+
+    #[test]
+    fn a_control_in_our_own_window_writes_while_the_pointer_holds_it() {
+        let (mut app, _, sec) = playing("touch");
+        let synth = app.run("track.new", json!({"name": "Synth", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let t = TrackId(synth);
+        let info = soundcraft_dsp::plugin_info(&app.engine.session().track(t).unwrap().instrument.as_ref().unwrap().plugin).unwrap();
+        let p = info.params.iter().find(|p| p.choices.is_empty() && p.automatable).unwrap();
+        let (id, moved) = (format!("plugin:instrument:{}", p.id), if p.default == p.max { p.min } else { p.max });
+        app.run("mix.automation_mode", json!({"tracks": ["Synth"], "mode": "touch"})).unwrap();
+        app.pointer_down = true;
+        app.touch_panel_param(t, INSTRUMENT_SLOT, p.id, moved);
+        app.run("mix.instrument_param", json!({"track": synth, "param": p.id, "value": moved})).unwrap();
+        frames(&mut app, 10);
+        app.pointer_down = false;
+        let released = app.engine.transport.position;
+        frames(&mut app, 20);
+        stop(&mut app);
+        let lane = lane(&app, t, &id).expect("the instrument's parameter has a lane");
+        assert_eq!(lane.value_at(released, 0.0), moved);
+        assert_eq!(lane.value_at(released + sec / 2, 0.0), p.default, "back at the value it had before the pass");
+    }
+
+    #[test]
+    fn a_plugin_put_in_the_slot_meanwhile_does_not_take_over_the_ride() {
+        for mode in ["touch", "latch", "write"] {
+            let (mut app, kick, sec) = playing(mode);
+            turn(&mut app, kick, -20.0, true);
+            frames(&mut app, 4);
+            app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor", "params": {"threshold": -3.0}})).unwrap();
+            let replaced = app.engine.transport.position;
+            frames(&mut app, 40);
+            assert!(stop(&mut app) > replaced + sec);
+            assert_eq!(at(&app, kick, replaced - sec / 20), -20.0, "{mode}: the ride up to there stays");
+            assert_eq!(at(&app, kick, replaced + sec), OLD, "{mode}: nobody touched the new plugin");
+        }
+    }
+
+    #[test]
+    fn a_linked_value_echoed_by_the_plugin_is_not_a_hand() {
+        let (mut app, kick, _) = playing("touch");
+        turn(&mut app, kick, -20.0, true);
+        frames(&mut app, 4);
+        turn(&mut app, kick, -20.0, false);
+        frames(&mut app, 20);
+        app.run("mix.insert_param", json!({"track": kick.0, "slot": 1, "param": "threshold", "value": -5.0})).unwrap();
+        let now = app.clock_now();
+        app.linked_echoes.record((kick, 1, "threshold".into()), -5.0, now);
+        app.note_editor_gestures(vec![(kick, 1, ParamGesture { id: "threshold".into(), value: -5.0, before: None, held: false })]);
+        frames(&mut app, 20);
+        stop(&mut app);
+        assert!(lane(&app, kick, THRESHOLD).unwrap().points.iter().all(|p| p.value != -5.0));
+    }
+
+    #[test]
+    fn a_ride_starts_from_and_returns_to_what_the_plugin_had() {
+        let (mut app, kick, sec) = playing("read");
+        app.run("automation.clear", json!({"track": kick.0, "param": THRESHOLD})).unwrap();
+        turn(&mut app, kick, -20.0, true);
+        frames(&mut app, 2);
+        turn(&mut app, kick, -20.0, false);
+        frames(&mut app, 2);
+        app.run("mix.insert_param", json!({"track": kick.0, "slot": 1, "param": "threshold", "value": -5.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "touch"})).unwrap();
+        frames(&mut app, 2);
+        turn(&mut app, kick, -30.0, true);
+        frames(&mut app, 4);
+        turn(&mut app, kick, -30.0, false);
+        let released = app.engine.transport.position;
+        frames(&mut app, 20);
+        stop(&mut app);
+        assert_eq!(at(&app, kick, sec), -5.0, "a move before a command counts no more");
+        assert_eq!(at(&app, kick, released + sec / 2), -5.0);
+    }
+
+    #[test]
+    fn a_click_keeps_the_value_the_session_does_not_know() {
+        let (mut app, kick, _) = playing("latch");
+        // A third-party plugin whose session entry stores nothing.
+        let insert = app.engine.session_mut().track_mut(kick).unwrap().mixer.inserts[1].as_mut().unwrap();
+        (insert.plugin, insert.params) = ("vst3:unknown".into(), Default::default());
+        let lane = parse_auto_param(THRESHOLD).unwrap();
+        app.touch((kick, THRESHOLD.into()), (1, &lane), (Some(0.25), 1.0), false, false);
+        let touch = &app.touched_params[&(kick, THRESHOLD.to_string())];
+        assert_eq!((touch.before, touch.value), (0.25, 1.0));
+    }
+
+    #[derive(Default)]
+    struct Hand {
+        open: bool,
+        gestures: Vec<ParamGesture>,
+    }
+
+    /// A plugin editor that reports what the test puts in its `Hand`.
+    struct Editor(Arc<Mutex<Hand>>);
+
+    impl soundcraft_dsp::PluginEditor for Editor {
+        fn open(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn is_open(&self) -> bool {
+            self.0.lock().unwrap().open
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            self.0.lock().unwrap().gestures.iter().map(|g| (g.id.clone(), g.value)).collect()
+        }
+        fn gestures(&mut self) -> Vec<ParamGesture> {
+            self.0.lock().unwrap().gestures.clone()
+        }
+    }
+
+    #[test]
+    fn only_an_open_editor_can_hold_a_parameter() {
+        let (mut app, kick, _) = playing("latch");
+        let hand = Arc::new(Mutex::new(Hand {
+            open: true,
+            gestures: vec![ParamGesture { id: "threshold".into(), value: -20.0, before: None, held: true }],
+        }));
+        let player = soundcraft_playback::Player::new(Arc::new(app.engine.session().clone()));
+        player.set_editor(kick, 1, Box::new(Editor(hand.clone())));
+        app.player = Some(player);
+        let poll = |app: &mut SoundApp| {
+            app.editor_poll_due = true;
+            app.apply_editor_edits();
+            app.touched_params.get(&(kick, THRESHOLD.to_string())).map(|p| (p.held, p.value, p.before))
+        };
+        assert_eq!(poll(&mut app), Some((true, -20.0, OLD)), "held, with the value from before the move");
+        hand.lock().unwrap().open = false;
+        assert_eq!(poll(&mut app).map(|p| p.0), Some(false), "closed in the middle of a move");
+    }
+}

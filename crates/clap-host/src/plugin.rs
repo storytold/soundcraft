@@ -1,8 +1,8 @@
 //! `ClapPlugin`: a loaded CLAP instance behind the safe `soundcraft_dsp::Plugin` trait.
 
-use crate::ffi::{EVENT_CAP, Event, GuiLink, Instance, NotePort, PortBuffers, ProcessInput};
+use crate::ffi::{EVENT_CAP, Event, GuiLink, Instance, NotePort, PortBuffers, ProcessInput, Report, mouse_down};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
-use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport};
+use soundcraft_dsp::{GestureTracker, ParamGesture, Plugin, PluginEditor, PluginInfo, RawGesture, Transport};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -459,7 +459,7 @@ impl Plugin for ClapPlugin {
 
     fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
         let link = self.inst.gui()?;
-        Some(Box::new(ClapEditor { link, info: self.info, ids: self.ids.clone() }))
+        Some(Box::new(ClapEditor { link, info: self.info, ids: self.ids.clone(), gestures: GestureTracker::default() }))
     }
 
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
@@ -473,13 +473,34 @@ struct ClapEditor {
     link: Arc<GuiLink>,
     info: &'static PluginInfo,
     ids: Vec<u32>,
+    gestures: GestureTracker,
+}
+
+impl ClapEditor {
+    /// Notes the plugin's values, so a gesture can tell what a parameter was before it.
+    fn know_values(&mut self) {
+        for &id in &self.ids {
+            if let Some(v) = self.link.param_value(id) {
+                self.gestures.know(id, v);
+            }
+        }
+    }
 }
 
 impl PluginEditor for ClapEditor {
     fn open(&mut self) -> Result<(), String> {
+        // Just brought to the front: a control in it may be grabbed at once.
+        if self.link.is_open() {
+            return self.link.open(self.info.name);
+        }
         // Edits reported before the editor opened are stale.
         let _ = self.link.idle();
-        self.link.open(self.info.name)
+        self.gestures.clear();
+        let opened = self.link.open(self.info.name);
+        // What it reported while its window was made; the edits in it still reach the session.
+        self.gestures.opened();
+        self.know_values();
+        opened
     }
 
     fn close(&mut self) {
@@ -493,7 +514,19 @@ impl PluginEditor for ClapEditor {
     fn idle(&mut self) -> Vec<(String, f32)> {
         let raw = self.link.idle();
         let mut out: Vec<(String, f32)> = Vec::new();
-        for (cid, v) in raw {
+        for report in raw {
+            let (cid, v) = match report {
+                Report::Value(id, v) => (id, v),
+                Report::Begin(id) => {
+                    self.gestures.begin(id, mouse_down());
+                    continue;
+                }
+                Report::End(id) => {
+                    self.gestures.end(id);
+                    continue;
+                }
+            };
+            self.gestures.change(cid, v);
             let Some(i) = self.ids.iter().position(|&x| x == cid) else { continue };
             let Some(p) = self.info.params.get(i) else { continue };
             let v = p.clamp(v as f32);
@@ -503,7 +536,29 @@ impl PluginEditor for ClapEditor {
                 None => out.push((p.id.to_string(), v)),
             }
         }
+        if self.link.host().values_replaced.swap(false, Ordering::Relaxed) {
+            self.gestures.values_replaced();
+        }
         out
+    }
+
+    fn gestures(&mut self) -> Vec<ParamGesture> {
+        let stale = self.gestures.is_stale();
+        // The range of a control, in the plugin's own numbers.
+        let span = |id: u32| {
+            let p = self.ids.iter().position(|&x| x == id).and_then(|i| self.info.params.get(i));
+            p.map_or(0.0, |p| f64::from(p.max - p.min))
+        };
+        let taken = self.gestures.take(span);
+        if stale {
+            self.know_values();
+        }
+        let gesture = |g: RawGesture| {
+            let p = self.info.params.get(self.ids.iter().position(|&x| x == g.id)?)?;
+            let value = |v: f64| p.clamp(v as f32);
+            Some(ParamGesture { id: p.id.to_string(), value: value(g.value), before: g.before.map(value), held: g.held })
+        };
+        taken.into_iter().filter_map(gesture).collect()
     }
 
     fn state_changed(&mut self) -> bool {

@@ -50,6 +50,8 @@ fn main() {
     ed.open().expect("open on the main thread");
     assert!(ed.is_open());
     ed.open().expect("opening again just raises it");
+    // What it does in its first moments isn't someone's hand.
+    std::thread::sleep(soundcraft_dsp::GestureTracker::OPENING);
     // The fixture "edits" the gain in its GUI; the edit arrives as an output event of the next
     // block and is reported (in SoundCraft units) by idle.
     let io = block(&mut p);
@@ -75,6 +77,7 @@ fn main() {
         assert!(ed.is_open(), "{name:?}");
     }
     assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)]);
+    assert_eq!(ed.gestures(), vec![soundcraft_dsp::ParamGesture { id: "7".into(), value: 0.25, before: Some(1.0), held: false }]);
     assert!((ed.param("7").unwrap_or(-1.0) - 0.25).abs() < 1e-6, "the live value follows the edit");
     assert!(ed.idle().is_empty(), "drained");
     ed.close();
@@ -86,7 +89,13 @@ fn main() {
     assert!(!ed.is_open());
     // Dropping the instance with its editor open destroys the GUI first (the fixture asserts
     // that); the handle then refuses politely.
+    p.set_param("7", 1.5);
+    block(&mut p);
     ed.open().expect("reopen");
+    // The edit it makes as its window opens reaches the session, but isn't someone's hand.
+    block(&mut p);
+    assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)]);
+    assert!(ed.gestures().is_empty(), "nobody touched it");
     drop(p);
     assert!(!ed.is_open());
     assert_eq!(ed.param("7"), None, "the plugin is gone");

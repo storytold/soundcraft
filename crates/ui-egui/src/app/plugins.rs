@@ -285,15 +285,14 @@ impl SoundApp {
             self.persist_queued_instrument_params(&queued);
             self.editor_states.clear();
             self.panel_corrections.clear();
+            self.note_editor_gestures(Vec::new());
             return;
         };
-        let (edits, states, missed) = editor_changes(
-            &mut self.editor_states,
-            p.idle(),
-            p.changed_states(),
-            |(t, slot)| !p.editor_open(t, slot),
-            |due| p.capture_states_of(due),
-        );
+        let edits = p.idle();
+        let gestures = p.gestures();
+        let (edits, states, missed) =
+            editor_changes(&mut self.editor_states, edits, p.changed_states(), |(t, slot)| !p.editor_open(t, slot), |due| p.capture_states_of(due));
+        self.note_editor_gestures(gestures);
         self.finish_editor_capture(edits, states, &missed);
     }
 

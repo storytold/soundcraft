@@ -325,6 +325,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         // A drag's frames move by more than a rounding error; a typed value moves however it was typed.
                         let moved = fence || (x - v).abs() > f32::EPSILON;
                         if moved {
+                            // A whole-number slider also rounds a value a command left between two.
+                            if !whole || x != v.round() {
+                                app.touch_panel_param(tid, slot, p.id, x);
+                            }
                             let applied = if instrument {
                                 app.engine
                                     .execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge())

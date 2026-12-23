@@ -734,6 +734,8 @@ pub struct SoundApp {
     touched: std::collections::HashSet<TrackId>,
     /// Sends whose level was touched during this pass (Touch/Latch writing), as (track, slot).
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
+    /// Plugin parameters moved by hand, for the same passes.
+    touched_params: app::ParamTouches,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.
     last_write_at: Samples,
     /// How the lanes an automation pass writes end: the curve each had before it was written.

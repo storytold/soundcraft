@@ -6,6 +6,12 @@ pub fn on_main_thread() -> bool {
     true
 }
 
+/// Whether a mouse button is down. Not known here, so a control held without moving it counts as
+/// nobody's (see `soundcraft_dsp::GestureTracker::begin`).
+pub fn mouse_down() -> bool {
+    false
+}
+
 pub struct HostWindow;
 
 impl HostWindow {

@@ -1,12 +1,36 @@
 use super::{
-    CLAP_BEATTIME_FACTOR, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
-    CLAP_EVENT_TRANSPORT, CLAP_SECTIME_FACTOR, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
-    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, MAX_STATE_BYTES, Transport, c_void, clap_event_header,
-    clap_event_midi, clap_event_note, clap_event_param_value, clap_event_transport, clap_input_events, clap_istream, clap_ostream,
-    clap_output_events,
+    CLAP_BEATTIME_FACTOR, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_GESTURE_BEGIN,
+    CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_SECTIME_FACTOR, CLAP_TRANSPORT_HAS_BEATS_TIMELINE,
+    CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING,
+    CLAP_TRANSPORT_IS_RECORDING, MAX_STATE_BYTES, Transport, c_void, clap_event_header, clap_event_midi, clap_event_note, clap_event_param_gesture,
+    clap_event_param_value, clap_event_transport, clap_input_events, clap_istream, clap_ostream, clap_output_events,
 };
 
 // ---- events --------------------------------------------------------------------------------
+
+/// What a plugin reported about one of its parameters (plugin → host), in the order it did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Report {
+    Value(u32, f64),
+    /// Someone took hold of the parameter's control in the plugin's GUI.
+    Begin(u32),
+    /// They let it go.
+    End(u32),
+}
+
+/// Room values leave in a queue of reports, so a begin or end still fits: a lost end would leave
+/// the control held.
+const GESTURE_ROOM: usize = 64;
+
+/// Queues a report, never growing the queue. False when there was no room for it.
+pub(super) fn queue_report(queue: &mut Vec<Report>, report: Report) -> bool {
+    let room = if matches!(report, Report::Value(..)) { GESTURE_ROOM } else { 0 };
+    let fits = queue.len().saturating_add(room) < queue.capacity();
+    if fits {
+        queue.push(report);
+    }
+    fits
+}
 
 /// A host → plugin event, safe to build anywhere; converted to CLAP structs inside `process`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -159,25 +183,36 @@ pub(super) unsafe extern "C" fn in_events_get(list: *const clap_input_events, in
 
 pub(super) unsafe extern "C" fn out_events_try_push(list: *const clap_output_events, event: *const clap_event_header) -> bool {
     // Plugin → host events are accepted. Parameter values (typically edits in the plugin's GUI)
-    // are kept, while there is room, so the UI can write them into the session; the rest is
-    // ignored.
+    // and the gestures around them are kept, while there is room, so the UI can write them into
+    // the session; the rest is ignored.
     if list.is_null() || event.is_null() {
         return true;
     }
     // SAFETY: CLAP passes a valid event header for the duration of the call.
     let h = unsafe { &*event };
-    if h.space_id != CLAP_CORE_EVENT_SPACE_ID || h.type_ != CLAP_EVENT_PARAM_VALUE || (h.size as usize) < size_of::<clap_event_param_value>() {
+    if h.space_id != CLAP_CORE_EVENT_SPACE_ID {
         return true;
     }
-    // SAFETY: the header says this is a complete `clap_event_param_value` (type and size checked).
-    let e = unsafe { &*event.cast::<clap_event_param_value>() };
+    let report = match h.type_ {
+        CLAP_EVENT_PARAM_VALUE if h.size as usize >= size_of::<clap_event_param_value>() => {
+            // SAFETY: the header says this is a complete `clap_event_param_value` (type and size checked).
+            let e = unsafe { &*event.cast::<clap_event_param_value>() };
+            if !e.value.is_finite() {
+                return true;
+            }
+            Report::Value(e.param_id, e.value)
+        }
+        CLAP_EVENT_PARAM_GESTURE_BEGIN | CLAP_EVENT_PARAM_GESTURE_END if h.size as usize >= size_of::<clap_event_param_gesture>() => {
+            // SAFETY: the header says this is a complete `clap_event_param_gesture` (type and size checked).
+            let id = unsafe { &*event.cast::<clap_event_param_gesture>() }.param_id;
+            if h.type_ == CLAP_EVENT_PARAM_GESTURE_BEGIN { Report::Begin(id) } else { Report::End(id) }
+        }
+        _ => return true,
+    };
     // SAFETY: `ctx` is null or the instance's preallocated `out_params` Vec, which `process`
     // borrows exclusively for the duration of the plugin call.
-    if let Some(v) = unsafe { ((*list).ctx as *mut Vec<(u32, f64)>).as_mut() }
-        && v.len() < v.capacity()
-        && e.value.is_finite()
-    {
-        v.push((e.param_id, e.value));
+    if let Some(v) = unsafe { ((*list).ctx as *mut Vec<Report>).as_mut() } {
+        queue_report(v, report);
     }
     true
 }
