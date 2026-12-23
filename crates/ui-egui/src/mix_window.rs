@@ -1396,7 +1396,9 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     }
     nresp.context_menu(|ui| {
         find::spill_item(app, ui, id);
-        crate::edit_window::track_context_menu(app, ui, id, nresp.id);
+        let session = app.engine.session();
+        let selected = find::in_reach(session, &app.mix_find, session.edit.selected_tracks.clone());
+        crate::edit_window::track_context_menu_among(app, ui, id, nresp.id, &selected);
     });
     // A plugin dropped on the name goes to the track as a whole, as on an Edit window track header.
     crate::plugin_browser::drop_target(app, ui, &nresp, crate::plugin_browser::DropTarget::Track(id));

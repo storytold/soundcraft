@@ -185,6 +185,31 @@ fn shift_click_takes_only_the_strips_shown_between() {
     assert_eq!(selected, ["Keys", "Kick"], "not Snare or Bass, which lie between them");
 }
 
+/// With Bass and Kick selected and only Kick found, nothing on screen says that Bass is selected too.
+#[test]
+fn the_name_menu_leaves_selected_tracks_alone_that_are_not_shown() {
+    let mut h = mix();
+    let (bass, kick) = {
+        let s = h.state().engine.session();
+        (s.track_by_name("Bass").unwrap().id, s.track_by_name("Kick").unwrap().id)
+    };
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![bass, kick];
+    let inactive = |h: &mut Harness<'_, SoundApp>| {
+        h.get_by_role_and_label(Role::Button, "Kick track name").click_secondary();
+        h.run_steps(3);
+        h.get_by_label("Make Inactive").click();
+        h.run_steps(3);
+        let s = h.state().engine.session();
+        [bass, kick].map(|id| s.track(id).unwrap().inactive)
+    };
+    run(&mut h, "view.mix_find", json!({"text": "kick"}));
+    assert_eq!(inactive(&mut h), [false, true]);
+    run(&mut h, "edit.undo", json!({}));
+
+    run(&mut h, "view.mix_find", json!({"text": null}));
+    assert_eq!(inactive(&mut h), [true, true], "with every strip shown the whole selection takes it");
+}
+
 #[test]
 fn a_track_just_made_is_shown() {
     let mut h = mix();

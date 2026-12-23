@@ -180,6 +180,16 @@ pub(super) fn shown(s: &Session, find: &MixFind) -> Vec<TrackId> {
     s.tracks.iter().filter(|t| t.kind != TrackKind::Video && !t.hidden && named(t) && spilled(t)).map(|t| t.id).collect()
 }
 
+/// Those of `tracks` that a strip's name menu acts on along with it: with strips left out, only the ones
+/// shown, as nothing on screen says that others are selected.
+pub(super) fn in_reach(s: &Session, find: &MixFind, mut tracks: Vec<TrackId>) -> Vec<TrackId> {
+    if find.active() {
+        let shown = shown(s, find);
+        tracks.retain(|t| shown.contains(t));
+    }
+    tracks
+}
+
 /// What a spill of `t` shows, for its button.
 fn spill_name(t: &Track) -> String {
     if t.is_folder() {
