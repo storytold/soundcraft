@@ -1004,28 +1004,24 @@ mod tests {
 
     #[test]
     fn reading_progress_does_not_start_a_scan_and_reports_one_already_queued() {
-        {
+        // Every other test that scans or marks the registry as scanning holds this too, so the registry stays idle
+        // between the checks below.
+        let _registry = crate::registry_test_guard();
+        let had_list = {
             let r = lock();
-            if r.scanning || r.background {
-                return;
-            }
-            let had_list = r.scanned.is_some();
-            drop(r);
-            assert!(scan_progress().is_none(), "an idle registry has no progress");
-            assert_eq!(is_scanned(), had_list, "asking whether a list is stored does not scan");
-            let r = lock();
-            assert!(!r.scanning && !r.background);
-            assert_eq!(r.scanned.is_some(), had_list, "reading progress does not scan");
-        }
+            assert!(!r.scanning && !r.background, "no scan runs while the registry is held by this test");
+            r.scanned.is_some()
+        };
+        assert!(scan_progress().is_none(), "an idle registry has no progress");
+        assert_eq!(is_scanned(), had_list, "asking whether a list is stored does not scan");
         {
             let mut r = lock();
-            if r.scanning || r.background {
-                return;
-            }
+            assert!(!r.scanning && !r.background);
+            assert_eq!(r.scanned.is_some(), had_list, "reading progress does not scan");
             r.background = true;
         }
         let _guard = BackgroundGuard;
-        // Other tests in this process scan and reset the same counters.
+        // Scans in this process reset the same counters.
         let _hold = crate::isolated::hold_progress();
         crate::isolated::start_progress(3);
         crate::isolated::step_progress();

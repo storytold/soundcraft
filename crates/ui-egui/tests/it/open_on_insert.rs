@@ -244,6 +244,8 @@ fn a_search_typed_in_the_dot_list_does_not_carry_into_the_slot_menu() {
 /// test in this binary has filled the shared registry (the CLAP fixture), it shows vendor rows.
 #[test]
 fn the_hosted_format_submenus_open_on_hover() {
+    // The registry is read twice (by the menu, then here): a scan in another test must not land between.
+    let _hosts = crate::plugin_manager::stable_hosts();
     let effect_vendors = |list: Option<Vec<(String, bool)>>| -> Vec<String> {
         list.unwrap_or_default()
             .into_iter()

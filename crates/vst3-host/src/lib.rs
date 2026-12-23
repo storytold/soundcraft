@@ -199,6 +199,7 @@ mod api {
         registry::plugin_info(id)
     }
     pub fn shutdown() {
+        crate::isolated::stop_helpers();
         ffi::exit_modules();
     }
 }
@@ -419,7 +420,10 @@ pub fn published_version() -> u64 {
 /// instance left, each on the thread that loaded it; later loads fail. Call it on the main
 /// thread once the plugin instances are gone, before the process exits. Without it the exits
 /// run from an exit handler, by which time some plugins have already torn down state they need
-/// (HALion Sonic crashes in its module exit after it has been used).
+/// (HALion Sonic crashes in its module exit after it has been used). It also stops the scan helper
+/// processes that are running and starts no more, so a plugin stuck while loading cannot outlive
+/// the app (the helpers' time limit runs only in the app that started them); the scans that were
+/// using them end with their files unread, which the next launch reads again.
 pub fn shutdown() {
     api::shutdown()
 }
