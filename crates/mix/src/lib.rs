@@ -510,10 +510,14 @@ impl MixEngine {
                 strip.lfe.prepare(t.mixer.sends.len(), mb);
             }
             // Room for the delays that line this strip up with the others, before a plugin asks for
-            // any: the session's latency can then change in a playing block without allocating.
-            if s.edit.delay_compensation && is_live(t) {
+            // any: the session's latency can then change in a playing block without allocating, and
+            // so can delay compensation and a send's pre-fader switch. A track that is left out of
+            // the blocks forgets what it played before.
+            if !is_live(t) {
+                strip.forget_delay();
+            } else {
                 strip.align.reserve(ch);
-                if !is_aux(t) && t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
+                if !is_aux(t) && t.mixer.sends.iter().flatten().next().is_some() {
                     strip.align_pre.reserve(ch);
                 }
                 if has_aux && !is_aux(t) {
@@ -738,6 +742,9 @@ impl MixEngine {
                 st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
                 st.align_pre.process(&mut st.pre, frames);
                 st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
+            } else {
+                // Nothing goes in: what it holds is no longer the audio just before.
+                st.align_pre.clear();
             }
             let waits = match &t.mixer.output {
                 Route::Main => true,
@@ -985,7 +992,10 @@ impl MixEngine {
                 strip.out_extra.pass(&strip.buf, frames);
                 &strip.buf
             }
-            _ => &strip.buf,
+            _ => {
+                strip.out_extra.clear();
+                &strip.buf
+            }
         };
         // Where the output's LFE feed goes: the main mix, or the number that stands for its bus
         // (never 2: those are odd).

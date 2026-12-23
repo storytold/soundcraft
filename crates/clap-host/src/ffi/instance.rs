@@ -367,9 +367,17 @@ impl Instance {
         unsafe { turn.deactivate(self.plugin) };
     }
 
-    /// `clap_plugin.reset`. Nothing to do while the plugin is being restarted: that clears it too.
+    /// `clap_plugin.reset`. While the plugin is being restarted it waits for the next block.
     pub fn reset(&mut self) {
-        let Some(_turn) = self.turn() else { return };
+        let turn = self.turn();
+        self.state.activation.reset_wanted.store(turn.is_none(), Ordering::Relaxed);
+        if turn.is_some() {
+            self.reset_now();
+        }
+    }
+
+    /// During a turn of this thread's.
+    fn reset_now(&mut self) {
         if self.is_active()
             && let Some(f) = self.vt().reset
         {
@@ -387,6 +395,9 @@ impl Instance {
         }
         if frames == 0 || frames > self.max_frames || frames > inputs.frames || frames > outputs.frames {
             return Err(ClapError::Process("block larger than the activated size".into()));
+        }
+        if self.state.activation.reset_wanted.swap(false, Ordering::Relaxed) {
+            self.reset_now();
         }
         if !self.state.activation.processing.load(Ordering::Relaxed) {
             let ok = match self.vt().start_processing {

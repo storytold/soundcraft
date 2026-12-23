@@ -45,6 +45,8 @@ pub(crate) struct Activation {
     taken: AtomicBool,
     pub(super) active: AtomicBool,
     pub(super) processing: AtomicBool,
+    /// A `reset` that came during a restart: the next block does it.
+    pub(super) reset_wanted: AtomicBool,
     /// The latency the plugin reported when it was last activated or last said it changed.
     pub(super) latency: AtomicU32,
     /// Only for the threads that activate; the audio thread never locks it. Never wait for the turn
@@ -171,7 +173,7 @@ pub(super) unsafe fn service_restart(
     let gap = last.filter(|(at, gap)| at.elapsed() < *gap * 2).map_or(RESTART_GAP, |(_, gap)| gap);
     let Some(turn) = Turn::wait_a_moment(host) else {
         // Not at every frame: this thread draws the interface.
-        a.restarts().last = Some((Instant::now(), RESTART_GAP));
+        a.restarts().last = Some((Instant::now(), gap));
         return;
     };
     let Some(setup) = a.restarts().setup.clone() else { return };
@@ -194,7 +196,15 @@ pub(super) unsafe fn service_restart(
     unsafe { turn.deactivate(plugin) };
     let done = if same_ports() {
         // SAFETY: as above, and the plugin was just deactivated.
-        unsafe { turn.activate(plugin, setup.sample_rate, setup.max_frames) }
+        match unsafe { turn.activate(plugin, setup.sample_rate, setup.max_frames) } {
+            // It can still change them while it is activated.
+            Ok(()) if !same_ports() => {
+                // SAFETY: live plugin (contract), and this thread has the turn.
+                unsafe { turn.deactivate(plugin) };
+                Err(ClapError::Process("the plugin changed its audio ports".into()))
+            }
+            done => done,
+        }
     } else {
         Err(ClapError::Process("the plugin changed its audio ports".into()))
     };
