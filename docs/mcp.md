@@ -118,12 +118,12 @@ works across the suite) keep the agent to the folders you give it:
 - Every file a command reads must lie inside a **read root**: `open_session`, `session.open`,
   `new_session` and `session.new` with a saved template's path, `import_audio` and
   `file.import_audio`, `file.import_midi`, `file.import_video`, `file.import_clip_groups`,
-  `file.import_session_data`, `track.load_preset`, `mix.sampler_load` and
-  `mix.impulse_load`. The media a session
+  `file.import_session_data`, `track.load_preset`, `mix.sampler_load`,
+  `mix.impulse_load` and `mix.impulse_step`. The media a session
   file names is read too, so an opened session whose audio paths lead outside the read roots loads
   without that audio and lists it under `missing`.
   `media.configure` takes only Media Folders inside a read root, and its `record_to` inside a write
-  root. `session.templates` lists only a folder inside a read root. `track.save_preset` writes, and
+  root. `session.templates` and `mix.impulse_list` list only a folder inside a read root. `track.save_preset` writes, and
   may also read a sampler sample's file to record its identity at the file's own rate; where that
   file is outside the read roots, the preset is saved without it, and finds its sample only in a
   session at the rate it was saved at.

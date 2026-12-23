@@ -277,21 +277,29 @@ pub fn folder_found(path: impl AsRef<Path>) -> bool {
 /// A folder outside the automation read root is refused, and any other failure to list it, or to read one of its
 /// entries, is an error rather than a shorter list.
 pub(crate) fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
+    Ok(folder_contents(folder)?.0)
+}
+
+/// [`folder_files`], and the folders directly in `folder`. Links are neither.
+pub(crate) fn folder_contents(folder: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     crate::file_access::check_read(folder).map_err(EngineError::Io)?;
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", folder.display()));
+    let (mut files, mut folders) = (Vec::new(), Vec::new());
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((files, folders)),
         Err(e) => return Err(err(e)),
     };
-    let mut files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(err)?;
-        if entry.file_type().map_err(err)?.is_file() {
+        let kind = entry.file_type().map_err(err)?;
+        if kind.is_file() {
             files.push(entry.path());
+        } else if kind.is_dir() {
+            folders.push(entry.path());
         }
     }
-    Ok(files)
+    Ok((files, folders))
 }
 
 /// A Media Folder may be on a disconnected drive. Reject a known non-directory,

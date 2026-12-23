@@ -23,6 +23,7 @@ mod event_more;
 mod file;
 mod health;
 pub(crate) mod impulse;
+mod impulse_library;
 mod instrument;
 mod midi;
 mod mix;
@@ -83,6 +84,7 @@ pub(crate) use clap::leave_out_system_plugin_folders;
 pub use clip_more::is_looped;
 pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
+pub(crate) use impulse_library::Run as ImpulseRun;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
 pub use midi::{
@@ -194,6 +196,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(instrument::specs());
         v.extend(sampler::specs());
         v.extend(impulse::specs());
+        v.extend(impulse_library::specs());
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());

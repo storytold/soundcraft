@@ -1169,6 +1169,38 @@ fn a_realtime_engine_is_handed_a_reverb_with_its_response_worked_out() {
     assert!((wet / dry - 2.0).abs() < 1e-3, "{wet}");
 }
 
+/// Another response while the track plays: the reverb that takes over has its settings from its first
+/// sample. On the way there from the default Mix, it would let the dry track through.
+#[test]
+fn a_reverb_handed_over_while_the_track_plays_starts_at_its_mix() {
+    let (mut s, t) = session_with_dc(0.5, 48_000 * 4);
+    // Both answer a tenth of a second late: until then a reverb that is all wet is silent.
+    let mut late = vec![0.0; 4801];
+    late[4800] = 1.0;
+    let mut ins = Insert::new("ir_reverb");
+    ins.params.insert("mix".into(), 100.0);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let mut pos = 0;
+    for id in [SourceId(910), SourceId(911)] {
+        s.pool.insert(id, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![late.clone()] })));
+        s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(id);
+        let spec = instance_specs(&s).remove(0);
+        let plugin = create_spec_instance(&spec, &s, 48_000.0, 512).unwrap().plugin;
+        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: spec.id, ch: spec.ch, plugin }]);
+        let mut peaks = Vec::new();
+        for _ in 0..20 {
+            eng.render(&s, pos, 512, &mut out);
+            pos += 512;
+            peaks.push(out[0].iter().fold(0.0f32, |m, v| m.max(v.abs())));
+        }
+        assert!(peaks[..9].iter().all(|p| *p < 1e-4), "the dry track is heard: {peaks:?}");
+        assert!(peaks[10] > 0.3, "then the room answers: {peaks:?}");
+    }
+}
+
 struct Nan(Box<dyn Plugin>);
 
 impl Plugin for Nan {
