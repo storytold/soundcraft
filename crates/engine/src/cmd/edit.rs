@@ -1222,7 +1222,7 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(c) if mode.is_grid() && p.get("to").is_some() => ops::grid_delta(s, c, delta, mode == EditMode::GridRelative, excluded),
         _ => delta,
     };
-    let effective_delta = first.map_or(delta, |clip| delta.max(clip.start.saturating_neg()));
+    let effective_delta = first.map_or(delta, |clip| ops::limited_shift(delta, clip.start));
     let stays = dest.iter().all(|(from, to)| from == to);
     if copy {
         let by = if mode == EditMode::Shuffle { delta } else { effective_delta };
