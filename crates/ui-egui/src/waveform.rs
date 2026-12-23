@@ -445,6 +445,6 @@ mod tests {
         let short = mean(&[0.0, 1.0], 0, len + 1).unwrap();
         let full = mean(&[0.0, 1.0], 0, 2 * len).unwrap();
         assert!(short < full / 10.0, "{short} against {full}");
-        assert!(mean(&[0.0], 4, len).is_none(), "runs past the end weigh nothing");
+        assert!(mean(&[0.0; 5], 4, len).is_none(), "runs past the end weigh nothing");
     }
 }

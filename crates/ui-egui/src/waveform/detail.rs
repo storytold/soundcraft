@@ -150,11 +150,19 @@ struct Entry {
     stream: Weak<StreamedAudio>,
     slot: Slot,
     bytes: usize,
-    /// The latest egui pass that drew it, or would have.
+    /// The latest egui pass that drew it, or would have, or that wanted it for scrolling.
     seen: u64,
-    /// Just off the screen: read after everything on it.
-    spare: bool,
+    /// The latest pass it was on the screen in, if any was.
+    shown: Option<u64>,
     order: u64,
+}
+
+impl Entry {
+    /// Just off the screen, for scrolling: read after everything on it, and first to make way. Wanted
+    /// on the screen by one clip, it may be just off it for another, asked in either order.
+    fn spare(&self, pass: u64) -> bool {
+        self.shown.is_none_or(|shown| shown + 1 < pass)
+    }
 }
 
 struct State {
@@ -193,21 +201,32 @@ impl State {
     }
 
     /// Makes room for `need` bytes, never dropping what the current pass or the one before it
-    /// drew: detail that doesn't fit on the screen at once is not read over and over.
-    fn make_room(&mut self, need: usize) -> bool {
+    /// drew: detail that doesn't fit on the screen at once is not read over and over. What is just
+    /// off the screen only makes way for what is on it, so not when `spare`.
+    fn make_room(&mut self, need: usize, spare: bool) -> bool {
         while self.bytes.saturating_add(need) > self.limit {
-            let old = |e: &Entry| e.seen + 1 < self.pass && !matches!(e.slot, Slot::Loading);
-            let Some(key) = self.entries.iter().filter(|(_, e)| old(e)).min_by_key(|(_, e)| e.seen).map(|(k, _)| *k) else { return false };
+            let old = |e: &Entry| e.seen + 1 < self.pass;
+            let goes = |e: &Entry| !matches!(e.slot, Slot::Loading) && (old(e) || (!spare && e.spare(self.pass)));
+            let Some(key) = self.entries.iter().filter(|(_, e)| goes(e)).min_by_key(|(_, e)| (!old(e), e.seen)).map(|(k, _)| *k) else {
+                return false;
+            };
             self.remove(&key);
         }
         true
+    }
+
+    /// Whether `need` bytes more for what is just off the screen leave half the room, or more, to what
+    /// is on it. Counts what this pass or the one before it wanted: anything older makes way.
+    fn room_to_spare(&self, need: usize) -> bool {
+        let wanted: usize = self.entries.values().filter(|e| e.seen + 1 >= self.pass).map(|e| e.bytes).sum();
+        wanted.saturating_add(need) <= self.limit / 2
     }
 
     /// The chunk when it has been read, marked as drawn in this pass.
     fn ready(&mut self, key: &Key) -> Option<Arc<Chunk>> {
         let e = self.entries.get_mut(key)?;
         let Slot::Ready(chunk) = &e.slot else { return None };
-        e.seen = self.pass;
+        (e.seen, e.shown) = (self.pass, Some(self.pass));
         Some(Arc::clone(chunk))
     }
 
@@ -219,19 +238,20 @@ impl State {
             if matches!(e.slot, Slot::Failed) && e.seen + 1 < self.pass {
                 self.remove(&key);
             } else {
-                // Wanted on the screen by one clip, it may be just off it for another.
-                e.spare = spare && (e.spare || e.seen < self.pass);
                 e.seen = self.pass;
+                if !spare {
+                    e.shown = Some(self.pass);
+                }
                 return;
             }
         }
         let bytes = level.bytes(frames, st.channels());
-        // What is just off the screen never takes the room of what is on it.
-        if (spare && self.bytes.saturating_add(bytes) > self.limit / 2) || !self.make_room(bytes) {
+        if (spare && !self.room_to_spare(bytes)) || !self.make_room(bytes, spare) {
             return;
         }
         self.bytes += bytes;
-        self.entries.insert(key, Entry { stream: Arc::downgrade(st), slot: Slot::Queued, bytes, seen: self.pass, spare, order: self.order });
+        let shown = (!spare).then_some(self.pass);
+        self.entries.insert(key, Entry { stream: Arc::downgrade(st), slot: Slot::Queued, bytes, seen: self.pass, shown, order: self.order });
     }
 
     /// The next chunk to read. Those scrolled or zoomed away from since they were asked for are
@@ -241,7 +261,12 @@ impl State {
             self.entries.iter().filter(|(_, e)| matches!(e.slot, Slot::Queued) && e.seen + 1 < self.pass).map(|(k, _)| *k).collect();
         stale.iter().for_each(|k| self.remove(k));
         loop {
-            let key = self.entries.iter().filter(|(_, e)| matches!(e.slot, Slot::Queued)).min_by_key(|(_, e)| (e.spare, e.order)).map(|(k, _)| *k)?;
+            let key = self
+                .entries
+                .iter()
+                .filter(|(_, e)| matches!(e.slot, Slot::Queued))
+                .min_by_key(|(_, e)| (e.spare(self.pass), e.order))
+                .map(|(k, _)| *k)?;
             let e = self.entries.get_mut(&key)?;
             if let Some(st) = e.stream.upgrade() {
                 e.slot = Slot::Loading;
@@ -310,9 +335,13 @@ impl Store {
     }
 }
 
-/// Lets go of the detail of files no longer in use, such as a closed session's.
+/// Lets go of the detail of files no longer in use, such as a closed session's. Counts the pass too,
+/// so what was asked for before isn't read once no take played from disk is on the screen.
 pub(crate) fn sweep(ctx: &egui::Context) {
-    Store::of(ctx).state().sweep();
+    let store = Store::of(ctx);
+    let mut state = store.state();
+    state.pass = ctx.cumulative_pass_nr();
+    state.sweep();
 }
 
 /// The detail there is for a stretch of a file, by [`BLOCK`].
@@ -399,6 +428,57 @@ mod tests {
         pass(&mut state, &st, 34..34);
         assert_eq!(pass(&mut state, &st, 34..38), [34, 35, 36, 37]);
         assert!(state.bytes <= state.limit);
+    }
+
+    /// However much was looked at before.
+    #[test]
+    fn the_part_scrolled_to_next_is_read_ahead_once_the_memory_is_full() {
+        let (_audio, st) = stream(60);
+        let one = Level::Samples.bytes(extent(&st, Level::Samples, 0).unwrap().1, 1);
+        let mut state = State { limit: one * 8, ..State::default() };
+        for at in 0..20 {
+            pass(&mut state, &st, at..at + 1);
+        }
+        for at in 30..50 {
+            pass(&mut state, &st, at..at + 1);
+            state.want(&st, Level::Samples, at + 1, true);
+            assert_eq!(state.next().map(|(key, _)| key.2), Some(at + 1), "not read ahead");
+            state.finish(&(Arc::as_ptr(&st) as usize, Level::Samples, at + 1), None);
+            state.remove(&(Arc::as_ptr(&st) as usize, Level::Samples, at + 1));
+            assert!(state.bytes <= state.limit);
+        }
+    }
+
+    /// Clips ask one after another, so an earlier one's part off the screen may be there first. It
+    /// may also be on the screen for a later clip.
+    #[test]
+    fn what_is_just_off_the_screen_makes_way_for_what_is_on_it() {
+        let (_audio, st) = stream(40);
+        let one = Level::Samples.bytes(extent(&st, Level::Samples, 0).unwrap().1, 1);
+        let mut state = State { limit: one * 8, ..State::default() };
+        let mut frame = |on: std::ops::Range<u64>| {
+            state.pass += 1;
+            for i in [20, 21, 22, 3] {
+                state.want(&st, Level::Samples, i, true);
+            }
+            on.for_each(|i| state.want(&st, Level::Samples, i, false));
+            let mut read = Vec::new();
+            while let Some((key, st)) = state.next() {
+                state.finish(&key, super::Chunk::read(&st, key.1, key.2));
+                read.push(key.2);
+            }
+            read.sort_unstable();
+            read
+        };
+        assert_eq!(frame(0..8), (0..8).collect::<Vec<_>>(), "all that is on the screen, and nothing else");
+        for _ in 0..3 {
+            assert!(frame(0..8).is_empty(), "read over and over");
+        }
+        // More on the screen than fits.
+        frame(0..12);
+        for _ in 0..3 {
+            assert!(frame(0..12).is_empty(), "read over and over");
+        }
     }
 
     #[test]
