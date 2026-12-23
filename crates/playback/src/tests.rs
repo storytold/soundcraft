@@ -1059,7 +1059,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
     let (back, returned) = channel();
     p.returned = returned;
     p.update_session(Arc::clone(&session), &StateGenerations::new());
-    assert!(matches!(out.try_recv(), Ok(Cmd::Session(..))), "sent while the output lives");
+    assert!(matches!(out.try_recv(), Ok(Cmd::Publish(..))), "sent while the output lives");
     // The device went away: cpal released the callback, which handed its state back.
     drop(ReturnedOnDrop::new(AudioState::new(channel().1, shared(), Arc::clone(&session), 48_000.0, channel().0), back));
     // A plugin the session no longer has, with its editor: removed while the output was gone.
@@ -3738,4 +3738,124 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
     let first = pass(&mut st, 96_000).unwrap();
     let second = pass(&mut st, 0).unwrap();
     assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
+}
+
+#[test]
+fn ordered_publications_retain_all_displaced_sessions_until_control_collects() {
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let initial = Arc::new(Session::default());
+    let mut weak = vec![Arc::downgrade(&initial)];
+    let mut st = AudioState::new(rx, test_shared(), initial, 48_000.0, gtx);
+    for i in 0..20 {
+        let session = Arc::new(Session::new(&format!("edit {i}"), soundcraft_time::SampleRate::new(48_000).unwrap()));
+        weak.push(Arc::downgrade(&session));
+        assert!(side.publish_session(&tx, session, &StateGenerations::new()));
+        side.seal_publication();
+        tx.send(Cmd::Locate(i)).unwrap();
+    }
+    st.fill(&mut [0.0; 256], 2);
+    assert_eq!(weak.iter().filter(|w| w.strong_count() > 0).count(), 21);
+    side.collect_garbage();
+    assert_eq!(weak.iter().filter(|w| w.strong_count() > 0).count(), 1);
+    assert_eq!(weak.last().unwrap().strong_count(), 1);
+}
+
+#[test]
+fn adjacent_plain_publications_release_superseded_snapshots_on_control() {
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let initial = Arc::new(Session::default());
+    let before = Arc::downgrade(&initial);
+    let mut st = AudioState::new(rx, test_shared(), initial, 48_000.0, gtx);
+    let mut previous = None::<std::sync::Weak<Session>>;
+    for i in 0..20 {
+        let session = Arc::new(Session::new(&format!("edit {i}"), soundcraft_time::SampleRate::new(48_000).unwrap()));
+        let weak = Arc::downgrade(&session);
+        assert!(side.publish_session(&tx, session, &StateGenerations::new()));
+        if let Some(old) = previous.replace(weak) {
+            assert_eq!(old.strong_count(), 0, "superseded before callback");
+        }
+    }
+    st.fill(&mut [0.0; 256], 2);
+    assert_eq!(before.strong_count(), 1);
+    side.collect_garbage();
+    assert_eq!(before.strong_count(), 0);
+    assert_eq!(previous.unwrap().strong_count(), 1);
+}
+
+#[test]
+fn rejected_publication_preserves_live_editor_and_shadow() {
+    let (tx, rx) = channel();
+    drop(rx);
+    let mut side = Side::new(48_000.0, channel().1);
+    let key = (TrackId(9), 0);
+    let closed = Arc::new(Mutex::new(None));
+    side.shadow.insert(key, ("clap:gone".into(), 2, true));
+    side.editors.insert(key, Box::new(Watched(Arc::clone(&closed))));
+    assert!(!side.publish_session(&tx, Arc::new(Session::default()), &StateGenerations::new()));
+    assert!(side.shadow.contains_key(&key));
+    assert!(side.editors.contains_key(&key));
+    assert!(closed.lock().unwrap().is_none());
+}
+
+fn test_shared() -> Arc<Shared> {
+    Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+        audition: Default::default(),
+    })
+}
+
+#[test]
+fn rate_replacement_and_plugin_removal_return_resources_in_publication() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new()));
+    st.fill(&mut [0.0; 256], 2);
+    assert!(side.shadow.get(&(track, 0)).unwrap().2);
+    s.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new()));
+    st.fill(&mut [0.0; 256], 2);
+    assert_eq!(side.retained_resources(), (1, 0), "whole old mix remains control-owned");
+    side.collect_garbage();
+    assert_eq!(side.retained_resources(), (0, 0));
+    s.track_mut(track).unwrap().mixer.inserts[0] = None;
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new()));
+    st.fill(&mut [0.0; 256], 2);
+    assert_eq!(side.retained_resources(), (0, 1));
+    side.collect_garbage();
+    assert_eq!(side.retained_resources(), (0, 0));
+}
+
+#[test]
+fn silent_clock_applies_publication_before_following_transport() {
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut p = Player::silent_clock(test_shared(), tx, rx, 48_000, Arc::new(Mutex::new(Side::new(48_000.0, grx))), gtx);
+    let s = Arc::new(Session::new("Published without device", soundcraft_time::SampleRate::new(48_000).unwrap()));
+    p.update_session(Arc::clone(&s), &StateGenerations::new());
+    p.play(1000, None, None);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while p.shared.position.load(Ordering::Relaxed) <= 1000 && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(p.shared.position.load(Ordering::Relaxed) > 1000);
+    let (stop, thread) = p.clock.take().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    thread.join().unwrap();
+    let returned = p.returned.try_recv().unwrap();
+    assert!(Arc::ptr_eq(&returned.session, &s));
 }
