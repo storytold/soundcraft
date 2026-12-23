@@ -68,8 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({}))
         }),
         cmd!(noundo "edit.timeline_to_selection", "Change Edit to Match Timeline", ["Edit", "Selection"], Some("Alt+Shift+6"), "{}", always, |e, _| {
-            let s = e.session_mut();
-            s.edit.selection = s.edit.timeline_selection;
+            select_material(&mut e.session_mut().edit, |ed| ed.selection = ed.timeline_selection);
             Ok(json!({}))
         }),
         cmd!(noundo "edit.move_selection_left", "Move Edit Left", ["Edit", "Selection"], Some("Cmd+Alt+L"), "{}", always, |e, _| shift_selection(e, -1)),
@@ -285,14 +284,25 @@ pub(crate) fn remember_selection(e: &mut Engine, before: &Session) {
     e.last_selection = Some((old.selection, old.selected_tracks.clone()));
 }
 
+/// Moves the selection to another range or other tracks with `f`. Clips selected before no longer are then:
+/// the clip commands would act on those alone, while the window shows the new selection.
+fn select_material(ed: &mut soundcraft_model::EditState, f: impl FnOnce(&mut soundcraft_model::EditState)) {
+    let before = (ed.selection, ed.selected_tracks.clone());
+    f(ed);
+    if before != (ed.selection, ed.selected_tracks.clone()) {
+        ed.selected_clips.clear();
+    }
+}
+
 /// Swaps in the previous selection; `remember_selection` then keeps the one replaced, so
 /// invoking it again goes back.
 fn restore_selection(e: &mut Engine, _: &Value) -> Result<Value> {
     let (range, mut tracks) = e.last_selection.clone().ok_or_else(|| bad("edit.restore_last_selection", "no previous selection to restore"))?;
     tracks.retain(|t| e.session().track(*t).is_some());
-    let ed = &mut e.session_mut().edit;
-    ed.selection = range;
-    ed.selected_tracks = tracks;
+    select_material(&mut e.session_mut().edit, |ed| {
+        ed.selection = range;
+        ed.selected_tracks = tracks;
+    });
     Ok(json!({"selection": range}))
 }
 
@@ -529,6 +539,9 @@ fn select_all(e: &mut Engine, _: &Value) -> Result<Value> {
     s.edit.selected_tracks = s.tracks.iter().filter(|t| !t.hidden).map(|t| t.id).collect();
     let end = s.content_end();
     s.edit.selection = soundcraft_time::Range::new(0, end);
+    // (a clip or a Clip List file selected before would keep the clip commands to itself)
+    s.edit.selected_clips.clear();
+    s.edit.selected_sources.clear();
     Ok(json!({"tracks": s.edit.selected_tracks.len(), "end": end}))
 }
 
@@ -610,17 +623,19 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
 fn shift_selection(e: &mut Engine, dir: i64) -> Result<Value> {
     let s = e.session_mut();
     let len = s.edit.selection.len().max(1);
-    s.edit.selection = s.edit.selection.shifted(dir * len);
-    if s.edit.selection.start < 0 {
-        s.edit.selection = s.edit.selection.shifted(-s.edit.selection.start);
-    }
+    select_material(&mut s.edit, |ed| {
+        ed.selection = ed.selection.shifted(dir * len);
+        if ed.selection.start < 0 {
+            ed.selection = ed.selection.shifted(-ed.selection.start);
+        }
+    });
     Ok(json!({"selection": s.edit.selection}))
 }
 
 fn scale_selection(e: &mut Engine, f: f64) -> Result<Value> {
     let s = e.session_mut();
     let len = soundcraft_time::to_samples(s.edit.selection.len() as f64 * f);
-    s.edit.selection.end = s.edit.selection.start.saturating_add(len);
+    select_material(&mut s.edit, |ed| ed.selection.end = ed.selection.start.saturating_add(len));
     Ok(json!({"selection": s.edit.selection}))
 }
 
@@ -639,11 +654,13 @@ fn extend_tracks(e: &mut Engine, dir: i64) -> Result<Value> {
     .map(|t| t.id);
     let s = e.session_mut();
     if let Some(t) = next {
-        if dir < 0 {
-            s.edit.selected_tracks.insert(0, t);
-        } else {
-            s.edit.selected_tracks.push(t);
-        }
+        select_material(&mut s.edit, |ed| {
+            if dir < 0 {
+                ed.selected_tracks.insert(0, t);
+            } else {
+                ed.selected_tracks.push(t);
+            }
+        });
     }
     Ok(json!({"tracks": s.edit.selected_tracks}))
 }
@@ -1855,6 +1872,35 @@ mod tests {
         e.execute("edit.restore_last_selection", &json!({})).unwrap();
         assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(7_000, 9_000));
         assert_eq!(json!(tracks(&e)), json!([ids[1]]));
+    }
+
+    /// A clip selected before the selection grows or moves no longer keeps the clip commands to itself.
+    #[test]
+    fn a_new_selection_lets_go_of_the_clip_selected_before() {
+        let demo = crate::demo::demo_engine();
+        let kick = demo.session().track_by_name("Kick").unwrap();
+        let first = kick.clips()[0].id;
+        let muted = |e: &Engine| e.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| c.muted).count();
+        let all = demo.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
+        for (id, clips) in [
+            ("edit.select_all", all),
+            ("edit.move_selection_right", 1),
+            ("edit.double_selection", 2),
+            ("edit.halve_selection", 1),
+            ("edit.extend_selection_down", 2),
+        ] {
+            let mut e = Engine::new(demo.session().clone());
+            e.execute("edit.select", &json!({"clips": [first.0]})).unwrap();
+            e.execute(id, &json!({})).unwrap();
+            assert!(e.session().edit.selected_clips.is_empty(), "{id}");
+            e.execute("edit.mute_clips", &json!({})).ok();
+            assert_eq!(muted(&e), clips, "{id}");
+        }
+        // Nowhere to grow to: the clip stays selected.
+        let mut e = Engine::new(demo.session().clone());
+        e.execute("edit.select", &json!({"clips": [first.0]})).unwrap();
+        e.execute("edit.extend_selection_up", &json!({})).unwrap();
+        assert_eq!(e.session().edit.selected_clips, [first]);
     }
 
     /// Extend Edit skips a track whose nearest folder is open when a folder above that one is closed: the Edit and
