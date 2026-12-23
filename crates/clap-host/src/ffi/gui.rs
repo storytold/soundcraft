@@ -334,6 +334,15 @@ impl GuiLink {
         g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_visible)
     }
 
+    /// The next [`GuiLink::idle`] frees the editor (main thread only, false elsewhere).
+    pub fn close_pending(&self) -> bool {
+        if !on_main_thread() {
+            return false;
+        }
+        let g = self.lock();
+        g.alive && (g.closing || g.created && (g.window.as_ref().is_some_and(|w| !w.is_visible()) || self.host.gui_closed.load(Ordering::Relaxed)))
+    }
+
     /// Main-thread housekeeping: runs a requested `on_main_thread`, follows the plugin's
     /// show/hide/closed requests, and returns the parameter edits reported since the last call.
     pub fn idle(&self) -> Vec<(u32, f64)> {

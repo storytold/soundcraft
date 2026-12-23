@@ -372,6 +372,15 @@ impl EditorLink {
         }
     }
 
+    /// The next [`EditorLink::idle`] tears the view down (main thread only, false elsewhere).
+    pub fn close_pending(&self) -> bool {
+        if !window::on_main_thread() {
+            return false;
+        }
+        let g = self.lock();
+        g.closing || g.window.as_ref().is_some_and(|w| !w.is_visible())
+    }
+
     /// Main-thread housekeeping: tears the view down when the user closed its window.
     pub fn idle(&self) {
         if !window::on_main_thread() {

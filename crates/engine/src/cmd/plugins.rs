@@ -104,6 +104,15 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |e, p| warned(e, p, mark_seen)
         ),
+        cmd!(
+            query "plugins.last_crash",
+            "Plugins Active At Last Crash",
+            [],
+            None,
+            "{} → {plugins: [{plugin, format, action: load|set_up|restore_state|save_state|open_window|close_window}]} — what plugins were being asked to do when an earlier run of the desktop app ended without quitting, found when this one started; empty after a normal exit, in the command-line tools, when the app runs without saved settings, and for a crash while a plugin was only processing audio, which is not noted",
+            always,
+            |e, _| Ok(json!({"plugins": e.plugin_crashes}))
+        ),
     ]
 }
 

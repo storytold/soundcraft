@@ -4,6 +4,7 @@ use crate::ffi::{Bundle, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN
 use crate::plugin::Vst3Plugin;
 use crate::scan as paths;
 use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
+use soundcraft_dsp::plugin_activity::{Action, note};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -949,7 +950,9 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     }
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
+    let activity = note(crate::FORMAT, &desc.name, Action::Load);
     let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
+    drop(activity);
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
         Ok(inst) => {
@@ -963,7 +966,9 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
             let info = match r.infos.get(id).filter(|(d, _)| d.path == desc.path) {
                 Some((_, i)) if !(r.provisional.contains(id) && on_main_thread()) => *i,
                 _ => {
+                    let reading = note(crate::FORMAT, &desc.name, Action::Load);
                     let i = build_info(&desc, &inst);
+                    drop(reading);
                     if !on_main_thread() && i.params.iter().any(|p| p.unit == Unit::Choice) {
                         r.provisional.insert(id.to_string());
                     } else {
@@ -988,6 +993,7 @@ pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, Vst3Error> {
 
 pub fn instantiate_plugin(id: &str) -> Result<Vst3Plugin, Vst3Error> {
     let (inst, info) = instantiate_raw(id)?;
+    let _activity = note(crate::FORMAT, info.name, Action::SetUp);
     let mut p = Vst3Plugin::new(inst, info);
     p.prepare(48_000.0, 1024, 2);
     Ok(p)

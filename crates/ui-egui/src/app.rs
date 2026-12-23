@@ -3,8 +3,8 @@ use super::state::MainWindow;
 use super::{
     ControlRequest, Engine, Gesture, HashMap, MeterDisplay, OutputTrouble, Player, Range, Receiver, Samples, SoundApp, TrackId, TransportRequest,
     Trouble, UiState, Value, VecDeque, aaf_import, bounce, dialogs, edit_window, extra_windows, fonts, import, json, menus, midi_editor, mix_window,
-    ops_windows, palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme, updates_ui, video_track, video_window,
-    windows,
+    ops_windows, palette, panels, plugin_crash, preferences, recovery, sampler_window, score_editor, shortcuts, theme, updates_ui, video_track,
+    video_window, windows,
 };
 
 mod audio;
@@ -67,6 +67,8 @@ impl SoundApp {
             autosaver: None,
             autosaved_rev: 0,
             leftovers: Vec::new(),
+            plugin_crash_notices: Vec::new(),
+            open_after_crash_notice: Vec::new(),
             panic_rev: 0,
             preset_dir: None,
             last_autosave: None,
@@ -493,6 +495,7 @@ impl SoundApp {
         video_window::show(self, &ctx);
         ops_windows::show(self, &ctx);
         extra_windows::show(self, &ctx);
+        plugin_crash::show(self, &ctx);
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
         palette::show(self, ui);

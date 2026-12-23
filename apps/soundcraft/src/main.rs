@@ -30,6 +30,7 @@ mod process_identity;
 mod switch;
 
 use env::Env;
+use soundcraft_dsp::plugin_activity;
 use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window};
 use std::sync::Arc;
@@ -468,18 +469,32 @@ fn main() -> eframe::Result {
         let shared = nightly_session.clone();
         let shown = unclean_notice_shown.clone();
         move || {
+            plugin_activity::finish();
             control_server::remove_token();
             nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed));
         }
     };
+    let plugin_activity_dir = env.config_dir.as_ref().filter(|_| env.prefs_enabled()).map(|d| d.join("plugin-activity"));
     let result = eframe::run_native(
         os_window::name_for(os_window::identity()),
         options,
         Box::new(move |cc| {
             soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
+            // Before anything loads a plugin, and only once there is a window to say it in.
+            if let Some(dir) = &plugin_activity_dir {
+                engine.plugin_crashes = plugin_activity::take_previous(dir);
+                if let Err(e) = plugin_activity::start(dir) {
+                    log::warn!("a plugin that crashes SoundCraft won't be named at the next launch: {e}");
+                }
+            }
+            for n in &engine.plugin_crashes {
+                log::warn!("the last run ended inside plugin {} ({}): {:?}", n.plugin, n.format, n.action);
+            }
+            let plugin_crash_notices = engine.plugin_crashes.clone();
             let player =
                 if no_audio { None } else { Some(soundcraft_playback::Player::with_config(Arc::new(engine.session().clone()), &prefs.audio)) };
             let mut app = SoundApp::new(engine, player, services());
+            app.plugin_crash_notices = plugin_crash_notices;
             // Nightly is updated by ArtCraft Launcher only, never from inside the app.
             app.set_startup_update_check(!launch_profile::current().is_nightly());
             app.set_system_fonts(env.system_fonts());
@@ -513,8 +528,12 @@ fn main() -> eframe::Result {
             {
                 app.services.at_exit = Some(Box::new(finish_at_exit));
             }
-            for f in &files {
-                dialogs::open_path(&mut app, f);
+            if app.plugin_crash_notices.is_empty() {
+                for f in &files {
+                    dialogs::open_path(&mut app, f);
+                }
+            } else {
+                app.open_after_crash_notice = files.iter().map(Into::into).collect();
             }
             // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
             #[cfg(target_os = "macos")]
@@ -539,6 +558,7 @@ fn main() -> eframe::Result {
     );
     // A controlled return, even for a handled start-up error. On macOS a window that was created
     // has already finished in its exit hook, so this is then a no-op.
+    plugin_activity::finish();
     control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     result
