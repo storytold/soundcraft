@@ -204,13 +204,20 @@ impl StreamedAudio {
         Decoder::open(Arc::clone(file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())
     }
 
+    /// Reads block `idx` from the file and caches it.
     fn read_block(&self, idx: u64) -> Option<Block> {
         let start = idx.checked_mul(STREAM_BLOCK as u64).filter(|&s| s < self.frames)?;
         let len = usize::try_from((self.frames - start).min(STREAM_BLOCK as u64)).ok()?;
         if let Backing::Mono(read) = &self.backing {
-            return read(start, len).ok().filter(|b| b.len() == len).map(|b| Arc::new(vec![b]));
+            let b = Arc::new(vec![read(start, len).ok().filter(|b| b.len() == len)?]);
+            self.store(idx, Arc::clone(&b));
+            return Some(b);
         }
         let mut reader = lock(&self.reader);
+        // Whoever held the decoder meanwhile may have read this very block, and cached it before letting go.
+        if let Some(b) = self.cached(idx) {
+            return Some(b);
+        }
         if reader.is_none() {
             *reader = self.open_decoder().ok();
         }
@@ -219,7 +226,9 @@ impl StreamedAudio {
         if read.is_none() {
             *reader = None;
         }
-        read.map(Arc::new)
+        let b = Arc::new(read?);
+        self.store(idx, Arc::clone(&b));
+        Some(b)
     }
 
     fn cached(&self, idx: u64) -> Option<Block> {
@@ -277,9 +286,7 @@ impl StreamedAudio {
         if let Some(b) = self.cached(idx) {
             return Some(b);
         }
-        let b = self.read_block(idx)?;
-        self.store(idx, Arc::clone(&b));
-        Some(b)
+        self.read_block(idx)
     }
 
     /// Asks the worker to read ahead from `frame` for a clip of the mixer block being rendered
@@ -742,6 +749,8 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
 pub fn prime_streams(s: &soundcraft_model::Session, at: soundcraft_time::Samples, loop_start: Option<soundcraft_time::Samples>) {
     // As in [`cue_streams`], the registry is let go of before any file is read.
     let mut wanted: Vec<(Arc<StreamedAudio>, u64)> = Vec::new();
+    // The streams this call cues: each clip of one takes a slot of its own, while there is one.
+    let mut cueing: Vec<Arc<StreamedAudio>> = Vec::new();
     {
         let Ok(streams) = STREAMS.read() else { return };
         if streams.is_empty() {
@@ -753,9 +762,18 @@ pub fn prime_streams(s: &soundcraft_model::Session, at: soundcraft_time::Samples
                 let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
                 let Some(st) = s.pool.get(source).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) else { continue };
                 let frame = clip_frame(c, offset, pos);
-                if !looped || (st.next_cue.load(Ordering::Relaxed) == 0 && st.cue(frame)) {
-                    wanted.push((st, frame / STREAM_BLOCK as u64));
+                if looped {
+                    if !cueing.iter().any(|c| Arc::ptr_eq(c, &st)) {
+                        if st.next_cue.load(Ordering::Relaxed) > 0 {
+                            continue;
+                        }
+                        cueing.push(Arc::clone(&st));
+                    }
+                    if !st.cue(frame) {
+                        continue;
+                    }
                 }
+                wanted.push((st, frame / STREAM_BLOCK as u64));
             }
         }
     }
@@ -800,9 +818,7 @@ fn worker_step() {
             let Some(idx) = st.next_missing(tried) else { continue };
             tried.push(idx);
             read_any = true;
-            if let Some(b) = st.read_block(idx) {
-                st.store(idx, b);
-            } else {
+            if st.read_block(idx).is_none() {
                 st.playback_error.store(true, Ordering::Relaxed);
             }
         }
@@ -1496,6 +1512,19 @@ mod tests {
         assert_eq!(live(disk.clone()), render_clips(&full, t, range));
         let looped = clip_frame(&disk.track(t).unwrap().clips()[1], 2 * STREAM_BLOCK as i64 - 50, 4 * STREAM_BLOCK as i64);
         assert!(st.cues.iter().any(|c| c.load(Ordering::Relaxed) == looped), "the loop start stays cached");
+
+        // Two clips of the new stream at the loop start each keep their own place in it.
+        st.cues.iter().for_each(|c| c.store(IDLE, Ordering::Relaxed));
+        st.next_cue.store(0, Ordering::Relaxed);
+        let mut pair = disk.clone();
+        let clips = &mut pair.track_mut(t).unwrap().playlist_mut().unwrap().clips;
+        let mut other = clips[1].clone();
+        let soundcraft_model::ClipContent::Audio { offset, .. } = &mut other.content else { panic!("not audio") };
+        *offset = 0;
+        clips.push(other);
+        prime_streams(&pair, at, Some(4 * STREAM_BLOCK as i64));
+        let cued = st.cues.iter().filter(|c| c.load(Ordering::Relaxed) != IDLE).count();
+        assert_eq!(cued, 2, "one clip left the other without its loop start");
 
         // So does a clip the playhead is about to reach.
         clear_cache(&st);
