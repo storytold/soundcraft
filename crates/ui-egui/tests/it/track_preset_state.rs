@@ -92,3 +92,13 @@ fn a_new_audio_device_keeps_the_settings_plugins_play_with() {
     app.reconnect_audio();
     assert_eq!(app.player().unwrap().capture_states(), vec![(track, 0, live)]);
 }
+
+/// A copy made without inserts doesn't touch the plugins it leaves behind.
+#[test]
+fn a_track_duplicated_without_inserts_leaves_its_plugins_settings_alone() {
+    let (mut app, track, live) = app_with_a_plugin_ahead_of_the_session();
+    let before = stored(&app, track);
+    app.run("track.duplicate", json!({"tracks": [track.0], "inserts": false})).unwrap();
+    assert_eq!(stored(&app, track), before);
+    assert_ne!(before, Some(live));
+}

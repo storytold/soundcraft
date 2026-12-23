@@ -1631,7 +1631,9 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             tracks_required(e, id, p).ok().and_then(|t| t.first().map(|t| vec![(*t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap_or_default()
         }
         "track.duplicate" | "track.delete" | "track.load_preset" => {
-            let slots = |t| (0..INSERT_SLOTS).chain([soundcraft_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
+            // A copy without its inserts still has its instrument.
+            let inserts = if id == "track.duplicate" && !bool_or(p, "inserts", true) { 0 } else { INSERT_SLOTS };
+            let slots = |t| (0..inserts).chain([soundcraft_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
             tracks_required(e, id, p).unwrap_or_default().into_iter().flat_map(slots).collect()
         }
         _ => Vec::new(),
