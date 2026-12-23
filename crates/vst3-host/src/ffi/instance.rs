@@ -4,8 +4,8 @@ use super::module::Bundle;
 use super::process::{BusBuffers, EventList, MemoryStream, NoteEvent, ParamChanges};
 use super::{
     Arc, ComPtr, ComWrapper, EVENT_CAP, IAudioProcessorTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait, IMidiMappingTrait,
-    IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND, STATE_MAGIC, Transport,
-    Vst3Error, ok, read_c16, sb, sv,
+    IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND, QUEUE_POINTS,
+    STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
 };
 
 // ---- instances -----------------------------------------------------------------------------
@@ -26,6 +26,8 @@ pub(crate) const PARAM_HIDDEN: i32 = sv::ParameterInfo_::ParameterFlags_::kIsHid
 pub(crate) const PARAM_READ_ONLY: i32 = sv::ParameterInfo_::ParameterFlags_::kIsReadOnly;
 
 pub(crate) const PARAM_BYPASS: i32 = sv::ParameterInfo_::ParameterFlags_::kIsBypass;
+
+pub(crate) const PARAM_AUTOMATABLE: i32 = sv::ParameterInfo_::ParameterFlags_::kCanAutomate;
 
 /// The audio bus layout chosen by [`Instance::configure`].
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -233,10 +235,12 @@ impl Instance {
     }
 
     pub fn value_text(&self, id: u32, normalized: f64) -> Option<String> {
-        let c = self.controller.as_ref()?;
-        let mut s: sv::String128 = [0; 128];
-        // SAFETY: valid controller; `s` is a writable String128.
-        ok(unsafe { c.getParamStringByValue(id, normalized.clamp(0.0, 1.0), &mut s) }).then(|| read_c16(&s)).filter(|t| !t.is_empty())
+        // The edit controller is shared with the editor and is main-thread only.
+        self.editor.value_text(id, normalized)
+    }
+
+    pub fn value_from_text(&self, id: u32, text: &str) -> Option<f64> {
+        self.editor.value_from_text(id, text)
     }
 
     pub fn latency(&self) -> u32 {
@@ -304,8 +308,34 @@ impl Instance {
         Ok(channels)
     }
 
+    /// Whether the plugin takes a mono main input with a stereo main output, and chooses its layouts:
+    /// one that also takes 5.1 in with mono out accepts whatever it is asked (as the SDK's own default
+    /// does), which says nothing about its sound. An instance that takes the layout is left in it, until
+    /// [`Instance::configure`] asks for the one to run in.
+    pub fn mono_to_stereo(&self) -> bool {
+        let (din, dout) = (sv::BusDirections_::kInput, sv::BusDirections_::kOutput);
+        let (Ok(nin), Ok(nout), Some(p)) = (self.audio_bus_count(din), self.audio_bus_count(dout), self.processor()) else { return false };
+        let current = |dir: sv::BusDirections, n: i32| -> Vec<sv::SpeakerArrangement> {
+            (0..n).map(|i| self.arrangement(dir, i).unwrap_or(sv::SpeakerArr::kStereo)).collect()
+        };
+        let (ins, outs) = (current(din, nin), current(dout, nout));
+        let (Some(&main_in), Some(&main_out)) = (ins.first(), outs.first()) else { return false };
+        let accepts = |i: sv::SpeakerArrangement, o: sv::SpeakerArrangement| {
+            let (mut ins, mut outs) = (ins.clone(), outs.clone());
+            (ins[0], outs[0]) = (i, o);
+            // SAFETY: valid, inactive processor; the arrays hold exactly `nin`/`nout` arrangements and
+            // outlive the call.
+            ok(unsafe { p.setBusArrangements(ins.as_mut_ptr(), nin, outs.as_mut_ptr(), nout) })
+        };
+        if accepts(sv::SpeakerArr::k51, sv::SpeakerArr::kMono) {
+            accepts(main_in, main_out);
+            return false;
+        }
+        accepts(sv::SpeakerArr::kMono, sv::SpeakerArr::kStereo)
+    }
+
     /// Stops processing, deactivates, negotiates the bus layout (main buses mono or stereo as
-    /// asked, falling back to stereo and then to the plugin's own choice), activates the main
+    /// asked, falling back to stereo, then mono in with stereo out, then the plugin's own choice), activates the main
     /// buses, sets up 32-bit processing and activates the component. A layout beyond
     /// `MAX_BUSES` buses or `MAX_BUS_CHANNELS` channels per bus is an error, and the component
     /// stays inactive.
@@ -322,22 +352,21 @@ impl Instance {
         let want = if mono { sv::SpeakerArr::kMono } else { sv::SpeakerArr::kStereo };
         let p = self.processor().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?.clone();
         let mut tried_ok = false;
-        for main in [want, sv::SpeakerArr::kStereo] {
+        // A plugin that runs neither mono nor stereo throughout may make stereo from mono.
+        let (mono, stereo) = (sv::SpeakerArr::kMono, sv::SpeakerArr::kStereo);
+        for (main_in, main_out) in [(want, want), (stereo, stereo), (mono, stereo)] {
             let mut ins = current(self, din, nin);
             let mut outs = current(self, dout, nout);
             if let Some(a) = ins.first_mut() {
-                *a = main;
+                *a = main_in;
             }
             if let Some(a) = outs.first_mut() {
-                *a = main;
+                *a = main_out;
             }
             // SAFETY: valid processor; the arrays hold exactly `nin`/`nout` arrangements and
             // outlive the call.
             if ok(unsafe { p.setBusArrangements(ins.as_mut_ptr(), nin, outs.as_mut_ptr(), nout) }) {
                 tried_ok = true;
-                break;
-            }
-            if main == sv::SpeakerArr::kStereo {
                 break;
             }
         }
@@ -459,10 +488,18 @@ impl Instance {
         Ok(())
     }
 
-    /// Runs one `process` call over `frames` frames: `params` become one point each at offset 0,
-    /// `controls` (time, id, value) one point at their time when it falls in this call (the last
-    /// one wins per parameter), and `notes` (sorted by time) have their times made relative to
-    /// `offset`.
+    /// Makes the queues for the parameter changes the host sends: room for `params` parameters,
+    /// and for every MIDI controller in case the parameters they drive aren't among those.
+    /// Allocates; called once, before the first `process`, which sends nothing without it.
+    pub fn size_param_queues(&mut self, params: usize) {
+        let cap = params.min(PARAM_QUEUE_CAP).saturating_add(PITCH_BEND + 1);
+        self.in_params = ComWrapper::new(ParamChanges::new(cap, QUEUE_POINTS));
+    }
+
+    /// Runs one `process` call over `frames` frames: `params` (id, value, order) become points at
+    /// offset 0, `controls` (time, id, value, order) points at their time when it falls in this
+    /// call, and `notes` (sorted by time) have their times made relative to `offset`. Of two
+    /// points for one parameter at one offset, the one with the higher order wins.
     pub fn process(&mut self, input: ProcessInput<'_>) -> Result<(), Vst3Error> {
         let ProcessInput { frames, inputs, outputs, params, controls, notes, offset, project_time, transport } = input;
         if !self.active {
@@ -479,12 +516,12 @@ impl Instance {
             self.processing = true;
         }
         self.in_params.clear();
-        for &(id, v) in params.iter().take(PARAM_QUEUE_CAP) {
-            self.in_params.set(id, 0, v.clamp(0.0, 1.0));
+        for &(id, v, order) in params.iter().take(PARAM_QUEUE_CAP) {
+            self.in_params.set(id, 0, v.clamp(0.0, 1.0), order);
         }
-        for &(time, id, v) in controls {
+        for &(time, id, v, order) in controls {
             if let Some(at) = time.checked_sub(offset).filter(|&t| (t as usize) < frames) {
-                self.in_params.set(id, i32::try_from(at).unwrap_or(0), v.clamp(0.0, 1.0));
+                self.in_params.set(id, i32::try_from(at).unwrap_or(0), v.clamp(0.0, 1.0), order);
             }
         }
         self.out_params.clear();
@@ -532,8 +569,8 @@ pub(crate) struct ProcessInput<'a> {
     pub frames: usize,
     pub inputs: &'a mut BusBuffers,
     pub outputs: &'a mut BusBuffers,
-    pub params: &'a [(u32, f64)],
-    pub controls: &'a [(u32, u32, f64)],
+    pub params: &'a [(u32, f64, u64)],
+    pub controls: &'a [(u32, u32, f64, u64)],
     pub notes: &'a [NoteEvent],
     pub offset: u32,
     pub project_time: i64,
