@@ -45,6 +45,15 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
 /// How many times [`RangeRender`] renders its first block again while a plugin's latency changes.
 const FIRST_BLOCK_TRIES: usize = 4;
 
+/// How long hosted instruments run on silence before a render, in seconds. An Ample Sound guitar
+/// needs about 0.13 s before it plays at full level (#2958).
+const INSTRUMENT_WARM_UP_SECONDS: f64 = 0.25;
+
+/// How long a render then waits, in real time, for instruments that finish setting up in the
+/// background once they run. MODO BASS 2 cuts off the notes that sound when it does, some tens of
+/// milliseconds after its first block.
+const INSTRUMENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// [`render_range`] or [`render_bus`] of any length, a block at a time.
 pub struct RangeRender {
     eng: MixEngine,
@@ -97,6 +106,9 @@ impl RangeRender {
             return None;
         }
         let n = (self.total - self.done).min(self.eng.max_block());
+        if self.done == 0 {
+            self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+        }
         self.render(s, self.start + self.done as i64, n);
         // Hosted plugins may only find their latency once they process, and apply it when they
         // are restarted. If one did on the first block, start over from a clean state, so that
@@ -109,6 +121,7 @@ impl RangeRender {
             let mut settled = false;
             for _ in 0..FIRST_BLOCK_TRIES {
                 self.eng.reset_and_reprepare();
+                self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
                 self.render(s, self.start, n);
                 if !self.eng.idle_plugins() {
                     settled = true;
@@ -184,10 +197,12 @@ const CLIP_FX_TAIL_FLOOR: f32 = 1e-9;
 
 /// Render only one track's clips (no mixer processing) — Consolidate.
 pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> {
-    let mut render = ClipsRender::new(s, track, range);
-    let mut out = vec![vec![0.0f32; render.len]; render.channels];
-    render.add_next(&mut out, render.len);
-    out
+    ClipsRender::new(s, track, range).whole()
+}
+
+/// [`render_clips`] for one clip alone, without the clips that overlap it on its track — Export Clips.
+pub fn render_one_clip(s: &Session, track: TrackId, clip: soundcraft_model::ClipId, range: Range) -> Vec<Vec<f32>> {
+    ClipsRender::of(s, track, range, Some(clip)).whole()
 }
 
 /// [`render_clips`] a block at a time, the same to the bit whatever the blocks' lengths.
@@ -303,15 +318,26 @@ fn fx_start(c: &super::Clip, start: Samples, len: usize) -> usize {
 
 impl<'a> ClipsRender<'a> {
     pub fn new(s: &'a Session, track: TrackId, range: Range) -> Self {
+        Self::of(s, track, range, None)
+    }
+
+    fn of(s: &'a Session, track: TrackId, range: Range, only: Option<soundcraft_model::ClipId>) -> Self {
         let t = s.track(track);
         let channels = t.map_or(0, |t| t.channels().max(1));
         let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / channels.max(1));
-        let clips = t.into_iter().flat_map(|t| t.clips()).filter(|c| !c.muted && c.range().overlaps(&range));
+        let clips = t.into_iter().flat_map(|t| t.clips()).filter(|c| only.is_none_or(|id| c.id == id) && !c.muted && c.range().overlaps(&range));
         let clips = clips.map(|clip| {
             let how = if clip_fx_params(s, clip.id.0).is_some() { ClipState::Waiting } else { ClipState::Plain(0) };
             ClipRender { clip, how }
         });
         ClipsRender { s, clips: clips.collect(), start: range.start, len, done: 0, channels, block: Vec::new() }
+    }
+
+    /// All of the range at once.
+    fn whole(mut self) -> Vec<Vec<f32>> {
+        let mut out = vec![vec![0.0f32; self.len]; self.channels];
+        self.add_next(&mut out, self.len);
+        out
     }
 
     /// The next samples of the range, at most `most`, as `(channels, n)`. `None` once it is done.

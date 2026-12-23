@@ -6,6 +6,7 @@ use super::more_util::{activate_playlist, target_playlist, track_key};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::Category;
+use soundcraft_midi::CtrlKind;
 use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, Track, TrackId, TrackKind};
 use soundcraft_time::Samples;
 
@@ -60,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             extract_midi
         ),
-        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
+        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?, replace?: false} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
         cmd!(
             "track.load_preset",
             "Load Track Preset",
@@ -278,6 +279,7 @@ fn extract_midi(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad("track.save_preset", "`path` required"))?.to_string();
+    super::file::refuse_replacing(e, "track.save_preset", std::path::Path::new(&path), p)?;
     let t = tracks_required(e, "track.save_preset", p)?;
     let first = *t.first().ok_or_else(|| bad("track.save_preset", "no track"))?;
     let tr = e.session().track(first).ok_or_else(|| bad("track.save_preset", "no track"))?;
@@ -379,7 +381,7 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         let want = saved.and_then(|x| x.get("audio")).and_then(Value::as_str);
         let size = |k: &str| saved.and_then(|x| x.get(k)).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
         let found = match (want, size("frames"), size("channels")) {
-            (Some(want), Some(frames), Some(channels)) => find_audio(e.session(), want, frames, channels),
+            (Some(want), Some(frames), Some(channels)) => find_audio(e, want, frames, channels),
             _ => None,
         };
         ins.sample = found.as_ref().map(|(id, _)| *id);
@@ -408,7 +410,12 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some((id, audio)) = in_memory
         && e.session().pool.get(id).is_some_and(|a| soundcraft_mix::streamed(a).is_some())
     {
+        // What its file holds stands for the same audio in memory: saving a preset then needs no file.
+        let identity = known_file_audio(e, id);
         e.session_mut().pool.insert(id, audio);
+        if let Some(identity) = identity {
+            remember_file_audio(e, id, identity);
+        }
     }
     // Each plugin slot the preset gives other contents (another plugin, settings or state): its
     // live instance must take them, as for any plugin given to a slot on purpose.
@@ -475,30 +482,55 @@ fn audio_fingerprint(channels: &[Vec<f32>], sample_rate: u32) -> String {
 }
 
 /// The source in `s` whose audio has fingerprint `want`, played from memory or from disk. Only audio
-/// of the same length and channel count is fingerprinted, so a long session isn't read through.
-/// Returned with that audio in memory.
+/// of the same length and channel count is fingerprinted, so a long session isn't read through, and
+/// one played from disk only once (`Engine::streamed_audio`). Returned with that audio in memory.
 fn find_audio(
-    s: &soundcraft_model::Session,
+    e: &Engine,
     want: &str,
     frames: usize,
     channels: usize,
 ) -> Option<(soundcraft_model::SourceId, std::sync::Arc<soundcraft_model::SourceAudio>)> {
+    let s = e.session();
+    let known = |id, a| e.streamed_audio.borrow().get(&id).and_then(|k| k.of(a).cloned());
     s.sources
         .iter()
         .filter_map(|x| Some((x.id, s.pool.get(x.id)?)))
         .filter(|(_, a)| soundcraft_mix::source_frames(a) == frames && a.buffer.channels.len() == channels)
-        .filter_map(|(id, a)| Some((id, soundcraft_mix::whole(a).ok()?)))
-        .find(|(_, a)| audio_fingerprint(&a.buffer.channels, a.buffer.sample_rate) == want)
+        .filter(|(id, a)| known(*id, a).is_none_or(|k| k == want))
+        .find_map(|(id, a)| {
+            let all = soundcraft_mix::whole(a).ok()?;
+            let got = audio_fingerprint(&all.buffer.channels, all.buffer.sample_rate);
+            let found = got == want;
+            if soundcraft_mix::streamed(a).is_some() {
+                e.streamed_audio.borrow_mut().insert(id, Known::new(a, got));
+            }
+            found.then_some((id, all))
+        })
+}
+
+/// Something found out about a source's audio, which stands only while the pool still holds that
+/// same audio. The weak reference keeps the audio from being changed in place or its memory reused,
+/// and doesn't keep the samples alive.
+pub(crate) struct Known<T> {
+    played: std::sync::Weak<soundcraft_model::SourceAudio>,
+    what: T,
+}
+
+impl<T> Known<T> {
+    fn new(audio: &std::sync::Arc<soundcraft_model::SourceAudio>, what: T) -> Known<T> {
+        Known { played: std::sync::Arc::downgrade(audio), what }
+    }
+
+    /// What is known, if it is about `audio`.
+    fn of(&self, audio: &std::sync::Arc<soundcraft_model::SourceAudio>) -> Option<&T> {
+        std::ptr::eq(self.played.as_ptr(), std::sync::Arc::as_ptr(audio)).then_some(&self.what)
+    }
 }
 
 /// A source's file as decoded at the file's own rate ([`file_fingerprint`]), kept in
 /// `Engine::file_audio` for the audio the session plays from it: the fingerprint, length in frames
-/// and rate stand only while the pool still holds that same audio. The weak reference keeps the
-/// audio from being changed in place or its memory reused, and doesn't keep the samples alive.
-pub(crate) struct FileAudio {
-    played: std::sync::Weak<soundcraft_model::SourceAudio>,
-    id: (String, u64, u32),
-}
+/// and rate.
+pub(crate) type FileAudio = Known<(String, u64, u32)>;
 
 /// The identity [`file_fingerprint`] gives a file that decodes, at its own rate `rate`, to `channels`.
 pub(crate) fn file_identity(channels: &[Vec<f32>], rate: u32) -> (String, u64, u32) {
@@ -507,10 +539,20 @@ pub(crate) fn file_identity(channels: &[Vec<f32>], rate: u32) -> (String, u64, u
 
 /// Keeps `identity` ([`file_identity`]) for source `id`'s file: that of the audio a sampler decoded
 /// from it before resampling it to the session's rate into the pool, as the pool holds it now. A
-/// preset saved later needs no second decode of the file.
+/// preset saved later needs no second decode of the file. What was kept for audio that Undo can
+/// still bring back stays.
 pub(crate) fn remember_file_audio(e: &Engine, id: soundcraft_model::SourceId, identity: (String, u64, u32)) {
     let Some(played) = e.session().pool.get(id) else { return };
-    e.file_audio.borrow_mut().insert(id, FileAudio { played: std::sync::Arc::downgrade(played), id: identity });
+    let mut kept = e.file_audio.borrow_mut();
+    let kept = kept.entry(id).or_default();
+    kept.retain(|k| k.played.strong_count() > 0 && k.of(played).is_none());
+    kept.push(Known::new(played, identity));
+}
+
+/// The identity kept for source `id`'s file, if it is about the audio the pool holds now.
+fn known_file_audio(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
+    let played = e.session().pool.get(id)?;
+    e.file_audio.borrow().get(&id)?.iter().find_map(|k| k.of(played)).cloned()
 }
 
 /// A fingerprint of the audio in source `id`'s file, decoded at the file's own rate and not
@@ -522,13 +564,11 @@ pub(crate) fn remember_file_audio(e: &Engine, id: soundcraft_model::SourceId, id
 /// it, [`remember_file_audio`]) and kept for that audio, so saving and loading presets doesn't
 /// decode the file each time, and the file edited later doesn't change what that audio was.
 fn file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
-    let s = e.session();
-    let audio = s.pool.get(id)?;
-    if let Some(known) = e.file_audio.borrow().get(&id).filter(|k| std::sync::Weak::ptr_eq(&k.played, &std::sync::Arc::downgrade(audio))) {
-        return Some(known.id.clone());
+    if let Some(known) = known_file_audio(e, id) {
+        return Some(known);
     }
     let found = read_file_fingerprint(e, id)?;
-    e.file_audio.borrow_mut().insert(id, FileAudio { played: std::sync::Arc::downgrade(audio), id: found.clone() });
+    remember_file_audio(e, id, found.clone());
     Some(found)
 }
 
@@ -672,19 +712,27 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut notes = 0;
     for t in &tracks {
         let r = rtp_of(s, *t);
-        let Some(pl) = s.track_mut(*t).and_then(Track::playlist_mut) else { continue };
-        for c in &mut pl.clips {
+        let Some(tr) = s.track_mut(*t) else { continue };
+        let transposed = |key: u8| (i64::from(key) + r.transpose).clamp(0, 127) as u8;
+        // The settings are the track's: they go away for all its playlists, so all get them written.
+        for c in tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips) {
             let ClipContent::Midi { sequence } = &mut c.content else { continue };
             for n in &mut sequence.notes {
                 n.velocity = (i64::from(n.velocity) + r.velocity).clamp(1, 127) as u8;
-                n.pitch = (i64::from(n.pitch) + r.transpose).clamp(0, 127) as u8;
-                n.length = ((n.length as f64 * r.duration_pct / 100.0).round() as i64).max(1);
+                n.pitch = transposed(n.pitch);
+                // Cut off, not rounded, as the note was played.
+                n.length = ((n.length as f64 * (r.duration_pct / 100.0)) as i64).max(1);
                 n.start = n.start.saturating_add(r.delay_ticks).max(0);
                 notes += 1;
             }
-            // Playback delays controller events too, but ignores those before tick 0 (hidden by a start trim).
-            for c in sequence.ctrls.iter_mut().filter(|c| c.tick >= 0) {
-                c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
+            for c in &mut sequence.ctrls {
+                if let CtrlKind::PolyPressure(key) = &mut c.kind {
+                    *key = transposed(*key);
+                }
+                // Playback delays controller events too, but ignores those before tick 0 (hidden by a start trim).
+                if c.tick >= 0 {
+                    c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
+                }
             }
             sequence.sort();
         }
@@ -768,15 +816,21 @@ pub(super) fn clear_trim(e: &mut Engine, p: &Value) -> Result<Value> {
 fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.coalesce_vca";
     let picked = tracks_param(e, id, p)?;
-    let s = e.session_mut();
-    let vcas: Vec<TrackId> = if picked.is_empty() {
-        s.tracks.iter().filter(|t| t.kind == TrackKind::Vca).map(|t| t.id).collect()
-    } else {
-        picked.into_iter().filter(|t| s.track(*t).is_some_and(|x| x.kind == TrackKind::Vca)).collect()
+    // An inactive one leaves its members' level alone, so there is nothing to fold into it.
+    let acts = |t: &Track| t.kind == TrackKind::Vca && !t.inactive;
+    // Chosen before the document is opened for writing: a refusal then leaves an ongoing gesture alone.
+    let vcas: Vec<TrackId> = {
+        let s = e.session();
+        if picked.is_empty() {
+            s.tracks.iter().filter(|t| acts(t)).map(|t| t.id).collect()
+        } else {
+            picked.into_iter().filter(|t| s.track(*t).is_some_and(acts)).collect()
+        }
     };
     if vcas.is_empty() {
-        return Err(bad(id, "select a VCA master"));
+        return Err(bad(id, "select an active VCA master"));
     }
+    let s = e.session_mut();
     let mut out = Vec::new();
     for v in vcas {
         let Some(vca) = s.track(v).cloned() else { continue };
@@ -1148,9 +1202,52 @@ mod tests {
         assert!(!e.session().edit.values.keys().any(|k| k.starts_with(&format!("rtp.{}.", keys.0))));
     }
 
+    /// Playback applies them to whichever playlist is shown. The notes last 920 ticks, at 38 % that is 349.6: it plays 349.
+    #[test]
+    fn written_real_time_properties_leave_every_playlist_sounding_as_before() {
+        let mut e = crate::demo::demo_engine();
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        let start = e.session().track(keys).unwrap().clips()[0].start;
+        e.execute("edit.select", &json!({"tracks": [keys.0]})).unwrap();
+        e.execute("track.playlist_duplicate", &json!({})).unwrap();
+        let sound = |e: &Engine, playlist: usize| {
+            let mut s = e.session().clone();
+            s.track_mut(keys).unwrap().active_playlist = playlist;
+            soundcraft_mix::render_range(&s, soundcraft_time::Range::new(start, start + 96_000), 512)
+        };
+        let plain = sound(&e, 0);
+        e.execute("event.midi_rtp", &json!({"transpose": 7, "velocity": -20, "duration": 38, "delay": 100})).unwrap();
+        let before = [sound(&e, 0), sound(&e, 1)];
+        assert!(before[0] != plain && before[0] == before[1], "the properties are heard, in both playlists");
+        e.execute("track.write_midi_rtp", &json!({})).unwrap();
+        assert!([sound(&e, 0), sound(&e, 1)] == before);
+    }
+
+    /// Playback transposes the pressure of a key along with the note.
+    #[test]
+    fn a_written_transposition_moves_the_pressure_of_a_key_with_its_note() {
+        let mut e = crate::demo::demo_engine();
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        let pressure = |tick, key| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: CtrlKind::PolyPressure(key), value: 90 };
+        let clip = &mut e.session_mut().track_mut(keys).unwrap().playlist_mut().unwrap().clips[0];
+        let ClipContent::Midi { sequence } = &mut clip.content else { panic!() };
+        // One that a start trim has hidden is there too: its note may come back.
+        sequence.ctrls = vec![pressure(-30, 64), pressure(100, 60), pressure(200, 126)];
+        // A copy of the playlist keeps its own pressure events: the other playlists are written too.
+        e.execute("track.playlist_duplicate", &json!({"track": keys})).unwrap();
+        e.execute("event.midi_rtp", &json!({"tracks": [keys], "transpose": 7})).unwrap();
+        e.execute("track.write_midi_rtp", &json!({"tracks": [keys]})).unwrap();
+        let playlists = &e.session().track(keys).unwrap().playlists;
+        assert_eq!(playlists.len(), 2);
+        for playlist in playlists {
+            let ClipContent::Midi { sequence } = &playlist.clips[0].content else { panic!() };
+            assert_eq!(sequence.ctrls, [pressure(-30, 71), pressure(100, 67), pressure(200, 127)]);
+        }
+    }
+
     #[test]
     fn rtp_delay_shifts_controller_events() {
-        use soundcraft_midi::{CtrlEvent, CtrlKind};
+        use soundcraft_midi::CtrlEvent;
         let mut e = crate::demo::demo_engine();
         let keys = e.session().track_by_name("Keys").unwrap().id;
         let s = e.session_mut();
@@ -1203,6 +1300,23 @@ mod tests {
     }
 
     #[test]
+    fn coalescing_an_inactive_vca_is_refused() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        e.execute("track.new", &json!({"kind": "vca"})).unwrap();
+        let ids: Vec<TrackId> = e.session().tracks.iter().map(|t| t.id).collect();
+        e.execute("track.vca", &json!({"tracks": [ids[0].0], "vca": ids[1].0})).unwrap();
+        e.execute("mix.volume", &json!({"tracks": [ids[1].0], "db": -6.0})).unwrap();
+        e.execute("track.make_inactive", &json!({"tracks": [ids[1].0], "inactive": true})).unwrap();
+        for tracks in [json!([ids[1].0]), json!([])] {
+            let err = e.execute("track.coalesce_vca", &json!({"tracks": tracks})).unwrap_err().to_string();
+            assert!(err.contains("select an active VCA master"), "{err}");
+        }
+        let levels: Vec<f32> = e.session().tracks.iter().map(|t| t.mixer.volume_db).collect();
+        assert_eq!(levels, [0.0, -6.0]);
+    }
+
+    #[test]
     fn clear_trim_automation_removes_only_trim() {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"count": 2})).unwrap();
@@ -1243,5 +1357,41 @@ mod tests {
         e.execute("track.playlist_select", &json!({"index": 0})).unwrap();
         e.execute("track.designate_target_playlist", &json!({"index": null})).unwrap();
         assert_eq!(target_playlist(e.session(), kick), Some(0));
+    }
+
+    #[test]
+    fn toggle_recent_playlist_goes_back_however_the_shown_playlist_was_chosen() {
+        let shown = |e: &Engine| e.session().track_by_name("Kick").unwrap().active_playlist;
+        for (id, params) in [
+            ("track.playlist_select", json!({"index": 0})),
+            ("track.playlist_new", json!({})),
+            ("track.playlist_duplicate", json!({})),
+            ("edit.copy_to_new_playlist", json!({"start": 0, "end": 48_000})),
+        ] {
+            let mut e = crate::demo::demo_engine();
+            e.execute("edit.select", &json!({"tracks": ["Kick"]})).unwrap();
+            for _ in 0..2 {
+                e.execute("track.playlist_new", &json!({})).unwrap();
+            }
+            let before = shown(&e);
+            e.execute(id, &params).unwrap();
+            let chosen = shown(&e);
+            assert_ne!(chosen, before, "{id}");
+            for want in [before, chosen] {
+                e.execute("track.toggle_recent_playlist", &json!({})).unwrap();
+                assert_eq!(shown(&e), want, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_at_another_playlist_leaves_nothing_to_save() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.playlist_new", &json!({"tracks": ["Kick"]})).unwrap();
+        e.mark_clean();
+        for (index, changed) in [(0, true), (1, false)] {
+            e.execute("track.playlist_select", &json!({"tracks": ["Kick"], "index": index})).unwrap();
+            assert_eq!(e.is_dirty(), changed, "playlist {index}");
+        }
     }
 }

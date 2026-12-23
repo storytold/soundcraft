@@ -68,6 +68,14 @@ impl MediaCatalog {
         self.scan = None;
         self.look_for_missing = Some(PendingSearch { roots: file_access::current() });
     }
+
+    /// *Import Session Data* added the files behind the first `before` to `s`. One of them that was only cut off is no
+    /// reason to search, and none to stop a search that runs.
+    pub(crate) fn search_after_import(&mut self, s: &soundcraft_model::Session, before: usize) {
+        if s.sources.iter().skip(before).any(offline_recording) {
+            self.search_after_load();
+        }
+    }
 }
 
 /// Searches the Media Folders off the UI thread.

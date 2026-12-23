@@ -1,15 +1,11 @@
-#[cfg(test)]
-use super::FileFormat;
 pub(crate) use super::import::{
     RENDER_BLOCK, Render, RenderOut, RenderedFiles, add_rendered, add_whole, begin_rendered, copy_blocks, end_rendered, go_on, render_audio,
     take_rendered,
 };
-use super::import::{RenderFolder, collect_blocks};
+use super::import::{RenderFolder, add_source, collect_blocks};
 #[cfg(test)]
 use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi_bytes};
-#[cfg(test)]
-use super::{AudioBuffer, import::add_source};
-use super::{Clip, ClipContent, Engine, EngineError, Range, Result, Samples, Session, TrackId, TrackKind};
+use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
 
 /// Render one track and reject unreadable streamed media before replacing or exporting audio.
 pub(crate) fn render_track_checked(
@@ -17,7 +13,7 @@ pub(crate) fn render_track_checked(
     track: TrackId,
     range: Range,
     label: &str,
-    render: fn(&Session, TrackId, Range) -> Vec<Vec<f32>>,
+    render: impl FnOnce(&Session, TrackId, Range) -> Vec<Vec<f32>>,
 ) -> Result<Vec<Vec<f32>>> {
     let before = soundcraft_mix::track_read_failures(s, track, range);
     let audio = render(s, track, range);
@@ -84,6 +80,56 @@ pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bo
     Ok(true)
 }
 
+/// A new stereo track called `name` that plays the clips of the mono tracks `left` and `right`, one on
+/// each side. Clips of the two that touch or overlap in time become one stereo clip.
+pub fn merge_to_stereo(e: &mut Engine, cmd: &str, left: TrackId, right: TrackId, name: &str) -> Result<TrackId> {
+    let s = e.session();
+    let mut spans = Vec::new();
+    for c in [left, right].into_iter().filter_map(|t| s.track(t)).flat_map(|t| t.clips()) {
+        if c.muted || c.length <= 0 || c.end() <= 0 {
+            continue;
+        }
+        // Missing audio would render as silence and pass for a good merge.
+        if c.source().is_some_and(|source| s.pool.get(source).is_none()) {
+            return Err(crate::cmd::bad(cmd, format!("audio unavailable for clip `{}`", c.name)));
+        }
+        spans.push(Range::new(c.start.max(0), c.end()));
+    }
+    spans.sort_by_key(|r| r.start);
+    let mut joined: Vec<Range> = Vec::new();
+    for r in spans {
+        match joined.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => joined.push(r),
+        }
+    }
+    let total = joined.iter().fold(0, |n: Samples, r| n.saturating_add(r.len()));
+    refuse_longer(s, cmd, name, "merge", total, render_limit(2))?;
+    let mut rendered = Vec::with_capacity(joined.len());
+    for r in joined {
+        let mut channels = Vec::with_capacity(2);
+        for t in [left, right] {
+            channels.extend(render_track_checked(s, t, r, name, soundcraft_mix::render_clips)?);
+        }
+        if channels.len() != 2 || channels.iter().any(|ch| ch.len() as i64 != r.len()) {
+            return Err(EngineError::Internal(cmd.to_string(), "the merge rendered the wrong length".into()));
+        }
+        rendered.push((r, channels));
+    }
+    let s = e.session_mut();
+    let track = s.add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+    crate::no_input::assign_first_input(s, track);
+    let many = rendered.len() > 1;
+    for (i, (r, channels)) in rendered.into_iter().enumerate() {
+        let clip_name = if many { format!("{name}-{:02}", i + 1) } else { name.to_owned() };
+        let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels };
+        let source = add_source(s, &format!("{clip_name}.wav"), buf, None, FileFormat::Wav);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(s, track, Clip::audio(id, clip_name, source, 0, r.start, r.len()));
+    }
+    Ok(track)
+}
+
 /// The most frames of `channels`-channel audio one offline render holds.
 pub fn render_limit(channels: usize) -> usize {
     soundcraft_mix::MAX_RENDER_SAMPLES / channels.max(1)
@@ -98,8 +144,9 @@ pub fn refuse_longer(s: &Session, cmd: &str, name: &str, verb: &str, len: Sample
     Err(crate::cmd::bad(cmd, format!("`{name}` is too long to {verb} (at most {secs:.0} s)")))
 }
 
-/// Render clip gain into a new source and reset the clip's gain.
-pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId) -> Result<bool> {
+/// Render clip gain into a new source and reset the clip's gain. With `effects` the clip's effects go into it too, for
+/// the caller to take off the clip; without, they stay on the clip alone, so they are not heard twice.
+pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId, effects: bool) -> Result<bool> {
     let s = e.session();
     let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { return Ok(false) };
     if !c.is_audio() {
@@ -112,6 +159,9 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId)
     let mut tmp = s.clone();
     if let Some(pl) = tmp.track_mut(t).and_then(|x| x.playlist_mut()) {
         pl.clips = vec![c2];
+    }
+    if !effects {
+        tmp.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
     }
     let name = format!("{}_gain", c.name);
     let run = |out: &mut RenderOut| render_clips_to(&tmp, t, c.range(), &c.name, out);
@@ -135,7 +185,9 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId)
 pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
-    if !tr.kind.is_audio_path() || tr.kind == TrackKind::Master {
+    // A MIDI track with an instrument of its own sounds as an instrument track does.
+    let sounds = tr.kind.is_audio_path() || (tr.kind.is_midi() && tr.instrument.is_some());
+    if !sounds || tr.kind == TrackKind::Master {
         return Ok(None);
     }
     let end = tr.clips().iter().map(Clip::end).max().unwrap_or(0);
@@ -182,6 +234,9 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         ntr.mixer.volume_db = mixer.volume_db;
         ntr.mixer.output = mixer.output.clone();
         ntr.mixer.sends = mixer.sends.clone();
+        // The clip is rendered without the VCA master (it is inactive in that render), so the
+        // committed track keeps following it live.
+        ntr.mixer.vca = mixer.vca;
         if let Some(pl) = ntr.playlist_mut() {
             pl.clips.push(Clip::audio(cid, name, src, 0, 0, range.len()));
         }
@@ -690,6 +745,71 @@ mod long_render_tests {
         let r = e.execute("track.load_preset", &json!({"tracks": [to], "path": preset})).unwrap();
         assert_eq!(e.session().track(to).unwrap().instrument.as_ref().unwrap().sample, Some(render), "{r}");
         assert!(audio(&e, render).buffer.frames() > 0, "the sampler has nothing to play");
+    }
+
+    /// A render of the wanted length that holds other audio is read through once, not at every load.
+    #[test]
+    fn a_long_render_that_is_not_the_presets_sample_is_read_once() {
+        let dir = Dir::new("not-it");
+        let (mut e, t, _) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        let render = soundcraft_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).unwrap();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let to = e.session().tracks.last().unwrap().id;
+        let channels = render.channels();
+        let path = dir.0.join("preset.json");
+        e.execute("track.save_preset", &json!({"track": to, "path": path})).unwrap();
+        let mut preset: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        // At the session's rate only: with the file's own identity too, the render's file is compared as well.
+        preset["sample"] = json!({"name": "Gone", "frames": render.frames(), "channels": channels, "audio": "0123456789abcdef"});
+        preset["instrument"] = json!({"plugin": "sampler", "sample": 1});
+        std::fs::write(&path, preset.to_string()).unwrap();
+        let mut load = || e.execute("track.load_preset", &json!({"tracks": [to], "path": path})).unwrap();
+        assert!(load()["missing_samples"].is_array());
+        let reads = render.whole_reads();
+        assert!(reads > 0, "it was compared");
+        assert!(load()["missing_samples"].is_array());
+        assert_eq!(render.whole_reads(), reads);
+    }
+
+    /// The render's file was compared to find it for a preset from a session at another rate. A
+    /// preset saved from it later names the same file, also once that file is gone.
+    #[test]
+    fn a_sampler_given_a_long_render_keeps_what_its_file_holds() {
+        let dir = Dir::new("kept-identity");
+        let (mut e, t, _) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        let render = e.session().sources.last().unwrap().id;
+        let file = soundcraft_mix::streamed(&audio(&e, render)).unwrap().path().to_path_buf();
+        let preset = dir.0.join("preset.json");
+        let mut other = Engine::default();
+        let rate = if e.session().sample_rate.hz() == 44_100 { 48_000 } else { 44_100 };
+        other.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+        for e in [&mut other, &mut e] {
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        }
+        let (from, to) = (other.session().tracks.last().unwrap().id, e.session().tracks.last().unwrap().id);
+        other.execute("mix.sampler_load", &json!({"track": from, "path": file})).unwrap();
+        other.execute("track.save_preset", &json!({"track": from, "path": preset})).unwrap();
+        e.execute("track.load_preset", &json!({"tracks": [to], "path": preset})).unwrap();
+        assert_eq!(e.session().track(to).unwrap().instrument.as_ref().unwrap().sample, Some(render));
+
+        let saved = |path: &std::path::Path| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let again = dir.0.join("again.json");
+        std::fs::remove_file(&file).unwrap();
+        e.execute("track.save_preset", &json!({"track": to, "path": again})).unwrap();
+        assert_eq!(saved(&again)["sample"]["file"], saved(&preset)["sample"]["file"]);
+        assert!(saved(&again)["sample"]["file"].is_object());
+
+        // Undo brings the render that plays from disk back: the same preset still finds it there.
+        e.undo();
+        assert!(soundcraft_mix::streamed(&audio(&e, render)).is_some());
+        let r = e.execute("track.load_preset", &json!({"tracks": [to], "path": preset})).unwrap();
+        assert_eq!(e.session().track(to).unwrap().instrument.as_ref().unwrap().sample, Some(render), "{r}");
     }
 
     /// With nowhere to write it (a session never saved, or a folder that can't be written), a long
