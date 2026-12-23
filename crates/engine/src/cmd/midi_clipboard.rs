@@ -4,7 +4,7 @@
 //! clips. Copying notes carries notes only; copying a range also carries the controllers inside it.
 //! SysEx stays where it is.
 
-use super::midi_range::{clip_ticks, in_force};
+use super::midi_range::{in_force, played_before};
 use super::{CommandSpec, always, bad, clip_id};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -172,7 +172,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let notes = moved(&copied.notes, at, CMD)?;
     let end = at.checked_add(copied.length).ok_or_else(|| bad(CMD, "that is too far along the timeline"))?;
-    let clip = clip_ticks(e, clip_id(p, CMD)?);
+    let clip = played_before(e, clip_id(p, CMD)?);
     let target = seq_mut(e, p, CMD)?;
     // A copy to work on: how many values go back at the end is only known once they are worked out.
     let mut seq = target.clone();
@@ -187,7 +187,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Add the copied controllers, then at `end` give each one back the value the clip had there, so a
 /// pasted pedal press or bend does not carry on into what follows. Playback sends nothing at the
-/// clip's end (`clip`), so there the values go back on the last tick.
+/// clip's end (`clip`, the first tick that is not played), so there the values go back on the last tick.
 fn paste_ctrls(seq: &mut Sequence, copied: &[CtrlEvent], at: i64, end: i64, clip: i64) {
     let at_clip_end = end >= clip && at < clip;
     let back = if at_clip_end { clip - 1 } else { end };
@@ -204,6 +204,10 @@ fn paste_ctrls(seq: &mut Sequence, copied: &[CtrlEvent], at: i64, end: i64, clip
         restore.extend(in_force(&events).into_iter().map(|c| CtrlEvent { tick: back, ..c }));
     }
     for c in copied {
+        // All Sound Off and All Notes Off are actions, not a value to go back to: sent again, they cut other notes.
+        if matches!(c.kind, CtrlKind::Cc(120 | 123..=127)) {
+            continue;
+        }
         if (bank_or_program(c.kind) && programs.contains(&c.channel)) || restore.iter().any(|r| r.channel == c.channel && r.kind == c.kind) {
             continue;
         }
@@ -346,6 +350,49 @@ mod tests {
         let other = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
         e.execute("midi.notes_paste", &json!({"clip": other, "at_ticks": 1000})).unwrap();
         assert_eq!(starts(&mut e, other), [(1000, 60), (1150, 64)]);
+    }
+
+    fn ctrls(e: &Engine, clip: u64) -> Vec<CtrlEvent> {
+        match &e.session().find_clip(ClipId(clip)).unwrap().1.content {
+            ClipContent::Midi { sequence } => sequence.ctrls.clone(),
+            _ => panic!("not MIDI"),
+        }
+    }
+
+    fn add_ctrl(e: &mut Engine, clip: u64, tick: i64, kind: CtrlKind, value: i32) {
+        let track = e.session().find_clip(ClipId(clip)).unwrap().0;
+        let clips = &mut e.session_mut().track_mut(track).unwrap().playlist_mut().unwrap().clips;
+        let c = clips.iter_mut().find(|c| c.id.0 == clip).unwrap();
+        let ClipContent::Midi { sequence } = &mut c.content else { panic!("not MIDI") };
+        sequence.ctrls.push(CtrlEvent { tick, channel: 0, kind, value });
+    }
+
+    /// With a MIDI real-time delay the clip's last ticks are not played: a pasted pedal press is released before them.
+    #[test]
+    fn a_pasted_pedal_is_released_where_the_tracks_delay_still_plays_it() {
+        let (mut e, clip) = clip_with(&[(0, 60)]);
+        add_ctrl(&mut e, clip, 10, CtrlKind::Cc(64), 127);
+        e.execute("midi.range_copy", &json!({"clip": clip, "start_ticks": 0, "end_ticks": 200})).unwrap();
+        let track = e.session().find_clip(ClipId(clip)).unwrap().0;
+        let other = e.execute("midi.new_clip", &json!({"track": track.0})).unwrap()["clip"].as_u64().unwrap();
+        e.execute("event.midi_rtp", &json!({"tracks": [track.0], "delay": 100})).unwrap();
+        let last = played_before(&e, ClipId(other));
+        e.execute("midi.notes_paste", &json!({"clip": other, "at_ticks": last - 150})).unwrap();
+        let pedal = ctrls(&e, other);
+        let release = pedal.iter().rfind(|c| c.kind == CtrlKind::Cc(64)).unwrap();
+        assert_eq!(release.value, 0, "{pedal:?}");
+        assert!(release.tick < last, "released at {}, after the last tick played, {last}", release.tick);
+    }
+
+    /// An All Notes Off earlier in the clip is not sent again after a pasted one.
+    #[test]
+    fn a_paste_does_not_replay_an_earlier_all_notes_off() {
+        let (mut e, clip) = clip_with(&[(0, 60)]);
+        add_ctrl(&mut e, clip, 10, CtrlKind::Cc(123), 0);
+        e.execute("midi.range_copy", &json!({"clip": clip, "start_ticks": 0, "end_ticks": 200})).unwrap();
+        e.execute("midi.notes_paste", &json!({"clip": clip, "at_ticks": 400})).unwrap();
+        let ticks: Vec<i64> = ctrls(&e, clip).iter().map(|c| c.tick).collect();
+        assert_eq!(ticks, [10, 410], "the original and the pasted one only");
     }
 
     #[test]

@@ -103,7 +103,7 @@ pub(super) fn in_force(events: &[CtrlEvent]) -> Vec<CtrlEvent> {
 /// The tick a controller of the clip must come before to be played. It asks what playback asks
 /// (`crates/mix/src/midi.rs`): with the track's MIDI real-time delay added, does the event's sample come before the
 /// clip's last one? The clip's length in ticks is rounded, so it alone can be a tick off.
-fn played_before(e: &Engine, id: ClipId) -> i64 {
+pub(super) fn played_before(e: &Engine, id: ClipId) -> i64 {
     let s = e.session();
     let Some((track, clip)) = s.find_clip(id) else { return 0 };
     let delay = super::track_more::rtp_of(s, track).delay_ticks;

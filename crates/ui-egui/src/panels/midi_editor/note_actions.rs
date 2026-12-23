@@ -6,7 +6,7 @@ use super::Roll;
 use super::properties;
 use super::range::{self, RangeAction};
 use crate::SoundApp;
-use crate::shortcuts::{Clip, clipboard_chord};
+use crate::shortcuts::{Clip, clipboard_chord, mods_match};
 use egui::Ui;
 use serde_json::{Value, json};
 use soundcraft_model::ClipId;
@@ -140,12 +140,13 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     }
     let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| g.roll.contains(*p));
     let windows = ui.ctx().os() == egui::os::OperatingSystem::Windows;
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     // The browser reports Cut, Copy and Paste as their own events; the desktop as key presses.
     let (cut, copy, paste, duplicate, split, join) = ui.input(|i| {
         let chord = |key| {
             i.events.iter().any(|e| {
                 matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers: m, .. }
-                    if *k == key && m.command && !m.shift && !m.alt)
+                    if *k == key && mods_match(egui::Modifiers::COMMAND, *m, mac))
             })
         };
         let event = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
