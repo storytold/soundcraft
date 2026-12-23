@@ -136,6 +136,18 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         registry::scan_in_background()
     }
+    pub fn scan_running() -> bool {
+        registry::scan_running()
+    }
+    pub fn scans_in_process() -> bool {
+        !crate::isolated::enabled()
+    }
+    pub fn scan_progress() -> Option<(usize, usize)> {
+        registry::scan_progress()
+    }
+    pub fn is_scanned() -> bool {
+        registry::is_scanned()
+    }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
     }
@@ -150,6 +162,9 @@ mod api {
     }
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
+    }
+    pub fn shutdown() {
+        crate::isolated::stop_helpers();
     }
 }
 
@@ -190,6 +205,18 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         ScanState::Ready(Vec::new())
     }
+    pub fn scan_running() -> bool {
+        false
+    }
+    pub fn scans_in_process() -> bool {
+        false
+    }
+    pub fn scan_progress() -> Option<(usize, usize)> {
+        None
+    }
+    pub fn is_scanned() -> bool {
+        true
+    }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
     }
@@ -205,6 +232,7 @@ mod api {
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
         None
     }
+    pub fn shutdown() {}
 }
 
 /// Every plugin in the standard CLAP folders, `CLAP_PATH` and folders added with
@@ -294,6 +322,31 @@ pub fn scan_in_background() -> ScanState {
     api::scan_in_background()
 }
 
+/// A scan is running, or started on the background thread and not finished. False again once
+/// the scan stored its list, and also when it ended without one, so a caller waiting for the
+/// list can stop waiting.
+pub fn scan_running() -> bool {
+    api::scan_running()
+}
+
+/// Scans load plugins in this process: [`isolated::enable`] was not called, so
+/// [`scan_in_background`] scans on the calling thread and returns only once every plugin has
+/// loaded. A UI should say so before it starts one, because its window stops drawing meanwhile.
+pub fn scans_in_process() -> bool {
+    api::scans_in_process()
+}
+
+/// How far a scan that is already running got, as `(done, total)`. `None` when none is running.
+/// Unlike [`scan_in_background`], this never starts a scan.
+pub fn scan_progress() -> Option<(usize, usize)> {
+    api::scan_progress()
+}
+
+/// Whether a scan has stored its list. Copies nothing and never starts a scan, unlike [`cached`].
+pub fn is_scanned() -> bool {
+    api::is_scanned()
+}
+
 /// Adds a folder to the search path and merges its plugins into the cache. Returns how many plugins the files read
 /// hold (a file that changed while its code is loaded isn't read again, and isn't counted).
 pub fn add_search_dir(dir: &Path) -> usize {
@@ -343,6 +396,27 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
 /// read its parameters; the result is cached (and leaked, see the crate docs).
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
+}
+
+/// For the app's exit: stops the scan helper processes that are running and starts no more, so a
+/// plugin stuck while loading cannot outlive the app (the helpers' time limit runs only in the app
+/// that started them). The scans that were using them end with their files unread, which the
+/// next launch reads again. Call it once, when the app quits; there is no way back.
+pub fn shutdown() {
+    api::shutdown();
+}
+
+/// Whether this thread may ask a CLAP plugin to turn text into a value. The plugin's parser is
+/// main-thread only (`clap.params` `text_to_value`), so elsewhere the answer is always "no value".
+pub fn param_text_on_this_thread() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ffi::on_main_thread()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        true
+    }
 }
 
 // Scans release the registry while walking folders and reading files. Keep other tests out of

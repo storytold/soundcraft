@@ -209,10 +209,12 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
     // A control in a plugin window keeps the keyboard for everything but Space, Shift+Space and Cmd+Space, which
     // play, stop and record from there as from the session (#2007). Enter still presses a focused button. A Step
-    // Sequencer cell does the same, so Space plays and stops while a pattern is programmed and Enter toggles the step.
-    // A surround panner does too, and also leaves Undo and Redo: they take back what its arrow keys did.
+    // Sequencer cell and a fret do the same, so Space plays and stops while notes are written and Enter toggles the step
+    // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo. So does a
+    // surround panner, where they take back what its arrow keys did.
+    let note_grid = wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx));
     let panner = wants_keys && crate::widgets::surround_panner_has_keyboard(ctx);
-    let transport_only = wants_keys && (panner || crate::panels::plugin_window_has_keyboard(app, ctx) || crate::panels::step_grid_has_keyboard(ctx));
+    let transport_only = note_grid || panner || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     if wants_keys && !transport_only {
         return;
     }
@@ -254,8 +256,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        let undo = panner && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
-        if transport_only && key != Key::Space && !undo {
+        let history = (note_grid || panner) && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
+        if transport_only && key != Key::Space && !history {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
