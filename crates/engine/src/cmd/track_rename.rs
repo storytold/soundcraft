@@ -1,5 +1,6 @@
 //! Atomic, bounded batch track naming. Preview and Apply use the same planner.
 
+use super::batch_names::{Add, MAX_WORK_BYTES, Numbering, Replace, Stages, Trim, check_text_sizes};
 use super::{CommandSpec, Engine, Result, TrackId, Value, bad, tracks_required};
 use serde::Deserialize;
 use serde_json::json;
@@ -9,8 +10,6 @@ use std::collections::{HashMap, HashSet};
 const APPLY: &str = "track.batch_rename";
 const PREVIEW: &str = "track.batch_rename_preview";
 const MAX_TARGETS: usize = 4096;
-const MAX_TEXT_BYTES: usize = 256;
-const MAX_WORK_BYTES: usize = 1024;
 const MAX_NAME_CHARS: usize = 64;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -63,52 +62,6 @@ struct Params {
     numbering: Option<Numbering>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Replace {
-    clear: bool,
-    find: String,
-    with: String,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Trim {
-    beginning: u64,
-    end: u64,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Add {
-    prefix: String,
-    suffix: String,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Position {
-    #[default]
-    Beginning,
-    End,
-}
-
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Numbering {
-    position: Position,
-    start: u64,
-    increment: u64,
-    places: usize,
-    separator: String,
-}
-
-impl Default for Numbering {
-    fn default() -> Self {
-        Self { position: Position::Beginning, start: 1, increment: 1, places: 1, separator: String::new() }
-    }
-}
-
 struct Row {
     id: TrackId,
     old: String,
@@ -150,13 +103,7 @@ fn plan(e: &Engine, p: &Value, cmd: &str) -> Result<Plan> {
     if let Some(target) = p.get("track") {
         validate_target(target).map_err(|err| bad(cmd, err))?;
     }
-    for (stage, keys) in [("replace", &["find", "with"][..]), ("add", &["prefix", "suffix"][..]), ("numbering", &["separator"][..])] {
-        for key in keys {
-            if let Some(text) = p.get(stage).and_then(|v| v.get(*key)).and_then(Value::as_str) {
-                text_bound(text).map_err(|err| bad(cmd, err))?;
-            }
-        }
-    }
+    check_text_sizes(p).map_err(|err| bad(cmd, err))?;
     let params = Params::deserialize(p).map_err(|err| bad(cmd, err.to_string()))?;
     if params.expected_revision.is_some_and(|r| r != e.revision) {
         return Err(bad(cmd, "session changed; preview the names again before applying"));
@@ -164,7 +111,7 @@ fn plan(e: &Engine, p: &Value, cmd: &str) -> Result<Plan> {
     if params.tracks.is_some() && params.track.is_some() {
         return Err(bad(cmd, "pass either `track` or `tracks`, not both"));
     }
-    validate_stages(&params).map_err(|err| bad(cmd, err))?;
+    let stages = Stages::new(params.replace, params.trim, params.add, params.numbering).map_err(|err| bad(cmd, err))?;
     if params.tracks.is_none() && params.track.is_none() {
         let s = e.session();
         if s.edit.selected_tracks.len() > MAX_TARGETS
@@ -192,20 +139,7 @@ fn plan(e: &Engine, p: &Value, cmd: &str) -> Result<Plan> {
         if rows.len() >= ids.len() {
             return Err(bad(cmd, "target track IDs are duplicated in the session"));
         }
-        let result = transform(&track.name, rows.len(), &params);
-        let (name, error) = match result {
-            Ok(name) => {
-                let error = if name.is_empty() {
-                    Some("name must not be empty".into())
-                } else if name.chars().count() > MAX_NAME_CHARS {
-                    Some("name exceeds 64 Unicode scalars; shorten it before applying".into())
-                } else {
-                    None
-                };
-                (name, error)
-            }
-            Err(err) => (String::new(), Some(err)),
-        };
+        let (name, error) = stages.name(&track.name, rows.len(), MAX_NAME_CHARS).unwrap_or_else(|err| (String::new(), Some(err)));
         // A hostile persisted name is not copied into the preview unboundedly.
         let old = track.name.chars().take(MAX_WORK_BYTES).collect();
         rows.push(Row { id: track.id, old, name, error });
@@ -248,102 +182,6 @@ fn validate_target(target: &Value) -> std::result::Result<(), String> {
     } else {
         Err("targets must be integer track IDs or names of at most 1024 UTF-8 bytes".into())
     }
-}
-
-fn validate_stages(p: &Params) -> std::result::Result<(), String> {
-    if let Some(r) = &p.replace {
-        text_bound(&r.find)?;
-        text_bound(&r.with)?;
-        if !r.clear && r.find.is_empty() {
-            return Err("Replace needs nonempty Find text or Clear Existing Name".into());
-        }
-    }
-    if let Some(t) = &p.trim
-        && (t.beginning > MAX_WORK_BYTES as u64 || t.end > MAX_WORK_BYTES as u64)
-    {
-        return Err("trim counts must be integers from 0 to 1024".into());
-    }
-    if let Some(a) = &p.add {
-        text_bound(&a.prefix)?;
-        text_bound(&a.suffix)?;
-    }
-    if let Some(n) = &p.numbering {
-        if !(1..=20).contains(&n.places) {
-            return Err("numbering places must be an integer from 1 to 20".into());
-        }
-        if n.separator.len() > 4 || n.separator.chars().count() > 1 {
-            return Err("numbering separator must be empty or one Unicode scalar".into());
-        }
-    }
-    Ok(())
-}
-
-fn text_bound(text: &str) -> std::result::Result<(), String> {
-    if text.len() > MAX_TEXT_BYTES { Err("Find, replacement, prefix and suffix text are limited to 256 UTF-8 bytes each".into()) } else { Ok(()) }
-}
-
-fn append(out: &mut String, text: &str) -> std::result::Result<(), String> {
-    if out.len().saturating_add(text.len()) > MAX_WORK_BYTES {
-        return Err("intermediate names are limited to 1024 UTF-8 bytes".into());
-    }
-    out.push_str(text);
-    Ok(())
-}
-
-fn transform(old: &str, index: usize, p: &Params) -> std::result::Result<String, String> {
-    if old.len() > MAX_WORK_BYTES {
-        return Err("existing name exceeds the 1024-byte working limit".into());
-    }
-    let mut name = old.to_string();
-    if let Some(r) = &p.replace {
-        if r.clear {
-            name.clear();
-        } else {
-            let mut out = String::new();
-            let mut rest = name.as_str();
-            while let Some(at) = rest.find(&r.find) {
-                append(&mut out, rest.get(..at).unwrap_or_default())?;
-                append(&mut out, &r.with)?;
-                rest = rest.get(at.saturating_add(r.find.len())..).unwrap_or_default();
-            }
-            append(&mut out, rest)?;
-            name = out;
-        }
-    }
-    if let Some(t) = &p.trim {
-        let chars = name.chars().count();
-        let begin = usize::try_from(t.beginning).map_err(|_| "trim count is too large")?.min(chars);
-        let end = usize::try_from(t.end).map_err(|_| "trim count is too large")?;
-        name = name.chars().skip(begin).take(chars.saturating_sub(begin).saturating_sub(end)).collect();
-    }
-    if let Some(a) = &p.add {
-        let mut out = String::new();
-        append(&mut out, &a.prefix)?;
-        append(&mut out, &name)?;
-        append(&mut out, &a.suffix)?;
-        name = out;
-    }
-    if let Some(n) = &p.numbering {
-        let index = u64::try_from(index).map_err(|_| "too many numbering steps")?;
-        let value = n.increment.checked_mul(index).and_then(|v| n.start.checked_add(v)).ok_or("numbering exceeds u64")?;
-        let digits = format!("{value:0width$}", width = n.places);
-        let mut out = String::new();
-        let separator = if name.is_empty() { "" } else { &n.separator };
-        match n.position {
-            Position::Beginning => {
-                append(&mut out, &digits)?;
-                append(&mut out, separator)?;
-                append(&mut out, &name)?;
-            }
-            Position::End => {
-                append(&mut out, &name)?;
-                append(&mut out, separator)?;
-                append(&mut out, &digits)?;
-            }
-        }
-        name = out;
-    }
-    Ok(name.trim().to_string())
 }
 
 fn preview(e: &mut Engine, p: &Value) -> Result<Value> {

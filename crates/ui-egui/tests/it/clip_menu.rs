@@ -253,3 +253,17 @@ fn clip_menu_shows_a_shortcut_only_where_it_does_the_same() {
     assert_eq!(h.state().engine.session().edit.selected_clips.len(), 1, "the Grabber click should select the clicked clip");
     assert!(!shows(&h, "Delete"), "Delete removes the selected clip by id, its shortcut clears the clip's span");
 }
+
+/// Batch Rename Clips takes the whole selection from a clip in it, and the clicked clip alone from one outside it.
+#[test]
+fn batch_rename_takes_the_clips_the_menu_acts_on() {
+    for (selected, more) in [(&["Kick", "Snare"][..], true), (&["Snare"][..], false)] {
+        let mut h = demo();
+        select_all_of(&mut h, selected);
+        let snares = clip_count(&h, "Snare");
+        kick_menu(&mut h, "Batch Rename Clips…");
+        assert_eq!(h.state().dialogs.open_name(), Some("batch_rename_clips"));
+        let wanted = if more { kick_clip_count(&h) + snares } else { 1 };
+        h.get_by_label_contains(&format!("Clips to rename: {wanted} "));
+    }
+}

@@ -1,6 +1,6 @@
-# Batch track naming
+# Batch track and clip naming
 
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-23
 
 Select tracks, then choose **Batch Rename Tracks** from the Track menu or the track context menu
 in Edit, Mix or Track List. The shortcut is **Option+Shift+R** on macOS and **Alt+Shift+R** elsewhere.
@@ -43,13 +43,33 @@ Find/replacement/prefix/suffix, and 1024 bytes per existing/intermediate name ar
 counts scalars rather than user-perceived grapheme clusters; combining marks can be separated.
 
 This is a bounded track workflow. Range cropping, middle insertion, numbering at arbitrary positions,
-alphabetic numbering, regex, presets, clip/file renaming, and Score/MIDI context menu entries remain
+alphabetic numbering, regex, presets, file renaming, and Score/MIDI context menu entries remain
 future work. A changed routing folder also renames its summing bus using the same unique-label policy as single-track rename, without changing bus IDs or routes. Other I/O labels are unchanged.
+
+## Clips
+
+**Batch Rename Clips** in the Clip menu, a clip's context menu in Edit, or a clip's context menu in the
+Clips list opens the same window for clips, with the same four stages. It names the selected clips, or the
+clips an edit selection touches. From a context menu on a clip outside the selection it names that clip alone
+and leaves the selection as it is. Numbering goes track by track, in time order. Only clips on the active
+playlists are named. A clip's media file and its Auto Rename scheme keep their names.
+
+Clips can share a name, so only empty and overlong names stop a batch, and a clip whose name doesn't change
+never does. A batch holds up to 65536 clips. The window lists the first 500 names, starting with any that stop
+the batch, and says how many more there are.
+
+Programmatic callers use `clip.batch_rename_preview` and `clip.batch_rename` with the stages above and
+`clips` (ids) or `clip` (one id). Leave both out for the selection. Rows contain `clip`, `track`, `old`, `name` and `error`.
+
+```json
+{"clips":[31,32],"replace":{"clear":true},"add":{"prefix":"Verse"},"numbering":{"position":"end","places":2,"separator":" "}}
+```
 
 ## Revision history
 
 | Date | Change |
 |---|---|
+| 2026-12-23 | Added batch clip naming with the same stages and window. |
 | 2026-12-11 | Ported the command and modal to the current command registry, dialog lifecycle and keyboard handling. |
 | 2026-10-24 | Retained duplicate-target rejection with the current shared target resolver. |
 | 2026-10-13 | Rebased the bounded preview/Apply workflow on current command and UI integration. |

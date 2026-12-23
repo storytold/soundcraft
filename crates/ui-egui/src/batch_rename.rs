@@ -1,15 +1,43 @@
-//! Batch track naming controls; all planning and mutation live in engine commands.
+//! Batch track and clip naming controls; all planning and mutation live in engine commands.
 
 use crate::SoundApp;
 use crate::localization::{error_text, text};
 use crate::theme::Tokens;
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
-use soundcraft_model::TrackId;
+use soundcraft_model::{ClipId, TrackId};
+use std::collections::HashSet;
+
+/// Preview rows drawn at most: a batch can hold tens of thousands of clips. Names that stop the batch come first.
+const MAX_SHOWN: usize = 500;
+
+/// What a batch names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Tracks,
+    Clips,
+}
+
+impl Target {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Tracks => "track.batch_rename",
+            Self::Clips => "clip.batch_rename",
+        }
+    }
+
+    fn preview_command(self) -> &'static str {
+        match self {
+            Self::Tracks => "track.batch_rename_preview",
+            Self::Clips => "clip.batch_rename_preview",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BatchRename {
-    tracks: Vec<u64>,
+    target: Target,
+    ids: Vec<u64>,
     revision: u64,
     replace: bool,
     clear: bool,
@@ -29,6 +57,9 @@ pub struct BatchRename {
     separator: String,
     preview_params: Value,
     preview: Value,
+    /// The preview rows drawn, and the first name error: found once per preview, not every frame.
+    shown: Vec<usize>,
+    row_error: String,
     error: String,
     announced_error: String,
 }
@@ -40,8 +71,20 @@ impl BatchRename {
         if tracks.is_empty() || tracks.len() > 4096 {
             return None;
         }
-        Some(Self {
-            tracks,
+        Some(Self::with_targets(e, Target::Tracks, tracks))
+    }
+
+    /// For the `clips` still in the session; None when there are none. The command numbers them in its own order.
+    pub fn for_clips(e: &Engine, clips: &[ClipId]) -> Option<Self> {
+        let wanted: HashSet<ClipId> = clips.iter().copied().collect();
+        let ids: Vec<_> = e.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| wanted.contains(&c.id)).map(|c| c.id.0).collect();
+        (!ids.is_empty()).then(|| Self::with_targets(e, Target::Clips, ids))
+    }
+
+    fn with_targets(e: &Engine, target: Target, ids: Vec<u64>) -> Self {
+        Self {
+            target,
+            ids,
             revision: e.revision,
             replace: false,
             clear: false,
@@ -61,13 +104,30 @@ impl BatchRename {
             separator: "_".into(),
             preview_params: Value::Null,
             preview: Value::Null,
+            shown: Vec::new(),
+            row_error: String::new(),
             error: String::new(),
             announced_error: String::new(),
-        })
+        }
+    }
+
+    pub(crate) fn id(&self) -> &'static str {
+        match self.target {
+            Target::Tracks => "batch_rename_tracks",
+            Target::Clips => "batch_rename_clips",
+        }
+    }
+
+    pub(crate) fn title(&self) -> &'static str {
+        match self.target {
+            Target::Tracks => "Batch Rename Tracks",
+            Target::Clips => "Batch Rename Clips",
+        }
     }
 
     fn params(&self) -> Value {
-        let mut p = json!({"tracks":self.tracks,"expected_revision":self.revision});
+        let mut p = json!({"expected_revision":self.revision});
+        p[if self.target == Target::Tracks { "tracks" } else { "clips" }] = json!(self.ids);
         if self.replace {
             p["replace"] = json!({"clear":self.clear,"find":self.find,"with":self.replacement});
         }
@@ -85,24 +145,38 @@ impl BatchRename {
 
     fn refresh(&mut self, e: &mut Engine) {
         if e.revision != self.revision {
-            self.error = text("Session changed. Reopen Batch Rename to review the current tracks.").into();
-            self.preview = Value::Null;
+            self.error = match self.target {
+                Target::Tracks => text("Session changed. Reopen Batch Rename to review the current tracks."),
+                Target::Clips => text("Session changed. Reopen Batch Rename to review the current clips."),
+            }
+            .into();
+            self.set_preview(Value::Null);
             return;
         }
         let params = self.params();
         if params != self.preview_params {
             self.preview_params = params.clone();
-            match e.execute("track.batch_rename_preview", &params) {
+            match e.execute(self.target.preview_command(), &params) {
                 Ok(value) => {
-                    self.preview = value;
+                    self.set_preview(value);
                     self.error.clear();
                 }
                 Err(err) => {
-                    self.preview = Value::Null;
+                    self.set_preview(Value::Null);
                     self.error = err.to_string();
                 }
             }
         }
+    }
+
+    fn set_preview(&mut self, preview: Value) {
+        self.preview = preview;
+        let rows = self.preview["rows"].as_array().map_or(&[][..], Vec::as_slice);
+        let error = |i: &usize| rows.get(*i).and_then(|row| row["error"].as_str());
+        self.row_error = (0..rows.len()).find_map(|i| error(&i)).unwrap_or_default().to_owned();
+        // The names that keep Apply off come first, where they are seen without scrolling.
+        let bad = (0..rows.len()).filter(|i| error(i).is_some());
+        self.shown = bad.chain((0..rows.len()).filter(|i| error(i).is_none())).take(MAX_SHOWN).collect();
     }
 
     /// Returns whether the dialog stays open. The modal owns pointer and keyboard focus.
@@ -110,9 +184,9 @@ impl BatchRename {
         if crate::framework::escape_pressed(ctx) {
             return false;
         }
-        let result = egui::Modal::new(egui::Id::unique("batch_rename_tracks")).show(ctx, |ui| {
+        let result = egui::Modal::new(egui::Id::unique(self.id())).show(ctx, |ui| {
             ui.set_min_width(ui.ctx().content_rect().width().clamp(230.0, 620.0));
-            ui.heading(text("Batch Rename Tracks"));
+            ui.heading(text(self.title()));
             self.show(ui, &mut app.engine, first_frame)
         });
         let (cancel, apply) = result.inner;
@@ -120,11 +194,11 @@ impl BatchRename {
             return false;
         }
         if let Some(params) = apply {
-            match app.run("track.batch_rename", params) {
+            match app.run(self.target.command(), params) {
                 Ok(_) => return false,
                 Err(err) => {
                     self.error = err;
-                    self.preview = Value::Null;
+                    self.set_preview(Value::Null);
                 }
             }
         }
@@ -133,13 +207,7 @@ impl BatchRename {
     }
 
     fn announce_error(&mut self, ctx: &egui::Context) {
-        let message = if !self.error.is_empty() {
-            error_text(&self.error)
-        } else if let Some(error) = self.preview["rows"].as_array().into_iter().flatten().find_map(|row| row["error"].as_str()) {
-            text(error).to_string()
-        } else {
-            String::new()
-        };
+        let message = if !self.error.is_empty() { error_text(&self.error) } else { row_error_text(&self.row_error) };
         if message != self.announced_error {
             if !message.is_empty() {
                 craft_ui::runtime::access::announce(ctx, &message, craft_ui::runtime::access::Politeness::Polite);
@@ -150,7 +218,10 @@ impl BatchRename {
 
     /// Returns Cancel and the captured Apply parameters, respectively.
     fn show(&mut self, ui: &mut egui::Ui, e: &mut Engine, first_frame: bool) -> (bool, Option<Value>) {
-        ui.label(crate::localized_format!("{} selected tracks · numbered in session order", self.tracks.len()));
+        ui.label(match self.target {
+            Target::Tracks => crate::localized_format!("{} selected tracks · numbered in session order", self.ids.len()),
+            Target::Clips => crate::localized_format!("Clips to rename: {} · numbered track by track, in time order", self.ids.len()),
+        });
         ui.columns(2, |columns| {
             columns[0].group(|ui| {
                 let replace = ui.checkbox(&mut self.replace, text("1. Replace"));
@@ -184,6 +255,7 @@ impl BatchRename {
                 ui.checkbox(&mut self.numbering, text("4. Numbering"));
                 ui.add_enabled_ui(self.numbering, |ui| {
                     ui.horizontal(|ui| {
+                        ui.visuals_mut().selection.stroke.color = Tokens::current().on_selection;
                         ui.selectable_value(&mut self.at_end, false, text("Beginning"));
                         ui.selectable_value(&mut self.at_end, true, text("End"));
                     });
@@ -200,21 +272,22 @@ impl BatchRename {
         self.refresh(e);
         ui.separator();
         ui.strong(text("Name preview"));
-        if !self.error.is_empty() {
-            ui.colored_label(Tokens::current().meter_red, error_text(&self.error));
-        }
-        egui::ScrollArea::vertical().id_salt("batch_track_preview").max_height(180.0).show(ui, |ui| {
+        // One height for every preview, so the window doesn't move under the pointer when a stage is switched on.
+        egui::ScrollArea::vertical().id_salt("batch_track_preview").max_height(180.0).auto_shrink([false, false]).show(ui, |ui| {
+            if !self.error.is_empty() {
+                ui.colored_label(Tokens::current().meter_red, error_text(&self.error));
+            }
             egui::Grid::new("batch_track_names").striped(true).min_col_width(230.0).max_col_width(280.0).show(ui, |ui| {
                 ui.strong(text("Current name"));
                 ui.strong(text("Proposed name"));
                 ui.end_row();
                 if let Some(rows) = self.preview.get("rows").and_then(Value::as_array) {
-                    for row in rows {
+                    for row in self.shown.iter().filter_map(|i| rows.get(*i)) {
                         ui.label(row.get("old").and_then(Value::as_str).unwrap_or_default());
                         ui.vertical(|ui| {
                             ui.label(row.get("name").and_then(Value::as_str).unwrap_or_default());
                             if let Some(err) = row.get("error").and_then(Value::as_str) {
-                                ui.colored_label(Tokens::current().meter_red, text(err));
+                                ui.colored_label(Tokens::current().meter_red, row_error_text(err));
                             }
                         });
                         ui.end_row();
@@ -222,7 +295,14 @@ impl BatchRename {
                 }
             });
         });
-        ui.small(text("Names must be unique and contain 1–64 Unicode scalars. Apply creates one Undo step."));
+        let hidden = self.preview["rows"].as_array().map_or(0, Vec::len).saturating_sub(MAX_SHOWN);
+        if hidden > 0 {
+            ui.small(crate::localized_format!("More clips not shown: {}", hidden));
+        }
+        ui.small(match self.target {
+            Target::Tracks => text("Names must be unique and contain 1–64 Unicode scalars. Apply creates one Undo step."),
+            Target::Clips => text("Clips can share a name. Apply creates one Undo step."),
+        });
         let ready = self.error.is_empty() && self.preview["valid"] == true && self.preview["changed"].as_u64().unwrap_or_default() > 0;
         let mut apply = None;
         ui.separator();
@@ -237,6 +317,12 @@ impl BatchRename {
             .inner;
         (cancel, apply)
     }
+}
+
+/// A row's error, translated whether it is one fixed text or one with a number in it.
+fn row_error_text(error: &str) -> String {
+    let fixed = text(error);
+    if fixed == error { error_text(error) } else { fixed.to_owned() }
 }
 
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String) {
@@ -275,6 +361,20 @@ pub fn context_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId, opener: 
     }
 }
 
+/// A clip's menu item, for `clips`: the selected ones when the clicked clip is one of them, otherwise that clip.
+/// `opener` takes the keyboard focus back when the window closes.
+pub fn clip_menu_item(app: &mut SoundApp, ui: &mut egui::Ui, opener: Option<egui::Id>, clips: impl FnOnce(&Engine) -> Vec<ClipId>) {
+    if ui.button(text("Batch Rename Clips…")).clicked() {
+        let clips = clips(&app.engine);
+        if app.dialogs.open_batch_rename_clips(&app.engine, &clips)
+            && let Some(opener) = opener
+        {
+            app.dialogs.return_focus_to(opener);
+        }
+        ui.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,11 +396,11 @@ mod tests {
         let mut app = app();
         let ids: Vec<_> = app.engine.session().tracks.iter().map(|t| t.id).collect();
         assert!(open_for_track(&mut app, ids[1]));
-        let Some(Dialog::BatchRenameTracks(d)) = &app.dialogs.open else { panic!("missing dialog") };
-        assert_eq!(d.tracks, vec![ids[0].0, ids[1].0]);
+        let Some(Dialog::BatchRename(d)) = &app.dialogs.open else { panic!("missing dialog") };
+        assert_eq!(d.ids, vec![ids[0].0, ids[1].0]);
         assert!(open_for_track(&mut app, ids[2]));
-        let Some(Dialog::BatchRenameTracks(d)) = &app.dialogs.open else { panic!("missing dialog") };
-        assert_eq!(d.tracks, vec![ids[2].0]);
+        let Some(Dialog::BatchRename(d)) = &app.dialogs.open else { panic!("missing dialog") };
+        assert_eq!(d.ids, vec![ids[2].0]);
     }
 
     #[test]
@@ -319,6 +419,19 @@ mod tests {
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(app.engine.session().tracks[0].name, "Kick");
         assert!(app.engine.undo_label().is_none());
+    }
+
+    /// The name that keeps Apply off is at the top of the preview, not somewhere down a long list.
+    #[test]
+    fn a_name_in_the_way_is_shown_first() {
+        let mut app = app();
+        let mut d = BatchRename::new(&app.engine).unwrap();
+        d.ids = app.engine.session().tracks.iter().skip(1).map(|t| t.id.0).collect();
+        (d.trim, d.beginning) = (true, 4);
+        d.refresh(&mut app.engine);
+        assert_eq!(d.preview["rows"][1]["old"], "Bass");
+        assert!(d.preview["rows"][1]["error"].is_string());
+        assert_eq!(d.shown, [1, 0]);
     }
 
     #[test]
@@ -374,7 +487,7 @@ mod tests {
         h.run_steps(2);
         h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Prefix").type_text("Drums_");
         h.run_steps(3);
-        let Some(Dialog::BatchRenameTracks(d)) = &h.state().dialogs.open else { panic!("missing dialog") };
+        let Some(Dialog::BatchRename(d)) = &h.state().dialogs.open else { panic!("missing dialog") };
         assert_eq!(d.preview["changed"], 2);
         assert_eq!(d.preview["rows"][0]["name"], "Drums_Kick");
         h.get_by_label("Apply").click();
@@ -386,7 +499,7 @@ mod tests {
         assert!(h.state().engine.undo_label().is_none());
 
         let mut h = harness(app());
-        let Some(Dialog::BatchRenameTracks(d)) = &mut h.state_mut().dialogs.open else { panic!("missing dialog") };
+        let Some(Dialog::BatchRename(d)) = &mut h.state_mut().dialogs.open else { panic!("missing dialog") };
         d.replace = true;
         d.clear = true;
         d.add = true;
