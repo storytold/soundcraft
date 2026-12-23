@@ -161,8 +161,9 @@ fn bounded_aux_depths(s: &Session) -> Vec<usize> {
 }
 
 /// Implicit solo: an aux is not muted when a soloed track feeds its input bus.
+/// The bus is looked at first: finding the VCA of a track goes through the whole session.
 pub(crate) fn receives_solo(s: &Session, t: &Track) -> bool {
-    matches!(t.mixer.input, Route::Bus(_)) && s.tracks.iter().any(|o| solo_source(s, o) && feeds(o, t))
+    matches!(t.mixer.input, Route::Bus(_)) && s.tracks.iter().any(|o| feeds(o, t) && solo_source(s, o))
 }
 
 /// `from` plays into `to`'s input bus, by its output or a send.
