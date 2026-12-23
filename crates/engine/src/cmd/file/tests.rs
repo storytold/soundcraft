@@ -1854,6 +1854,33 @@ fn long_take(read: impl Fn(u64, usize) -> std::result::Result<Vec<f32>, String> 
     e
 }
 
+/// An export of tracks finds the audio written ahead of it, and writes the same session without.
+#[test]
+fn an_export_of_tracks_uses_the_audio_written_ahead_of_it() {
+    let dir = fresh_dir("export-ahead");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let export = |name: &str| json!({"path": dir.join(name).join("Part.scraft"), "tracks": [e.session().tracks[0].id.0]});
+    let (there, plain) = (export("Ahead"), export("Plain"));
+    let id = "file.export_selected_tracks_as_session";
+    save_ahead(&e, id, &there, 0, &[]).unwrap().run().unwrap();
+    assert!(!dir.join("Ahead").join("Part.scraft").exists());
+    assert!(save_ahead(&e, id, &there, 0, &[]).is_none(), "nothing is left to write ahead");
+    let opened = crate::io::STREAMS_OPENED.get();
+    for p in [&there, &plain] {
+        e.execute(id, p).unwrap();
+    }
+    assert_eq!(crate::io::STREAMS_OPENED.get(), opened, "what was written isn't read again");
+    assert_eq!(files_in(&dir.join("Ahead").join("Audio Files")), 1);
+    let read = |name: &str| std::fs::read(dir.join(name).join("Part.scraft")).unwrap();
+    assert_eq!(read("Ahead"), read("Plain"));
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, dir.join("Ahead").join("Part.scraft")).unwrap().is_empty());
+    assert!(same_samples(&only_stream(&back).decode_whole().unwrap(), &buf));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The audio is written ahead of the save, which then takes in the edits made meanwhile and only
 /// writes the session file.
 #[test]

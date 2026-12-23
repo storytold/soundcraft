@@ -70,7 +70,8 @@ A save with much audio to write (the first one after a long import) is done in t
 app: a worker thread writes the audio next to the session (`io::SaveAhead`, started by
 `ui-egui/src/save.rs`), then the save command runs on the session as it is by then, finds those
 files and writes the session file last. Until that last step the session last saved is untouched.
-The command line and automation save in one step.
+The command line and automation save in one step. *Export > Selected Tracks as New Session* goes the
+same way, on a session with only the tracks that were selected when it was asked for.
 
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and

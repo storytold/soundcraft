@@ -195,7 +195,7 @@ launch #142; Linux #45, #107.
   copies it. If the original can't be read by then, the session is saved with a link to it.
   Long compressed files, and files at another sample rate, are converted to a WAV file on disk as
   they are imported, and play from it. In the app a save copies long audio in the background and
-  writes the session file last.
+  writes the session file last; so does exporting the selected tracks as a session.
 - **Missing:** a session never saved has a folder to convert into only when the import is made in
   the app; by command (command line, automation) those are held in memory. The converted file of a
   session never saved stays in the autosave folder after the session is saved or discarded, and in a

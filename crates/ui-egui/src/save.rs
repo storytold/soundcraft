@@ -1,5 +1,5 @@
-//! Save, Save As and Save Copy In write long audio on a worker thread first, so the app keeps
-//! drawing and stays usable while hours of audio are copied. When all of it is on disk the save
+//! Save, Save As, Save Copy In and the export of the selected tracks as a session write long audio
+//! on a worker thread first, so the app keeps drawing and stays usable while hours of audio are copied. When all of it is on disk the save
 //! command runs as it always does (undo, the CLI, MCP and the control channel see the same
 //! command), finds the audio written and only has the session file to write. So edits made
 //! meanwhile are saved whole, nothing says "saved" before everything is on disk, and until that
@@ -11,6 +11,9 @@ use serde_json::Value;
 use soundcraft_engine::file_access;
 use soundcraft_engine::io::SaveAhead;
 use std::sync::{Arc, Weak, mpsc};
+
+/// Saves the selected tracks as a session of their own.
+const EXPORT_TRACKS: &str = "file.export_selected_tracks_as_session";
 
 /// The least audio, in bytes, worth a worker thread: less is written before the window misses a
 /// beat, even on a slow disk.
@@ -47,6 +50,8 @@ type Worker = mpsc::Receiver<Result<(), String>>;
 struct Job {
     id: String,
     params: Value,
+    /// Whether its `tracks` are those that were selected when it was asked for.
+    selected: bool,
     /// The folders in force when it was asked for: an agent's save stays inside the agent's
     /// folders when it runs later, outside the agent's input.
     roots: Roots,
@@ -82,20 +87,37 @@ struct Running {
 
 impl Job {
     fn new(app: &SoundApp, id: &str, params: &Value) -> Self {
+        let mut params = params.clone();
+        // The tracks selected now, whatever is selected once their audio is written.
+        let selected = id == EXPORT_TRACKS && params.get("tracks").is_none() && params.get("track").is_none();
+        if selected {
+            params["tracks"] = app.engine.target_tracks().iter().map(|t| t.0).collect();
+        }
         Job {
             id: id.into(),
-            params: params.clone(),
+            file: (id == "session.save" && params.get("path").is_none()).then(|| app.engine.path.clone()).flatten(),
+            params,
+            selected,
             roots: file_access::current(),
             session: app.engine.session_serial(),
-            file: (id == "session.save" && params.get("path").is_none()).then(|| app.engine.path.clone()).flatten(),
             then: None,
             tried: Vec::new(),
         }
     }
 
+    /// Leaves out the selected tracks deleted since: that is an edit like any other.
+    fn drop_deleted(&mut self, app: &SoundApp) {
+        if self.selected
+            && let Some(tracks) = self.params["tracks"].as_array_mut()
+        {
+            let there = |id: u64| app.engine.session().tracks.iter().any(|t| t.id.0 == id);
+            tracks.retain(|t| t.as_u64().is_some_and(there));
+        }
+    }
+
     /// Whether it saves the open session itself, not a copy of it.
     fn saves_session(&self) -> bool {
-        self.id != "session.save_copy"
+        !matches!(self.id.as_str(), "session.save_copy" | EXPORT_TRACKS)
     }
 }
 
@@ -140,10 +162,14 @@ impl Saves {
 /// another save is still at it. False when it is to run now instead, as it is for any other
 /// command. The action waiting for a save dialog's answer then waits for this save.
 pub(crate) fn start(app: &mut SoundApp, id: &str, params: &Value) -> bool {
-    if app.saves.at_once || !matches!(id, "session.save" | "session.save_as" | "session.save_copy") {
+    if app.saves.at_once || !matches!(id, "session.save" | "session.save_as" | "session.save_copy" | EXPORT_TRACKS) {
         return false;
     }
     let mut job = Job::new(app, id, params);
+    if job.selected && app.engine.target_tracks().is_empty() {
+        // The command says so at once, also when a save is running.
+        return false;
+    }
     // A cancelled save still removing its part file goes first, or the new one would meet that file.
     if !app.saves.busy() && app.saves.stopping.is_empty() {
         match begin(app, job) {
@@ -217,7 +243,8 @@ pub(crate) fn refuses_session_switch(app: &mut SoundApp) -> bool {
 }
 
 /// Starts writing the audio `job` has to write. Gives it back when there is too little left.
-fn begin(app: &mut SoundApp, job: Job) -> Option<Job> {
+fn begin(app: &mut SoundApp, mut job: Job) -> Option<Job> {
+    job.drop_deleted(app);
     let ahead = file_access::confine(job.roots.as_ref(), || {
         soundcraft_engine::cmd::save_ahead(&app.engine, &job.id, &job.params, app.saves.at_least, &job.tried)
     });
@@ -551,6 +578,35 @@ mod tests {
         at_once(&mut app, |app| crate::menus::invoke_menu(app, "session.save", "File > Save Session"));
         assert!(!app.engine.is_dirty() && !app.saves.busy());
         assert_eq!(opened(&song).session().sources.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tracks exported are those selected when it was asked for, with the edits made meanwhile,
+    /// and the open session is neither saved nor renamed by it.
+    #[test]
+    fn an_export_of_the_selected_tracks_keeps_to_them() {
+        let (mut app, dir, _) = app_with_audio("export");
+        import(&mut app, &dir, "two.wav");
+        let ids: Vec<_> = app.engine.session().tracks.iter().map(|t| (t.id, t.name.clone())).collect();
+        let named = |name: &str| ids.iter().find(|(_, n)| n == name).unwrap().0;
+        let (one, two) = (named("one"), named("two"));
+        app.run("track.new", json!({"kind": "audio", "name": "Deleted"})).unwrap();
+        let deleted = app.engine.session().tracks.iter().find(|t| t.name == "Deleted").unwrap().id;
+        app.engine.session_mut().edit.selected_tracks = [one, deleted].into_iter().collect();
+        let part = dir.join("Part").join("Part.scraft").to_string_lossy().into_owned();
+        assert!(start(&mut app, EXPORT_TRACKS, &json!({"path": part})));
+        app.engine.session_mut().edit.selected_tracks = [two].into_iter().collect();
+        app.run("mix.mute", json!({"tracks": [one.0], "value": true})).unwrap();
+        app.run("track.delete", json!({"tracks": [deleted.0]})).unwrap();
+        app.engine.session_mut().edit.selected_tracks.clear();
+        assert!(!start(&mut app, EXPORT_TRACKS, &json!({"path": dir.join("None.scraft")})), "nothing selected: said at once");
+        assert!(!Path::new(&part).exists());
+        settle(&mut app);
+        assert_eq!(app.ui.status, "Saved Part");
+        assert!(app.engine.is_dirty() && app.engine.path.is_none());
+        let back = opened(&part);
+        let tracks: Vec<_> = back.session().tracks.iter().map(|t| (t.name.as_str(), t.mixer.mute)).collect();
+        assert!(tracks.contains(&("one", true)) && tracks.iter().all(|(name, _)| !["two", "Deleted"].contains(name)), "{tracks:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -157,14 +157,16 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"written": n, "dir": dir}))
         }),
         cmd!(noundo "file.export_selected_tracks_as_session", "Selected Tracks as New Session...", ["File", "Export"], None, "{path, tracks?, replace?: false}", has_selection, |e, p| {
-            let path = str_param(p, "path").ok_or_else(|| bad("file.export_selected_tracks_as_session", "`path` required"))?.to_string();
-            refuse_replacing(e, "file.export_selected_tracks_as_session", &crate::io::session_file(&path), p)?;
-            let keep = tracks_required(e, "file.export_selected_tracks_as_session", p)?;
-            let mut s = e.session().clone();
-            s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
-            s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
-            let mut tmp = crate::Engine::new(s);
-            let (_, why) = crate::io::save_session_warned(&mut tmp, &path)?;
+            let path = str_param(p, "path").ok_or_else(|| bad(EXPORT_TRACKS, "`path` required"))?.to_string();
+            refuse_replacing(e, EXPORT_TRACKS, &crate::io::session_file(&path), p)?;
+            let mut part = crate::Engine::new(tracks_as_session(e, p)?);
+            // (the browser writes a session as one bundle)
+            let why = if cfg!(target_arch = "wasm32") {
+                crate::io::save_session_warned(&mut part, &path)?.1
+            } else {
+                // Nothing goes on with this session, so what is written isn't opened and read again.
+                crate::io::save_session_copy(&part, &path)?.1
+            };
             Ok(with_warning(json!({"path": path}), &why))
         }),
         cmd!(noundo "file.export_sibelius", "MusicXML...", ["File", "Export"], None, "{path, tracks?} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {
@@ -381,7 +383,22 @@ pub fn save_ahead(
     let own = if id == "session.save" { e.path.as_deref() } else { None };
     let path = str_param(p, "path").or(own)?;
     refuse_replacing(e, id, &crate::io::session_file(path), p).ok()?;
-    crate::io::SaveAhead::new(&e.session_arc(), path, id != "session.save_copy", at_least, skip)
+    let (session, plays) = match id {
+        EXPORT_TRACKS => (std::sync::Arc::new(tracks_as_session(e, p).ok()?), false),
+        _ => (e.session_arc(), id != "session.save_copy"),
+    };
+    crate::io::SaveAhead::new(&session, path, plays, at_least, skip)
+}
+
+const EXPORT_TRACKS: &str = "file.export_selected_tracks_as_session";
+
+/// The session [`EXPORT_TRACKS`] writes for `p`: the open one with only the tracks asked for.
+fn tracks_as_session(e: &Engine, p: &Value) -> Result<Session> {
+    let keep = tracks_required(e, EXPORT_TRACKS, p)?;
+    let mut s = e.session().clone();
+    s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
+    s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
+    Ok(s)
 }
 
 /// Saves the session at `path`. `warning` says what could not be saved with it.
