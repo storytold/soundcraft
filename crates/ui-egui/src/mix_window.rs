@@ -67,6 +67,9 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         // Only a native viewport has its own event stream and needs its own conversion.
         if class != egui::ViewportClass::EmbeddedWindow {
             crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
+            // The main window's pass saw only its own pointer. A fader held here is held too: it stays one undo
+            // step and writes automation.
+            app.pointer_down |= ui.ctx().input(|i| i.pointer.any_down());
         }
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
