@@ -795,10 +795,31 @@ pub(crate) fn invoke_clip_gain_dialog(app: &mut SoundApp) -> Result<(), &'static
     Ok(())
 }
 
-/// Menu-style invocation: may open a dialog.
+/// A menu command that must wait for the take being recorded is refused here: it is run so the engine refuses it
+/// with its reason, which goes on the status line and is returned. None when the command may go on. The dialog-only
+/// ids stand for the command their dialog runs (`ui.new_tracks_dialog` for `track.new`).
+pub fn refuse_while_recording(app: &mut SoundApp, id: &str) -> Option<String> {
+    let runs = match id {
+        "ui.new_tracks_dialog" => "track.new",
+        "ui.bounce_dialog" => "file.bounce_mix",
+        _ => id,
+    };
+    if !app.engine.blocked_while_recording(runs) {
+        return None;
+    }
+    Some(app.run(runs, json!({})).err().unwrap_or_default())
+}
+
+/// Menu-style invocation: may open a dialog. A command that waits for the take being recorded is refused
+/// ([`refuse_while_recording`]); a caller that reports to someone checks that first.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if let Some((item, why)) = unavailable_parts(id, path) {
         app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why));
+        return;
+    }
+    // A command that waits for the take is greyed out in its menu, but Search and `ui.menu.invoke` reach it all
+    // the same: it is refused before any dialog or the save question, which would stop the take.
+    if refuse_while_recording(app, id).is_some() {
         return;
     }
     if id == "file.import_aaf" || path == "File > Import > Session Data..." {
@@ -850,11 +871,16 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
 }
 
 /// Keyboard shortcut for a dialog command, or one that would close a modified session: open its
-/// dialog. Returns true when handled.
+/// dialog. Returns true when handled; false for a command that must wait for the take being recorded.
 pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if id == "file.import_aaf" {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
+    }
+    // A command that waits for the take is greyed out in its menu; its shortcut runs it so the engine refuses it
+    // with the reason, and never reaches the save question, which would stop the take.
+    if app.engine.blocked_while_recording(id) {
+        return false;
     }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return true;
