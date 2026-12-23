@@ -559,23 +559,52 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let o = Options::parse(args)?;
     let dir = std::path::absolute(&o.out).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let r = Runner { cli: cli(o.cli.clone())?, dir: work_folder(&dir)?, timeout: o.timeout };
+    let cli = cli(o.cli.clone())?;
+    remove_stopped_runs(&dir);
+    let (work, running) = work_folder(&dir)?;
+    let r = Runner { cli, dir: work, timeout: o.timeout };
     let done = check_all(&r, &o, &dir.join("results.md"));
+    drop(running);
     let _ = std::fs::remove_dir_all(&r.dir);
     done
 }
 
+/// The file in a run's folder that the run keeps locked: the system lets go of it however the run ends.
+const RUNNING: &str = "running";
+
+/// Removes the folders in `dir` of runs that were stopped (Ctrl-C, a closed terminal) and couldn't
+/// do it themselves. One without the file isn't ours, one still locked belongs to a run still going,
+/// and one without its settings folder may be a run that is just starting.
+fn remove_stopped_runs(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let work = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with("run-") || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(running) = std::fs::OpenOptions::new().write(true).open(work.join(RUNNING)) else { continue };
+        if running.try_lock().is_ok() && work.join("settings").is_dir() {
+            drop(running);
+            let _ = std::fs::remove_dir_all(&work);
+        }
+    }
+}
+
 /// A new folder in `dir` for the run's own files. Never one that is there: that may be somebody's,
 /// or of a run still going, and an old scan would leave out a plugin that couldn't load then.
-fn work_folder(dir: &Path) -> Result<PathBuf, String> {
+/// The file that comes with it is its [`RUNNING`], locked until it is dropped.
+fn work_folder(dir: &Path) -> Result<(PathBuf, std::fs::File), String> {
     for n in 1..1_000 {
         let work = dir.join(format!("run-{}-{n}", std::process::id()));
         match std::fs::create_dir(&work) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("{}: {e}", work.display())),
             Ok(()) => {
-                std::fs::create_dir(work.join("settings")).map_err(|e| format!("{}: {e}", work.display()))?;
-                return Ok(work);
+                let failed = |e: std::io::Error| format!("{}: {e}", work.display());
+                let running = std::fs::File::create(work.join(RUNNING)).map_err(failed)?;
+                // Where files can't be locked, the folder of a stopped run stays.
+                let _ = running.lock();
+                std::fs::create_dir(work.join("settings")).map_err(failed)?;
+                return Ok((work, running));
             }
         }
     }
@@ -800,9 +829,15 @@ mod tests {
     fn a_run_has_a_folder_of_its_own_and_plugin_folders_are_whole() {
         let dir = std::env::temp_dir().join(format!("xtask-plugins-work-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (a, b) = (work_folder(&dir).unwrap(), work_folder(&dir).unwrap());
+        let ((a, stopped), (b, _going)) = (work_folder(&dir).unwrap(), work_folder(&dir).unwrap());
         assert_ne!(a, b, "one that is there is left alone");
         assert!(a.join("settings").is_dir() && b.join("settings").is_dir());
+        let theirs = dir.join("run-1");
+        std::fs::create_dir_all(theirs.join("settings")).unwrap();
+        drop(stopped);
+        remove_stopped_runs(&dir);
+        assert!(!a.exists(), "a stopped run's folder goes");
+        assert!(b.is_dir() && theirs.is_dir(), "a run still going and a folder that isn't ours stay");
         let _ = std::fs::remove_dir_all(&dir);
         let here = std::env::current_dir().unwrap();
         let list = std::env::join_paths([Path::new("ours"), &dir]).unwrap();
