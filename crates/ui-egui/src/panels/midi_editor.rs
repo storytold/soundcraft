@@ -1641,8 +1641,10 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             app.midi.selected = moved.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
         }
     }
+    // Not while a note is held in a drag: deleting would leave the drag naming whichever note takes its index.
     if !app.midi.selected.is_empty()
         && !crate::framework::widget_has_keyboard(ui.ctx())
+        && !note_drag_held(app, ui)
         && ui.input(|i| {
             // Plain Delete or Backspace only: Shift+Delete is Windows' Cut chord (#1473).
             i.events.iter().any(|e| {
