@@ -283,8 +283,8 @@ pub(super) fn connect_default_input() -> Result<(), String> {
     loop {
         let done = client().and_then(|mut client| {
             let mine = own_ports(Direction::Input, std::process::id(), &client.ports(None, Some("audio"), PortFlags::IS_INPUT))?;
-            let system = default_port_names(&client, Direction::Input);
-            connect_in_order(&mut client, mine, &system)
+            let wanted = plan_default(mine.clone(), &default_port_names(&client, Direction::Input))?;
+            replace_connections(&mut client, Direction::Input, &mine, &wanted)
         });
         left -= 1;
         if done.is_ok() || left == 0 {
@@ -294,9 +294,9 @@ pub(super) fn connect_default_input() -> Result<(), String> {
     }
 }
 
-/// Connect the input stream's ports (`mine`) to the `system` ones in cpal's order, first to first.
-/// The ones that are connected already stay as they are; a surplus on either side is left alone.
-fn connect_in_order(bay: &mut impl Patchbay, mut mine: Vec<String>, system: &[String]) -> Result<(), String> {
+/// The connections cpal makes for an input stream on Default: its ports (`mine`) on the `system`
+/// ones, first to first. A surplus on either side is left alone.
+fn plan_default(mut mine: Vec<String>, system: &[String]) -> Result<Vec<Wire>, String> {
     if system.is_empty() {
         return Err("there is no default input, so this would record silence. Choose an input in Setup › Playback Engine".into());
     }
@@ -304,10 +304,7 @@ fn connect_in_order(bay: &mut impl Patchbay, mut mine: Vec<String>, system: &[St
         return Err("the stream's JACK ports were not found".into());
     }
     mine.sort_by_key(|port| channel_index(port));
-    for (from, to) in system.iter().zip(&mine) {
-        bay.connect(from, to).map_err(|e| format!("connecting {from} to {to}: {e}"))?;
-    }
-    Ok(())
+    Ok(mine.iter().zip(system).map(|(port, hw)| wire(Direction::Input, port, hw)).collect())
 }
 
 /// Connect `removed` again; returns the ones that could not be.
@@ -342,12 +339,17 @@ pub(super) fn patch(direction: Direction, id: &str) -> Result<(), String> {
     };
     let mine = own_ports(direction, std::process::id(), &client.ports(None, Some("audio"), flags))?;
     let wanted = plan(direction, &mine, &hardware_ports(&client, direction), group)?;
+    replace_connections(&mut client, direction, &mine, &wanted)
+}
+
+/// Put the stream's ports (`mine`) on `wanted` and on nothing else (see [`rewire`]).
+fn replace_connections(client: &mut Client, direction: Direction, mine: &[String], wanted: &[Wire]) -> Result<(), String> {
     let partners = match direction {
         Direction::Input => client.ports(None, Some("audio"), PortFlags::IS_OUTPUT),
         Direction::Output => client.ports(None, Some("audio"), PortFlags::IS_INPUT),
     };
     let possible: Vec<Wire> = mine.iter().flat_map(|port| partners.iter().map(move |other| wire(direction, port, other))).collect();
-    rewire(&mut client, &possible, &wanted).map_err(|e| e.to_string())
+    rewire(client, &possible, wanted).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -370,19 +372,22 @@ mod tests {
         assert_eq!(group_of("odd"), "odd");
     }
 
-    /// cpal was told of no system ports, or of the first only: the input would record silence.
+    /// cpal was told of no system ports, or of the first only, and the input would record silence;
+    /// or the default changed since, and it would record the old one too.
     #[test]
-    fn a_default_input_gets_the_connections_cpal_missed() {
-        let (mine, system) = (names(&["c:in_1", "c:in_0", "c:in_2"]), names(&["system:capture_1", "system:capture_2"]));
-        let all = [("system:capture_1", "c:in_0"), ("system:capture_2", "c:in_1")];
-        for before in [&all[..0], &all[..1], &all[..]] {
+    fn a_default_input_is_on_the_default_ports_and_nothing_else() {
+        let (mine, system) = (names(&["c:in_1", "c:in_0", "c:in_2"]), names(&["new:capture_1", "new:capture_2"]));
+        let all = [("new:capture_1", "c:in_0"), ("new:capture_2", "c:in_1")];
+        let wanted = plan_default(mine.clone(), &system).unwrap();
+        let possible: Vec<Wire> =
+            mine.iter().flat_map(|m| ["old:capture_1", "new:capture_1", "new:capture_2"].map(|p| (p.to_string(), m.clone()))).collect();
+        for before in [&all[..0], &all[..1], &all[..], &[("old:capture_1", "c:in_0")]] {
             let mut graph = Graph::new(before, &[]);
-            assert_eq!(connect_in_order(&mut graph, mine.clone(), &system), Ok(()));
+            assert_eq!(rewire(&mut graph, &possible, &wanted), Ok(()));
             assert_eq!(graph.sorted(), wires(&all));
         }
-        // Nothing to connect, or a port that went away: no input, rather than silence.
-        assert!(connect_in_order(&mut Graph::new(&[], &[]), mine.clone(), &[]).is_err());
-        assert!(connect_in_order(&mut Graph::new(&[], &["system:capture_2"]), mine, &system).is_err());
+        // Nothing to connect: no input, rather than silence.
+        assert!(plan_default(mine, &[]).is_err());
     }
 
     /// What PipeWire's JACK library lists on a laptop with a USB interface.

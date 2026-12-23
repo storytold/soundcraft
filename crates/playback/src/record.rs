@@ -279,7 +279,10 @@ impl Recorder {
         let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
         // On JACK with an interface chosen: one channel per port of it, so every input of the
         // interface is recorded from its own port and none of another's.
-        let grouped = match crate::host::group_ports(crate::host::Direction::Input, &host, input.as_deref()) {
+        // Its default input with one port gets a mono stream: the second channel of a stereo one
+        // would record silence.
+        let one_default = || crate::host::default_ports(crate::host::Direction::Input, &host).filter(|n| *n == 1 && input.is_none());
+        let grouped = match crate::host::group_ports(crate::host::Direction::Input, &host, input.as_deref()).or_else(one_default) {
             Some(ports) => {
                 let rates: Vec<u32> = audio.sample_rate.into_iter().chain(device.default_input_config().ok().map(|d| d.sample_rate())).collect();
                 Some(port_group_input_config(&configs, &rates, ports)?)
