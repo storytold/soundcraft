@@ -1013,6 +1013,20 @@ fn menu_invoke_refuses_the_object_command() {
     assert_eq!(flags(&app), before, "no track's object flag changed");
 }
 
+/// Disk Allocation has no window, so `ui.menu.invoke` refuses it whether the caller names its
+/// command or its menu path, instead of answering that it was invoked.
+#[test]
+fn menu_invoke_refuses_disk_allocation_by_id_or_path() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    for params in [json!({"id": "setup.disk_allocation"}), json!({"path": "Setup > Disk Allocation..."})] {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params.clone());
+        let v = handle(&mut app, &ctx, &req).expect("answered at once");
+        assert_eq!(v["ok"], false, "{params}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("no window")), "{params}: {v}");
+    }
+}
+
 /// The disabled Object view leaf is refused even when the caller names the command it sits under,
 /// while that command's other leaves still run.
 #[test]

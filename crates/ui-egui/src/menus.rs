@@ -460,13 +460,16 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     }
 }
 
-/// Engine commands that only store state for a feature that isn't implemented yet, with what is
-/// missing. The GUI offers none of them (no control or Search row; a menu leaf keeps its place,
+/// Engine commands that only store state for a feature that isn't implemented yet, or that need a
+/// window the GUI doesn't have, with what is missing. The GUI offers none of them (no control or Search row; a menu leaf keeps its place,
 /// disabled) and `ui.menu.invoke` refuses them, so nothing claims an effect it doesn't have
 /// (AGENTS.md rule 15); engine callers still reach them and are told so in the result. Remove one
 /// when its feature lands.
 pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[
     ("track.object", "object routing isn't implemented"),
+    // Run from the window, with the id or the menu path, it has no parameters and only reads the
+    // record folders, so nothing would happen (#3039). Engine callers still set them with `{path}`.
+    ("setup.disk_allocation", "there is no window to choose the record folders"),
     ("view.edit_mic_preamps", UNUSED),
     ("view.edit_object", UNUSED),
     ("view.edit_realtime_properties", UNUSED),
@@ -514,11 +517,7 @@ const UNUSED: &str = "nothing uses this setting yet";
 /// Menu leaves kept, disabled, for a feature that isn't implemented yet, with what is missing: they
 /// say so on hover, as the catalog's placeholders do, and `ui.menu.invoke` refuses them.
 /// Search leaves them out too.
-pub(crate) const NOT_AVAILABLE_YET: &[(&str, &str)] = &[
-    ("View > Mix Window Views > Object", "object routing isn't implemented"),
-    // Run from the window, its command only reads the record folders, so nothing would happen (#3039).
-    ("Setup > Disk Allocation...", "there is no window to choose the record folders"),
-];
+pub(crate) const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
 
 /// Whether the menu leaf `path`, which runs command `id`, is disabled for good and says "Not
 /// available yet." on hover.
@@ -1690,7 +1689,8 @@ mod tests {
     }
 
     /// There is no Disk Allocation window, and the bare command only reads the folders: the menu
-    /// item is disabled and `ui.menu.invoke` says why instead of doing nothing.
+    /// item is disabled and `ui.menu.invoke` says why, by its command or its menu path, instead of
+    /// doing nothing.
     #[test]
     fn disk_allocation_is_not_available() {
         let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -1699,6 +1699,7 @@ mod tests {
         assert!(!item_state(&app, path, Some(&id)).0);
         assert!(says_not_available_yet(path, Some(&id)), "the disabled item says why on hover");
         assert!(unavailable(&id, path).is_some_and(|why| why.contains("no window")));
+        assert!(unavailable(&id, "").is_some_and(|why| why.contains("no window")), "the command alone is refused too");
     }
 
     /// Views › All turns on every view the menu offers, leaves the unavailable ones off, and
