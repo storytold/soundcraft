@@ -39,22 +39,54 @@ fn mean_power(runs: &[f32], first: usize, frames: u64) -> Option<f32> {
     (weight > 0.0).then(|| (sum / weight) as f32)
 }
 
+/// Where a clip's audio lies on the timeline, as the mix engine plays it.
+#[derive(Clone, Copy)]
+struct Placed {
+    /// The timeline position of the audio's first sample.
+    origin: f64,
+    /// Timeline samples per sample of the audio.
+    stretch: f64,
+}
+
+impl Placed {
+    fn of(clip: &Clip) -> Self {
+        let stretch = if clip.stretch.is_finite() && clip.stretch > 0.0 { clip.stretch } else { 1.0 };
+        Placed { origin: clip.start as f64 - clip.source_offset() as f64 * stretch, stretch }
+    }
+
+    /// The timeline position of the audio's sample `at`.
+    fn timeline(self, at: f64) -> f64 {
+        self.origin + at * self.stretch
+    }
+
+    /// The sample of the audio at timeline position `pos`.
+    fn sample(self, pos: f64) -> f64 {
+        (pos - self.origin) / self.stretch
+    }
+
+    /// How many samples of the audio play in `len` timeline samples.
+    fn samples(self, len: f64) -> f64 {
+        len / self.stretch
+    }
+}
+
 type Overview<'a> = (&'a [Vec<(f32, f32)>], &'a [Vec<f32>], u64);
 
 fn overview(canvas: Canvas<'_>, clip: &Clip, (blocks, power, frames): Overview<'_>, channels: usize, body: Rect, wave: Color32) {
     let Canvas { painter, s, tl } = canvas;
     let (rectified, outlines) = (s.edit.flag("waveform.rectified"), s.edit.flag("waveform.outlines"));
     let show_power = s.edit.flag("waveform.power");
-    let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
+    let placed = Placed::of(clip);
     let len = soundcraft_mix::OVERVIEW_FRAMES as f64;
     let gain = |pos: f64| clip.gain_at((pos as Samples).saturating_sub(clip.start).min(clip.length).max(0)) * s.edit.zoom.waveform_zoom;
     for ((blocks, power), band) in blocks.iter().zip(power).zip(bands(body, channels.min(blocks.len()).max(1))) {
         let Some(g) = Grid::new(painter, s, tl, band) else { continue };
         let base = g.cy + g.half;
+        let (start, step, overlap) = (placed.sample(g.start()), placed.samples(g.step), placed.samples(g.overlap()));
         let ys: Vec<Option<(f32, f32)>> = (0..g.cols)
             .map(|c| {
-                let a = g.start() + c as f64 * g.step - origin;
-                let (i, j) = ((a / len).floor().max(0.0) as usize, ((a + g.step + g.overlap()) / len).ceil().max(0.0) as usize);
+                let a = start + c as f64 * step;
+                let (i, j) = ((a / len).floor().max(0.0) as usize, ((a + step + overlap) / len).ceil().max(0.0) as usize);
                 let (lo, hi) = if show_power {
                     // The RMS of the runs under the column, as the in-memory power view draws it.
                     let rms = mean_power(power.get(i..j.min(power.len()))?, i, frames)?.sqrt();
@@ -87,24 +119,24 @@ fn channel(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, ch: usize, band
     let (Some(samples), Some(peaks)) = (audio.channel(ch), audio.peaks.get(ch)) else { return };
     let Some(g) = Grid::new(painter, s, tl, band) else { return };
     let (rectified, power, outlines) = (s.edit.flag("waveform.rectified"), s.edit.flag("waveform.power"), s.edit.flag("waveform.outlines"));
-    let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
+    let placed = Placed::of(clip);
     let gain = |pos: f64| clip.gain_at((pos as Samples).saturating_sub(clip.start).min(clip.length).max(0)) * s.edit.zoom.waveform_zoom;
-    if g.step <= 1.0 {
-        let first = (g.pos_at(g.vis.min.x) - origin).floor().max(0.0) as usize;
-        let last = (g.pos_at(g.vis.max.x) - origin).ceil() as usize;
+    let (start, step, overlap) = (placed.sample(g.start()), placed.samples(g.step), placed.samples(g.overlap()));
+    if step <= 1.0 {
+        let first = placed.sample(g.pos_at(g.vis.min.x)).floor().max(0.0) as usize;
+        let last = placed.sample(g.pos_at(g.vis.max.x)).ceil() as usize;
         let from = first.saturating_sub(1);
         let points = samples.get(from..samples.len().min(last.saturating_add(2))).unwrap_or_default().iter().zip(from..).map(|(&v, i)| {
-            let pos = origin + i as f64;
+            let pos = placed.timeline(i as f64);
             pos2(g.x_at(pos), g.cy - level(v * gain(pos)) * g.half)
         });
         painter.add(Shape::line(points.collect(), Stroke::new(g.weight, wave)));
         return;
     }
-    let (start, overlap) = (g.start() - origin, g.overlap());
     let spans = if power {
-        peaks.rms_spans(samples, start, g.step, overlap, g.cols).into_iter().map(|r| r.map(|r| (-r, r))).collect()
+        peaks.rms_spans(samples, start, step, overlap, g.cols).into_iter().map(|r| r.map(|r| (-r, r))).collect()
     } else {
-        peaks.spans(samples, start, g.step, overlap, g.cols)
+        peaks.spans(samples, start, step, overlap, g.cols)
     };
     let base = g.cy + g.half;
     let ys: Vec<Option<(f32, f32)>> = spans
@@ -285,9 +317,60 @@ impl Grid {
 
 #[cfg(test)]
 mod tests {
-    use super::{Grid, mean_power};
-    use egui::{Painter, Rect, pos2};
+    use super::{Canvas, Grid, draw, mean_power};
+    use craft_audio::{AudioBuffer, EncodeFormat, EncodeOptions};
+    use egui::{Color32, Painter, Rect, Shape, pos2};
     use soundcraft_mix::OVERVIEW_FRAMES;
+    use soundcraft_model::{Clip, ClipId, SourceAudio, SourceId};
+
+    /// The leftmost and rightmost x where the waveform of `clip` is drawn loud.
+    fn loud(clip: &Clip, audio: &SourceAudio, spp: f64, scroll: i64) -> (f32, f32) {
+        let mut s = soundcraft_model::Session::default();
+        (s.edit.zoom.samples_per_px, s.edit.zoom.scroll) = (spp, scroll);
+        let (ctx, layer) = (egui::Context::default(), egui::LayerId::background());
+        let tl = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 100.0));
+        let painter = Painter::new(ctx.clone(), layer, tl);
+        draw(Canvas { painter: &painter, s: &s, tl }, clip, audio, 1, tl, Color32::WHITE);
+        let points: Vec<_> = ctx.graphics(|g| {
+            let shapes = g.get(layer).into_iter().flat_map(|list| list.all_entries());
+            shapes
+                .flat_map(|shape| match &shape.shape {
+                    Shape::Mesh(mesh) => mesh.vertices.iter().map(|v| v.pos).collect(),
+                    Shape::Path(path) => path.points.clone(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        });
+        let loud = || points.iter().filter(|p| (p.y - tl.center().y).abs() > tl.height() * 0.3).map(|p| p.x);
+        (loud().fold(f32::INFINITY, f32::min), loud().fold(f32::NEG_INFINITY, f32::max))
+    }
+
+    /// What is heard at a position of a stretched clip is drawn there: from the samples, from a file
+    /// played from disk, and as a line at the sample level.
+    #[test]
+    fn a_stretched_clip_shows_its_audio_where_it_plays() {
+        let samples: Vec<f32> = (0..100_000).map(|i| if (80_000..90_000).contains(&i) { 0.9 } else { 0.0 }).collect();
+        let buffer = AudioBuffer { sample_rate: 48_000, channels: vec![samples] };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("late.wav");
+        std::fs::write(&file, craft_audio::encode(&buffer, &EncodeOptions::new(EncodeFormat::Wav)).unwrap()).unwrap();
+        let streamed = soundcraft_mix::open_streamed(&file, 48_000, 0).unwrap().unwrap();
+        assert!(soundcraft_mix::streamed(&streamed).is_some());
+        let whole = SourceAudio::new(buffer);
+        for stretch in [1.0, 1.5, 0.5] {
+            let (start, offset) = (5_000, 20_000);
+            let mut clip = Clip::audio(ClipId(1), "late", SourceId(1), offset, start, (80_000.0 * stretch) as i64);
+            clip.stretch = stretch;
+            let plays = |sample: i64| start as f64 + (sample - offset) as f64 * stretch;
+            for audio in [&whole, &*streamed] {
+                let (from, to) = loud(&clip, audio, 500.0, 0);
+                let (left, right) = ((plays(80_000) / 500.0) as f32, (plays(90_000) / 500.0) as f32);
+                assert!((from - left).abs() < 3.0 && (to - right).abs() < 3.0, "at {stretch} it is drawn from {from} to {to}, not {left} to {right}");
+            }
+            let (from, _) = loud(&clip, &whole, 0.5, plays(80_000) as i64 - 100);
+            assert!((from - 200.0).abs() < 5.0, "at {stretch} the line gets loud at {from}, not at 200");
+        }
+    }
 
     /// A clip a selection covers in part is painted in parts, each through its own clip rect. Each
     /// part's columns reach past it, so an outline at the part's edge is shaped by its
