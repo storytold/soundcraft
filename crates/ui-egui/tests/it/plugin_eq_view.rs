@@ -85,6 +85,82 @@ fn dragging_a_band_moves_its_frequency_and_gain_and_nothing_else() {
     assert!(changed(&before, &params(&h, track)).is_empty());
 }
 
+/// An automation pass and what is dragged during it are one undo step.
+#[test]
+fn a_band_dragged_during_an_automation_pass_joins_its_undo_step() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    h.state_mut().run("mix.automation_mode", json!({"tracks": [track.0], "mode": "write"})).unwrap();
+    let steps = h.state().engine.undo_history().len();
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(5);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1, "the pass writes automation");
+    drag(&mut h, "3 LMF", vec2(60.0, -50.0));
+    assert_eq!(changed(&before, &params(&h, track)), vec!["low_mid_freq", "low_mid_gain"]);
+    h.run_steps(5);
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+}
+
+/// Escape while a node drag is held restores both parameters and removes only that gesture's undo step.
+#[test]
+fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
+    for return_to_start in [false, true] {
+        let (mut h, track) = harness();
+        let before = params(&h, track);
+        let steps = h.state().engine.undo_history().len();
+        let from = node(&h, "3 LMF").center();
+        move_to(&mut h, from);
+        pointer(&mut h, from, true);
+        for i in 1..=5 {
+            move_to(&mut h, from + vec2(60.0, -50.0) * (i as f32 / 8.0));
+        }
+        if return_to_start {
+            move_to(&mut h, from);
+            assert!(changed(&before, &params(&h, track)).is_empty(), "the node returned to its starting values");
+        } else {
+            assert_eq!(changed(&before, &params(&h, track)), vec!["low_mid_freq", "low_mid_gain"]);
+        }
+        assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+        let insertion = soundcraft_time::Range::point(12_345);
+        h.state_mut().engine.session_mut().edit.selection = insertion;
+        h.state_mut().engine.execute("view.waveform_zoom", &json!({"value": 3.0})).unwrap();
+        h.state_mut().engine.execute("view.zoom_set", &json!({"samples_per_px": 512.0})).unwrap();
+        h.state_mut().engine.execute("view.zoom_preset", &json!({"preset": 2, "store": true})).unwrap();
+        let zoom = h.state().engine.session().edit.zoom;
+        h.key_press(egui::Key::Escape);
+        h.run_steps(1);
+        assert!(changed(&before, &params(&h, track)).is_empty());
+        assert_eq!(h.state().engine.session().edit.selection, insertion, "cancelling the EQ drag must retain an independent insertion point");
+        assert_eq!(h.state().engine.session().edit.zoom, zoom, "cancelling must retain independent view state");
+        assert_eq!(h.state().engine.undo_history().len(), steps, "cancelling the drag must restore history");
+    }
+}
+
+#[test]
+fn escape_after_intervening_edits_restores_the_band_and_keeps_the_edits() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    let from = node(&h, "3 LMF").center();
+    move_to(&mut h, from);
+    pointer(&mut h, from, true);
+    move_to(&mut h, from + vec2(40.0, -35.0));
+    let intermediate = params(&h, track);
+    assert_eq!(changed(&before, &intermediate), vec!["low_mid_freq", "low_mid_gain"]);
+
+    h.state_mut().engine.execute("mix.insert_param", &json!({"track": track.0, "slot": SLOT, "param": "high_mid_q", "value": 1.5})).unwrap();
+    move_to(&mut h, from + vec2(60.0, -50.0));
+    let resumed = params(&h, track);
+    assert_ne!(resumed["low_mid_freq"], intermediate["low_mid_freq"], "the drag must move after the intervening command");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(1);
+
+    let after = params(&h, track);
+    assert_eq!(changed(&before, &after), vec!["high_mid_q"]);
+    assert!((after["high_mid_q"] - 1.5).abs() <= f32::EPSILON);
+}
+
 #[test]
 fn a_pass_filter_node_moves_only_its_frequency() {
     let (mut h, track) = harness();

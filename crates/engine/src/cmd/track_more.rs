@@ -6,7 +6,7 @@ use super::more_util::{activate_playlist, target_playlist, track_key};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::Category;
-use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, Insert, Route, Session, Track, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, Track, TrackId, TrackKind};
 use soundcraft_time::Samples;
 
 /// Trim automation lives in a lane addressed past the last insert slot, so the mixer ignores it
@@ -60,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             extract_midi
         ),
-        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
+        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?, replace?: false} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
         cmd!(
             "track.load_preset",
             "Load Track Preset",
@@ -132,6 +132,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{tracks?, mute?: bool} (toggles when omitted)",
             has_selection,
             |e, p| mute_sends_where(e, p, 5, 10)
+        ),
+        cmd!(
+            "track.mute_send",
+            "Mute Send",
+            [],
+            None,
+            "{track?, slot, mute?: bool} — one send's mute (toggles when omitted)",
+            has_selection,
+            mute_send
         ),
         cmd!(
             "track.write_midi_rtp",
@@ -269,6 +278,7 @@ fn extract_midi(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad("track.save_preset", "`path` required"))?.to_string();
+    super::file::refuse_replacing(e, "track.save_preset", std::path::Path::new(&path), p)?;
     let t = tracks_required(e, "track.save_preset", p)?;
     let first = *t.first().ok_or_else(|| bad("track.save_preset", "no track"))?;
     let tr = e.session().track(first).ok_or_else(|| bad("track.save_preset", "no track"))?;
@@ -602,6 +612,23 @@ pub(super) fn mute_sends_where(e: &mut Engine, p: &Value, from: usize, to: usize
     Ok(json!({"mute": target, "sends": n}))
 }
 
+fn mute_send(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "track.mute_send";
+    let slot = super::mix::slot_of(p, "slot", SEND_SLOTS).ok_or_else(|| super::mix::slot_error(id, SEND_SLOTS))?;
+    // A present `mute` must be a bool: a malformed one is an error, never a silent toggle. Absent
+    // (or null) toggles, like the sibling send commands.
+    let mute = match p.get("mute") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(id, "`mute` must be a bool")),
+    };
+    let t = tracks_required(e, id, p)?.first().copied().ok_or_else(|| bad(id, "no track"))?;
+    let s = e.session_mut();
+    let snd = s.track_mut(t).and_then(|tr| tr.mixer.sends.get_mut(slot)).and_then(Option::as_mut).ok_or_else(|| bad(id, "empty send slot"))?;
+    snd.mute = mute.unwrap_or(!snd.mute);
+    Ok(json!({"track": t, "slot": slot, "mute": snd.mute}))
+}
+
 /// Real-time properties for a track (stored by Event › MIDI Real-Time Properties).
 pub struct Rtp {
     pub velocity: i64,
@@ -722,15 +749,21 @@ pub(super) fn clear_trim(e: &mut Engine, p: &Value) -> Result<Value> {
 fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.coalesce_vca";
     let picked = tracks_param(e, id, p)?;
-    let s = e.session_mut();
-    let vcas: Vec<TrackId> = if picked.is_empty() {
-        s.tracks.iter().filter(|t| t.kind == TrackKind::Vca).map(|t| t.id).collect()
-    } else {
-        picked.into_iter().filter(|t| s.track(*t).is_some_and(|x| x.kind == TrackKind::Vca)).collect()
+    // An inactive one leaves its members' level alone, so there is nothing to fold into it.
+    let acts = |t: &Track| t.kind == TrackKind::Vca && !t.inactive;
+    // Chosen before the document is opened for writing: a refusal then leaves an ongoing gesture alone.
+    let vcas: Vec<TrackId> = {
+        let s = e.session();
+        if picked.is_empty() {
+            s.tracks.iter().filter(|t| acts(t)).map(|t| t.id).collect()
+        } else {
+            picked.into_iter().filter(|t| s.track(*t).is_some_and(acts)).collect()
+        }
     };
     if vcas.is_empty() {
-        return Err(bad(id, "select a VCA master"));
+        return Err(bad(id, "select an active VCA master"));
     }
+    let s = e.session_mut();
     let mut out = Vec::new();
     for v in vcas {
         let Some(vca) = s.track(v).cloned() else { continue };
@@ -833,6 +866,42 @@ mod tests {
         assert!(e.session().track_by_name("Snare").unwrap().mixer.sends[0].as_ref().unwrap().mute);
         e.execute("track.mute_sends", &json!({})).unwrap();
         assert!(!e.session().track_by_name("Snare").unwrap().mixer.sends[0].as_ref().unwrap().mute);
+    }
+
+    #[test]
+    fn mute_send_toggles_one_slot() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("edit.select", &json!({"tracks": ["Snare"]})).unwrap();
+        let muted = |e: &Engine| e.session().track_by_name("Snare").unwrap().mixer.sends[0].as_ref().unwrap().mute;
+        assert!(!muted(&e));
+        e.execute("track.mute_send", &json!({"slot": 0})).unwrap();
+        assert!(muted(&e));
+        e.execute("track.mute_send", &json!({"slot": "a"})).unwrap();
+        assert!(!muted(&e), "the slot letter names the same send and toggles it back");
+        e.execute("track.mute_send", &json!({"slot": 0, "mute": true})).unwrap();
+        assert!(muted(&e));
+        assert!(e.execute("track.mute_send", &json!({"slot": 1})).is_err(), "empty slot");
+        assert!(e.execute("track.mute_send", &json!({"slot": 10})).is_err(), "slot out of range");
+        assert!(muted(&e), "a rejected call leaves the mute alone");
+        e.execute("edit.select", &json!({"tracks": ["Kick"]})).unwrap();
+        e.execute("track.mute_send", &json!({"track": "Snare", "slot": 0})).unwrap();
+        assert!(!muted(&e), "an explicit track wins over the selection");
+        assert!(e.undo());
+        assert!(muted(&e));
+    }
+
+    #[test]
+    fn mute_send_rejects_a_non_bool_mute() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("edit.select", &json!({"tracks": ["Snare"]})).unwrap();
+        let muted = |e: &Engine| e.session().track_by_name("Snare").unwrap().mixer.sends[0].as_ref().unwrap().mute;
+        assert!(!muted(&e));
+        for value in [json!("false"), json!("true"), json!(0), json!(1), json!([]), json!({})] {
+            assert!(e.execute("track.mute_send", &json!({"slot": 0, "mute": value})).is_err(), "{value}");
+            assert!(!muted(&e), "a rejected `mute` leaves the send alone");
+        }
+        e.execute("track.mute_send", &json!({"slot": 0, "mute": null})).unwrap();
+        assert!(muted(&e), "null toggles like an omitted `mute`");
     }
 
     #[test]
@@ -1121,6 +1190,23 @@ mod tests {
     }
 
     #[test]
+    fn coalescing_an_inactive_vca_is_refused() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        e.execute("track.new", &json!({"kind": "vca"})).unwrap();
+        let ids: Vec<TrackId> = e.session().tracks.iter().map(|t| t.id).collect();
+        e.execute("track.vca", &json!({"tracks": [ids[0].0], "vca": ids[1].0})).unwrap();
+        e.execute("mix.volume", &json!({"tracks": [ids[1].0], "db": -6.0})).unwrap();
+        e.execute("track.make_inactive", &json!({"tracks": [ids[1].0], "inactive": true})).unwrap();
+        for tracks in [json!([ids[1].0]), json!([])] {
+            let err = e.execute("track.coalesce_vca", &json!({"tracks": tracks})).unwrap_err().to_string();
+            assert!(err.contains("select an active VCA master"), "{err}");
+        }
+        let levels: Vec<f32> = e.session().tracks.iter().map(|t| t.mixer.volume_db).collect();
+        assert_eq!(levels, [0.0, -6.0]);
+    }
+
+    #[test]
     fn clear_trim_automation_removes_only_trim() {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"count": 2})).unwrap();
@@ -1161,5 +1247,41 @@ mod tests {
         e.execute("track.playlist_select", &json!({"index": 0})).unwrap();
         e.execute("track.designate_target_playlist", &json!({"index": null})).unwrap();
         assert_eq!(target_playlist(e.session(), kick), Some(0));
+    }
+
+    #[test]
+    fn toggle_recent_playlist_goes_back_however_the_shown_playlist_was_chosen() {
+        let shown = |e: &Engine| e.session().track_by_name("Kick").unwrap().active_playlist;
+        for (id, params) in [
+            ("track.playlist_select", json!({"index": 0})),
+            ("track.playlist_new", json!({})),
+            ("track.playlist_duplicate", json!({})),
+            ("edit.copy_to_new_playlist", json!({"start": 0, "end": 48_000})),
+        ] {
+            let mut e = crate::demo::demo_engine();
+            e.execute("edit.select", &json!({"tracks": ["Kick"]})).unwrap();
+            for _ in 0..2 {
+                e.execute("track.playlist_new", &json!({})).unwrap();
+            }
+            let before = shown(&e);
+            e.execute(id, &params).unwrap();
+            let chosen = shown(&e);
+            assert_ne!(chosen, before, "{id}");
+            for want in [before, chosen] {
+                e.execute("track.toggle_recent_playlist", &json!({})).unwrap();
+                assert_eq!(shown(&e), want, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_at_another_playlist_leaves_nothing_to_save() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.playlist_new", &json!({"tracks": ["Kick"]})).unwrap();
+        e.mark_clean();
+        for (index, changed) in [(0, true), (1, false)] {
+            e.execute("track.playlist_select", &json!({"tracks": ["Kick"], "index": index})).unwrap();
+            assert_eq!(e.is_dirty(), changed, "playlist {index}");
+        }
     }
 }
