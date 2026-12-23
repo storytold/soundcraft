@@ -105,6 +105,55 @@ fn a_start_trim_keeps_the_performance_where_it_was_played() {
 }
 
 #[test]
+fn a_start_trimmed_in_and_back_out_brings_the_played_notes_back() {
+    let played = [(60, 20), (62, 1900), (64, 2900)];
+    for mode in [EditMode::Slip, EditMode::Shuffle] {
+        let (mut e, track, id) = quantized_take(&played);
+        let ctrl = CtrlEvent { tick: 100, channel: 0, kind: CtrlKind::Cc(1), value: 64 };
+        e.session_mut().midi_originals.get_mut(&id.0).unwrap().ctrls = vec![ctrl];
+        e.session_mut().edit.edit_mode = mode;
+        let trim = |e: &mut Engine, by: i64| {
+            let start = e.session().find_clip(id).unwrap().1.start + by * TICK;
+            e.execute("edit.trim_clip", &json!({"clip": id, "start": start})).unwrap();
+        };
+        // In twice, then out in three steps, with the performance restored on the way.
+        for (by, first) in [(960, 1), (1440, 2), (-480, 2), (-480, 1), (-1440, 0)] {
+            trim(&mut e, by);
+            // Saved and opened again.
+            let saved = serde_json::to_string(e.session()).unwrap();
+            assert_eq!(serde_json::from_str::<Session>(&saved).unwrap().midi_originals, e.session().midi_originals);
+            restore(&mut e, &[id]);
+            let pitches: Vec<u8> = heard(&e, track).iter().map(|n| n.0).collect();
+            assert_eq!(pitches, played[first..].iter().map(|n| n.0).collect::<Vec<_>>(), "{mode:?}, by {by}");
+        }
+        assert_eq!(heard(&e, track), played, "{mode:?}");
+        let ClipContent::Midi { sequence } = &e.session().find_clip(id).unwrap().1.content else { panic!("not MIDI") };
+        assert_eq!(sequence.ctrls, [ctrl]);
+    }
+}
+
+/// What a trim cut off stays with the piece that starts where the clip does, and is in no other.
+#[test]
+fn notes_a_trim_cut_off_stay_hidden_through_copies_and_splits() {
+    let trimmed = || {
+        let (mut e, track, id) = quantized_take(&[(60, 20), (62, 1900), (64, 2900)]);
+        e.execute("edit.trim_clip", &json!({"clip": id, "start": at(960)})).unwrap();
+        (e, track)
+    };
+    let (mut e, track) = trimmed();
+    e.execute("edit.duplicate", &json!({"tracks": [track], "start": at(960), "end": at(7680)})).unwrap();
+    let clips = clip_ids(&e, track);
+    restore(&mut e, &clips);
+    assert_eq!(heard(&e, track), [(62, 1900), (64, 2900), (62, 8620), (64, 9620)]);
+    let (mut e, track) = trimmed();
+    e.execute("edit.separate", &json!({"tracks": [track], "at": at(2400)})).unwrap();
+    let clips = clip_ids(&e, track);
+    e.execute("edit.trim_clip", &json!({"clip": clips[0], "start": at(0)})).unwrap();
+    restore(&mut e, &clips);
+    assert_eq!(heard(&e, track), [(60, 20), (62, 1900), (64, 2900)]);
+}
+
+#[test]
 fn a_copied_piece_takes_its_part_of_the_performance() {
     for command in ["edit.duplicate", "edit.repeat"] {
         // Copy the second bar's first half over what follows it.

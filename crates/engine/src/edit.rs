@@ -88,7 +88,9 @@ pub(crate) fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<
     }
 }
 
-/// Kept performances (`Session::midi_originals`), by clip id.
+/// Kept performances (`Session::midi_originals`), by clip id. Ticks count from the clip's start. What a start trim
+/// cut off stays in, before tick 0: it comes back when the start is dragged out again, and Restore Performance
+/// leaves it out until then (see [`performance_in_clip`]).
 type Performances = BTreeMap<u64, Sequence>;
 
 /// The furthest a played note is looked for from the note it is shown as: two thirds of a 4/4 bar, which is as
@@ -98,14 +100,14 @@ const MAX_QUANTIZE: i64 = TICKS_PER_QUARTER * 8 / 3;
 /// Where each note of `played`, the kept performance of a clip that now shows `shown`, is shown: the start
 /// of the note it was quantized to. Notes of one pitch and channel pair up one to one and in order, as
 /// quantizing leaves them (see [`pair_in_order`]). A note left without a partner, because the clip was edited
-/// since, counts as shown when it was played. So does one too far from every tick in `cuts` for the
-/// difference to put it on the other side, which keeps many cuts of a long clip cheap.
+/// since, counts as shown when it was played, and so does one a start trim cut off. So does one too far from
+/// every tick in `cuts` for the difference to put it on the other side, which keeps many cuts of a long clip cheap.
 pub(crate) fn shown_starts(played: &Sequence, shown: &Sequence, cuts: &[i64]) -> Vec<i64> {
     // Notes a little further out than matters also pair up, so the ones that matter find their own partners.
     let by_cut = |at: i64, reach: i64| cuts.iter().any(|cut| cut.abs_diff(at) <= (MAX_QUANTIZE * reach).unsigned_abs());
     type Side = Vec<(i64, usize)>;
     let mut keys: HashMap<(u8, u8), (Side, Side)> = HashMap::new();
-    for (i, n) in played.notes.iter().enumerate().filter(|(_, n)| by_cut(n.start, 2)) {
+    for (i, n) in played.notes.iter().enumerate().filter(|(_, n)| n.start >= 0 && by_cut(n.start, 2)) {
         keys.entry((n.pitch, n.channel)).or_default().0.push((n.start, i));
     }
     for (i, n) in shown.notes.iter().enumerate().filter(|(_, n)| by_cut(n.start, 3)) {
@@ -205,24 +207,41 @@ fn pair_in_order(notes: &[(i64, usize)], places: &[(i64, usize)]) -> Vec<(usize,
     pairs
 }
 
+/// The length of a note that a cut leaves at `start`, which is negative when it was played before the cut. A short
+/// one stays long enough to hear.
+fn length_after_cut(n: &soundcraft_midi::Note, start: i64) -> i64 {
+    n.length.saturating_add(start.min(0)).max(n.length.min(TICKS_PER_QUARTER / 16))
+}
+
 /// The part of the kept performance `played` that belongs to a piece of its clip: the events `keep`
 /// accepts, timed from `base`. A note goes where it is shown (`shown`, from [`shown_starts`]), so one
 /// played just before a cut on the grid stays with the piece after the cut, from that piece's start.
 /// `latest` gives, for the tick a note was played at, the last tick it may start at in the piece.
+/// What a start trim cut off stays cut off.
 pub(crate) fn performance_piece(played: &Sequence, shown: &[i64], keep: impl Fn(i64) -> bool, base: i64, latest: impl Fn(i64) -> i64) -> Sequence {
     let mut out = Sequence::default();
+    let place = |tick: i64| if tick < 0 { tick } else { tick.saturating_sub(base).max(0) };
     out.notes.extend(played.notes.iter().zip(shown).filter(|&(_, &at)| keep(at)).map(|(n, _)| {
+        if n.start < 0 {
+            return *n;
+        }
         let start = n.start.saturating_sub(base);
-        let early = start.min(0);
-        // A short note played before the cut stays long enough to hear.
-        let length = n.length.saturating_add(early).max(n.length.min(TICKS_PER_QUARTER / 16));
-        soundcraft_midi::Note { start: start.min(latest(n.start)).max(0), length, ..*n }
+        soundcraft_midi::Note { start: start.min(latest(n.start)).max(0), length: length_after_cut(n, start), ..*n }
     }));
     out.ctrls.extend(played.ctrls.iter().filter(|c| keep(c.tick)).cloned());
-    out.ctrls.iter_mut().for_each(|c| c.tick = c.tick.saturating_sub(base).max(0));
+    out.ctrls.iter_mut().for_each(|c| c.tick = place(c.tick));
     out.sysex.extend(played.sysex.iter().filter(|e| keep(e.tick)).cloned());
-    out.sysex.iter_mut().for_each(|e| e.tick = e.tick.saturating_sub(base).max(0));
+    out.sysex.iter_mut().for_each(|e| e.tick = place(e.tick));
     out.sort();
+    out
+}
+
+/// The part of a kept performance that its clip has now: without what a start trim cut off.
+pub(crate) fn performance_in_clip(played: &Sequence) -> Sequence {
+    let mut out = played.clone();
+    out.notes.retain(|n| n.start >= 0);
+    out.ctrls.retain(|c| c.tick >= 0);
+    out.sysex.retain(|e| e.tick >= 0);
     out
 }
 
@@ -239,7 +258,8 @@ fn split_performance(performances: &mut Performances, clip: &Clip, at: Samples, 
 }
 
 /// Trim the kept performance of `clip`, if it has one, as [`rebase_midi_start`] trims its notes once the
-/// clip starts at `start`. Takes the clip as it was before the trim.
+/// clip starts at `start`, but keep what that cuts off, before the clip's start. Takes the clip as it was
+/// before the trim.
 fn trim_performance(performances: &mut Performances, clip: &Clip, start: Samples, t: TimeCtx<'_>) {
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let delta = t.ticks(start) - t.ticks(clip.start);
@@ -247,7 +267,19 @@ fn trim_performance(performances: &mut Performances, clip: &Clip, start: Samples
         && let Some(played) = performances.get_mut(&clip.id.0)
     {
         let shown = shown_starts(played, sequence, &[delta]);
-        *played = performance_piece(played, &shown, |tick| tick >= delta, delta, |_| i64::MAX);
+        for (n, &at) in played.notes.iter_mut().zip(&shown) {
+            let start = n.start.saturating_sub(delta);
+            if at < delta {
+                // One played after the new start but shown before it is cut off too.
+                n.start = start.min(-1);
+            } else {
+                n.length = length_after_cut(n, start);
+                n.start = start.max(0);
+            }
+        }
+        played.ctrls.iter_mut().for_each(|c| c.tick = c.tick.saturating_sub(delta));
+        played.sysex.iter_mut().for_each(|e| e.tick = e.tick.saturating_sub(delta));
+        played.sort();
     }
 }
 

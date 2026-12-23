@@ -134,9 +134,10 @@ fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize)> {
 /// Event fields a copy can carry. Events past the clip's end are allowed: a trim that keeps the
 /// sequence hides them, and playback skips them, so a whole copy keeps them hidden too
 /// (`keep_hidden`).
-fn check_sequence(sequence: &soundcraft_midi::Sequence) -> Result<()> {
+/// Refuses events no clip can hold, or that lie before the tick `first`.
+fn check_sequence(sequence: &soundcraft_midi::Sequence, first: i64) -> Result<()> {
     if sequence.notes.iter().any(|n| {
-        n.start < 0
+        n.start < first
             || n.length <= 0
             || n.start.checked_add(n.length).is_none()
             || n.pitch > 127
@@ -144,7 +145,7 @@ fn check_sequence(sequence: &soundcraft_midi::Sequence) -> Result<()> {
             || n.release_velocity > 127
             || n.channel > 15
     }) || sequence.ctrls.iter().any(|c| {
-        c.tick < 0
+        c.tick < first
             || c.channel > 15
             || match c.kind {
                 soundcraft_midi::CtrlKind::Cc(number) => number > 127 || !(0..=127).contains(&c.value),
@@ -152,7 +153,7 @@ fn check_sequence(sequence: &soundcraft_midi::Sequence) -> Result<()> {
                 soundcraft_midi::CtrlKind::PolyPressure(pitch) => pitch > 127 || !(0..=127).contains(&c.value),
                 _ => !(0..=127).contains(&c.value),
             }
-    }) || sequence.sysex.iter().any(|e| e.tick < 0)
+    }) || sequence.sysex.iter().any(|e| e.tick < first)
     {
         return Err(unsupported("MIDI content contains invalid events"));
     }
@@ -195,9 +196,10 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
             }
         }
         ClipContent::Midi { sequence } => {
-            check_sequence(sequence)?;
+            check_sequence(sequence, 0)?;
             if let Some(original) = s.midi_originals.get(&c.id.0) {
-                check_sequence(original)?;
+                // What a start trim cut off is kept before the clip's start.
+                check_sequence(original, -cmd::MAX_POSITION)?;
             }
         }
         ClipContent::Video { .. } => return Err(unsupported("video repetition is not supported by this planner")),
