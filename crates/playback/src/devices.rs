@@ -62,6 +62,14 @@ impl DeviceInfo {
             .filter(|b| *b >= least && self.buffer_min.is_none_or(|m| *b >= m) && self.buffer_max.is_none_or(|m| *b <= m))
             .collect()
     }
+
+    /// The rate a stream opens at when `wanted` are asked for in turn (the chosen rate, then the
+    /// session's): the first the device offers. When it offers none it opens at a default of its
+    /// own that is not known here; its lowest rate then, so [`DeviceInfo::buffer_sizes`] leaves
+    /// out no size that may run.
+    pub fn opening_rate(&self, wanted: &[u32]) -> Option<u32> {
+        wanted.iter().find(|r| self.sample_rates.contains(r)).or_else(|| self.sample_rates.iter().min()).copied()
+    }
 }
 
 /// Whether a sound server may stand behind the device `id` of `host` (cpal's names): an ALSA
@@ -470,6 +478,26 @@ mod tests {
             assert_eq!(running_size("ALSA", "hw:CARD=USB,DEV=0", size, rate), size);
             assert_eq!(running_size("CoreAudio", "default", size, rate), size);
         }
+    }
+
+    /// A device without the session's rate opens at another one, and the buffers that run follow it.
+    #[test]
+    fn the_buffers_offered_follow_the_rate_the_device_opens_at() {
+        let device = |sample_rates: Vec<u32>| DeviceInfo {
+            name: "x".into(),
+            is_default: true,
+            max_channels: 2,
+            sample_rates,
+            buffer_min: None,
+            buffer_max: None,
+            server: true,
+        };
+        let offered = |d: &DeviceInfo, wanted: &[u32]| d.buffer_sizes(d.opening_rate(wanted).unwrap());
+        let fixed = device(vec![48_000]);
+        assert_eq!(offered(&fixed, &[192_000]), offered(&fixed, &[48_000]), "192 kHz is not offered, so it does not count");
+        let both = device(vec![48_000, 96_000]);
+        assert_eq!(both.opening_rate(&[96_000, 48_000]), Some(96_000), "the chosen rate before the session's");
+        assert_eq!(both.opening_rate(&[192_000, 96_000]), Some(96_000), "the session's when the chosen one is not offered");
     }
 
     #[test]
