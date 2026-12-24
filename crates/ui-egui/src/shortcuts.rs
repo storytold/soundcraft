@@ -317,8 +317,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             kept.push((key, mods));
             continue;
         }
+        let bracket = bracket_typing_plus(key, physical, mods, mac);
         let ran = if repeat {
-            repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+            repeating_command(bracket.unwrap_or(key), mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else if let Some(id) = legacy_clipboard_command(key, mods, windows) {
             if !crate::menus::invoke_shortcut_dialog(app, id) {
                 let _ = app.run(id, json!({}));
@@ -328,6 +329,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             fixed(app, key, mods, mac)
                 || registered(app, key, mods, mac)
                 || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
+                || bracket.is_some_and(|key| fixed(app, key, mods, mac) || registered(app, key, mods, mac))
         };
         // The focused control keeps the focus, but not a key that ran a shortcut: it must not act
         // on it too (Space must not also press a focused button). A key no shortcut uses stays
@@ -538,6 +540,17 @@ fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Opti
                     | Key::Backtick
             )
     })
+}
+
+/// The bracket key a Cmd or Ctrl chord is meant for on a layout that types + in its place (#1441).
+/// egui names a key by the character it types when it has a [`Key`] for it, else by its place on a
+/// US keyboard. On German, Spanish and Italian keyboards the key in ]'s place types +, so Cmd+]
+/// (Zoom In) never fired there, while ü, è or a dead key in ['s place already arrives as [. A
+/// command of Cmd++'s own comes first.
+fn bracket_typing_plus(key: Key, physical: Option<Key>, mods: Modifiers, mac: bool) -> Option<Key> {
+    physical
+        .filter(|p| key == Key::Plus && mods.command && matches!(p, Key::OpenBracket | Key::CloseBracket))
+        .filter(|_| command_for(key, mods, mac).is_none() && ui_command_for(key, mods, mac).is_none())
 }
 
 /// The command a host auto-repeat of this chord runs: whatever [`zoom_key`] gives, else a registry

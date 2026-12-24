@@ -831,7 +831,8 @@ fn the_instruments_column_has_a_slot_on_every_track_that_can_have_an_instrument(
     app.engine.session_mut().track_mut(bass).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
     let (h, ..) = header_harness(app, "Keys", "medium", "view.edit_instruments");
     let slots = ["Instrument for Keys", "Instrument for Seq", "Instrument for Bass", "Insert A for Bass", "Instrument for Vox", "Insert A for Vox"];
-    let shown: Vec<_> = slots.into_iter().filter(|slot| h.query_by_label(slot).is_some()).collect();
+    // A filled slot's name starts with its plugin's name, so the slots are found by the end of it.
+    let shown: Vec<_> = slots.into_iter().filter(|slot| h.query_all_by_label_contains(slot).next().is_some()).collect();
     assert_eq!(shown, ["Instrument for Keys", "Instrument for Seq", "Insert A for Bass"]);
 }
 
