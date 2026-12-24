@@ -1,6 +1,6 @@
 # Send pan and mute automation
 
-Last reviewed: 2026-10-14. Last updated: 2026-12-23.
+Last reviewed: 2026-10-14. Last updated: 2026-12-24.
 
 Bus sends read supported `SendPan` and `SendMute` automation during mixing. Pan automation
 covers mono sources sent to ordinary stereo buses. Mute automation gates ordinary bus routes
