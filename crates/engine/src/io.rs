@@ -3442,6 +3442,8 @@ fn aaf_audio_folder(dir: &Path, name: &OsStr) -> Option<PathBuf> {
 /// folder in it, once both are canonical (symlinks resolved), so a plan handed to an import cannot name
 /// media elsewhere.
 pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path) -> Result<()> {
+    // As before the read: the file's own entry can be a link, judged before anything looks up where it leads.
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
     let dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(format!("media folder {}: {e}", media_dir.display())))?;
     let file = std::fs::canonicalize(path).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))?;
     if !file.parent().is_some_and(|folder| folder == dir || is_aaf_audio_folder(folder, &dir)) {
