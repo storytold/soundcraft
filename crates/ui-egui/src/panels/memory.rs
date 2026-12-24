@@ -18,7 +18,7 @@ fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
     let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.to_string());
     let r = crate::widgets::named_text_field(
         // The grid offers a cell only what the column was, so the width has to be a minimum.
-        ui.add(egui::TextEdit::singleline(&mut edit).desired_width(140.0).min_size(egui::vec2(140.0, 0.0))),
+        ui.add(egui::TextEdit::singleline(&mut edit).desired_width(90.0).min_size(egui::vec2(90.0, 0.0))),
         crate::localization::text("Name"),
     );
     if r.changed() {
@@ -85,7 +85,7 @@ pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
             })
             .collect()
     };
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::both().show(ui, |ui| {
         egui::Grid::new("mem_grid").striped(true).num_columns(7).show(ui, |ui| {
             for h in ["#", "Name", "Location", "Length", "Type", "Track", ""] {
                 ui.label(egui::RichText::new(crate::localization::text(h)).strong());

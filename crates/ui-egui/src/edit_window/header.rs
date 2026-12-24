@@ -423,7 +423,7 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
         if mode == soundcraft_model::AutomationMode::TouchLatch {
             // Too long for the key: the Mix window's short form, with the whole name on hover and
             // for screen readers.
-            header_selector_text(ui, key, "t/l", col, true);
+            header_selector_text(ui, key, crate::localization::text("t/l"), col, true);
             aresp.clone().on_hover_text(shown);
         } else {
             header_selector_text(ui, key, shown, col, true);

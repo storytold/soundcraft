@@ -92,3 +92,18 @@ fn a_long_preference_value_is_whole() {
         assert_whole(&h, "100 dB in 1.00 s");
     }
 }
+
+/// One selection in the list, and every row still has its delete button in the window at its default size.
+#[test]
+fn a_selection_location_leaves_the_delete_buttons_in_the_window() {
+    use egui_kittest::kittest::Queryable;
+    for counter in ["bars_beats", "timecode"] {
+        let h = harness(1.0, |app| {
+            app.run("view.main_counter", json!({"format": counter})).unwrap();
+            app.run("markers.add", json!({"name": "Scene", "kind": "selection", "start": 480_000, "end": 960_000})).unwrap();
+            app.run("window.memory_locations", json!({"value": true})).unwrap();
+        });
+        let widths: Vec<f32> = h.query_all_by_label_contains("Delete marker").map(|n| n.rect().width()).collect();
+        assert!(!widths.is_empty() && widths.iter().all(|w| *w > 20.0), "{counter}: visible widths of the delete buttons: {widths:?}");
+    }
+}
