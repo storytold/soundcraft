@@ -615,9 +615,9 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             && resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(p) = ui.input(|i| i.pointer.press_origin())
         {
-            let anchor = snap(&s, sample_at(&s, tl, p.x).max(0));
-            app.gesture =
-                Some(Gesture::Comp { track: track.id, main: track.active_playlist, playlist: i, take: pl.clone(), from_x: p.x, anchor, to: None });
+            let from = sample_at(&s, tl, p.x).max(0);
+            let (main, clips, anchor) = (track.active_playlist, pl.clips.iter().map(|c| c.id).collect(), snap(&s, from));
+            app.gesture = Some(Gesture::Comp { track: track.id, main, playlist: i, clips, from_x: Some(p.x), from, anchor, to: None });
         }
         if resp.clicked() {
             let sel = s.edit.selection;

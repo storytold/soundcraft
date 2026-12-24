@@ -471,12 +471,14 @@ pub enum Gesture {
     /// A range dragged out on an alternate playlist's lane, which the main playlist takes on release.
     Comp {
         track: TrackId,
-        /// The index of the main playlist, and the take with its own, as the drag began: a command may change them.
+        /// The main playlist's index, and the take's index and clips, as the drag began: a command may change them.
         main: usize,
         playlist: usize,
-        take: soundcraft_model::Playlist,
-        /// Where the press was, in points: the range starts once the pointer is too far to the side of it for a click.
-        from_x: f32,
+        clips: Vec<soundcraft_model::ClipId>,
+        /// Where the press was on the screen, until the pointer has gone too far to the side of it for a click.
+        from_x: Option<f32>,
+        /// Where the press was in the song. That near to it there is no range.
+        from: Samples,
         anchor: Samples,
         to: Option<Samples>,
     },

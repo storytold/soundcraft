@@ -3994,10 +3994,11 @@ fn a_cancelled_drag_a_slow_press_another_button_and_another_tool_leave_everythin
     h.hover_at(from);
     h.drag_at(from);
     h.run_steps(60);
+    h.state_mut().run("view.scroll", json!({"by_px": 100.0})).unwrap();
     h.hover_at(from + vec2(4.0, 0.0));
     h.drop_at(from + vec2(4.0, 0.0));
     h.run_steps(2);
-    assert_eq!(now(&h), before, "a press held too long for a click");
+    assert_eq!(now(&h), before, "a press held too long for a click, while the view scrolls");
     for right in
         [button(from, egui::PointerButton::Secondary, true), egui::Event::PointerMoved(to), button(to, egui::PointerButton::Secondary, false)]
     {
@@ -4008,6 +4009,45 @@ fn a_cancelled_drag_a_slow_press_another_button_and_another_tool_leave_everythin
     h.state_mut().run("edit.tool", json!({"tool": "zoom"})).unwrap();
     drag(&mut h, from, to);
     assert_eq!(now(&h), before, "the Zoomer");
+}
+
+#[test]
+fn a_drag_on_a_take_that_comes_back_to_its_press_copies_nothing() {
+    for (mode, beside, scroll) in [("slip", 1.0, 0.0), ("slip", -4.0, 150.0), ("grid", 4.0, 0.0)] {
+        let (mut h, lane) = a_take(mode, "smart");
+        let (s, tl, before) = (h.state().engine.session_arc(), timeline(&h), main_playlist(&h));
+        let snapped = |x: f32| super::input::snap(&s, sample_at(&s, tl, x));
+        // In Grid mode the two places belong to different grid lines.
+        let x = (0..400).map(|i| lane.center().x - i as f32).find(|x| snapped(*x) != snapped(x + beside)).expect("such a place");
+        let from = pos2(x, lane.center().y);
+        start_drag(&mut h, from);
+        h.hover_at(from + vec2(200.0, 0.0));
+        h.run_steps(2);
+        h.state_mut().run("view.scroll", json!({"by_px": scroll})).unwrap();
+        h.run_steps(1);
+        let back = from + vec2(beside - scroll, 0.0);
+        h.hover_at(back);
+        h.drop_at(back);
+        h.run_steps(2);
+        assert_eq!(main_playlist(&h), before, "{mode}, {beside} points beside the press");
+    }
+}
+
+#[test]
+fn a_drag_on_a_take_held_past_the_edge_scrolls_on_where_its_press_comes_by() {
+    let (mut h, lane) = a_take("slip", "smart");
+    let (from, held) = (lane.center(), pos2(lane.max.x + 15.0, lane.center().y));
+    h.state_mut().run("view.scroll", json!({"by_px": 2000.0})).unwrap();
+    h.run_steps(1);
+    start_drag(&mut h, from);
+    h.hover_at(from - vec2(200.0, 0.0));
+    h.run_steps(2);
+    h.state_mut().run("view.scroll", json!({"by_px": from.x - held.x})).unwrap();
+    let scroll = |h: &Harness<SoundApp>| h.state().engine.session().edit.zoom.scroll;
+    let before = scroll(&h);
+    h.hover_at(held);
+    h.run_steps(5);
+    assert!(scroll(&h) > before);
 }
 
 #[test]

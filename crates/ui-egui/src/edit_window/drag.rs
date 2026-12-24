@@ -1,6 +1,6 @@
 use super::automation::{auto_value, automation_id, lane_range, plugin_range};
 use super::input::{new_midi_clip, snap};
-use super::layout::{lane_rect, rect, sample_at};
+use super::layout::{lane_rect, rect, sample_at, x_of};
 use super::{
     Arc, AutoParam, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2,
 };
@@ -132,9 +132,9 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
-    if let Some(Gesture::Comp { track, main, playlist, take, .. }) = &app.gesture {
-        let there = s.track(*track).filter(|t| t.active_playlist == *main).and_then(|t| t.playlists.get(*playlist));
-        if there != Some(take) || crate::framework::take_escape(ctx) {
+    if let Some(Gesture::Comp { track, main, playlist, clips, .. }) = &app.gesture {
+        let take = s.track(*track).filter(|t| t.active_playlist == *main).and_then(|t| t.playlists.get(*playlist));
+        if take.is_none_or(|p| !p.clips.iter().map(|c| &c.id).eq(clips)) || crate::framework::take_escape(ctx) {
             app.gesture = None;
             return;
         }
@@ -215,10 +215,11 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                 *tracks = s.tracks.iter().map(|t| t.id).filter(|t| wanted.contains(&t.0)).collect();
             }
         }
-        Some(Gesture::Comp { from_x, to, .. }) => {
-            if to.is_some() || (p.x - *from_x).abs() > ctx.options(|o| o.input_options.max_click_dist) {
-                *to = Some(snap(&s, at));
-            }
+        Some(Gesture::Comp { from_x, from, to, .. }) => {
+            let away = |x: f32| (p.x - x).abs() > ctx.options(|o| o.input_options.max_click_dist);
+            *from_x = from_x.filter(|x| !away(*x));
+            // The view may have scrolled or zoomed since the press.
+            *to = (from_x.is_none() && away(x_of(&s, tl, *from))).then(|| snap(&s, at));
         }
         Some(Gesture::MoveClips(drag)) => steer_clips(drag, ctx, &s, app.engine.revision, to_track, at),
         Some(Gesture::TrimStart { clip, to, .. }) => *to = trim_drag_snap(&s, *clip, at, true, ctx.input(|i| i.modifiers.command)),
@@ -318,7 +319,7 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
     let out = match app.gesture {
         Some(Gesture::Select { .. } | Gesture::MoveClips(_)) => p - inside,
         // A take's range stays on its lane.
-        Some(Gesture::Comp { to: Some(_), .. }) => egui::vec2(p.x - inside.x, 0.0),
+        Some(Gesture::Comp { from_x: None, .. }) => egui::vec2(p.x - inside.x, 0.0),
         _ => egui::Vec2::ZERO,
     };
     if held && out != egui::Vec2::ZERO {
