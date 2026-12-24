@@ -225,9 +225,9 @@ fn a_recording_track_hears_the_bus_in_the_punch_and_its_clip_around_it() {
 fn committing_a_track_that_hears_a_bus_renders_its_clips() {
     let Setup { mut s, rec, .. } = setup();
     add_ramp(&mut s, rec, 0.1);
-    let committed = render_track_pre_fader(&s, rec, ALL);
+    let committed = render_track_pre_fader(&s, rec, ALL).audio;
     s.track_mut(rec).unwrap().mixer.input = Route::None;
     s.track_mut(rec).unwrap().mixer.input_monitor = false;
     assert!(committed.iter().flatten().any(|x| x.abs() > 0.05));
-    assert_eq!(committed, render_track_pre_fader(&s, rec, ALL));
+    assert_eq!(committed, render_track_pre_fader(&s, rec, ALL).audio);
 }

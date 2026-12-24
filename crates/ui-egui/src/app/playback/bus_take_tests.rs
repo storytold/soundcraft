@@ -137,6 +137,19 @@ fn a_track_that_records_the_audio_input_still_needs_one_beside_a_bus() {
     assert_eq!((t.record(), t.recorded()), ("Cannot record: no audio input device".to_string(), vec![]));
 }
 
+/// The player makes the busses on its silent clock meanwhile. Only an audio input isn't opened until the output is there.
+#[test]
+fn a_bus_is_recorded_while_the_output_device_has_not_answered() {
+    let mut t = Setup::new("bus-take-waiting-output");
+    let print = t.track("Print", "Mix", "none");
+    t.arm(print);
+    let (_answer, answered) = std::sync::mpsc::channel();
+    let player = soundcraft_playback::Player::waiting_for_output(t.app.engine.session_arc(), answered);
+    t.app.set_player(Some(player));
+    let said = t.record();
+    assert_eq!(t.recorded(), [print], "{said}");
+}
+
 /// As the app is with `--no-audio`: nothing plays into the bus.
 #[test]
 fn a_bus_is_not_recorded_without_an_audio_output() {
