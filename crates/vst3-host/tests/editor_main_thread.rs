@@ -1,7 +1,10 @@
 //! VST3 editors on the process main thread (`harness = false`: the standard harness never runs
 //! tests there). Opening a real window would flash on screen, so this only checks what the
 //! main thread changes without one: the view probe and the parameter round trip through the
-//! controller. The window itself is exercised manually (see `installed_plugins_smoke`).
+//! controller. On macOS one real window opens briefly to check that a hidden editor (as AppKit
+//! hides it while the app is inactive) stays open and a closed one doesn't; set
+//! `SOUNDCRAFT_SKIP_GUI_TESTS=1` to skip that (it is skipped anyway without a screen). The window
+//! is otherwise exercised manually (see `installed_plugins_smoke`).
 
 mod common;
 
@@ -50,6 +53,8 @@ fn main() {
     assert!((editor_back - back).abs() < 1e-6, "{shown} -> {editor_back}");
     assert_eq!(ed.value_from_text("13", "bad"), None);
     assert!((ed.param("7").unwrap_or(-1.0) - 1.5).abs() < 1e-6);
+    #[cfg(target_os = "macos")]
+    hidden_is_not_closed(&mut *ed);
     drop(p);
     assert_eq!(ed.value_text("13", 0.375), None, "the plugin is gone");
     assert_eq!(ed.param("7"), None, "the plugin is gone");
@@ -84,4 +89,39 @@ fn choice_labels_off_the_main_thread_are_replaced(gain: &str) {
     assert_eq!(mode_labels(), ["A", "B", "C"], "the main thread reads the plugin's choice text");
     let again = std::thread::scope(|s| s.spawn(mode_labels).join().expect("off-main lookup"));
     assert_eq!(again, ["A", "B", "C"], "once read on the main thread, every thread gets the real labels");
+}
+
+/// Hiding the window (AppKit does when the app deactivates) keeps the editor; the user closing it
+/// frees it.
+#[cfg(target_os = "macos")]
+fn hidden_is_not_closed(ed: &mut dyn soundcraft_dsp::PluginEditor) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSScreen};
+    if std::env::var_os("SOUNDCRAFT_SKIP_GUI_TESTS").is_some_and(|v| !v.is_empty() && v != "0") {
+        return;
+    }
+    let mtm = MainThreadMarker::new().expect("main thread");
+    if NSScreen::mainScreen(mtm).is_none() {
+        println!("editor_main_thread: no screen; window checks skipped");
+        return;
+    }
+    objc2::rc::autoreleasepool(|_| {
+        // By title only: this process may never be the active app, and AppKit then keeps the window hidden.
+        let window = || NSApplication::sharedApplication(mtm).windows().iter().find(|w| w.title().to_string() == "Fixture Gain");
+        ed.open().expect("open");
+        let w = window().expect("the editor window");
+        w.orderOut(None);
+        let _ = ed.idle();
+        assert!(ed.is_open(), "a hidden editor stays open");
+        ed.open().expect("raise");
+        assert!(ed.is_open(), "raised");
+        w.performClose(None);
+        assert!(!ed.is_open(), "closed by the user");
+        let _ = ed.idle();
+        assert!(!w.isVisible());
+        ed.open().expect("reopen");
+        assert!(ed.is_open());
+        ed.close();
+        assert!(!ed.is_open());
+    });
 }
