@@ -544,8 +544,21 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         cb.give_effects(s, clips, &ids);
         pasted += ids.len();
         let placed: std::collections::HashSet<_> = ids.into_iter().collect();
-        // Outside Shuffle, the curve over the copied range when Cut or Copy took one; every other
-        // automation paste writes the copied breakpoints as before.
+        // Copied automation on its own is what the paste is for: it lands whether or not automation
+        // follows edits, and the curve around it plays as it did.
+        if cb.automation_only {
+            for l in cb.automation.get(i).into_iter().flatten().filter(|l| !l.points.is_empty()) {
+                let Some(tr) = s.track_mut(*t) else { continue };
+                if super::not_automatable(tr, &l.param).is_some() {
+                    skipped_lanes += 1;
+                    continue;
+                }
+                ops::write_curve(tr, &l.param, at, cb.length, &l.points);
+            }
+            continue;
+        }
+        // Outside Shuffle, the curve over the copied range when Cut or Copy took one; a paste in
+        // Shuffle writes the copied breakpoints.
         let curve = !sh && !cb.automation_curves.is_empty();
         let from = if curve { &cb.automation_curves } else { &cb.automation };
         if follow && let Some(lanes) = from.get(i) {

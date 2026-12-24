@@ -343,7 +343,17 @@ fn auto_copy(e: &mut Engine, p: &Value, which: Lanes, cut: bool, id: &str) -> Re
         for t in &tracks {
             if let Some(tr) = s.track_mut(*t) {
                 for l in tr.automation.iter_mut().filter(|l| which.hit(&l.param)) {
+                    // The curve outside the range plays as it did, so a paste back in place restores the whole curve.
+                    if !l.points.iter().any(|p| r.contains(p.at)) {
+                        continue;
+                    }
+                    let (_, _, def) = l.param.range();
+                    let (first, last) = (l.value_at(r.start, def), l.value_at(r.end, def));
                     l.clear_range(r.start, r.end);
+                    l.set_point(r.start, first);
+                    if l.points.binary_search_by(|p| p.at.cmp(&r.end)).is_err() {
+                        l.set_point(r.end, last);
+                    }
                 }
             }
         }
@@ -607,12 +617,13 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some(src) = lanes.iter().max_by_key(|l| l.points.len()).filter(|l| !l.points.is_empty()) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
         let dst = dst.clone();
-        let lane = tr.lane_mut(&dst);
-        lane.clear_range(at, at.saturating_add(cb.length));
-        for pt in &src.points {
-            lane.set_point(at.saturating_add(pt.at), map_value(pt.value, &src.param, &dst));
-            written += 1;
-        }
+        // A plain Copy keeps the curve over its range, edges included, beside the breakpoints.
+        let src =
+            cb.automation_curves.get(i % cb.automation_curves.len().max(1)).and_then(|c| c.iter().find(|l| l.param == src.param)).unwrap_or(src);
+        let points: Vec<_> =
+            src.points.iter().map(|pt| soundcraft_model::AutomationPoint { at: pt.at, value: map_value(pt.value, &src.param, &dst) }).collect();
+        ops::write_curve(tr, &dst, at, cb.length, &points);
+        written += points.len();
     }
     Ok(json!({"points": written}))
 }
@@ -1105,7 +1116,8 @@ mod tests {
         e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 150, "value": -6.0})).unwrap();
         e.execute("edit.cut_pan_automation", &json!({"start": 50, "end": 250})).unwrap();
         assert_eq!(e.clipboard.automation[0].len(), 1, "only the pan lane is cut");
-        assert!(e.session().track(t).unwrap().lane(&AutoParam::Pan(0)).unwrap().points.is_empty());
+        let pan = &e.session().track(t).unwrap().lane(&AutoParam::Pan(0)).unwrap().points;
+        assert!(pan.iter().all(|p| p.at != 100 && p.at != 200), "the cut points are gone: {pan:?}");
         assert_eq!(e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().points.len(), 1);
         // Paste pan into the volume lane, rescaled from -1..1 to -144..12.
         e.execute("track.view", &json!({"view": "volume"})).unwrap();
