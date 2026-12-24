@@ -175,13 +175,15 @@ impl Plugin for AuPlugin {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
         let (Some(pi), Some(&aid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
         let v = pi.clamp(value);
+        if !self.inst.set_param(aid, v) {
+            return false;
+        }
         if let Some(slot) = self.values.get_mut(i) {
             *slot = v;
         }
         if let Some(k) = self.known.get_mut(i) {
             *k = true;
         }
-        self.inst.set_param(aid, v);
         true
     }
 
@@ -391,6 +393,10 @@ impl PluginEditor for AuEditor {
         self.link.is_open()
     }
 
+    fn set_aside(&mut self, aside: bool) {
+        self.link.set_aside(aside);
+    }
+
     fn idle(&mut self) -> Vec<(String, f32)> {
         self.link.idle();
         let mut out = Vec::new();
@@ -477,7 +483,10 @@ mod tests {
         p.prepare(48_000.0, 512, 2);
         let sent = |p: &AuPlugin| p.known_values().map(|(id, _)| id).collect::<Vec<_>>();
         assert_eq!(sent(&p), [0], "only the parameter the unit reports");
-        assert!(p.set_param("4242", 700.0));
+        assert!(!p.set_param("4242", 700.0));
+        assert_eq!(sent(&p), [0], "a value the unit refused is not sent again");
+        // As after a value a unit took for a parameter it doesn't report.
+        p.known = vec![true, true];
         assert_eq!(sent(&p), [0, 4242], "a value the session set is sent again");
         let state = p.save_state().expect("the unit saves its state");
         assert!(p.load_state(&state));

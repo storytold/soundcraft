@@ -8,8 +8,10 @@ use soundcraft_engine::Engine;
 use soundcraft_model::{AutoParam, ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
 use soundcraft_time::Range;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
+
+#[path = "../../../clap-host/tests/common/install.rs"]
+mod install;
 
 fn install_fixture() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -22,16 +24,6 @@ fn install_fixture_now() {
     soundcraft_vst3_host::set_system_folders(false);
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clap-host/tests/fixture/Cargo.toml");
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clap-fixture-target");
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let st = Command::new(cargo)
-        .args(["build", "--quiet", "--manifest-path"])
-        .arg(&manifest)
-        .arg("--target-dir")
-        .arg(&target)
-        .env_remove("RUSTFLAGS")
-        .status()
-        .unwrap();
-    assert!(st.success());
     let lib = if cfg!(target_os = "macos") {
         "libclap_fixture.dylib"
     } else if cfg!(windows) {
@@ -42,7 +34,7 @@ fn install_fixture_now() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("engine-clap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(target.join("debug").join(lib), dir.join("Fixture.clap")).unwrap();
+    install::build_and_copy(&manifest, &target, lib, &dir.join("Fixture.clap"));
     assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 8);
 }
 

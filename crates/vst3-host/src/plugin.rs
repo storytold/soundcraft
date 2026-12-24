@@ -2,7 +2,7 @@
 
 use crate::Vst3Error;
 use crate::ffi::{AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput};
-use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport, Unit};
+use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -41,6 +41,18 @@ impl EditorEdits {
     fn take(&self, i: usize) -> Option<f32> {
         let bits = self.values.get(i)?.swap(NO_EDIT, Ordering::Relaxed);
         (bits != NO_EDIT).then(|| f32::from_bits(bits))
+    }
+
+    fn get(&self, i: usize) -> Option<f32> {
+        let bits = self.values.get(i)?.load(Ordering::Relaxed);
+        (bits != NO_EDIT).then(|| f32::from_bits(bits))
+    }
+
+    /// Forgets the edit `value`, but not a newer one that came in since it was read.
+    fn done(&self, i: usize, value: f32) {
+        if let Some(e) = self.values.get(i) {
+            let _ = e.compare_exchange(value.to_bits(), NO_EDIT, Ordering::Relaxed, Ordering::Relaxed);
+        }
     }
 
     fn clear(&self) {
@@ -287,41 +299,43 @@ impl Vst3Plugin {
         }
     }
 
-    /// Sets the `i`th parameter from the next block on. False when there is none.
-    fn set_value(&mut self, i: usize, value: f32) -> bool {
-        let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
+    /// Sets the `i`th parameter from the next block on, when the queue has room for it.
+    fn set_value(&mut self, i: usize, value: f32) -> ParamAdmission {
+        let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return ParamAdmission::Rejected };
         let v = pi.clamp(value);
-        if let Some(slot) = self.values.get_mut(i) {
-            *slot = v;
+        let normalized = self.normalized_from_plain(i, v);
+        let order = self.calls.wrapping_add(1);
+        let admission = queue_param(&mut self.pending, vid, normalized, order);
+        if admission == ParamAdmission::Accepted {
+            self.calls = order;
+            if let Some(w) = self.written.get_mut(i) {
+                *w = order;
+            }
+            if let Some(slot) = self.values.get_mut(i) {
+                *slot = v;
+            }
+            if let Some(k) = self.known.get_mut(i) {
+                *k = true;
+            }
+            if let (Some(u), Some(n)) = (self.unsynced.get(i), normalized) {
+                u.store(n.to_bits(), Ordering::Relaxed);
+            }
         }
-        if let Some(k) = self.known.get_mut(i) {
-            *k = true;
-        }
-        let Some(n) = self.normalized_from_plain(i, v) else { return true };
-        if let Some(u) = self.unsynced.get(i) {
-            u.store(n.to_bits(), Ordering::Relaxed);
-        }
-        let order = self.next_call();
-        if let Some(w) = self.written.get_mut(i) {
-            *w = order;
-        }
-        if let Some(e) = self.pending.iter_mut().find(|(pid, ..)| *pid == vid) {
-            (e.1, e.2) = (n, order);
-        } else if self.pending.len() < self.pending.capacity() {
-            self.pending.push((vid, n, order));
-        }
-        true
+        admission
     }
 
     /// Sends the processor what was changed in the plugin's own window since the last block. The
     /// session may store the same edit and send it once more, or not store it at all (an
-    /// instrument's parameter it doesn't hold).
+    /// instrument's parameter it doesn't hold). What the queue has no room for waits a block.
     fn apply_edits(&mut self) {
         if self.edits.any.swap(false, Ordering::Acquire) {
             for i in 0..self.ids.len() {
-                if let Some(v) = self.edits.take(i) {
-                    self.set_value(i, v);
+                let Some(v) = self.edits.get(i) else { continue };
+                if self.set_value(i, v) == ParamAdmission::Retry {
+                    self.edits.any.store(true, Ordering::Release);
+                    break;
                 }
+                self.edits.done(i, v);
             }
         }
     }
@@ -443,6 +457,19 @@ fn read_output(outputs: &BusBuffers, port: usize, io: &mut [Vec<f32>], ch: usize
     }
 }
 
+/// The process callback drains this queue. A bad mapping is not backpressure.
+fn queue_param(pending: &mut Vec<(u32, f64, u64)>, id: u32, normalized: Option<f64>, order: u64) -> ParamAdmission {
+    let Some(n) = normalized.filter(|v| v.is_finite()) else { return ParamAdmission::Rejected };
+    if let Some((_, queued, written)) = pending.iter_mut().find(|(pid, ..)| *pid == id) {
+        (*queued, *written) = (n, order);
+    } else if pending.len() < pending.capacity() {
+        pending.push((id, n, order));
+    } else {
+        return ParamAdmission::Retry;
+    }
+    ParamAdmission::Accepted
+}
+
 impl Plugin for Vst3Plugin {
     fn info(&self) -> &'static PluginInfo {
         self.info
@@ -492,10 +519,17 @@ impl Plugin for Vst3Plugin {
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
-        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
-        // An edit from the plugin's window that no block took yet is older than this value.
-        self.edits.take(i);
-        self.set_value(i, value)
+        self.admit_param(id, value) == ParamAdmission::Accepted
+    }
+
+    fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return ParamAdmission::Rejected };
+        let admission = self.set_value(i, value);
+        if admission == ParamAdmission::Accepted {
+            // An edit from the plugin's window that no block took yet is older than this value.
+            self.edits.take(i);
+        }
+        admission
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -773,6 +807,10 @@ impl PluginEditor for Vst3Editor {
         self.link.is_open()
     }
 
+    fn set_aside(&mut self, aside: bool) {
+        self.link.set_aside(aside);
+    }
+
     fn idle(&mut self) -> Vec<(String, f32)> {
         self.link.idle();
         let mut out = Vec::new();
@@ -837,6 +875,39 @@ impl PluginEditor for Vst3Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_targets_distinguish_an_invalid_mapping_from_a_full_queue() {
+        let mut queue = Vec::with_capacity(PARAM_QUEUE_CAP);
+        for id in 0..queue.capacity() as u32 {
+            assert_eq!(queue_param(&mut queue, id, Some(0.25), 1), ParamAdmission::Accepted);
+        }
+        let next = queue.capacity() as u32;
+        assert_eq!(queue_param(&mut queue, next, None, 2), ParamAdmission::Rejected);
+        assert_eq!(queue_param(&mut queue, 0, Some(f64::NAN), 3), ParamAdmission::Rejected);
+        assert!(queue.contains(&(0, 0.25, 1)), "a malformed target must not overwrite valid queued data");
+        assert_eq!(queue_param(&mut queue, next, Some(0.5), 4), ParamAdmission::Retry);
+        assert_eq!(queue_param(&mut queue, 0, Some(0.75), 5), ParamAdmission::Accepted);
+        assert!(queue.contains(&(0, 0.75, 5)), "same-ID targets coalesce at capacity");
+        assert_eq!(queue.len(), queue.capacity());
+
+        queue.clear();
+        assert_eq!(queue_param(&mut queue, next, Some(0.5), 4), ParamAdmission::Accepted);
+        assert_eq!(queue, [(next, 0.5, 4)]);
+    }
+
+    /// An edit from the plugin's window stays until a block took it, and a newer one stays after that.
+    #[test]
+    fn a_window_edit_waits_until_it_is_taken_and_a_newer_one_is_kept() {
+        let edits = EditorEdits::new(1);
+        edits.put(0, 0.25);
+        assert_eq!((edits.get(0), edits.get(0)), (Some(0.25), Some(0.25)), "reading it does not take it");
+        edits.put(0, 0.5);
+        edits.done(0, 0.25);
+        assert_eq!(edits.get(0), Some(0.5), "the newer edit came in while the older was sent");
+        edits.done(0, 0.5);
+        assert_eq!(edits.get(0), None);
+    }
 
     /// A queue full of releases still has room to release every held key after a reset.
     #[test]
