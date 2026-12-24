@@ -138,7 +138,9 @@ impl Plugin for TimeShift {
     }
 
     fn tail_samples(&self) -> usize {
-        self.wanted
+        // A crossfade under way still reads the delay it leaves and the one it moves to, and the
+        // delay that is set may be longer than either.
+        self.cur.max(self.target).max(self.wanted)
     }
 }
 

@@ -399,6 +399,18 @@ fn time_shift_delays() {
 }
 
 #[test]
+fn a_time_shift_tail_covers_a_delay_still_fading_in() {
+    let mut p = create("time_shift").unwrap();
+    p.prepare(SR, 64, 1);
+    p.set_param("delay_ms", 100.0);
+    let mut io = vec![vec![0.0f32; 64]];
+    p.process(&mut io, 64);
+    // The delay is back at zero before the crossfade to 100 ms has ended.
+    p.set_param("delay_ms", 0.0);
+    assert!(p.tail_samples() >= (100.0 * SR / 1000.0) as usize);
+}
+
+#[test]
 fn a_moving_time_shift_does_not_step() {
     let mut p = create("time_shift").unwrap();
     p.prepare(SR, 64, 1);
