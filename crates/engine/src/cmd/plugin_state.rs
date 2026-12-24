@@ -143,9 +143,6 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"bytes": n, "stored": false}));
     }
     let writes = param_writes(e, t, slot, p)?;
-    if echo.is_some() {
-        e.store_state_in_undone_steps(key, state.as_deref());
-    }
     // Plugins report changes that leave their state as it was: don't modify the session for those.
     // A held parameter that actually moved is part of the same edit, so it does not publish a
     // second revision on its own.
@@ -159,6 +156,9 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         let stored = stored_insert(e, t, slot).cloned();
         e.same_plugin_state(key, generation, stored.as_ref(), state.as_deref(), edited)
     }) && !(edited && params_changed);
+    if echo.is_some() {
+        e.store_state_in_undone_steps(key, state.as_deref(), same_sound);
+    }
     if unchanged {
         if echo.is_none() {
             e.replace_plugin_state(key.0, key.1);
