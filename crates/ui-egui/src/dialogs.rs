@@ -1687,6 +1687,11 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
         crate::import::start(app, params);
         return d.floats();
     }
+    if cmd == "file.import_video" {
+        // Read, and its soundtrack decoded, in the background too (#2252).
+        crate::import::start_video(app, params);
+        return d.floats();
+    }
     match run_then(app, cmd, params) {
         Ok(v) => report(app, cmd, &v),
         Err(e) => {
