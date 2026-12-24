@@ -17,6 +17,8 @@ type Heard = Vec<(i64, u8, bool)>;
 
 /// Stands for the modulation wheel where [`Heard`] has a pitch.
 const CTRL: u8 = 255;
+/// And for the pedal going down.
+const PEDAL: u8 = 254;
 
 /// An instrument that writes down the notes it gets, and the modulation wheel.
 struct Log {
@@ -57,6 +59,9 @@ impl Plugin for Log {
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         if msg[..2] == [0xB0, 1] {
             self.push(offset, CTRL, true);
+        }
+        if msg[..2] == [0xB0, 64] && msg[2] >= 64 {
+            self.push(offset, PEDAL, true);
         }
     }
 }
@@ -317,6 +322,23 @@ fn the_last_note_ends_where_playback_ends_it() {
 }
 
 #[test]
+fn a_ringing_note_ends_where_a_shorter_one_of_its_pitch_does() {
+    // The note that started first ends in its clip, while the second one rings on past its own. Instruments end
+    // notes by pitch, so that note-off ends both.
+    let clips: &[(i64, i64, &[(u8, i64, i64)])] = &[(0, 2 * Q, &[(60, 0, 1440)]), (0, Q, &[(60, 480, 9600)])];
+    let mut rig = Rig::new(clips);
+    let last = rig.play(0, 12 * Q).last().copied().unwrap();
+    assert_eq!(last, (Q + Q / 2, 60, false));
+    assert_eq!(soundcraft_mix::notes_end(&rig.s, rig.s.track(rig.t).unwrap(), 48_000 * 600), last.0);
+    assert_eq!(Rig::new(clips).play(3 * Q, 12 * Q), [], "nor does it sound when playback starts later");
+    // One that ended before it started leaves it alone.
+    let mut rig = Rig::new(&[(0, 2 * Q, &[(60, 0, 480)]), (0, Q, &[(60, 480, 9600)])]);
+    let last = rig.play(0, 12 * Q).last().unwrap().0;
+    assert!(last > 10 * Q);
+    assert_eq!(soundcraft_mix::notes_end(&rig.s, rig.s.track(rig.t).unwrap(), 48_000 * 600), last);
+}
+
+#[test]
 fn a_pedal_pressed_as_a_ringing_note_ends_does_not_catch_it() {
     let mut s = Session::default();
     let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
@@ -441,6 +463,40 @@ fn notes_end_before_the_controllers_of_a_crowded_sample() {
     let after: Heard = heard[ctrl + 1..].iter().filter(|h| h.0 == at).copied().collect();
     assert_eq!(after.iter().filter(|h| h.2).count(), 300);
     assert!(after.iter().all(|h| h.2), "only notes that start follow it");
+}
+
+#[test]
+fn a_pedal_waits_for_the_notes_that_end_on_its_crowded_sample() {
+    // At this tempo and sample rate two ticks fall on one sample. More long notes than are put in order at once start
+    // on the first, before a note that ends on the second, where the pedal goes down.
+    let start = 2 * BLOCK as i64;
+    let pedal = soundcraft_midi::CtrlEvent { channel: 0, tick: 2, kind: soundcraft_midi::CtrlKind::Cc(64), value: 127 };
+    let heard = |clips: &[(i64, i64, &[(u8, i64, i64)])]| {
+        let mut rig = Rig::new(clips);
+        rig.s.tempo = soundcraft_time::TempoMap::new(999.0, 4, 4).unwrap();
+        rig.s.sample_rate = soundcraft_time::SampleRate::new(8000).unwrap();
+        let base = rig.s.tempo.samples_to_ticks(start, rig.s.sample_rate);
+        let at = |tick| rig.s.tempo.tick_to_samples(base + tick, rig.s.sample_rate);
+        assert_eq!(at(1), at(2));
+        if let soundcraft_model::ClipContent::Midi { sequence } = &mut rig.clips()[0].content {
+            sequence.ctrls = vec![pedal];
+        }
+        rig.play(0, 4 * BLOCK as i64)
+    };
+    let index = |heard: &Heard, what: (u8, bool)| heard.iter().position(|h| (h.1, h.2) == what).unwrap();
+    let mut notes: Vec<_> = (0..1200).map(|i| (61 + (i % 60) as u8, 1, 4800)).collect();
+    let long = heard(&[(start, start + 500, &notes)]);
+    assert!(index(&long, (PEDAL, true)) < index(&long, (61, true)), "nothing ends there, so the pedal comes before the notes");
+    notes.push((60, 1, 1));
+    let own_end = heard(&[(start, start + 500, &notes)]);
+    assert!(index(&own_end, (60, false)) < index(&own_end, (PEDAL, true)), "its own end");
+    // It rings on past its clip, but a note of the other clip takes over from it.
+    *notes.last_mut().unwrap() = (60, 2, 4800);
+    let taken_over = heard(&[(start, start + 500, &notes), (start, start + 100, &[(60, 1, 4800)])]);
+    assert!(index(&taken_over, (60, false)) < index(&taken_over, (PEDAL, true)), "taken over");
+    for h in [&long, &own_end, &taken_over] {
+        assert_eq!(h.iter().filter(|h| h.1 == PEDAL).count(), 1);
+    }
 }
 
 #[test]
