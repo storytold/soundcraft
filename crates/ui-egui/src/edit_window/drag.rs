@@ -132,9 +132,9 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
-    if let Some(Gesture::Comp { track, playlist, name, .. }) = &app.gesture {
-        let take = s.track(*track).and_then(|t| t.playlists.get(*playlist));
-        if take.is_none_or(|p| p.name != *name) || crate::framework::take_escape(ctx) {
+    if let Some(Gesture::Comp { track, main, playlist, take, .. }) = &app.gesture {
+        let there = s.track(*track).filter(|t| t.active_playlist == *main).and_then(|t| t.playlists.get(*playlist));
+        if there != Some(take) || crate::framework::take_escape(ctx) {
             app.gesture = None;
             return;
         }
