@@ -309,9 +309,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         .hint_text(crate::localization::text("Search plugins and presets"))
         .desired_width(f32::INFINITY);
     let search = crate::widgets::named_text_field(ui.add(field), crate::localization::text("Search plugins and presets"));
-    if app.plugin_slot.focus_search.take(ui.ctx()) {
-        search.request_focus();
-    }
+    app.plugin_slot.focus_search.give(&search);
     let plugins = Arc::clone(&app.plugin_browser.plugins);
     let recent = Arc::clone(&app.plugin_browser.recent);
     let presets = Arc::clone(&app.plugin_browser.presets);

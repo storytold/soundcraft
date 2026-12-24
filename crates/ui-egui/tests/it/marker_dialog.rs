@@ -136,9 +136,14 @@ fn click(h: &mut Harness<'_, SoundApp>, role: Role, label: &str) {
 
 /// Gives the widget the keyboard focus, then presses Enter.
 fn enter_on(h: &mut Harness<'_, SoundApp>, role: Role, label: &str) {
+    key_on(h, role, label, Key::Enter);
+}
+
+/// Gives the widget the keyboard focus, then presses `key`.
+fn key_on(h: &mut Harness<'_, SoundApp>, role: Role, label: &str, key: Key) {
     h.get_by_role_and_label(role, label).focus();
     h.run_steps(2);
-    press(h, Key::Enter);
+    press(h, key);
 }
 
 /// Clicks an empty spot in the Edit window's timeline, which takes the keyboard focus there.
@@ -254,11 +259,11 @@ fn type_number(h: &mut Harness<'_, SoundApp>, n: u32) {
 }
 
 #[test]
-fn enter_on_a_focused_swatch_radio_or_cancel_acts_on_it_and_does_not_add() {
+fn space_on_a_focused_swatch_or_radio_and_enter_on_cancel_act_on_it_and_do_not_add() {
     let mut h = harness(SoundApp::new(engine(), None, Services::default()));
     add_marker_key(&mut h);
-    enter_on(&mut h, Role::RadioButton, "Red");
-    enter_on(&mut h, Role::RadioButton, "Selection");
+    key_on(&mut h, Role::RadioButton, "Red", Key::Space);
+    key_on(&mut h, Role::RadioButton, "Selection", Key::Space);
     let Some(soundcraft_ui_egui::dialogs::Dialog::MemoryLocation(d)) = &h.state().dialogs.open else { panic!("the dialog closed") };
     assert_eq!((d.color, d.kind), (Some(SWATCHES[0].1), MarkerKind::Selection));
     assert_eq!(markers(&h).len(), 1);

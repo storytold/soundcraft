@@ -49,11 +49,16 @@ fn enter_on(h: &mut Harness<'_, SoundApp>, button: &str) {
 
 /// Gives the widget the keyboard focus, then presses Enter.
 fn enter_on_widget(h: &mut Harness<'_, SoundApp>, role: Role, label: &str) {
+    key_on_widget(h, role, label, Key::Enter);
+}
+
+/// Gives the widget the keyboard focus, then presses `key`.
+fn key_on_widget(h: &mut Harness<'_, SoundApp>, role: Role, label: &str, key: Key) {
     h.get_by_role_and_label(role, label).focus();
     h.run_steps(2);
-    h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.event(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
     h.run_steps(1);
-    h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.event(Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
     h.run_steps(2);
 }
 
@@ -156,22 +161,35 @@ fn enter_on_a_focused_default_button_runs_its_action_once() {
 }
 
 #[test]
-fn enter_on_a_focused_checkbox_toggles_it_and_keeps_the_dialog_open() {
+fn space_on_a_focused_checkbox_toggles_it_and_keeps_the_dialog_open() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     menus::invoke_menu(&mut app, "file.score_setup", "File > Score Setup...");
     let mut h = harness(app);
     let Some(Dialog::ScoreSetup { show_track_names: before, .. }) = h.state().dialogs.open.clone() else { panic!("Score Setup did not open") };
-    enter_on_widget(&mut h, Role::CheckBox, "Show track names");
+    key_on_widget(&mut h, Role::CheckBox, "Show track names", Key::Space);
     assert!(matches!(&h.state().dialogs.open, Some(Dialog::ScoreSetup { show_track_names, .. }) if *show_track_names != before));
 }
 
+/// Enter on a check box of a shared form answers the form, as in a text field.
 #[test]
-fn enter_on_a_focused_radio_button_picks_it_and_keeps_the_dialog_open() {
+fn enter_on_a_focused_checkbox_presses_the_default_button_and_leaves_the_box() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let shows_names = |app: &SoundApp| soundcraft_engine::score::ScoreSetup::from_session(app.engine.session()).show_track_names;
+    let before = shows_names(&app);
+    menus::invoke_menu(&mut app, "file.score_setup", "File > Score Setup...");
+    let mut h = harness(app);
+    enter_on_widget(&mut h, Role::CheckBox, "Show track names");
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert_eq!(shows_names(h.state()), before);
+}
+
+#[test]
+fn space_on_a_focused_radio_button_picks_it_and_keeps_the_dialog_open() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     menus::invoke_menu(&mut app, "edit.fades_create", "Edit > Fades > Create...");
     let mut h = harness(app);
     assert_eq!(h.state().dialogs.open_name(), Some("fades"));
-    enter_on_widget(&mut h, Role::RadioButton, "Linear");
+    key_on_widget(&mut h, Role::RadioButton, "Linear", Key::Space);
     assert!(matches!(&h.state().dialogs.open, Some(Dialog::Fades { shape }) if shape == "linear"));
 }
 
@@ -449,11 +467,11 @@ fn file_new_lists_the_templates_folder_and_starts_from_the_one_picked_with_the_a
     menus::invoke_menu(&mut app, "session.new", "File > New...");
     let mut h = harness(app);
     until_templates_read(&mut h);
-    // Blank, Demo, then the folder's template: the arrows move two down from Blank, Enter picks.
+    // Blank, Demo, then the folder's template: the arrows move two down from Blank, Space picks.
     assert!(h.query_by_label_contains("150  Hard Techno").is_some(), "the template is listed, tempo first");
     h.get_by_role_and_label(Role::RadioButton, "Blank session").focus();
     h.run_steps(2);
-    for key in [Key::ArrowDown, Key::ArrowDown, Key::Enter] {
+    for key in [Key::ArrowDown, Key::ArrowDown, Key::Space] {
         h.event(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
         h.run_steps(1);
         h.event(Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
@@ -578,7 +596,7 @@ fn the_new_session_status_gives_the_demo_its_own_rate() {
         all.into_iter().find(|l| l.contains("template") || l.contains("demo")).unwrap_or_default()
     };
     let blank = status(&h);
-    enter_on_widget(&mut h, Role::CheckBox, "Start from the demo session");
+    key_on_widget(&mut h, Role::CheckBox, "Start from the demo session", Key::Space);
     let demo = status(&h);
     assert_ne!(demo, blank, "checking the demo changes what the status says");
     let rate = soundcraft_engine::demo::SAMPLE_RATE.hz().to_string();

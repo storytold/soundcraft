@@ -244,6 +244,14 @@ mod tests {
         let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
     }
 
+    /// Runs `step` until it says so: the link starts its server off the UI thread.
+    fn until(mut step: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !step() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn the_window_serves_agents_only_while_the_launcher_switch_names_it() {
         let ctx = context();
@@ -254,7 +262,10 @@ mod tests {
         assert!(off.status().port.is_none() && !dir.join(CONNECTION_FILE).exists(), "listening with the switch off");
         assert!(off.next_request().is_none());
         let mut on = agents(&dir, AgentSwitch::fixed(true, true), Box::new(no_folders));
-        on.sync(&host);
+        until(|| {
+            on.sync(&host);
+            !on.status().starting
+        });
         assert!(on.status().port.is_some(), "{:?}", on.status());
         assert!(dir.join(CONNECTION_FILE).exists(), "the CLI finds the window through the connection file");
         drop(on);
@@ -305,7 +316,10 @@ mod tests {
             Ok(AgentScope { roots, folders: json!({"write_folder": folders.write}) })
         });
         let mut app = app().with_agents(agents(&dir, AgentSwitch::fixed(true, true), scope_for));
-        tick(&mut app, &ctx);
+        until(|| {
+            tick(&mut app, &ctx);
+            app.agents().is_some_and(|a| a.status().port.is_some())
+        });
         let connection = craft_control::agents::read_connection(&dir).unwrap().expect("the window publishes where agents connect");
         let token = std::fs::read_to_string(dir.join(craft_control::agents::TOKEN_FILE)).unwrap().trim().to_string();
 
