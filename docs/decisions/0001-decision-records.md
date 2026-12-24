@@ -104,7 +104,7 @@ later, that is a separate craft-contrib RFC, with SoundCraft as the pilot.
   - **0003. Alpha gate: session interchange.** Whether and how the alpha gate in
     `docs/roadmap.md` and the G-03 blocker in `docs/gaps.md` should change.
   - **0004. Order of foundations.** Realtime execution contracts and their verification first
-    (cross-platform CI still waits on #1664 and #2382), then the clock architecture,
+    (cross-platform CI still waits on #1664), then the clock architecture,
     before the timing PRs #1736 and #1776 land (#1735 already has).
   - **0005. Plugin isolation and deadlines.** Which plugins run in another process and when
     (scan, parameter discovery, playback), and what the renderer does when a plugin misses its
