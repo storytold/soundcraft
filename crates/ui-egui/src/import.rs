@@ -1038,6 +1038,18 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_is_heard_together_with_an_earlier_warning() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.imports.warnings.push((app.engine.session_serial(), "first.wav couldn't be copied.".into()));
+        let path = tone_wav("not-audio.wav");
+        std::fs::write(&path, b"no audio here").unwrap();
+        start(&mut app, json!({"path": path}));
+        settle(&mut app, &egui::Context::default());
+        assert!(app.ui.status.contains("not-audio.wav") && app.ui.status.contains("first.wav"), "{}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status);
+    }
+
+    #[test]
     fn a_file_without_audio_is_reported_in_the_language_of_the_window() {
         let _language = crate::localization::enter(crate::localization::Language::Spanish);
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
