@@ -9,7 +9,7 @@
 //! SoundCraft's shortcuts, and Tab while the focused view has work for it. A focused view leaves the keyboard to the
 //! shortcuts ([`widget_has_keyboard`]).
 
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use craft_behavior::Monitor;
 use craft_host::target::ShellInfo;
