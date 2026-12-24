@@ -664,8 +664,8 @@ fn undo_and_redo_leave_the_options_settings_alone() {
             let p = match (spec.id, round) {
                 ("options.scrolling", 0) => json!({"mode": "center"}),
                 ("options.scrolling", _) => json!({"mode": "page"}),
-                ("options.solo_mode", 0) => json!({"mode": "afl"}),
-                ("options.solo_mode", _) => json!({"mode": "pfl"}),
+                ("options.solo_mode", 0) => json!({"xor": true}),
+                ("options.solo_mode", _) => json!({"xor": false}),
                 ("options.keyboard_focus", 0) => json!({"focus": "clips"}),
                 ("options.keyboard_focus", _) => json!({"focus": "groups"}),
                 ("options.pre_roll" | "options.post_roll", r) => json!({"length": 4800 * (r + 1)}),
@@ -822,6 +822,109 @@ fn undo_into_a_cancelled_zoom_toggle_round_keeps_the_round_that_is_on() {
     assert_eq!((shown(&e, t), &e.session().edit.zoom_toggle), (second, &toggle), "undo kept the second round as it is");
     run(&mut e, "view.zoom_toggle", json!({}));
     assert_eq!(shown(&e, t), first, "turning it off goes back to the height the cancelled round left");
+}
+
+#[test]
+fn cancelled_zoom_toggle_height_survives_undo_of_an_earlier_edit_and_save() {
+    let (mut e, t, _) = engine("slip");
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({"height_px": 400.0}));
+    let fitted = shown(&e, t).unwrap();
+    let original_name = e.session().track(t).unwrap().name.clone();
+    run(&mut e, "track.rename", json!({"track": t.0, "name": "Renamed"}));
+    run(&mut e, "view.zoom_toggle_cancel", json!({}));
+
+    assert!(e.undo());
+    assert_eq!(e.session().track(t).unwrap().name, original_name);
+    assert_eq!(e.session().track(t).unwrap().height, fitted);
+    assert_eq!(shown(&e, t), Some(fitted));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cancelled-after-undo.scraft");
+    soundcraft_engine::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
+    let mut reopened = Engine::default();
+    soundcraft_engine::io::open_session(&mut reopened, &path).unwrap();
+    assert_eq!(reopened.session().track(t).unwrap().height, fitted);
+    assert_eq!(shown(&reopened, t), Some(fitted));
+}
+
+#[test]
+fn undo_after_cancel_still_restores_a_manual_height_change() {
+    let (mut e, t, _) = engine("slip");
+    let original = e.session().track(t).unwrap().height;
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({"height_px": 400.0}));
+    let fitted = shown(&e, t).unwrap();
+    run(&mut e, "view.zoom_toggle_cancel", json!({}));
+
+    assert!(e.undo());
+    assert_eq!(e.session().track(t).unwrap().height, original);
+    assert_eq!(shown(&e, t), Some(fitted), "Undo changes document height but keeps the current view");
+}
+
+#[test]
+fn repeated_zoom_cancels_preserve_manual_height_boundaries_through_undo_and_redo() {
+    let (mut e, track, _) = engine("slip");
+    run(&mut e, "edit.select", json!({"tracks": [track.0], "start": 0, "end": 4000}));
+    let document_height = |e: &Engine| e.session().track(track).unwrap().height;
+    let keep_fit = |e: &mut Engine, height_px| {
+        run(e, "view.zoom_toggle", json!({"height_px": height_px}));
+        let fitted = shown(e, track).unwrap();
+        run(e, "view.zoom_toggle_cancel", json!({}));
+        assert_eq!(document_height(e), fitted);
+        fitted
+    };
+
+    let original_fit = keep_fit(&mut e, 400.0);
+    run(&mut e, "track.height", json!({"tracks": [track.0], "height": "large"}));
+    assert_ne!(document_height(&e), original_fit);
+    assert_eq!(keep_fit(&mut e, 400.0), original_fit, "the two sides of the edit now have the same height");
+
+    assert!(e.undo());
+    assert_eq!(document_height(&e), original_fit);
+    let before_edit = keep_fit(&mut e, 200.0);
+
+    assert!(e.redo());
+    assert_eq!(document_height(&e), original_fit, "Cancel on the older side cannot rewrite Redo");
+    assert_eq!(keep_fit(&mut e, 200.0), before_edit);
+    let after_edit = keep_fit(&mut e, 300.0);
+
+    assert!(e.undo());
+    assert_eq!(document_height(&e), before_edit, "Cancel on the newer side cannot rewrite Undo");
+    assert!(e.redo());
+    assert_eq!(document_height(&e), after_edit);
+}
+
+#[test]
+fn undoing_a_merged_zoom_cancel_restores_document_heights_and_keeps_the_view() {
+    let (mut e, track, _) = engine("slip");
+    let state = |e: &Engine| {
+        let track = e.session().track(track).unwrap();
+        (track.height, track.mixer.volume_db)
+    };
+    let original = state(&e);
+    run(&mut e, "mix.volume", json!({"track": track.0, "db": -5.0}));
+    assert!(e.undo());
+    assert!(e.redo_label().is_some());
+
+    run(&mut e, "edit.select", json!({"tracks": [track.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({"height_px": 400.0}));
+    let fitted = shown(&e, track).unwrap();
+    assert_ne!(fitted, original.0);
+    let before_gesture = e.journal.clone();
+    e.execute_merged("mix.volume", &json!({"track": track.0, "db": -2.0}), "fader").unwrap();
+    assert!(e.redo_label().is_none());
+    e.execute_merged("view.zoom_toggle_cancel", &json!({}), "fader").unwrap();
+    assert_eq!(state(&e), (fitted, -2.0));
+
+    assert!(e.cancel_merge("fader"));
+    assert_eq!(state(&e), original);
+    assert_eq!(shown(&e, track), Some(fitted));
+    assert_eq!(e.journal, before_gesture);
+    assert!(e.redo());
+    assert_eq!(state(&e), (original.0, -5.0));
+    assert_eq!(shown(&e, track), Some(fitted));
 }
 
 #[test]
@@ -1618,4 +1721,184 @@ fn individual_clip_mute_inversion_restores_mixed_states_and_undoes_once() {
     assert_eq!(muted(&e), [true, false, true]);
     run(&mut e, "edit.mute_clips", json!({"clips": [a.0, b.0]}));
     assert_eq!(muted(&e), [true, true, true]); // Uniform menu action remains available.
+}
+
+/// #1623: the clips go one track down and back up without a change in time, in every Edit mode.
+#[test]
+fn moving_to_the_next_track_keeps_the_time_in_every_mode() {
+    for mode in ["shuffle", "slip", "grid", "grid_relative", "spot"] {
+        let (mut e, first, [a, b]) = engine(mode);
+        let second = new_track(&mut e);
+        run(&mut e, "edit.select", json!({"clips": [a.0, b.0]}));
+        let before = e.session().clone();
+        let undo_len = e.undo_history().len();
+        run(&mut e, "edit.move_clips_down", json!({}));
+        for id in [a, b] {
+            let (track, clip) = e.session().find_clip(id).unwrap();
+            assert_eq!((track, clip.start), (second, before.find_clip(id).unwrap().1.start), "{mode}");
+        }
+        assert_eq!(e.session().edit.selected_tracks, [second], "{mode}: the selection follows, so the command repeats");
+        assert_eq!(e.undo_history().len(), undo_len + 1, "{mode}");
+        assert!(e.execute("edit.move_clips_down", &json!({})).is_err(), "{mode}: nothing below the last track");
+        run(&mut e, "edit.move_clips_up", json!({}));
+        assert_eq!(e.session().track(first).unwrap().clips(), before.track(first).unwrap().clips(), "{mode}");
+        assert!(e.undo() && e.undo());
+        assert_eq!(e.session().track(first).unwrap().clips(), before.track(first).unwrap().clips(), "{mode}");
+    }
+}
+
+/// #1623: a range inside a clip takes only that part; the rest stays, and one undo joins it again.
+#[test]
+fn moving_a_range_to_the_next_track_takes_only_the_range() {
+    let (mut e, first, _) = engine("slip");
+    let second = new_track(&mut e);
+    run(&mut e, "edit.select", json!({"tracks": [first.0], "start": 200, "end": 700}));
+    e.session_mut().edit.selected_clips.clear();
+    let before = e.session().track(first).unwrap().clips().to_vec();
+    let undo_len = e.undo_history().len();
+    run(&mut e, "edit.move_clips_down", json!({}));
+    let spans = |e: &Engine, t| e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>();
+    assert_eq!(spans(&e, second), [(200, 700)]);
+    assert_eq!(spans(&e, first), [(0, 200), (700, 1000), (2000, 3000)]);
+    assert_eq!((e.session().edit.selection.start, e.session().edit.selection.end), (200, 700));
+    assert_eq!(e.undo_history().len(), undo_len + 1);
+    assert!(e.undo());
+    assert_eq!(e.session().track(first).unwrap().clips(), before);
+}
+
+/// #1623: hidden tracks and tracks that can't hold the clips are passed over; locked clips stay.
+#[test]
+fn moving_to_the_next_track_skips_what_cannot_take_the_clips() {
+    let (mut e, _, [a, b]) = engine("slip");
+    let hidden = new_track(&mut e);
+    run(&mut e, "track.new", json!({"count": 1, "kind": "aux"}));
+    let last = new_track(&mut e);
+    run(&mut e, "track.hide", json!({"tracks": [hidden.0], "hidden": true}));
+    e.session_mut().find_clip_mut(b).unwrap().edit_locked = true;
+    run(&mut e, "edit.move_clips_down", json!({"clips": [a.0, b.0]}));
+    assert_eq!(e.session().find_clip(a).unwrap().0, last);
+    assert_ne!(e.session().find_clip(b).unwrap().0, last, "a locked clip stays");
+    let undo_len = e.undo_history().len();
+    assert!(e.execute("edit.move_clips_down", &json!({"clips": [b.0]})).is_err());
+    assert_eq!(e.undo_history().len(), undo_len, "a refusal is no edit");
+}
+
+/// #1623: a range over a locked clip leaves that clip whole, and the track selection names each track once.
+#[test]
+fn moving_a_range_leaves_locked_clips_whole() {
+    let (mut e, first, [a, b]) = engine("slip");
+    let second = new_track(&mut e);
+    e.session_mut().find_clip_mut(b).unwrap().edit_locked = true;
+    let locked = e.session().find_clip(b).unwrap().1.clone();
+    run(&mut e, "edit.select", json!({"tracks": [first.0, second.0], "start": 200, "end": 2500}));
+    e.session_mut().edit.selected_clips.clear();
+    run(&mut e, "edit.move_clips_down", json!({}));
+    assert_eq!(e.session().find_clip(b), Some((first, &locked)), "the locked clip is not cut");
+    assert_eq!(e.session().find_clip(a).unwrap().0, first, "the part before the range stays");
+    assert_eq!(e.session().track(second).unwrap().clips().len(), 1);
+    assert_eq!(e.session().edit.selected_tracks, [second]);
+}
+
+/// #1623: a hidden track among the moved clips' tracks does not let another clip land on a hidden track.
+#[test]
+fn moving_to_the_next_track_never_lands_on_a_hidden_one() {
+    let (mut e, first, [a, _]) = engine("slip");
+    let second = new_track(&mut e);
+    let hidden = new_track(&mut e);
+    new_track(&mut e);
+    let s = e.session_mut();
+    let c = s.new_clip_id();
+    s.track_mut(second).and_then(|t| t.playlist_mut()).unwrap().clips = vec![Clip::audio(c, "c", SourceId(7), 0, 0, 500)];
+    run(&mut e, "track.hide", json!({"tracks": [first.0, hidden.0], "hidden": true}));
+    let _ = e.execute("edit.move_clips_down", &json!({"clips": [a.0, c.0]}));
+    assert_ne!(e.session().find_clip(c).unwrap().0, hidden);
+    assert_ne!(e.session().find_clip(a).unwrap().0, hidden);
+}
+
+#[test]
+fn moving_to_the_next_track_takes_the_automation_only_with_automation_follows_edit() {
+    for follow in [false, true] {
+        let (mut e, first, ids) = long("slip", &[(0, 1000, 0), (1000, 1000, 0)]);
+        let second = new_track(&mut e);
+        e.session_mut().edit.automation_follows_edit = follow;
+        set_points(&mut e, first, &[300, 1500]);
+        set_points(&mut e, second, &[600, 1700]);
+        run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0]}));
+        let expected = if follow { (vec![1500], vec![300, 1700]) } else { (vec![300, 1500], vec![600, 1700]) };
+        assert_eq!((points(&e, first), points(&e, second)), expected, "follow: {follow}");
+    }
+}
+
+/// #1623: a locked clip on the destination stays there, and so does its automation.
+#[test]
+fn moving_to_the_next_track_keeps_the_automation_under_a_locked_clip() {
+    let (mut e, first, ids) = long("slip", &[(0, 1000, 0)]);
+    let second = new_track(&mut e);
+    let s = e.session_mut();
+    let lock = s.new_clip_id();
+    let mut clip = Clip::audio(lock, "locked", SourceId(7), 0, 500, 1000);
+    clip.edit_locked = true;
+    s.track_mut(second).and_then(|t| t.playlist_mut()).unwrap().clips = vec![clip];
+    s.edit.automation_follows_edit = true;
+    set_points(&mut e, first, &[300, 700]);
+    set_points(&mut e, second, &[200, 600, 1200]);
+    run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0]}));
+    assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
+    assert_eq!(points(&e, second), [300, 600, 1200]);
+}
+
+/// #1623: only the track changes, also for a clip a paste put partly before the session's start.
+#[test]
+fn moving_to_the_next_track_keeps_a_start_before_zero() {
+    let (mut e, _, ids) = long("slip", &[(-100, 1000, 100), (2000, 1000, 0)]);
+    let second = new_track(&mut e);
+    run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0, ids[1].0]}));
+    let at: Vec<_> = ids.iter().map(|id| e.session().find_clip(*id).map(|(t, c)| (t, c.start)).unwrap()).collect();
+    assert_eq!(at, [(second, -100), (second, 2000)]);
+}
+
+/// A drag straight down, or a copy made by one, keeps the time of a clip that starts before 0 as well.
+#[test]
+fn dragging_straight_to_another_track_keeps_a_start_before_zero() {
+    for copy in [false, true] {
+        let (mut e, _, ids) = long("slip", &[(-100, 1000, 100), (2000, 1000, 0)]);
+        let second = new_track(&mut e);
+        run(&mut e, "edit.move_clips", json!({"clips": [ids[0].0, ids[1].0], "by": 0, "track": second.0, "copy": copy}));
+        let starts: Vec<_> = e.session().track(second).unwrap().clips().iter().map(|c| c.start).collect();
+        assert_eq!(starts, [-100, 2000], "copy: {copy}");
+    }
+}
+
+/// #1623: a locked clip on the track the clips leave keeps its automation too.
+#[test]
+fn moving_to_the_next_track_leaves_the_automation_under_a_locked_clip_on_the_source() {
+    let (mut e, first, ids) = long("slip", &[(0, 1000, 0)]);
+    let second = new_track(&mut e);
+    let s = e.session_mut();
+    let lock = s.new_clip_id();
+    let mut clip = Clip::audio(lock, "locked", SourceId(7), 0, 500, 1000);
+    clip.edit_locked = true;
+    s.track_mut(first).and_then(|t| t.playlist_mut()).unwrap().clips.push(clip);
+    s.edit.automation_follows_edit = true;
+    set_points(&mut e, first, &[300, 700]);
+    run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0]}));
+    assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
+    assert_eq!((points(&e, first), points(&e, second)), (vec![700], vec![300]));
+}
+
+/// #1623: with a locked clip left behind, a linked timeline selection follows the edit selection; a separate one stays.
+#[test]
+fn moving_to_the_next_track_keeps_a_linked_timeline_selection_in_step() {
+    for linked in [true, false] {
+        let (mut e, _, [a, b]) = engine("slip");
+        new_track(&mut e);
+        e.session_mut().edit.link_timeline_edit = linked;
+        e.session_mut().find_clip_mut(a).unwrap().edit_locked = true;
+        run(&mut e, "edit.select", json!({"clips": [a.0, b.0]}));
+        let before = e.session().edit.timeline_selection;
+        run(&mut e, "edit.move_clips_down", json!({}));
+        let edit = &e.session().edit;
+        assert_eq!(edit.selection, e.session().find_clip(b).unwrap().1.range());
+        assert_eq!(edit.timeline_selection, if linked { edit.selection } else { before }, "linked: {linked}");
+    }
 }

@@ -142,6 +142,29 @@ fn the_session_cannot_be_replaced_while_it_bounces() {
 }
 
 #[test]
+fn an_existing_mix_is_only_replaced_after_confirmation() {
+    let dir = scratch("bounce-confirm-overwrite");
+    let file = dir.join("Mix.wav");
+    std::fs::write(&file, b"old mix").unwrap();
+    let mut h = harness();
+    let app = h.state_mut();
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    if let Some(Dialog::Bounce { path, .. }) = &mut app.dialogs.open {
+        *path = file.to_string_lossy().into_owned();
+    }
+    h.run_steps(2);
+    assert!(h.query_by_label("Bounce").is_none());
+    assert_eq!(std::fs::read(&file).unwrap(), b"old mix");
+    h.get_by_label("Replace").click();
+    h.run_steps(3);
+    finish_bounce(&mut h);
+    let data = std::fs::read(&file).unwrap();
+    assert!(craft_audio::decode(&data, Some("wav")).is_ok());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cancel_or_escape_stops_a_bounce_and_leaves_no_file() {
     let dir = scratch("bounce-cancel");
     let mut h = harness();

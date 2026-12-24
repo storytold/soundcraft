@@ -7,6 +7,8 @@ mod bus_aux_interval;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod clip_effects_start;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod fidelity;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod hosted_plugin_automation;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod master_insert_latency;
@@ -14,5 +16,7 @@ mod master_insert_latency;
 mod plugin_start;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod prefader_sends;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod send_level_automation;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod strip_mute_automation;

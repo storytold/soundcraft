@@ -159,9 +159,7 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
         };
-        if let Some(retained) = e.merge_snapshot_mut() {
-            apply_state(retained);
-        } else {
+        if !e.update_merge_snapshot(apply_state) {
             apply_state(std::sync::Arc::make_mut(&mut before));
             e.push_undo("Set Plugin Parameters", before);
         }
@@ -204,6 +202,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         e.execute("mix.insert_state", &json!({"track": t, "slot": 2, "state": null})).unwrap();
         assert_eq!(e.session().tracks[0].mixer.inserts[2].as_ref().unwrap().state, None);
+    }
+
+    /// The session open before can have had the same plugin in the same slot of the same track, with other settings.
+    #[test]
+    fn a_session_opened_gives_each_of_its_plugin_slots_a_generation_not_seen_before() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        e.execute("mix.instrument", &json!({"track": "Keys", "plugin": "sampler"})).unwrap();
+        e.execute("mix.insert", &json!({"track": "Keys", "plugin": "gain", "slot": 2})).unwrap();
+        let (saved, track) = (e.session().clone(), e.session().tracks[0].id);
+        let slots = [2, soundcraft_mix::INSTRUMENT_SLOT];
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..3 {
+            for slot in slots {
+                assert!(seen.insert((slot, e.state_generation(track, slot))), "slot {slot} goes on with the last session's instance");
+            }
+            e.replace_session(saved.clone());
+        }
     }
 
     #[test]
@@ -302,6 +318,32 @@ mod tests {
         assert_eq!(ins.params.get("cutoff").copied(), Some(1000.0), "undo restores the pre-gesture parameter");
         assert_eq!(ins.state_bytes().as_deref(), Some(&b"new-state"[..]), "undo keeps the captured state");
         assert_eq!(e.session().track(audio).unwrap().mixer.inserts[0].as_ref().unwrap().params.get("gain").copied(), gain_before);
+    }
+
+    #[test]
+    fn rolling_back_a_gesture_with_a_zoom_cancel_keeps_state_captured_after_it() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+        let inst = e.session().tracks[0].id;
+        e.execute("mix.instrument_param", &json!({"track": inst.0, "param": "cutoff", "value": 1000.0})).unwrap();
+        e.execute("mix.insert_state", &json!({"track": inst.0, "slot": "instrument", "state": b64::encode(b"old-state")})).unwrap();
+        e.execute("track.new", &json!({})).unwrap();
+        let audio = e.session().tracks.last().unwrap().id;
+        e.execute("mix.insert", &json!({"track": audio.0, "plugin": "gain", "slot": 0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [audio.0], "start": 0, "end": 4000})).unwrap();
+        e.execute("view.zoom_toggle", &json!({})).unwrap();
+        let undo = e.undo_history();
+
+        e.execute_merged("mix.insert_param", &json!({"track": audio.0, "slot": 0, "param": "gain", "value": -6.0}), "param").unwrap();
+        e.execute_merged("view.zoom_toggle_cancel", &json!({}), "param").unwrap();
+        let p = json!({"track": inst.0, "slot": "instrument", "state": b64::encode(b"new-state"), "params": {"cutoff": 44.0}});
+        e.execute_merged("mix.insert_state", &p, "param").unwrap();
+
+        assert!(e.cancel_merge("param"));
+        assert_eq!(e.undo_history(), undo);
+        let ins = e.session().track(inst).unwrap().instrument.clone().unwrap();
+        assert_eq!(ins.params.get("cutoff").copied(), Some(1000.0), "the rollback restores the pre-gesture parameter");
+        assert_eq!(ins.state_bytes().as_deref(), Some(&b"new-state"[..]), "the rollback keeps the captured state");
     }
 
     #[test]
