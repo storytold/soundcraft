@@ -439,6 +439,44 @@ fn the_output_search_finds_a_track_to_route_into() {
     assert_eq!(s.track_by_name("Vox").unwrap().mixer.output, Route::Bus(bus));
 }
 
+/// A bus may be named like a numbered input. The hardware row and the bus row of the Input menu each pick their own path,
+/// by click and from the search field.
+#[test]
+fn a_hardware_input_row_is_not_taken_by_a_bus_of_the_same_name() {
+    let mut engine = vox();
+    engine.execute("setup.io", &json!({"action": "create_bus", "name": "In 4"})).unwrap();
+    let bus = Route::Bus(engine.session().bus_by_name("In 4").unwrap().id);
+    let hardware = Route::Hardware("In 4".into());
+    let mut h = harness(engine);
+    let input = |h: &Harness<SoundApp>| h.state().engine.session().track_by_name("Vox").unwrap().mixer.input.clone();
+    // The hardware row is above the bus row.
+    for (nth, expected) in [(0, &hardware), (1, &bus)] {
+        open(&mut h, "Input for Vox");
+        let mut rows: Vec<_> = h.get_all_by_role_and_label(Role::Button, "In 4").collect();
+        rows.sort_by(|a, b| a.rect().top().total_cmp(&b.rect().top()));
+        rows.get(nth).expect("a hardware row and a bus row").click();
+        h.run_steps(3);
+        assert_eq!(&input(&h), expected, "clicked row {nth}");
+    }
+    open(&mut h, "Input for Vox");
+    type_text(&mut h, "In 4");
+    press(&mut h, Key::Enter);
+    assert_eq!(input(&h), hardware, "the first match is the hardware input");
+}
+
+/// The MIDI input menu lists no busses, so a bus named like a device and channel does not take its rows.
+#[test]
+fn a_midi_channel_row_is_not_taken_by_a_bus_of_the_same_name() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"name": "Synth", "kind": "instrument"})).unwrap();
+    engine.execute("setup.io", &json!({"action": "create_bus", "name": "MIDI:2:*"})).unwrap();
+    let mut h = harness(engine);
+    open(&mut h, "Input for Synth");
+    h.get_by_role_and_label(Role::Button, " 2").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().track_by_name("Synth").unwrap().mixer.input, Route::Hardware("MIDI:2:*".into()));
+}
+
 /// The `rows` of the open menu that are drawn in bold; a screen reader hears of the same ones that another track uses them.
 fn in_use<'a>(h: &Harness<SoundApp>, rows: &[&'a str]) -> Vec<&'a str> {
     let bold = egui::FontFamily::Name("bold".into());

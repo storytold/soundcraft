@@ -59,8 +59,9 @@ pub struct AgentScope {
 pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
 
 /// UI commands an agent's request may not run. `ui.set` patches fields that later drive file
-/// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders.
-const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set"];
+/// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders; what
+/// `ui.shortcut` changes, the person's next key press runs with their own rights.
+const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set", "ui.shortcut"];
 
 impl ControlRequest {
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
@@ -98,10 +99,10 @@ fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), Stri
         _ => None,
     };
     if let Some(id) = command.filter(|id| NOT_FOR_AGENTS.contains(&id.as_str())) {
-        let reason = if id == "ui.set" {
-            "can change UI paths outside the agent's folder confinement; only the person may set UI state"
-        } else {
-            "changes what agents may do; only the person can change it, in Preferences › AI Agents"
+        let reason = match id.as_str() {
+            "ui.set" => "can change UI paths outside the agent's folder confinement; only the person may set UI state",
+            "ui.shortcut" => "changes what the person's keys do; only the person can change them, in Setup › Keyboard Shortcuts",
+            _ => "changes what agents may do; only the person can change it, in Preferences › AI Agents",
         };
         return Err(format!("`{id}` {reason}"));
     }
@@ -595,7 +596,8 @@ fn command_list(app: &mut SoundApp, p: &Value) -> Value {
         |id: &str, label: &str| filter.as_deref().is_none_or(|f| id.to_ascii_lowercase().contains(f) || label.to_ascii_lowercase().contains(f));
     if let Some(arr) = list.as_array_mut() {
         for (id, label, path, sc) in crate::menus::UI_COMMANDS.iter().filter(|c| matches(c.0, c.1)) {
-            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": crate::plugin_windows::params_doc(id).unwrap_or("{}")}));
+            let params = crate::plugin_windows::params_doc(id).or_else(|| crate::look::params_doc(id)).unwrap_or("{}");
+            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": params}));
         }
     }
     ok(list)
@@ -636,6 +638,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 ok(json!({
                     "device": player.device_name,
                     "silent": player.silent,
+                    // The device has not answered yet; the silent clock runs until it does.
+                    "pending": player.output_pending(),
                     "sample_rate": player.device_rate,
                     // On the device default, the size the open stream runs at.
                     "buffer_frames": player.device_buffer.or(player.device_buffer_running),
@@ -648,6 +652,12 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.inspect" => {
             let mut v = app.inspect(ctx);
             v["edit_layout"] = json!(app.edit_layout);
+            // Where a drive is mounted can be outside the folders an agent may read.
+            if req.agent.is_some()
+                && let Some(settings) = v.pointer_mut("/ui/media_catalog").and_then(Value::as_object_mut)
+            {
+                settings.remove("mounts");
+            }
             ok(v)
         }
         "ui.menu.list" => ok(json!(
@@ -669,6 +679,12 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 // Refused while a take records: the caller is told, not given the receipt of a dispatch.
                 Some(id) if let Some(why) = crate::menus::refuse_while_recording(app, &id) => err(why),
                 Some(id) => {
+                    if let Some(result) = crate::bounce::publication_command(app, &id) {
+                        return Some(match result {
+                            Ok(v) => ok(v),
+                            Err(e) => err(e),
+                        });
+                    }
                     if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
                         if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
                             return Some(err(message));
@@ -765,8 +781,14 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             Err(e) => err(e),
         },
         "app.quit" => {
-            app.quit_requested = true;
-            ok(json!({}))
+            // The caller receives a terminal refusal, not an accepted quit that may never
+            // close the window. It can inspect the publication and retry explicitly.
+            if crate::bounce::refuse_during_publication(app) {
+                err(app.ui.status.clone())
+            } else {
+                app.quit_requested = true;
+                ok(json!({}))
+            }
         }
         other => err(format!("unknown method `{other}`")),
     })
@@ -778,6 +800,11 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
 /// failure. Admission is rejected before a capture is issued when the queue, the per-image bound or
 /// the aggregate bound would be exceeded; a rejected request writes no file.
 fn admit(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Result<(), String> {
+    // A file-backed screenshot is another writer; a memory-only screenshot remains available
+    // during the publication modal for status inspection.
+    if req.params.get("path").and_then(Value::as_str).is_some() && crate::bounce::refuse_during_publication(app) {
+        return Err(app.ui.status.clone());
+    }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     if app.pending_shots.len() >= MAX_PENDING_SHOTS {
         return Err("screenshot queue full".into());
@@ -968,6 +995,16 @@ pub fn drain_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
         }
         if let Some(ImageProblem::Malformed(why)) = problem {
             shot.fail(why);
+            continue;
+        }
+        // Only a file the publication is writing is held off: the frame is captured and can't be
+        // taken again, so one bound for any other file is written.
+        // The comparison runs outside the client's folders: inside them a path beyond its read
+        // folders counts as the same file, which would hold off its capture whatever the path.
+        let meets_publication =
+            shot.path.as_deref().is_some_and(|p| file_access::unconfined(|| crate::bounce::publishing_to(app, std::path::Path::new(p))));
+        if meets_publication {
+            shot.fail("Wait for the bounce to finish publishing");
             continue;
         }
         let reply = file_access::confine(shot.roots.as_ref(), || encode(&image, shot.path.as_deref(), shot.token));
