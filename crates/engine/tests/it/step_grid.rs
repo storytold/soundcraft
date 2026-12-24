@@ -350,3 +350,16 @@ fn an_exported_file_has_the_velocity_of_a_step() {
         assert_eq!(notes, [velocity]);
     }
 }
+
+/// A pad that triggers twice: a hard hit, and a soft one 20 ticks after it.
+#[test]
+fn quantizing_a_double_hit_keeps_the_velocity_of_the_step() {
+    let (mut e, clip) = fixture();
+    for (start, velocity) in [(2 * SIXTEENTH, 110), (2 * SIXTEENTH + 20, 25)] {
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": 15, "velocity": velocity})).unwrap();
+    }
+    let shown = |e: &mut Engine| e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["rows"][0]["steps"][0]["velocity"].clone();
+    assert_eq!(shown(&mut e), 110);
+    e.execute("event.quantize", &json!({"clips": [clip], "grid": "1/16"})).unwrap();
+    assert_eq!(shown(&mut e), 110, "the hard hit is still the one the step shows and plays");
+}

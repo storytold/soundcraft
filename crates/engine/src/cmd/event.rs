@@ -429,8 +429,9 @@ fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) 
         if let Some(c) = s.find_clip_mut(id)
             && let ClipContent::Midi { sequence } = &mut c.content
         {
+            let was: Vec<_> = sequence.notes.iter().map(|n| (n.start, n.pitch)).collect();
             f(&mut sequence.notes);
-            let new_of = super::midi::sort_tracked(sequence);
+            let new_of = super::midi::sort_moved(sequence, &was);
             maps.push(super::midi::note_map(id, new_of.into_iter().map(Some)));
             n += sequence.notes.len();
         }

@@ -808,6 +808,24 @@ pub(super) fn sort_tracked(seq: &mut Sequence) -> Vec<usize> {
     new_of
 }
 
+/// [`sort_tracked`] after an operation that can bring notes together (Quantize). `was` is each note's start and pitch
+/// before it: notes that started together keep their order, and of those that meet now the louder goes last.
+pub(super) fn sort_moved(seq: &mut Sequence, was: &[(i64, u8)]) -> Vec<usize> {
+    // The velocity heard at each old place: the last note's there.
+    let heard: std::collections::HashMap<(i64, u8), u8> = was.iter().copied().zip(seq.notes.iter().map(|n| n.velocity)).collect();
+    let mut order: Vec<usize> = (0..seq.notes.len()).collect();
+    order.sort_by_key(|&i| was.get(i).and_then(|w| heard.get(w)));
+    seq.notes = order.iter().filter_map(|&i| seq.notes.get(i).copied()).collect();
+    let new_of = sort_tracked(seq);
+    let mut tracked = vec![0; order.len()];
+    for (at, &i) in order.iter().enumerate() {
+        if let (Some(slot), Some(&to)) = (tracked.get_mut(i), new_of.get(at)) {
+            *slot = to;
+        }
+    }
+    tracked
+}
+
 /// [`sort_tracked`] for a sequence whose old indices nobody holds.
 pub(crate) fn sort_edited_notes(seq: &mut Sequence) {
     sort_tracked(seq);
