@@ -749,7 +749,7 @@ impl MixEngine {
         let frames = frames.min(self.max_block);
         self.begin_block(s, pos, frames);
         stream::next_render_round();
-        let start = if self.monitor_only { pos } else { self.moved_to };
+        let start = (!self.monitor_only).then_some(self.moved_to);
         let blk = Block { pos, start, frames, soloed_out: false };
         solo_muted_tracks(s, &mut self.solo_muted);
         let armed_input = self.armed_input(pos, frames);
@@ -1101,8 +1101,6 @@ impl MixEngine {
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
-        // While stopped (monitoring only) the position stands still, and the level of a send with it.
-        let level_frames = if self.monitor_only { 1 } else { frames };
         // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
         // are gated at the same frames, or the low-pass would ring on into the mute.
         let track_muted = strip::mute_automation_at(t);
@@ -1128,7 +1126,7 @@ impl MixEngine {
             if mute.is_none() && snd.mute {
                 continue;
             }
-            let (gain, moving) = send_gain(t, i, snd.level_db, clock, level_frames);
+            let (gain, moving) = send_gain(t, i, snd.level_db, clock, frames);
             if gain <= 0.0 {
                 continue;
             }
