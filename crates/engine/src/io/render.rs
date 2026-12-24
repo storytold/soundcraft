@@ -20,6 +20,71 @@ pub(crate) fn render_track_checked(
     Ok(audio)
 }
 
+/// A plugin that put out NaN or infinity while it was rendered: the mixer silences that block and
+/// leaves the plugin out of the rest.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FailedPlugin {
+    pub plugin: String,
+    pub track: String,
+    /// The stems it is missing from, by file name (none for a bounce to one file).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Tells two of the same name apart.
+    #[serde(skip)]
+    pub place: (TrackId, usize),
+}
+
+/// Adds the plugins `slots` names in `s` to `failed`, each once.
+pub(crate) fn note_failed_plugins(failed: &mut Vec<FailedPlugin>, s: &Session, slots: &[(TrackId, usize)]) {
+    for (track, slot) in slots {
+        let Some(t) = s.track(*track) else { continue };
+        let insert =
+            if *slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(*slot).and_then(Option::as_ref) };
+        let Some(insert) = insert else { continue };
+        let plugin = crate::cmd::clap::plugin_info(&insert.plugin).map_or(insert.plugin.as_str(), |p| p.name);
+        let one = FailedPlugin { plugin: plugin.into(), track: t.name.clone(), files: Vec::new(), place: (*track, *slot) };
+        if !failed.contains(&one) {
+            failed.push(one);
+        }
+    }
+}
+
+/// Puts `failed` in a command's answer, by name and as a sentence in `warning` (after one already there).
+pub(crate) fn report_failed_plugins(reply: &mut serde_json::Value, failed: &[FailedPlugin]) {
+    let name = |f: &FailedPlugin| match f.files.as_slice() {
+        [] => format!("{} on {}", f.plugin, f.track),
+        files => format!("{} on {} (in {})", f.plugin, f.track, files.join(", ")),
+    };
+    let text = match failed {
+        [] => return,
+        [one] => format!("{} put out invalid audio, so the rest was rendered without it", name(one)),
+        many => {
+            let names: Vec<String> = many.iter().map(name).collect();
+            format!("{} plugins put out invalid audio, so the rest was rendered without them: {}", many.len(), names.join(", "))
+        }
+    };
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(other) => format!("{other}; {text}").into(),
+        None => text.into(),
+    };
+    reply["failed_plugins"] = serde_json::json!(failed);
+}
+
+/// Refuses `cmd` when the audio of `c` is missing. It would render as silence, and that silence would
+/// stand in for the clip even once its file is back.
+pub(crate) fn refuse_missing_clip(s: &Session, cmd: &str, c: &Clip) -> Result<()> {
+    if c.source().is_some_and(|source| s.pool.get(source).is_none()) {
+        return Err(crate::cmd::bad(cmd, format!("audio unavailable for clip `{}`", c.name)));
+    }
+    Ok(())
+}
+
+/// [`refuse_missing_clip`] for every clip of `track` heard in `range`.
+pub(crate) fn refuse_missing_audio(s: &Session, cmd: &str, track: TrackId, range: Range) -> Result<()> {
+    let clips = s.track(track).map_or(&[][..], |t| t.clips());
+    clips.iter().filter(|c| !c.muted && c.range().overlaps(&range)).try_for_each(|c| refuse_missing_clip(s, cmd, c))
+}
+
 /// Consolidate `r` on an audio playlist into a clip backed by a rendered source. The clip covers
 /// the whole range, silence included; a range too long to render is refused rather than shortened.
 pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bool> {
@@ -38,6 +103,7 @@ pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bo
         return Err(crate::cmd::bad(cmd, format!("selection is too long to consolidate on `{}` (at most {secs:.0} s)", tr.name)));
     }
     let r = Range::new(start, start + len);
+    refuse_missing_audio(s, cmd, t, r)?;
     let audio = render_track_checked(s, t, r, &tr.name, soundcraft_mix::render_clips)?;
     if audio.iter().any(|ch| ch.len() as i64 != len) {
         return Err(EngineError::Internal(cmd.to_string(), "consolidate rendered the wrong length".into()));
@@ -61,10 +127,7 @@ pub fn merge_to_stereo(e: &mut Engine, cmd: &str, left: TrackId, right: TrackId,
         if c.muted || c.length <= 0 || c.end() <= 0 {
             continue;
         }
-        // Missing audio would render as silence and pass for a good merge.
-        if c.source().is_some_and(|source| s.pool.get(source).is_none()) {
-            return Err(crate::cmd::bad(cmd, format!("audio unavailable for clip `{}`", c.name)));
-        }
+        refuse_missing_clip(s, cmd, c)?;
         spans.push(Range::new(c.start.max(0), c.end()));
     }
     spans.sort_by_key(|r| r.start);
@@ -125,6 +188,7 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
         return Ok(false);
     }
     refuse_longer(s, cmd, &c.name, "render", c.length, render_limit(s.track(t).map_or(1, |x| x.channels())))?;
+    refuse_missing_clip(s, cmd, &c)?;
     let mut c2 = c.clone();
     // The clip stays muted, but its audio must not become silence.
     c2.muted = false;
@@ -189,8 +253,9 @@ fn move_curve(lane: &mut AutomationLane, moves: &[(Samples, Samples)]) {
     lane.points = moved;
 }
 
-/// Commit a track's inserts into a new audio track (Track › Commit).
-pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
+/// Commit a track's inserts into a new audio track (Track › Commit). Plugins that drop out of the
+/// render are added to `failed`.
+pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
     // A MIDI track with an instrument of its own sounds as an instrument track does.
@@ -220,12 +285,21 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         return Err(too_long());
     }
     let range = Range::new(0, end);
+    refuse_missing_audio(s, "track.commit", t, range)?;
+    // An insert that is off or bypassed isn't heard, so its sample isn't needed.
+    let inserts = tr.mixer.inserts.iter().flatten().filter(|i| i.active && !i.bypass);
+    if tr.instrument.iter().chain(inserts).filter_map(|i| i.sample).any(|sample| s.pool.get(sample).is_none()) {
+        return Err(EngineError::BadParams("track.commit".into(), format!("a sample is unavailable for a plug-in on `{}`", tr.name)));
+    }
     let mut late = Vec::new();
+    let mut slots = Vec::new();
     let audio = render_track_checked(s, t, range, &tr.name, |s, t, range| {
         let render = soundcraft_mix::render_track_pre_fader(s, t, range);
         late = render.late;
+        slots = render.failed;
         render.audio
     })?;
+    note_failed_plugins(failed, s, &slots);
     if audio.len() != fmt.channels() || audio.iter().any(|channel| channel.len() != frames) {
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }

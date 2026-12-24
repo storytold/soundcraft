@@ -200,21 +200,21 @@ pub fn separate_at(s: &mut Session, track: TrackId, at: Samples) -> usize {
 /// [`separate_at`], giving the piece after `at` the next Auto Rename name only when `auto_name`
 /// returns true for it. Any other piece keeps the clip's name, and its scheme does not count up.
 pub fn separate_at_if(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Clip) -> bool) -> usize {
-    split_at(s, track, at, auto_name, true)
+    split_at(s, track, at, auto_name, |c| !locked(c))
 }
 
 /// [`separate_at`], splitting time- and edit-locked clips too. For the Event time operations, which
 /// move the whole timeline, locked clips included.
 pub fn separate_all_at(s: &mut Session, track: TrackId, at: Samples) -> usize {
-    split_at(s, track, at, |_| true, false)
+    split_at(s, track, at, |_| true, |_| true)
 }
 
-fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Clip) -> bool, skip_locked: bool) -> usize {
+fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Clip) -> bool, which: impl Fn(&Clip) -> bool) -> usize {
     let tc_tempo = s.tempo.clone();
     let sr = s.sample_rate;
     let t = TimeCtx { tempo: &tc_tempo, sr };
     let mut ids = Vec::new();
-    let n_split = s.track(track).map_or(0, |tr| tr.clips().iter().filter(|c| at > c.start && at < c.end() && !(skip_locked && locked(c))).count());
+    let n_split = s.track(track).map_or(0, |tr| tr.clips().iter().filter(|c| at > c.start && at < c.end() && which(c)).count());
     for _ in 0..n_split {
         ids.push(s.new_clip_id());
     }
@@ -224,20 +224,20 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
         return 0;
     };
     let mut out = Vec::with_capacity(pl.clips.len() + ids.len());
-    let mut count = 0;
+    let mut pieces = Vec::with_capacity(ids.len());
     for c in pl.clips.drain(..) {
         if at > c.start
             && at < c.end()
-            && !(skip_locked && locked(&c))
+            && which(&c)
             && let Some(id) = ids.pop()
             && let Some((l, mut r)) = split_clip(&c, at, id, t)
         {
             if auto_name(&r) {
                 take_auto_name(&mut schemes, &mut r);
             }
+            pieces.push((l.id, r.id));
             out.push(l);
             out.push(r);
-            count += 1;
             continue;
         }
         out.push(c);
@@ -245,6 +245,8 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     pl.clips = out;
     pl.sort();
     s.auto_names = schemes;
+    let count = pieces.len();
+    crate::clip_effects::share(s, pieces);
     count
 }
 
@@ -283,12 +285,14 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     let mut ids = (0..n_split).map(|_| s.new_clip_id()).collect::<Vec<_>>().into_iter();
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
     let mut out = Vec::with_capacity(pl.clips.len() + n_split);
+    let mut pieces = Vec::with_capacity(n_split);
     for c in pl.clips.drain(..) {
         let mut rest = c;
         for p in &pts[within(&rest)] {
             let Some(id) = ids.next() else { break };
             match split_clip(&rest, *p, id, t) {
                 Some((l, r)) => {
+                    pieces.push((l.id, r.id));
                     out.push(l);
                     rest = r;
                 }
@@ -299,6 +303,7 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     }
     pl.clips = out;
     pl.sort();
+    crate::clip_effects::share(s, pieces);
     n_split
 }
 
@@ -378,21 +383,84 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
     removed
 }
 
+/// Remove the clips `ids`, or the part of each inside `range`, and nothing that overlaps them. Time- and
+/// edit-locked ones stay whole, as in [`clear_range`]; Shuffle closes the holes as [`remove_clips`] does.
+/// Outside Shuffle the automation keeps a line between its values at the edges of what went, except under
+/// a clip that stays: that one keeps the curve it hears. Returns how many clips went.
+pub fn clear_clips(s: &mut Session, ids: &[ClipId], range: Option<Range>, shuffle: bool) -> usize {
+    let fresh = s.next_id;
+    let mut going = Vec::new();
+    for &id in ids {
+        let Some((track, span)) = s.find_clip(id).filter(|(_, c)| !locked(c)).map(|(t, c)| (t, c.range())) else { continue };
+        let Some(part) = range.map_or(Some(span), |r| span.intersect(&r)).filter(|p| !p.is_empty()) else { continue };
+        let mut piece = id;
+        if part.start > span.start {
+            piece = ClipId(s.next_id);
+            split_at(s, track, part.start, |_| true, |c| c.id == id);
+        }
+        if part.end < span.end {
+            split_at(s, track, part.end, |_| true, |c| c.id == piece);
+        }
+        going.push(piece);
+    }
+    if !shuffle {
+        let gone: HashSet<ClipId> = going.iter().copied().collect();
+        for track in s.tracks.iter().map(|t| t.id).collect::<Vec<_>>() {
+            let clips = s.track(track).map_or(&[][..], |t| t.clips());
+            let stays: Vec<Range> = clips.iter().filter(|c| !gone.contains(&c.id)).map(Clip::range).collect();
+            let spans =
+                clips.iter().filter(|c| gone.contains(&c.id)).flat_map(|c| uncovered(c.range(), stays.clone())).map(|r| (r.start, r.end)).collect();
+            flatten_spans(s, track, spans, &gone, &HashSet::new());
+        }
+    }
+    let removed = take_out_clips(s, &going, shuffle);
+    // A piece cut off only to be removed takes its part of the kept performance with it.
+    for id in going.iter().filter(|id| id.0 >= fresh) {
+        s.midi_originals.remove(&id.0);
+    }
+    removed
+}
+
+/// The parts of `r` that none of `covers` reaches.
+pub fn uncovered(r: Range, mut covers: Vec<Range>) -> Vec<Range> {
+    covers.sort_by_key(|c| c.start);
+    let mut out = Vec::new();
+    let mut from = r.start;
+    for c in covers {
+        if from < c.start.min(r.end) {
+            out.push(Range::new(from, c.start.min(r.end)));
+        }
+        from = from.max(c.end);
+    }
+    if from < r.end {
+        out.push(Range::new(from, r.end));
+    }
+    out
+}
+
 /// Remove the clips `ids` from every track. In Shuffle the later clips on each track close the holes the movable
 /// ones leave, as a Shuffle move lifts them (see [`lift_plan`]), so a crossfade partner keeps its material. Returns
 /// how many clips went.
 pub fn remove_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
+    // Locked clips don't lift; they go without closing up, as everything does outside Shuffle.
+    if !shuffle {
+        let gone: HashSet<ClipId> = ids.iter().copied().collect();
+        for track in s.tracks.iter().map(|t| t.id).collect::<Vec<_>>() {
+            let spans: Vec<(Samples, Samples)> =
+                s.track(track).map(|t| t.clips().iter().filter(|c| gone.contains(&c.id)).map(|c| (c.start, c.end())).collect()).unwrap_or_default();
+            flatten_spans(s, track, spans, &gone, &HashSet::new());
+        }
+    }
+    take_out_clips(s, ids, shuffle)
+}
+
+/// [`remove_clips`] without its line in the automation.
+fn take_out_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
     let ids: HashSet<ClipId> = ids.iter().copied().collect();
     let mut n = 0;
     for track in s.tracks.iter().map(|t| t.id).collect::<Vec<_>>() {
         if shuffle {
             n += lift_all(s, track, &ids, &HashSet::new()).len();
-        }
-        // Locked clips don't lift; they go without closing up, as everything does outside Shuffle.
-        if !shuffle {
-            let spans: Vec<(Samples, Samples)> =
-                s.track(track).map(|t| t.clips().iter().filter(|c| ids.contains(&c.id)).map(|c| (c.start, c.end())).collect()).unwrap_or_default();
-            flatten_spans(s, track, spans, &ids, &HashSet::new());
         }
         if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
             let before = pl.clips.len();
@@ -469,6 +537,8 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
 
 /// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath unless
 /// `shuffle`, which first makes room for `length` (see [`make_room`], whose refusal it returns).
+/// Returns the ids of the new clips, in the order of `clips`: what `clips` have by their ids, such
+/// as Clip Effects, is for the caller to give them.
 pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], length: Samples, shuffle: bool) -> Result<Vec<ClipId>, &'static str> {
     let length = length.max(clips.iter().map(Clip::end).max().unwrap_or(0));
     if shuffle {
@@ -1185,7 +1255,8 @@ fn heal_pair(
     if a.loop_id.is_some() || b.loop_id.is_some() {
         return Err("looped");
     }
-    if has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) {
+    // Pieces of one clip have the same Clip Effects, and so does the clip they are joined to.
+    if crate::ClipEffects::of(s, a.id) != crate::ClipEffects::of(s, b.id) || has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) {
         return Err("clip_metadata");
     }
     Ok((length, parent))
@@ -1193,9 +1264,7 @@ fn heal_pair(
 
 fn has_heal_metadata(s: &Session, id: ClipId) -> bool {
     let has_prefix = |prefix: String| s.edit.values.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix));
-    has_prefix(format!("clip_fx.{}.", id.0))
-        || has_prefix(format!("elastic.{}.", id.0))
-        || s.edit.flag(&format!("clip_fx.bypass.{}", id.0))
+    has_prefix(format!("elastic.{}.", id.0))
         || ["pitch", "bpm", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
         || s.midi_originals.contains_key(&id.0)
 }
@@ -1432,7 +1501,7 @@ pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     let mut points: Vec<Vec<(AutoParam, AutomationPoint)>> = placed.iter().map(|(t, _, c)| copy_automation(s, *t, c.range())).collect();
     let mut out = Vec::with_capacity(placed.len());
     for (_, _, c) in &mut placed {
-        c.id = s.new_clip_id();
+        c.id = crate::clip_effects::id_for_copy(s, c.id);
         c.start = c.start.saturating_add(delta);
         out.push(c.id);
     }
@@ -1495,7 +1564,7 @@ pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tr
         let mut placed = Vec::with_capacity(block.len());
         for (t, _, c, points) in block {
             let mut c = c.clone();
-            c.id = s.new_clip_id();
+            c.id = crate::clip_effects::id_for_copy(s, c.id);
             c.start = at.saturating_add(c.start.saturating_sub(first));
             leave_out(s, (*t, d), points, &mut left_out);
             put_automation(s, d, c.start, points);
