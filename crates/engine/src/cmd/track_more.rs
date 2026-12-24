@@ -694,7 +694,7 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
                     c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
                 }
             }
-            sequence.sort();
+            super::midi::sort_tracked(sequence);
         }
         let pre = format!("rtp.{}.", t.0);
         s.edit.values.retain(|k, _| !k.starts_with(&pre));

@@ -461,7 +461,10 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
             }
         }
     }
-    merged.sort();
+    // Not `Sequence::sort`: notes that start together on one pitch keep their order, as in `cmd::midi::sort_tracked`.
+    merged.notes.sort_by_key(|n| (n.start, n.pitch));
+    merged.ctrls.sort_by_key(|c| c.tick);
+    merged.sysex.sort_by_key(|e| e.tick);
     let id = s.new_clip_id();
     place_clip(s, track, Clip::midi(id, name, range.start, range.len(), merged));
     true

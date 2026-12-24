@@ -531,7 +531,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                             event.tick = event.tick.saturating_add(diff);
                             hs.sysex.push(event);
                         }
-                        hs.sort();
+                        super::midi::sort_tracked(hs);
                         if want_end > h.end() {
                             h.trim_end_to(want_end.min(limit));
                         }

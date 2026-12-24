@@ -483,7 +483,7 @@ fn step_input(e: &mut Engine, p: &Value) -> Result<Value> {
                     added += 1;
                 }
             }
-            sequence.sort();
+            super::midi::sort_tracked(sequence);
         }
         if end > c.end() {
             c.trim_end_to(clip_end);

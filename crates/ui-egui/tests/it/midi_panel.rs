@@ -579,7 +579,18 @@ fn the_selection_stays_on_its_voice_when_another_takes_its_old_value() {
     assert_eq!(note_order(h.state(), clip), [(60, 0), (64, 300), (66, 500), (68, 500)]);
     assert_eq!(selected_notes(h.state(), clip), [(68, 500)], "the top voice of the chord, not the lower one now at 66");
 
-    // Two notes alike but for velocity swap places when the quiet one gets louder.
+    // Two notes that start together swap places when the lower one goes above the other.
+    let (mut h, clip) = midi_history_harness();
+    for pitch in [70, 72] {
+        h.state_mut().run("midi.note_add", json!({"clip": clip.0, "pitch": pitch, "start_ticks": 900, "length_ticks": 140})).unwrap();
+    }
+    let lower = notes(h.state(), clip).iter().position(|n| n.pitch == 70).unwrap();
+    h.state_mut().midi.selected = vec![lower];
+    h.state_mut().run("midi.note_edit", json!({"clip": clip.0, "index": lower, "pitch": 74})).unwrap();
+    assert_ne!(notes(h.state(), clip)[lower].pitch, 74, "the engine re-sorted the two notes");
+    assert_eq!(selected_notes(h.state(), clip), [(74, 900)], "the selection went with the edited note");
+
+    // Two notes on one pitch keep their places when the quiet one gets louder.
     let (mut h, clip) = midi_history_harness();
     for velocity in [40, 100] {
         h.state_mut()
@@ -589,17 +600,14 @@ fn the_selection_stays_on_its_voice_when_another_takes_its_old_value() {
     let quiet = notes(h.state(), clip).iter().position(|n| n.pitch == 70 && n.velocity == 40).unwrap();
     h.state_mut().midi.selected = vec![quiet];
     h.state_mut().run("midi.note_edit", json!({"clip": clip.0, "index": quiet, "velocity": 125})).unwrap();
-    let ns = notes(h.state(), clip);
-    assert_ne!(ns[quiet].velocity, 125, "the engine re-sorted the two notes");
-    assert_eq!(h.state().midi.selected.iter().map(|&i| ns[i].velocity).collect::<Vec<_>>(), [125], "the selection went with the edited note");
+    let velocities = |state: &SoundApp, at: &[usize]| at.iter().map(|&i| notes(state, clip)[i].velocity).collect::<Vec<_>>();
+    assert_eq!(velocities(h.state(), &[quiet, quiet + 1]), [125, 100]);
+    assert_eq!(velocities(h.state(), &h.state().midi.selected), [125], "the selection went with the edited note");
 
-    // The two swap velocities: the notes sort back to the same values, but each is now where
-    // the other was.
-    let lower = notes(h.state(), clip).iter().position(|n| n.pitch == 70 && n.velocity == 100).unwrap();
-    h.state_mut().midi.selected = vec![lower];
-    h.state_mut().run("midi.notes_velocity", json!({"clip": clip.0, "indices": [lower, lower + 1], "values": [125, 100]})).unwrap();
-    let ns = notes(h.state(), clip);
-    assert_eq!(h.state().midi.selected.iter().map(|&i| ns[i].velocity).collect::<Vec<_>>(), [125], "the selection went with the note it named");
+    // The two swap velocities: each now has the value the other had.
+    h.state_mut().run("midi.notes_velocity", json!({"clip": clip.0, "indices": [quiet, quiet + 1], "values": [100, 125]})).unwrap();
+    assert_eq!(velocities(h.state(), &[quiet, quiet + 1]), [100, 125]);
+    assert_eq!(velocities(h.state(), &h.state().midi.selected), [100], "the selection stayed on the note it named");
 
     // A clip the selection names twice is transposed once, and the selection follows that once.
     let (mut h, clip) = midi_history_harness();

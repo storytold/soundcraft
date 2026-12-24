@@ -127,6 +127,52 @@ fn velocity_changes_stay_on_one_of_two_notes_that_start_together() {
 }
 
 #[test]
+fn a_note_edit_elsewhere_keeps_the_velocity_of_a_step() {
+    let edits = [
+        ("midi.note_add", json!({"pitch": 72, "start_ticks": 7 * SIXTEENTH})),
+        ("midi.note_edit", json!({"index": 2, "velocity": 30})),
+        ("midi.notes_move", json!({"indices": [2], "semitones": 2})),
+        ("event.midi_note", json!({"pitch": 72})),
+    ];
+    for (command, mut params) in edits {
+        let (mut e, clip) = fixture();
+        for (velocity, step) in [(76, 2), (100, 2), (90, 5)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": step * SIXTEENTH, "velocity": velocity})).unwrap();
+        }
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 40})).unwrap();
+        params["clip"] = json!(clip);
+        e.execute(command, &params).unwrap();
+        let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+        let shown = g["rows"].as_array().unwrap().iter().flat_map(|r| r["steps"].as_array().unwrap()).find(|s| s["step"] == 2).unwrap().clone();
+        assert_eq!(shown["velocity"], 40, "{command} on another note must leave the step as it was set");
+    }
+}
+
+/// Merge Paste into the clip and Consolidate put its notes in order again too.
+#[test]
+fn merging_a_paste_and_consolidating_keep_the_velocity_of_a_step() {
+    for command in ["edit.paste_merge_midi", "edit.consolidate"] {
+        let (mut e, clip) = fixture();
+        for (velocity, step) in [(76, 2), (100, 2), (90, 5)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": step * SIXTEENTH, "velocity": velocity})).unwrap();
+        }
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 40})).unwrap();
+        let (track, range) = e.session().find_clip(soundcraft_model::ClipId(clip)).map(|(t, c)| (t.0, c.range())).unwrap();
+        if command == "edit.paste_merge_midi" {
+            let half = range.start + (range.end - range.start) / 2;
+            e.execute("edit.copy", &json!({"tracks": [track], "start": half, "end": range.end})).unwrap();
+            e.execute(command, &json!({"tracks": [track], "at": half})).unwrap();
+        } else {
+            e.execute(command, &json!({"tracks": [track], "start": range.start, "end": range.end})).unwrap();
+        }
+        let now = e.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id.0;
+        let g = e.execute("midi.step_grid", &json!({"clip": now})).unwrap();
+        let shown = g["rows"].as_array().unwrap().iter().flat_map(|r| r["steps"].as_array().unwrap()).find(|s| s["step"] == 2).unwrap().clone();
+        assert_eq!(shown["velocity"], 40, "{command} must leave the step as it was set");
+    }
+}
+
+#[test]
 fn of_two_notes_that_start_together_the_step_changes_the_one_that_is_heard() {
     let (mut e, clip) = fixture();
     for velocity in [100, 105] {

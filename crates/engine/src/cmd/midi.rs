@@ -651,13 +651,14 @@ pub(super) fn note_map(id: ClipId, new_of: impl IntoIterator<Item = Option<usize
     json!({"clip": id.0, "new_of": new_of.into_iter().collect::<Vec<_>>()})
 }
 
-/// [`Sequence::sort`], returning the new index of every note by its old index. The notes are
-/// put in order here with the same stable sort and key, so notes the key ties (identical except
-/// for release velocity) keep their order and each one's new place is known; `Sequence::sort` then
-/// finds the notes already in order and sorts only the controllers and SysEx.
+/// Puts an edited clip's notes in order by start and pitch, and its controllers and SysEx by tick,
+/// and returns the new index of every note by its old index. Velocity, channel and length stay out
+/// of the order, unlike in [`Sequence::sort`]: of notes that start together on one pitch the last is
+/// the one a synth plays and a step shows, so an edit elsewhere in the clip must not swap them.
 pub(super) fn sort_tracked(seq: &mut Sequence) -> Vec<usize> {
-    let new_of = sort_notes_by(seq, |a| (a.start, a.pitch, a.channel, a.length, a.velocity));
-    seq.sort();
+    let new_of = sort_notes_by(seq, |a| (a.start, a.pitch));
+    seq.ctrls.sort_by_key(|c| c.tick);
+    seq.sysex.sort_by_key(|e| e.tick);
     new_of
 }
 

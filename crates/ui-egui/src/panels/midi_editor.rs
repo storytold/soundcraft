@@ -254,7 +254,7 @@ pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note
     let history = reply["undone"] == true || reply["redone"] == true;
     let now = clip_notes(app.engine.session(), id);
     // Notes can trade places and still sort back to the same values (two notes alike but for
-    // velocity, swapping velocities): the map says so even when the values do not.
+    // pitch, swapping pitches): the map says so even when the values do not.
     let map = before.zip(now).filter(|_| !history).and_then(|(old, new)| note_map_for(reply, id, old.len(), new.len()));
     let reordered = map.as_ref().is_some_and(|m| m.iter().enumerate().any(|(i, to)| *to != Some(i)));
     if !history && before == now && !reordered {
