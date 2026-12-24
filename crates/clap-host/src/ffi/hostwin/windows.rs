@@ -10,14 +10,14 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, GetModuleHandleW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetAsyncKeyState, SetActiveWindow, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumThreadWindows,
-    FindWindowExW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
+    FindWindowExW, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
+    MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE,
+    WM_SIZING, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
 
 pub const SUPPORTED: bool = true;
@@ -104,6 +104,27 @@ fn outer_for(hwnd: HWND, w: f64, h: f64) -> (i32, i32) {
     }
 }
 
+/// Where a window keeps, in its extra bytes, that `set_aside` hid it, so that it still counts as open.
+const ASIDE: i32 = 0;
+
+fn is_aside(h: HWND) -> bool {
+    // SAFETY: a window of our class, whose extra bytes hold one such value.
+    unsafe { GetWindowLongPtrW(h, ASIDE) != 0 }
+}
+
+fn mark_aside(h: HWND, aside: bool) {
+    // SAFETY: as in `is_aside`.
+    unsafe { SetWindowLongPtrW(h, ASIDE, aside as _) };
+}
+
+/// The app window: the last of a window's owners. An editor opened while another one was active
+/// belongs to that one.
+fn app_window(h: HWND) -> Option<HWND> {
+    // SAFETY: only walks the owners of a live window of this thread, up to a null end.
+    let owner = |h: &HWND| Some(unsafe { GetWindow(*h, GW_OWNER) }).filter(|o| !o.is_null());
+    std::iter::successors(owner(&h), owner).last()
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
@@ -113,6 +134,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(s) = window_sizer(hwnd) {
                 s.set_target(None, false);
             }
+            // One hidden by `set_aside` doesn't come back either.
+            mark_aside(hwnd, false);
             // SAFETY: `hwnd` is the window this procedure was called for.
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             return 0;
@@ -164,7 +187,7 @@ fn class_name() -> Option<&'static [u16]> {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
                 cbClsExtra: 0,
-                cbWndExtra: 0,
+                cbWndExtra: std::mem::size_of::<isize>() as i32,
                 hInstance: instance,
                 hIcon: std::ptr::null_mut(),
                 // SAFETY: a system cursor (null instance + predefined id).
@@ -291,6 +314,7 @@ impl HostWindow {
 
     pub fn raise(&self) {
         if let Some(h) = self.live() {
+            mark_aside(h, false);
             // SAFETY: a live window of this thread.
             unsafe {
                 ShowWindow(h, SW_SHOW);
@@ -301,7 +325,33 @@ impl HostWindow {
 
     pub fn is_visible(&self) -> bool {
         // SAFETY: a live window of this thread.
-        self.live().is_some_and(|h| unsafe { IsWindowVisible(h) } != 0)
+        self.live().is_some_and(|h| is_aside(h) || unsafe { IsWindowVisible(h) } != 0)
+    }
+
+    /// Hides the window while SoundCraft asks something, or shows it again without activating it.
+    /// Windows keeps an owned window above its owner, so it would cover the question. The app
+    /// window becomes the active one, which gives the question the keyboard. Hiding the window does
+    /// that by itself only while SoundCraft is in front.
+    /// It comes back above its owner, and not while that is minimized.
+    pub fn set_aside(&self, aside: bool) {
+        let Some(h) = self.live() else { return };
+        // SAFETY: a live window of this thread, here and below.
+        if aside && unsafe { IsWindowVisible(h) } != 0 {
+            mark_aside(h, true);
+            // SAFETY: as above; the app window is one of this thread too.
+            unsafe {
+                if GetActiveWindow() == h
+                    && let Some(app) = app_window(h)
+                {
+                    SetActiveWindow(app);
+                }
+                ShowWindow(h, SW_HIDE);
+            }
+        } else if !aside && is_aside(h) && !app_window(h).is_some_and(|app| unsafe { IsIconic(app) } != 0) {
+            mark_aside(h, false);
+            // SAFETY: as above.
+            unsafe { ShowWindow(h, SW_SHOWNA) };
+        }
     }
 
     /// Per-frame service on the main thread (#1447): while the transport plays eframe always keeps a
@@ -434,6 +484,64 @@ mod tests {
     use windows_sys::Win32::Foundation::HINSTANCE;
     use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
     use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SendMessageW, SetTimer, WM_APP};
+
+    /// Set aside, an editor window hides and still counts as open; back again, it leaves the
+    /// keyboard where it is. One the user closed doesn't come back.
+    #[test]
+    fn a_window_set_aside_hides_but_stays_open() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, SW_MINIMIZE, SW_RESTORE};
+        // Host windows live on the thread named "main" (the app's UI thread).
+        let t = std::thread::Builder::new().name("main".into()).spawn(|| {
+            // Stands in for the app window: the active window, which `new` makes the owner.
+            let app = HostWindow::new("App", 300.0, 200.0).expect("app window");
+            app.raise();
+            let w = HostWindow::new("Editor", 200.0, 100.0).expect("window");
+            w.raise();
+            // SAFETY: our live window, on its own thread.
+            let on_screen = || unsafe { IsWindowVisible(w.raw()) } != 0;
+            // SAFETY: only reads this thread's active window.
+            let active = || unsafe { GetActiveWindow() };
+            assert_eq!(active(), w.raw());
+            // One opened while an editor is active belongs to that editor.
+            let second = HostWindow::new("Second", 200.0, 100.0).expect("window");
+            second.raise();
+            // SAFETY: our live window, on its own thread.
+            let second_on_screen = || unsafe { IsWindowVisible(second.raw()) } != 0;
+            second.set_aside(true);
+            assert_eq!(active(), app.raw(), "past the first editor");
+            w.set_aside(true);
+            assert!(!on_screen() && w.is_visible(), "hidden, and still open");
+            assert_eq!(active(), app.raw(), "the app window has the keyboard");
+            w.set_aside(true);
+            // SAFETY: our live window, on its own thread, here and below.
+            unsafe { ShowWindow(app.raw(), SW_MINIMIZE) };
+            w.set_aside(false);
+            second.set_aside(false);
+            assert!(!on_screen() && w.is_visible(), "not while the app is minimized");
+            assert!(!second_on_screen() && second.is_visible(), "nor the editor of an editor");
+            // SAFETY: as above.
+            unsafe { ShowWindow(app.raw(), SW_RESTORE) };
+            w.set_aside(false);
+            // SAFETY: walks the windows above the app window, up to a null end.
+            let above = |h: &HWND| Some(unsafe { GetWindow(*h, GW_HWNDPREV) }).filter(|h| !h.is_null());
+            let in_front = std::iter::successors(Some(app.raw()), above).any(|h| h == w.raw());
+            assert!(on_screen() && in_front, "back above the app window");
+            assert_eq!(active(), app.raw(), "and keeps it");
+            // SAFETY: our live window; the window procedure runs before this returns.
+            unsafe { SendMessageW(second.raw(), WM_CLOSE, 0, 0) };
+            second.set_aside(false);
+            assert!(!second_on_screen() && !second.is_visible(), "closed while it was set aside");
+            second.close();
+            // SAFETY: our live window; the window procedure runs before this returns.
+            unsafe { SendMessageW(w.raw(), WM_CLOSE, 0, 0) };
+            w.set_aside(true);
+            w.set_aside(false);
+            assert!(!on_screen() && !w.is_visible(), "closed by the user");
+            w.close();
+            app.close();
+        });
+        assert!(t.expect("spawn").join().is_ok());
+    }
 
     static FIRED: AtomicUsize = AtomicUsize::new(0);
 

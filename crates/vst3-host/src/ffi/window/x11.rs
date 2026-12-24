@@ -157,6 +157,10 @@ impl HostWindow {
     /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
     pub fn service(&self) {}
 
+    /// The window manager puts the window behind SoundCraft's when that is clicked, so it covers no
+    /// question asked there.
+    pub fn set_aside(&self, _aside: bool) {}
+
     pub fn is_visible(&self) -> bool {
         let Some(x) = x().filter(|_| on_main_thread()) else { return false };
         x.pump();
