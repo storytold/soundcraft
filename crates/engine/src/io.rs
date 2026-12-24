@@ -1430,6 +1430,8 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         let mut solo = s.clone();
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
+            // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
+            t.mixer.solo_safe &= matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         }
         // A pre-fader send keeps sending when its track is soloed out, so another track's
         // send would put its signal into this stem through a shared return. Clearing the
