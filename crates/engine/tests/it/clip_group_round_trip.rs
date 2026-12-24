@@ -128,3 +128,80 @@ fn a_clip_group_comes_back_the_same_and_older_files_still_open() {
         e.execute("edit.undo", &json!({})).unwrap();
     }
 }
+
+/// Reported by MaxFairwinds.
+#[test]
+fn audio_and_midi_that_start_together_in_a_group_still_do_at_another_tempo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hit.scgrp");
+    let mut e = demo_engine();
+    // The hats start the song; the kick and the keys come in together at bar 5.
+    let ids = ["Hats", "Kick", "Keys"].map(|name| clips(&e, name)[0].id);
+    export(&mut e, &path, &ids);
+
+    let mut n = Engine::default();
+    n.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
+    let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+    let start = |name: &str| placed(&n, &r).iter().find(|c| c.name == name).unwrap().start;
+    assert_eq!(start("Kick"), start("Keys"));
+}
+
+#[test]
+fn midi_clips_that_touch_do_not_run_into_each_other_on_a_track_that_keeps_to_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.scgrp");
+    let mut e = demo_engine();
+    e.execute("edit.separate", &json!({"tracks": ["Keys"], "start": 600_000, "end": 600_000})).unwrap();
+    let was = clips(&e, "Keys");
+    export(&mut e, &path, &was.iter().map(|c| c.id).collect::<Vec<_>>());
+
+    for bpm in [60.0, 200.0] {
+        let mut n = demo_engine();
+        n.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+        let mut s = n.session().clone();
+        s.tracks.iter_mut().find(|t| t.name == "Keys").unwrap().ticks_timebase = false;
+        n.replace_session(s);
+        let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": "Keys"})).unwrap();
+        let here = placed(&n, &r);
+        assert_eq!(here.len(), was.len());
+        for (was, is) in was.iter().zip(&here) {
+            assert_eq!(is.start, was.start - was_start(&e), "each keeps its time at {bpm} BPM");
+        }
+        assert!(here.windows(2).all(|c| c[0].end() <= c[1].start), "none plays over the next at {bpm} BPM");
+        let last = here.last().unwrap();
+        assert_eq!(heard(n.session(), last), heard(e.session(), was.last().unwrap()), "with room, all notes play");
+    }
+}
+
+/// Where the first clip of the Keys starts.
+fn was_start(e: &Engine) -> i64 {
+    clips(e, "Keys")[0].start
+}
+
+/// A file edited by hand can hold any number.
+#[test]
+fn absurd_beats_and_performances_in_a_clip_group_do_no_harm() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.scgrp");
+    let mut e = demo_engine();
+    let was = clips(&e, "Keys")[0].clone();
+    let mut s = e.session().clone();
+    let ClipContent::Midi { sequence } = was.content.clone() else { panic!("a MIDI clip") };
+    s.midi_originals.insert(was.id.0, sequence);
+    e.replace_session(s);
+    export(&mut e, &path, &[was.id]);
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let beside = &mut file["beside"][was.id.0.to_string()];
+    beside["performance"]["notes"][0]["start"] = json!(i64::MAX);
+    beside["performance"]["notes"][0]["length"] = json!(-5);
+    for ticks in [[-1e308, 1e308], [0.0, 1e308]] {
+        file["beside"][was.id.0.to_string()]["ticks"] = json!(ticks);
+        std::fs::write(&path, file.to_string()).unwrap();
+        let mut n = Engine::default();
+        let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+        let here = &placed(&n, &r)[0];
+        assert_eq!((here.start, here.length), (0, was.length));
+        let note = &n.session().midi_originals[&here.id.0].notes[0];
+        assert!(note.start < i64::MAX && note.length > 0);
+    }
+}

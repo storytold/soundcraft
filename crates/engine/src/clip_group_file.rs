@@ -9,7 +9,7 @@ use craft_audio::EncodeOptions;
 use serde::{Deserialize, Serialize};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId, TrackId, TrackKind};
-use soundcraft_time::{Range, Samples};
+use soundcraft_time::{MAX_POSITION, Range, Samples};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -64,22 +64,29 @@ impl Beside {
         }
     }
 
-    /// Puts it beside `clip` in `s`.
-    fn give(self, s: &mut Session, clip: ClipId) {
+    /// Puts it beside `c` in `s`.
+    fn give(self, s: &mut Session, c: &Clip) {
+        let clip = c.id;
         let finite = self.effects.into_iter().filter(|(_, value)| value.is_finite());
         s.edit.values.extend(finite.map(|(setting, value)| (format!("clip_fx.{}.{setting}", clip.0), value)));
         if self.effects_bypassed {
             s.edit.set_flag(&format!("clip_fx.bypass.{}", clip.0), true);
         }
-        if let Some(performance) = self.performance {
-            s.midi_originals.insert(clip.0, performance);
+        if let Some(sequence) = self.performance {
+            // From a file, so it gets the same bounds as the notes of a clip.
+            let mut held = Clip { content: ClipContent::Midi { sequence }, ..c.clone() };
+            held.sanitize();
+            if let ClipContent::Midi { sequence } = held.content {
+                s.midi_originals.insert(clip.0, sequence);
+            }
         }
     }
 }
 
 /// Puts a MIDI clip of a group at `at` on the beats it had there, `ticks` from the start of the group, so all its notes
-/// are inside it. A track that keeps to samples also keeps the time its clip starts at. Nothing moves at the same tempo.
-fn on_its_beats(c: &mut Clip, ticks: (f64, f64), at: Samples, on_bars: bool, s: &Session) {
+/// are inside it. With `room`, the clip keeps the time it starts at and grows no further than there, so it doesn't run
+/// into the next one. Nothing moves at the same tempo.
+fn on_its_beats(c: &mut Clip, ticks: (f64, f64), at: Samples, room: Option<Samples>, s: &Session) {
     let origin = s.tempo.samples_to_ticks_f(at, s.sample_rate);
     let place = |tick: f64| {
         let whole = tick.floor();
@@ -87,12 +94,12 @@ fn on_its_beats(c: &mut Clip, ticks: (f64, f64), at: Samples, on_bars: bool, s: 
         soundcraft_time::to_samples(before as f64 + (tick - whole) * after.saturating_sub(before) as f64)
     };
     // From a file, so any number can be there.
-    if !(ticks.0.is_finite() && ticks.1.is_finite() && ticks.0 < ticks.1) {
+    if !(ticks.0 >= 0.0 && ticks.0 < ticks.1 && ticks.1 <= MAX_POSITION as f64) {
         return;
     }
-    let first = if on_bars { origin + ticks.0 } else { s.tempo.samples_to_ticks_f(c.start, s.sample_rate) };
-    let start = if on_bars { place(first) } else { c.start };
-    let end = place(first + ticks.1 - ticks.0);
+    let first = if room.is_none() { origin + ticks.0 } else { s.tempo.samples_to_ticks_f(c.start, s.sample_rate) };
+    let start = if room.is_none() { place(first) } else { c.start };
+    let end = place(first + ticks.1 - ticks.0).min(room.unwrap_or(Samples::MAX));
     // Rounding alone can make a sample of difference.
     if start.abs_diff(c.start) <= 1 && end.abs_diff(c.end()) <= 1 {
         return;
@@ -263,6 +270,8 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     let mut next = 0;
     let mut placed = Vec::new();
     let group_id = s.alloc();
+    // Audio keeps its time at another tempo, so the MIDI that came with it does too: what started together still does.
+    let with_audio = file.lanes.iter().any(|lane| is_audio(lane));
     for lane in file.lanes {
         let target = match below.iter().enumerate().skip(next).find(|(_, (_, kind))| plays(*kind, &lane)) {
             Some((i, (t, _))) => {
@@ -282,7 +291,8 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
             }
         };
         let target_kind = s.track(target).map(|t| t.kind);
-        let on_bars = s.track(target).is_some_and(|t| t.ticks_timebase);
+        let on_bars = !with_audio && s.track(target).is_some_and(|t| t.ticks_timebase);
+        let mut arrived = Vec::new();
         let mut prepared = Vec::new();
         let mut replaced = Vec::new();
         let mut lane = lane;
@@ -303,16 +313,22 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
             c.start = c.start.max(0);
             let end = crate::edit::clip_at_rate(&mut c, file.sample_rate, s);
             c.start = at.saturating_add(c.start);
-            let mut end = at.saturating_add(end);
+            arrived.push((c, at.saturating_add(end), beside));
+        }
+        let mut starts: Vec<Samples> = arrived.iter().map(|(c, ..)| c.start).collect();
+        starts.sort_unstable();
+        for (mut c, mut end, beside) in arrived {
             if let Some(ticks) = beside.ticks.filter(|_| !c.is_audio()) {
-                on_its_beats(&mut c, ticks, at, on_bars, s);
+                let next = starts.get(starts.partition_point(|start| *start < c.end())).copied();
+                let room = (!on_bars).then(|| next.unwrap_or(Samples::MAX));
+                on_its_beats(&mut c, ticks, at, room, s);
                 end = c.end();
             }
             c.group = Some(group_id);
             // The file does not hold the Auto Rename schemes of the session it came from.
             c.auto_name = None;
             c.sanitize();
-            beside.give(s, c.id);
+            beside.give(s, &c);
             placed.push(c.id);
             replaced.push(Range::new(c.start, end.max(c.end())));
             prepared.push(c);
