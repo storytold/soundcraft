@@ -53,8 +53,10 @@ fn a_refused_command_is_heard_each_time_it_is_refused() {
         let mut h = harness(demo_engine(), |app| app.ui.window = window);
         let mut heard = Vec::new();
         for _ in 0..2 {
+            let before = h.state().ui.announcements;
             h.state_mut().run("track.rename", json!({"track": "Kick", "name": "Keys"})).unwrap_err();
             h.run_steps(2);
+            assert_eq!(h.state().ui.announcements, before + 1, "{window:?}: one announcement per refusal");
             let said = saying(&h, "a track named `Keys` already exists");
             assert_eq!(said.len(), 1, "{window:?}: {said:?}");
             heard.extend(said);
