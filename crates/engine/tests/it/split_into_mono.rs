@@ -4,7 +4,7 @@ use craft_audio::AudioBuffer;
 use serde_json::json;
 use soundcraft_engine::{Engine, io};
 use soundcraft_model::FileFormat;
-use soundcraft_model::{AutoParam, ChannelFormat, Clip, Session, SourceAudio, SourceId, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, ChannelFormat, Clip, Route, SendSlot, Session, SourceAudio, SourceId, SurroundPan, TrackId, TrackKind};
 use soundcraft_time::Range;
 use std::sync::Arc;
 
@@ -215,5 +215,35 @@ fn split_tracks_stay_with_the_folder_and_vca_and_leave_plugins_behind() {
         let mono = e.session().track(TrackId(id.as_u64().unwrap())).unwrap();
         assert_eq!((mono.folder, mono.mixer.vca, &mono.mixer.output), (original.folder, Some(vca.0), &original.mixer.output));
         assert!(mono.mixer.inserts.iter().all(Option::is_none));
+    }
+}
+
+/// In a 5.1 mix the mono tracks stand where the two sides of the stereo track stood, with their share of its LFE send.
+#[test]
+fn split_stereo_keeps_the_surround_position() {
+    for place in [json!({"y": -1.0, "lfe_db": -10.0}), json!({"x": 0.4, "y": -0.3, "lfe_db": 0.0})] {
+        let (mut e, track, _) = fixture(ChannelFormat::Stereo, 2);
+        e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
+        let mut params = place.clone();
+        params["tracks"] = json!([track.0]);
+        e.execute("mix.surround_pan", &params).unwrap();
+        // A send with a place of its own, into a 5.1 reverb bus.
+        let bus = e.session_mut().add_bus("Rear Verb", ChannelFormat::Surround51);
+        let aux = e.session_mut().add_track(TrackKind::Aux, ChannelFormat::Surround51, None);
+        e.session_mut().track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        let mixer = &mut e.session_mut().track_mut(track).unwrap().mixer;
+        let mut send = SendSlot::new(Route::Bus(bus));
+        send.level_db = -6.0;
+        send.surround = mixer.surround.map(|p| SurroundPan { y: 0.5, ..p });
+        mixer.sends[0] = Some(send);
+        let range = Range::new(0, 192);
+        let before = soundcraft_mix::render_range(e.session(), range, 64);
+        split(&mut e, track);
+        e.session_mut().track_mut(track).unwrap().inactive = true;
+        let after = soundcraft_mix::render_range(e.session(), range, 64);
+        assert_eq!(before.len(), 6);
+        for (ch, (before, after)) in before.iter().zip(&after).enumerate() {
+            assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-4), "{place}: channel {ch}");
+        }
     }
 }

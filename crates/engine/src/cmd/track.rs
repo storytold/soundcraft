@@ -1231,17 +1231,26 @@ fn keep_strip_of_channel(new: &mut Track, src: &Track, ch: usize) {
     let stereo = src.channels() == 2;
     let side = if ch == 0 { -1.0 } else { 1.0 };
     let pan = if stereo { src.mixer.pan.get(ch).copied().unwrap_or(side) } else { side };
+    // The mixer puts the two sides of a stereo track one step left and right of its surround position and gives each half
+    // of the LFE send, so a mono track for each side can stand in the same place.
+    let place = |position: Option<soundcraft_model::SurroundPan>| {
+        position.filter(|_| stereo).map(|p| soundcraft_model::SurroundPan {
+            x: (p.x + side).clamp(-1.0, 1.0),
+            lfe_db: p.lfe_db.min(12.0) - 6.0206,
+            ..p
+        })
+    };
     let own = std::mem::replace(&mut new.mixer, src.mixer.clone());
     new.mixer.input = own.input;
     new.mixer.record_arm = own.record_arm;
     new.mixer.input_monitor = own.input_monitor;
     new.mixer.inserts = own.inserts;
-    new.mixer.surround = None;
+    new.mixer.surround = place(src.mixer.surround);
     new.mixer.pan = vec![pan];
     for send in new.mixer.sends.iter_mut().flatten() {
         // A stereo send puts the channels hard left and right, whatever its own pan says.
         send.pan = side;
-        send.surround = None;
+        send.surround = place(send.surround.take());
     }
     new.automation = src
         .automation
