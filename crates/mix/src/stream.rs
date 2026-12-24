@@ -731,6 +731,14 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
     }
 }
 
+/// The worker is reading blocks that playback needs soon.
+static READING: AtomicBool = AtomicBool::new(false);
+
+/// Playback is waiting for the disk: reads that can wait, such as for drawing, leave it alone.
+pub fn playback_reading() -> bool {
+    READING.load(Ordering::Relaxed)
+}
+
 fn worker_step() {
     reap(&STREAMS);
     let live: Vec<Arc<StreamedAudio>> =
@@ -749,6 +757,7 @@ fn worker_step() {
             let Some(idx) = st.next_missing(tried) else { continue };
             tried.push(idx);
             read_any = true;
+            READING.store(true, Ordering::Relaxed);
             if let Some(b) = st.read_block(idx) {
                 st.store(idx, b);
             } else {
@@ -759,6 +768,7 @@ fn worker_step() {
             break;
         }
     }
+    READING.store(false, Ordering::Relaxed);
     drop(live);
 }
 

@@ -127,18 +127,15 @@ fn record_refused_before_the_waiting_notice_keeps_its_reason() {
     assert!(app.recorder.is_none() && !app.engine.transport.recording);
 }
 
-/// The player on the late device is made with the engine's plugin state generations, as every
-/// other player is: its instance of a plugin is the one the session's state is for, so a state
-/// read from it afterwards is stored and not dropped as an older one's.
-#[test]
-fn the_late_player_has_the_engines_plugin_state_generations() {
+/// An app waiting for its output with a plugin on a track, whose state the session was given twice: the slot is past the
+/// generation a player would start counting from.
+fn app_waiting_with_a_plugin() -> (SoundApp, Sender<bool>, soundcraft_model::TrackId) {
     crate::track_preset_state::install_clap_fixture();
     let state: Vec<u8> = [0.5f64, 0.0].into_iter().flat_map(f64::to_le_bytes).collect();
     let state = soundcraft_model::b64::encode(&state);
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "stereo"})).unwrap();
     engine.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
-    // Given a state twice, the slot is past the generation a player would start counting from.
     for _ in 0..2 {
         engine.execute("mix.insert_state", &json!({"track": "Vox", "slot": "a", "state": state})).unwrap();
     }
@@ -147,11 +144,34 @@ fn the_late_player_has_the_engines_plugin_state_generations() {
     let player = Player::waiting_for_output(engine.session_arc(), answered);
     let mut app = SoundApp::new(engine, Some(player), Services::default());
     assert!(frames_until(&mut app, |app| app.ui.status.contains("has not answered yet")));
+    (app, answer, vox)
+}
+
+/// The player on the late device is made with the engine's plugin state generations, as every
+/// other player is: its instance of a plugin is the one the session's state is for, so a state
+/// read from it afterwards is stored and not dropped as an older one's.
+#[test]
+fn the_late_player_has_the_engines_plugin_state_generations() {
+    let (mut app, answer, vox) = app_waiting_with_a_plugin();
     answer.send(true).unwrap();
     assert!(frames_until(&mut app, |app| app.player().is_some_and(|p| !p.silent)), "the device that answered is not in use");
     let generation = app.engine.state_generation(vox, 0);
     assert_ne!(generation, 0);
     assert_eq!(app.player().unwrap().state_generation(vox, 0), Some(generation));
+}
+
+/// A plugin that gives a state it then refuses doesn't take what the session held, as when the
+/// device is changed by hand.
+#[test]
+fn a_late_device_keeps_the_stored_state_a_plugin_refuses_the_settings_for() {
+    let (mut app, answer, vox) = app_waiting_with_a_plugin();
+    let stored = |app: &SoundApp| app.engine.session().track(vox).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes();
+    let before = stored(&app);
+    assert!(before.is_some());
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(vec![0xff; 16])));
+    answer.send(true).unwrap();
+    assert!(frames_until(&mut app, |app| app.player().is_some_and(|p| !p.silent)), "the device that answered is not in use");
+    assert_eq!(stored(&app), before);
 }
 
 /// A note played in the MIDI Editor (`midi.audition`) is not heard while the silent clock runs, and
