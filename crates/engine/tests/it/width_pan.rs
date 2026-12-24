@@ -90,3 +90,38 @@ fn the_width_a_track_already_has_changes_nothing() {
     width(&mut e, t, "stereo");
     assert_eq!(e.session().track(t).unwrap(), &before);
 }
+
+#[test]
+fn the_width_a_track_already_has_adds_no_undo_step() {
+    let (mut e, t) = track(TrackKind::Audio, ChannelFormat::Stereo);
+    width(&mut e, t, "stereo");
+    assert!(!e.can_undo());
+    width(&mut e, t, "mono");
+    assert!(e.can_undo());
+}
+
+/// The lane of the right panner is gone with it: the view moves to the joined pan.
+#[test]
+fn a_track_that_shows_its_right_panner_shows_the_joined_pan_in_mono() {
+    let (mut e, t) = track(TrackKind::Audio, ChannelFormat::Stereo);
+    point(&mut e, t, "pan2", 0, 0.5);
+    e.session_mut().track_mut(t).unwrap().view = "pan2".into();
+    width(&mut e, t, "mono");
+    assert_eq!(e.session().track(t).unwrap().view, "pan");
+}
+
+/// Two points at the first time of a lane are a jump; the mono curve goes on from the second one.
+#[test]
+fn a_jump_at_the_first_point_of_a_lane_is_kept_in_mono() {
+    let (mut e, t) = track(TrackKind::Audio, ChannelFormat::Stereo);
+    {
+        let tr = e.session_mut().track_mut(t).unwrap();
+        let points = [(100, -1.0), (100, 1.0), (200, 1.0)].map(|(at, value)| AutomationPoint { at, value });
+        tr.automation.push(soundcraft_model::AutomationLane { param: AutoParam::Pan(0), points: points.to_vec(), enabled: true });
+    }
+    width(&mut e, t, "mono");
+    let mono = e.session().track(t).unwrap();
+    let values: Vec<_> = lane(mono, 0).iter().map(|p| (p.at, p.value)).collect();
+    // The right panner stands at 1.0: the middle jumps from 0.0 to 1.0 at 100.
+    assert_eq!(values, [(100, 0.0), (100, 1.0), (200, 1.0)]);
+}

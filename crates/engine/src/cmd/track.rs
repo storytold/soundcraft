@@ -1507,6 +1507,10 @@ fn remove_from_folder(e: &mut Engine, p: &Value) -> Result<Value> {
 fn change_width(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.change_width", p)?;
     let f = str_param(p, "format").and_then(ChannelFormat::from_id).ok_or_else(|| bad("track.change_width", "`format` required"))?;
+    // Nothing changes when every track has the width already (or is missing): no revision, no Undo step.
+    if tracks.iter().all(|t| e.session().track(*t).is_none_or(|tr| tr.format == f)) {
+        return Ok(json!({"format": f}));
+    }
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {

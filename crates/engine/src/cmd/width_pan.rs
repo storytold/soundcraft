@@ -68,7 +68,11 @@ pub(super) fn to_mono(tr: &mut Track) -> Vec<f32> {
         let ends = [0, 1].map(|i| match &lanes[i] {
             Some(lane) => {
                 let first = lane.points.get(lane.points.partition_point(|p| p.at < at)).filter(|p| p.at == at);
-                let last = lane.value_at(at, still[i]);
+                // `value_at` gives the first point's value at or before the lane's first time, so the value after
+                // a jump is that of the last point at `at`.
+                let end = lane.points.partition_point(|p| p.at <= at);
+                let last =
+                    lane.points.get(..end).and_then(<[_]>::last).filter(|p| p.at == at).map_or_else(|| lane.value_at(at, still[i]), |p| p.value);
                 (first.map_or(last, |p| p.value), last)
             }
             None => (still[i], still[i]),
@@ -82,6 +86,10 @@ pub(super) fn to_mono(tr: &mut Track) -> Vec<f32> {
     }
     if !points.is_empty() {
         tr.automation.push(AutomationLane { param: AutoParam::Pan(0), points, enabled });
+    }
+    // The right panner is gone: a view of its lane would show a lane the track no longer has.
+    if soundcraft_model::parse_auto_param(&tr.view) == Some(AutoParam::Pan(1)) {
+        tr.view = "pan".into();
     }
     vec![middle(still[0], still[1])]
 }
