@@ -3,6 +3,7 @@
 use super::{Clip, Engine, Range, Samples, Session, TrackId, TrackKind};
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
 use soundcraft_model::{ClipId, MidiInput, Route};
+use std::cell::Cell;
 use std::collections::HashMap;
 
 /// A MIDI message played during a record pass, at its timeline position; or, with the status
@@ -120,6 +121,9 @@ fn recorded_sequence(
     // samples apart may share a tick, and a press in the last samples of the range starts its
     // note a tick earlier so that it plays.
     let mut down: HashMap<(u8, u8, u8), (i64, u8, u32, Samples)> = HashMap::new();
+    // Whether a release earlier than its press was read as the loop going round in a take
+    // without marks: `round` does not count those.
+    let wrapped = Cell::new(false);
     let close = |seq: &mut Sequence,
                  (_, channel, pitch): (u8, u8, u8),
                  (start, velocity, since, pressed): (i64, u8, u32, Samples),
@@ -148,6 +152,7 @@ fn recorded_sequence(
         // than the press. The note is held to the end of the pass and goes on from its start, as
         // it was played. Held for a whole round or more, it covers the loop: the second note
         // then ends where the first begins, so the two do not overlap.
+        wrapped.set(true);
         seq.notes.push(note(start, end_tick, 64));
         let end = if rounds > 1 || (rounds == 1 && end_at >= pressed) { start } else { end };
         if end > 0 {
@@ -223,8 +228,9 @@ fn recorded_sequence(
         MidiPass::Loop { stopped: Some(at), .. } if events.len() <= MAX_MIDI_TAKE_EVENTS => Some(at.clamp(range.start, range.end)),
         _ => None,
     };
-    // Stopped before the loop began, in its pre-roll: a key pressed there was not heard in the loop.
-    if round == 0 && stop_at == Some(range.start) {
+    // Stopped before the loop began, in its pre-roll: a key pressed there was not heard in the loop,
+    // unless the pass went round first (by a mark, or a release read as the loop going round).
+    if round == 0 && !wrapped.get() && stop_at == Some(range.start) {
         down.retain(|_, open| open.3 >= range.start);
     }
     for (key, open) in down {
@@ -718,6 +724,15 @@ mod tests {
         assert_eq!(notes(120_000, &[held]), [(72, 0, 960)]);
         assert_eq!(notes(range.start, &[held, ev(range.end, u8::MAX, MidiTakeEvent::WRAP, 0, 0)]), [(72, 0, 3840)]);
         assert_eq!(notes(60_000, &[ev(120_000, 0, 0x90, 60, 100)]).len(), 1);
+        // In a take without marks, a release earlier than its press says the pass went round: a
+        // key held from the pre-roll is not left out then.
+        let unmarked = MidiPass::Loop { stopped: Some(range.start), marked: false };
+        let went_round = [held, ev(130_000, 0, 0x90, 60, 100), ev(100_000, 0, 0x80, 60, 0)];
+        let seq = midi_take_sequence(e.session(), &MidiInput::default(), range, unmarked, &went_round, &[]);
+        assert_eq!(seq.notes.iter().filter(|n| n.pitch == 72).count(), 1);
+        // Without such a release the pass did not go round, and the key is left out.
+        let seq = midi_take_sequence(e.session(), &MidiInput::default(), range, unmarked, &[held], &[]);
+        assert!(seq.notes.is_empty());
     }
 
     #[test]
