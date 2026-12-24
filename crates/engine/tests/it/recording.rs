@@ -21,6 +21,24 @@ fn nothing_replaces_or_quits_a_session_while_it_records() {
     assert!(e.execute("session.close", &json!({})).is_ok());
 }
 
+/// Play Edit, Play Timeline and Half-Speed Playback start playback over somewhere else, and with an end: a take would go
+/// there with them, and stop with them.
+#[test]
+fn what_starts_playback_over_waits_for_the_take() {
+    let mut e = Engine::default();
+    let commands = ["transport.play_selection", "edit.play_timeline", "transport.half_speed"];
+    e.transport.recording = true;
+    for id in commands {
+        assert!(e.blocked_while_recording(id), "{id}: the menu item is greyed out");
+        assert!(matches!(e.execute(id, &json!({})), Err(EngineError::Disabled(_, why)) if why == "stop recording first"), "{id}");
+    }
+    assert_eq!(e.transport_requests, [], "the playhead stays with the take, too");
+    e.transport.recording = false;
+    for id in commands {
+        assert!(e.execute(id, &json!({})).is_ok(), "{id}");
+    }
+}
+
 /// During a record pass the Track menu's commands that add, duplicate, delete, split, merge,
 /// commit or bounce tracks wait for Stop, and so does an undo or redo that would take a track away, whether or not that
 /// track is in record. An undo that

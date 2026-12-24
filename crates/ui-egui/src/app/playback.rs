@@ -1640,6 +1640,35 @@ mod tests {
         }
     }
 
+    /// Play Edit, Play Timeline and Half-Speed Playback give playback an end. A take goes on to Stop all the same.
+    #[test]
+    fn a_take_goes_on_past_the_commands_that_start_playback_over() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        for id in ["transport.play_selection", "edit.play_timeline", "transport.half_speed"] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+            let keys = app.engine.session().tracks[0].id;
+            app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+            app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
+            app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
+            app.handle_transport(0.5);
+            let answer = app.run(id, json!({}));
+            for _ in 0..4 {
+                app.handle_transport(0.5);
+            }
+            assert!(app.engine.transport.recording, "{id}: past the end of the selection");
+            assert!(answer.is_err_and(|why| why.contains("stop recording first")), "{id}");
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(0.0);
+            let clips: Vec<_> = app.engine.session().track(keys).unwrap().clips().iter().map(|c| c.range()).collect();
+            assert_eq!(clips, [Range::new(0, 120_000)], "{id}");
+        }
+    }
+
     /// Punching out (Record pressed again mid-take) ends the take and leaves the transport
     /// running, like QuickPunch: the punch clears, the take is placed inside the punch range,
     /// and playback continues from where it was.

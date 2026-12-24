@@ -1469,6 +1469,8 @@ impl Engine {
     /// An undo or redo that would take a track away waits for Stop too: it may be one being
     /// recorded, or one whose take ended during the pass. Undoing an earlier step that leaves the
     /// tracks, such as the previous take, goes on.
+    /// Play Edit, Play Timeline and Half-Speed Playback wait as well: they start playback over at a selection, and the take
+    /// would stop at its end.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
         if !self.transport.recording {
             return false;
@@ -1478,6 +1480,7 @@ impl Engine {
             "track.new" | "track.duplicate" | "track.delete" => true,
             "track.create_click" | "track.split_into_mono" | "track.extract_midi" | "track.move_to_new_folder" => true,
             "track.merge_to_stereo" | "track.commit" | "track.bounce" => true,
+            "transport.play_selection" | "edit.play_timeline" | "transport.half_speed" => true,
             "edit.undo" => self.undo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
             "edit.redo" => self.redo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
             _ => false,
