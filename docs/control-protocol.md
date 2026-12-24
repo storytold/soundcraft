@@ -216,7 +216,7 @@ Windows included) and comes forward with it.
 
 File preview: `file.preview_audio {"path":"/samples/kick.wav"}` plays an audio file that is not in
 the session, as the Workspace window's Preview button does. `at`, in seconds, starts it further in, as
-a click on the waveform there does; past the file's end nothing sounds. It goes straight to the output, past
+a click on the waveform there does; past the file's end it starts from the beginning. It goes straight to the output, past
 the session's mix, at the file's own level, and changes nothing in the session, its undo history or the
 transport. `file.preview_stop {}` ends it, and so do playback, Stop and another preview; it is
 refused while the transport runs. The reply is `{path, sent}`. Without an audio device, as in

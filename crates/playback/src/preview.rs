@@ -151,8 +151,9 @@ impl PreviewRing {
         for (l, r) in l.iter().zip(r).skip(from).take(room) {
             let at = write.wrapping_add(n) % size;
             if let (Some(a), Some(b)) = (self.left.get(at), self.right.get(at)) {
-                a.store(audible(*l).to_bits(), Ordering::Relaxed);
-                b.store(audible(*r).to_bits(), Ordering::Relaxed);
+                // As they are in the file: one that goes over full scale is whole again once it is turned down.
+                a.store(l.to_bits(), Ordering::Relaxed);
+                b.store(r.to_bits(), Ordering::Relaxed);
             }
             n += 1;
         }
@@ -651,5 +652,19 @@ mod tests {
         assert_eq!(ring.status(), None);
         given_up.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert_eq!(ring.take_error(), None, "giving up is no failure");
+    }
+
+    #[test]
+    fn a_float_file_over_full_scale_is_whole_when_it_is_turned_down() {
+        let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
+        ring.set(0.25, false);
+        out.mix(&ring, &mut [0.0; 2], 2);
+        let turn = ring.begin(48_000, 0.0);
+        let sine: Vec<f32> = (0..8192).map(|i| 2.0 * (i as f32 * 0.05).sin()).collect();
+        ring.push(turn, &[sine.clone(), sine.clone()], 0);
+        let mut buf = vec![0.0f32; 16_384];
+        out.mix(&ring, &mut buf, 2);
+        let worst = buf.chunks(2).zip(&sine).map(|(f, x)| (f[0] - 0.25 * x).abs()).fold(0.0, f32::max);
+        assert!(worst < 0.001, "off by up to {worst}");
     }
 }

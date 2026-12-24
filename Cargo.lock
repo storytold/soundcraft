@@ -6843,6 +6843,7 @@ dependencies = [
  "craft-browse",
  "craft-control",
  "craft-host",
+ "craft-i18n",
  "craft-keymap",
  "craft-mime",
  "craft-theme",

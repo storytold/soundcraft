@@ -1551,6 +1551,29 @@ fn previewing_a_file_leaves_the_session_and_undo_alone() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_movie_without_sound_is_not_read_whole() {
+    let dir = fresh_dir("preview-silent-movie");
+    let movie = dir.join("Shot.mov");
+    let mut bytes = soundcraft_video::synth::prores_mov(2).unwrap();
+    // The rest is one more box, which takes no room on the disk.
+    const SIZE: u64 = 512 << 20;
+    bytes.extend(1u32.to_be_bytes());
+    bytes.extend(b"free");
+    bytes.extend((SIZE - bytes.len() as u64 + 8).to_be_bytes());
+    std::fs::write(&movie, bytes).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&movie).unwrap().set_len(SIZE).unwrap();
+    let pieces = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let count = std::sync::Arc::clone(&pieces);
+    let opened = crate::io::PreviewSource::later(&movie).decoder(move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(opened.is_err());
+    assert!(pieces.load(std::sync::atomic::Ordering::Relaxed) < 100);
+}
+
 fn ltc_wav(dir: &std::path::Path, name: &str, rate: soundcraft_time::FrameRate, seconds: f64) -> String {
     let sample_rate = soundcraft_time::SampleRate::HZ_48000;
     let mut encoder = soundcraft_ltc::Encoder::new(sample_rate, rate, -20.0).unwrap();
