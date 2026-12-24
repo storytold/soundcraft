@@ -56,6 +56,11 @@ pub(crate) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
     mix::plugin_slots_moved(e, id, p)
 }
 
+/// See [`Engine::plugin_slots_taken`].
+pub(crate) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    mix::plugin_slots_taken(e, id, p)
+}
+
 pub use mix::{send_level_target, send_slot_target};
 
 #[cfg(test)]
