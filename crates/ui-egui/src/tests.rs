@@ -4264,39 +4264,109 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A plugin said that it changed, and its settings couldn't be read when the session took them: leaving still asks.
-#[test]
-fn leaving_a_session_asks_about_a_change_that_could_not_be_read() {
-    struct Window(u8);
-    impl soundcraft_dsp::PluginEditor for Window {
-        fn open(&mut self) -> Result<(), String> {
-            Ok(())
-        }
-        fn close(&mut self) {}
-        fn is_open(&self) -> bool {
-            true
-        }
-        fn idle(&mut self) -> Vec<(String, f32)> {
-            Vec::new()
-        }
-        fn state_changed(&mut self) -> bool {
-            let changed = self.0 > 0;
-            self.0 = self.0.saturating_sub(1);
-            changed
-        }
+/// A plugin's own window that says it changed for the first `.0` times it is asked.
+struct ChangingWindow(u8);
+
+impl soundcraft_dsp::PluginEditor for ChangingWindow {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
     }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        true
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn state_changed(&mut self) -> bool {
+        let changed = self.0 > 0;
+        self.0 = self.0.saturating_sub(1);
+        changed
+    }
+}
+
+/// An app whose Keys instrument changed in its own window without the session taking it: its settings can be read once
+/// the flag is set.
+pub(crate) fn app_with_an_unread_change() -> (SoundApp, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let slot = soundcraft_mix::INSTRUMENT_SLOT;
     let e = soundcraft_engine::demo::demo_engine();
     let keys = e.session().track_by_name("Keys").unwrap().id;
     let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
     // The player takes the first report itself, when it gets the window.
-    player.set_editor(keys, slot, Box::new(Window(2)));
-    player.set_state_reader(keys, slot, Box::new(|| None));
+    player.set_editor(keys, slot, Box::new(ChangingWindow(2)));
+    let readable = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read = std::sync::Arc::clone(&readable);
+    player.set_state_reader(keys, slot, Box::new(move || read.load(std::sync::atomic::Ordering::Relaxed).then(|| vec![1, 2, 3])));
     let mut app = SoundApp::new(e, Some(player), Services::default());
     for _ in 0..2 {
         app.editor_poll_due = true;
         app.apply_editor_edits();
     }
     assert!(!app.engine.is_dirty(), "the session doesn't have the change");
+    (app, readable)
+}
+
+/// A plugin said that it changed, and its settings couldn't be read when the session took them: leaving still asks.
+#[test]
+fn leaving_a_session_asks_about_a_change_that_could_not_be_read() {
+    let (mut app, _) = app_with_an_unread_change();
     assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})));
+}
+
+/// Leaving asks about the plugins that changed: one that can't be read but reported nothing isn't unsaved work.
+#[test]
+fn leaving_a_session_does_not_ask_about_an_unchanged_plugin_that_cannot_be_read() {
+    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let keys = e.session().track_by_name("Keys").unwrap().id;
+    e.execute("mix.insert", &json!({"track": keys.0, "slot": 0, "plugin": "gain"})).unwrap();
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    player.set_editor(keys, slot, Box::new(ChangingWindow(u8::MAX)));
+    player.set_state_reader(keys, slot, Box::new(|| Some(vec![1, 2, 3])));
+    player.set_state_reader(keys, 0, Box::new(|| None));
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    app.capture_plugin_states();
+    app.engine.mark_clean();
+    assert!(!crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})), "the session holds what the changed plugin gives");
+}
+
+/// Settings that couldn't be read at the change are tried again before the session is left behind, and kept if they can
+/// be read by then. Otherwise the session has no change to keep.
+#[test]
+fn settings_that_can_be_read_again_reach_the_autosave() {
+    for again in [true, false] {
+        let dir = std::env::temp_dir().join(format!("soundcraft-unread-autosave-{again}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut app, readable) = app_with_an_unread_change();
+        app.autosave_dir = Some(dir.clone());
+        readable.store(again, std::sync::atomic::Ordering::Relaxed);
+        app.close_autosave();
+        assert_eq!(app.latest_autosave().is_some(), again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A plugin whose change can't be read is tried again every two minutes, not on every frame: each try reads all plugins.
+#[test]
+fn a_plugin_that_cannot_be_read_is_not_tried_again_on_every_frame() {
+    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    let (mut app, _) = app_with_an_unread_change();
+    let dir = tempfile::tempdir().unwrap();
+    app.autosave_dir = Some(dir.path().to_path_buf());
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&reads);
+    let read = move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        None
+    };
+    app.player.as_ref().unwrap().set_state_reader(keys, slot, Box::new(read));
+    app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
+    app.autosave();
+    let once = reads.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(once > 0, "it is tried again");
+    for _ in 0..10 {
+        app.autosave();
+    }
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), once);
 }

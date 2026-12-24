@@ -47,17 +47,30 @@ impl SoundApp {
         self.engine.is_dirty() || !self.editor_states.is_empty() || !self.editor_instrument_params.is_empty()
     }
 
+    /// Try again to read the plugins whose last change couldn't be read, so one that can be read by
+    /// now counts as a change. One that still can't leaves the session as it is.
+    fn retry_unstored_plugins(&mut self) {
+        if !self.unstored_plugins.is_empty() {
+            self.capture_plugin_states();
+        }
+    }
+
     /// Every two minutes, copy a modified session to the autosave folder (not while recording).
     /// Timed by the wall clock: egui's stands still while the window is hidden.
     pub(crate) fn autosave(&mut self) {
         let Some(dir) = self.autosave_dir.clone() else { return };
         let last = *self.last_autosave.get_or_insert_with(std::time::Instant::now);
-        if last.elapsed().as_secs() < 120 || !self.has_unsaved_changes() || self.engine.transport.recording {
+        let due = self.has_unsaved_changes() || !self.unstored_plugins.is_empty();
+        if last.elapsed().as_secs() < 120 || !due || self.engine.transport.recording {
             return;
         }
+        // Set also when there turns out to be nothing to save: reading every plugin can take long, so a
+        // plugin that still can't be read waits two minutes for its next try too.
         self.last_autosave = Some(std::time::Instant::now());
         self.capture_plugin_states();
-        self.autosave_to(&dir);
+        if self.has_unsaved_changes() {
+            self.autosave_to(&dir);
+        }
     }
 
     /// Autosave a modified session within a second of every change, also while recording. The
@@ -155,6 +168,9 @@ impl SoundApp {
         let recording = self.engine.transport.recording;
         if recording {
             self.stop_play_unasked();
+        }
+        if recording || !self.quit_requested {
+            self.retry_unstored_plugins();
         }
         let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested));
         if keep {

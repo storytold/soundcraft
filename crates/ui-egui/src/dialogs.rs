@@ -1660,16 +1660,27 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         keep = false;
         action = None;
     }
+    let mut done = false;
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        keep = run_dialog_action(app, &d, &cmd, params);
+        (keep, done) = run_dialog_action(app, &d, &cmd, params);
     }
+    // A failed save goes no further, also when the session had no change of its own to save.
     if saving
         && let Some((then, params)) = app.dialogs.after_save.take()
+        && done
         && !app.engine.is_dirty()
-        && let Err(e) = run_then(app, &then, params)
     {
-        app.ui.status = crate::localization::error_text(&e);
+        if app.unstored_plugins.is_empty() {
+            if let Err(e) = run_then(app, &then, params) {
+                app.ui.status = crate::localization::error_text(&e);
+            }
+        } else {
+            // Saved, but without a change made in a plugin's window: ask again, now that the user can know.
+            let why = "The session was saved, but a plugin's newest settings couldn't be read. Save tries again, Don't Save goes on without them.";
+            app.ui.say(crate::localization::text(why).to_owned());
+            app.dialogs.open = Some(Dialog::SaveChanges { then: (then, params) });
+        }
     }
     if keep {
         app.dialogs.open = Some(d);
@@ -1680,17 +1691,17 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     setup_forms::close_stale(app);
 }
 
-/// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
-fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -> bool {
+/// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open and whether the command went through.
+fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -> (bool, bool) {
     if cmd == "file.import_audio" {
         // Decoded in the background so a long file doesn't freeze the app (#597).
         crate::import::start(app, params);
-        return d.floats();
+        return (d.floats(), true);
     }
     if cmd == "file.import_video" {
         // Read, and its soundtrack decoded, in the background too (#2252).
         crate::import::start_video(app, params);
-        return d.floats();
+        return (d.floats(), true);
     }
     match run_then(app, cmd, params) {
         Ok(v) => report(app, cmd, &v),
@@ -1699,10 +1710,10 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
             // corrected. A group the command refuses (a name already in use) keeps its form, so what was typed and
             // ticked can be corrected instead of entered again.
-            return d.floats() || matches!(d, Dialog::Group { .. });
+            return (d.floats() || matches!(d, Dialog::Group { .. }), false);
         }
     }
-    d.floats()
+    (d.floats(), true)
 }
 
 /// The whole-number range a number dialog's command takes, if it takes only whole numbers.
@@ -2358,6 +2369,49 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(app.dialogs.after_save.is_none());
         assert_eq!(app.engine.session().tracks.len(), tracks);
+    }
+
+    /// Save in the question about a plugin's change goes on only when that change is in the file: it asks again when the
+    /// plugin still can't be read, and a save that fails leaves the session open.
+    #[test]
+    fn save_goes_on_only_when_the_plugin_change_is_saved() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-save-unread-plugin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let (mut app, readable) = crate::tests::app_with_an_unread_change();
+        app.run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+        let tracks = app.engine.session().tracks.len();
+        let press_save = |app: &mut SoundApp| {
+            for _ in 0..3 {
+                dialog_frame(&ctx, app, vec![]);
+            }
+            let press = key(egui::Key::Enter, egui::Modifiers::NONE);
+            let mut release = press.clone();
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            dialog_frame(&ctx, app, vec![press]);
+            dialog_frame(&ctx, app, vec![release]);
+        };
+        assert!(ask_to_save(&mut app, "session.close", &json!({})));
+        press_save(&mut app);
+        assert_eq!(app.engine.session().tracks.len(), tracks, "not read: the session stays");
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"), "and the question comes again");
+
+        // A file where the folder to save into should be.
+        let song = app.engine.path.clone().unwrap();
+        app.engine.path = Some(format!("{song}/in the way.scraft"));
+        press_save(&mut app);
+        assert_eq!(app.engine.session().tracks.len(), tracks, "a failed save goes no further: {}", app.ui.status);
+        assert_eq!(app.dialogs.open_name(), None, "{}", app.ui.status);
+
+        app.engine.path = Some(song);
+        readable.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(ask_to_save(&mut app, "session.close", &json!({})));
+        press_save(&mut app);
+        assert!(app.engine.session().tracks.is_empty(), "saved, so the session closes: {}", app.ui.status);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Windows and Linux chords cover every editable field and row action.
