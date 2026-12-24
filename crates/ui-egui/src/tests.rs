@@ -285,6 +285,15 @@ fn app_with_editor_gesture(name: &str, gesture: bool) -> (SoundApp, std::path::P
     (app, dir)
 }
 
+/// The new song can have a track of the same id, whose plugin nobody has touched.
+#[test]
+fn an_editor_gesture_does_not_follow_into_the_next_song() {
+    let (mut app, _) = app_with_editor_gesture("gesture-next-song", true);
+    assert!(app.has_unsaved_changes());
+    app.run("session.new", json!({})).unwrap();
+    assert!(!app.has_unsaved_changes());
+}
+
 #[test]
 fn an_open_plugin_editor_gesture_is_autosaved() {
     for gesture in [false, true] {

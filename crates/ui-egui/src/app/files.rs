@@ -9,6 +9,7 @@ impl SoundApp {
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
         self.export_edits.clear();
+        self.editor_states.clear();
         self.unstored_plugins.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
