@@ -187,9 +187,13 @@ impl SoundApp {
     pub fn recover(&mut self, left: &soundcraft_engine::autosave::Leftover) {
         if self.engine.transport.recording {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
+            self.offer_again(left);
             return;
         }
-        let Ok((mut keep_current, take_note)) = self.preserve_unplaced_take() else { return };
+        let Ok((mut keep_current, take_note)) = self.preserve_unplaced_take() else {
+            self.offer_again(left);
+            return;
+        };
         if !keep_current && self.autosave_dir.is_some() && self.has_unsaved_changes() {
             self.capture_plugin_states();
             if !self.write_autosave() {
@@ -197,10 +201,7 @@ impl SoundApp {
                     "Couldn't keep the open session's unsaved changes, so nothing was recovered. Save the open session, then recover again.",
                 )
                 .into();
-                // The window took it off the list, so offer it again once the session is saved.
-                if !self.leftovers.contains(left) {
-                    self.leftovers.insert(0, left.clone());
-                }
+                self.offer_again(left);
                 return;
             }
             keep_current = true;
@@ -267,6 +268,13 @@ impl SoundApp {
         }
     }
 
+    /// Puts `left` back on the list it was taken off to be recovered, when nothing was recovered.
+    fn offer_again(&mut self, left: &soundcraft_engine::autosave::Leftover) {
+        if !self.leftovers.contains(left) {
+            self.leftovers.insert(0, left.clone());
+        }
+    }
+
     /// The most recent autosave, if any.
     pub fn latest_autosave(&self) -> Option<std::path::PathBuf> {
         let dir = self.autosave_dir.as_ref()?;
@@ -307,5 +315,33 @@ mod tests {
         app.autosaver.as_ref().unwrap().flush().unwrap();
         assert!(app.latest_autosave().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_to_recover_is_offered_again_when_an_unplaced_recording_can_not_be_kept() {
+        use soundcraft_engine::{autosave, io};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Autosave");
+        let edited = |folder: &std::path::Path| {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(folder.to_path_buf());
+            app.run("track.new", serde_json::json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
+            app
+        };
+        edited(&root).close_autosave();
+        let left = autosave::leftovers(&root);
+        let blocked = dir.path().join("a file, not a folder");
+        std::fs::write(&blocked, b"x").unwrap();
+        let mut app = edited(&blocked);
+        let take = io::Take { track: app.engine.session().tracks[0].id, path: "Vox_01.wav".into(), channels: 1 };
+        app.take_plan = Some(io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+        app.recover(&left[0]);
+        assert!(app.take_plan.is_some(), "{}", app.ui.status);
+        assert_eq!(app.leftovers, left);
+        // Nor while a recording runs.
+        app.leftovers.clear();
+        app.engine.transport.recording = true;
+        app.recover(&left[0]);
+        assert_eq!(app.leftovers, left);
     }
 }
