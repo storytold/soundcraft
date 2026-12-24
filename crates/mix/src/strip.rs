@@ -9,6 +9,7 @@ use super::{
     AutoParam, BusId, ChannelFormat, MAX_CHANNELS, PanLaw, Plugin, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, Transport,
     db_to_gain,
 };
+use soundcraft_dsp::ParamAdmission;
 use soundcraft_model::{AutomationLane, INSTRUMENT_AUTO_SLOT};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -82,6 +83,10 @@ pub(crate) struct PluginSlot {
     applied: Vec<(usize, f32)>,
     /// One per parameter of the plugin, by index, made with the slot.
     params: Box<[ParamState]>,
+    /// A parameter that lost its stored value may still have to get its own back.
+    give_back_due: bool,
+    // First retry in the stored map followed by the sorted lane list.
+    deferred_target: usize,
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
     /// so the audio thread reuses its allocation.
     lanes: Vec<usize>,
@@ -121,6 +126,8 @@ impl PluginSlot {
             plugin,
             applied: Vec::with_capacity(params.len()),
             params: vec![ParamState::default(); params.len()].into_boxed_slice(),
+            give_back_due: false,
+            deferred_target: 0,
             lanes: Vec::with_capacity(params.len()),
             holds: Vec::with_capacity(params.len()),
             by_id: by_id.into_boxed_slice(),
@@ -976,19 +983,9 @@ pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age:
 pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
     // Automation lanes address insert slots by index and the instrument (`INSTRUMENT_SLOT`) by
     // `INSTRUMENT_AUTO_SLOT`, so the instrument never picks up slot A's lanes.
-    let slot_u8 = match u8::try_from(i) {
-        _ if i == INSTRUMENT_SLOT => INSTRUMENT_AUTO_SLOT,
-        Ok(s) => s,
-        Err(_) => {
-            // This call is not driving the slot, so a lane that was driving it has let go.
-            release_inactive_holds(slot, ins, |_| false);
-            if apply_values(slot, ins, |_, v| (v, false)) {
-                give_back_undriven(slot, ins);
-            }
-            return;
-        }
-    };
-    let audition = slot.audition;
+    // Out-of-range inserts still apply stored values, but release all holds and skip audition.
+    let slot_u8 = if i == INSTRUMENT_SLOT { Some(INSTRUMENT_AUTO_SLOT) } else { u8::try_from(i).ok() };
+    let audition = slot_u8.and(slot.audition);
     let lanes = &t.automation;
     let name = |j: usize| match lanes.get(j).map(|l| &l.param) {
         Some(AutoParam::Plugin { param, .. }) => param.as_str(),
@@ -1000,7 +997,9 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     // in one merge costs O(lanes log lanes + params) per block, not O(lanes x params).
     let mut order = std::mem::take(&mut slot.lanes);
     order.clear();
-    if t.mixer.automation_mode.reads() {
+    if let Some(slot_u8) = slot_u8
+        && t.mixer.automation_mode.reads()
+    {
         let own_lanes = || {
             lanes.iter().enumerate().filter_map(|(j, l)| match &l.param {
                 AutoParam::Plugin { slot: s, param } if *s == slot_u8 => Some((j, param.as_str())),
@@ -1038,54 +1037,76 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
         // A hold stays while a lane with points still drives its parameter and the insert does
         // not store that parameter.
         let info = slot.plugin.info();
-        release_inactive_holds(slot, ins, |hold| {
+        let released = release_inactive_holds(slot, ins, |hold| {
             info.params.get(hold.param).is_some_and(|p| {
                 !ins.params.contains_key(p.id)
                     && order.binary_search_by(|&j| name(j).cmp(p.id)).ok().and_then(|k| order.get(k)).and_then(|&j| active(j)).is_some()
             })
         });
+        if !released {
+            slot.lanes = order;
+            return;
+        }
     }
-    // Parameters the insert stores go through `apply_values`.
-    let mut next = order.iter().copied().peekable();
-    let keys_changed = apply_values(slot, ins, |k, val| {
-        if let Some(band) = audition
-            && k == crate::AUDITION_PARAM
-        {
-            return (band, false);
-        }
-        while next.next_if(|&j| name(j) < k).is_some() {}
-        if let Some(l) = next.peek().filter(|&&j| name(j) == k).and_then(|&j| active(j)) {
-            return (l.value_at(pos, val), true);
-        }
-        (val, false)
-    });
-    // The rest live in the plugin (a hosted plug-in's state blob) and are tracked in
-    // `slot.holds`. Same merge: a lane whose name the parameter map lacks is unstored.
-    // A built-in's `solo` lane waits for the audition below, which plays over it.
     let built_in = !crate::is_third_party(&slot.id);
+    prepare_values(slot, ins);
+    // A parameter that goes from a stored value to a lane is not given back in between. A
+    // built-in's `solo` is: its lane plays below, without a hold.
+    let has_lane = |id: &str| {
+        !(built_in && id == crate::AUDITION_PARAM)
+            && order.binary_search_by(|&j| name(j).cmp(id)).ok().and_then(|k| order.get(k)).and_then(|&j| active(j)).is_some()
+    };
+    if slot.give_back_due && !give_back_undriven(slot, ins, has_lane) {
+        slot.lanes = order;
+        return;
+    }
+    // Visit the stored map and sorted lanes as one ring. Finish the suffix, then the
+    // other pass, before revisiting earlier changing targets. Each merge starts afresh.
+    let stored = ins.params.len();
+    let end = stored + order.len();
+    let start = std::mem::take(&mut slot.deferred_target).min(end);
     let mut solo_lane = None;
-    let mut keys = ins.params.keys().map(String::as_str).peekable();
-    for &j in &order {
-        let Some(lane) = active(j) else { continue };
-        let n = name(j);
-        while keys.next_if(|k| *k < n).is_some() {}
-        if keys.peek() != Some(&n) {
-            if n == crate::AUDITION_PARAM && built_in {
-                solo_lane = Some(lane);
-            } else {
-                drive_unstored_lane(slot, n, lane, pos);
+    for range in [start..end, 0..start] {
+        let mut next = order.iter().copied().peekable();
+        if !apply_values(slot, ins, range.start.min(stored)..range.end.min(stored), |k, val| {
+            if let Some(band) = audition
+                && k == crate::AUDITION_PARAM
+            {
+                return (band, false);
+            }
+            while next.next_if(|&j| name(j) < k).is_some() {}
+            if let Some(l) = next.peek().filter(|&&j| name(j) == k).and_then(|&j| active(j)) {
+                return (l.value_at(pos, val), true);
+            }
+            (val, false)
+        }) {
+            slot.lanes = order;
+            return;
+        }
+        // Lanes absent from the stored map drive parameters that live in the plugin (a hosted
+        // plug-in's state blob) and are tracked in `slot.holds`. Built-in solo waits for audition.
+        let mut keys = ins.params.keys().map(String::as_str).peekable();
+        for index in range.start.max(stored)..range.end {
+            let Some(&j) = order.get(index - stored) else { continue };
+            let Some(lane) = active(j) else { continue };
+            let n = name(j);
+            while keys.next_if(|k| *k < n).is_some() {}
+            if keys.peek() != Some(&n) {
+                if n == crate::AUDITION_PARAM && built_in {
+                    solo_lane = Some(lane);
+                } else if !drive_unstored_lane(slot, n, lane, pos) {
+                    slot.deferred_target = index;
+                    slot.lanes = order;
+                    return;
+                }
             }
         }
     }
     slot.lanes = order;
-    // After the lanes, so a parameter that went from a stored value to a lane is not given back.
-    if keys_changed {
-        give_back_undriven(slot, ins);
-    }
     // An insert stored without `solo` plays its audition, its lane or the plugin's default, whatever was
     // last sent (the stored-values pass never visits a key the map lacks).
     // Built-ins only: a third-party plugin's baseline is its saved state, not its defaults.
-    if built_in && !ins.params.contains_key(crate::AUDITION_PARAM) {
+    if slot_u8.is_some() && built_in && !ins.params.contains_key(crate::AUDITION_PARAM) {
         let v = audition.or_else(|| {
             let default = slot.plugin.info().params.iter().find(|p| p.id == crate::AUDITION_PARAM)?.default;
             Some(solo_lane.map_or(default, |l| l.value_at(pos, default)))
@@ -1120,28 +1141,40 @@ fn note_own(slot: &mut PluginSlot, param: usize) {
 }
 
 /// Sends a parameter nothing drives any more its own value back, when that is known. A made-up one,
-/// such as the reported default, would overwrite what the plugin has.
-fn give_back(slot: &mut PluginSlot, param: usize) {
-    let Some(state) = slot.params.get_mut(param) else { return };
-    let Own::Value(own) = state.own else { return };
-    state.own = Own::Untouched;
+/// such as the reported default, would overwrite what the plugin has. False when the plugin's queue
+/// is full: the value is kept, to try again.
+fn give_back(slot: &mut PluginSlot, param: usize) -> bool {
+    let Some(Own::Value(own)) = slot.params.get(param).map(|s| s.own) else { return true };
     if let Some(id) = plugin_param_id(slot, param) {
-        slot.plugin.set_param(id, own);
+        if slot.plugin.admit_param(id, own) == ParamAdmission::Retry {
+            return false;
+        }
         if id == crate::AUDITION_PARAM {
             slot.solo_sent = Some(own);
         }
     }
+    if let Some(state) = slot.params.get_mut(param) {
+        state.own = Own::Untouched;
+    }
+    true
 }
 
-/// [`give_back`] for every parameter that is neither stored nor held by a lane. Goes over all of
-/// them, so only when the stored keys changed.
-fn give_back_undriven(slot: &mut PluginSlot, ins: &soundcraft_model::Insert) {
+/// [`give_back`] for every parameter that is neither stored nor driven by a lane. Goes over all of
+/// them, so only while `give_back_due`: after the stored keys changed, until no value is left that
+/// the plugin had no room for or whose lane has no hold yet. False when the plugin's queue is full.
+fn give_back_undriven(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, has_lane: impl Fn(&str) -> bool) -> bool {
+    let mut waits_for_hold = false;
     for param in 0..slot.params.len() {
         let written = slot.params.get(param).is_some_and(|s| s.hold.is_none() && matches!(s.own, Own::Value(_)));
-        if written && plugin_param_id(slot, param).is_some_and(|id| !ins.params.contains_key(id)) {
-            give_back(slot, param);
+        let Some(id) = plugin_param_id(slot, param).filter(|id| written && !ins.params.contains_key(*id)) else { continue };
+        if has_lane(id) {
+            waits_for_hold = true;
+        } else if !give_back(slot, param) {
+            return false;
         }
     }
+    slot.give_back_due = waits_for_hold;
+    true
 }
 
 fn live_differs_from_lane(live: f32, lane: f32) -> bool {
@@ -1157,15 +1190,20 @@ fn live_differs_from_lane(live: f32, lane: f32) -> bool {
 }
 
 /// Ends the holds that are no longer active. The plugin gets its own value back, unless the insert
-/// now stores the parameter: then the stored value follows.
-fn release_inactive_holds(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut still_active: impl FnMut(&LaneHold) -> bool) {
+/// now stores the parameter: then the stored value follows. False when the plugin's queue is full:
+/// the hold stays, to try again.
+fn release_inactive_holds(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut still_active: impl FnMut(&LaneHold) -> bool) -> bool {
     let mut i = 0;
     while let Some(hold) = slot.holds.get(i) {
         if still_active(hold) {
             i += 1;
             continue;
         }
-        let param = slot.holds.swap_remove(i).param;
+        let param = hold.param;
+        if plugin_param_id(slot, param).is_some_and(|id| !ins.params.contains_key(id)) && !give_back(slot, param) {
+            return false;
+        }
+        slot.holds.swap_remove(i);
         if let Some(state) = slot.params.get_mut(param) {
             state.hold = None;
         }
@@ -1173,14 +1211,13 @@ fn release_inactive_holds(slot: &mut PluginSlot, ins: &soundcraft_model::Insert,
         if let Some(state) = slot.holds.get(i).and_then(|moved| slot.params.get_mut(moved.param)) {
             state.hold = Some(i);
         }
-        if plugin_param_id(slot, param).is_some_and(|id| !ins.params.contains_key(id)) {
-            give_back(slot, param);
-        }
     }
+    true
 }
 
-fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane, pos: Samples) {
-    let Some(param) = plugin_param_index(slot, name) else { return };
+/// False when the plugin's queue is full, as in [`drive_hold`].
+fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane, pos: Samples) -> bool {
+    let Some(param) = plugin_param_index(slot, name) else { return true };
     let index = match slot.params.get(param).and_then(|s| s.hold) {
         Some(i) => i,
         None => {
@@ -1188,7 +1225,7 @@ fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane,
             // Should that ever not hold, the lane goes undriven rather than allocate on this thread.
             let i = slot.holds.len();
             if i == slot.holds.capacity() {
-                return;
+                return true;
             }
             // Before the first write, so the lane can give the parameter back.
             note_own(slot, param);
@@ -1199,82 +1236,98 @@ fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane,
             i
         }
     };
-    drive_hold(slot, index, lane, pos);
+    drive_hold(slot, index, lane, pos)
 }
 
-fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: Samples) {
-    let Some((param, last, settled)) = slot.holds.get(index).map(|h| (h.param, h.last, h.settled)) else { return };
+/// False when the plugin's queue is full: the lane's value is sent again.
+fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: Samples) -> bool {
+    let Some((param, last, settled)) = slot.holds.get(index).map(|h| (h.param, h.last, h.settled)) else { return true };
     // An active lane has points, so the fallback is never used.
     let value = lane.value_at(pos, 0.0);
-    let Some(id) = plugin_param_id(slot, param) else { return };
+    let Some(id) = plugin_param_id(slot, param) else { return true };
     let changed = value.to_bits() != last.to_bits();
     // An editor edit moves the live value off what the plugin settled on. Comparing with the
     // raw lane target would stay true forever when the plugin clamps or rounds the write.
     let diverged = slot.plugin.param(id).is_some_and(|live| live_differs_from_lane(live, settled));
     if changed || diverged {
-        slot.plugin.set_param(id, value);
+        if slot.plugin.admit_param(id, value) == ParamAdmission::Retry {
+            return false;
+        }
         let settled_now = slot.plugin.param(id).unwrap_or(value);
         if let Some(hold) = slot.holds.get_mut(index) {
             hold.last = value;
             hold.settled = settled_now;
         }
     }
+    true
 }
 
-/// Sends each stored param to the plugin when it changed since last time. `value` maps the stored
-/// value to the one to play, and says whether a lane gives it: then it is also sent again when an
-/// edit in a third-party plugin's own window moved the plugin off it, as in [`drive_hold`].
-/// True when the stored keys are not the ones of last time: another insert's map may play on this
-/// instance now, so then every value is sent afresh.
-fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> (f32, bool)) -> bool {
-    let third_party = crate::is_third_party(&slot.id);
-    let mut keys_changed = slot.applied.len() > ins.params.len();
-    slot.applied.truncate(ins.params.len());
-    keys_changed |= ins.params.len() > slot.applied.len() && slot.applied.len() < slot.applied.capacity();
-    keys_changed |= ins.params.keys().zip(&slot.applied).any(|(k, &(param, _))| match param {
-        UNLISTED => plugin_param_index(slot, k).is_some(),
-        _ => plugin_param_id(slot, param) != Some(k.as_str()),
-    });
-    if keys_changed {
-        slot.applied.iter_mut().for_each(|(_, last)| *last = f32::NAN);
+/// Lines `applied` up with the stored keys. When they are not the ones of last time (another
+/// insert's map may play on this instance now), every value is sent afresh, and what the new map
+/// lacks is given back. Never grows `applied`: only keys the plugin lacks, added while the slot
+/// plays, can use up its room, and one that has no place is sent in every block.
+fn prepare_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert) {
+    let room = slot.applied.capacity();
+    let same = slot.applied.len() == ins.params.len().min(room)
+        && ins.params.keys().zip(&slot.applied).all(|(k, &(param, _))| match param {
+            UNLISTED => plugin_param_index(slot, k).is_none(),
+            _ => plugin_param_id(slot, param) == Some(k.as_str()),
+        });
+    if !same {
+        let mut applied = std::mem::take(&mut slot.applied);
+        applied.clear();
+        applied.extend(ins.params.keys().take(room).map(|k| (plugin_param_index(slot, k).unwrap_or(UNLISTED), f32::NAN)));
+        slot.applied = applied;
+        slot.deferred_target = 0;
     }
-    for (i, (k, v)) in ins.params.iter().enumerate() {
-        let (param, last) = match slot.applied.get(i) {
-            Some(&(UNLISTED, last)) if plugin_param_index(slot, k).is_none() => (UNLISTED, last),
-            Some(&(param, last)) if plugin_param_id(slot, param) == Some(k.as_str()) => (param, last),
-            // A key new at this place is sent, whatever value the place held before.
-            _ => {
-                keys_changed = true;
-                let fresh = (plugin_param_index(slot, k).unwrap_or(UNLISTED), f32::NAN);
-                let room = slot.applied.len() < slot.applied.capacity();
-                match slot.applied.get_mut(i) {
-                    Some(place) => *place = fresh,
-                    // Only keys the plugin lacks, added while the slot plays, can use up the room.
-                    // One that has no place is sent in every block rather than allocate here.
-                    None if room => slot.applied.push(fresh),
-                    None => {}
-                }
-                fresh
-            }
-        };
+    // Keys without a place are not compared, so any of them may have changed.
+    slot.give_back_due |= !same || ins.params.len() > room;
+}
+
+/// Sends the stored values in this part of the map that changed since last time. `value` maps the
+/// stored value to the one to play, and says whether a lane gives it: then it is also sent again when
+/// an edit in a third-party plugin's own window moved the plugin off it, as in [`drive_hold`].
+/// Stops at the first refusal for lack of room, and is false then.
+fn apply_values(
+    slot: &mut PluginSlot,
+    ins: &soundcraft_model::Insert,
+    range: std::ops::Range<usize>,
+    mut value: impl FnMut(&str, f32) -> (f32, bool),
+) -> bool {
+    if range.is_empty() {
+        return true;
+    }
+    let third_party = crate::is_third_party(&slot.id);
+    for (index, (k, v)) in ins.params.iter().enumerate().take(range.end).skip(range.start) {
+        let place = slot.applied.get(index).copied();
+        let (param, last) = place.unwrap_or_else(|| (plugin_param_index(slot, k).unwrap_or(UNLISTED), f32::NAN));
         let (val, by_lane) = value(k, *v);
         let settled = slot.params.get(param).and_then(|s| s.settled).filter(|_| by_lane && third_party);
         let diverged = settled.is_some_and(|settled| slot.plugin.param(k).is_some_and(|live| live_differs_from_lane(live, settled)));
+        // Only queue pressure keeps the target pending. A rejected ID or impossible mapping
+        // must not cost a host lookup on each unchanged audio block.
         if val.to_bits() != last.to_bits() || diverged {
             note_own(slot, param);
-            slot.plugin.set_param(k, val);
+            // Queue pressure is shared by the slot. Stop at the first refusal instead of
+            // asking a full queue about every pending target, even when it never drains.
+            // This bound is per apply_params call: delay-compensated aux/master inserts can
+            // be visited in both latency discovery and processing in a single audio block.
+            if slot.plugin.admit_param(k, val) == ParamAdmission::Retry {
+                slot.deferred_target = index;
+                return false;
+            }
             if let Some(state) = slot.params.get_mut(param) {
                 state.settled = (by_lane && third_party).then(|| slot.plugin.param(k).unwrap_or(val));
             }
             if k == crate::AUDITION_PARAM {
                 slot.solo_sent = Some(val);
             }
-            if let Some(place) = slot.applied.get_mut(i) {
+            if let Some(place) = slot.applied.get_mut(index) {
                 *place = (param, val);
             }
         }
     }
-    keys_changed
+    true
 }
 
 #[cfg(test)]
@@ -1288,6 +1341,9 @@ mod apply_params_tests {
         inner: Box<dyn Plugin>,
         info: &'static soundcraft_dsp::PluginInfo,
         sets: Arc<Mutex<Vec<(String, f32)>>>,
+        first: Option<ParamAdmission>,
+        retry_remaining: usize,
+        block_budget: Option<Arc<std::sync::atomic::AtomicUsize>>,
     }
 
     impl Plugin for Recorder {
@@ -1301,8 +1357,20 @@ mod apply_params_tests {
             self.inner.reset();
         }
         fn set_param(&mut self, id: &str, v: f32) -> bool {
+            self.admit_param(id, v) == ParamAdmission::Accepted
+        }
+        fn admit_param(&mut self, id: &str, v: f32) -> ParamAdmission {
             self.sets.lock().unwrap().push((id.to_string(), v));
-            true
+            if self.retry_remaining > 0 {
+                self.retry_remaining -= 1;
+                return ParamAdmission::Retry;
+            }
+            if let Some(budget) = &self.block_budget
+                && budget.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_err()
+            {
+                return ParamAdmission::Retry;
+            }
+            self.first.take().unwrap_or(ParamAdmission::Accepted)
         }
         fn param(&self, id: &str) -> Option<f32> {
             self.inner.param(id)
@@ -1316,9 +1384,21 @@ mod apply_params_tests {
         recorder_of(soundcraft_dsp::plugin_info("gain").unwrap())
     }
 
+    fn recorder_with_admission(first: Option<ParamAdmission>) -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
+        recorder_of_with_admission(soundcraft_dsp::plugin_info("gain").unwrap(), first)
+    }
+
     fn recorder_of(info: &'static soundcraft_dsp::PluginInfo) -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
+        recorder_of_with_admission(info, None)
+    }
+
+    fn recorder_of_with_admission(
+        info: &'static soundcraft_dsp::PluginInfo,
+        first: Option<ParamAdmission>,
+    ) -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
-        let plugin = Box::new(Recorder { inner: soundcraft_dsp::create(info.id).unwrap(), info, sets: Arc::clone(&sets) });
+        let inner = soundcraft_dsp::create(info.id).unwrap();
+        let plugin = Box::new(Recorder { inner, info, sets: Arc::clone(&sets), first, retry_remaining: 0, block_budget: None });
         (PluginSlot::new(info.id.into(), 2, plugin), sets)
     }
 
@@ -1789,6 +1869,137 @@ mod apply_params_tests {
     }
 
     #[test]
+    fn retries_the_same_target_after_a_setter_refusal() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track(t).unwrap();
+        let mut ins = Insert::new("gain");
+        ins.params.insert("gain".into(), 0.5);
+        let (mut slot, attempts) = recorder_with_admission(Some(ParamAdmission::Retry));
+
+        for _ in 0..3 {
+            apply_params(&mut slot, &ins, tr, 0, 0);
+        }
+        let attempted = attempts.lock().unwrap();
+        assert_eq!(attempted.as_slice(), &[("gain".to_string(), 0.5), ("gain".to_string(), 0.5)]);
+    }
+
+    #[test]
+    fn full_queue_bounds_attempts_without_losing_pending_targets() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let track = s.track(t).unwrap();
+        let mut insert = Insert::new("gain");
+        for key in ["a", "b", "c"] {
+            insert.params.insert(key.into(), 0.5);
+        }
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let plugin = Box::new(Recorder {
+            inner: soundcraft_dsp::create("gain").unwrap(),
+            info: soundcraft_dsp::plugin_info("gain").unwrap(),
+            sets: Arc::clone(&sets),
+            first: None,
+            retry_remaining: 3,
+            block_budget: None,
+        });
+        let mut slot = PluginSlot::new("gain".into(), 2, plugin);
+        slot.reserve_for(&insert);
+
+        for _ in 0..3 {
+            apply_params(&mut slot, &insert, track, 0, 0);
+        }
+        assert!(sets.lock().unwrap().iter().all(|(k, _)| k == "a"));
+        sets.lock().unwrap().clear();
+
+        apply_params(&mut slot, &insert, track, 0, 0);
+        apply_params(&mut slot, &insert, track, 0, 0);
+        assert_eq!(sets.lock().unwrap().as_slice(), &[("a".into(), 0.5), ("b".into(), 0.5), ("c".into(), 0.5)]);
+    }
+
+    #[test]
+    fn a_rejected_target_is_not_retried_until_its_value_changes() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let track = s.track(t).unwrap();
+        let mut insert = Insert::new("gain");
+        insert.params.insert("gain".into(), 0.5);
+        let (mut slot, attempts) = recorder_with_admission(Some(ParamAdmission::Rejected));
+        for _ in 0..8 {
+            apply_params(&mut slot, &insert, track, 0, 0);
+        }
+        insert.params.insert("gain".into(), 0.25);
+        for _ in 0..8 {
+            apply_params(&mut slot, &insert, track, 0, 0);
+        }
+        assert_eq!(attempts.lock().unwrap().as_slice(), &[("gain".into(), 0.5), ("gain".into(), 0.25)]);
+    }
+
+    /// Test a real DSP parameter through a host whose queue can temporarily be full.
+    struct QueueGain {
+        gain: Box<dyn Plugin>,
+        full: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Plugin for QueueGain {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            self.gain.info()
+        }
+        fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+            self.gain.prepare(sr, mb, ch);
+        }
+        fn reset(&mut self) {
+            self.gain.reset();
+        }
+        fn set_param(&mut self, id: &str, value: f32) -> bool {
+            self.admit_param(id, value) == ParamAdmission::Accepted
+        }
+        fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+            if self.full.load(std::sync::atomic::Ordering::Relaxed) { ParamAdmission::Retry } else { self.gain.admit_param(id, value) }
+        }
+        fn param(&self, id: &str) -> Option<f32> {
+            self.gain.param(id)
+        }
+        fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+            self.gain.process(io, frames);
+        }
+    }
+
+    fn gains_after_blocks(blocks: &[(bool, bool)]) -> Vec<f32> {
+        let mut session = Session::default();
+        let track = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let track = session.track_mut(track).unwrap();
+        let full = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let plugin = QueueGain { gain: soundcraft_dsp::create("gain").unwrap(), full: Arc::clone(&full) };
+        let mut slot = PluginSlot::new("gain".into(), 2, Box::new(plugin));
+        let insert = Insert::new("gain");
+        blocks
+            .iter()
+            .map(|&(automation, no_room)| {
+                track.automation = if automation { vec![lane(0, "gain", Some(-12.0))] } else { Vec::new() };
+                full.store(no_room, std::sync::atomic::Ordering::Relaxed);
+                apply_params(&mut slot, &insert, track, 0, 0);
+                slot.plugin.param("gain").unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_flat_unstored_lane_is_retried_after_queue_pressure() {
+        let values = gains_after_blocks(&[(true, true), (true, false), (true, false)]);
+        assert_ne!(values[0], values[1]);
+        assert_eq!(values[1], -12.0);
+        assert_eq!(values[1], values[2]);
+    }
+
+    #[test]
+    fn an_unstored_lane_gives_back_its_original_value_after_queue_pressure() {
+        let values = gains_after_blocks(&[(false, false), (true, false), (false, true), (false, false)]);
+        assert_ne!(values[0], values[1]);
+        assert_eq!(values[1], values[2]);
+        assert_eq!(values[0], values[3]);
+    }
+
+    #[test]
     fn an_audition_plays_over_the_stored_solo_and_its_lane_until_cleared() {
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
@@ -1915,7 +2126,14 @@ mod apply_params_tests {
         slot.id = "clap:fixture.gain".into();
         let mut loaded = soundcraft_dsp::create("gain").unwrap();
         loaded.set_param("gain", -3.0);
-        slot.plugin = Box::new(Recorder { inner: loaded, info: slot.plugin.info(), sets: Arc::clone(&sets) });
+        slot.plugin = Box::new(Recorder {
+            inner: loaded,
+            info: slot.plugin.info(),
+            sets: Arc::clone(&sets),
+            first: None,
+            retry_remaining: 0,
+            block_budget: None,
+        });
         apply_params(&mut slot, &edited, tr, 0, 0);
         sets.lock().unwrap().clear();
         apply_params(&mut slot, &saved, tr, 0, 0);
@@ -1966,6 +2184,157 @@ mod apply_params_tests {
         slot.audition = None;
         apply_params(&mut slot, &legacy, tr, 0, 0);
         assert_eq!(solo(&sets), Some(0.0), "the plugin no longer plays band 2");
+    }
+
+    #[test]
+    fn deferred_stored_target_is_not_starved_by_changing_earlier_lanes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let budget = Arc::new(AtomicUsize::new(768));
+        let recorder = Recorder {
+            inner: soundcraft_dsp::create("gain").unwrap(),
+            info: soundcraft_dsp::plugin_info("gain").unwrap(),
+            sets: Arc::clone(&sets),
+            first: None,
+            retry_remaining: 0,
+            block_budget: Some(Arc::clone(&budget)),
+        };
+        let mut slot = PluginSlot::new("clap:fixture.many-params".into(), 2, Box::new(recorder));
+        let mut ins = Insert::new("clap:fixture.many-params");
+        for i in 1000..1768 {
+            let key = i.to_string();
+            ins.params.insert(key.clone(), 0.0);
+            let mut l = lane(0, &key, Some(1.0));
+            l.set_point(1, 2.0);
+            l.set_point(2, 3.0);
+            tr.automation.push(l);
+        }
+        ins.params.insert("1768".into(), 42.0);
+        slot.reserve_for(&ins);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert!(slot.applied[768].1.is_nan());
+        assert_eq!(sets.lock().unwrap().len(), 769, "one refused target is enough");
+        sets.lock().unwrap().clear();
+        budget.store(768, Ordering::Relaxed);
+        apply_params(&mut slot, &ins, tr, 0, 1);
+        assert_eq!(slot.applied[768].1, 42.0);
+        let attempted = sets.lock().unwrap();
+        assert_eq!(attempted.first().unwrap(), &("1768".into(), 42.0));
+        assert_eq!(attempted[1], ("1000".into(), 2.0), "the wrap still evaluates the correct automation lane");
+        assert_eq!(attempted.len(), 769);
+    }
+
+    // Use three real parameter IDs and a one-write queue to model repeated drains.
+    fn admitted_after_drains(stored: usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut session = Session::default();
+        let t = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let track = session.track_mut(t).unwrap();
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let budget = Arc::new(AtomicUsize::new(0));
+        let recorder = Recorder {
+            inner: soundcraft_dsp::create("cleanq").unwrap(),
+            info: soundcraft_dsp::plugin_info("cleanq").unwrap(),
+            sets: Arc::clone(&sets),
+            first: None,
+            retry_remaining: 0,
+            block_budget: Some(Arc::clone(&budget)),
+        };
+        let mut slot = PluginSlot::new("clap:fixture.pressure".into(), 2, Box::new(recorder));
+        let mut insert = Insert::new(&slot.id);
+        let mut ids = slot.plugin.info().params.iter().take(3).map(|p| p.id).collect::<Vec<_>>();
+        ids.sort_unstable();
+        for (i, &id) in ids.iter().enumerate() {
+            if i < stored {
+                insert.params.insert(id.into(), 0.0);
+            }
+            let mut l = lane(0, id, Some(1.0));
+            if i < 2 {
+                l.set_point(3, 4.0);
+            }
+            track.automation.push(l);
+        }
+        // The last lane is flat. It must get a turn, then yield to the changing lanes again.
+        for (pos, expected) in (0..).zip(ids.iter().chain(ids.first())) {
+            budget.store(1, Ordering::Relaxed);
+            apply_params(&mut slot, &insert, track, 0, pos);
+            let mut attempts = sets.lock().unwrap();
+            assert_eq!(attempts[0].0, *expected, "first admitted on visit {pos}");
+            assert!(attempts.len() <= 2, "stop after the first refusal");
+            attempts.clear();
+        }
+    }
+
+    #[test]
+    fn unstored_lane_progresses_when_stored_targets_saturate_the_queue() {
+        admitted_after_drains(2);
+    }
+
+    #[test]
+    fn unstored_lane_progresses_when_earlier_lanes_saturate_the_queue() {
+        admitted_after_drains(0);
+    }
+
+    /// A third-party gain at -3 dB of its own with a queue that takes `budget` more values, and what
+    /// it was sent.
+    fn pressed_gain() -> (PluginSlot, Arc<std::sync::atomic::AtomicUsize>, Arc<Mutex<Vec<(String, f32)>>>) {
+        let budget = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let mut inner = soundcraft_dsp::create("gain").unwrap();
+        inner.set_param("gain", -3.0);
+        let info = inner.info();
+        let plugin = Recorder { inner, info, sets: Arc::clone(&sets), first: None, retry_remaining: 0, block_budget: Some(Arc::clone(&budget)) };
+        (PluginSlot::new("clap:fixture.gain".into(), 2, Box::new(plugin)), budget, sets)
+    }
+
+    /// A stored value that goes away while the plugin's queue is full: the plugin gets its own value
+    /// back once there is room, and only once.
+    #[test]
+    fn a_dropped_stored_value_is_given_back_after_queue_pressure() {
+        use std::sync::atomic::Ordering;
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let (mut slot, budget, sets) = pressed_gain();
+        let mut ins = Insert::new("clap:fixture.gain");
+        ins.params.insert("gain".into(), 6.0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        ins.params.clear();
+        budget.store(0, Ordering::Relaxed);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        budget.store(9, Ordering::Relaxed);
+        for _ in 0..2 {
+            apply_params(&mut slot, &ins, tr, 0, 0);
+        }
+        let own = ("gain".to_string(), -3.0);
+        assert_eq!(*sets.lock().unwrap(), [("gain".to_string(), 6.0), own.clone(), own], "stored, refused, given back");
+    }
+
+    /// A lane takes over from a stored value but goes away before the full queue let it start.
+    #[test]
+    fn a_lane_that_never_got_through_a_full_queue_does_not_keep_the_plugins_own_value() {
+        use std::sync::atomic::Ordering;
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let (mut slot, budget, sets) = pressed_gain();
+        let mut ins = Insert::new("clap:fixture.gain");
+        ins.params.insert("gain".into(), 6.0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        // The new key comes first and is refused, so the lane has no turn yet.
+        ins.params.clear();
+        ins.params.insert("a".into(), 1.0);
+        tr.automation = vec![lane(0, "gain", Some(9.0))];
+        budget.store(0, Ordering::Relaxed);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert!(slot.holds.is_empty());
+        tr.automation.clear();
+        budget.store(9, Ordering::Relaxed);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert!(sets.lock().unwrap().contains(&("gain".to_string(), -3.0)), "{:?}", sets.lock().unwrap());
     }
 
     #[test]

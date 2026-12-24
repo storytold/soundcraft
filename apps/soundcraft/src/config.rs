@@ -76,6 +76,11 @@ pub fn save_ui(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState) -> Resu
     let mut saved = ui.clone();
     saved.plugin_windows.clear();
     saved.status.clear();
+    // Shortcuts changed in the open Keyboard Shortcuts dialog are in force but not accepted: the file keeps what Cancel
+    // there goes back to, so a quit with the dialog open cannot make them permanent.
+    if let Some(before) = &ui.shortcut_edit {
+        saved.shortcuts = before.clone();
+    }
     saved.docking_version = docking::LAYOUT_VERSION;
     let bytes = serde_json::to_vec_pretty(&saved).map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_UI_BYTES {
@@ -102,6 +107,29 @@ pub fn save_ui(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState) -> Resu
 #[cfg(test)]
 mod config_tests {
     use super::*;
+
+    /// A quit with the Keyboard Shortcuts dialog open: what was changed there and not accepted is in force, but the file
+    /// keeps the shortcuts Cancel goes back to.
+    #[test]
+    fn shortcuts_changed_in_the_open_dialog_are_not_saved_until_accepted() {
+        use soundcraft_ui_egui::{Services, SoundApp};
+        let directory = std::env::temp_dir().join(format!("soundcraft-shortcut-prefs-{}", std::process::id()));
+        let path = directory.join("ui.json");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.ui.shortcuts.set("session.save", Some("Cmd+Alt+F9")).unwrap();
+        let accepted = app.ui.shortcuts.clone();
+        app.ui.shortcut_edit = Some(accepted.clone());
+        app.ui.shortcuts.set("window.shortcuts", Some("Cmd+Alt+K")).unwrap();
+        assert_ne!(app.ui.shortcuts, accepted);
+        save_ui(&path, &app.ui).unwrap();
+        assert_eq!(load_ui(&path).unwrap().unwrap().shortcuts, accepted, "the unaccepted change is not saved");
+        assert_ne!(app.ui.shortcuts, accepted, "and it stays in force while the dialog is open");
+        app.ui.shortcut_edit = None;
+        save_ui(&path, &app.ui).unwrap();
+        assert_eq!(load_ui(&path).unwrap().unwrap().shortcuts, app.ui.shortcuts, "accepted, it is saved");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn native_file_reload_preserves_edit_mix_and_hidden_floating_panels() {
