@@ -716,18 +716,20 @@ fn lock_tries() -> MutexGuard<'static, Tries> {
 /// How the try of `desc` went: the one kept on disk, or made since the app started, else a new one.
 fn outcome_of_try(config: &'static Config, desc: &Vst3Descriptor) -> Result<Outcome, Refused> {
     let key = (desc.id.clone(), desc.path.clone());
-    let now = stamp(&desc.path);
+    let mut now = stamp(&desc.path);
     let mut tries = lock_tries();
     loop {
         match tries.of.get(&key) {
             Some(TryNow { outcome: Some(outcome), stamp, .. }) if *stamp == now => return Ok(outcome.clone()),
             Some(TryNow { outcome: None, .. }) => {}
             _ => {
-                if let Some(kept) = kept_try(config, desc, now) {
-                    return Ok(kept);
-                }
                 tries.started += 1;
                 let number = tries.started;
+                if let Some(kept) = kept_try(config, desc, now) {
+                    // Remembered: this is asked for every plugin on show.
+                    tries.of.insert(key, TryNow { number, stamp: now, outcome: Some(kept.clone()) });
+                    return Ok(kept);
+                }
                 let trial = desc.clone();
                 let spawned = std::thread::Builder::new().name("vst3-try".into()).spawn(move || run_try(config, &trial, number));
                 if let Err(e) = spawned {
@@ -740,15 +742,23 @@ fn outcome_of_try(config: &'static Config, desc: &Vst3Descriptor) -> Result<Outc
             return Err(Refused::Trying);
         }
         tries = TRY_ENDED.wait(tries).unwrap_or_else(PoisonError::into_inner);
+        // The file may have been replaced during a long try: that one is tried too.
+        now = stamp(&desc.path);
     }
 }
 
 /// What is kept on disk of an earlier try of `desc`, whose file is `now`.
 fn kept_try(config: &Config, desc: &Vst3Descriptor, now: Option<Stamp>) -> Option<Outcome> {
-    // A crash can be SoundCraft's doing, so another version tries again.
-    let holds = |t: &Try| matches!(t.outcome, Outcome::Found(_)) || t.version == env!("CARGO_PKG_VERSION");
+    // A crash can be SoundCraft's doing, so another build tries again.
+    let holds = |t: &Try| matches!(t.outcome, Outcome::Found(_)) || t.version == this_build(config);
     let same = |t: &Try| t.id == desc.id && t.path.0 == desc.path && Some(t.stamp) == now && holds(t);
     read_tries(&tries_file(config.cache.as_deref()?)).into_iter().find(same).map(|t| t.outcome)
+}
+
+/// Tells this build of SoundCraft from the others. Nightly builds share a version, so the app's own file counts too.
+fn this_build(config: &Config) -> String {
+    let file = stamp(&config.exe).map(|s| format!(" {}-{}", s.size, s.modified_ns)).unwrap_or_default();
+    format!("{}{file}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Try `number`, on its own thread: runs the helper, and keeps how it went unless the try was forgotten meanwhile.
@@ -778,7 +788,7 @@ fn run_try(config: &Config, desc: &Vst3Descriptor, number: u64) {
     {
         if let (Some(cache), Some(stamp), Some(outcome)) = (&config.cache, t.stamp, kept) {
             let (id, path) = (desc.id.clone(), NativePath(desc.path.clone()));
-            keep_try(&tries_file(cache), Try { id, path, stamp, version: env!("CARGO_PKG_VERSION").into(), outcome });
+            keep_try(&tries_file(cache), Try { id, path, stamp, version: this_build(config), outcome });
         }
         t.outcome = Some(outcome);
     }
@@ -837,7 +847,12 @@ pub(crate) fn forget_tries(bundle: Option<&Path>) {
 
 fn forget_tries_in(file: &Path, bundle: Option<&Path>) {
     let Some(bundle) = bundle else {
-        let _ = std::fs::remove_file(file);
+        if let Err(e) = std::fs::remove_file(file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("removing {}: {e}", file.display());
+            write_tries(file, &[]);
+        }
         return;
     };
     let mut tries = read_tries(file);

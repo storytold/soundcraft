@@ -182,7 +182,7 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
             if heard.contains(&t.id) {
                 continue;
             }
-            let muted = muted(t) || !fader_opens(s, t, range);
+            let muted = muted(t) || muted_throughout(t, range) || !fader_opens(s, t, range);
             let sent =
                 |(slot, send): (usize, &SendSlot)| routes.contains(&send.target) && (!muted || send.pre_fader) && send_opens(s, t, slot, send, range);
             if (!muted && routes.contains(&t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
@@ -212,6 +212,16 @@ fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range
         .filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty())
         .map_or(Level::Fixed(send.level_db), |l| Level::Lane(l, send.level_db));
     ever_opens(&[level], range)
+}
+
+/// Whether the mute automation of `t` keeps it muted all through `range`. Between its points a lane stays between their values.
+fn muted_throughout(t: &Track, range: Range) -> bool {
+    let last = range.end.saturating_sub(1).max(range.start);
+    let inside = |at: soundcraft_time::Samples| range.start <= at && at < last;
+    crate::strip::mute_automation_at(t).is_some_and(|muted| {
+        let points = t.lane(&AutoParam::Mute).map(|l| l.points.as_slice()).unwrap_or_default();
+        muted(range.start) && muted(last) && points.iter().filter(|p| inside(p.at)).all(|p| muted(p.at) && p.value >= 0.5)
+    })
 }
 
 /// Whether the fader of `t`, with its trim automation and its VCA master, is above silence anywhere in `range`.

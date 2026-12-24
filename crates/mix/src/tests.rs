@@ -1579,6 +1579,18 @@ fn a_render_names_the_plugins_missing_from_it() {
     assert_eq!(missing(&s, None), []);
     s.track_mut(synth).unwrap().lane_mut(&AutoParam::SendMute(0)).set_point(0, 0.0);
     assert_eq!(missing(&s, None), the_synth, "automation opens the send");
+    // Mute automation silences it like the mute itself, unless it opens somewhere in the range.
+    s.track_mut(synth).unwrap().mixer.mute = false;
+    s.track_mut(synth).unwrap().mixer.sends[0] = None;
+    assert_eq!(missing(&s, None), the_synth);
+    for (at, value) in [(0, 1.0), (32, 0.0)] {
+        s.track_mut(synth).unwrap().lane_mut(&AutoParam::Mute).set_point(at, value);
+    }
+    assert_eq!(missing(&s, None), the_synth, "it is heard from halfway on");
+    s.track_mut(synth).unwrap().lane_mut(&AutoParam::Mute).set_point(32, 1.0);
+    assert_eq!(missing(&s, None), []);
+    s.track_mut(synth).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
+    assert_eq!(missing(&s, None), the_synth, "the lane isn't read");
 }
 
 #[test]

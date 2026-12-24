@@ -73,9 +73,12 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
         ui.add(egui::Label::new(line));
     }
     if let Some(i) = picked {
+        let undos = n.saturating_sub(i + 1);
         // Going back to a step leaves out what waits to come after it.
-        app.drop_waiting_picks();
-        for _ in 0..n.saturating_sub(i + 1) {
+        if undos > 0 {
+            app.drop_waiting_picks();
+        }
+        for _ in 0..undos {
             let _ = app.run("edit.undo", json!({}));
         }
     }

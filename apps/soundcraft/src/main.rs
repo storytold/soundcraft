@@ -385,11 +385,25 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     Some(early.passthrough_args)
 }
 
+/// For a helper that tries a plugin: macOS lists it as an app of its own once the plugin touches the window system. As an
+/// accessory it gets no Dock icon, and a window the plugin opens (a licence dialog, say) can still be used.
+#[cfg(target_os = "macos")]
+fn stay_out_of_the_dock() {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    if let Some(main_thread) = objc2::MainThreadMarker::new() {
+        NSApplication::sharedApplication(main_thread).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    }
+}
+
 fn main() -> eframe::Result {
     // A plugin-scan helper, started by the app itself to load one plugin file out of process
     // (`soundcraft_vst3_host::isolated`): answer and exit before anything else, so it never opens
     // a window, the user's log file or a launch profile.
     let helper_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if helper_args.get(2).is_some_and(|arg| arg == soundcraft_clap_host::isolated::TRY_ARG) {
+        stay_out_of_the_dock();
+    }
     if let Some(code) =
         soundcraft_vst3_host::isolated::worker_main(&helper_args).or_else(|| soundcraft_clap_host::isolated::worker_main(&helper_args))
     {

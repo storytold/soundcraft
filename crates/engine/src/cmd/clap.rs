@@ -65,8 +65,12 @@ pub fn no_plugin(id: &str) -> String {
     let name = hosted_plugin_name(id);
     // The name for people, the id for scripts.
     let plugin = if name == id { format!("`{id}`") } else { format!("{name} (`{id}`)") };
-    if soundcraft_mix::plugin_trying(id) {
+    // Its try can have ended since the caller asked: then it can be used now.
+    if soundcraft_mix::plugin_trying(id) || plugin_info(id).is_some() {
         return format!("cannot use plugin {plugin} yet: it is still being tried or loaded before its first use");
+    }
+    if id.starts_with(soundcraft_au_host::ID_PREFIX) {
+        return format!("cannot use plugin {plugin}: the Audio Unit isn't installed here or couldn't be loaded");
     }
     soundcraft_clap_host::failure_reason(id)
         .or_else(|| soundcraft_vst3_host::failure_reason(id))

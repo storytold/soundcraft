@@ -262,7 +262,8 @@ fn reads_file(params: &Value, destination: &Path) -> bool {
 /// Whether a bounce is on its way to replacing a file `params` asks to import: it would read the
 /// mix, not the file it was asked for. The status line says so.
 fn refuse_bounce_destination(app: &mut SoundApp, params: &Value) -> bool {
-    let conflict = app.bounce.as_ref().is_some_and(|job| reads_file(params, job.path()));
+    let file = app.bounce.as_ref().map(|job| job.path()).or_else(|| app.waiting_bounce().map(|(_, file)| file));
+    let conflict = file.is_some_and(|file| reads_file(params, file));
     if conflict {
         app.ui.say(crate::localization::text("A bounce is writing that file: import it when the bounce has finished").to_owned());
     }
@@ -359,7 +360,7 @@ fn place_ready(app: &mut SoundApp, job: Queued, decoded: soundcraft_engine::io::
 
 /// Starts the next import, and places a finished one. Called every frame from `logic`.
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
-    if app.bounce.is_some() {
+    if crate::bounce::under_way(app) {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]

@@ -18,6 +18,8 @@ fn made() -> Vec<u32> {
 
 /// Starts as the app does, with the fixture found: the ids of its gain and its synth.
 fn start() -> (String, String) {
+    // Only the fixture, never the plugins installed here.
+    host::set_system_folders(false);
     host::isolated::enable(std::env::current_exe().expect("test binary"), Some(var("CACHE").join("scan.json")));
     host::add_search_dir(&var("FIXTURE_DIR"));
     let id = |name: &str| host::scan().into_iter().find(|d| d.name == name).expect("fixture").id;
@@ -64,11 +66,28 @@ fn third_launch() {
     assert_eq!(made()[before..], [std::process::id()], "no helper for a plugin that worked before");
 }
 
+/// Nothing changed but SoundCraft itself.
+fn another_build() {
+    let (_, synth) = start();
+    let before = made().len();
+    assert!(host::plugin_info(&synth).is_none());
+    assert_eq!(made().len(), before + 1, "a plugin that crashed another build is tried again");
+}
+
 fn after_an_update() {
     let (gain, _) = start();
     let before = made().len();
     assert!(host::plugin_info(&gain).is_some());
     assert_eq!(made().len(), before + 2, "a changed plugin is tried again");
+}
+
+/// Has the plugins made from now on wait until [`let_go`].
+fn hold() {
+    let _ = std::fs::remove_file(var("PLUGIN_FIXTURE_GATE"));
+}
+
+fn let_go() {
+    std::fs::write(var("PLUGIN_FIXTURE_GATE"), "").expect("open the gate");
 }
 
 /// A thread that must not stand still, such as the window's, goes on while a plugin is tried, and gets it afterwards.
@@ -77,26 +96,33 @@ fn a_window_goes_on() {
     host::rescan();
     let before = made().len();
     host::set_waiting(false);
+    hold();
     assert!(host::plugin_info(&gain).is_none() && host::instantiate(&gain).is_err(), "not there yet");
     assert!(host::trying(&gain) && host::tries() == (1, 0));
     assert_eq!(host::failure_reason(&gain), None, "it didn't fail");
     // A bounce started meanwhile waits for that same try.
     let id = gain.clone();
-    assert!(std::thread::spawn(move || host::instantiate(&id).is_ok()).join().expect("the bounce"), "nothing goes out without it");
+    let bounce = std::thread::spawn(move || host::instantiate(&id).is_ok());
+    let_go();
+    assert!(bounce.join().expect("the bounce"), "nothing goes out without it");
     assert!(!host::trying(&gain) && host::tries() == (0, 1));
     assert!(host::plugin_info(&gain).is_some(), "and the window has it too");
     let by = made().split_off(before);
     assert_eq!(by.iter().filter(|&&p| p != std::process::id()).count(), 1, "one helper for both: {by:?}");
 
+    hold();
     assert!(host::plugin_info(&synth).is_none() && host::trying(&synth));
+    let_go();
     while host::trying(&synth) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(host::plugin_info(&synth).is_none() && !host::trying(&synth), "it crashed: not tried again on its own");
     assert!(host::failure_reason(&synth).is_some_and(|why| why.contains("crashed")));
     host::rescan();
+    hold();
     assert!(host::plugin_info(&synth).is_none() && host::trying(&synth), "but it is after a rescan");
     assert_eq!(host::failure_reason(&synth), None, "and what the last try said is gone");
+    let_go();
 }
 
 /// A thread that takes turns loads one new plugin in each.
@@ -153,6 +179,9 @@ fn app(case: &str, dir: &Path, cache: &Path) -> Command {
     if case != "a-window-takes-turns" {
         app.env("PLUGIN_FIXTURE_CRASH", "1");
     }
+    if case == "a-window-goes-on" {
+        app.env("PLUGIN_FIXTURE_GATE", cache.join("gate"));
+    }
     app
 }
 
@@ -171,6 +200,27 @@ fn copy(from: &Path, to: &Path) {
         } else {
             std::fs::copy(&from, &to).expect("copy the fixture");
         }
+    }
+}
+
+/// Has what was kept of the tries look as if another build of the same version had made them.
+fn another_builds_tries(cache: &Path) {
+    let ours = format!("\"{} ", env!("CARGO_PKG_VERSION"));
+    let mut changed = 0;
+    for file in std::fs::read_dir(cache).expect("cache").flatten().map(|e| e.path()).filter(|p| p.is_file()) {
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        changed += text.matches(&ours).count();
+        std::fs::write(&file, text.replace(&ours, &format!("{ours}1"))).expect("write the tries");
+    }
+    assert!(changed > 0, "no try was kept");
+}
+
+/// A folder of this test's own, gone with it, also when it fails.
+struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -198,24 +248,28 @@ fn main() {
         Some("first-launch") => first_launch(),
         Some("next-launch") => next_launch(),
         Some("third-launch") => third_launch(),
+        Some("another-build") => another_build(),
         Some("after-an-update") => after_an_update(),
         Some("a-window-goes-on") => a_window_goes_on(),
         Some("a-window-takes-turns") => a_window_takes_turns(),
         Some("a-plugin-hangs") => a_plugin_hangs(),
         _ => {
-            let cache = std::env::temp_dir().join(format!("soundcraft-clap-first-use-{}", std::process::id()));
+            let folder = Folder(std::env::temp_dir().join(format!("soundcraft-clap-first-use-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&folder.0);
+            let cache = folder.0.clone();
             let dir = cache.join("plugins");
             copy(common::fixture_dir(), &dir);
             for case in ["first-launch", "next-launch", "third-launch"] {
                 launch(case, &dir, &cache);
             }
+            another_builds_tries(&cache);
+            launch("another-build", &dir, &cache);
             touch(&dir);
             launch("after-an-update", &dir, &cache);
             launch("a-window-goes-on", &dir, &cache);
             launch("a-window-takes-turns", &dir, &cache);
             touch(&dir);
             a_killed_app_leaves_no_helper(&dir, &cache);
-            let _ = std::fs::remove_dir_all(&cache);
             println!("first_use: ok");
         }
     }

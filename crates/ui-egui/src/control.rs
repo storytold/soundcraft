@@ -622,6 +622,10 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            // A script names a plugin by its slot or its automation lane too, and can't tell that it is still being tried:
+            // its command waits for that.
+            let lane = params.get("param").and_then(Value::as_str).is_some_and(|param| param.starts_with("plugin:"));
+            let _wait = (lane || params.get("slot").is_some()).then(|| soundcraft_mix::TryWaiting::set(true));
             match app.run(id, params) {
                 Ok(v) => ok(v),
                 Err(e) => err(e),

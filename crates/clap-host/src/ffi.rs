@@ -144,6 +144,13 @@ pub(crate) fn end_now() -> ! {
         // SAFETY: no pointers are passed, and the pseudo handle of this process is always valid and is not closed.
         unsafe { TerminateProcess(GetCurrentProcess(), 1) };
     }
+    // So does it on macOS. `_exit` runs no exit code either.
+    #[cfg(unix)]
+    // SAFETY: ends the process without returning, and takes no pointers.
+    unsafe {
+        libc::_exit(1)
+    }
+    #[cfg(not(unix))]
     std::process::abort()
 }
 

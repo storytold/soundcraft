@@ -99,6 +99,8 @@ pub fn submenus(app: &mut SoundApp) -> [Contents; 2] {
 /// no longer has selected, or to a MIDI track that has since been left with its instrument only in an insert, and
 /// the status line says so.
 pub fn run(app: &mut SoundApp, action: &Action) {
+    // As in [`super::invoke_menu`].
+    let _no_wait = soundcraft_mix::TryWaiting::set(false);
     if app.ui.show_preferences {
         return;
     }

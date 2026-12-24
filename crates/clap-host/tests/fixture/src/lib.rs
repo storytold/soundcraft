@@ -700,11 +700,20 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
 
 /// For the tests of plugins tried in a helper process: a process that makes a plugin adds its process id to the
 /// file `PLUGIN_FIXTURE_LOG` names, and the synth crashes the process making it while `PLUGIN_FIXTURE_CRASH` is set.
+/// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (for half a minute at most).
 /// While `PLUGIN_FIXTURE_HANG` names a file, making a plugin takes a minute, and the file grows as long as the process lives.
 fn note_made(synth: bool) {
     if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_LOG") {
         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture log");
         writeln!(log, "{}", std::process::id()).expect("fixture log");
+    }
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_GATE") {
+        for _ in 0..3000 {
+            if std::path::Path::new(&path).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
     if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_HANG") {
         let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");

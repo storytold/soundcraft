@@ -572,12 +572,18 @@ pub(crate) struct WaitingPick {
     /// The slot it was picked for, and the plugin that held it then.
     pub slot: Option<(TrackId, usize)>,
     pub held: Option<String>,
+    /// The state generation of the slot then: another one means that its plugin was replaced, by the same one too.
+    pub generation: u64,
+    /// The folders its script may use. `None` for what the user picked in the window.
+    pub roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
     /// The session it was picked in.
     pub epoch: u64,
     /// The newest Undo step then ([`Engine::newest_step`]).
-    pub step: Option<std::sync::Arc<soundcraft_model::Session>>,
+    pub step: Option<u64>,
     /// Not a pick, but a render started after one, which waits for its plugin.
     pub render: bool,
+    /// The file of the bounce that waits, when it is one: it shows its progress window meanwhile.
+    pub bounce: Option<std::path::PathBuf>,
     /// Why it didn't go in, once that is known.
     pub lost: std::rc::Rc<std::cell::OnceCell<String>>,
     /// `lost` of the picks that waited when this was asked for.

@@ -400,12 +400,16 @@ fn pick_insert_instrument_now(app: &mut SoundApp, id: TrackId, plugin: &str) {
 /// window, and the status line says how many tracks took it and why the others didn't. The plugin the
 /// slot already holds is only opened: inserting it again would reset its settings (#2563).
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
+    // The tracks chosen now, whatever is selected once the plugin has been tried.
     let tracks = match insert_reach(ui.input(|i| i.modifiers)) {
         Reach::One => None,
-        Reach::All => Some(json!("all")),
+        Reach::All => Some(app.engine.session().tracks.iter().map(|t| t.id).collect()),
         Reach::Selected => {
-            let selected = app.engine.target_tracks();
-            Some(if selected.contains(&id) { json!("selected") } else { json!(std::iter::once(id).chain(selected).map(|t| t.0).collect::<Vec<_>>()) })
+            let mut selected = app.engine.target_tracks();
+            if !selected.contains(&id) {
+                selected.insert(0, id);
+            }
+            Some(selected)
         }
     };
     ui.close();
@@ -415,21 +419,26 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
 }
 
 /// Carries out [`pick_insert`]: `tracks` when it goes on more than the slot's own.
-fn insert_picked(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str, tracks: Option<serde_json::Value>) {
+fn insert_picked(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str, tracks: Option<Vec<TrackId>>) {
     match tracks {
         None if pick_held(app, id, slot, plugin) => {}
         None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
             Ok(_) => app.defer_open((id, slot), true, false),
             Err(e) => app.ui.status = crate::localization::error_text(&e),
         },
-        Some(tracks) => match app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
-            Ok(r) => {
-                app.ui.status = insert_summary(&r);
-                app.ui.announcement = app.ui.status.clone();
-                app.ui.announcements += 1;
+        Some(mut tracks) => {
+            // Without those deleted meanwhile.
+            tracks.retain(|t| app.engine.session().track(*t).is_some());
+            let tracks: Vec<u64> = tracks.iter().map(|t| t.0).collect();
+            match app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
+                Ok(r) => {
+                    app.ui.status = insert_summary(&r);
+                    app.ui.announcement = app.ui.status.clone();
+                    app.ui.announcements += 1;
+                }
+                Err(e) => app.ui.status = crate::localization::error_text(&e),
             }
-            Err(e) => app.ui.status = crate::localization::error_text(&e),
-        },
+        }
     }
 }
 

@@ -3290,3 +3290,34 @@ fn live_toggles_can_leave_mix_groups_out() {
         }
     }
 }
+
+/// While a plugin is tried nobody knows its parameters: automation goes on in the lanes it has, and starts none that
+/// may turn out to be another parameter's.
+#[test]
+fn a_plugin_being_tried_gets_no_new_lanes() {
+    crate::cmd::clap::leave_out_system_plugin_folders();
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({})).unwrap();
+    let t = e.session().tracks[0].id;
+    let id = "clap:test.tried-for-automation";
+    let write = |e: &mut Engine, param: &str| {
+        e.execute("automation.write_range", &json!({"track": t.0, "param": format!("plugin:a:{param}"), "start": 0, "end": 50, "value": 0.5}))
+    };
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "gain"})).unwrap();
+    e.session_mut().track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().plugin = id.into();
+    write(&mut e, "7").unwrap();
+    let lanes = |e: &Engine| e.session().track(t).unwrap().automation.len();
+    let before = lanes(&e);
+
+    soundcraft_dsp::load_turn::put_off(id);
+    write(&mut e, "7").unwrap();
+    assert!(write(&mut e, "Cutoff").unwrap_err().to_string().contains("yet"));
+    let all = json!({"track": t.0, "start": 0, "end": 50});
+    let refused = e.execute("automation.write_to_all", &all).unwrap_err().to_string();
+    assert!(refused.contains("yet"), "its value isn't in the session: {refused}");
+    e.session_mut().track_mut(t).unwrap().view = "plugin:a:7".into();
+    assert!(e.execute("automation.write_to_current", &all).unwrap_err().to_string().contains("yet"));
+    assert_eq!(lanes(&e), before);
+    soundcraft_dsp::load_turn::done(id);
+    e.execute("automation.write_to_all", &all).unwrap();
+}

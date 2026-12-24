@@ -856,6 +856,8 @@ pub fn refuse_while_recording(app: &mut SoundApp, id: &str) -> Option<String> {
 /// Menu-style invocation: may open a dialog. A command that waits for the take being recorded is refused
 /// ([`refuse_while_recording`]); a caller that reports to someone checks that first.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    // The macOS menu bar comes here outside an update: the window never stands still for a plugin's try.
+    let _no_wait = soundcraft_mix::TryWaiting::set(false);
     // The native application menu is still accessible during publication. Treat its
     // Quit like a window close, deferring the ordinary save decision until success.
     if id == "app.quit" && crate::bounce::defer_close(app) {

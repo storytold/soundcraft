@@ -1,8 +1,8 @@
 use super::{SoundApp, TrackId, Value, json, mix_window};
 use crate::QueuedInstrumentParam;
 use std::cell::OnceCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
@@ -308,9 +308,12 @@ impl SoundApp {
             plugin: plugin.to_string(),
             slot,
             held,
+            generation: slot.map_or(0, |(t, s)| self.engine.state_generation(t, s)),
+            roots: soundcraft_engine::file_access::current(),
             epoch: self.doc_epoch,
             step: self.engine.newest_step(),
             render: false,
+            bounce: None,
             lost: Default::default(),
             after: self.picks_so_far(),
             window: self.reusable_plugin_window(),
@@ -329,14 +332,17 @@ impl SoundApp {
         self.settle_try_notes(taken_back_note());
     }
 
-    /// Once no pick waits any more, a status line or plugin panel that still says one does says `outcome` instead.
+    /// Once no pick (or no render) waits any more, a status line or plugin panel that still says one does says `outcome`
+    /// instead.
     pub(super) fn settle_try_notes(&mut self, outcome: &str) {
-        if self.waiting_picks.iter().any(|p| !p.render && p.epoch == self.doc_epoch) {
-            return;
-        }
-        for note in [&mut self.ui.status, &mut self.plugin_browser.note, &mut self.plugin_slot.note] {
-            if note == trying_note() {
-                outcome.clone_into(note);
+        for (render, waits) in [(false, trying_note()), (true, render_waits_note())] {
+            if self.waiting_picks.iter().any(|p| p.render == render && p.epoch == self.doc_epoch) {
+                continue;
+            }
+            for note in [&mut self.ui.status, &mut self.plugin_browser.note, &mut self.plugin_slot.note] {
+                if note == waits {
+                    outcome.clone_into(note);
+                }
             }
         }
     }
@@ -358,12 +364,12 @@ impl SoundApp {
         picked.or_else(|| trying_in(self.engine.session()))
     }
 
-    /// Whether `run` waits for a plugin picked before it that isn't in the session yet.
-    pub(crate) fn wait_for_picks(&mut self, run: impl FnOnce(&mut Self) + 'static) -> bool {
+    /// Whether `run`, the bounce to a file called `name`, waits for a plugin picked before it that isn't in the session yet.
+    pub(crate) fn bounce_after_picks(&mut self, file: PathBuf, run: impl FnOnce(&mut Self) + 'static) -> bool {
         let picked = self.waiting_picks.iter().rev().find(|p| p.epoch == self.doc_epoch).map(|p| p.plugin.clone());
         let waits = picked.is_some();
         if let Some(plugin) = picked {
-            self.wait_for_plugin(plugin, Box::new(run));
+            self.wait_for_plugin(plugin, Some(file), Box::new(run));
         }
         waits
     }
@@ -407,39 +413,61 @@ impl SoundApp {
             if let Some(tracks) = params.get_mut("tracks").and_then(Value::as_array_mut) {
                 tracks.retain(|t| t.as_u64().is_none_or(|t| app.engine.session().track(TrackId(t)).is_some()));
                 if tracks.is_empty() {
+                    app.ui.say(crate::localization::text("Not rendered: the tracks it was for were deleted meanwhile").to_string());
                     return;
                 }
             }
             app.run_chosen(&command, params);
         };
-        self.wait_for_plugin(plugin, Box::new(run));
+        self.wait_for_plugin(plugin, None, Box::new(run));
     }
 
     /// Has `run` wait until `plugin` has been tried.
-    fn wait_for_plugin(&mut self, plugin: String, run: Box<dyn FnOnce(&mut Self)>) {
-        let (epoch, step) = (self.doc_epoch, self.engine.newest_step());
-        let (lost, after, window) = (Default::default(), self.picks_so_far(), None);
-        self.waiting_picks.push(crate::WaitingPick { plugin, slot: None, held: None, epoch, step, render: true, lost, after, window, run });
-        self.ui.say(crate::localization::text("Trying a plugin before its first use: the command runs when that's done").to_string());
+    fn wait_for_plugin(&mut self, plugin: String, bounce: Option<PathBuf>, run: Box<dyn FnOnce(&mut Self)>) {
+        self.waiting_picks.push(crate::WaitingPick {
+            plugin,
+            slot: None,
+            held: None,
+            generation: 0,
+            roots: soundcraft_engine::file_access::current(),
+            epoch: self.doc_epoch,
+            step: self.engine.newest_step(),
+            render: true,
+            bounce,
+            lost: Default::default(),
+            after: self.picks_so_far(),
+            window: None,
+            run,
+        });
+        self.ui.say(render_waits_note().to_string());
     }
 
-    /// Undo with a pick waiting that nothing was done after takes back that pick: the edits before it, and Redo, stay as
-    /// they are. False when there is none.
+    /// The bounce that waits for a plugin picked before it: that plugin, and its file.
+    pub(crate) fn waiting_bounce(&self) -> Option<(&str, &Path)> {
+        self.waiting_picks.iter().filter(|p| p.epoch == self.doc_epoch).find_map(|p| Some((p.plugin.as_str(), p.bounce.as_deref()?)))
+    }
+
+    /// Leaves out the bounce that waits ([`Self::waiting_bounce`]).
+    pub(crate) fn cancel_waiting_bounce(&mut self) {
+        self.waiting_picks.retain(|p| p.bounce.is_none());
+    }
+
+    /// Undo with a pick waiting that nothing was done after takes back that pick, or the render asked for last that waits
+    /// for one: the edits before it, and Redo, stay as they are. False when there is none.
     pub(crate) fn take_back_pick(&mut self) -> bool {
         let waited = self.undo_takes_back_pick();
         if waited {
-            self.waiting_picks.pop();
-            self.ui.say(taken_back_note().to_string());
-            self.settle_try_notes(taken_back_note());
+            let render = self.waiting_picks.pop().is_some_and(|p| p.render);
+            let note = if render { crate::localization::text("Cancelled: the command was waiting for a plugin") } else { taken_back_note() };
+            self.ui.say(note.to_string());
+            self.settle_try_notes(note);
         }
         waited
     }
 
     /// Whether [`Self::take_back_pick`] has something to take back.
     pub(crate) fn undo_takes_back_pick(&self) -> bool {
-        self.waiting_picks.last().is_some_and(|p| {
-            p.epoch == self.doc_epoch && same_step(&p.step, &self.engine.newest_step())
-        })
+        self.waiting_picks.last().is_some_and(|p| p.epoch == self.doc_epoch && p.step == self.engine.newest_step())
     }
 
     /// The player's plugins that aren't loaded yet: whether one of them can be made now, and how many there are.
@@ -491,7 +519,8 @@ impl SoundApp {
             return;
         }
         // Going in during a drag, a pick would cut the drag's Undo step in two.
-        if self.pointer_down {
+        let in_mix_window = self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine);
+        if self.pointer_down || in_mix_window {
             ctx.request_repaint_after_secs(0.1);
             return;
         }
@@ -517,23 +546,32 @@ impl SoundApp {
                 continue;
             }
             // Something else was put in the slot, or taken out of it, since: that stays.
-            if pick.slot.is_some_and(|at| crate::plugin_windows::slot_plugin(self, at) != pick.held) {
+            let changed = |(t, s): (TrackId, usize)| {
+                crate::plugin_windows::slot_plugin(self, (t, s)) != pick.held
+                    || (pick.held.is_some() && self.engine.state_generation(t, s) != pick.generation)
+            };
+            if pick.slot.is_some_and(changed) {
                 outcome = crate::localization::text("The slot changed while the plugin was tried: choose the plugin again");
                 self.ui.say(outcome.to_string());
+                let _ = pick.lost.set(outcome.to_string());
                 continue;
             }
             let before = self.engine.newest_step();
-            (pick.run)(self);
+            // With the folders it was picked with, whoever's turn it is now.
+            match &pick.roots {
+                Some(roots) => soundcraft_engine::file_access::confine(Some(roots), || (pick.run)(self)),
+                None => soundcraft_engine::file_access::unconfined(|| (pick.run)(self)),
+            }
             let now = self.engine.newest_step();
             // Still missed: not where the slot has that plugin already, or its track was deleted.
             let missed = pick.slot.is_none_or(|at| {
                 self.engine.session().track(at.0).is_some() && crate::plugin_windows::slot_plugin(self, at).as_ref() != Some(&pick.plugin)
             });
-            if !same_step(&before, &now) {
+            if before != now {
                 // For Undo, what was asked for after this pick stays newer than it.
                 for p in &mut self.waiting_picks {
-                    if same_step(&p.step, &before) && p.after.iter().any(|a| Rc::ptr_eq(a, &pick.lost)) {
-                        p.step.clone_from(&now);
+                    if p.step == before && p.after.iter().any(|a| Rc::ptr_eq(a, &pick.lost)) {
+                        p.step = now;
                     }
                 }
             } else if !pick.render && missed {
@@ -805,16 +843,14 @@ pub(crate) fn trying_note() -> &'static str {
     crate::localization::text("Trying the plugin before its first use: it goes in when that's done")
 }
 
+/// What the status line says while a render waits for a plugin's try.
+fn render_waits_note() -> &'static str {
+    crate::localization::text("Trying a plugin before its first use: the command runs when that's done")
+}
+
 /// What is said of a render that isn't done, since a plugin picked before it didn't go in.
 fn not_rendered(why: &str) -> String {
     crate::localized_format!("Not rendered, because a plugin picked before it didn't go in: {why}", why = why)
-}
-
-fn same_step(a: &Option<Arc<soundcraft_model::Session>>, b: &Option<Arc<soundcraft_model::Session>>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        (a, b) => a.is_none() && b.is_none(),
-    }
 }
 
 /// What they say once such a pick was taken back.
@@ -958,7 +994,7 @@ mod tests {
         let t = app.engine.session().tracks[0].id;
         let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": 4, "plugin": "gain"})));
         app.queue_pick("clap:tried", Some((t, 4)), Box::new(insert));
-        assert!(app.wait_for_picks(|_| {}));
+        assert!(app.bounce_after_picks("Mix.wav".into(), |_| {}));
         let path = std::env::temp_dir().join(format!("soundcraft-pick-command-{}.wav", std::process::id()));
         app.run("file.bounce_mix", json!({"path": path, "start": 0, "end": 64, "replace": true})).unwrap();
         assert!(app.engine.session().track(t).unwrap().mixer.inserts[4].is_some());
@@ -996,6 +1032,109 @@ mod tests {
         app.run_tried_picks(|_| false);
         let job = app.bounce.as_ref().expect("the bounce starts once the plugin is in");
         assert!(job.session().track(t).unwrap().mixer.inserts[4].is_some());
+    }
+
+    /// A bounce that waits for a pick is under way for everything else: no second one, no other session. Undo cancels it
+    /// first, and the pick only after that.
+    #[test]
+    fn a_bounce_that_waits_can_be_cancelled_and_holds_back_a_second_one() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let t = app.engine.session().tracks[0].id;
+        let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": 4, "plugin": "gain"})));
+        app.queue_pick("clap:tried", Some((t, 4)), Box::new(insert));
+        let params = json!({"path": std::env::temp_dir().join("Waits.wav"), "start": 0, "end": 64});
+        assert!(crate::bounce::start(&mut app, &params));
+        assert_eq!(app.waiting_bounce().map(|(plugin, _)| plugin), Some("clap:tried"));
+        crate::import::start(&mut app, json!({"path": params["path"]}));
+        assert!(!app.imports.busy(), "a file the bounce will write was queued for import");
+        assert!(!crate::bounce::start(&mut app, &params) && app.waiting_picks.len() == 2);
+        assert!(app.run("session.new", json!({})).is_err());
+        app.run_chosen("edit.undo", json!({}));
+        assert!(app.waiting_bounce().is_none() && app.waiting_picks.len() == 1, "the pick still goes in");
+        app.run_tried_picks(|_| false);
+        assert!(app.engine.session().track(t).unwrap().mixer.inserts[4].is_some() && app.bounce.is_none());
+        assert_ne!(app.ui.status, super::render_waits_note());
+    }
+
+    /// A render doesn't go out without a plugin that was picked for it and didn't go in.
+    #[test]
+    fn a_render_isnt_done_when_the_pick_before_it_fails() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let t = app.engine.session().tracks[0].id;
+        app.queue_pick("clap:tried", Some((t, 4)), Box::new(|app| app.ui.status = "it crashed".into()));
+        crate::bounce::start(&mut app, &json!({"path": std::env::temp_dir().join("Fails.wav"), "start": 0, "end": 64}));
+        app.run_tried_picks(|_| false);
+        assert!(app.bounce.is_none() && app.waiting_picks.is_empty());
+        assert!(app.ui.status.contains("it crashed"), "{}", app.ui.status);
+    }
+
+    /// A pick is carried out with the folders of whoever made it, whoever has the turn when its plugin is ready.
+    #[test]
+    fn a_pick_keeps_the_folders_it_was_made_with() {
+        use soundcraft_engine::file_access::{AutomationRoots, confine, current};
+        let dir = std::env::temp_dir();
+        let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let note = |app: &mut crate::SoundApp| app.ui.status = format!("confined: {}", current().is_some());
+        confine(Some(&roots), || app.queue_pick("clap:tried", None, Box::new(note)));
+        app.run_tried_picks(|_| false);
+        assert_eq!(app.ui.status, "confined: true");
+        app.queue_pick("clap:tried", None, Box::new(note));
+        confine(Some(&roots), || app.run_tried_picks(|_| false));
+        assert_eq!(app.ui.status, "confined: false", "the user's own pick isn't");
+    }
+
+    /// The slot got another instance of the plugin it held: that one stays too.
+    #[test]
+    fn a_pick_leaves_a_plugin_that_was_put_in_anew() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = soundcraft_model::TrackId(app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let gain = json!({"track": t.0, "slot": 0, "plugin": "gain"});
+        app.run("mix.insert", gain.clone()).unwrap();
+        let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": 0, "plugin": "chorus"})));
+        app.queue_pick("clap:tried", Some((t, 0)), Box::new(insert));
+        crate::bounce::start(&mut app, &json!({"path": std::env::temp_dir().join("Changed.wav"), "start": 0, "end": 64}));
+        app.run("mix.insert_remove", json!({"track": t.0, "slot": 0})).unwrap();
+        app.run("mix.insert", gain).unwrap();
+        app.run_tried_picks(|_| false);
+        assert_eq!(crate::plugin_windows::slot_plugin(&app, (t, 0)).as_deref(), Some("gain"));
+        assert!(app.bounce.is_none(), "a bounce without the plugin picked for it");
+    }
+
+    /// The window of a plugin that was tried first opens late: not while the user types, and beside another one opened
+    /// since, not in its place.
+    #[test]
+    fn a_late_plugin_window_takes_neither_the_keyboard_nor_another_window() {
+        for typing in [true, false] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let t = soundcraft_model::TrackId(app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap());
+            app.run("mix.insert", json!({"track": t.0, "slot": 1, "plugin": "gain"})).unwrap();
+            let insert = move |app: &mut crate::SoundApp| {
+                app.run("mix.insert", json!({"track": t.0, "slot": 0, "plugin": "gain"})).unwrap();
+                app.defer_open((t, 0), true, false);
+            };
+            app.queue_pick("clap:tried", Some((t, 0)), Box::new(insert));
+            app.show_plugin_window((t, 1), false);
+            app.typing = typing;
+            app.run_tried_picks(|_| false);
+            app.open_inserted();
+            assert!(app.plugin_window_role((t, 1)).is_some(), "the window opened since stays");
+            assert_eq!(app.plugin_window_role((t, 0)).is_some(), !typing);
+        }
+    }
+
+    /// Undo takes back the pick made last, whichever of two is ready first.
+    #[test]
+    fn two_picks_are_undone_in_the_order_they_were_made() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = soundcraft_model::TrackId(app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap());
+        for slot in [0, 1] {
+            let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": slot, "plugin": "gain"})));
+            app.queue_pick(&format!("clap:tried{slot}"), Some((t, slot)), Box::new(insert));
+        }
+        app.run_tried_picks(|p| p.plugin == "clap:tried1");
+        app.run_chosen("edit.undo", json!({}));
+        assert!(app.waiting_picks.is_empty() && crate::plugin_windows::slot_plugin(&app, (t, 0)).is_some(), "the later one is taken back");
     }
 
     #[test]

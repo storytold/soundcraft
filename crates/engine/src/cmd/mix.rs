@@ -2125,7 +2125,12 @@ pub(super) fn resolve_automation_lane(tr: &soundcraft_model::Track, param: &Auto
     if key.chars().nth(super::param_key::MAX_PARAM_KEY_CHARS).is_some() {
         return Err(bad(cmd, super::param_key::ResolveError::TooLong.to_string()));
     }
-    let Some(info) = tr.plugin_at(*slot).and_then(|insert| super::clap::plugin_info(&insert.plugin)) else {
+    let Some(insert) = tr.plugin_at(*slot) else { return Ok(param.clone()) };
+    let Some(info) = super::clap::plugin_info(&insert.plugin) else {
+        // Still being tried: a lane it has goes on, a new one waits until its parameters are known.
+        if tr.lane(param).is_none() && soundcraft_mix::plugin_trying(&insert.plugin) {
+            return Err(bad(cmd, super::clap::no_plugin(&insert.plugin)));
+        }
         return Ok(param.clone());
     };
     let resolved = super::param_key::resolve_automation_param(info, key).map_err(|err| bad(cmd, err.to_string()))?;
@@ -2218,6 +2223,12 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     check_instrument_lane(e, cmd, &tracks, &parsed)?;
     let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd)?;
     validate_automation_lanes(e, cmd, &lanes)?;
+    // A lane without points gets the current value around the range.
+    for (t, param) in &lanes {
+        if let Some(tr) = e.session().track(*t).filter(|tr| tr.lane(param).is_none_or(|l| l.points.is_empty())) {
+            current_value_known(tr, param, cmd)?;
+        }
+    }
     let s = e.session_mut();
     for (t, param) in &lanes {
         if let Some(tr) = s.track_mut(*t) {
@@ -2226,6 +2237,17 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({}))
+}
+
+/// An error while [`current_value`] would only guess: the session doesn't hold the value, so it is the plugin's default,
+/// and that isn't known before the plugin has been tried.
+fn current_value_known(tr: &soundcraft_model::Track, param: &AutoParam, cmd: &str) -> Result<()> {
+    let AutoParam::Plugin { slot, param: id } = param else { return Ok(()) };
+    let Some(i) = tr.plugin_at(*slot).filter(|i| !i.params.contains_key(id)) else { return Ok(()) };
+    if super::clap::plugin_info(&i.plugin).is_none() && soundcraft_mix::plugin_trying(&i.plugin) {
+        return Err(bad(cmd, super::clap::no_plugin(&i.plugin)));
+    }
+    Ok(())
 }
 
 /// The static (non-automated) value of a parameter on a track.
@@ -2326,6 +2348,9 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
             validate_automation_target(e, cmd, &[*t], &lane)?;
             vec![lane]
         };
+        for param in &params {
+            current_value_known(tr, param, cmd)?;
+        }
         plan.push((*t, params));
     }
     let s = e.session_mut();
