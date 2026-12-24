@@ -430,9 +430,15 @@ fn fail_second_source(e: &mut Engine, dir: &std::path::Path, folder: PathBuf, af
     s.sources.push(second);
     let clip = Clip::audio(ClipId(s.alloc()), "missing", id, 0, 2000, 1000);
     clips_of(e).push(clip);
-    let stream = soundcraft_mix::open_streamed_mono(&dir.join("missing.wav"), RATE as u32, FRAMES as u64, move |_, len| {
-        if std::fs::read_dir(&folder).is_ok_and(|d| d.count() > after) { Err("recording unavailable".into()) } else { Ok(vec![0.5; len]) }
-    })
+    let stream = soundcraft_mix::open_streamed_mono(
+        &dir.join("missing.wav"),
+        RATE as u32,
+        FRAMES as u64,
+        move |_, len| {
+            if std::fs::read_dir(&folder).is_ok_and(|d| d.count() > after) { Err("recording unavailable".into()) } else { Ok(vec![0.5; len]) }
+        },
+        None,
+    )
     .unwrap();
     e.session_mut().pool.insert(id, stream);
 }
@@ -638,14 +644,20 @@ fn an_aaf_published_during_export_is_kept_and_this_exports_audio_removed() {
     let appeared = Arc::new(AtomicBool::new(false));
     let (other, folder) = (path.clone(), dir.join("mix Audio Files"));
     let (arm, seen) = (armed.clone(), appeared.clone());
-    let stream = soundcraft_mix::open_streamed_mono(&dir.join("second.wav"), RATE as u32, FRAMES as u64, move |_, len| {
-        let first_wav_written = std::fs::read_dir(&folder).is_ok_and(|d| d.count() > 0);
-        if arm.load(Ordering::SeqCst) && first_wav_written && !other.exists() {
-            std::fs::write(&other, b"another export").map_err(|e| e.to_string())?;
-            seen.store(true, Ordering::SeqCst);
-        }
-        Ok(vec![0.5; len])
-    })
+    let stream = soundcraft_mix::open_streamed_mono(
+        &dir.join("second.wav"),
+        RATE as u32,
+        FRAMES as u64,
+        move |_, len| {
+            let first_wav_written = std::fs::read_dir(&folder).is_ok_and(|d| d.count() > 0);
+            if arm.load(Ordering::SeqCst) && first_wav_written && !other.exists() {
+                std::fs::write(&other, b"another export").map_err(|e| e.to_string())?;
+                seen.store(true, Ordering::SeqCst);
+            }
+            Ok(vec![0.5; len])
+        },
+        None,
+    )
     .unwrap();
     e.session_mut().pool.insert(id, stream);
     assert!(!path.exists());
