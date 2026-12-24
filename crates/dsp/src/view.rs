@@ -12,6 +12,9 @@ use crate::PluginInfo;
 pub enum PluginView {
     /// A frequency response with a node per band.
     Eq(&'static EqView),
+    /// CleanQ's own editor: up to 24 bands, each with a type, a place in the stereo field and
+    /// dynamics, drawn by the UI from CleanQ's parameters.
+    CleanQ,
 }
 
 /// An equalizer's response and its bands.
