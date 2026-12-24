@@ -1494,6 +1494,58 @@ mod tests {
         assert!(waves.len() == 3 && waves.iter().all(|f| !f.starts_with('.')), "each part published once: {files:?}");
     }
 
+    /// A loop take cut off with a file that can't be read places nothing and keeps its plan, so
+    /// recovery places the whole take, every pass it reached, once the file is back.
+    #[test]
+    fn a_loop_take_cut_off_with_a_file_it_cant_read_keeps_its_plan_whole() {
+        use crate::io::Take;
+        let dir = folder("autosave-managed-cut-off-unread");
+        let _gone = Gone(dir.clone());
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        let engine = || {
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            e
+        };
+        let mut e = engine();
+        let vox =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        // A 1,000-sample loop from 0 with no pre-roll, cut off 600 samples into the second
+        // round; the first file ends 200 samples into it.
+        let voice: Vec<f32> = (0..1_600).map(|i| i as f32 / 1_600.0).collect();
+        let take = managed_take(&media, "Vox_01.wav", &voice, &[1_200, 400]);
+        let plan = Recording {
+            start: 0,
+            pass: Some(1_000),
+            punch: Some(soundcraft_time::Range::new(0, 1_000)),
+            rate: 48_000,
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+        };
+        let clips = |e: &Engine| {
+            e.session().track(vox).unwrap().playlists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect::<Vec<_>>()
+        };
+
+        let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
+        std::fs::rename(&part, &aside).unwrap();
+        let (placed, kept) = crate::io::finish_recording_cut_off(&mut e, &plan, vec![(vox, take.clone()), (vox, part.clone())]);
+        std::fs::rename(&aside, &part).unwrap();
+        assert!(placed.clips.is_empty() && clips(&e).is_empty(), "nothing of the take is placed yet: {:?}", clips(&e));
+        assert!(!placed.load_errors.is_empty(), "the unread file is reported");
+        assert_eq!(kept, Some(plan.clone()), "the whole take waits for recovery");
+        let waves = std::fs::read_dir(&media).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().ends_with(".wav")).count();
+        assert_eq!(waves, 2, "its files stay");
+
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, kept);
+        drop(w);
+        let left = leftovers(&root).remove(0);
+        let mut r = engine();
+        assert_eq!(recover_with_status(&mut r, &left).unwrap(), (Vec::<String>::new(), None));
+        // The second round, 600 samples, is two clips: one from each file.
+        assert_eq!(clips(&r), [(0, 1_000), (0, 200), (200, 400)], "every pass the take reached, once");
+    }
+
     /// A take in a Media Folder a punch keeps nothing of isn't one Stop couldn't read: its plan
     /// isn't kept and its file is removed, as is a healthy take's plan.
     #[test]

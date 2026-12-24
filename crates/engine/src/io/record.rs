@@ -216,7 +216,9 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
 /// [`finish_recording_keeping`] for a pass that something other than a Stop ended: the audio
 /// device went, the disk failed, or the session closed. The rule that a loop take stopped before
 /// the middle of its first pass is discarded is for a Stop only; here every pass the take reached
-/// is placed, however short, and its files stay. A take cut off in the pre-roll reached none.
+/// is placed, however short, and its files stay. A take cut off in the pre-roll reached none. A
+/// loop take in a Media Folder with a file that couldn't be read is placed by none of its passes:
+/// its plan is returned whole, for recovery to place it once the file can be read.
 pub fn finish_recording_cut_off(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
     finish_recording_as(e, plan, takes, Ended::CutOff)
 }
@@ -368,7 +370,12 @@ fn add_recording_in(
             }
         }
         let all_read = files.len() == count;
-        let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, pass.map(|p| (p, ended)), punch, stream);
+        // A cut-off loop take with a file that couldn't be read places nothing: recovery places
+        // the whole take from its plan once the file is back, every pass it reached, and no pass
+        // is placed twice.
+        let wait = ended == Ended::CutOff && pass.is_some() && managed && linked && !problems.is_empty();
+        let (clips, skipped, placing) =
+            if wait { Default::default() } else { place_take(e.session_mut(), tid, files, start, pass.map(|p| (p, ended)), punch, stream) };
         let failed = !problems.is_empty() || !placing.is_empty();
         if managed && failed && linked && (pass.is_none() || clips.is_empty()) {
             retry.push(tid);

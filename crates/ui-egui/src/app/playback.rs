@@ -29,12 +29,17 @@ fn send_until_full(reqs: &mut Vec<TransportRequest>, mut push: impl FnMut(TrackI
     all
 }
 
+/// A loop take kept whole for recovery because a file of it couldn't be read.
+const WAITING_LOOP_TAKE: &str = "Loop take kept: its recorded file could not be read and is still waiting to be placed. Reconnect the folder, then quit SoundCraft and open it again to recover it.";
+
 /// The status of a loop recording that placed no audio clip. A take file that could not be read
 /// or decoded is reported as such, with its error; only a take that was read and stopped before
 /// the middle of its first pass is reported as discarded, as stopped before the loop start when
-/// it stopped in the pre-roll (`in_pre_roll`).
-fn loop_take_not_placed(load_errors: &[String], in_pre_roll: bool) -> String {
+/// it stopped in the pre-roll (`in_pre_roll`). One whose plan is kept for recovery (`waiting`) is
+/// reported as kept, still waiting to be placed.
+fn loop_take_not_placed(load_errors: &[String], in_pre_roll: bool, waiting: bool) -> String {
     match load_errors.first() {
+        Some(err) if waiting => format!("{} ({err})", crate::localization::text(WAITING_LOOP_TAKE)),
         Some(err) => format!("{} ({err})", crate::localization::text("Loop take not placed: its recorded file could not be read")),
         None if in_pre_roll => crate::localization::text("Loop take discarded: recording stopped before the loop start").into(),
         None => crate::localization::text("Loop take discarded: recording stopped before the middle of the first pass").into(),
@@ -459,7 +464,7 @@ impl SoundApp {
             if ids.is_empty() && loop_audio {
                 // Every position after the pre-roll is inside the loop.
                 // A pass nobody stopped keeps every pass it reached: with none, it ended in the pre-roll.
-                loop_take_not_placed(&placed.load_errors, unasked || plan.punch.is_some_and(|p| stopped_at < p.start))
+                loop_take_not_placed(&placed.load_errors, unasked || plan.punch.is_some_and(|p| stopped_at < p.start), self.take_plan.is_some())
             } else {
                 crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
             }
@@ -1384,6 +1389,43 @@ mod tests {
             app.recover(leftover);
             assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
         }
+    }
+
+    /// A loop take in a Media Folder cut off with a file that can't be read is kept whole for
+    /// recovery, and the status says it waits to be placed.
+    #[test]
+    fn a_loop_take_cut_off_with_a_file_it_cant_read_says_it_waits() {
+        use soundcraft_engine::io::{Recording, Take};
+        let dir = std::env::temp_dir().join(format!("soundcraft-cut-off-unread-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(root);
+        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav"));
+        let header = soundcraft_engine::io::take_header(&take, 48_000, 1, 1_000).unwrap();
+        std::fs::write(&take, [header, vec![0; 4_000]].concat()).unwrap();
+        let plan = Recording {
+            start: 0,
+            pass: Some(600),
+            punch: Some(Range { start: 0, end: 600 }),
+            rate: 48_000,
+            takes: vec![Take { track, path: take.clone(), channels: 1 }],
+        };
+        app.record_start = 0;
+        app.take_plan = Some(plan.clone());
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        std::fs::rename(&take, dir.join("aside.wav")).unwrap();
+        app.stop_play_unasked();
+        let (left, status) = (app.take_plan.clone(), app.ui.status.clone());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, Some(plan), "the plan is kept whole");
+        assert!(status.starts_with(super::WAITING_LOOP_TAKE), "{status}");
+        assert!(app.last_take_kept);
     }
 
     /// With no autosave folder, Stop gives up the plan of a take it couldn't read as it ends (the

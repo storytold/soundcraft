@@ -77,7 +77,13 @@ impl SoundApp {
         if recording || playing {
             self.stop_play_unasked();
         }
-        self.ui.status = if recording && self.last_take_kept {
+        self.ui.status = if recording && self.take_plan.is_some() {
+            crate::localized_format!(
+                "Recording stopped: {cause} The take is kept; what couldn't be read is still waiting to be placed (reconnect its folder, then quit SoundCraft and open it again). {then}",
+                cause = cause,
+                then = then
+            )
+        } else if recording && self.last_take_kept {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
         } else if recording {
             crate::localized_format!("Recording stopped: {cause} Nothing was recorded yet. {then}", cause = cause, then = then)
@@ -112,7 +118,13 @@ impl SoundApp {
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
         };
-        self.ui.status = if recording && self.last_take_kept {
+        self.ui.status = if recording && self.take_plan.is_some() {
+            crate::localized_format!(
+                "Recording stopped: {what} The take is kept; what couldn't be read is still waiting to be placed (reconnect its folder, then quit SoundCraft and open it again). {then}",
+                what = what,
+                then = then
+            )
+        } else if recording && self.last_take_kept {
             crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
         } else if recording {
             crate::localized_format!("Recording stopped: {what} Nothing was recorded yet. {then}", what = what, then = then)
