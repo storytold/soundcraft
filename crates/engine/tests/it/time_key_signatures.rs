@@ -39,3 +39,49 @@ fn cut_time_removes_and_moves_key_signatures() {
     engine.undo();
     assert_eq!(keys(&engine), original);
 }
+
+#[test]
+fn a_key_change_is_edited_moved_and_removed_one_undo_step_each() {
+    let mut engine = engine_with_keys();
+    let original = keys(&engine);
+    for (command, params, after) in [
+        ("event.key_change_edit", json!({"at": 48000, "key": "f# minor"}), vec![k(10, "C major"), k(48000, "F# minor"), k(100000, "E major")]),
+        ("event.key_change_edit", json!({"at": 48000, "to": 200000}), vec![k(10, "C major"), k(100000, "E major"), k(200000, "D major")]),
+        ("event.key_change_remove", json!({"at": 48000}), vec![k(10, "C major"), k(100000, "E major")]),
+    ] {
+        engine.execute(command, &params).unwrap();
+        assert_eq!(keys(&engine), after, "{command} {params}");
+        engine.undo();
+        assert_eq!(keys(&engine), original, "Undo takes back {command} {params}");
+    }
+}
+
+#[test]
+fn a_key_change_that_cannot_be_made_is_refused_and_changes_nothing() {
+    let mut engine = engine_with_keys();
+    let original = keys(&engine);
+    for (command, params) in [
+        ("event.add_key_change", json!({"key": "H major", "at": 5})),
+        ("event.add_key_change", json!({"key": 7, "at": 5})),
+        ("event.key_change_edit", json!({"at": 48000, "key": "loud"})),
+        ("event.key_change_edit", json!({"at": 48000, "to": 100000})),
+        ("event.key_change_edit", json!({"at": 48001, "key": "A minor"})),
+        ("event.key_change_edit", json!({"key": "A minor"})),
+        ("event.key_change_remove", json!({"at": 48001})),
+        ("event.key_change_remove", json!({})),
+    ] {
+        assert!(engine.execute(command, &params).is_err(), "{command} {params}");
+        assert_eq!(keys(&engine), original, "{command} {params}");
+    }
+}
+
+/// Sessions saved before unknown text was refused keep it, and such a change can still be moved, changed and removed.
+#[test]
+fn a_key_change_with_older_free_text_can_still_be_edited() {
+    let mut engine = engine_with_keys();
+    engine.session_mut().key_signatures = vec![(500, "my key".into())];
+    engine.execute("event.key_change_edit", &json!({"at": 500, "to": 900})).unwrap();
+    assert_eq!(keys(&engine), vec![k(900, "my key")], "moving keeps the text");
+    engine.execute("event.key_change_edit", &json!({"at": 900, "key": "Bbm"})).unwrap();
+    assert_eq!(keys(&engine), vec![k(900, "Bb minor")]);
+}

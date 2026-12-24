@@ -8129,3 +8129,117 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
 }
+
+/// A key ruler with an F# minor change 200 px and a D major change 400 px into the view.
+fn harness_with_keys() -> (Harness<'static, SoundApp>, [i64; 2]) {
+    let mut h = harness_with_ruler("key", &[("edit.mode", json!({"mode": "slip"}))]);
+    let at = [200.0, 400.0].map(|dx| sample_at(h.state().engine.session(), timeline(&h), ruler_point(&h, dx).x));
+    for (at, key) in at.iter().zip(["F# minor", "D major"]) {
+        h.state_mut().run("event.add_key_change", json!({"at": at, "key": key})).unwrap();
+    }
+    h.run_steps(30);
+    (h, at)
+}
+
+fn keys(h: &Harness<SoundApp>) -> Vec<(i64, String)> {
+    h.state().engine.session().key_signatures.clone()
+}
+
+/// The control of the key named `key` on the key ruler.
+fn key_control<'a>(h: &'a Harness<'static, SoundApp>, key: &'a str) -> egui_kittest::Node<'a> {
+    h.get_by(move |n| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with(&format!("{key} starts at"))))
+}
+
+#[test]
+fn dragging_a_key_change_moves_it_and_escape_or_undo_ends_the_drag() {
+    let (mut h, [first, second]) = harness_with_keys();
+    let before = keys(&h);
+    let (from, to) = (ruler_point(&h, 210.0), ruler_point(&h, 310.0));
+    let moved = first + sample_at(h.state().engine.session(), timeline(&h), to.x) - sample_at(h.state().engine.session(), timeline(&h), from.x);
+
+    for end in ["edit.undo", "escape"] {
+        h.hover_at(from);
+        h.drag_at(from);
+        h.hover_at(to);
+        h.step();
+        if end == "escape" {
+            h.key_press(egui::Key::Escape);
+        } else {
+            // The step taken back is one of its own, so the keys stay as they were.
+            h.state_mut().run("markers.add", json!({"name": "Undone", "at": 5})).unwrap();
+            h.state_mut().run(end, json!({})).unwrap();
+        }
+        h.step();
+        h.drop_at(to);
+        h.run_steps(30);
+        assert_eq!(keys(&h), before, "{end} ends the drag");
+    }
+
+    drag(&mut h, from, to);
+    assert_eq!(keys(&h), [(moved, "F# minor".to_owned()), (second, "D major".to_owned())]);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(keys(&h), before, "a drag is one undo step");
+}
+
+#[test]
+fn a_double_click_edits_the_key_under_it_or_adds_one_on_the_grid() {
+    let (mut h, [first, _]) = harness_with_keys();
+    h.state_mut().run("edit.mode", json!({"mode": "grid"})).unwrap();
+    let empty = ruler_point(&h, 310.0);
+    let snapped = super::input::snap(h.state().engine.session(), sample_at(h.state().engine.session(), timeline(&h), empty.x));
+    // The key a session starts in is on the ruler too, and stays there once there are changes.
+    let start = ruler_point(&h, 10.0);
+    for (p, at, key) in [(ruler_point(&h, 210.0), first, "F# minor"), (empty, snapped, "F# minor"), (start, 0, "C major")] {
+        h.run_steps(60);
+        click(&mut h, p);
+        assert!(h.state().dialogs.open.is_none(), "one click opens nothing");
+        click(&mut h, p);
+        let Some(Dialog::KeyChange { at: opened, key: filled }) = &h.state().dialogs.open else { panic!("no Key Change dialog for {key}") };
+        assert_eq!((*opened, filled.to_string().as_str()), (at, key));
+        h.state_mut().dialogs.open = None;
+    }
+}
+
+#[test]
+fn alt_click_deletes_a_key_change_but_not_the_key_the_session_starts_in() {
+    let (mut h, [_, second]) = harness_with_keys();
+    let (change, start) = (ruler_point(&h, 210.0), ruler_point(&h, 10.0));
+    click_with(&mut h, change, egui::Modifiers::ALT);
+    assert_eq!(keys(&h), [(second, "D major".to_owned())]);
+    h.run_steps(60);
+    let undo = h.state().engine.can_undo();
+    click_with(&mut h, start, egui::Modifiers::ALT);
+    assert_eq!((keys(&h).len(), h.state().engine.can_undo()), (1, undo));
+    key_control(&h, "C major");
+}
+
+#[test]
+fn the_keyboard_edits_moves_and_deletes_a_key_change() {
+    let (mut h, [first, second]) = harness_with_keys();
+    key_control(&h, "F# minor").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::KeyChange { at, .. }) if at == first), "Enter edits the key");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(key_control(&h, "F# minor").is_focused(), "closing the dialog gives the focus back");
+
+    let to = (first + second) / 2;
+    h.state_mut().run("edit.select", json!({"start": to})).unwrap();
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    h.run_steps(3);
+    h.get_by_label("Move to Insertion Point").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(keys(&h)[0], (to, "F# minor".to_owned()));
+    assert!(key_control(&h, "F# minor").is_focused(), "the focus goes with the moved change");
+
+    let clips = h.state().engine.session().all_clips().count();
+    h.key_press(egui::Key::Delete);
+    h.run_steps(3);
+    assert_eq!(keys(&h), [(second, "D major".to_owned())]);
+    assert_eq!(h.state().engine.session().all_clips().count(), clips, "Delete on a key leaves the clips alone");
+    assert!(key_control(&h, "D major").is_focused(), "the focus goes to the neighbour");
+}

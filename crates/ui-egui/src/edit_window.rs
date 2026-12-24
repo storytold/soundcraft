@@ -20,6 +20,7 @@ pub(crate) mod file_drop;
 mod gain_line;
 mod header;
 mod input;
+mod key_ruler;
 mod layout;
 mod overlay;
 mod rulers;
@@ -48,6 +49,7 @@ use header::{header_column, header_selector};
 pub use input::{CLIP_FADER_TRAVEL, clip_gain_icon};
 #[cfg(test)]
 use input::{clip_at, fade_midpoint};
+pub(crate) use key_ruler::key_at;
 #[cfg(test)]
 use layout::lane_rect;
 use layout::{COLUMN_TITLES_H, gutters};

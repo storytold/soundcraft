@@ -1,5 +1,5 @@
 //! The one-value dialogs drawn by craft-ui's shared parameter dialog: Repeat (and the other `Dialog::Number` forms),
-//! Tempo Change and Fades. Each is a dialog named by its title whose controls are named by their visible labels and
+//! Tempo Change, Key Change and Fades. Each is a dialog named by its title whose controls are named by their visible labels and
 //! reached by Tab; Enter runs the dialog's command with the shown value, Escape closes it without running anything.
 
 use egui::accesskit::{Role, Toggled};
@@ -298,4 +298,25 @@ fn shift_keeps_a_typed_fraction_of_a_second() {
     h.run_steps(2);
     press(&mut h, Key::Tab);
     assert!(matches!(h.state().dialogs.open, Some(Dialog::Number { value, .. }) if (value - 0.25).abs() < 1e-9), "Shift keeps 0.25 s");
+}
+
+/// The menu item asks for the key instead of adding one, starts from the key in force at the insertion point, and
+/// respells a note the other scale writes differently.
+#[test]
+fn add_key_change_asks_for_the_key_and_adds_it_at_the_insertion_point() {
+    let mut h = harness(|app| {
+        app.run("event.add_key_change", serde_json::json!({"key": "Db major", "at": 0})).unwrap();
+        app.run("edit.select", serde_json::json!({"start": 96_000})).unwrap();
+        menus::invoke_menu(app, "event.add_key_change", "Event > Add Key Change...");
+    });
+    assert_eq!(h.state().engine.session().key_signatures.len(), 1, "nothing is added before OK");
+    let names = names_under(&h, "Key Change");
+    assert!(names.iter().any(|(role, name)| *role == Role::ComboBox && name.starts_with("Key")), "{names:?}");
+    h.get_by_role_and_label(Role::RadioButton, "Minor").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let expected = [(0, "Db major".to_owned()), (96_000, "C# minor".to_owned())];
+    assert_eq!(h.state().engine.session().key_signatures, expected);
 }
