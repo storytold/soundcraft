@@ -741,22 +741,38 @@ mod record_tests {
         let lengths: Vec<i64> = playlists.iter().flat_map(|p| p.clips.iter()).filter(|c| c.id == kept).map(|c| c.length).collect();
         assert_eq!(lengths, vec![4_800], "the first take is still on its playlist");
         // Choosing the first playlist again during the next pass, by name, with Toggle Recent
-        // Playlist or Show Target Playlist, or switching to a new or duplicated one, waits for Stop too.
+        // Playlist or Show Target Playlist, waits for Stop too.
         e.transport.recording = true;
         let one = json!({"tracks": [vox.0]});
         for (id, params) in [
             ("track.playlist_select", json!({"tracks": [vox.0], "index": 0})),
             ("track.toggle_recent_playlist", one.clone()),
             ("track.show_target_playlist", one.clone()),
-            ("track.playlist_new", one.clone()),
-            ("track.playlist_duplicate", one),
         ] {
             assert!(e.blocked_while_recording(id), "{id}: the menu item is greyed out");
             assert!(matches!(e.execute(id, &params), Err(EngineError::Disabled(_, _))), "{id} waits for Stop");
         }
         let track = e.session().track(vox).unwrap();
         assert_eq!((track.active_playlist, track.playlists.len()), (1, 2));
-        e.transport.recording = false;
+        // New Playlist and Duplicate Playlist go on during a pass: each take lands on the new
+        // playlist, and the takes before stay whole on theirs.
+        let second_kept = e.session().track(vox).unwrap().playlists[1].clips[0].id;
+        for (n, id) in ["track.playlist_new", "track.playlist_duplicate"].into_iter().enumerate() {
+            e.transport.recording = true;
+            assert!(!e.blocked_while_recording(id), "{id}");
+            e.execute(id, &one).unwrap();
+            e.transport.recording = false;
+            let take = dir.join(format!("Audio Files/Vox_{:02}.wav", n + 3));
+            write_take(&take, 2_400);
+            let placed = add_recording(&mut e, 0, vec![(vox, take)], None);
+            let track = e.session().track(vox).unwrap();
+            assert_eq!((track.active_playlist, track.playlists.len()), (n + 2, n + 3), "{id}: the take is on the new playlist");
+            assert!(track.playlists[n + 2].clips.iter().any(|c| placed.contains(&c.id)), "{id}");
+            for (playlist, clip) in [(0, kept), (1, second_kept)] {
+                let lengths: Vec<i64> = track.playlists[playlist].clips.iter().filter(|c| c.id == clip).map(|c| c.length).collect();
+                assert_eq!(lengths, vec![4_800], "{id}: the take on playlist {playlist} is still whole");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

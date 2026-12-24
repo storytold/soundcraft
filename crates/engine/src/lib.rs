@@ -1267,8 +1267,9 @@ impl Engine {
     /// An undo or redo that would take a track away waits for Stop too: it may be one being
     /// recorded, or one whose take ended during the pass. So does one that would change a track's
     /// active playlist (New Playlist, an earlier loop take), and choosing another playlist, Toggle
-    /// Recent Playlist, Show Target Playlist, New Playlist or Duplicate Playlist: the take would
-    /// land on the playlist shown then, over what is there. Any
+    /// Recent Playlist or Show Target Playlist: the take would land on the playlist shown then,
+    /// over what is there. New Playlist and Duplicate Playlist go on: the take lands on the new
+    /// playlist and the one before keeps what it holds. Any
     /// track counts, as the engine doesn't know which tracks the pass records. Undoing an earlier
     /// step that leaves the tracks and the playlist each one shows, such as the previous take, goes on.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
@@ -1281,7 +1282,6 @@ impl Engine {
             "track.create_click" | "track.split_into_mono" | "track.extract_midi" | "track.move_to_new_folder" => true,
             "track.merge_to_stereo" | "track.commit" | "track.bounce" => true,
             "track.playlist_select" | "track.toggle_recent_playlist" | "track.show_target_playlist" => true,
-            "track.playlist_new" | "track.playlist_duplicate" => true,
             "edit.undo" => self.undo.last().is_some_and(|h| self.changes_a_take_target(&h.doc)),
             "edit.redo" => self.redo.last().is_some_and(|h| self.changes_a_take_target(&h.doc)),
             _ => false,
