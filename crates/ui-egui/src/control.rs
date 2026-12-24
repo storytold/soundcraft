@@ -59,8 +59,9 @@ pub struct AgentScope {
 pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
 
 /// UI commands an agent's request may not run. `ui.set` patches fields that later drive file
-/// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders.
-const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set"];
+/// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders; what
+/// `ui.shortcut` changes, the person's next key press runs with their own rights.
+const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set", "ui.shortcut"];
 
 impl ControlRequest {
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
@@ -98,10 +99,10 @@ fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), Stri
         _ => None,
     };
     if let Some(id) = command.filter(|id| NOT_FOR_AGENTS.contains(&id.as_str())) {
-        let reason = if id == "ui.set" {
-            "can change UI paths outside the agent's folder confinement; only the person may set UI state"
-        } else {
-            "changes what agents may do; only the person can change it, in Preferences › AI Agents"
+        let reason = match id.as_str() {
+            "ui.set" => "can change UI paths outside the agent's folder confinement; only the person may set UI state",
+            "ui.shortcut" => "changes what the person's keys do; only the person can change them, in Setup › Keyboard Shortcuts",
+            _ => "changes what agents may do; only the person can change it, in Preferences › AI Agents",
         };
         return Err(format!("`{id}` {reason}"));
     }
@@ -595,7 +596,8 @@ fn command_list(app: &mut SoundApp, p: &Value) -> Value {
         |id: &str, label: &str| filter.as_deref().is_none_or(|f| id.to_ascii_lowercase().contains(f) || label.to_ascii_lowercase().contains(f));
     if let Some(arr) = list.as_array_mut() {
         for (id, label, path, sc) in crate::menus::UI_COMMANDS.iter().filter(|c| matches(c.0, c.1)) {
-            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": crate::plugin_windows::params_doc(id).unwrap_or("{}")}));
+            let params = crate::plugin_windows::params_doc(id).or_else(|| crate::look::params_doc(id)).unwrap_or("{}");
+            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": params}));
         }
     }
     ok(list)
