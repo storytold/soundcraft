@@ -1,7 +1,7 @@
 use super::{
     Arc, AtomicBool, AtomicU32, Auditions, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, Ordering, OutputTrouble,
-    Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared, StateGenerations,
-    TrackId, devices, itu_stereo_fold, line, main_channels, midi, record,
+    Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, PreparedPathPdc, Range, Receiver, Samples, Sender, Session, Shared,
+    StateGenerations, TrackId, devices, itu_stereo_fold, line, main_channels, midi, record,
 };
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
@@ -140,7 +140,12 @@ pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fil
 /// to send newly retired resources into a second, possibly full, channel.
 pub(crate) type PublicationSlot = Mutex<Publication>;
 
+/// A routing change may also remove a plan. After adoption this holds the old
+/// graph until the control thread releases the containing publication.
+struct PathChange(Option<PreparedPathPdc>);
+
 pub(crate) struct Publication {
+    path: Option<PathChange>,
     session: Option<Arc<Session>>,
     instances: Vec<PreparedInstance>,
     failed: Vec<(TrackId, usize)>,
@@ -155,7 +160,13 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
+    #[cfg(test)]
+    pub(crate) fn retains_path(&self) -> bool {
+        self.session.is_none() && self.path.as_ref().is_some_and(|p| p.0.is_some())
+    }
+
     fn new(
+        path: Option<PathChange>,
         session: Arc<Session>,
         instances: Vec<PreparedInstance>,
         failed: Vec<(TrackId, usize)>,
@@ -163,6 +174,7 @@ impl Publication {
         auditions: Option<Auditions>,
     ) -> Self {
         Self {
+            path,
             session: Some(session),
             instances,
             failed,
@@ -192,6 +204,7 @@ pub(crate) struct AudioState {
     /// Rounds of the loop the render has begun and the playhead has not.
     rounds_ahead: u8,
     playing: bool,
+    rendered_since_reset: bool,
     end: Option<Samples>,
     looped: Option<Range>,
     /// The block just rendered (planar, main channels), before it joins `line`.
@@ -348,6 +361,7 @@ impl AudioState {
             next: 0,
             rounds_ahead: 0,
             playing: false,
+            rendered_since_reset: false,
             end: None,
             looped: None,
             pending: vec![vec![0.0; BLOCK]; nch],
@@ -509,6 +523,7 @@ impl AudioState {
                     self.midi_stopped = None;
                     self.playing = true;
                     self.drop_waiting();
+                    self.rendered_since_reset = false;
                     self.mix.reset();
                 }
                 Cmd::Auditions(a) => self.mix.set_auditions(a),
@@ -519,6 +534,7 @@ impl AudioState {
                     self.end = None;
                     self.looped = None;
                     self.drop_waiting();
+                    self.rendered_since_reset = false;
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
@@ -530,6 +546,7 @@ impl AudioState {
                     self.pos = at;
                     self.heard_from = at;
                     self.drop_waiting();
+                    self.rendered_since_reset = false;
                     self.mix.reset();
                 }
             }
@@ -578,13 +595,19 @@ impl AudioState {
         if rate_changed {
             publication.old_mix = Some(std::mem::replace(&mut self.mix, new_engine(self.session.sample_rate.as_f64() as f32)));
             if let Some(old) = &mut publication.old_mix {
-                self.mix.replace_path_pdc(old.replace_path_pdc(None));
+                self.rendered_since_reset = false;
                 self.mix.set_auditions(old.auditions());
                 self.mix.audition.append(&mut old.audition);
                 self.mix.audition_lost = old.audition_lost;
             }
             self.mix.midi_ports = self.midi.as_ref().map(|f| Arc::clone(f.ports()));
             self.drop_waiting();
+        }
+        if let Some(path) = &mut publication.path {
+            path.0 = self.mix.replace_path_pdc(path.0.take());
+            if self.playing && self.rendered_since_reset && !layout_changed {
+                self.mix.warm_path_pdc_on_edit();
+            }
         }
         self.mix.adopt_from(&mut publication.instances);
         self.mix.unload_from(&publication.failed);
@@ -1055,6 +1078,7 @@ impl AudioState {
         self.mix.recording = self.recording;
         self.mix.punch = self.punch;
         self.mix.render(&self.session, self.next, n, &mut self.pending);
+        self.rendered_since_reset = self.playing;
         // The block played the auditions.
         self.mix.audition.clear();
         self.mix.audition_lost = false;
@@ -1170,18 +1194,6 @@ impl AudioState {
         }
         self.midi_started = false;
         self.finish_publication_sync();
-        if let Ok(mut exchange) = self.shared.path_pdc.try_lock()
-            && exchange.returned.is_none()
-            && let Some((key, _)) = &exchange.pending
-            && self.mix.accepts_path_pdc(*key, self.session.sample_rate.hz())
-            && let Some((_, plan)) = exchange.pending.take()
-        {
-            exchange.returned = self.mix.replace_path_pdc(plan);
-            if self.playing {
-                self.mix.warm_path_pdc_on_edit();
-            }
-        }
-
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);
@@ -1547,6 +1559,7 @@ pub(crate) struct Side {
     /// Only plain edits may coalesce into this still-pending publication. Commands
     /// and plugin/shape changes make new boundaries.
     coalescible: Option<Weak<PublicationSlot>>,
+    path_key: Option<(usize, u32)>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
     /// Slots `prepare` was to give a new instance of the plugin they already run but could not:
@@ -1570,6 +1583,7 @@ impl Side {
             old_sessions: None,
             publications: Vec::new(),
             coalescible: None,
+            path_key: None,
             tracks: HashSet::new(),
             #[cfg(test)]
             failed: Vec::new(),
@@ -1750,6 +1764,10 @@ impl Side {
         let mut plan = self.plan(&session, gens);
         let tracks = session.tracks.iter().map(|t| t.id).collect();
         let gone: Vec<_> = self.tracks.difference(&tracks).copied().collect();
+        // A same-shape edit keeps either the live plan or the plan already in the
+        // coalescing slot. Build replacements before locking that slot.
+        let key = PreparedPathPdc::session_key(&session);
+        let path = (self.path_key != Some(key)).then(|| PathChange(PreparedPathPdc::prepare(&session, BLOCK)));
         // Keep only a plain edit in the most recent pending slot. A rate change, new
         // instance, removed/replaced slot, or failure carries its own ordered envelope.
         let plain = plan.handles.is_empty() && plan.keep.len() == self.shadow.len() && plan.rate == self.rate;
@@ -1759,6 +1777,7 @@ impl Side {
             && pending.session.as_ref().is_some_and(|s| s.main_format() == session.main_format())
         {
             let old = pending.session.replace(Arc::clone(&session));
+            let old_path = path.and_then(|change| pending.path.replace(change));
             if auditions.is_some() {
                 pending.auditions = auditions;
             }
@@ -1768,19 +1787,28 @@ impl Side {
                 }
             }
             drop(pending);
+            drop(old_path);
             drop(old);
+            self.path_key = Some(key);
             self.tracks = tracks;
             return true;
         }
         // If the previous slot had already been consumed, it cannot be replaced.
-        let slot =
-            Arc::new(Mutex::new(Publication::new(session, std::mem::take(&mut plan.instances), std::mem::take(&mut plan.failed), gone, auditions)));
+        let slot = Arc::new(Mutex::new(Publication::new(
+            path,
+            session,
+            std::mem::take(&mut plan.instances),
+            std::mem::take(&mut plan.failed),
+            gone,
+            auditions,
+        )));
         if tx.send(Cmd::Publish(Arc::clone(&slot))).is_err() {
             drop(plan);
             drop(slot);
             return false;
         }
         self.install_shadow(plan);
+        self.path_key = Some(key);
         self.tracks = tracks;
         self.coalescible = Some(Arc::downgrade(&slot));
         self.publications.push(slot);

@@ -4,13 +4,13 @@ use soundcraft_model::SendSlot;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Hash of everything `sync`/`processing_order` depend on (tracks, kinds, routing, plugins, sends).
 /// Whether a track takes a bus as its input: only aux and folder tracks read one in the mix (see
 /// `strip::process_strip`), whatever input another kind is given.
 pub fn reads_bus(t: &Track) -> bool {
     matches!(t.kind, TrackKind::Aux | TrackKind::Folder)
 }
 
+/// Hash of everything `sync`/`processing_order` depend on (tracks, kinds, routing, plugins, sends).
 pub(crate) fn structure_fingerprint(s: &Session) -> usize {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -29,8 +29,9 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
             response.hash(&mut h);
             response.and_then(|id| s.pool.get(id)).map(|a| Arc::as_ptr(a) as usize).hash(&mut h);
         }
-        for snd in t.mixer.sends.iter().flatten() {
-            snd.target.hash(&mut h);
+        // Compensation edges are addressed by slot, including holes left by a move.
+        for slot in &t.mixer.sends {
+            slot.as_ref().map(|send| &send.target).hash(&mut h);
         }
         t.instrument.as_ref().map(|x| x.plugin.as_str()).hash(&mut h);
         let sample = t.instrument.as_ref().and_then(|x| x.sample);

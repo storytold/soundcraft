@@ -418,7 +418,6 @@ impl MixEngine {
         self.main.len()
     }
 
-    /// Reset all plugin state (on stop / seek).
     /// Select host-provided plans: never allocate a path graph in realtime render.
     pub fn set_path_pdc_controlled(&mut self) {
         self.path_pdc_controlled = true;
@@ -433,11 +432,6 @@ impl MixEngine {
         std::mem::replace(&mut self.path_pdc, next)
     }
 
-    /// A prepared graph may be delivered ahead of its document snapshot.
-    pub fn accepts_path_pdc(&self, key: (usize, u32), rate: u32) -> bool {
-        key == (self.synced.0, rate)
-    }
-
     /// A transport which already has audio should not emit a zero-filled block
     /// when it adopts its first graph part way through playback.
     pub fn warm_path_pdc_on_edit(&mut self) {
@@ -446,7 +440,9 @@ impl MixEngine {
         }
     }
 
+    /// Reset all plugin state (on stop / seek).
     pub fn reset(&mut self) {
+        self.path_pdc_active = false;
         if let Some(path) = &mut self.path_pdc {
             path.reset();
         }
@@ -956,7 +952,6 @@ impl MixEngine {
         }
     }
 
-    /// Delay compensation for the independent strips (`work`), then route them back into the engine.
     fn path_latencies(&mut self, s: &Session, work: &[(usize, Strip)], blk: Block, plan: &mut PreparedPathPdc) -> bool {
         if !s.edit.delay_compensation || self.monitor_only || !plan.matches(self.synced.0, s.sample_rate.hz(), self.max_block) {
             return false;
@@ -991,6 +986,7 @@ impl MixEngine {
         true
     }
 
+    /// Delay compensation for the independent strips (`work`), then route them back into the engine.
     fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, blk: Block) {
         let frames = blk.frames;
         let pdc = s.edit.delay_compensation;
@@ -1200,6 +1196,16 @@ impl MixEngine {
 
     /// Send, meter and pan a processed strip into the busses / main mix.
     fn route_strip(&mut self, t: &Track, strip: &mut Strip, blk: Block, plan: Option<&mut PreparedPathPdc>) {
+        // Keep the preallocated legacy lines current even when path edges supply
+        // the delay. A later fallback must never read pre-edit or empty history.
+        if plan.is_some() {
+            strip.align.pass(&strip.buf, blk.frames);
+            if !is_aux(t) && t.mixer.sends.iter().flatten().any(|send| send.pre_fader) {
+                strip.align_pre.pass(&strip.pre, blk.frames);
+            } else {
+                strip.align_pre.clear();
+            }
+        }
         strip.lfe.mutes.mark(strip.muted);
         self.route_strip_feeds(t, strip, blk, plan);
         strip.lfe.settle(blk.frames);

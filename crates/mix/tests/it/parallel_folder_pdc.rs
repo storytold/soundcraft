@@ -376,7 +376,7 @@ fn routing_edits_and_undo_keep_the_reference_clock() {
     let effects = original.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
     original.track_mut(effects).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
     let mut errors = Vec::new();
-    for edit in ["route", "delete", "inactive", "return inactive"] {
+    for edit in ["route", "delete", "inactive", "return inactive", "return deleted"] {
         let mut changed = original.clone();
         match edit {
             "route" => changed.tracks[0].mixer.output = Route::Main,
@@ -384,7 +384,10 @@ fn routing_edits_and_undo_keep_the_reference_clock() {
                 changed.tracks.remove(0);
             }
             "inactive" => changed.tracks[0].inactive = true,
-            _ => changed.tracks[2].inactive = true,
+            "return inactive" => changed.tracks[2].inactive = true,
+            _ => {
+                changed.tracks.remove(2);
+            }
         }
         let mut mix = MixEngine::new(48_000.0, 64);
         mix.set_path_pdc_controlled();
@@ -437,4 +440,66 @@ fn a_single_source_through_two_returns_stays_on_the_timeline() {
         }
     }
     assert!(late.is_empty(), "kind, parallel, peaks: {late:?}");
+}
+
+#[test]
+fn moving_a_send_between_slots_preserves_compensation() {
+    let (mut s, reference, _) = serial_session(SampleRate::HZ_48000);
+    let bus = s.busses[1].id;
+    s.tracks[2].mixer.inserts[0] = Some(lookahead(5.0));
+    s.tracks[3].mixer.inserts[0] = None;
+    send(&mut s, reference, bus, -6.0);
+    let mut mix = MixEngine::new(48_000.0, 256);
+    mix.set_path_pdc_controlled();
+    let key = PreparedPathPdc::session_key(&s);
+    mix.replace_path_pdc(PreparedPathPdc::prepare(&s, 256));
+    let mut out = vec![vec![0.0; 256]; 2];
+    let mut found = Vec::new();
+    for pos in (0..FRAMES).step_by(256) {
+        if pos == 1024 {
+            s.track_mut(reference).unwrap().mixer.sends.swap(0, 1);
+            if key != PreparedPathPdc::session_key(&s) {
+                mix.replace_path_pdc(PreparedPathPdc::prepare(&s, 256));
+            }
+        }
+        mix.render(&s, pos as i64, 256, &mut out);
+        found.extend(peaks(&out[1], true).into_iter().map(|at| pos + at));
+    }
+    assert_eq!(found, [MARKER + 240]);
+    assert_ne!(key, PreparedPathPdc::session_key(&s));
+}
+
+#[test]
+fn path_pdc_fallback_reads_recent_audio_not_an_empty_strip() {
+    let (mut s, _, _) = serial_session(SampleRate::HZ_48000);
+    let right = vec![AMPLITUDE; FRAMES];
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; FRAMES], right] })));
+    let effects = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(effects).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
+    let mut mix = MixEngine::new(48_000.0, 64);
+    mix.set_path_pdc_controlled();
+    mix.replace_path_pdc(PreparedPathPdc::prepare(&s, 64));
+    let mut out = vec![vec![0.0; 64]; 2];
+    for pos in (0..2048).step_by(64) {
+        if pos == 1024 {
+            // Isolate fallback from admission policy and force a plan withdrawal.
+            assert!(mix.replace_path_pdc(None).is_some());
+        }
+        mix.render(&s, pos, 64, &mut out);
+        if pos >= 1024 {
+            assert!(out[1].iter().all(|v| (*v - AMPLITUDE).abs() < 1e-5), "hole at {pos}");
+        }
+    }
+}
+
+#[test]
+fn routes_ignored_by_the_mixer_do_not_disable_path_compensation() {
+    let (mut s, _, _) = serial_session(SampleRate::HZ_48000);
+    let extra = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(extra).unwrap().mixer.output = Route::Hardware("Output".into());
+    s.track_mut(extra).unwrap().mixer.sends[0] = Some(SendSlot::new(Route::Main));
+    assert!(PreparedPathPdc::prepare(&s, 64).is_some());
+    let out = render_range(&s, Range::new(0, FRAMES as i64), 64);
+    assert_eq!(peaks(&out[0], true), [MARKER]);
+    assert_eq!(peaks(&out[1], true), [MARKER]);
 }

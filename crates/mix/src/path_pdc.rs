@@ -167,8 +167,8 @@ impl PreparedPathPdc {
                 let (target, fmt) = match dest {
                     Route::Main if slot == 0 => (0, s.main_format()),
                     Route::Bus(id) => (*buses.get(id)?, s.bus(*id)?.format),
-                    Route::None => continue,
-                    _ => return None,
+                    // Match route_strip_feeds: only bus sends and bus/main outputs contribute.
+                    _ => continue,
                 };
                 // A folder's send can return alongside its own output even with one
                 // source. Give the send a distinct lineage until the paths meet.
@@ -191,6 +191,7 @@ impl PreparedPathPdc {
         // Keep a directly routed chain prepared even while its input is empty or
         // inactive. Moving the last source must not switch unrelated playing tracks
         // to cold strip delays. Send-only taps keep their existing pre/post clocks.
+        let mut unconnected_return = false;
         let mut return_inputs = vec![false; buses.len() + 1];
         for &i in &auxes {
             let m = &s.tracks[i].mixer;
@@ -199,6 +200,9 @@ impl PreparedPathPdc {
                 && let Some(&input) = buses.get(&id)
             {
                 return_inputs[input] = true;
+                // Removing an upstream return can leave an empty bus behind. Its
+                // insert latency remains parallel to the other paths into Main.
+                unconnected_return |= !s.tracks[i].inactive && m.output == Route::Main && lineages[input] == Lineage::Empty;
             }
         }
         let feeds_return = |route: &Route| matches!(route, Route::Bus(id) if buses.get(id).is_some_and(|&i| return_inputs[i]));
@@ -207,7 +211,7 @@ impl PreparedPathPdc {
             feeds_return(&m.output)
                 || (matches!(m.output, Route::Main | Route::Bus(_)) && m.sends.iter().flatten().any(|send| feeds_return(&send.target)))
         });
-        if !chain && !lineages.iter().zip(depth).any(|(lineage, hops)| *lineage == Lineage::Mixed && hops >= 2) {
+        if !chain && !unconnected_return && !lineages.iter().zip(depth).any(|(lineage, hops)| *lineage == Lineage::Mixed && hops >= 2) {
             return None;
         }
         let block = block.clamp(16, 16_384);
@@ -326,7 +330,6 @@ impl PreparedPathPdc {
         if self.rate != old.rate {
             return;
         }
-        self.warmed_on_edit = true;
         for e in &mut self.edges {
             if let Some(&i) = old.histories.get(&e.key)
                 && e.ring.capacity() == old.edges[i].ring.capacity()

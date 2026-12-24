@@ -203,16 +203,6 @@ struct Shared {
     output_latency: latency::ReportedLatency,
     /// Notes the editor auditions, for the callback ([`Player::audition`]).
     audition: audition::AuditionQueue,
-    path_pdc: Mutex<PathPdcExchange>,
-}
-
-/// Latest control-prepared plan and a single return slot. The callback only try-locks and
-/// replaces when the return slot is empty; an undrained slot cannot drop a plan in realtime.
-#[derive(Default)]
-struct PathPdcExchange {
-    key: Option<(usize, u32)>,
-    pending: Option<((usize, u32), Option<PreparedPathPdc>)>,
-    returned: Option<PreparedPathPdc>,
 }
 
 impl Shared {
@@ -224,7 +214,6 @@ impl Shared {
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: latency::ReportedLatency::default(),
             audition: audition::AuditionQueue::default(),
-            path_pdc: Default::default(),
         })
     }
 }
@@ -808,27 +797,7 @@ impl Player {
             return;
         }
         let mut side = self.side();
-        self.prepare_path_pdc(&s);
         side.publish_session(&self.tx, s, gens, auditions);
-    }
-
-    fn prepare_path_pdc(&self, s: &Session) {
-        let key = PreparedPathPdc::session_key(s);
-        let (previous, retired) = {
-            let mut exchange = self.shared.path_pdc.lock().unwrap_or_else(PoisonError::into_inner);
-            (exchange.key, exchange.returned.take())
-        };
-        drop(retired);
-        if previous == Some(key) {
-            return;
-        }
-        let plan = PreparedPathPdc::prepare(s, BLOCK);
-        let replaced = {
-            let mut exchange = self.shared.path_pdc.lock().unwrap_or_else(PoisonError::into_inner);
-            exchange.key = Some(key);
-            exchange.pending.replace((key, plan))
-        };
-        drop(replaced);
     }
 
     /// True once cpal has released the stream's callback (the device went away) and the audio
@@ -887,8 +856,6 @@ impl Player {
     /// editors (a CLAP plugin's new latency counts after the restart it gets here). Returns
     /// the parameter edits made in open editors since the last call.
     pub fn idle(&self) -> Vec<EditorEdit> {
-        let retired = { self.shared.path_pdc.lock().unwrap_or_else(PoisonError::into_inner).returned.take() };
-        drop(retired);
         let mut side = self.side();
         side.collect_garbage();
         let mut out = Vec::new();
