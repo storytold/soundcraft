@@ -266,6 +266,9 @@ pub(crate) struct AudioState {
     /// no longer plays it, but the pass goes on in it until the command that ends it, and is
     /// confirmed in the round the player was hearing.
     midi_stopped_loop: Option<Range>,
+    /// Where the pass the transport stopped in (`midi_stopped`) was to end by itself: its take has nothing from there on,
+    /// also not what is played while the pass waits for a late bus.
+    midi_stopped_end: Option<Samples>,
     /// A command of this callback started a pass that the UI had begun while the transport was
     /// running: should the pass also end in this callback, its last read of the queue still
     /// counts from when it began.
@@ -381,6 +384,7 @@ impl AudioState {
             midi_ended: None,
             midi_stopped: None,
             midi_stopped_loop: None,
+            midi_stopped_end: None,
             midi_started: false,
             heard_from: 0,
             #[cfg(test)]
@@ -523,6 +527,7 @@ impl AudioState {
                 Cmd::Stop => {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
+                    self.midi_stopped_end = self.pass_end();
                     self.playing = false;
                     self.pos = self.shown();
                     self.end = None;
@@ -794,6 +799,7 @@ impl AudioState {
             pos: pass.pos,
             lag,
             floor: pass.floor,
+            end: pass.end,
             looped: pass.looped,
             wraps: pass.wraps,
             running: pass.running,
@@ -948,6 +954,11 @@ impl AudioState {
         });
     }
 
+    /// Where playback ends by itself. A loop has no end.
+    fn pass_end(&self) -> Option<Samples> {
+        self.end.filter(|_| self.looped.is_none())
+    }
+
     /// A pass that stops by itself plays on until even the latest bus holds the end of the take.
     fn render_end(&self) -> Option<Samples> {
         let end = self.end?;
@@ -1033,7 +1044,7 @@ impl AudioState {
     /// The playhead for the app. What a pass plays past its end for a late bus ([`Self::render_end`]) doesn't move it on:
     /// a MIDI take of the pass ends where it stands.
     fn shown(&self) -> Samples {
-        self.end.filter(|_| self.looped.is_none()).map_or(self.pos, |end| self.pos.min(end.max(self.heard_from)))
+        self.pass_end().map_or(self.pos, |end| self.pos.min(end.max(self.heard_from)))
     }
 
     /// Render the next block at the session rate, of `quantum` frames at most, for `line`.
@@ -1055,6 +1066,7 @@ impl AudioState {
                 if self.playing && self.recording {
                     self.midi_stopped = Some(self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = None;
+                    self.midi_stopped_end = self.end;
                 }
                 self.move_playhead();
                 self.playing = false;
@@ -1156,6 +1168,7 @@ impl AudioState {
             // A pass the transport stopped in goes on in the loop it was recording.
             looped: if self.midi_stopped.is_some() { self.midi_stopped_loop } else { self.looped },
             floor: self.heard_from,
+            end: if self.midi_stopped.is_some() { self.midi_stopped_end } else { self.pass_end() },
             wraps: self.midi_wraps,
             reach: self.midi_reach,
             rate: self.session.sample_rate.as_f64(),
@@ -1330,6 +1343,8 @@ struct Pass {
     /// callback (`AudioState::heard_from`): a Play or Locate read with the command that ends the
     /// pass is where the next pass starts, not this one.
     floor: Samples,
+    /// Where the pass ends by itself (`AudioState::pass_end`).
+    end: Option<Samples>,
     /// Times the loop went round that are not in the take yet (`AudioState::midi_wraps`): for
     /// the capture that ends the pass, those the first read of the queue left owed. A Play or a
     /// new pass read with the end starts the count anew for the next pass.
@@ -1357,6 +1372,8 @@ struct TakeWriter<'a> {
     /// The first position heard since the transport started or moved: nothing was heard before
     /// it, so an entry is never placed before it.
     floor: Samples,
+    /// Where the pass ends by itself. It may play on for a bus that is late; nothing from there on is in the take.
+    end: Option<Samples>,
     looped: Option<Range>,
     /// Times the loop went round, as rendered, that are not written to the take yet: since the
     /// last callback, and any the player has not heard yet.
@@ -1388,7 +1405,9 @@ impl TakeWriter<'_> {
     fn event(&mut self, stamp: i64, age: i64, e: &LiveMidi) {
         if self.within(stamp) {
             let at = self.at(age);
-            self.feed.record(at, e);
+            if self.before_end(at) {
+                self.feed.record(at, e);
+            }
         }
     }
 
@@ -1397,8 +1416,14 @@ impl TakeWriter<'_> {
     fn lost(&mut self, stamp: i64, age: i64, bits: u64) {
         if self.within(stamp) {
             let at = self.at(age);
-            self.feed.record_lost(at, bits);
+            if self.before_end(at) {
+                self.feed.record_lost(at, bits);
+            }
         }
+    }
+
+    fn before_end(&self, at: Samples) -> bool {
+        self.end.is_none_or(|end| at < end)
     }
 
     /// The timeline position the player was hearing `age` session frames ago: the playhead less
@@ -1482,7 +1507,8 @@ impl TakeWriter<'_> {
             Some((l, back)) if back > 0 => at.saturating_add(i64::from(back).saturating_mul(l.len().max(1))).max(l.start),
             _ => at.max(self.floor),
         };
-        heard.max(self.reach)
+        let heard = heard.max(self.reach);
+        self.end.map_or(heard, |end| heard.min(end.max(self.floor)))
     }
 
     /// Say that the loop went round `rounds` times. Two marks stand for any more: a note held

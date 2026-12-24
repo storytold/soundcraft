@@ -210,8 +210,8 @@ fn a_pass_that_ends_by_itself_holds_the_bus_up_to_the_end() {
     assert_bus(&s, bus, &take, 1_000, "up to the end");
 }
 
-/// For MIDI the pass is over at its end: the playhead a take goes up to stays there, also when Stop comes first, and a
-/// note played while the pass waits for the bus isn't put before the end.
+/// For MIDI the pass is over at its end, also when Stop comes while it waits for the bus: a key held that long doesn't
+/// make the take longer, and one pressed meanwhile isn't in it.
 #[test]
 fn a_midi_take_ends_with_the_pass_while_the_bus_catches_up() {
     for stop in [false, true] {
@@ -225,17 +225,24 @@ fn a_midi_take_ends_with_the_pass_while_the_bus_catches_up() {
         pass.play(0, Some(end), None);
         pass.callbacks(1);
         pass.record(Some(pass.position()));
-        pass.callbacks(3);
-        assert_eq!((pass.position(), pass.playing()), (end, true), "the bus isn't there yet");
+        pass.callbacks(1);
         feed.receive(0, &[0x90, 60, 100]);
+        pass.callbacks(2);
+        assert_eq!((pass.position(), pass.playing()), (end, true), "the bus isn't there yet");
+        feed.receive(0, &[0x80, 60, 0]);
+        feed.receive(0, &[0x90, 64, 100]);
         if stop {
             pass.tx.send(Cmd::Stop).unwrap();
         }
         pass.callbacks(1);
         assert_eq!((pass.position(), pass.playing()), (end, false), "stop: {stop}");
-        let mut notes = Vec::new();
-        feed.take_recorded(&mut notes);
-        assert!(notes.len() == 1 && notes[0].at >= end, "stop: {stop}, {notes:?}");
+        let ended = feed.end_pass();
+        pass.tx.send(Cmd::Recording(false, ended)).unwrap();
+        pass.callbacks(1);
+        let mut played = Vec::new();
+        feed.take_recorded(&mut played);
+        let keys: Vec<_> = played.iter().map(|e| (e.status, e.data1)).collect();
+        assert_eq!((keys, feed.stopped_at(ended)), (vec![(0x90, 60)], Some(end)), "stop: {stop}");
         pass.take();
     }
 }
