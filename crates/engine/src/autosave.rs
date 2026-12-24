@@ -1,7 +1,7 @@
 //! Crash-recovery copies of open sessions, one folder each, written in the background, and the
 //! recovery of the ones left behind with unsaved work.
 
-use crate::io::{Recording, open_session_linked, sanitize_name, take_file, take_header, take_part};
+use crate::io::{Recording, name_part, open_session_linked, sanitize_name, take_file, take_header, take_part};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
 use soundcraft_model::{Session, SourceAudio, SourceId};
@@ -589,7 +589,7 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     let mut r = Engine::default();
     #[cfg(any(unix, windows))]
     {
-        r.media_catalog = e.media_catalog.clone();
+        r.set_media_catalog(e.media_catalog.clone());
         r.catalog_index = e.catalog_index.clone();
         r.defer_catalog = e.defer_catalog;
     }
@@ -846,7 +846,8 @@ fn take_folder(root: &Path, name: &str, origin: Option<&str>) -> PathBuf {
 
 /// The folders the autosave folder `dir`, of the session called `name` saved at `origin`, leads
 /// recovery to for the takes of a recording: where that session would record now, and those its
-/// list ([`TAKE_FOLDERS`]) names.
+/// list ([`TAKE_FOLDERS`]) names. A session never saved had its folder under the autosave root
+/// without the `_` in front of a device's name (`AUX`) before [`sanitize_name`] put it there.
 fn named_take_folders(dir: &Path, name: &str, origin: Option<&str>) -> Vec<PathBuf> {
     let mut folders: Vec<PathBuf> =
         std::fs::read_to_string(dir.join(TAKE_FOLDERS)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
@@ -855,6 +856,7 @@ fn named_take_folders(dir: &Path, name: &str, origin: Option<&str>) -> Vec<PathB
     if let Some(root) = dir.parent() {
         folders.push(take_folder(root, name, None));
         folders.push(take_folder(root, name, origin));
+        folders.push(root.join(name_part(name)).join("Audio Files"));
     }
     folders
 }
@@ -1599,6 +1601,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A crash in a version that recorded a session named AUX into a folder called AUX. Windows can't
+    /// make that folder.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_take_in_a_folder_named_like_a_device_is_placed_on_recovery() {
+        let dir = folder("autosave-device-take");
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        e.execute("session.new", &json!({"name": "AUX"})).unwrap();
+        let track = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(track);
+        let take = root.join("AUX/Audio Files/Vox_01.wav");
+        std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+        std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 480).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
+        let takes = vec![crate::io::Take { track, path: take, channels: 1 }];
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes }));
+        drop(w);
+        let mut r = Engine::default();
+        recover(&mut r, &leftovers(&root)[0]).unwrap();
+        assert_eq!(r.session().track(track).unwrap().clips().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Saving the session, or saving it somewhere else, while it records leaves the running take in
     /// the folder it was started in: a crash then must not leave it out.
     #[test]
@@ -2313,6 +2339,18 @@ mod tests {
         dirs.dedup();
         assert_eq!(dirs.len(), made.len());
         drop(made);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows can't make a folder whose name up to its first dot is a device's, whatever follows.
+    #[test]
+    fn a_session_named_like_a_device_gets_a_folder_windows_can_make() {
+        let dir = folder("autosave-device-names");
+        for name in ["Aux.L", "AUX", "Aux.", "NUL.v2", "com1.mix"] {
+            let made = Autosave::create(&dir, name).unwrap();
+            let folder = made.dir.file_name().unwrap().to_str().unwrap();
+            assert_eq!(craft_docpath::classify(folder), craft_docpath::PathKind::Local, "{folder}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
