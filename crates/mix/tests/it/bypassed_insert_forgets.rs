@@ -81,3 +81,48 @@ fn a_compressor_or_gate_switched_back_on_keeps_the_gain_it_held() {
         assert!(back < 1.1 * held, "{plugin}: back on it reaches {back}, before the bypass it held the tone at {held}");
     }
 }
+
+/// A compressor as a host sees one: it can only be reset as a whole.
+struct Hosted(Box<dyn soundcraft_dsp::Plugin>);
+
+impl soundcraft_dsp::Plugin for Hosted {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.0.info()
+    }
+    fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
+        self.0.prepare(sample_rate, max_block, channels);
+    }
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+    fn set_param(&mut self, id: &str, value: f32) -> bool {
+        self.0.set_param(id, value)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.0.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.0.process(io, frames);
+    }
+}
+
+#[test]
+fn a_hosted_compressor_switched_back_on_does_not_jump_out() {
+    let id = "clap:test.compressor";
+    let (mut s, track) = session(id, false, 5 * 48_000);
+    let mut plugin = soundcraft_dsp::create("compressor").unwrap();
+    for (id, v) in [("threshold", -40.0), ("ratio", 10.0), ("attack", 100.0), ("makeup", 12.0)] {
+        plugin.set_param(id, v);
+    }
+    plugin.prepare(48_000.0, BLOCK, 2);
+    let mut engine = MixEngine::new(48_000.0, BLOCK);
+    engine.set_external_instances(true);
+    engine.adopt(vec![soundcraft_mix::PreparedInstance { track, slot: 0, id: id.into(), ch: 2, plugin: Box::new(Hosted(plugin)) }]);
+    let mut pos = 0;
+    play(&mut engine, &s, &mut pos, 200);
+    s.track_mut(track).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = true;
+    let without = play(&mut engine, &s, &mut pos, 20);
+    s.track_mut(track).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = false;
+    let back = play(&mut engine, &s, &mut pos, 20);
+    assert!(back <= without, "back on it reaches {back}, without the compressor the tone is at {without}");
+}
