@@ -675,7 +675,7 @@ fn escape_takes_a_velocity_drag_back_and_the_rest_of_the_press_does_nothing() {
     // here the panel's tab, the Escape is the window's cancel instead.
     for tab_focused in [false, true] {
         let (mut h, clip) = midi_history_harness();
-        // In the second note's place and louder: the drag raises the second past it, so the two change places.
+        // In the second note's place and louder: the drag raises the second past it, and the two keep their places.
         h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":62, "start_ticks":300, "length_ticks":140, "velocity":110})).unwrap();
         // Something to redo.
         h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":70, "start_ticks":900})).unwrap();
@@ -687,7 +687,10 @@ fn escape_takes_a_velocity_drag_back_and_the_rest_of_the_press_does_nothing() {
 
         let at = drag_stem_up(&mut h, 500);
         let raised = state(&h);
-        assert!(raised.0 != before.0 && raised.1 != before.1, "the drag raises the selected notes and one passes its neighbour");
+        assert!(
+            raised.0 != before.0 && raised.1 == before.1,
+            "the drag raises the selected notes and one passes its neighbour, and the selection stays"
+        );
         if tab_focused {
             h.get_by_role_and_label(egui::accesskit::Role::Tab, "MIDI Editor").focus();
             h.step();
