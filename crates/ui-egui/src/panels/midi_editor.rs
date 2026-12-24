@@ -38,6 +38,9 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// The clip the other MIDI windows show. It is `clip`, unless the editor stays on its own.
     other_windows: Option<ClipId>,
+    /// This pass's keys are the MIDI Event List's, which showed another clip when they arrived. A key that removes
+    /// that clip can leave the list on the editor's, and is still not for the notes there.
+    pub(crate) keys_over_list: bool,
     /// The clip whose notes the piano roll last scrolled to. The other views open clips too.
     centred: Option<ClipId>,
     /// Rubber-band selection start (screen position).
@@ -1331,6 +1334,7 @@ fn note_keys_held(app: &SoundApp, ui: &Ui) -> bool {
     crate::framework::widget_has_keyboard(ui.ctx())
         || note_drag_held(app, ui)
         || crate::shortcuts::shortcuts_held(app)
+        || app.midi.keys_over_list
         || crate::shortcuts::event_list_on_another_clip(app)
         || crate::framework::modal_open(ui.ctx())
 }
@@ -2668,6 +2672,35 @@ mod tests {
         rig.frame(vec![]);
         assert_eq!((target_clip(&rig.app), selected_clip(&rig.app)), (Some(open), Some(ClipId(listed))));
         (rig, open, ClipId(listed))
+    }
+
+    /// Delete and Cut take the clip the list shows. The list then falls back to the editor's own clip on the same
+    /// track, and the same press must not go on to delete the notes selected there.
+    #[test]
+    fn clearing_the_event_lists_clip_does_not_go_on_to_the_piano_rolls_notes() {
+        for (key, mods) in [(egui::Key::Backspace, Modifiers::NONE), (egui::Key::Delete, Modifiers::NONE), (egui::Key::X, Modifiers::COMMAND)] {
+            let mut rig = NoteRig::new();
+            rig.app.run("track.new", json!({"name": "Two", "kind": "midi"})).unwrap();
+            let [open, listed] = [0, 200_000].map(|start| {
+                let new = json!({"track": "Two", "start": start, "length": 48_000});
+                ClipId(rig.app.run("midi.new_clip", new).unwrap()["clip"].as_u64().unwrap())
+            });
+            rig.app.run("midi.note_add", json!({"clip": open, "pitch": 60, "start_ticks": 0})).unwrap();
+            rig.app.run("edit.select", json!({"clips": [open]})).unwrap();
+            rig.frame(vec![]);
+            rig.app.run("midi.follow_track", json!({"on": false})).unwrap();
+            rig.app.run("edit.select", json!({"tracks": ["Two"], "start": 200_000, "end": 248_000, "exact": true})).unwrap();
+            rig.app.ui.show_event_list = true;
+            rig.frame(vec![]);
+            rig.at = rig.ctx.memory(|m| m.area_rect(egui::Id::unique(crate::panels::windows::EVENT_LIST))).unwrap().center();
+            rig.frame(vec![egui::Event::PointerMoved(rig.at)]);
+            rig.app.midi.selected = vec![0];
+            rig.frame(vec![]);
+            assert_eq!((target_clip(&rig.app), selected_clip(&rig.app)), (Some(open), Some(listed)));
+            press(&mut rig, key, mods);
+            assert!(rig.app.engine.session().find_clip(listed).is_none(), "{key:?} takes the list's clip");
+            assert_eq!(pitches(&rig, open), Some(vec![60]), "{key:?}");
+        }
     }
 
     /// Over the list the keys are the list's: they must not change the notes selected in the piano roll.

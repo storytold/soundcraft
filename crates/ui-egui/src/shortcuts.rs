@@ -240,6 +240,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // must not wipe the main window's.
     if root {
         app.presses_after_panels.clear();
+        app.midi.keys_over_list = event_list_on_another_clip(app);
     }
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
