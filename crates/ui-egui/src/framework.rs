@@ -111,6 +111,8 @@ impl SoundApp {
         let os = (self.ui.theme == crate::theme::ThemeMode::System).then(|| crate::theme::os_theme(ctx, raw.system_theme));
         self.frame_os_theme = os.map(|os| (ctx.cumulative_frame_nr(), os));
         let light = crate::theme::wants_light(self.ui.theme, os.flatten());
+        // The same goes for the custom look: put it in force before the root takes the theme.
+        self.sync_look();
         embed::before_input(ctx, |output| self.frame_input(output, mac, light));
     }
 
@@ -201,6 +203,16 @@ pub(crate) fn overlay_open(app: &SoundApp, ctx: &egui::Context) -> bool {
 /// keyboard, otherwise the window's cancel, which the runtime routes to no component. Leaves it for later readers.
 pub(crate) fn escape_pressed(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.key_pressed(egui::Key::Escape)) || window_cancel_pending(ctx)
+}
+
+/// Takes this pass's Escape, if there is one, so nothing that reads it later acts on it too.
+pub(crate) fn take_escape(ctx: &egui::Context) -> bool {
+    let from_egui = ctx.input_mut(|i| {
+        let before = i.events.len();
+        i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }));
+        i.events.len() != before
+    });
+    with_window_intents(ctx, false, |intents| intents.take(Intent::Cancel)) || from_egui
 }
 
 /// Whether the window's cancel (an Escape while nothing has framework focus) is there and untaken.
