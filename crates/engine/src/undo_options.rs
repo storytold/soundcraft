@@ -116,14 +116,14 @@ enum Named {
 }
 
 /// The session's MIDI Input Quantize, Input Filter, Input Devices, Beat Clock and MIDI Studio
-/// settings, its click sound, its video, timecode and feet+frames positions, and its hardware, disk,
-/// peripherals and transcription settings (`setup.*` and `event.input_quantize`), by their names in
-/// the edit flags and values.
+/// settings, its click sound, Video Track Online, its video, timecode and feet+frames positions,
+/// and its hardware, disk, peripherals and transcription settings (`setup.*`, `video.online` and
+/// `event.input_quantize`), by their names in the edit flags and values.
 #[derive(Debug, Clone, PartialEq)]
 struct Setup(BTreeMap<String, Named>);
 
 impl Setup {
-    const PREFIXES: [&str; 13] = [
+    const PREFIXES: [&str; 14] = [
         "click.",
         "disk.",
         "engine.",
@@ -136,6 +136,7 @@ impl Setup {
         "peripherals.",
         "sync.external_offset",
         "transcription.",
+        "video.offline",
         "video.sync_offset",
     ];
 
