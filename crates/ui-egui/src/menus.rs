@@ -942,6 +942,11 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         }
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
+        // How the lengths change is chosen in the MIDI Operations window.
+        "event.change_duration" => {
+            app.ops.midi_op = "change duration".into();
+            app.ui.show_midi_ops = true;
+        }
         _ => return false,
     }
     true
