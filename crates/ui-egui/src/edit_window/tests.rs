@@ -6419,6 +6419,27 @@ fn the_nudge_keys_move_the_focused_marker() {
     assert_eq!(h.state().engine.session().edit.selection, selection, "the selection stays");
 }
 
+/// Undo with other keys works from a focused marker by those keys, and no longer by the old ones.
+#[test]
+fn undo_moved_to_other_keys_works_from_a_focused_marker() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let start = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Verse").unwrap().start;
+    h.state_mut().run("ui.shortcut", json!({"command": "edit.undo", "shortcut": "Cmd+Alt+K"})).unwrap();
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Equals);
+    h.run_steps(4);
+    let later = start(&h);
+    assert!(later > verse);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(4);
+    assert_eq!(start(&h), later);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::K);
+    h.run_steps(4);
+    assert_eq!(start(&h), verse);
+    assert!(marker_control(&h, "Verse").is_focused());
+}
+
 #[test]
 fn undo_on_a_focused_marker_with_nothing_to_take_back_changes_nothing() {
     let mut h = harness(1);
