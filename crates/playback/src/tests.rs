@@ -1446,6 +1446,81 @@ fn a_plugin_made_again_at_another_width_has_the_values_it_played_with() {
     assert_eq!(has(&side), [("7", 1.5)], "made again, from the settings of now");
 }
 
+/// Those settings can hold another value than the one stored, as one automation left there: the
+/// plugin made again is still sent the stored one, although the session notes that the state it
+/// stores holds that.
+#[test]
+fn a_plugin_made_again_at_another_width_is_sent_the_stored_value_automation_moved_it_from() {
+    use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut mix = soundcraft_mix::MixEngine::new(48_000.0, 64);
+    mix.set_external_instances(true);
+    let mut out = vec![vec![0.0_f32; 64]; 2];
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+    ins.set_state_bytes(&gain_state(0.5));
+    ins.params.insert("7".into(), 0.5);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let flag = soundcraft_mix::settled_flag(&s, t, 0, |_| Some(0.5)).unwrap();
+    soundcraft_mix::note_settled(&mut s, &flag);
+    let mut play = |side: &mut Side, s: &soundcraft_model::Session| {
+        mix.adopt(side.prepare(s, &StateGenerations::new()));
+        mix.sync(s);
+        mix.render(s, 0, 64, &mut out);
+        side.capture_states()
+    };
+    let mut lane = AutomationLane::new(AutoParam::Plugin { slot: 0, param: "7".into() });
+    lane.set_point(0, 1.5);
+    s.track_mut(t).unwrap().automation = vec![lane];
+    assert_eq!(play(&mut side, &s), vec![(t, 0, gain_state(1.5))], "automation moves the plugin");
+    s.track_mut(t).unwrap().automation.clear();
+    s.track_mut(t).unwrap().format = ChannelFormat::Mono;
+    assert_eq!(play(&mut side, &s), vec![(t, 0, gain_state(0.5))], "the stored value is back");
+}
+
+/// A plugin inserted, moved from its window and undone before the next callback has its own value too.
+#[test]
+fn a_first_move_undone_in_the_callback_that_brings_the_plugin_goes_back() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    struct Windowed(Arc<Mutex<f32>>);
+    impl Plugin for Windowed {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            soundcraft_dsp::plugin_info("gain").unwrap()
+        }
+        fn prepare(&mut self, _sr: f32, _mb: usize, _ch: usize) {}
+        fn reset(&mut self) {}
+        fn set_param(&mut self, _id: &str, v: f32) -> bool {
+            *self.0.lock().unwrap() = v;
+            true
+        }
+        fn param(&self, _id: &str) -> Option<f32> {
+            Some(0.5)
+        }
+        fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {}
+    }
+    for one_callback in [false, true] {
+        let (tx, rx) = channel();
+        let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, channel().0);
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.fake"));
+        let has = Arc::new(Mutex::new(0.5));
+        let plugin = Box::new(Windowed(Arc::clone(&has)));
+        let made = PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 2, plugin, values: None };
+        let publication = callback::Publication::new(Arc::new(s), vec![made], Vec::new(), Vec::new(), None);
+        tx.send(Cmd::Publish(Arc::new(Mutex::new(publication)))).unwrap();
+        if !one_callback {
+            st.fill(&mut [0.0; 2 * BLOCK], 2);
+        }
+        *has.lock().unwrap() = -7.0;
+        tx.send(Cmd::GiveOwn(t, 0, "gain")).unwrap();
+        st.fill(&mut [0.0; 2 * BLOCK], 2);
+        assert_eq!(*has.lock().unwrap(), 0.5, "one callback: {one_callback}");
+    }
+}
+
 /// The settings of now go to the plugin made again for another width; when it refuses them, it
 /// starts from what the session holds, as it would have without them: that state, or its defaults.
 #[test]

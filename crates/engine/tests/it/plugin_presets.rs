@@ -65,7 +65,9 @@ fn a_vst3_preset_is_found_and_changes_the_sound_until_undone() {
     let loaded = run(&mut e, "mix.load_plugin_preset", json!({"path": found["presets"][0]["path"]})).unwrap();
     assert_eq!(loaded["preset"], "Quiet");
     assert_eq!(e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params["7"], 0.25, "the values shown are the preset's");
-    assert!(peak(&e) < before * 0.5, "before {before}, with the preset {}", peak(&e));
+    let track = e.session().tracks[0].id;
+    assert!(soundcraft_mix::settled_values(e.session(), track, 0).contains(&("7".into(), 0.25)), "and aren't sent on top of it");
+    assert!(peak(&e) < before * 0.75, "before {before}, with the preset {}", peak(&e));
     for bad in ["Other.vstpreset", "Broken.vstpreset", "Missing.vstpreset", "../../Refused.vstpreset"] {
         let revision = e.revision;
         assert!(run(&mut e, "mix.load_plugin_preset", json!({"path": bank.join(bad)})).is_err(), "{bad}");

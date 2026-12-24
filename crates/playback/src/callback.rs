@@ -155,7 +155,7 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
-    fn new(
+    pub(crate) fn new(
         session: Arc<Session>,
         instances: Vec<PreparedInstance>,
         failed: Vec<(TrackId, usize)>,
@@ -411,7 +411,11 @@ impl AudioState {
                     self.mix.audition.drain(..k);
                     self.audition_from = self.audition_from.wrapping_add(k);
                 }
-                Cmd::GiveOwn(track, slot, id) => self.mix.give_own(track, slot, id),
+                Cmd::GiveOwn(track, slot, id) => {
+                    // The plugin may have come with a session taken just before this.
+                    self.finish_publication_sync();
+                    self.mix.give_own(track, slot, id);
+                }
                 Cmd::Publish(slot) => self.pending_publication = Some(slot),
                 #[cfg(test)]
                 Cmd::Forget(gone) => {

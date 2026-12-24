@@ -190,6 +190,8 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     if tried.refused_state {
         return Err(refuse("the plugin refused this preset"));
     }
+    let params = tried.plugin.info().params.iter();
+    let values: Vec<_> = params.filter_map(|p| Some((p.id, tried.plugin.param(p.id).filter(|v| v.is_finite())?))).collect();
     let preset = name(Path::new(path));
     let index = plugin_slot_index(slot);
     let (linked, skipped) = match slot {
@@ -199,9 +201,14 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     for &track in std::iter::once(&t).chain(&linked) {
         let ins = plugin_mut(e.session_mut(), track, slot, LOAD)?;
         // Stored values are sent to the plugin after its state: the old ones would undo the preset.
-        ins.params.retain(|id, value| tried.plugin.param(id).filter(|v| v.is_finite()).map(|v| *value = v).is_some());
+        ins.params = values.iter().map(|(id, value)| ((*id).to_string(), *value)).collect();
         ins.set_state_bytes(&state);
         ins.preset.clone_from(&preset);
+        // The preset holds the new ones: they are there to be shown, not to be sent again.
+        let s = e.session_mut();
+        if let Some(flag) = soundcraft_mix::settled_flag(s, track, index, |id| tried.plugin.param(id)) {
+            soundcraft_mix::note_settled(s, &flag);
+        }
         e.replace_plugin_state(track, index);
     }
     let slot = if index == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(index) };
