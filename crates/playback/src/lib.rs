@@ -571,9 +571,9 @@ impl Player {
     }
 
     /// The third-party plugins that didn't start as the session has them, of those the player was to start since the
-    /// last call.
-    pub fn take_plugin_trouble(&self) -> Vec<((TrackId, usize), PluginTrouble)> {
-        self.side().take_trouble()
+    /// last call. One that is inactive in `s`, or on an inactive track, is among them once it is active.
+    pub fn take_plugin_trouble(&self, s: &Session) -> Vec<((TrackId, usize), PluginTrouble)> {
+        self.side().take_trouble(s)
     }
 
     /// True once cpal has released the stream's callback (the device went away) and the audio

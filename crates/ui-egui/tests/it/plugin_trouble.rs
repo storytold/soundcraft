@@ -84,20 +84,20 @@ fn assert_said(h: &Harness<'_, SoundApp>, message: &str) {
 #[test]
 fn an_opened_session_names_a_plugin_that_is_not_installed() {
     let h = opened("one", &[("Kick", Insert::new("compressor")), ("Vox", Insert::new(NOT_INSTALLED))]);
-    assert_said(&h, &format!("{NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."));
+    assert_said(&h, &format!("Opened one. {NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."));
 }
 
 #[test]
 fn an_opened_session_names_a_plugin_that_refuses_its_saved_settings() {
     let h = opened("refusing", &[("Vox", refusing())]);
-    assert_said(&h, "Fixture Gain on Vox didn't accept its saved settings and plays with its defaults.");
+    assert_said(&h, "Opened refusing. Fixture Gain on Vox didn't accept its saved settings and plays with its defaults.");
 }
 
 /// The plugin loads, but has more ports than SoundCraft offers, so it isn't started.
 #[test]
 fn an_opened_session_names_a_plugin_that_does_not_start() {
     let h = opened("inert", &[("Vox", Insert::new("clap:org.soundcraft.test.wide17ports"))]);
-    assert_said(&h, "Fixture Wide 17 ports on Vox isn't installed or didn't load, so the session plays without it.");
+    assert_said(&h, "Opened inert. Fixture Wide 17 ports on Vox isn't installed or didn't load, so the session plays without it.");
 }
 
 /// In the browser, opening a session says how much of its media is missing.
@@ -139,7 +139,7 @@ fn the_plugins_are_named_in_place_of_what_the_status_line_said_before() {
     let mut h = app();
     open(&mut h, "before", &[], "Audio input: it is gone.");
     open(&mut h, "after", &[("Vox", Insert::new(NOT_INSTALLED))], "");
-    assert_said(&h, &format!("{NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."));
+    assert_said(&h, &format!("Opened after. {NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."));
 }
 
 #[test]
@@ -148,20 +148,45 @@ fn the_plugins_of_the_next_session_are_named_in_place_of_the_last_ones() {
         let mut h = app();
         open(&mut h, "first", &[("Vox", Insert::new(NOT_INSTALLED))], said_with_the_last_ones);
         open(&mut h, "second", &[("Bass", Insert::new("clap:org.soundcraft.test.not-here"))], "");
-        assert_said(&h, "clap:org.soundcraft.test.not-here on Bass isn't installed or didn't load, so the session plays without it.");
+        assert_said(&h, "Opened second. clap:org.soundcraft.test.not-here on Bass isn't installed or didn't load, so the session plays without it.");
     }
+}
+
+/// A session saved from another one has the same plugin in the same slot. It is started anew, so it is named again.
+#[test]
+fn a_plugin_that_the_next_session_has_in_the_same_slot_is_named_again() {
+    let mut h = app();
+    for name in ["version-1", "version-2"] {
+        open(&mut h, name, &[("Vox", Insert::new(NOT_INSTALLED))], "");
+        assert_said(&h, &format!("Opened {name}. {NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."));
+    }
+}
+
+/// On an inactive track, the plugin wouldn't play anyway.
+#[test]
+fn a_plugin_on_an_inactive_track_is_named_once_the_track_is_active() {
+    let _hosts = crate::plugin_manager::scanning_hosts();
+    let mut saved = with_plugins(&[("Vox", Insert::new(NOT_INSTALLED))]);
+    saved.execute("track.make_inactive", &json!({"tracks": ["Vox"], "inactive": true})).unwrap();
+    let mut h = app();
+    dialogs::open_session_bytes(h.state_mut(), "Song.scraft".into(), saved.session().to_json().unwrap().into_bytes());
+    h.run_steps(2);
+    assert!(!h.state().ui.status.contains(NOT_INSTALLED), "{}", h.state().ui.status);
+    h.state_mut().run("track.make_inactive", json!({"tracks": ["Vox"], "inactive": false})).unwrap();
+    h.run_steps(2);
+    assert_said(&h, &format!("{NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."));
 }
 
 /// The next session may have nothing to say, so nothing would take the message's place.
 #[test]
 fn what_was_said_about_the_plugins_goes_with_their_session() {
-    for newer in ["", "Audio input: it is gone."] {
+    for (newer, kept) in [("", "Opened outgoing."), ("Audio input: it is gone.", "Audio input: it is gone.")] {
         let mut h = app();
         open(&mut h, "outgoing", &[("Vox", Insert::new(NOT_INSTALLED))], newer);
         assert!(h.state().ui.status.contains(NOT_INSTALLED));
         h.state_mut().run("session.new", json!({})).unwrap();
         h.run_steps(2);
-        assert_eq!(h.state().ui.status, newer);
+        assert_eq!(h.state().ui.status, kept);
     }
 }
 
@@ -190,7 +215,7 @@ fn an_opened_session_counts_several_plugins_that_do_not_play_as_saved() {
     assert_said(
         &h,
         &format!(
-            "The session plays without 4 plugins that aren't installed or didn't load \
+            "Opened several. The session plays without 4 plugins that aren't installed or didn't load \
              ({NOT_INSTALLED} on Kick, {NOT_INSTALLED} on Snare, {NOT_INSTALLED} on Bass, …). \
              2 plugins didn't accept their saved settings and play with their defaults (Fixture Gain on Vox, Fixture Gain on Choir)."
         ),
