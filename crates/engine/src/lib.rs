@@ -180,14 +180,6 @@ pub struct TransportStatus {
     pub position: Samples,
 }
 
-/// The movie a video clip shows.
-fn shown_video(c: &Clip) -> Option<soundcraft_model::SourceId> {
-    match c.content {
-        soundcraft_model::ClipContent::Video { source, .. } => Some(source),
-        _ => None,
-    }
-}
-
 /// Clipboard contents: per-track clip copies relative to the copied range start.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Clipboard {
@@ -292,11 +284,11 @@ fn anchored_video(id: soundcraft_model::SourceId, s: &Session) -> Option<soundcr
 }
 
 /// The number under which `s` holds the copied movie: its own, or that of another entry for the same
-/// file. Whether the file was found doesn't count, only which one it is.
+/// file. Only the path says which file it is: what else an entry records about the movie, and whether
+/// the file was found, don't count.
 fn video_held_in(copied: &soundcraft_model::VideoSource, s: &Session) -> Option<soundcraft_model::SourceId> {
-    let same =
-        |id| anchored_video(id, s).is_some_and(|v| soundcraft_model::VideoSource { id: copied.id, offline: copied.offline.clone(), ..v } == *copied);
-    std::iter::once(copied.id).chain(s.videos.iter().map(|v| v.id)).find(|id| same(*id))
+    let same = |id: &soundcraft_model::SourceId| anchored_video(*id, s).is_some_and(|v| v.path == copied.path);
+    std::iter::once(copied.id).chain(s.videos.iter().map(|v| v.id)).find(same)
 }
 
 impl Clipboard {
@@ -341,7 +333,7 @@ impl Clipboard {
 
     /// Keep a copy of the movies that the copied video clips show, as `s` holds them.
     pub fn keep_videos(&mut self, s: &Session) {
-        let shown: std::collections::BTreeSet<_> = self.tracks.iter().flatten().filter_map(shown_video).collect();
+        let shown: std::collections::BTreeSet<_> = self.tracks.iter().flatten().filter_map(Clip::video_source).collect();
         self.videos = shown.into_iter().filter_map(|id| anchored_video(id, s)).collect();
     }
 
@@ -453,8 +445,11 @@ impl Clipboard {
     /// holds, as [`Clipboard::adopt_sources`] does for audio. A movie that `s` doesn't hold goes into
     /// it under a new number when the paste places a clip that shows it.
     pub fn adopt_videos(&mut self, s: &mut Session, dest: usize, until: Samples) {
-        let placed: std::collections::BTreeSet<_> =
-            self.placed_tracks(dest).into_iter().flat_map(|i| self.tracks[i].iter().filter(|c| c.start < until).filter_map(shown_video)).collect();
+        let placed: std::collections::BTreeSet<_> = self
+            .placed_tracks(dest)
+            .into_iter()
+            .flat_map(|i| self.tracks[i].iter().filter(|c| c.start < until).filter_map(Clip::video_source))
+            .collect();
         let mut ids = std::collections::BTreeMap::new();
         for copied in &mut self.videos {
             let old = copied.id;

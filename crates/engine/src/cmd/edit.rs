@@ -383,13 +383,13 @@ fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, f
 
 /// The clipboard for a paste, with the Auto Rename schemes of its clips put into the session first
 /// ([`Clipboard::adopt_auto_names`]), their audio sources ([`Clipboard::adopt_sources`]) and their
-/// movies ([`Clipboard::adopt_videos`]). A paste
-/// that succeeds stores it back in `e.clipboard`, so later pastes find its schemes and sources under
-/// their session keys; a refused paste leaves the clipboard as it was. `dest` is how many tracks the
-/// paste goes to, and it places the clips that start less than `until` after the paste point: only
-/// the audio it places counts, so only that audio is added to the session, and only that audio can
-/// make the paste refused ([`Clipboard::paste_refusal`]: another sample rate, or a linked file the
-/// session couldn't open again, that the Media Folders don't hold either when it has an identity).
+/// movies ([`Clipboard::adopt_videos`]). A paste that succeeds stores it back in `e.clipboard`, so
+/// later pastes find its schemes, sources and movies under their session keys; a refused paste leaves
+/// the clipboard as it was. `dest` is how many tracks the paste goes to, and it places the clips that
+/// start less than `until` after the paste point: only the audio and movies it places are added to
+/// the session, and only that audio can make the paste refused ([`Clipboard::paste_refusal`]: another
+/// sample rate, or a linked file the session couldn't open again, that the Media Folders don't hold
+/// either when it has an identity).
 pub(super) fn clipboard_for_paste(e: &mut Engine, id: &str, dest: usize, until: Samples) -> Result<Clipboard> {
     let mut cb = e.clipboard.clone();
     if let Some(why) = cb.paste_refusal(e.session(), e.path.as_deref(), dest, until, &|src| crate::io::media_folders_hold(e, src)) {
@@ -402,7 +402,7 @@ pub(super) fn clipboard_for_paste(e: &mut Engine, id: &str, dest: usize, until: 
     if cb.source_rate.is_some() {
         cb.adopt_sources(e.session_mut(), dest, until);
     }
-    if cb.tracks.iter().flatten().any(|c| matches!(c.content, ClipContent::Video { .. })) {
+    if cb.tracks.iter().flatten().any(Clip::is_video) {
         cb.adopt_videos(e.session_mut(), dest, until);
     }
     Ok(cb)
