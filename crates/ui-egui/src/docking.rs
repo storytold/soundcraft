@@ -118,11 +118,24 @@ fn fit_floating(workspace: &Workspace, area: Rect) -> Option<Workspace> {
         }
         let at = window.rect.min.min(area.max - size).max(area.min);
         let rect = Rect::from_min_size(at, size);
-        if rect != window.rect && apply(fitted.get_or_insert_with(|| workspace.clone()), Action::move_floating(panel, rect)).is_err() {
+        if rect != window.rect
+            && apply(fitted.get_or_insert_with(|| workspace.clone()), Action::move_floating_with_edge(panel, rect, window.edge)).is_err()
+        {
             return None;
         }
     }
     fitted
+}
+
+/// A move or resize of a floating window that `shown` has smaller than `saved`: a side the user left as shown keeps its
+/// saved length.
+fn keep_saved_size(action: Action<Panel>, saved: &Workspace, shown: &Workspace) -> Action<Panel> {
+    let Action::MoveFloating { panel, rect, edge, .. } = action else { return action };
+    let size = |w: &Workspace| w.layout().floating.iter().find(|f| f.panels().any(|p| *p == panel)).map(|f| f.rect.size());
+    let (Some(saved), Some(shown)) = (size(saved), size(shown)) else { return action };
+    let side = |now: f32, shown: f32, saved: f32| if (now - shown).abs() < 0.5 { saved } else { now };
+    let size = vec2(side(rect.width(), shown.x, saved.x), side(rect.height(), shown.y, saved.y));
+    Action::move_floating_with_edge(panel, Rect::from_min_size(rect.min, size), edge)
 }
 
 /// The dock side and column width a panel opens in when it has no recorded place.
@@ -907,8 +920,13 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     app.docks.specs = specs;
     let _ = sync(&mut workspace, app, edit, here);
     publish_visibility(app, &workspace, edit, here);
+    let actions: Vec<_> = output.actions.into_iter().chain(output.requested).collect();
+    let actions = match &fitted {
+        Some(fitted) => actions.into_iter().map(|action| keep_saved_size(action, &workspace, fitted)).collect(),
+        None => actions,
+    };
     store(app, workspace, edit);
-    for action in output.actions.into_iter().chain(output.requested) {
+    for action in actions {
         if let Err(error) = command_for(app, &DockCommand::Layout(action), edit) {
             app.ui.status = crate::localized_format!("Panel move was not applied: {error}", error = error);
         }

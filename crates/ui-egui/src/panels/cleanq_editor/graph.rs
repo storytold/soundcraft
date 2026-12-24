@@ -5,9 +5,9 @@ use egui::{CursorIcon, EventFilter, Key, Mesh, Painter, Response, Role, Shape, W
 
 use super::{
     Align2, BAND_FREQ_MAX, BandCurve, BandV, Btn, Color32, CornerRadius, Cx, Editor, FREQ_MAX, FREQ_MIN, NodeDrag, Pos2, RANGES, Rect, SCALE_H,
-    Sense, SoundApp, Stroke, StrokeKind, Ui, Vec2, add_band, al, audition, band_name, bp, button, choice, cq, db_step, end_gesture, format_freq,
-    format_gain, format_q, glyphs, norm_freq, params, params_merged, pos2, pv, q, regular, remove_band, select, step_ending_sweep, toggle_dyn,
-    toggle_sweep, tr, vec2, wheel_key, widgets,
+    Sense, SoundApp, Stroke, StrokeKind, Ui, Vec2, WHEEL_PAUSE, add_band, al, audition, band_name, bp, button, choice, cq, db_step, end_gesture,
+    format_freq, format_gain, format_q, glyphs, norm_freq, params, params_merged, pos2, pv, q, regular, remove_band, select, step_ending_sweep,
+    toggle_dyn, toggle_sweep, tr, vec2, wheel_key, widgets,
 };
 
 /// The hit square around a node, and the node's radius.
@@ -208,11 +208,30 @@ pub(super) fn interact(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor
             node(app, ui, cx, st, b);
         }
     }
+    // A run of the wheel that no node took scrolls the view, and may carry a node under the pointer.
+    if st.wheel.is_none() && wheel_moved(ui) != Vec2::ZERO {
+        st.scrolled = Some(ui.input(|i| i.time));
+    }
     // Alt held on a node solos its band until the button comes up: whenever no button is down,
     // so a release the window missed does not leave it held.
     if !ui.input(|i| i.pointer.any_down()) && st.soloing.take().is_some() {
         audition(app, cx, None);
     }
+}
+
+/// The wheel's movement this frame, in notches: whole ones, however many came; a trackpad's points add up to notches.
+fn wheel_moved(ui: &Ui) -> Vec2 {
+    ui.input(|i| {
+        i.raw
+            .events
+            .iter()
+            .map(|e| match e {
+                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => *delta / WHEEL_POINTS,
+                egui::Event::MouseWheel { delta, .. } => *delta,
+                _ => Vec2::ZERO,
+            })
+            .fold(Vec2::ZERO, |sum, moved| sum + moved)
+    })
 }
 
 /// The range button at the left edge and the four corner shortcuts.
@@ -370,19 +389,12 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
         toggle_dyn(app, cx, slot);
     }
     // The wheel over the node turns its Q; a run of turns over one node is one undo step.
-    if resp.hovered() {
-        // Whole notches, however many came this frame; a trackpad's points add up to notches.
-        let moved: f32 = ui.input(|i| {
-            i.raw
-                .events
-                .iter()
-                .map(|e| match e {
-                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => delta.y / WHEEL_POINTS,
-                    egui::Event::MouseWheel { delta, .. } => delta.y,
-                    _ => 0.0,
-                })
-                .sum()
-        });
+    // A run that began beside the node scrolls until it rests (a trackpad's momentum included), and so does one that
+    // begins sideways.
+    let wheel = wheel_moved(ui);
+    let scrolls = st.wheel.is_none() && (wheel.x.abs() > wheel.y.abs() || st.scrolled.is_some_and(|at| ui.input(|i| i.time) - at <= WHEEL_PAUSE));
+    if resp.hovered() && !scrolls {
+        let moved = wheel.y;
         if moved != 0.0 {
             // Movement short of a notch over another node does not count toward this one.
             if st.wheel.is_some_and(|(s, _)| s != slot) {

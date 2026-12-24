@@ -218,6 +218,8 @@ struct Editor {
     wheel_run: u64,
     /// Wheel movement short of a whole notch (a trackpad scrolls in small steps).
     wheel_rest: f32,
+    /// When the wheel last moved in a run that didn't begin on a node: such a run scrolls, and turns no Q.
+    scrolled: Option<f64>,
     /// The engine's count of inserts retaken as of last frame (see `Engine::inserts_retaken`).
     moves: u64,
     /// The newest parameter edit read as of last frame (see `Engine::insert_edits_since`).
@@ -245,6 +247,7 @@ impl Default for Editor {
             wheel: None,
             wheel_run: 0,
             wheel_rest: 0.0,
+            scrolled: None,
             moves: 0,
             edits: 0,
             curves: Vec::new(),
@@ -503,6 +506,8 @@ fn snapshot(ins: &Insert) -> Vec<(&'static str, f32)> {
 }
 
 // ---------------------------------------------------------------- the editor
+/// Seconds without movement that end a run of the wheel.
+const WHEEL_PAUSE: f64 = 0.4;
 /// What the plugin window adds above and below the editor: its title, its row of buttons and its margins.
 const WINDOW_CHROME: Vec2 = vec2(20.0, 84.0);
 
@@ -523,7 +528,15 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, i
         .max_height(view.y)
         .min_scrolled_width(view.x)
         .min_scrolled_height(view.y)
-        .show(ui, |ui| editor(app, ui, tid, slot, ins));
+        .show(ui, |ui| {
+            editor(app, ui, tid, slot, ins);
+            // egui doesn't scroll to a control Tab moves the focus to: bring one of the editor's into view.
+            let ctx = ui.ctx().clone();
+            let gained = ctx.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)));
+            if let Some(rect) = gained.and_then(|id| ctx.read_response(id)).map(|r| r.rect).filter(|r| ui.min_rect().contains(r.center())) {
+                ui.scroll_to_rect(rect, None);
+            }
+        });
 }
 
 /// Draws CleanQ's editor for the insert in `slot` of track `tid`.
@@ -605,7 +618,7 @@ fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Inse
     // A wheel run on a node ends once the wheel rests.
     let now = ui.input(|i| i.time);
     if let Some((band, at)) = st.wheel
-        && now - at > 0.4
+        && now - at > WHEEL_PAUSE
     {
         // Only the wheel's own step ends here: a drag begun since keeps its merge.
         if app.engine.merge_key() == Some(merge_key(&cx, &wheel_key(&st, band)).as_str()) {
