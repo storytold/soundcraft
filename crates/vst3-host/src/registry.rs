@@ -1011,6 +1011,8 @@ fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
 
 /// Finds the descriptor, loads its binary and creates an instance plus its (cached) info.
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Error> {
+    // One of them may be the only copy its plugin allows.
+    crate::ffi::release_dropped();
     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
     let (mut desc, known) = {
         let r = ensure_scanned(lock());
