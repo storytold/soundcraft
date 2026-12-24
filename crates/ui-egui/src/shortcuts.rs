@@ -409,27 +409,38 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-/// What still works while a session is being opened: Space stops playback, and Quit asks as ever.
+/// What still works while a session is being opened: the keys that stop playback stop it, and Quit asks as ever.
+/// Each press names its command the way [`handle`] does: by the keys the person set, else by the defaults.
 fn stop_or_quit(app: &mut SoundApp, ctx: &egui::Context) {
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     // A scripted press can arrive marked as a repeat (see [`handle`]).
     let scripted = app.scripted_key_press_indices();
-    let pressed: Vec<(Key, Modifiers)> = ctx.input(|i| {
+    let pressed: Vec<(Key, Option<Key>, Modifiers)> = ctx.input(|i| {
         let press = |(index, e): (usize, &egui::Event)| match e {
-            egui::Event::Key { key, pressed: true, repeat, modifiers, .. } if !repeat || scripted.contains(&index) => Some((*key, *modifiers)),
+            egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } if !*repeat || scripted.contains(&index) => {
+                Some((*key, *physical_key, *modifiers))
+            }
             _ => None,
         };
         i.events.iter().enumerate().filter_map(press).collect()
     });
-    for (key, mods) in pressed {
-        if key == Key::Space && mods.is_none() {
-            // (on the focused Cancel button it is a press)
-            if app.engine.transport.playing && !crate::framework::widget_has_keyboard(ctx) {
-                let _ = app.run("transport.stop", json!({}));
+    for (key, physical, mods) in pressed {
+        let key = rebound_key(key, physical, mods, mac);
+        let id = rebound_for(key, mods, mac)
+            .or_else(|| if key == Key::Space { space_command(mods, mac) } else { None })
+            .or_else(|| command_for(key, mods, mac));
+        match id {
+            Some("transport.toggle" | "transport.stop") => {
+                // (on the focused Cancel button Space is a press)
+                if app.engine.transport.playing && !crate::framework::widget_has_keyboard(ctx) {
+                    let _ = app.run("transport.stop", json!({}));
+                }
             }
-        } else if command_for(key, mods, mac) == Some("app.quit") {
-            let _ = crate::dialogs::run_or_ask(app, "app.quit", json!({}));
-            return;
+            Some("app.quit") => {
+                let _ = crate::dialogs::run_or_ask(app, "app.quit", json!({}));
+                return;
+            }
+            _ => {}
         }
     }
 }
