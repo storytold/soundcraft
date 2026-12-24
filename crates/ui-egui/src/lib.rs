@@ -868,6 +868,8 @@ pub struct SoundApp {
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
+    /// The stems bounce that [`Self::bounce`] renders one stem of.
+    pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
     #[cfg(any(unix, windows))]

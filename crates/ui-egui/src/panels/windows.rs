@@ -222,8 +222,8 @@ fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
     win(ctx, &mut open, "Task Manager", vec2(320.0, 120.0), |ui| {
         match &app.bounce {
             Some(b) => {
-                ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), b.progress() * 100.0));
-                ui.add(egui::ProgressBar::new(b.progress()));
+                ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), crate::bounce::progress(app) * 100.0));
+                ui.add(egui::ProgressBar::new(crate::bounce::progress(app)));
             }
             None => {
                 ui.label(crate::localization::text("No background tasks are running."));

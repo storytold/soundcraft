@@ -183,6 +183,7 @@ impl SoundApp {
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
+            stems: None,
             imports: import::Imports::default(),
             #[cfg(any(unix, windows))]
             media: Default::default(),

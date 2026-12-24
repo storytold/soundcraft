@@ -590,8 +590,8 @@ pub(crate) struct Hosted {
 /// The plugins let go of, until the UI thread terminates them ([`release_dropped`]).
 static DROPPED: Mutex<Vec<Dropped>> = Mutex::new(Vec::new());
 
-/// The most plugins that wait at once. Stems make every plugin again for every stem, all in one frame: 40 tracks with
-/// one plugin each would leave 1,600. More than one bounce of a big session uses.
+/// The most plugins that wait at once, for when many bounces follow each other in one frame. More than one bounce of a
+/// big session uses.
 const MAX_WAITING: usize = 256;
 
 struct Dropped {
