@@ -280,7 +280,7 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The audio a warped clip was rendered from, while that file is still in the session.
-fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<(soundcraft_model::SourceId, Samples, Samples)> {
+pub(super) fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<(soundcraft_model::SourceId, Samples, Samples)> {
     let v = |k: &str| s.edit.values.get(&format!("elastic.{}.{k}", id.0)).copied();
     let src = soundcraft_model::SourceId(v("src")? as u64);
     s.source(src)?;
@@ -376,7 +376,8 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         for (at, nc) in copies {
             let length = nc.length;
-            let _ = crate::edit::paste(s, tid, at, &[nc], length, false);
+            let placed = crate::edit::paste(s, tid, at, &[nc], length, false).unwrap_or_default();
+            crate::clip_effects::share(s, placed.into_iter().map(|copy| (id, copy)));
             made += 1;
         }
     }
