@@ -1231,8 +1231,9 @@ fn join_gain_env(l: &mut Clip, r: &Clip) {
     let (end_db, start_db) = (l.env_db_at(last), r.env_db_at(0));
     l.gain_env.retain(|&(at, _)| at < cut);
     l.gain_env.extend(r.gain_env.iter().filter(|&&(at, _)| at >= 0).map(|&(at, db)| (at.saturating_add(seam), db)));
-    // Pin both sides of the seam where the joined points would interpolate across it.
-    for (at, db) in [(seam, start_db), (last, end_db)] {
+    // Pin both sides of the seam where the joined points would interpolate across it. A point on one side can change
+    // the level on the other, so the first side is looked at again.
+    for (at, db) in [(last, end_db), (seam, start_db), (last, end_db)] {
         if (l.env_db_at(at) - db).abs() > 1e-4 {
             let i = l.gain_env.partition_point(|&(t, _)| t < at);
             l.gain_env.insert(i, (at, db));
