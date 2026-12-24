@@ -517,6 +517,9 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("mix.volume", "`db` or `delta_db` required"));
     }
     let levels = group_levels(e, p, "mix.volume")?;
+    if !levels.is_empty() && tracks.len() != 1 {
+        return Err(bad("mix.volume", "`group_levels` requires one target"));
+    }
     let from = group_origin(p, tracks.len(), abs.is_some())?;
     let s = e.session_mut();
     // The fader stops at -144 and +12 dB. The reply says when a value was held there: +15 dB used
@@ -2121,8 +2124,8 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     // Linked send level and pan move the siblings' sends in the same slot by the same amount, as
     // linked faders do; linked send mute takes the same state. Empty sibling slots stay empty.
     let (dl, dp) = (out.level_db - old_level, out.pan - old_pan);
-    let linked = group_members(s, t, Some(slot));
-    for (id, db) in levels.into_iter().filter(|(id, _)| linked.contains(id)) {
+    let members = group_members(s, t, Some(slot));
+    for (id, db) in levels.into_iter().filter(|(id, _)| members.contains(id)) {
         if let Some(Some(x)) = s.track_mut(id).and_then(|tr| tr.mixer.sends.get_mut(slot)) {
             x.level_db = db;
         }
