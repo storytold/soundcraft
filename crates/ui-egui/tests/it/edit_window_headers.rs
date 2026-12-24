@@ -1,8 +1,9 @@
+use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
-use soundcraft_model::{AutoParam, Track, TrackId};
+use soundcraft_model::{AutoParam, Insert, Route, Track, TrackId};
 use soundcraft_ui_egui::edit_window::HEADER_W;
 use soundcraft_ui_egui::{Gesture, MainWindow, Services, SoundApp};
 
@@ -48,7 +49,11 @@ fn bypassed(h: &Harness<'_, SoundApp>, slot: usize) -> bool {
 }
 
 fn harness(track: &str, height: &str, view: &str) -> (Harness<'static, SoundApp>, TrackId, [f32; 4]) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    header_harness(app, track, height, view)
+}
+
+fn header_harness(mut app: SoundApp, track: &str, height: &str, view: &str) -> (Harness<'static, SoundApp>, TrackId, [f32; 4]) {
     app.run(view, json!({})).unwrap();
     app.run("track.height", json!({"tracks": [track], "height": height})).unwrap();
     let id = app.engine.session().track_by_name(track).unwrap().id;
@@ -90,6 +95,26 @@ fn header_keys_freeze_silence_and_show_automation() {
     assert_eq!(h.state().ui.window, MainWindow::Edit);
 }
 
+/// A stereo track pans each channel, and each panner has an automation lane of its own to pick (#2850).
+#[test]
+fn the_track_view_menu_offers_a_lane_for_each_panner() {
+    // The mix doesn't pan a master fader or a VCA.
+    for (kind, format, stereo) in [("audio", "mono", false), ("audio", "stereo", true), ("master", "stereo", false), ("vca", "stereo", false)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Pad", "kind": kind, "format": format})).unwrap();
+        let (mut h, _, _) = header_harness(app, "Pad", "medium", "view.edit_io");
+        let selector = h.get_by_label("Track view for Pad").rect().center();
+        click(&mut h, selector);
+        assert!(h.query_by_label("pan").is_some(), "{format} {kind}: the menu didn't open");
+        let right = h.query_by_label("pan 2").map(|entry| entry.rect().center());
+        assert_eq!(right.is_some(), stereo, "{format} {kind}: a lane for the right panner is offered only where there is one");
+        if let Some(right) = right {
+            click(&mut h, right);
+            assert_eq!(AutoParam::parse(&track(&h, "Pad").view), Some(AutoParam::Pan(1)), "the picked view is the right panner's");
+        }
+    }
+}
+
 /// From the Edit window's insert column, clicking a plugin opens it, Cmd-click bypasses it, right-click changes or
 /// removes it through the menu and an empty slot adds a plugin.
 #[test]
@@ -110,8 +135,15 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
     click(&mut h, remove);
     assert_eq!(insert(&h, 1), None);
 
-    let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    // A click on an empty slot opens the slot panel for it; the quick menu is on right-click.
     click(&mut h, slot(2));
+    assert!(h.state().ui.show_plugin_slot);
+    assert_eq!(h.state().plugin_slot.slot, Some((kick, 2)));
+    h.state_mut().ui.show_plugin_slot = false;
+    step(&mut h);
+
+    let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    press(&mut h, slot(2), PointerButton::Secondary, Modifiers::NONE);
     let category = h.get_by_label(&format!("{:?}", plugin.category)).rect().center();
     h.state_mut().synthetic.push(Event::PointerMoved(category));
     for _ in 0..10 {
@@ -122,7 +154,109 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
     assert_eq!(insert(&h, 2).as_deref(), Some(plugin.id));
 }
 
-/// Short tracks draw insert slots as squares that still open, bypass and open the add-plugin menu.
+/// On an instrument track an insert slot's menu also lists instruments; picking one assigns the
+/// track's instrument through `mix.instrument`, leaving the insert slot empty (#372).
+#[test]
+fn instrument_tracks_list_instruments_in_the_insert_menu() {
+    let (mut h, _, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().run("track.new", json!({"kind": "instrument", "name": "VI"})).unwrap();
+    h.state_mut().run("track.height", json!({"tracks": ["VI"], "height": "medium"})).unwrap();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let id = h.state().engine.session().track_by_name("VI").unwrap().id;
+    h.state_mut().run("view.scroll_into_view", json!({"track": "VI"})).unwrap();
+    for _ in 0..4 {
+        step(&mut h);
+    }
+
+    let slot = h.get_by_label("Insert A for VI").rect();
+    assert!(h.ctx.content_rect().contains(slot.center()), "the named insert slot is visible after scrolling");
+    press(&mut h, slot.center(), PointerButton::Secondary, Modifiers::NONE);
+    assert!(h.query_by_label("Instruments").is_some(), "right-clicking the named insert slot opened its menu");
+    let instruments = h.get_by_label("Instruments").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(instruments));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    let pick = h.get_by_label("Drum Synth").rect().center();
+    click(&mut h, pick);
+
+    let t = h.state().engine.session().track(id).unwrap();
+    assert_eq!(t.instrument.as_ref().map(|i| i.plugin.as_str()), Some("drum_synth"));
+    assert!(t.mixer.inserts.first().is_none_or(Option::is_none));
+}
+
+/// Picking an instrument from a filled insert slot's menu still assigns the track's instrument:
+/// the existing effect in that insert slot is not replaced or lost (#372).
+#[test]
+fn picking_an_instrument_from_a_filled_insert_slot_keeps_the_insert() {
+    let (mut h, _, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().run("track.new", json!({"kind": "instrument", "name": "VI"})).unwrap();
+    let id = h.state().engine.session().track_by_name("VI").unwrap().id;
+    let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    h.state_mut().run("mix.insert", json!({"track": id.0, "slot": 0, "plugin": effect.id})).unwrap();
+    h.state_mut().run("track.height", json!({"tracks": ["VI"], "height": "medium"})).unwrap();
+    h.state_mut().run("view.scroll_into_view", json!({"track": "VI"})).unwrap();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+
+    let slot = h.get_by_label("Insert A for VI").rect();
+    assert!(h.ctx.content_rect().contains(slot.center()), "the named insert slot is visible after scrolling");
+    press(&mut h, slot.center(), PointerButton::Secondary, Modifiers::NONE);
+    assert!(h.query_by_label("Instruments").is_some(), "right-clicking the filled insert slot opened its menu");
+    let instruments = h.get_by_label("Instruments").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(instruments));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    let pick = h.get_by_label("Drum Synth").rect().center();
+    click(&mut h, pick);
+
+    let t = h.state().engine.session().track(id).unwrap();
+    assert_eq!(t.instrument.as_ref().map(|i| i.plugin.as_str()), Some("drum_synth"));
+    assert_eq!(t.mixer.inserts.first().and_then(|i| i.as_ref()).map(|i| i.plugin.as_str()), Some(effect.id));
+}
+
+/// An audio track's insert menu has no Instruments section.
+#[test]
+fn audio_tracks_do_not_list_instruments_in_the_insert_menu() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_inserts_ae");
+    let slot = |i: usize| pos2(row[0] + HEADER_W + 37.5, row[1] + 8.5 + i as f32 * 18.0);
+    press(&mut h, slot(4), PointerButton::Secondary, Modifiers::NONE);
+    let popup = popup_rect(&h);
+    assert!(
+        h.query_all_by_role(egui::accesskit::Role::TextInput).any(|node| popup.contains_rect(node.rect())),
+        "right-clicking the insert slot opened its menu search"
+    );
+    assert!(h.query_by_label("Instruments").is_none());
+}
+
+/// The insert menu's Instruments section follows the user's hidden marks too (#372).
+#[test]
+fn a_hidden_instrument_stays_out_of_the_insert_menus_instruments() {
+    let (mut h, _, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().run("track.new", json!({"kind": "instrument", "name": "VI"})).unwrap();
+    h.state_mut().run("plugins.set_hidden", json!({"plugin": "subtractive_synth", "value": true})).unwrap();
+    h.state_mut().run("track.height", json!({"tracks": ["VI"], "height": "medium"})).unwrap();
+    h.state_mut().run("view.scroll_into_view", json!({"track": "VI"})).unwrap();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+
+    let slot = h.get_by_label("Insert A for VI").rect();
+    press(&mut h, slot.center(), PointerButton::Secondary, Modifiers::NONE);
+    let instruments = h.get_by_label("Instruments").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(instruments));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    assert!(h.query_by_label("Drum Synth").is_some(), "the visible instruments are listed");
+    assert!(h.query_by_label("Subtractive Synth").is_none(), "the hidden one is not");
+}
+
+/// Short tracks draw insert slots as squares that still open, bypass, open the slot panel and the quick menu.
 #[test]
 fn short_tracks_show_insert_slots_as_squares() {
     let (mut h, kick, row) = harness("Kick", "small", "view.edit_inserts_ae");
@@ -135,8 +269,91 @@ fn short_tracks_show_insert_slots_as_squares() {
     assert!(bypassed(&h, 0));
 
     click(&mut h, square(4));
+    assert_eq!(h.state().plugin_slot.slot, Some((kick, 4)), "a click opens the slot panel for the square");
+    h.state_mut().ui.show_plugin_slot = false;
+    step(&mut h);
+    press(&mut h, square(4), PointerButton::Secondary, Modifiers::NONE);
     let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     assert!(h.query_by_label(&format!("{:?}", plugin.category)).is_some());
+}
+
+/// A plugin's parameter submenu in the track view selector is a bounded scroll list, so a
+/// parameter near the end of a long table stays reachable (the #1703 review's window-height case).
+#[test]
+fn a_long_param_submenu_scrolls_to_its_last_item() {
+    let size = vec2(1600.0, 420.0);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("view.edit_inserts_ae", json!({})).unwrap();
+    app.run("track.height", json!({"tracks": ["Kick"], "height": "medium"})).unwrap();
+    let id = app.engine.session().track_by_name("Kick").unwrap().id;
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(size).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).map(|(_, r)| *r).unwrap();
+    let last = soundcraft_dsp::plugin_info("eq_7band").unwrap().params.last().unwrap().name;
+
+    click(&mut h, pos2(row[0] + 69.5, row[1] + 47.5));
+    let item = h.get_by_label("EQ 7-Band").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(item));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let bottom = |h: &Harness<'_, SoundApp>| h.query_by_label_contains(last).map(|n| n.rect().bottom());
+    assert!(bottom(&h).is_none_or(|b| b > size.y), "`{last}` starts out of view: {bottom:?}", bottom = bottom(&h));
+
+    // Scroll inside the submenu, whose first row is the pointer's hover target.
+    let over = h.get_by_label("Input").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(over));
+    step(&mut h);
+    for _ in 0..40 {
+        h.state_mut().synthetic.push(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -3.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        step(&mut h);
+    }
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(bottom(&h).is_some_and(|b| b <= size.y), "scrolling the submenu brings `{last}` into view");
+
+    let at = h.get_by_label(last).rect().center();
+    click(&mut h, at);
+    assert_eq!(kick(&h).view, format!("plugin:a:{}", soundcraft_dsp::plugin_info("eq_7band").unwrap().params.last().unwrap().id));
+}
+
+#[test]
+fn hosted_param_menu_lists_only_automatable_params() {
+    crate::track_preset_state::install_clap_fixture();
+    let (mut h, kick_id, row) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().engine.session_mut().track_mut(kick_id).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+
+    click(&mut h, pos2(row[0] + 69.5, row[1] + 47.5));
+    let item = h.get_by_label("Fixture Gain").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(item));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(h.query_by_label("Gain").is_some());
+    assert!(h.query_by_label("Mode").is_none());
+
+    let gain = h.get_by_label("Gain").rect().center();
+    click(&mut h, gain);
+    assert_eq!(kick(&h).view, "plugin:a:7");
 }
 
 #[test]
@@ -171,19 +388,209 @@ fn the_io_columns_route_menus_stay_open_while_searching() {
 }
 
 #[test]
-fn only_a_sends_fader_icon_opens_its_level() {
+fn small_edit_io_keeps_routes_and_readouts_usable() {
+    for height in ["small", "medium"] {
+        let (mut h, id, row) = harness("Kick", height, "view.edit_io");
+        h.state_mut().run("track.input", json!({"track": id.0, "input": "In 2"})).unwrap();
+        h.state_mut().run("mix.pan", json!({"track": id.0, "pan": 0.5})).unwrap();
+        for _ in 0..4 {
+            step(&mut h);
+        }
+
+        let input = h.get_by_label("Input for Kick").rect();
+        let output = h.get_by_label("Output for Kick").rect();
+        let window = h.get_by_label("Output window for Kick").rect();
+        let volume = h.get_by_label("Kick volume -3.0").rect();
+        let pan = h.get_by_label("Kick pan 50>").rect();
+        let track_row = Rect::from_min_max(pos2(row[0], row[1]), pos2(row[2], row[3]));
+        assert!([input, output, window, volume, pan].iter().all(|rect| track_row.contains_rect(*rect)));
+        if height == "small" {
+            assert_eq!(input.y_range(), output.y_range());
+            assert!(input.max.x < output.min.x);
+        } else {
+            assert_eq!(input.min.x, output.min.x);
+            assert!(input.max.y < output.min.y);
+        }
+        assert_eq!(output.y_range(), window.y_range());
+        assert!(output.max.x <= window.min.x && output.max.y < volume.min.y && volume.max.y < pan.min.y);
+
+        for readout in [volume, pan] {
+            click(&mut h, readout.center());
+            assert!(egui::Popup::is_any_open(&h.ctx), "the {height} readout did not open");
+            click(&mut h, pos2(800.0, 990.0));
+            assert!(!egui::Popup::is_any_open(&h.ctx));
+        }
+
+        assert_ne!(kick(&h).mixer.input, Route::None);
+        assert_ne!(kick(&h).mixer.output, Route::None);
+        click(&mut h, input.center());
+        let unset_input = h.get_by_label("no input").rect().center();
+        assert!(h.query_by_label("no output").is_none());
+        click(&mut h, unset_input);
+        assert_eq!(kick(&h).mixer.input, Route::None);
+
+        click(&mut h, output.center());
+        let unset_output = h.get_by_label("no output").rect().center();
+        assert!(h.query_by_label("no input").is_none());
+        click(&mut h, unset_output);
+        assert_eq!(kick(&h).mixer.output, Route::None);
+        assert_eq!(h.state().ui.output_window, None);
+
+        press(&mut h, volume.center(), PointerButton::Primary, ALT);
+        press(&mut h, pan.center(), PointerButton::Primary, ALT);
+        assert_eq!(kick(&h).mixer.volume_db, 0.0);
+        assert_eq!(kick(&h).mixer.pan, [0.0]);
+
+        click(&mut h, window.center());
+        assert_eq!(h.state().ui.output_window, Some(id));
+        assert_eq!(h.state().ui.window, MainWindow::Edit);
+        assert!(h.query_by_label("Kick output level").is_some());
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Button, "no output").is_none());
+    }
+}
+
+#[test]
+fn fractional_scroll_keeps_the_small_track_readouts() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Lead-in"})).unwrap();
+    app.run("track.new", json!({"name": "Witness"})).unwrap();
+    app.run("track.new", json!({"name": "Filler", "count": 24})).unwrap();
+    let (mut h, id, _) = header_harness(app, "Witness", "small", "view.edit_io");
+    let row_rect = |h: &Harness<'_, SoundApp>| {
+        let [x0, y0, x1, y1] = h.state().edit_layout.rows.iter().find(|(track, _)| *track == id.0).unwrap().1;
+        Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
+    };
+    let top = h.state().edit_layout.timeline[1];
+    let nominal = h.state().engine.session().track(id).unwrap().height.points();
+    // Across a power of two, the bottom edge has fewer representable positions than the top.
+    let boundary = (top + 32.0).log2().ceil().exp2();
+    let target = boundary - 16.0;
+    h.state_mut().run("track.height", json!({"tracks": ["Lead-in"], "height": (target - top + 8.0).round()})).unwrap();
+    step(&mut h);
+    let at_zero = row_rect(&h).top();
+    let row = (1..=8)
+        .find_map(|ulp| {
+            let y = f32::from_bits(target.to_bits() + ulp);
+            h.state_mut().edit_layout.scroll_y = at_zero - y;
+            step(&mut h);
+            let row = row_rect(&h);
+            (row.height() < nominal).then_some(row)
+        })
+        .expect("fractional scrolling should produce an actual row slightly shorter than its configured height");
+    let layout = &h.state().edit_layout;
+    assert!(layout.scroll_y > 0.0 && layout.scroll_y.fract() != 0.0);
+    assert!(row.top() > top && row.bottom() < layout.timeline[3] && nominal - row.height() < 0.01);
+
+    let input = h.get_by_label("Input for Witness").rect();
+    let output = h.get_by_label("Output for Witness").rect();
+    let window = h.get_by_label("Output window for Witness").rect();
+    let volume = h.get_by_label_contains("Witness volume").rect();
+    let pan = h.get_by_label_contains("Witness pan").rect();
+    assert!([input, output, window, volume, pan].iter().all(|r| row.contains_rect(*r)));
+    assert_eq!(input.y_range(), output.y_range());
+    assert_eq!(output.y_range(), window.y_range());
+    assert!(input.max.x < output.min.x && output.max.x <= window.min.x);
+    assert!(output.max.y < volume.min.y && volume.max.y < pan.min.y);
+}
+
+#[test]
+fn small_edit_io_paints_default_route_names_in_full() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let cases = [("Stereo", "audio", "In 1-2"), ("Return", "aux", "no input"), ("Keys", "midi", "All MIDI")];
+    for (name, kind, _) in cases {
+        app.run("track.new", json!({"name": name, "kind": kind, "format": "stereo"})).unwrap();
+        app.run("track.height", json!({"tracks": [name], "height": "small"})).unwrap();
+    }
+    let (mut h, id, _) = header_harness(app, "Stereo", "small", "view.edit_io");
+    let main = h.state().engine.session().outputs.first().map_or("Out 1-2", |output| output.name.as_str());
+    for (name, _, input) in cases {
+        for (direction, expected) in [("Input", input), ("Output", main)] {
+            let selector_label = format!("{direction} for {name}");
+            let selector = h.get_by_label(&selector_label);
+            assert!(selector.value().is_some_and(|value| value == expected));
+            let target = selector.rect();
+            let (label, clip) = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(label) if label.galley.text() == expected && target.contains(label.visual_bounding_rect().center()) => {
+                        Some((label, shape.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing painted {direction} for {name}: {expected}"));
+            assert!(!label.galley.elided && clip.contains_rect(label.visual_bounding_rect()), "{name} {direction} is clipped: {expected}");
+        }
+    }
+
+    // Longer routes can be elided in the split row, but both common names remain available to
+    // assistive technology and on hover without taking the separate Output window button.
+    h.state_mut().engine.session_mut().add_bus("Drum Bus", soundcraft_model::ChannelFormat::Stereo);
+    for route in ["no output", "Drum Bus"] {
+        h.state_mut().run("track.output", json!({"track": id.0, "output": route})).unwrap();
+        h.hover_at(pos2(800.0, 990.0));
+        step(&mut h);
+        let selector = h.get_by_label("Output for Stereo");
+        assert!(selector.value().is_some_and(|value| value == route));
+        let target = selector.rect();
+        h.hover_at(target.center());
+        for _ in 0..8 {
+            step(&mut h);
+        }
+        assert!(
+            h.output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(label)
+                if label.galley.job.text == route && !label.galley.elided
+                    && !target.contains(label.visual_bounding_rect().center()))
+            }),
+            "no complete tooltip for {route}"
+        );
+    }
+}
+
+#[test]
+fn edit_io_preserves_small_master_and_mini_audio_controls() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"kind": "master", "name": "Main"})).unwrap();
+    let (mut h, master, _) = header_harness(app, "Main", "small", "view.edit_io");
+    assert!(h.query_by_label("Input for Main").is_none());
+    let output = h.get_by_label("Output for Main").rect();
+    let window = h.get_by_label("Output window for Main").rect();
+    let volume = h.get_by_label_contains("Main volume").rect();
+    assert!(output.max.x <= window.min.x && output.max.y < volume.min.y);
+    click(&mut h, window.center());
+    assert_eq!(h.state().ui.output_window, Some(master));
+
+    let (h, _, _) = harness("Kick", "mini", "view.edit_io");
+    assert!(h.query_by_label("Input for Kick").is_some());
+    assert!(h.query_by_label("Output for Kick").is_none());
+    assert!(h.query_by_label("Output window for Kick").is_none());
+    assert!(h.query_by_label_contains("Kick volume").is_none());
+    assert!(h.query_by_label_contains("Kick pan").is_none());
+}
+
+/// #2017: a send's letter picks its destination; its name, like its fader icon, opens its level.
+#[test]
+fn a_sends_letter_picks_its_destination_and_its_name_opens_its_level() {
     let (mut h, snare, row) = harness("Snare", "medium", "view.edit_sends_ae");
     let send_a = |x: f32| pos2(row[0] + HEADER_W + x, row[1] + 8.5);
 
-    // The right of the name, where the level used to start, picks the destination.
-    click(&mut h, send_a(50.0));
+    // The letter, at the slot's left, picks the destination.
+    let slot = h.get_by_label("a, Send A for Snare").rect();
+    click(&mut h, pos2(slot.min.x + 4.0, slot.center().y));
     assert!(h.query_by_label("DESTINATION").is_some());
     assert_eq!(h.state().ui.send_window, None);
     click(&mut h, pos2(800.0, 990.0));
 
-    click(&mut h, send_a(65.5));
+    // The right of the name opens the level.
+    click(&mut h, send_a(50.0));
     assert_eq!(h.state().ui.send_window, Some((snare, 0)));
     assert!(h.query_by_label("DESTINATION").is_none());
+
+    // So does the fader icon; a second click closes the window.
+    click(&mut h, send_a(65.5));
+    assert_eq!(h.state().ui.send_window, None);
 }
 
 /// The I/O column's "vol" and "pan" rows, for a track whose row is `row`.
@@ -248,6 +655,19 @@ fn alt_click_on_the_io_readouts_resets_volume_and_pan() {
 
     assert_eq!(undo_steps(&h), before + 2, "each reset is one undo step");
     assert!(!egui::Popup::is_any_open(&h.ctx), "an Alt-click opened a popup instead of resetting");
+}
+
+#[test]
+fn alt_click_shows_unity_on_a_stopped_read_track_already_stored_at_unity() {
+    let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
+    h.state_mut().run("mix.volume", json!({"track": id.0, "db": 0.0})).unwrap();
+    h.state_mut().run("mix.automation_mode", json!({"track": id.0, "mode": "read"})).unwrap();
+    h.state_mut().run("automation.set_point", json!({"track": id.0, "param": "volume", "at": 0, "value": -12.0})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Kick volume -12.0").is_some());
+    press(&mut h, vol_at(row), PointerButton::Primary, ALT);
+    assert!(h.query_by_label("Kick volume 0.0").is_some());
+    assert_eq!(kick(&h).lane(&AutoParam::Volume).unwrap().value_at(0, 0.0), -12.0);
 }
 
 #[test]
@@ -395,4 +815,54 @@ fn a_track_on_a_surround_output_keeps_a_text_only_pan() {
     press(&mut h, pan_at(row), PointerButton::Primary, ALT);
     assert_eq!(kick(&h).mixer.pan, [0.5]);
     assert_eq!(undo_steps(&h), before);
+}
+
+/// The Instruments column has a slot on the tracks whose strip has one in the Mix window: a MIDI track picks an
+/// instrument of its own there too, and one held by an insert shows as that insert.
+#[test]
+fn the_instruments_column_has_a_slot_on_every_track_that_can_have_an_instrument() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    for (name, kind) in [("Keys", "instrument"), ("Seq", "midi"), ("Bass", "midi"), ("Vox", "audio")] {
+        app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
+    }
+    let bass = app.engine.session().track_by_name("Bass").unwrap().id;
+    let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+    // `mix.insert` refuses an instrument now; a session saved before it did can still hold one.
+    app.engine.session_mut().track_mut(bass).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+    let (h, ..) = header_harness(app, "Keys", "medium", "view.edit_instruments");
+    let slots = ["Instrument for Keys", "Instrument for Seq", "Instrument for Bass", "Insert A for Bass", "Instrument for Vox", "Insert A for Vox"];
+    // A filled slot's name starts with its plugin's name, so the slots are found by the end of it.
+    let shown: Vec<_> = slots.into_iter().filter(|slot| h.query_all_by_label_contains(slot).next().is_some()).collect();
+    assert_eq!(shown, ["Instrument for Keys", "Instrument for Seq", "Insert A for Bass"]);
+}
+
+/// The Instruments column has the MIDI input of an instrument or MIDI track, the one its Input selector in the I/O column has (#1921).
+#[test]
+fn a_tracks_midi_input_is_picked_in_the_instruments_column() {
+    for kind in ["instrument", "midi"] {
+        picks_the_midi_input(kind);
+    }
+}
+
+fn picks_the_midi_input(kind: &str) {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Pad".into()]));
+    for (name, kind) in [("Keys", kind), ("Vox", "audio")] {
+        app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
+    }
+    app.run("view.edit_io", json!({})).unwrap();
+    let (mut h, ..) = header_harness(app, "Keys", "medium", "view.edit_instruments");
+    let shown = |h: &Harness<'_, SoundApp>, name: &str| h.get_by_role_and_label(Role::ComboBox, name).accesskit_node().value();
+    assert_eq!(shown(&h, "MIDI input for Keys").as_deref(), Some("All MIDI"));
+    assert!(h.query_by_label("MIDI input for Vox").is_none(), "an audio track has none");
+
+    let selector = h.get_by_label("MIDI input for Keys").rect().center();
+    click(&mut h, selector);
+    for choice in ["Pad", "10"] {
+        let at = h.get_by_label(choice).rect().center();
+        click(&mut h, at);
+    }
+    for name in ["MIDI input for Keys", "Input for Keys"] {
+        assert_eq!(shown(&h, name).as_deref(), Some("Pad ch 10"), "{kind}: {name}");
+    }
 }

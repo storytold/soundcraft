@@ -16,7 +16,9 @@ craft-keymap.workspace = true
 craft-theme.workspace = true
 craft-window.workspace = true
 soundcraft-time.workspace = true
-craft-audio.workspace = true
+craft-audio = { workspace = true, features = ["ui"] }
+# Whether a control request started before its sender gave up on it (`control::Dispatch`), on every target.
+craft-automation = { workspace = true, features = ["ui"] }
 soundcraft-midi.workspace = true
 soundcraft-dsp.workspace = true
 soundcraft-clap-host.workspace = true
@@ -36,6 +38,8 @@ serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 image.workspace = true
+# Letters as grapheme clusters when track names shorten (already in the tree through egui).
+unicode-segmentation = "1.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5"
@@ -49,6 +53,7 @@ craft-control = { workspace = true, features = ["agents"] }
 
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
+tempfile = "3"
 
 [lints]
 workspace = true
