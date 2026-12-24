@@ -327,6 +327,7 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     });
     let text = serde_json::to_string_pretty(&preset).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_file(&path, text.as_bytes())?;
+    e.wrote_other_session(std::path::Path::new(&path));
     if incomplete.is_empty() {
         return Ok(json!({"path": path, "track": first}));
     }

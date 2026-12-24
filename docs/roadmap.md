@@ -1,6 +1,6 @@
 # SoundCraft roadmap: milestones and what's next
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-15 · **Change:** trivial (IR Reverb: 29 built-in processors; previously trivial: AU editors hosted, #501; previously trivial: the UI feel pass names Phases 0–2 of the shared craft-libs UI layer as its first part; previously trivial: M15: Spanish catalog complete; previously trivial: M15: French and Spanish catalogs, partial; previously minor: M6: long takes continue in a new file (#888); previously minor: MIDI input landed, the gate row needs checking on macOS and Windows; strict external-WAV AAF import; previously trivial: 28 built-in processors with the Frequency Shifter; G-05 estimate after Linux/X11 plugin editors; M15: partial pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-15 · **Change:** trivial (IR Reverb: 29 built-in processors; previously trivial: AU editors hosted, #501; previously trivial: M14: phase-1 mix-engine verification harness; previously trivial: the UI feel pass names Phases 0–2 of the shared craft-libs UI layer as its first part; previously trivial: M15: Spanish catalog complete; previously trivial: M15: French and Spanish catalogs, partial; previously minor: M6: long takes continue in a new file (#888); previously minor: MIDI input landed, the gate row needs checking on macOS and Windows; strict external-WAV AAF import; previously trivial: 28 built-in processors with the Frequency Shifter; G-05 estimate after Linux/X11 plugin editors; M15: partial pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Forward-looking plan. Status and numbers: [`../ROADMAP.md`](../ROADMAP.md) and
 [`target-app-parity.md`](target-app-parity.md); the ranked work list: [`gaps.md`](gaps.md).
@@ -48,7 +48,7 @@ Status: ✅ done · 🟡 in progress · ⬜ not started.
 | M11 | Third-party plugin hosting (CLAP, VST3, AU), video, surround | 🟡 mostly done | 40–60 |
 | M12 | **Hardware**: audio interfaces, MIDI devices, sync, control surfaces | ⬜ | 110–180 |
 | M13 | **Interchange**: AAF/OMF import/export, disk streaming | 🟡 external WAV and selected embedded PCM edits in AAF. AAF export, OMF and disk streaming missing | 65–115 |
-| M14 | **Fidelity harness** against Pro Tools (null tests, plugin responses) | ⬜ | 20–30 |
+| M14 | **Fidelity harness** against Pro Tools (null tests, plugin responses) | 🟡 phase-1 verification harness in; Pro Tools comparison and wider cases remain | 15–25 |
 | M15 | **Localization**: catalog, fonts/RTL, the 8 Pro Tools languages first | 🟡 partial (pt-BR and zh-Hans catalogs, zh-Hans with system CJK fallbacks and a web Han subset; Spanish complete; French partial; pt-BR and zh-Hans need native review; Devanagari/Arabic fallback and RTL shaping open, #141) | 45–80 |
 | M16 | Built-in plugin depth, sidechain, ARA | ⬜ | 110–170 |
 | M17 | Immersive delivery (ADM BWF, object renderer, binaural) and video depth | ⬜ | 80–130 |
@@ -89,6 +89,7 @@ There is no `cargo xtask scorecard` in this repo; the measured number is `cargo 
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-15 | trivial | 29 built-in processors with the IR Reverb (#1118) |
+| 2026-12-12 | trivial | M14: phase-1 mix-engine verification harness (summing/pan/fader/block-size; f64 oracle, known-bad case); Pro Tools comparison and wider cases remain. Estimate 20–30 → 15–25 h remaining |
 | 2026-12-10 | trivial | AU editors hosted (#501): current focus item 4 and the mix row |
 | 2026-12-08 | trivial | UI feel pass (G-19 half): Phases 0–2 of the shared craft-libs UI layer are its first part. Estimates unchanged |
 | 2026-11-27 | trivial | M15: Spanish catalog complete (UI strings and engine errors, native-speaker review). Estimates unchanged |
