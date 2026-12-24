@@ -534,7 +534,10 @@ pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &Control
     // A handler that panics must not take the receiver with it: the UI pass catches the panic
     // one level up, and a dead control channel afterwards would be a second failure.
     app.remote_request = true;
+    // No UI pass comes between queued requests: check the Send window's rename draft around each one.
+    crate::mix_window::sync_rename_draft(app, ctx);
     let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
+    crate::mix_window::sync_rename_draft(app, ctx);
     app.remote_request = false;
     if agent_roots.is_some() && gesture_pending(app) {
         app.agent_input_roots = agent_roots;
@@ -575,6 +578,11 @@ fn mods(p: &Value) -> egui::Modifiers {
     }
 }
 
+/// macOS turns a Ctrl press into a secondary one: sent as primary, its delivery would never be recognised.
+fn primary_with(ctx: &egui::Context, m: egui::Modifiers) -> egui::PointerButton {
+    if ctx.os().is_mac() && m.ctrl && !m.alt && !m.command { egui::PointerButton::Secondary } else { egui::PointerButton::Primary }
+}
+
 /// List engine commands plus UI commands, applying the same case-insensitive id/label filter to both.
 fn command_list(app: &mut SoundApp, p: &Value) -> Value {
     let mut list = match app.engine.execute("engine.commands", p) {
@@ -587,7 +595,8 @@ fn command_list(app: &mut SoundApp, p: &Value) -> Value {
         |id: &str, label: &str| filter.as_deref().is_none_or(|f| id.to_ascii_lowercase().contains(f) || label.to_ascii_lowercase().contains(f));
     if let Some(arr) = list.as_array_mut() {
         for (id, label, path, sc) in crate::menus::UI_COMMANDS.iter().filter(|c| matches(c.0, c.1)) {
-            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": crate::plugin_windows::params_doc(id).unwrap_or("{}")}));
+            let params = crate::plugin_windows::params_doc(id).or_else(|| crate::look::params_doc(id)).unwrap_or("{}");
+            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": params}));
         }
     }
     ok(list)
@@ -653,10 +662,13 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             let id = p
                 .get("id")
                 .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
+                // Refused while a take records: the caller is told, not given the receipt of a dispatch.
+                Some(id) if let Some(why) = crate::menus::refuse_while_recording(app, &id) => err(why),
                 Some(id) => {
                     if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
                         if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
@@ -667,7 +679,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                     }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
-                None => err(format!("menu item `{path}` is not implemented yet")),
+                None => err(crate::menus::unavailable("", path).unwrap_or_else(|| format!("menu item `{path}` is not implemented yet"))),
             }
         }
         "ui.set" => match app.run("ui.set", p.clone()) {
@@ -681,7 +693,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.click" => {
             let button = match p.get("button").and_then(Value::as_str) {
                 Some("right") | Some("secondary") => egui::PointerButton::Secondary,
-                _ => egui::PointerButton::Primary,
+                _ => primary_with(ctx, mods(p)),
             };
             let m = mods(p);
             let count = p.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 3);
@@ -695,15 +707,13 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.drag" => {
             let (a, b) = (pos, egui::pos2(f("to_x"), f("to_y")));
             let m = mods(p);
-            let mut events = vec![
-                egui::Event::PointerMoved(a),
-                egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: m },
-            ];
+            let button = primary_with(ctx, m);
+            let mut events = vec![egui::Event::PointerMoved(a), egui::Event::PointerButton { pos: a, button, pressed: true, modifiers: m }];
             for i in 1..=steps {
                 let k = i as f32 / steps as f32;
                 events.push(egui::Event::PointerMoved(a + (b - a) * k));
             }
-            events.push(egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: m });
+            events.push(egui::Event::PointerButton { pos: b, button, pressed: false, modifiers: m });
             return queue_reply(app, req, events, json!({}));
         }
         "ui.scroll" => {
