@@ -107,7 +107,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 let _ = app.run("track.mute_send", json!({"track": id.0, "slot": slot}));
             } else if level_resp.clicked() {
                 if ui.input(|i| i.modifiers.alt) {
-                    let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": 0.0}));
+                    set_send_level(app, id, slot, 0.0);
                 } else {
                     app.ui.send_window = (!shown).then_some((id, slot));
                 }
@@ -335,7 +335,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     },
                 );
                 if let Some(db) = typed {
-                    let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": db}));
+                    set_send_level(app, id, slot, db);
                 }
             });
         });
@@ -368,10 +368,25 @@ pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: 
     let group: Vec<_> = levels.iter().map(|(t, db)| json!({"track": t.0, "db": db})).collect();
     let params = json!({"track": id.0, "slot": slot, "db": db, "group_levels": group});
     let moved = app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok();
-    if moved && stopped {
-        app.stopped_send_overrides.extend(levels.iter().map(|(t, _)| *t).chain([id]).map(|t| (t, slot)));
+    if moved {
+        keep_stopped_send_levels(app, id, slot);
     }
     app.gesture = Some(crate::Gesture::SendFader { track: id, slot });
+}
+
+/// Sets a send to a level that was typed or picked, not dragged.
+fn set_send_level(app: &mut SoundApp, id: TrackId, slot: usize, db: f32) {
+    if app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": db})).is_ok() {
+        keep_stopped_send_levels(app, id, slot);
+    }
+}
+
+/// After a send was moved by hand while stopped: it and the sends linked to it go on from where they are now.
+fn keep_stopped_send_levels(app: &mut SoundApp, id: TrackId, slot: usize) {
+    if !app.is_playing() {
+        let linked = soundcraft_engine::cmd::group_members(app.engine.session(), id, Some(slot));
+        app.stopped_send_overrides.extend(linked.into_iter().chain([id]).map(|t| (t, slot)));
+    }
 }
 
 /// Secondary controls live behind the amount readout, separate from the bus selector like Logic.
@@ -383,21 +398,24 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
     crate::widgets::FineSlider::new(&mut db, -60.0..=12.0).text(crate::localization::text("Level")).suffix(" dB").show(ui);
     let db = db as f32;
     if (db - before).abs() > f32::EPSILON {
-        let _ = app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
+        let params = json!({"track": id.0, "slot": slot, "db": db});
+        if app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok() {
+            keep_stopped_send_levels(app, id, slot);
+        }
     }
     send_level_scale(ui, send.level_db);
     ui.horizontal(|ui| {
         for (label, delta) in [("−3", -3.0), ("−1", -1.0), ("+1", 1.0), ("+3", 3.0)] {
             if ui.small_button(label).clicked() {
                 let db = (send.level_db.max(-60.0) + delta).clamp(-60.0, 12.0);
-                let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": db}));
+                set_send_level(app, id, slot, db);
             }
         }
         if ui.small_button(crate::localization::text("0 dB")).clicked() {
-            let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": 0.0}));
+            set_send_level(app, id, slot, 0.0);
         }
         if ui.small_button(crate::localization::text("−∞")).clicked() {
-            let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": -144.0}));
+            set_send_level(app, id, slot, -144.0);
         }
     });
     let mut pan = f64::from(send.pan);
@@ -1266,6 +1284,32 @@ mod tests {
             (app, kick),
         );
         (h, kick)
+    }
+
+    /// A send set with an Alt-click while stopped goes on from there when a linked one is moved next, not from its curve.
+    #[test]
+    fn a_linked_send_reset_while_stopped_keeps_its_level() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = kick_send_harness(true);
+        let app = &mut h.state_mut().0;
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.send", json!({"track": snare.0, "slot": 0, "bus": "Other"})).unwrap();
+        for t in [kick, snare] {
+            app.run("mix.send_level", json!({"track": t.0, "slot": 0, "db": -9.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+            app.run("automation.set_point", json!({"track": t.0, "param": "send_a_level", "at": 0, "value": -30.0})).unwrap();
+        }
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_a_level"]})).unwrap();
+        h.run();
+        h.get_by_label("Other, Send A level for Kick").click_modifiers(egui::Modifiers::ALT);
+        h.run();
+        let app = &mut h.state_mut().0;
+        let levels = |app: &SoundApp| [kick, snare].map(|t| app.engine.session().track(t).unwrap().mixer.sends[0].as_ref().unwrap().level_db);
+        let before = levels(app);
+        assert_eq!(before[0], 0.0, "the click set the send");
+        move_send_fader(app, snare, 0, before[1] - 5.0);
+        let after = levels(app);
+        assert!((after[0] - before[0] - (after[1] - before[1])).abs() < 0.01, "{before:?} went to {after:?}");
     }
 
     /// Creating a send opens its Send window, so the new send's fader is on screen right away (#1269).
