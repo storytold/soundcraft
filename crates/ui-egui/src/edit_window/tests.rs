@@ -1090,6 +1090,52 @@ fn a_click_after_a_drag_does_not_move_its_end_in_a_slow_frame() {
     assert_eq!(dragged("a clip", and_click, true).tracks, dragged("a clip", straight, false).tracks);
 }
 
+/// A lifted finger is reported as a release and, in the same input, a pointer that is gone.
+#[test]
+fn a_file_dragged_from_the_clip_list_with_a_finger_lands_where_a_mouse_would_drop_it() {
+    let dropped = |lifted: &[egui::Event]| {
+        let mut h = smart_demo();
+        let (before, from) = (h.state().engine.session().tracks.clone(), h.get_by_label("Hats (1ch)").rect().center());
+        let to = timeline(&h).min + vec2(40.0, 20.0);
+        h.hover_at(from);
+        h.drag_at(from);
+        h.hover_at(from.lerp(to, 0.5));
+        h.hover_at(to);
+        h.step();
+        h.input_mut().events.extend([&[release(to)], lifted].concat());
+        h.run_steps(2);
+        let after = h.state().engine.session().tracks.clone();
+        assert_ne!(after, before, "it lands");
+        after
+    };
+    assert_eq!(dropped(&[egui::Event::PointerGone]), dropped(&[]));
+}
+
+#[test]
+fn the_output_and_send_windows_open_beside_a_finger_as_beside_a_mouse() {
+    let opened = |window: &str, control: &str, lifted: &[egui::Event]| {
+        let mut h = smart_demo();
+        for (command, params) in [
+            ("view.edit_io", json!({"value": true})),
+            ("view.edit_sends_ae", json!({"value": true})),
+            ("track.height", json!({"tracks": ["Snare"], "height": "medium"})),
+        ] {
+            h.state_mut().run(command, params).unwrap();
+        }
+        h.run_steps(3);
+        let at = h.get_by_label_contains(control).rect().center();
+        h.hover_at(at);
+        h.drag_at(at);
+        h.step();
+        h.input_mut().events.extend([&[release(at)], lifted].concat());
+        h.run_steps(2);
+        h.ctx.memory(|m| m.area_rect(egui::Id::unique(window))).expect(window).min - at
+    };
+    for (window, control) in [("output_window", "Output window for Snare"), ("send_window", "Send A level for Snare")] {
+        assert_eq!(opened(window, control, &[egui::Event::PointerGone]), opened(window, control, &[]), "{window}");
+    }
+}
+
 #[test]
 fn a_drag_from_a_press_in_the_frame_that_ends_another_is_an_undo_step_of_its_own() {
     let (mut h, from, to) = drag_for("a clip's gain");
