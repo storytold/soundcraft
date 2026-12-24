@@ -294,7 +294,7 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
 fn place_ready(app: &mut SoundApp, job: Queued, decoded: soundcraft_engine::io::DecodedImport) {
     let name = file_name(job.params.get("path").and_then(Value::as_str).unwrap_or_default());
     app.engine.offer_import(decoded);
-    if file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params)) {
+    if file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params)).is_some() {
         app.ui.status = crate::localized_format!("Imported {name}", name = name);
     }
     app.engine.drop_offered_imports();
@@ -466,9 +466,14 @@ fn finish(app: &mut SoundApp) {
     }
     let linking = job.kind == Kind::Audio && linking(&job.params);
     // Placed under the caller's folders too: the command checks the path again.
-    if file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params.clone())) {
-        app.ui.status =
-            if linking { crate::localized_format!("Linked {name}", name = name) } else { crate::localized_format!("Imported {name}", name = name) };
+    if let Some(result) = file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params.clone())) {
+        app.ui.status = if job.kind == Kind::Movie {
+            movie_status(&name, &result)
+        } else if linking {
+            crate::localized_format!("Linked {name}", name = name)
+        } else {
+            crate::localized_format!("Imported {name}", name = name)
+        };
     } else if app.engine.offered_movie_was_refused() {
         read_again(app, job, &name);
     }
@@ -501,14 +506,29 @@ fn linking(params: &Value) -> bool {
     params.get("link").and_then(Value::as_bool) == Some(true)
 }
 
-/// Runs the import command on this thread; the status line shows a failure. True on success.
-fn run_now(app: &mut SoundApp, kind: Kind, params: Value) -> bool {
+/// Runs the import command on this thread; the status line shows a failure. The command's result on success.
+fn run_now(app: &mut SoundApp, kind: Kind, params: Value) -> Option<Value> {
     match app.run(kind.command(), params) {
-        Ok(_) => true,
+        Ok(result) => Some(result),
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
-            false
+            None
         }
+    }
+}
+
+/// The status line for a movie the command placed (`file.import_video`'s result): a movie that came in only in part
+/// says which part and why, instead of plainly "Imported". A movie that has no soundtrack to begin with is no problem.
+fn movie_status(name: &str, result: &Value) -> String {
+    if let Some(why) = result.get("video_error").and_then(Value::as_str) {
+        return crate::localized_format!("{name}: only the sound was imported. The picture could not be used: {why}", name = name, why = why);
+    }
+    let has_audio = result.pointer("/video/info/has_audio").and_then(Value::as_bool) == Some(true);
+    match result.get("audio_error").and_then(Value::as_str) {
+        Some(why) if has_audio => {
+            crate::localized_format!("{name}: imported without its soundtrack, which could not be used: {why}", name = name, why = why)
+        }
+        _ => crate::localized_format!("Imported {name}", name = name),
     }
 }
 
@@ -865,6 +885,35 @@ mod tests {
         app.run("edit.undo", json!({})).unwrap();
         let s = app.engine.session();
         assert!(s.tracks.is_empty() && s.videos.is_empty(), "one undo step takes the picture and the sound away");
+    }
+
+    /// A movie that comes in only in part is not reported as plainly imported: here the picture starts after the
+    /// sound and cannot be used, so only the sound is placed, and the status line says so with the reason.
+    #[test]
+    fn a_movie_whose_picture_cannot_be_used_says_that_only_the_sound_was_imported() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mkv = movie("sound-only.mkv", soundcraft_video::synth::h264_mkv(0, Some(20_000_000)).unwrap());
+        start_video(&mut app, json!({"path": mkv}));
+        settle(&mut app, &ctx);
+        let s = app.engine.session();
+        assert!(s.videos.is_empty() && !s.tracks.is_empty(), "only the sound is placed");
+        let status = &app.ui.status;
+        assert!(status.starts_with("sound-only.mkv: only the sound was imported"), "{status}");
+        assert!(status.contains("start together"), "the reason is shown: {status}");
+    }
+
+    /// What the status line says of the result `file.import_video` gives: a soundtrack that could not be used is a
+    /// problem only when the movie has one; a movie without sound is imported plainly.
+    #[test]
+    fn the_status_of_a_movie_names_what_could_not_be_imported() {
+        let lost = json!({"video": {"info": {"has_audio": true}}, "audio": null, "audio_error": "too long to hold in memory"});
+        let status = movie_status("long.mp4", &lost);
+        assert_eq!(status, "long.mp4: imported without its soundtrack, which could not be used: too long to hold in memory");
+        let silent = json!({"video": {"info": {"has_audio": false}}, "audio": null, "audio_error": "no audio"});
+        assert_eq!(movie_status("silent.mp4", &silent), "Imported silent.mp4");
+        let whole = json!({"video": {"info": {"has_audio": true}}, "audio": {}, "audio_error": null});
+        assert_eq!(movie_status("whole.mp4", &whole), "Imported whole.mp4");
     }
 
     /// A movie written again while the worker read it: what the worker hands over is of a file that is gone.
