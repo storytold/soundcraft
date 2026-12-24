@@ -3,12 +3,14 @@
 **Last reviewed:** 2026-12-24 · **Last updated:** 2026-12-24
 
 Track Commit retains the source track's exact `ChannelFormat`, including surround, height and
-ambisonic layouts. Channel count alone cannot identify a layout: 5.1 and 6.0 both have six
-channels, while Quad, LCRS and first-order ambisonics all have four.
+ambisonic layouts. Only a mono Instrument track gets a stereo one instead (see below). Channel
+count alone cannot identify a layout: 5.1 and 6.0 both have six channels, while Quad, LCRS and
+first-order ambisonics all have four.
 
-The shared pre-fader renderer already returns multichannel audio in the track's own layout.
-Commit copies that format to the new audio track and checks the returned channel count and
-frame count before adding the source or hiding the original track. Formats wider than the
+The shared pre-fader renderer returns audio in the format of the track's strip, which is the
+track's own layout but for that one kind of track. Commit gives the new audio track that format
+and checks the returned channel count and frame count before adding the source or hiding the
+original track. Formats wider than the
 renderer’s 16-channel limit are rejected before rendering. The fixed two-second tail uses
 checked arithmetic; overflowing ranges or requests beyond the renderer’s sample limit return
 an error. A command committing several tracks rolls back all of them if any selected track
