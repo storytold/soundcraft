@@ -232,6 +232,8 @@ pub struct Eq<const S: usize> {
     /// The filters as they were before the last switch, heard for `fade` more frames while the new ones come in.
     before: Vec<[Biquad; S]>,
     fade: usize,
+    /// A switch was set while a fade was under way: it acts when that fade ends, with one of its own.
+    waiting: bool,
     gain: Smoother,
     sr: f32,
 }
@@ -282,6 +284,7 @@ impl<const S: usize> Eq<S> {
             filt: Vec::new(),
             before: Vec::new(),
             fade: 0,
+            waiting: false,
             gain: Smoother::new(1.0),
             sr: 48_000.0,
         };
@@ -295,14 +298,22 @@ impl<const S: usize> Eq<S> {
 
     fn update(&mut self) {
         let (mut snapped, mut switched) = (false, false);
+        // Partway through a fade the new filters are heard already, so a step in them would click.
+        let fading = self.fade > 0 && self.fade < self.fade_len();
+        self.waiting = false;
         for (i, (s, info)) in self.sm.iter_mut().zip(self.info.params).enumerate() {
+            // The switches a session could already hold keep the sound they had.
+            let fades = matches!(info.unit, Unit::Toggle | Unit::Choice) && self.invert.is_some_and(|first| i > first);
+            if fades && fading {
+                self.waiting |= self.p.v(i) != s.value();
+                continue;
+            }
             s.set(self.p.v(i));
             if matches!(info.unit, Unit::Toggle | Unit::Choice) {
                 s.snap();
                 let changed = self.vals.get(i) != Some(&s.value());
                 snapped |= changed;
-                // The switches a session could already hold keep the sound they had.
-                switched |= changed && self.invert.is_some_and(|first| i > first);
+                switched |= changed && fades;
             }
         }
         // A snapped smoother never settles, so `process` would not redesign for it.
@@ -370,6 +381,7 @@ impl<const S: usize> Plugin for Eq<S> {
         self.gain.set_time(20.0, self.sr);
         self.filt = vec![[Biquad::default(); S]; sane_channels(channels)];
         self.before = self.filt.clone();
+        self.fade = 0;
         self.update();
         self.sm.iter_mut().for_each(Smoother::snap);
         self.gain.snap();
@@ -380,6 +392,10 @@ impl<const S: usize> Plugin for Eq<S> {
     fn reset(&mut self) {
         self.filt.iter_mut().flatten().for_each(Biquad::reset);
         self.fade = 0;
+        if self.waiting {
+            self.update();
+            self.fade = 0;
+        }
         self.sm.iter_mut().for_each(Smoother::snap);
         self.gain.snap();
         self.redesign();
@@ -418,6 +434,9 @@ impl<const S: usize> Plugin for Eq<S> {
                 }
             }
             self.fade = self.fade.saturating_sub(n);
+            if self.waiting && self.fade == 0 {
+                self.update();
+            }
             pos += n;
         }
     }

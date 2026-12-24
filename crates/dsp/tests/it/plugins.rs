@@ -272,15 +272,57 @@ fn the_7_band_eqs_band_switches_and_types_do_not_click() {
         // One tone in three parts, cut at its crest: as it was, switched, and switched back.
         let tone = sine(200.0, 0.25, 72_180);
         let mut parts = tone.chunks(24_060).map(|part| [part.to_vec()]);
-        let steady = sharpest_bend(&run(p.as_mut(), &parts.next().unwrap())[0][12_000..]);
+        let mut heard = run(p.as_mut(), &parts.next().unwrap())[0][12_000..].to_vec();
+        let steady = sharpest_bend(&heard);
         for back in [false, true] {
             for &(id, v) in switches {
                 p.set_param(id, if back { 1.0 - v } else { v });
             }
-            let bend = sharpest_bend(&run(p.as_mut(), &parts.next().unwrap())[0]);
+            // With the last two samples before the switch, so a step right at it counts.
+            heard.drain(..heard.len() - 2);
+            heard.extend(&run(p.as_mut(), &parts.next().unwrap())[0]);
+            let bend = sharpest_bend(&heard);
             assert!(bend < steady + 0.02, "{switches:?} back {back}: {bend} against {steady}");
         }
     }
+}
+
+/// A switch set while another one's fade is under way fades too, and acts in the end.
+#[test]
+fn a_7_band_eq_switch_during_anothers_fade_does_not_click() {
+    let boosts = [("low_shelf_gain", 12.0), ("mid_freq", 200.0), ("mid_gain", 12.0)];
+    let off = |p: &mut dyn Plugin, id| assert!(p.set_param(id, 0.0));
+    let boosted = || {
+        let mut p = create("eq_7band").unwrap();
+        p.prepare(SR, BLOCK, 1);
+        for (id, v) in boosts {
+            p.set_param(id, v);
+        }
+        p.reset();
+        p
+    };
+    let tone = sine(200.0, 0.25, 48_000);
+    for apart in [60, 480, 912] {
+        let mut p = boosted();
+        let mut heard = run(p.as_mut(), &[tone[..24_060].to_vec()])[0][12_000..].to_vec();
+        let steady = sharpest_bend(&heard);
+        off(p.as_mut(), "low_shelf_on");
+        heard.extend(&run(p.as_mut(), &[tone[24_060..24_060 + apart].to_vec()])[0]);
+        off(p.as_mut(), "mid_on");
+        heard.extend(&run(p.as_mut(), &[tone[24_060 + apart..].to_vec()])[0]);
+        let bend = sharpest_bend(&heard);
+        assert!(bend < steady + 0.02, "{apart} samples apart: {bend} against {steady}");
+        let last = heard.iter().zip(&tone[12_000..]).skip(heard.len() - 4_800);
+        assert!(last.fold(0.0f32, |most, (y, x)| most.max((y - x).abs())) < 1e-3, "{apart} samples apart: both bands are off in the end");
+    }
+    // A reset leaves nothing waiting.
+    let mut p = boosted();
+    off(p.as_mut(), "low_shelf_on");
+    run(p.as_mut(), &[tone[..480].to_vec()]);
+    off(p.as_mut(), "mid_on");
+    p.reset();
+    let out = run(p.as_mut(), std::slice::from_ref(&tone));
+    assert!(out[0].iter().zip(&tone).all(|(y, x)| (y - x).abs() < 1e-3));
 }
 
 #[test]
@@ -290,7 +332,9 @@ fn phase_invert_flips_the_signal_and_glides_there() {
     let upright = run(p.as_mut(), &x);
     p.set_param("invert", 1.0);
     let turning = run(p.as_mut(), &x);
-    assert!(turning[0].windows(2).all(|w| (w[1] - w[0]).abs() < 0.05), "a click");
+    // From the last upright sample on, so a step right at the switch counts.
+    let heard = [&upright[0][9599..], &turning[0]].concat();
+    assert!(heard.windows(2).all(|w| (w[1] - w[0]).abs() < 0.05), "a click");
     let (a, b) = (upright[0][9599], turning[0][9599]);
     assert!((a + b).abs() < 1e-3 && a > 0.4, "{a} became {b}");
 }

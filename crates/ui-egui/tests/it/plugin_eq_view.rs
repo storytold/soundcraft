@@ -387,6 +387,8 @@ fn a_discs_edge_answers_like_its_middle() {
     h.run_steps(60);
     let edge = disc_edge(&h, "LMF", 1.0);
     move_to(&mut h, edge);
+    pointer(&mut h, edge, true);
+    pointer(&mut h, edge, false);
     wheel(&mut h);
     let turned = params(&h, track);
     assert_eq!(changed(&before, &turned), ["low_mid_q"]);
@@ -395,6 +397,79 @@ fn a_discs_edge_answers_like_its_middle() {
     }
     h.run_steps(2);
     assert_eq!(changed(&turned, &params(&h, track)), ["low_mid_on"]);
+}
+
+/// Scrolling past a band's disc changes nothing until the band was pressed, at its edge as at its middle.
+#[test]
+fn the_wheel_over_a_band_not_pressed_changes_nothing() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    for at in [node(&h, "LMF").center(), disc_edge(&h, "LMF", 1.0)] {
+        move_to(&mut h, at);
+        wheel(&mut h);
+        assert!(changed(&before, &params(&h, track)).is_empty(), "at {at:?}");
+    }
+}
+
+/// Closing the window while a disc is dragged by its edge ends the drag where it is: opening it again moves nothing, and
+/// the next drag is a step of its own.
+#[test]
+fn a_drag_cut_off_by_closing_the_window_stays_where_it_was_left() {
+    let (mut h, track) = harness();
+    let steps = h.state().engine.undo_history().len();
+    let from = disc_edge(&h, "LMF", 1.0);
+    move_to(&mut h, from);
+    pointer(&mut h, from, true);
+    for i in 1..=5 {
+        move_to(&mut h, from + vec2(8.0, -6.0) * i as f32);
+    }
+    let left = params(&h, track);
+    h.state_mut().ui.plugin_windows.clear();
+    h.run_steps(2);
+    pointer(&mut h, from + vec2(40.0, -30.0), false);
+    h.state_mut().ui.plugin_windows = vec![(track, SLOT)];
+    h.run_steps(4);
+    assert!(changed(&left, &params(&h, track)).is_empty(), "the band moved by itself");
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+    let from = disc_edge(&h, "LMF", 1.0);
+    move_to(&mut h, from);
+    pointer(&mut h, from, true);
+    for i in 1..=5 {
+        move_to(&mut h, from + vec2(-6.0 * i as f32, 0.0));
+    }
+    pointer(&mut h, from + vec2(-30.0, 0.0), false);
+    h.run_steps(2);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 2);
+    h.state_mut().engine.undo();
+    assert!(changed(&left, &params(&h, track)).is_empty(), "undo goes back to where the first drag was left");
+}
+
+/// A disc dragged by its edge along one axis keeps its value on the other to the bit, and one brought back to where it
+/// was pressed has both values it had.
+#[test]
+fn a_drag_by_the_edge_changes_only_what_moved() {
+    // Gains and frequencies a position on the screen can't give exactly.
+    for (gain, freq) in [(3.3, 431.7), (-7.1, 299.9), (0.7, 613.3)] {
+        let (mut h, track) = harness();
+        let set = json!({"low_mid_gain": gain, "low_mid_freq": freq});
+        h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": set})).unwrap();
+        h.run_steps(3);
+        let before = params(&h, track);
+        let from = disc_edge(&h, "LMF", 1.0);
+        move_to(&mut h, from);
+        pointer(&mut h, from, true);
+        for x in [10.0, 25.0, 40.0] {
+            move_to(&mut h, from + vec2(x, 0.0));
+        }
+        let across = params(&h, track);
+        assert!(across["low_mid_freq"] > before["low_mid_freq"]);
+        assert_eq!(across["low_mid_gain"].to_bits(), before["low_mid_gain"].to_bits());
+        move_to(&mut h, from + vec2(20.0, 15.0));
+        move_to(&mut h, from);
+        pointer(&mut h, from, false);
+        h.run_steps(2);
+        assert_eq!(params(&h, track), before);
+    }
 }
 
 /// The band the keyboard moves shows a ring round its disc on the graph, and the others none.

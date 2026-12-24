@@ -131,10 +131,23 @@ impl Graph {
 /// A drag that began on a band's rim.
 #[derive(Clone, Copy)]
 struct RimDrag {
-    /// From the pointer to the middle of the disc, so the disc does not jump under the pointer.
+    /// Where the pointer pressed, and from there to the middle of the disc, so the disc does not jump under the pointer.
+    press: Pos2,
     grip: Vec2,
     /// The band's frequency and gain when the drag began.
     before: [f64; 2],
+    /// The last pass the drag was seen in.
+    pass: u64,
+}
+
+impl RimDrag {
+    /// The frequency and the gain with the pointer at `pos`. Along an axis it is back on, a value is the one the drag
+    /// began with, not that one as the position's rounding gives it.
+    fn value_at(&self, graph: &Graph, pos: Pos2) -> [f64; 2] {
+        let [hz, db] = graph.value_at(pos + self.grip);
+        let moved = pos - self.press;
+        [if moved.x == 0.0 { self.before[0] } else { hz }, if moved.y == 0.0 { self.before[1] } else { db }]
+    }
 }
 
 /// The part of a band's disc outside the plot's own node, which is a small square whatever the disc's name needs. It lies
@@ -166,7 +179,8 @@ impl Rim {
             node.edit.response.request_focus();
         }
         node.toggled |= rim.double_clicked();
-        if rim.contains_pointer() && !node.edit.response.contains_pointer() {
+        // As over the node, a press comes first: scrolling past a band changes nothing.
+        if rim.contains_pointer() && !node.edit.response.contains_pointer() && node.edit.response.has_focus() {
             node.wheel += notches(ui);
         }
         let (events, shown) = self.dragged(ui, rim, graph, now, keep);
@@ -190,18 +204,25 @@ impl Rim {
     ) -> (EditEvents<[Mixed<f64>; 2]>, Option<[f64; 2]>) {
         let id = self.id.with("drag");
         let gesture = GestureId::new(self.id.value());
+        let pass = ui.ctx().cumulative_pass_nr();
         let mut events = EditEvents::new();
         let started = rim.drag_started_by(PointerButton::Primary);
         if started && let Some(press) = ui.input(|i| i.pointer.press_origin()) {
-            let drag = RimDrag { grip: pos2(graph.x(now[0] as f32), graph.y(now[1] as f32)) - press, before: now };
+            let drag = RimDrag { press, grip: pos2(graph.x(now[0] as f32), graph.y(now[1] as f32)) - press, before: now, pass };
             ui.data_mut(|d| d.insert_temp(id, drag));
             events.push(EditEvent::begin(gesture, Mixed::Same(drag.before.map(Mixed::Same)), Arc::from(""), None));
         }
         let Some(drag) = ui.data(|d| d.get_temp::<RimDrag>(id)) else { return (events, None) };
+        // The window was closed in the middle of the drag: that ended it, and the band stays where it was left.
+        if pass > drag.pass + 1 {
+            ui.data_mut(|d| d.remove::<RimDrag>(id));
+            return (events, None);
+        }
         let before = Mixed::Same(drag.before.map(Mixed::Same));
-        let to = rim.interact_pointer_pos().map(|pos| keep(graph.value_at(pos + drag.grip)));
+        let to = rim.interact_pointer_pos().map(|pos| keep(drag.value_at(graph, pos)));
         if rim.dragged_by(PointerButton::Primary) {
             let to = to.unwrap_or(drag.before);
+            ui.data_mut(|d| d.insert_temp(id, RimDrag { pass, ..drag }));
             events.push(EditEvent::update(gesture, to.map(Mixed::Same)));
             return (events, Some(to));
         }
