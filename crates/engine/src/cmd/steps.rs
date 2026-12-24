@@ -1,6 +1,6 @@
 //! Step grid on a MIDI clip: set or clear one step of one pitch, and read the grid back.
 //! A step is a note that starts in the step window and is one step long.
-use super::midi::{seq_mut, seq_ref};
+use super::midi::{note_map, seq_mut, seq_ref, sort_tracked};
 use super::{CommandSpec, always, bad, clip_id};
 
 use crate::{Engine, Result, cmd};
@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Step",
             [],
             None,
-            "{clip, pitch: 0..127, step: n, on: bool, velocity?: 1..127, grid?: \"1/1\"|\"1/2\"|\"1/4\"|\"1/8\"|\"1/16\" (default)|\"1/32\"|\"1/64\"} → {on, step, pitch, added, removed, updated, notes}; steps count from the clip start, 0-based, and a partial last step cannot be addressed; idempotent: on adds one note of that pitch, one step long (velocity default 100); if the step already holds one, nothing changes unless `velocity` is given, which changes only its velocity; off removes the notes of that pitch starting in the step; a call that changes nothing adds no undo step",
+            "{clip, pitch: 0..127, step: n, on: bool, velocity?: 1..127, grid?: \"1/1\"|\"1/2\"|\"1/4\"|\"1/8\"|\"1/16\" (default)|\"1/32\"|\"1/64\"} → {on, step, pitch, added, removed, updated, notes, note_map}; steps count from the clip start, 0-based, and a partial last step cannot be addressed; idempotent: on adds one note of that pitch, one step long (velocity default 100); if the step already holds one, nothing changes unless `velocity` is given, which changes only its velocity; off removes the notes of that pitch starting in the step; a call that changes nothing adds no undo step",
             always,
             step_set
         ),
@@ -82,8 +82,22 @@ fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let changes = added + removed + updated > 0;
     let mut total = seq_ref(e, id, CMD)?.notes.len();
+    let mut note_maps = Vec::new();
     if changes {
         let seq = seq_mut(e, id, CMD)?;
+        // Where each note sits once the step is edited, before the sort: a cleared note is gone,
+        // the others keep their order.
+        let mut kept = 0;
+        let kept_of: Vec<Option<usize>> = seq
+            .notes
+            .iter()
+            .map(|n| {
+                (on || !in_step(n)).then(|| {
+                    kept += 1;
+                    kept - 1
+                })
+            })
+            .collect();
         match (on, first) {
             (false, _) => seq.notes.retain(|n| !in_step(n)),
             (true, None) => {
@@ -96,10 +110,13 @@ fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
         }
-        seq.sort();
+        let sorted = sort_tracked(seq);
         total = seq.notes.len();
+        // Like the other note commands, say where every note went, so the MIDI Editor's selection
+        // follows its notes (#2836).
+        note_maps.push(note_map(id, kept_of.into_iter().map(|k| k.and_then(|k| sorted.get(k).copied()))));
     }
-    Ok(json!({"on": on, "step": step, "pitch": pitch, "added": added, "removed": removed, "updated": updated, "notes": total}))
+    Ok(json!({"on": on, "step": step, "pitch": pitch, "added": added, "removed": removed, "updated": updated, "notes": total, "note_map": note_maps}))
 }
 
 fn step_grid(e: &mut Engine, p: &Value) -> Result<Value> {

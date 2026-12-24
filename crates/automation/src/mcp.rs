@@ -22,7 +22,8 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = "SoundCraft is a digital audio workstation (Pro Tools-class). Everything a user can do is a \
 command: call `list_commands` to discover ids and their params, then `execute` (or `batch`). Positions are samples \
-(integers), `{\"seconds\": x}`, or time strings like \"bars_beats:5|1|000\" / \"0:12.500\". Tracks are referenced by id \
+(integers), `{\"seconds\": x}`, or time strings like \"bars_beats:5|1|000\" / \"0:12.500\". MIDI ticks are 960 per quarter \
+note (3840 per 4/4 bar). Tracks are referenced by id \
 or name. Verify your work with `inspect_session` (tracks, clips, mixer, automation, markers, selection). Programmatic \
 calls never open dialogs. Tools marked APP_ONLY need the open SoundCraft window (plain `soundcraft-cli mcp` while SoundCraft lets agents in: without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; with it, the ArtCraft Launcher's Settings › AI agents switch). `agent_folders` says where files may be opened and saved.";
 
@@ -36,6 +37,17 @@ pub struct Server<B: Backend> {
 
 fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
     craft_mcp_server::tool(name, title, desc, json!({"type": "object", "properties": props, "required": required}), effect)
+}
+
+/// `file.bounce_mix` takes its bit depth as a number (16, 24, 32) or a string ("16", "24", "32",
+/// "32f"). The `enum` sits next to the `anyOf`, as in `new_session`, because
+/// `craft_mcp_server::check_arguments` checks only the types inside an `anyOf` branch.
+fn bit_depth_schema() -> Value {
+    json!({
+        "anyOf": [{"type": "integer"}, {"type": "string"}],
+        "enum": [16, 24, 32, "16", "24", "32", "32f"],
+        "description": "16, 24 (default) or 32 (32-bit float, also \"32f\")",
+    })
 }
 
 pub fn tool_definitions() -> Vec<Value> {
@@ -128,7 +140,7 @@ pub fn tool_definitions() -> Vec<Value> {
             json!({
                 "path": {"type": "string"},
                 "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS},
-                "bit_depth": {"type": "string"},
+                "bit_depth": bit_depth_schema(),
                 "start": {},
                 "end": {},
                 "normalize": {"type": "boolean", "description": "Peak-normalize to -0.1 dBFS. Cannot be combined with target_lufs."},
@@ -137,6 +149,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "sample_rate": {"type": "integer", "minimum": 8000, "maximum": 768000, "description": "Delivery rate in Hz; defaults to the session rate."},
                 "source": {"type": "string", "description": "Omit for the main mix. The reserved \"main\" alias is case-insensitive and selects the main mix even if a bus has that name. Any other name must match a bus."},
                 "dither": {"type": "boolean", "description": "Apply dither to integer output (default: true)."},
+                "replace": {"type": "boolean", "description": "Explicitly replace an existing mix file (default: false)."},
                 "fold_down": {"type": "string", "description": "Use stereo for a stereo fold-down or none to keep the source layout."},
             }),
             &["path"],
