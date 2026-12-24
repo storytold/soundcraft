@@ -3707,7 +3707,8 @@ impl std::fmt::Display for MissingInput {
 /// route names, "In 3" → 2; with no input, [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL),
 /// which records silence) and a new take file `<track>_<NN>.wav` in the `Audio Files` of the
 /// session's folder (`unsaved_dir` until it is saved). A track whose input names a channel beyond
-/// the open input's `input_channels` is refused, never recorded from another channel.
+/// the open input's `input_channels` is refused, never recorded from another channel. Only a
+/// one-channel input goes to every channel of a track that starts at In 1.
 /// A name whose first file or any later part is already there, or is played by a source whose file
 /// is missing from that folder, is skipped; an error names the track
 /// when none of the 1,000 names after the session's sources is free.
@@ -3727,6 +3728,9 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         let first = input_start(t);
         let inputs: Vec<usize> = if t.mixer.input == soundcraft_model::Route::None {
             vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
+        } else if input_channels == 1 && first == 0 {
+            // A one-channel microphone goes to every channel of the track.
+            vec![0; t.channels()]
         } else {
             (0..t.channels()).map(|k| first.saturating_add(k)).collect()
         };

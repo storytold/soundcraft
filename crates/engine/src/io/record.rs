@@ -771,6 +771,17 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A new stereo track, armed with the input it gets by itself, records a one-channel microphone
+    /// (a laptop's, many USB ones) on both its channels.
+    #[test]
+    fn a_stereo_track_records_a_one_channel_microphone() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [id], "value": true})).unwrap();
+        let plan = plan_takes(&e, &std::env::temp_dir().join("soundcraft-one-channel"), 1).unwrap();
+        assert_eq!(plan[0].1, vec![0, 0]);
+    }
+
     #[test]
     fn a_loop_take_becomes_one_clip_per_pass_and_autosaves_in_place() {
         let dir = std::env::temp_dir().join(format!("soundcraft-loop-take-{}", std::process::id()));
