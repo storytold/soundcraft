@@ -95,6 +95,10 @@ pub fn find_bundles_within(dirs: &[PathBuf], keep: impl Fn(&Path) -> bool) -> Ve
 fn collect(p: PathBuf, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize, keep: &dyn Fn(&Path) -> bool) {
     let before = out.len();
     if p.is_dir() && !p.join("Contents").join("MacOS").exists() && keep(&p) {
+        // A link back to a folder it's in: everything there is found without it.
+        if p.is_symlink() && p.canonicalize().is_ok_and(|to| p.parent().is_some_and(|d| d.canonicalize().is_ok_and(|d| d.starts_with(to)))) {
+            return;
+        }
         walk(&p, depth + 1, out, budget, keep);
     }
     if out.len() == before {
@@ -244,6 +248,19 @@ mod tests {
         );
         assert_eq!(find_bundles(&[d.join("Synth.clap")]), vec![inner], "also when the folder itself is named");
         assert_eq!(find_bundles_within(std::slice::from_ref(&d), |p| !p.ends_with("Synth.clap")).len(), 2, "a refused folder is listed, not opened");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A link to its own folder, or one above it, would otherwise lead to the same plugin under ever longer names.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_back_to_its_own_folder_is_not_followed() {
+        let d = tmp("own-folder-loop");
+        std::fs::create_dir_all(d.join("Synth.clap/more")).unwrap();
+        std::fs::write(d.join("Synth.clap/Synth.clap"), b"x").unwrap();
+        std::os::unix::fs::symlink(".", d.join("Synth.clap/again.clap")).unwrap();
+        std::os::unix::fs::symlink("../..", d.join("Synth.clap/more/up.clap")).unwrap();
+        assert_eq!(find_bundles(std::slice::from_ref(&d)), vec![d.join("Synth.clap/Synth.clap")]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
