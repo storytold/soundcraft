@@ -26,15 +26,16 @@ fn lane<'a>(t: &'a Track, param: &AutoParam) -> Option<&'a AutomationLane> {
 }
 
 /// The surround position of a stereo track whose sides stand at `left` and `right`: the mixer puts them one step to each
-/// side of it, with half of its LFE send each. `None` when no stereo track can stand like that.
+/// side of it, with half of its LFE send each. `None` when no stereo track can stand like that, nor past the edge: the
+/// next time the session opens it would be back at the edge, and one side somewhere else.
 fn between(left: SurroundPan, right: SurroundPan) -> Option<SurroundPan> {
     let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
     let x = left.x + right.x;
-    let fits = near((x - 1.0).clamp(-1.0, 1.0), left.x) && near((x + 1.0).clamp(-1.0, 1.0), right.x);
+    let fits = x.abs() < 1.001 && near((x - 1.0).clamp(-1.0, 1.0), left.x) && near((x + 1.0).clamp(-1.0, 1.0), right.x);
     // Both sides send at half the gain, so the track sends 6 dB more. -144 dB is off, and the mixer stops at 12.
     let lfe_db = if left.lfe_db > -143.9 { left.lfe_db + 6.0206 } else { -144.0 };
     let alike = SurroundPan { x: right.x, ..left } == right;
-    (fits && alike && lfe_db < 12.01).then_some(SurroundPan { x, lfe_db, ..left })
+    (fits && alike && lfe_db < 12.01).then_some(SurroundPan { x: x.clamp(-1.0, 1.0), lfe_db, ..left })
 }
 
 /// Sets up the stereo track `new`. What the mono tracks `left` and `right` share, automation included, it keeps; each

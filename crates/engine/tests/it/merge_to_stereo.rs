@@ -276,7 +276,10 @@ fn trim_and_mute_are_named_for_themselves() {
 /// Where no stereo track can stand, the merge says so.
 #[test]
 fn merging_a_rear_pair_stays_in_the_rear() {
-    for (x, own, named) in [(1.0, false, json!([])), (1.0, true, json!([])), (0.0, false, json!(["pan"]))] {
+    let (wide, middle, one_side) = ([-1.0, 1.0], [0.0, 0.0], [1.0, 1.0]);
+    let kept = json!([]);
+    let lost = json!(["pan"]);
+    for (sides, own, named) in [(wide, false, &kept), (wide, true, &kept), (middle, false, &lost), (one_side, false, &lost)] {
         let (mut e, tracks) = fixture(["Amb.L", "Amb.R"], [&[(0, 900)], &[(0, 900)]]);
         for (cmd, params) in [
             ("setup.main_format", json!({"format": "5.1"})),
@@ -286,7 +289,7 @@ fn merging_a_rear_pair_stays_in_the_rear() {
         ] {
             e.execute(cmd, &params).unwrap();
         }
-        for (t, x) in tracks.into_iter().zip([-x, x]) {
+        for (t, x) in tracks.into_iter().zip(sides) {
             e.execute("mix.surround_pan", &json!({"tracks": [t.0], "x": x, "y": -1.0, "lfe_db": -16.0})).unwrap();
             e.execute("mix.send", &json!({"track": t.0, "slot": 0, "bus": "Rear", "level_db": -6.0})).unwrap();
             let mixer = &mut e.session_mut().track_mut(t).unwrap().mixer;
@@ -296,7 +299,7 @@ fn merging_a_rear_pair_stays_in_the_rear() {
             send.surround = own.then_some(soundcraft_model::SurroundPan { y: 1.0, ..at });
             (send.follow_main_pan, send.pan) = (false, x);
         }
-        assert_eq!(merged_sounds_the_same(&mut e, tracks), (x != 0.0, named), "{x} {own}");
+        assert_eq!(merged_sounds_the_same(&mut e, tracks), (*named == kept, named.clone()), "{sides:?} {own}");
     }
 }
 
