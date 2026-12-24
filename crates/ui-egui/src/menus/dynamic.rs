@@ -4,7 +4,6 @@
 //! (`menus::menu_bar`); both act through the same commands.
 use crate::SoundApp;
 use crate::localization::text;
-use serde_json::json;
 use soundcraft_model::TrackId;
 
 /// The submenus, each shown right after the menu leaf at `after`, in the order [`submenus`]
@@ -97,14 +96,19 @@ pub fn submenus(app: &mut SoundApp) -> [Contents; 2] {
 /// app as it is now. While Preferences is open nothing runs, as for every other menu entry then
 /// disabled. An instrument entry names the session and track that were selected when the submenu
 /// was built; if either has changed, the pick is refused rather than applied to a track the user
-/// no longer has selected, and the status line says so.
+/// no longer has selected, or to a MIDI track that has since been left with its instrument only in an insert, and
+/// the status line says so.
 pub fn run(app: &mut SoundApp, action: &Action) {
     if app.ui.show_preferences {
         return;
     }
     let _language = crate::localization::enter(app.ui.language);
     if let Action::SetInstrument { document, track, .. } | Action::EditInstrument { document, track } = action
-        && (*document != app.doc_epoch || super::instrument_track(app.engine.session()) != Some(*track))
+        && (*document != app.doc_epoch
+            || super::instrument_track(app.engine.session()) != Some(*track)
+            // The menu offered no pick for a MIDI track whose instrument sits in an insert; one that gained that state
+            // since (its own instrument moved away) is refused too.
+            || app.engine.session().track(*track).and_then(crate::mix_window::midi_instrument_insert).is_some())
     {
         app.ui.status = text("The selected track changed: choose the instrument again").to_string();
         return;
@@ -112,15 +116,11 @@ pub fn run(app: &mut SoundApp, action: &Action) {
     match action {
         Action::OpenRecent(path) => crate::recent::open_session(app, path),
         Action::ClearRecent => crate::recent::clear(app),
-        Action::SetInstrument { track, plugin, .. } => {
-            if let Err(e) = app.run("mix.instrument", json!({"track": track.0, "plugin": plugin})) {
-                app.ui.status = crate::localization::error_text(&e);
-            }
-        }
+        Action::SetInstrument { track, plugin, .. } => crate::mix_window::pick_instrument(app, *track, plugin),
         Action::EditInstrument { track, .. } => {
-            let w = (*track, soundcraft_mix::INSTRUMENT_SLOT);
-            if !app.ui.plugin_windows.contains(&w) {
-                app.ui.plugin_windows.push(w);
+            let instrument = app.engine.session().track(*track).and_then(|t| t.instrument.as_ref());
+            if instrument.is_some_and(|i| can_edit_instrument(&i.plugin)) {
+                app.show_plugin_window((*track, soundcraft_mix::INSTRUMENT_SLOT), false);
             }
         }
         // The scan runs in helper processes while the window keeps drawing; the submenu shows how
@@ -165,23 +165,36 @@ pub(crate) fn follow_scans(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-/// The entry a format's submenu shows before its first scan: the scan's progress while one runs
+/// The entries a format's submenu shows before its first scan: the scan's progress while one runs
 /// (`progress` only reports; it must not start a scan, so one that ended without a list is not
-/// started again here), otherwise the entry that starts it.
-fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>, label: &str, action: Action) -> Entry {
+/// started again here), otherwise the entry that starts it. When the scan would run in this
+/// process (`in_process`), a note above that entry says the window freezes until it ends, as in
+/// the in-window menus.
+fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>, in_process: bool, label: &str, action: Action) -> Vec<Entry> {
     match running.then(progress).flatten() {
-        Some((done, total)) => Entry::disabled(&crate::mix_window::scanning_text(done, total)),
-        None => Entry::item(label, action),
+        Some((done, total)) => vec![Entry::disabled(&crate::mix_window::scanning_text(done, total))],
+        None if in_process => vec![Entry::disabled(crate::mix_window::in_process_scan_note()), Entry::item(label, action)],
+        None => vec![Entry::item(label, action)],
     }
 }
 
-/// Track › Instrument for the selected instrument track: its instrument's name (and, for a
+/// The native menu exposes parameter editing for built-in instruments only.
+fn can_edit_instrument(id: &str) -> bool {
+    !soundcraft_mix::is_third_party(id) && crate::mix_window::plugin_info(id).is_some()
+}
+
+/// Track › Instrument for the selected instrument track, or MIDI track: its instrument's name (and, for a
 /// built-in one, its parameters), then the built-in and hosted instruments, the current one
-/// checked. Disabled and empty with no instrument track selected.
+/// checked. Disabled and empty with neither selected. For a MIDI track with no instrument of its own whose
+/// instrument sits in an insert, only that instrument's name: it is changed in the insert, as its instrument row
+/// does, and nothing here would add a second instrument beside it.
 fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
     let Some(track) = super::instrument_track(app.engine.session()) else {
         return (false, Vec::new());
     };
+    if let Some(name) = app.engine.session().track(track).and_then(crate::mix_window::midi_instrument_insert_name) {
+        return (true, vec![Entry::disabled(&name)]);
+    }
     let document = app.doc_epoch;
     let current = app.engine.session().track(track).and_then(|t| t.instrument.as_ref()).map(|i| i.plugin.clone());
     let mut out = Vec::new();
@@ -189,7 +202,7 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
         && let Some(info) = crate::mix_window::plugin_info(cur)
     {
         out.push(Entry::disabled(info.name));
-        if !soundcraft_mix::is_third_party(cur) {
+        if can_edit_instrument(cur) {
             out.push(Entry::item(text("Edit Parameters…"), Action::EditInstrument { document, track }));
         }
         out.push(Entry::Separator);
@@ -209,23 +222,25 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
     let clap_scan = before_scan(
         app.menu_scans.clap && soundcraft_clap_host::scan_running(),
         soundcraft_clap_host::scan_progress,
+        soundcraft_clap_host::scans_in_process(),
         text("Scan CLAP"),
         Action::ScanClap,
     );
-    out.push(hosted(text("CLAP"), clap, Some(clap_scan), text("No CLAP plugins found"), &pick));
+    out.push(hosted(text("CLAP"), clap, clap_scan, text("No CLAP plugins found"), &pick));
     let vst3 = soundcraft_vst3_host::cached()
         .map(|l| l.into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect());
     let vst3_scan = before_scan(
         app.menu_scans.vst3 && soundcraft_vst3_host::scan_running(),
         soundcraft_vst3_host::scan_progress,
+        soundcraft_vst3_host::scans_in_process(),
         text("Scan VST3"),
         Action::ScanVst3,
     );
-    out.push(hosted(text("VST3"), vst3, Some(vst3_scan), text("No VST3 plugins found"), &pick));
+    out.push(hosted(text("VST3"), vst3, vst3_scan, text("No VST3 plugins found"), &pick));
     if cfg!(target_os = "macos") {
         let au =
             soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect();
-        out.push(hosted(text("Audio Units"), Some(au), None, text("No Audio Units found"), &pick));
+        out.push(hosted(text("Audio Units"), Some(au), Vec::new(), text("No Audio Units found"), &pick));
     }
     (true, out)
 }
@@ -239,10 +254,10 @@ struct Hosted {
 
 /// One plugin format's submenu: `before_scan` (the scan entry or its progress) until it has been
 /// scanned, then one submenu per vendor, as the egui menu lists them.
-fn hosted(label: &str, list: Option<Vec<Hosted>>, before_scan: Option<Entry>, none: &str, pick: &dyn Fn(&str, &str) -> Entry) -> Entry {
+fn hosted(label: &str, list: Option<Vec<Hosted>>, before_scan: Vec<Entry>, none: &str, pick: &dyn Fn(&str, &str) -> Entry) -> Entry {
     let entries = match (list, before_scan) {
-        (None, Some(entry)) => vec![entry],
-        (None, None) => vec![Entry::disabled(none)],
+        (None, before) if before.is_empty() => vec![Entry::disabled(none)],
+        (None, before) => before,
         (Some(list), _) if list.is_empty() => vec![Entry::disabled(none)],
         (Some(mut list), _) => {
             list.sort_by_cached_key(|p| (p.vendor.to_lowercase(), p.name.to_lowercase()));
@@ -269,6 +284,7 @@ fn hosted(label: &str, list: Option<Vec<Hosted>>, before_scan: Option<Entry>, no
 mod tests {
     use super::*;
     use crate::Services;
+    use serde_json::json;
 
     fn app() -> SoundApp {
         SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
@@ -313,13 +329,20 @@ mod tests {
 
     #[test]
     fn picking_the_sampler_makes_it_the_tracks_instrument() {
+        // A MIDI track has one to pick too, but starts without one.
+        for (kind, checked) in [("instrument", 1), ("midi", 0)] {
+            picks_the_sampler(kind, checked);
+        }
+    }
+
+    fn picks_the_sampler(kind: &str, checked: usize) {
         let mut app = app();
-        let inst = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let inst = app.run("track.new", json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap();
         app.run("edit.select", json!({"tracks": [inst]})).unwrap();
         let [_, Contents { enabled, entries, .. }] = submenus(&mut app);
         assert!(enabled);
         let before: Vec<_> = picks(&entries).into_iter().filter(|p| p.1).map(|p| p.0.to_string()).collect();
-        assert_eq!(before.len(), 1, "exactly the current instrument is checked");
+        assert_eq!(before.len(), checked, "exactly the current instrument is checked");
         let sampler = picks(&entries).into_iter().find(|p| p.0 == "Sampler").map(|p| p.2.clone()).expect("Built-in lists the Sampler");
         assert!(!before.contains(&"Sampler".to_string()));
         run(&mut app, &sampler);
@@ -328,6 +351,48 @@ mod tests {
         let [_, Contents { entries, .. }] = submenus(&mut app);
         let now: Vec<_> = picks(&entries).into_iter().filter(|p| p.1).map(|p| p.0).collect();
         assert_eq!(now, ["Sampler"], "the check follows the pick");
+        let revision = app.engine.revision;
+        run(&mut app, &sampler);
+        assert_eq!(app.engine.revision, revision, "the checked one, picked again, stays as it is");
+    }
+
+    /// A MIDI track whose instrument sits in an insert (an older session) shows that instrument, as its instrument
+    /// row does, and offers no pick that would add a second one beside it. With an instrument of its own, it picks.
+    #[test]
+    fn a_midi_tracks_instrument_in_an_insert_is_shown_not_picked() {
+        let mut app = app();
+        let midi = app.run("track.new", json!({"kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("edit.select", json!({"tracks": [midi]})).unwrap();
+        let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+        // `mix.insert` refuses an instrument now; a session saved before it did can still hold one.
+        app.engine.session_mut().track_mut(TrackId(midi)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+        let [_, Contents { enabled, entries, .. }] = submenus(&mut app);
+        assert!(enabled);
+        assert!(picks(&entries).is_empty());
+        assert!(matches!(entries.as_slice(), [Entry::Item { label, enabled: false, action: None, .. }] if label == instrument.name), "{entries:?}");
+        app.run("mix.instrument", json!({"track": midi, "plugin": "sampler"})).unwrap();
+        let [_, Contents { entries, .. }] = submenus(&mut app);
+        assert!(!picks(&entries).is_empty(), "with an instrument of its own, the menu picks again");
+    }
+
+    /// A pick from a submenu built while the MIDI track had an instrument of its own is refused once that instrument
+    /// has moved away and only an insert holds one: it would add a second instrument beside the insert's.
+    #[test]
+    fn a_pick_for_a_midi_track_whose_instrument_moved_to_an_insert_only_state_is_refused() {
+        let mut app = app();
+        let midi = app.run("track.new", json!({"kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let other = app.run("track.new", json!({"kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("edit.select", json!({"tracks": [midi]})).unwrap();
+        app.run("mix.instrument", json!({"track": midi, "plugin": "sampler"})).unwrap();
+        let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+        app.engine.session_mut().track_mut(TrackId(midi)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+        let [_, Contents { entries, .. }] = submenus(&mut app);
+        let pick = picks(&entries).into_iter().find(|p| p.0 == "Sampler").map(|p| p.2.clone()).expect("the own instrument's menu picks");
+        app.run("mix.instrument_transfer", json!({"track": midi, "to_track": other})).unwrap();
+        run(&mut app, &pick);
+        let track = app.engine.session().track(TrackId(midi)).unwrap();
+        assert!(track.instrument.is_none(), "the stale pick changed nothing");
+        assert!(app.ui.status.contains("choose the instrument again"), "{}", app.ui.status);
     }
 
     #[test]
@@ -366,6 +431,31 @@ mod tests {
         app.advance_test_clock(std::time::Duration::from_secs(60));
         assert!(enabled(&mut app), "re-checked once the app clock has moved past the check's lifetime");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_parameters_refuses_a_track_that_now_has_a_hosted_instrument() {
+        let mut app = app();
+        let track = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("edit.select", json!({"tracks": [track]})).unwrap();
+        app.run("mix.instrument", json!({"track": track, "plugin": "sampler"})).unwrap();
+        let [_, Contents { entries, .. }] = submenus(&mut app);
+        let action = entries
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Item { action: Some(action @ Action::EditInstrument { .. }), .. } => Some(action.clone()),
+                _ => None,
+            })
+            .expect("built-in instrument has Edit Parameters");
+        let id = soundcraft_model::TrackId(track);
+        app.engine.session_mut().track_mut(id).unwrap().instrument.as_mut().unwrap().plugin = "clap:not.installed".into();
+        let windows = app.ui.plugin_windows.clone();
+        let reusable = app.ui.reusable_plugin_window;
+        let focus = app.ui.plugin_window_focus.into;
+        run(&mut app, &action);
+        assert_eq!(app.ui.plugin_windows, windows);
+        assert_eq!(app.ui.reusable_plugin_window, reusable);
+        assert_eq!(app.ui.plugin_window_focus.into, focus);
     }
 
     #[test]
@@ -437,12 +527,27 @@ mod tests {
     /// offers no second scan; before one runs, or once it is done, it offers the scan entry.
     #[test]
     fn a_running_menu_scan_shows_its_progress_instead_of_the_scan_entry() {
-        let offers_scan = |e: &Entry| matches!(e, Entry::Item { enabled: true, action: Some(Action::ScanClap), .. });
-        assert!(offers_scan(&before_scan(false, || Some((3, 10)), "Scan CLAP", Action::ScanClap)), "not started: the scan entry");
-        let running = before_scan(true, || Some((3, 10)), "Scan CLAP", Action::ScanClap);
+        let offers_scan = |e: &[Entry]| e.iter().any(|e| matches!(e, Entry::Item { enabled: true, action: Some(Action::ScanClap), .. }));
+        assert!(offers_scan(&before_scan(false, || Some((3, 10)), false, "Scan CLAP", Action::ScanClap)), "not started: the scan entry");
+        let running = before_scan(true, || Some((3, 10)), false, "Scan CLAP", Action::ScanClap);
         assert!(!offers_scan(&running), "a running scan is not offered again");
-        assert!(matches!(&running, Entry::Item { label, enabled: false, action: None, .. } if label.contains('3') && label.contains("10")));
-        assert!(offers_scan(&before_scan(true, || None, "Scan CLAP", Action::ScanClap)), "finished: the list replaces this entry");
+        assert!(matches!(&running[..], [Entry::Item { label, enabled: false, action: None, .. }] if label.contains('3') && label.contains("10")));
+        assert!(offers_scan(&before_scan(true, || None, false, "Scan CLAP", Action::ScanClap)), "finished: the list replaces this entry");
+    }
+
+    /// #2679: when the scan would run in this process, the submenu still offers it, and says above
+    /// it that the window freezes until it ends; with helper processes it does not.
+    #[test]
+    fn an_in_process_scan_is_announced_before_it_starts() {
+        let note = crate::mix_window::in_process_scan_note();
+        let is_note = |e: &Entry| matches!(e, Entry::Item { label, enabled: false, action: None, .. } if label == note);
+        let is_scan = |e: &Entry| matches!(e, Entry::Item { enabled: true, action: Some(Action::ScanClap), .. });
+        let helpers = before_scan(false, || None, false, "Scan CLAP", Action::ScanClap);
+        let in_process = before_scan(false, || None, true, "Scan CLAP", Action::ScanClap);
+        let note_at = in_process.iter().position(is_note);
+        let scan_at = in_process.iter().position(is_scan);
+        assert!(note_at.is_some_and(|n| scan_at.is_some_and(|s| n < s)), "the note is the disabled row above the scan: {in_process:?}");
+        assert!(!helpers.iter().any(is_note), "helper processes do not freeze the window");
     }
 
     /// A followed scan that is no longer running is forgotten even without a list (a scan that

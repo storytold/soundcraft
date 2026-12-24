@@ -9,7 +9,7 @@ pub(crate) fn render_track_checked(
     track: TrackId,
     range: Range,
     label: &str,
-    render: fn(&Session, TrackId, Range) -> Vec<Vec<f32>>,
+    render: impl FnOnce(&Session, TrackId, Range) -> Vec<Vec<f32>>,
 ) -> Result<Vec<Vec<f32>>> {
     let before = soundcraft_mix::track_read_failures(s, track, range);
     let audio = render(s, track, range);
@@ -51,6 +51,56 @@ pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bo
     Ok(true)
 }
 
+/// A new stereo track called `name` that plays the clips of the mono tracks `left` and `right`, one on
+/// each side. Clips of the two that touch or overlap in time become one stereo clip.
+pub fn merge_to_stereo(e: &mut Engine, cmd: &str, left: TrackId, right: TrackId, name: &str) -> Result<TrackId> {
+    let s = e.session();
+    let mut spans = Vec::new();
+    for c in [left, right].into_iter().filter_map(|t| s.track(t)).flat_map(|t| t.clips()) {
+        if c.muted || c.length <= 0 || c.end() <= 0 {
+            continue;
+        }
+        // Missing audio would render as silence and pass for a good merge.
+        if c.source().is_some_and(|source| s.pool.get(source).is_none()) {
+            return Err(crate::cmd::bad(cmd, format!("audio unavailable for clip `{}`", c.name)));
+        }
+        spans.push(Range::new(c.start.max(0), c.end()));
+    }
+    spans.sort_by_key(|r| r.start);
+    let mut joined: Vec<Range> = Vec::new();
+    for r in spans {
+        match joined.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => joined.push(r),
+        }
+    }
+    let total = joined.iter().fold(0, |n: Samples, r| n.saturating_add(r.len()));
+    refuse_longer(s, cmd, name, "merge", total, render_limit(2))?;
+    let mut rendered = Vec::with_capacity(joined.len());
+    for r in joined {
+        let mut channels = Vec::with_capacity(2);
+        for t in [left, right] {
+            channels.extend(render_track_checked(s, t, r, name, soundcraft_mix::render_clips)?);
+        }
+        if channels.len() != 2 || channels.iter().any(|ch| ch.len() as i64 != r.len()) {
+            return Err(EngineError::Internal(cmd.to_string(), "the merge rendered the wrong length".into()));
+        }
+        rendered.push((r, channels));
+    }
+    let s = e.session_mut();
+    let track = s.add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+    crate::no_input::assign_first_input(s, track);
+    let many = rendered.len() > 1;
+    for (i, (r, channels)) in rendered.into_iter().enumerate() {
+        let clip_name = if many { format!("{name}-{:02}", i + 1) } else { name.to_owned() };
+        let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels };
+        let source = add_source(s, &format!("{clip_name}.wav"), buf, None, FileFormat::Wav);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(s, track, Clip::audio(id, clip_name, source, 0, r.start, r.len()));
+    }
+    Ok(track)
+}
+
 /// The most frames of `channels`-channel audio one offline render holds.
 pub fn render_limit(channels: usize) -> usize {
     soundcraft_mix::MAX_RENDER_SAMPLES / channels.max(1)
@@ -65,8 +115,9 @@ pub fn refuse_longer(s: &Session, cmd: &str, name: &str, verb: &str, len: Sample
     Err(crate::cmd::bad(cmd, format!("`{name}` is too long to {verb} (at most {secs:.0} s)")))
 }
 
-/// Render clip gain into a new source and reset the clip's gain.
-pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId) -> Result<bool> {
+/// Render clip gain into a new source and reset the clip's gain. With `effects` the clip's effects go into it too, for
+/// the caller to take off the clip; without, they stay on the clip alone, so they are not heard twice.
+pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId, effects: bool) -> Result<bool> {
     let s = e.session();
     let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { return Ok(false) };
     if !c.is_audio() {
@@ -74,11 +125,16 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId)
     }
     refuse_longer(s, cmd, &c.name, "render", c.length, render_limit(s.track(t).map_or(1, |x| x.channels())))?;
     let mut c2 = c.clone();
+    // The clip stays muted, but its audio must not become silence.
+    c2.muted = false;
     c2.fade_in = Default::default();
     c2.fade_out = Default::default();
     let mut tmp = s.clone();
     if let Some(pl) = tmp.track_mut(t).and_then(|x| x.playlist_mut()) {
         pl.clips = vec![c2];
+    }
+    if !effects {
+        tmp.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
     }
     let audio = render_track_checked(&tmp, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
@@ -99,7 +155,9 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId)
 pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
-    if !tr.kind.is_audio_path() || tr.kind == TrackKind::Master {
+    // A MIDI track with an instrument of its own sounds as an instrument track does.
+    let sounds = tr.kind.is_audio_path() || (tr.kind.is_midi() && tr.instrument.is_some());
+    if !sounds || tr.kind == TrackKind::Master {
         return Ok(None);
     }
     let end = tr.clips().iter().map(Clip::end).max().unwrap_or(0);
@@ -141,6 +199,9 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         ntr.mixer.volume_db = mixer.volume_db;
         ntr.mixer.output = mixer.output.clone();
         ntr.mixer.sends = mixer.sends.clone();
+        // The clip is rendered without the VCA master (it is inactive in that render), so the
+        // committed track keeps following it live.
+        ntr.mixer.vca = mixer.vca;
         if let Some(pl) = ntr.playlist_mut() {
             pl.clips.push(Clip::audio(cid, name, src, 0, 0, range.len()));
         }

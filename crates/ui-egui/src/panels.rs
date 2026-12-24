@@ -7,15 +7,17 @@ use serde_json::json;
 use soundcraft_model::{ClipId, SourceId};
 
 mod about;
+mod cleanq_editor;
 mod clips;
 mod color_palette;
+pub(crate) mod escape;
 mod history;
 mod memory;
 mod plugin_view;
 mod plugins;
 pub(crate) use plugins::{preset_dir, preset_file, preset_names, recallable, rename_preset, save_preset};
 mod step_grid;
-pub(crate) use step_grid::has_keyboard as step_grid_has_keyboard;
+pub(crate) use step_grid::{VELOCITY_GESTURE, has_keyboard as step_grid_has_keyboard};
 mod tracks;
 mod transport;
 
@@ -73,7 +75,7 @@ fn gutter_scroll<R>(ui: &Ui, gutter: Rect, out: &egui::scroll_area::ScrollAreaOu
     let offset = out.state.clamped_offset().y;
     let thumb = Rect::from_min_size(pos2(bar.min.x + 2.0, bar.min.y + (bar.height() - h) * offset / max), vec2(bar.width() - 4.0, h));
     let resp = ui.interact(bar, out.id.with("gutter"), Sense::click_and_drag());
-    ui.painter().rect_filled(thumb, 3.0, if resp.hovered() || resp.dragged() { t.button_hi.lerp_to_gamma(Color32::WHITE, 0.1) } else { t.button_hi });
+    ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.list_gutter(), resp.hovered() || resp.dragged()));
     let to = if resp.dragged() {
         Some(offset + resp.drag_delta().y * max / (bar.height() - h).max(1.0))
     } else if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
@@ -94,8 +96,9 @@ fn gutter_scroll<R>(ui: &Ui, gutter: Rect, out: &egui::scroll_area::ScrollAreaOu
     }
 }
 
-/// Floating windows.
+/// Floating windows. Escape closes the topmost of them ([`escape`]).
 pub fn floating(app: &mut SoundApp, ctx: &egui::Context) {
+    escape::begin(app, ctx);
     transport_window(app, ctx);
     big_counter(app, ctx);
     plugin_windows(app, ctx);
@@ -103,4 +106,15 @@ pub fn floating(app: &mut SoundApp, ctx: &egui::Context) {
     crate::mix_window::output_window(app, ctx);
     about(app, ctx);
     session_info(app, ctx);
+}
+
+/// End of the pass, after every window that can hold a text field has drawn: records whether a menu or a text
+/// field holds the keyboard, so the next pass leaves its Escape to them.
+pub(crate) fn floating_end(ctx: &egui::Context) {
+    escape::end(ctx);
+}
+
+/// After a floating window's `show` outside this module: closes it on this pass's Escape when it is on top.
+pub(crate) fn escape_window<R>(ctx: &egui::Context, shown: &Option<egui::InnerResponse<R>>, open: &mut bool) {
+    escape::window(ctx, shown, open);
 }

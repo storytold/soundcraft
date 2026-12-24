@@ -136,6 +136,11 @@ impl Plugin for AuPlugin {
         }
     }
 
+    fn set_offline(&mut self, offline: bool) {
+        // Units without the setting render the same way either way.
+        self.inst.set_offline(offline);
+    }
+
     fn reset(&mut self) {
         self.events.clear();
         self.held = [false; 128];

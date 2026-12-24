@@ -3,8 +3,8 @@ use super::tracks::{
     FOLDER_TAB_LIGHTEN, click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu,
 };
 use super::{
-    Align2, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold,
-    groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
+    Align2, Color32, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold, groove, json,
+    level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
 
 /// Draw one track header: resize edge, selection and context menu, options control, automation-lane toggle,
@@ -267,8 +267,8 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
         if ui.button(crate::localization::text("Duplicate...")).clicked() {
             let _ = app.run("track.playlist_duplicate", json!({"track": id.0}));
         }
-        if ui.button(crate::localization::text("Delete Unused...")).clicked() {
-            let _ = app.run("track.playlist_delete_unused", json!({"track": id.0}));
+        if ui.button(crate::localization::text("Delete Unused...")).clicked() && !app.dialogs.open_delete_playlists(&app.engine, &[id]) {
+            crate::dialogs::delete_playlists::say_none(app);
         }
         ui.separator();
         for (i, p) in track.playlists.iter().enumerate() {
@@ -300,6 +300,11 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 continue;
             }
             let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, lit, implied);
+            let resp = if matches!(key, HeaderKey::Rec | HeaderKey::Input) {
+                resp.on_hover_text(crate::solo_mute::record_input_hint(track.kind == TrackKind::Video))
+            } else {
+                resp
+            };
             if key == HeaderKey::Solo && m.solo_safe {
                 crate::solo_mute::mark_solo_safe(ui, &resp, lit);
             }
@@ -308,9 +313,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 match key {
                     HeaderKey::Solo => crate::solo_mute::solo_click(app, id, mods),
                     HeaderKey::Mute => crate::solo_mute::mute_click(app, id, mods),
-                    _ => {
-                        let _ = app.run(cmd, json!({"track": id.0}));
-                    }
+                    HeaderKey::Rec | HeaderKey::Input => crate::solo_mute::record_input_click(app, id, mods, cmd, lit),
                 }
             }
         }
@@ -485,13 +488,13 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
             };
             crate::plugin_browser::drop_target(app, ui, &resp, target);
             if track.kind == TrackKind::Instrument {
-                let name = track
-                    .instrument
-                    .as_ref()
-                    .and_then(|i| crate::mix_window::plugin_info(&i.plugin))
-                    .map_or_else(|| crate::localization::text("no instrument"), |p| p.short_name);
-                ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), t.text);
-                egui::Popup::menu(&resp.on_hover_text(crate::localization::text("Instrument")))
+                let instrument = track.instrument.as_ref();
+                let shown = instrument.map(crate::mix_window::shown_name);
+                let (name, color) = shown.unwrap_or_else(|| (crate::localization::text("no instrument"), t.text));
+                ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), color);
+                let tip = crate::localization::text("Instrument");
+                let tip = instrument.map_or_else(|| tip.into(), |plugin| format!("{tip}: {}", crate::mix_window::full_name(plugin)));
+                egui::Popup::menu(&resp.on_hover_text(tip))
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| crate::mix_window::instrument_menu(app, ui, id));
             } else {
@@ -744,13 +747,13 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
             ui.painter().vline(r.min.x, r.y_range(), Stroke::new(1.0, Tokens::current().border));
             let mut c = track.comments.clone();
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(3.0)));
+            let edit = egui::TextEdit::multiline(&mut c).char_limit(soundcraft_model::MAX_COMMENT_CHARS);
             let field = crate::widgets::named_text_field(
-                child.add(egui::TextEdit::multiline(&mut c).desired_width(r.width() - 6.0).font(regular(10.0))),
+                child.add(edit.desired_width(r.width() - 6.0).font(regular(10.0))),
                 &crate::localized_format!("Comments for {}", track.name),
             );
             if field.changed() {
-                let _ =
-                    app.engine.execute_merged("track.comments", &json!({"track": track.id.0, "comments": c}), &format!("comments:{}", track.id.0));
+                app.store_track_comments(track.id, &c);
             }
         }
         _ => plugin_column(app, ui, track, col, r),
@@ -838,16 +841,18 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
         ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
         let m = &track.mixer;
-        let pan = m.pan.first().map_or("-".into(), |p| crate::widgets::pan_text(*p));
+        let has_pan = !m.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind);
+        let pan = m.pan.first().filter(|_| has_pan).map_or("-".into(), |p| crate::widgets::pan_text(*p));
         // The readout is black in both themes, so it takes the dark palette's green.
         let ink = Tokens::DARK.counter_text;
         // The two rows are buttons: a click opens a fader or pan sliders, an Alt-click resets.
-        // The Mix window's strip has no stereo pan for a VCA or for a track on a multichannel output (it shows a surround panner), so the pan stays text.
+        // The Mix window's strip has no stereo pan for a master, a VCA or a track on a multichannel output (it shows a surround panner), so the pan stays text.
         // ponytail: surround-panned tracks are placed in the Mix window. Upgrade: `widgets::surround_panner` in the pan popup.
-        let pannable = !m.pan.is_empty() && track.kind != TrackKind::Vca && !crate::mix_window::surround_panned(app, track);
+        let pannable = has_pan && !crate::mix_window::surround_panned(app, track);
         let vol_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 1.5..=vr.min.y + 14.0).shrink2(vec2(1.5, 0.0));
         let pan_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 15.0..=vr.max.y - 1.5).shrink2(vec2(1.5, 0.0));
-        let vol_text = crate::widgets::db_text(m.volume_db);
+        let display_db = crate::mix_window::mixer_display_volume_db(app, track, id);
+        let vol_text = crate::widgets::db_text(display_db);
         let vol = readout_button(
             &ui,
             vol_row,
@@ -867,9 +872,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             )
         });
         let alt = ui.input(|i| i.modifiers.alt);
-        if vol.clicked() && alt && m.volume_db.abs() > f32::EPSILON {
-            // Merged, so a reset during an automation pass joins the pass's undo step; the merge ends by itself on the next frame.
-            let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": 0.0}), &format!("fader:{}", id.0));
+        if vol.clicked() && alt && (display_db.abs() > f32::EPSILON || m.volume_db.abs() > f32::EPSILON) {
+            crate::mix_window::commit_volume(app, id, 0.0);
         }
         if let Some(resp) = &pan_resp
             && resp.clicked()
@@ -950,12 +954,11 @@ fn reset_pan(app: &mut SoundApp, track: &Track) {
 }
 
 /// The volume popup: a fader like the Mix window's, over a readout that takes a typed value.
-/// A drag is one undo step and goes through [`Gesture::Fader`], so Touch and Latch automation write it.
+/// A drag is one undo step and goes through [`crate::Gesture::Fader`], so Touch and Latch automation write it.
 fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     let t = Tokens::current();
     let id = track.id;
-    let db = track.mixer.volume_db;
-    let key = format!("fader:{}", id.0);
+    let db = crate::mix_window::mixer_display_volume_db(app, track, id);
     let (well, _) = ui.allocate_exact_size(vec2(56.0, 16.0), Sense::hover());
     crate::widgets::inset(ui.painter(), well, t.counter_bg);
     let readout_id = ui.scope_id().with(("io-vol", id.0));
@@ -972,14 +975,13 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
         },
     );
     if let Some(db) = typed {
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &key);
+        crate::mix_window::commit_volume(app, id, db);
     }
     ui.add_space(4.0);
     // ponytail: the fader is drawn, not focusable, so the keyboard sets the volume in the readout above it. Upgrade: arrow keys in `widgets::fader`.
     let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
     if let Some(moved) = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name)) {
-        app.gesture = Some(Gesture::Fader { track: id, start_db: db });
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": moved}), &key);
+        crate::mix_window::move_track_fader(app, id, db, moved);
     }
 }
 
@@ -1013,9 +1015,20 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     let square = |i: usize, row: usize| Rect::from_min_size(cell(row).min + vec2(i as f32 * 14.0, 0.0), vec2(10.0, 15.0));
     let mut ui = column_ui(ui, col, r);
     if col == "instruments" {
-        if rows > 0 && track.kind == TrackKind::Instrument {
-            crate::mix_window::instrument_slot(app, &mut ui, track, cell(0));
+        if rows > 0 {
+            crate::mix_window::instrument_row(app, &mut ui, track, cell(0));
         }
+        // Under it, the MIDI device and channel the track plays and records: the I/O column's Input selector, narrower.
+        if rows > 1 && track.kind.is_midi() {
+            let (r, input) = (cell(1), crate::mix_window::input_name(app, track));
+            let name = crate::localized_format!("MIDI input for {}", track.name);
+            let resp = header_selector_frame(&ui, r, ui.scope_id().with(("instrument_midi_in", track.id.0)), &input, true, &name);
+            compact_route_label(ui.painter(), r.with_max_x(r.max.x - 7.0), &input, t.text);
+            crate::mix_window::route_popup(app, &resp.on_hover_text(input), track.id, true);
+        }
+        return;
+    }
+    if col.starts_with("sends") && !soundcraft_mix::has_pan_and_sends(track.kind) {
         return;
     }
     let off = if col.ends_with("ae") { 0 } else { 5 };
