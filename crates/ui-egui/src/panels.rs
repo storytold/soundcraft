@@ -7,6 +7,7 @@ use serde_json::json;
 use soundcraft_model::{ClipId, SourceId};
 
 mod about;
+mod cleanq_editor;
 mod clips;
 mod color_palette;
 pub(crate) mod escape;
