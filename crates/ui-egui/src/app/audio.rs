@@ -13,9 +13,8 @@ impl SoundApp {
     /// tracks, and armed ones with Options > Monitor Input on Record-Enabled Tracks).
     pub(crate) fn meters_live(&self) -> bool {
         let s = self.engine.session();
-        let armed_heard = soundcraft_mix::monitors_armed_input(s);
         self.engine.transport.playing
-            || (self.recorder.is_some() && s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard)))
+            || soundcraft_mix::monitors_audio_input(s, self.recorder.is_some())
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
 

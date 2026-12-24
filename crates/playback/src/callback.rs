@@ -524,6 +524,7 @@ impl AudioState {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
                     self.playing = false;
+                    self.pos = self.shown();
                     self.end = None;
                     self.looped = None;
                     self.drop_waiting();
@@ -1007,7 +1008,13 @@ impl AudioState {
                 }
             }
         }
-        self.shared.position.store(self.pos, Ordering::Relaxed);
+        self.shared.position.store(self.shown(), Ordering::Relaxed);
+    }
+
+    /// The playhead for the app. What a pass plays past its end for a late bus ([`Self::render_end`]) doesn't move it on:
+    /// a MIDI take of the pass ends where it stands.
+    fn shown(&self) -> Samples {
+        self.end.filter(|_| self.looped.is_none()).map_or(self.pos, |end| self.pos.min(end.max(self.heard_from)))
     }
 
     /// Render the next block at the session rate, of `quantum` frames at most, for `line`.
@@ -1032,6 +1039,7 @@ impl AudioState {
                 }
                 self.move_playhead();
                 self.playing = false;
+                self.pos = self.shown();
                 self.end = None;
                 self.shared.playing.store(false, Ordering::Relaxed);
                 n = 0;
@@ -1193,11 +1201,7 @@ impl AudioState {
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
         // A note the editor auditions plays while stopped too, until its tail has rung out.
         let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();
-        // Record-enable alone does not make the input heard (#42): only the input-monitor switch,
-        // or Options > Monitor Input on Record-Enabled Tracks.
-        let armed_heard = soundcraft_mix::monitors_armed_input(&self.session);
-        let audio_monitoring =
-            self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard));
+        let audio_monitoring = soundcraft_mix::monitors_audio_input(&self.session, self.input.is_some());
         if !self.playing && !audio_monitoring {
             // Nothing reads the monitor input now; keep it from piling up into latency.
             if let Some(ring) = &self.input {

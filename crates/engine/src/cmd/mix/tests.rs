@@ -2694,14 +2694,23 @@ fn a_send_that_would_feed_its_track_back_into_itself_is_refused() {
     assert!(e.session().track(delay).unwrap().mixer.sends[2].is_some());
 }
 
-/// Only aux and folder tracks read a bus: an audio track given a bus as its input doesn't, so a
-/// send to that bus on it is no loop.
+/// The audio track doesn't hear its input now, but it can at any time.
+#[test]
+fn a_send_copy_and_a_route_that_would_feed_an_audio_track_its_own_input_are_refused() {
+    let (mut e, vox, gtr, verb) = send_session();
+    e.execute("track.input", &json!({"tracks": [gtr.0], "input": "Verb"})).unwrap();
+    let copy = json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "b", "copy": true});
+    let err = e.execute("mix.send_transfer", &copy).unwrap_err();
+    assert!(err.to_string().contains("back into itself"), "{err}");
+    let err = e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": verb.0})).unwrap_err();
+    assert!(err.to_string().contains("loop"), "{err}");
+}
+
+/// A hardware input can have the same name as the send's bus.
 #[test]
 fn a_track_that_reads_no_bus_does_not_loop() {
-    use soundcraft_model::Route;
     let (mut e, vox, gtr, _) = send_session();
-    let bus = e.session().bus_by_name("Verb").unwrap().id;
-    e.session_mut().track_mut(gtr).unwrap().mixer.input = Route::Bus(bus);
+    e.execute("track.input", &json!({"tracks": [gtr.0], "input": "Verb", "hardware": true})).unwrap();
     e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "b", "copy": true})).unwrap();
     assert!(e.session().track(gtr).unwrap().mixer.sends[1].is_some());
 }

@@ -106,7 +106,7 @@ pub(super) fn busses_feeding(s: &Session, track: TrackId) -> HashSet<BusId> {
     let mut readers_into: HashMap<BusId, Vec<BusId>> = HashMap::new();
     let mut found = HashSet::new();
     let mut todo = Vec::new();
-    for tr in s.tracks.iter().filter(|tr| soundcraft_mix::reads_bus(tr)) {
+    for tr in s.tracks.iter().filter(|tr| soundcraft_mix::can_play_bus(tr)) {
         let Route::Bus(input) = tr.mixer.input else { continue };
         if tr.id == track && found.insert(input) {
             todo.push(input);
@@ -127,10 +127,9 @@ pub(super) fn busses_feeding(s: &Session, track: TrackId) -> HashSet<BusId> {
     found
 }
 
-/// Whether audio sent to `bus` reaches `track`: through an aux or folder track that reads the bus
-/// as its input (no other kind reads one) and
-/// whose output or sends write another bus, and so on. `leaving` is a send not counted (one being
-/// moved off its slot).
+/// Whether audio sent to `bus` can reach `track`: through a track that can play the bus that is its
+/// input (an audio track may hear its input at any time) and whose output or sends write another
+/// bus, and so on. `leaving` is a send not counted (one being moved off its slot).
 pub(super) fn feeds(s: &Session, bus: BusId, track: TrackId, leaving: Option<(TrackId, usize)>) -> bool {
     let mut seen = HashSet::new();
     let mut todo = vec![bus];
@@ -138,7 +137,7 @@ pub(super) fn feeds(s: &Session, bus: BusId, track: TrackId, leaving: Option<(Tr
         if !seen.insert(b) {
             continue;
         }
-        for tr in s.tracks.iter().filter(|tr| tr.mixer.input == Route::Bus(b) && soundcraft_mix::reads_bus(tr)) {
+        for tr in s.tracks.iter().filter(|tr| tr.mixer.input == Route::Bus(b) && soundcraft_mix::can_play_bus(tr)) {
             if tr.id == track {
                 return true;
             }

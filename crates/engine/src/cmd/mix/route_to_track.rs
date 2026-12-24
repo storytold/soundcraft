@@ -9,7 +9,7 @@ use soundcraft_model::{BusId, Route, SEND_SLOTS, Session, TrackId, TrackKind};
 use std::collections::HashSet;
 
 /// Why `destination` cannot take `source`'s output or send through a bus, or `None` when it can.
-/// A destination is an active track whose strip plays the bus on its input (an Aux Input or a
+/// A destination is an active track whose strip always plays the bus on its input (an Aux Input or a
 /// Routing Folder), whose input is a bus or no input, and which is not the source itself and
 /// does not already feed it (no loop).
 pub fn route_to_track_refusal(s: &Session, source: TrackId, destination: TrackId) -> Option<&'static str> {
@@ -24,7 +24,7 @@ fn refusal(s: &Session, source: TrackId, destination: TrackId, feeding: &HashSet
         return Some("a track cannot feed its own input");
     }
     if !matches!(d.kind, TrackKind::Aux | TrackKind::Folder) {
-        return Some("only Aux Input and Routing Folder tracks play a bus on their input");
+        return Some("the destination must be an Aux Input or Routing Folder track");
     }
     if d.inactive {
         return Some("the track is inactive");

@@ -10,7 +10,7 @@ pub fn reads_bus(t: &Track) -> bool {
 }
 
 /// Whether a track plays the bus that is its input, always or while it hears its input.
-fn can_play_bus(t: &Track) -> bool {
+pub fn can_play_bus(t: &Track) -> bool {
     reads_bus(t) || (t.kind == TrackKind::Audio && matches!(t.mixer.input, Route::Bus(_)))
 }
 

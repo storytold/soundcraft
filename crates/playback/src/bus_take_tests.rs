@@ -102,6 +102,10 @@ impl Pass {
         self.shared.position.load(Ordering::Relaxed)
     }
 
+    fn playing(&self) -> bool {
+        self.shared.playing.load(Ordering::Relaxed)
+    }
+
     /// The channels of the take.
     fn take(mut self) -> Vec<Vec<f32>> {
         let (takes, problem) = self.recorder.finish();
@@ -122,6 +126,26 @@ fn assert_bus(s: &Session, bus: BusId, take: &[Vec<f32>], from: Samples, what: &
         assert!(want.iter().skip(LATE).all(|x| x.abs() > 0.1), "{what}: the bus is heard all the time");
         let off = got.iter().zip(want).position(|(a, b)| (a - b).abs() > 1e-5);
         assert_eq!(off, None, "{what}: channel {c} of {len} frames differs from there on");
+    }
+}
+
+#[test]
+fn a_stopped_track_hears_and_meters_its_bus_without_an_input_device() {
+    let (mut s, bus) = session_of(ChannelFormat::Stereo);
+    s.tracks[0].mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    let source = s.tracks[0].id;
+    let rec = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    for input in [Route::Hardware("In 1".into()), Route::Bus(bus)] {
+        let mixer = &mut s.track_mut(rec).unwrap().mixer;
+        (mixer.input, mixer.input_monitor) = (input.clone(), true);
+        let mut st = AudioState::new(channel().1, tests::test_shared(), Arc::new(s.clone()), 48_000.0, channel().0);
+        let mut out = [0.0; 2 * CALLBACK];
+        st.fill(&mut out, 2);
+        let heard = input == Route::Bus(bus);
+        assert_eq!(out.iter().any(|x| x.abs() > 0.0), heard, "{input:?}");
+        let meters = st.shared.meters.lock().unwrap();
+        assert_eq!(meters.tracks.get(&source).is_some_and(|m| m.peak[0] > 0.0), heard, "{input:?}");
+        assert_eq!(meters.main.peak[0] > 0.0, heard, "{input:?}");
     }
 }
 
@@ -180,10 +204,40 @@ fn a_pass_that_ends_by_itself_holds_the_bus_up_to_the_end() {
     pass.record(None);
     pass.play(1_000, Some(5_000), None);
     pass.callbacks(10);
-    assert!(!pass.shared.playing.load(Ordering::Relaxed));
+    assert!(!pass.playing());
     let take = pass.take();
     assert_eq!(take[0].len(), 4_000);
     assert_bus(&s, bus, &take, 1_000, "up to the end");
+}
+
+/// For MIDI the pass is over at its end: the playhead a take goes up to stays there, also when Stop comes first, and a
+/// note played while the pass waits for the bus isn't put before the end.
+#[test]
+fn a_midi_take_ends_with_the_pass_while_the_bus_catches_up() {
+    for stop in [false, true] {
+        let (s, bus) = session();
+        let mut pass = Pass::new("midi", &s, bus, ChannelFormat::Stereo);
+        let feed = Arc::new(midi::MidiFeed::default());
+        feed.set_connected(1);
+        feed.set_clock(1);
+        pass.tx.send(Cmd::Midi(Arc::clone(&feed))).unwrap();
+        let end = (4 * CALLBACK - LATE / 2) as i64;
+        pass.play(0, Some(end), None);
+        pass.callbacks(1);
+        pass.record(Some(pass.position()));
+        pass.callbacks(3);
+        assert_eq!((pass.position(), pass.playing()), (end, true), "the bus isn't there yet");
+        feed.receive(0, &[0x90, 60, 100]);
+        if stop {
+            pass.tx.send(Cmd::Stop).unwrap();
+        }
+        pass.callbacks(1);
+        assert_eq!((pass.position(), pass.playing()), (end, false), "stop: {stop}");
+        let mut notes = Vec::new();
+        feed.take_recorded(&mut notes);
+        assert!(notes.len() == 1 && notes[0].at >= end, "stop: {stop}, {notes:?}");
+        pass.take();
+    }
 }
 
 /// The pass plays on for the bus that a return with a delay plays into. The other bus isn't late.

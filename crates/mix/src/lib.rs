@@ -104,7 +104,7 @@ pub use offline::{
 };
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
-pub use routing::{feeds_itself, reads_bus, solo_mutes};
+pub use routing::{can_play_bus, feeds_itself, reads_bus, solo_mutes};
 use routing::{processing_order, solo_muted_tracks, structure_fingerprint};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
@@ -859,7 +859,7 @@ impl MixEngine {
             }
         }
         let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
-        let returns = self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(|t| self.plays_bus(s, t)));
+        let returns = self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(|t| is_live(t) && self.plays_bus(s, t)));
         let lmax_a = if pdc { returns.map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
         // The master faders' inserts delay the whole main mix, so their latency is part of the
         // mix's too (the faders run one after the other: it adds up).
@@ -1242,6 +1242,11 @@ pub fn has_pan_and_sends(kind: TrackKind) -> bool {
 
 fn is_live(t: &Track) -> bool {
     !t.inactive && has_pan_and_sends(t.kind)
+}
+
+/// Whether a track hears its audio input while the transport is stopped: a bus, or a device's when that is open.
+pub fn monitors_audio_input(s: &Session, device_open: bool) -> bool {
+    s.tracks.iter().any(|t| is_live(t) && (device_open || matches!(t.mixer.input, Route::Bus(_))) && strip::listens(s, t, true))
 }
 
 fn is_aux(t: &Track) -> bool {

@@ -746,17 +746,16 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, frames: usize) {
     }
 }
 
-/// Whether this block may feed `t` its live input: an audio track with its input-monitor switch
-/// on, or record-enabled with Options > Monitor Input on Record-Enabled Tracks on while stopped or
+/// Whether `t` may be fed its live input: an audio track with its input-monitor switch on, or
+/// record-enabled with Options > Monitor Input on Record-Enabled Tracks on when `armed`, while stopped or
 /// recording. A punch-out does not change it, so the input heard up to there plays out.
-pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
-    t.kind == TrackKind::Audio
-        && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
+pub(crate) fn listens(s: &Session, t: &Track, armed: bool) -> bool {
+    t.kind == TrackKind::Audio && (t.mixer.input_monitor || (t.mixer.record_arm && armed && crate::monitors_armed_input(s)))
 }
 
 /// Whether an audio track plays a bus in this block: its input is one, and it hears its input ([`listens`]).
 pub(crate) fn hears_bus(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
-    matches!(t.mixer.input, Route::Bus(_)) && listens(s, t, live)
+    matches!(t.mixer.input, Route::Bus(_)) && listens(s, t, live.monitor_only || live.recording)
 }
 
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
@@ -766,7 +765,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     // recording pass over) drops the input its delay compensation still holds, instead of playing
     // it out after the switch. Only when the last block ended on that input: after a pre-roll,
     // post-roll or punch-out the lines hold clip audio, which plays out.
-    if strip.listening && !listens(s, t, live) {
+    if strip.listening && !listens(s, t, live.monitor_only || live.recording) {
         strip.forget_delay();
     }
     // Whether this block ends on live input, set by the arm that feeds it.

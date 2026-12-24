@@ -71,6 +71,20 @@ fn an_audio_track_plays_the_bus_it_has_as_its_input() {
     }
 }
 
+#[test]
+fn an_inactive_track_with_a_bus_as_its_input_delays_nothing() {
+    let Setup { mut s, rec, source, .. } = setup();
+    s.track_mut(source).unwrap().mixer.output = Route::Main;
+    s.track_mut(rec).unwrap().mixer.inserts[0] = delay();
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    let active = eng.latency;
+    s.track_mut(rec).unwrap().inactive = true;
+    eng.render(&s, 512, 512, &mut out);
+    assert!(eng.latency < active, "{} is still {active}", eng.latency);
+}
+
 /// `Source` plays into `Mix` by way of two returns, the second of which comes first in the session.
 fn setup_with_returns() -> Setup {
     let mut setup = setup();
