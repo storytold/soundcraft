@@ -305,6 +305,7 @@ fn insert_time(e: &mut Engine, p: &Value) -> Result<Value> {
             *at = at.saturating_add(r.len());
         }
     }
+    move_song_start_with(s, r.start, r.start, r.len());
     move_tempo_and_meter(s, r.start, r.start, r.end).map_err(|err| bad("event.insert_time", err.to_string()))?;
     Ok(json!({"inserted": r.len()}))
 }
@@ -379,6 +380,17 @@ fn set_meter_near(map: &mut TempoMap, tick: i64, earliest: i64, meter: MeterEven
     map.set_meter(target.saturating_add(half_a_bar), meter.numerator, meter.denominator)
 }
 
+/// Song Start marks where the song begins, so it goes along when time is put in or cut out before it: at `from` or
+/// later it moves by `by`, and one inside the time that was cut out, `start` to `from`, goes to the cut. Otherwise the
+/// next Move Song Start would count from a place the song isn't at.
+fn move_song_start_with(s: &mut Session, start: Samples, from: Samples, by: Samples) {
+    let at = s.edit.value("song.start", 0.0).max(0.0) as Samples;
+    let to = if at >= from { at.saturating_add(by) } else { at.min(start) }.max(0);
+    if to != at {
+        s.edit.values.insert("song.start".into(), to as f64);
+    }
+}
+
 fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
     let r = range_param(e, "event.cut_time", p)?;
     if r.is_empty() {
@@ -396,6 +408,7 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
+    move_song_start_with(s, r.start, r.end, -r.len());
     s.markers.retain(|m| !r.contains(m.start));
     for m in &mut s.markers {
         if m.start >= r.end {
@@ -407,11 +420,22 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
             m.end = r.start;
         }
     }
+    // The music after the cut keeps its key: the last change taken out goes to the cut, unless the music before it is
+    // in that key already or another change lands there.
+    let key_at = |s: &Session, at: i64| s.key_signatures.iter().filter(|(from, _)| *from < at).max_by_key(|(from, _)| *from).cloned();
+    let (before, last) = (key_at(s, r.start), key_at(s, r.end));
     s.key_signatures.retain(|(at, _)| !r.contains(*at));
     for (at, _) in &mut s.key_signatures {
         if *at >= r.end {
             *at -= r.len();
         }
+    }
+    if let Some((_, key)) = last
+        && before.is_none_or(|(_, was)| was != key)
+        && !s.key_signatures.iter().any(|(at, _)| *at == r.start)
+    {
+        s.key_signatures.push((r.start, key));
+        s.key_signatures.sort_by_key(|(at, _)| *at);
     }
     move_tempo_and_meter(s, r.start, r.end, r.start).map_err(|err| bad("event.cut_time", err.to_string()))?;
     Ok(json!({"removed": r.len()}))
@@ -886,6 +910,42 @@ mod tests {
                 assert!(meters[2].tick - meters[1].tick >= meters[1].ticks_per_bar(), "{what}");
             }
         }
+    }
+
+    /// Move Song Start counts from where the song starts, which time put in or cut out before it moves.
+    #[test]
+    fn song_start_goes_along_with_time_before_it() {
+        let mut e = crate::Engine::default();
+        let track = e.session_mut().add_track(soundcraft_model::TrackKind::Midi, soundcraft_model::ChannelFormat::Mono, None);
+        e.session_mut().track_mut(track).unwrap().ticks_timebase = true;
+        e.execute("midi.new_clip", &json!({"track": track.0, "start": 0, "length": 48_000})).unwrap();
+        // The song starts with the clip.
+        let starts = |e: &crate::Engine| {
+            let s = e.session();
+            (s.track(track).unwrap().clips()[0].start, s.edit.value("song.start", 0.0) as i64)
+        };
+        let run = |e: &mut crate::Engine, command: &str, params: serde_json::Value| {
+            let before = starts(e);
+            e.execute(command, &params).unwrap();
+            let after = starts(e);
+            assert!(e.undo());
+            assert_eq!(starts(e), before, "undo of {command}");
+            assert!(e.redo());
+            assert_eq!(starts(e), after, "redo of {command}");
+            after
+        };
+        assert_eq!(run(&mut e, "event.insert_time", json!({"start": 0, "length": 96_000})), (96_000, 96_000));
+        assert_eq!(run(&mut e, "event.move_song_start", json!({"to": 192_000})), (192_000, 192_000));
+        assert_eq!(run(&mut e, "event.insert_time", json!({"start": 48_000, "length": 1_000})), (193_000, 193_000));
+        assert_eq!(run(&mut e, "event.insert_time", json!({"start": 200_000, "length": 1_000})), (193_000, 193_000));
+        assert_eq!(run(&mut e, "event.cut_time", json!({"start": 1_000, "end": 94_000})), (100_000, 100_000));
+        assert_eq!(run(&mut e, "event.move_song_start", json!({"to": 0})), (0, 0));
+        // Time before the timeline has no song in it.
+        run(&mut e, "event.cut_time", json!({"start": -1_000, "end": -500}));
+        assert_eq!(starts(&e).1, 0);
+        // A cut over the start: the song starts at the cut.
+        run(&mut e, "event.move_song_start", json!({"to": 96_000}));
+        assert_eq!(run(&mut e, "event.cut_time", json!({"start": 90_000, "end": 100_000})), (90_000, 90_000));
     }
 
     /// A cut that starts inside a bar and ends in another meter puts that meter back at the next bar line after the
