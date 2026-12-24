@@ -142,3 +142,101 @@ fn merge_midi_maps_tracks_like_paste_and_refuses_the_wrong_kind() {
     assert_eq!(names_at(&r.e, r.keys, 96_000), ["m"]);
     assert!(starts(&r.e, more).is_empty(), "one copied track goes only to the first selected track");
 }
+
+/// The start and pitch of every note a track plays, with starts in ticks from the session's start.
+fn played(e: &Engine, t: TrackId) -> Vec<(i64, u8)> {
+    let smf = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(e, Some(&[t])).unwrap()).unwrap();
+    let mut notes: Vec<_> = smf.tracks.iter().flat_map(|t| t.sequence.notes.iter().map(|n| (n.start, n.pitch))).collect();
+    notes.sort_unstable();
+    notes
+}
+
+/// Merge MIDI keeps the notes that were there and adds every copied one, also when the clips on the
+/// track begin after the paste point, and when there is more than one of them.
+#[test]
+fn merge_midi_keeps_every_note_when_clips_begin_after_the_paste_point() {
+    let phrase = |pitch: u8, notes: i64| {
+        let mut sequence = soundcraft_midi::Sequence::default();
+        for i in 0..notes {
+            sequence.notes.push(soundcraft_midi::Note { start: i * 480, length: 240, pitch, velocity: 100, release_velocity: 64, channel: 0 });
+        }
+        sequence
+    };
+    // One copied note every 24,000 samples, from 0 to 192,000.
+    for there in [vec![(48_000, 48_000)], vec![(48_000, 48_000), (144_000, 24_000)], vec![(0, 48_000), (96_000, 24_000)], vec![(144_000, 96_000)]] {
+        for locked in [false, true] {
+            let mut s = Session::default();
+            let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+            let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+            let id = s.new_clip_id();
+            ops::place_clip(&mut s, from, Clip::midi(id, "copied", 0, 192_000, phrase(60, 8)));
+            for (start, length) in &there {
+                let id = s.new_clip_id();
+                let mut clip = Clip::midi(id, "there", *start, *length, phrase(72, length / 24_000));
+                clip.time_locked = locked;
+                ops::place_clip(&mut s, onto, clip);
+            }
+            let mut e = Engine::new(s);
+            let mut want = played(&e, from);
+            want.extend(played(&e, onto));
+            want.sort_unstable();
+            e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 192_000})).unwrap();
+            e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+            assert_eq!(played(&e, onto), want, "{there:?}, locked: {locked}");
+        }
+    }
+}
+
+/// A clip that Merge MIDI makes longer at the front still gets its performance back in its place.
+#[test]
+fn restore_performance_is_in_place_after_merge_midi_moved_the_clips_start() {
+    let one = |start: i64, pitch: u8| {
+        let note = soundcraft_midi::Note { start, length: 240, pitch, velocity: 100, release_velocity: 64, channel: 0 };
+        soundcraft_midi::Sequence { notes: vec![note], ..Default::default() }
+    };
+    let mut s = Session::default();
+    let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let (copied, there) = (s.new_clip_id(), s.new_clip_id());
+    ops::place_clip(&mut s, from, Clip::midi(copied, "copied", 0, 96_000, one(0, 60)));
+    ops::place_clip(&mut s, onto, Clip::midi(there, "there", 48_000, 48_000, one(40, 72)));
+    let mut e = Engine::new(s);
+    let performance = played(&e, onto);
+    e.execute("event.flatten_performance", &json!({"clips": [there.0]})).unwrap();
+    e.execute("event.quantize", &json!({"clips": [there.0], "grid": "1/4"})).unwrap();
+    assert_ne!(played(&e, onto), performance, "the quantize must move the note for this test to say anything");
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 96_000})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+    e.execute("event.restore_performance", &json!({"clips": [there.0]})).unwrap();
+    let restored: Vec<_> = played(&e, onto).into_iter().filter(|(_, pitch)| *pitch == 72).collect();
+    assert_eq!(restored, performance);
+}
+
+/// Notes that an earlier trim hid past a clip's end stay silent when Merge MIDI makes that clip longer, and a
+/// note the trim cut keeps the length it was heard with.
+#[test]
+fn merge_midi_leaves_notes_hidden_past_a_clips_end_silent() {
+    let phrase = |pitch: u8, length: i64| {
+        let note = |start| soundcraft_midi::Note { start, length, pitch, velocity: 100, release_velocity: 64, channel: 0 };
+        soundcraft_midi::Sequence { notes: vec![note(0), note(960)], ..Default::default() }
+    };
+    let mut s = Session::default();
+    let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let (copied, there) = (s.new_clip_id(), s.new_clip_id());
+    ops::place_clip(&mut s, from, Clip::midi(copied, "copied", 0, 96_000, phrase(60, 240)));
+    // The clip ends at tick 480: its first note is cut there, and its second one is hidden.
+    ops::place_clip(&mut s, onto, Clip::midi(there, "there", 0, 24_000, phrase(72, 720)));
+    let mut e = Engine::new(s);
+    let heard = |e: &Engine| {
+        let smf = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(e, Some(&[onto])).unwrap()).unwrap();
+        let notes = smf.tracks.iter().flat_map(|t| &t.sequence.notes);
+        notes.filter(|n| n.pitch == 72).map(|n| (n.start, n.length)).collect::<Vec<_>>()
+    };
+    let before = heard(&e);
+    assert_eq!(before.len(), 1, "the trim hides the second note");
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 96_000})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+    assert_eq!(played(&e, onto).iter().filter(|(_, pitch)| *pitch == 60).count(), 2, "both copied notes are there");
+    assert_eq!(heard(&e), before);
+}
