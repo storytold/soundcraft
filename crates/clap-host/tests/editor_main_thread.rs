@@ -94,6 +94,8 @@ fn main() {
     assert!(ed.open().is_err());
     assert!(ed.idle().is_empty());
     ed.close();
+    #[cfg(windows)]
+    a_dropped_plugin_leaves_no_message_behind();
     // #901: a plugin dropped on another thread with its editor open (an audio callback dropped
     // by the device's thread) does not destroy the editor there, clap.gui being main-thread only:
     // it warns and leaves it.
@@ -126,4 +128,24 @@ fn editor_text_before_any_edit(ed: &mut dyn soundcraft_dsp::PluginEditor) {
     assert_eq!(ed.value_from_text("3", "b"), Some(1.0));
     assert_eq!(ed.value_from_text("3", "nope"), None);
     assert!((ed.param("7").unwrap_or(-1.0) - 1.0).abs() < 1e-6);
+}
+
+/// The fixture posts to a window its instances share, when it starts and when it stops, and ends the
+/// process if a message arrives for an instance that is gone. A bounce makes, runs and drops one
+/// before anyone hands out messages.
+#[cfg(windows)]
+#[allow(unsafe_code)] // this thread's own message queue
+fn a_dropped_plugin_leaves_no_message_behind() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+    let _first = soundcraft_clap_host::create(GAIN).expect("fixture");
+    let mut copy = soundcraft_clap_host::create(GAIN).expect("fixture");
+    copy.prepare(48_000.0, 64, 2);
+    drop(copy);
+    // SAFETY: `PeekMessageW`/`DispatchMessageW` on this thread's own queue; `msg` outlives both.
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            DispatchMessageW(&msg);
+        }
+    }
 }

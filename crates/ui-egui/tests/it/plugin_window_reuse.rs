@@ -326,7 +326,9 @@ fn showing_a_plugin_that_refused_its_settings_keeps_them_in_the_next_save() {
     player.set_editor(vox, 0, Box::new(Editor(opened.clone())));
     h.state_mut().set_player(Some(player));
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
-    assert!(opened.load(std::sync::atomic::Ordering::Relaxed), "its editor opened with the window");
+    assert!(!opened.load(std::sync::atomic::Ordering::Relaxed), "its editor waits for the user");
+    click(&mut h, "Open Plugin Editor", Modifiers::NONE);
+    assert!(opened.load(std::sync::atomic::Ordering::Relaxed));
     let dir = std::env::temp_dir().join(format!("soundcraft-refused-settings-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
