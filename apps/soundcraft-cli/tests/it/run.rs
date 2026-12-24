@@ -151,6 +151,7 @@ fn every_subcommand_has_help_listing_its_arguments() {
         "--demo",
         "--sample",
         "--bounce <OUT>",
+        "--replace",
         "--start <T>",
         "--end <T>",
         "--save <S.scraft>",
@@ -177,7 +178,15 @@ fn every_subcommand_has_help_listing_its_arguments() {
         (
             "mcp",
             "mcp [OPTIONS]",
-            &["--connect <PORT>", "--demo", "--automation-read-root <DIR>", "--automation-write-root <DIR>", "conflict with --connect"],
+            &[
+                "--connect <PORT>",
+                "--demo",
+                "--headless",
+                "--when-closed <WHAT>",
+                "--automation-read-root <DIR>",
+                "--automation-write-root <DIR>",
+                "conflict with --connect",
+            ],
         ),
         ("parity", "parity [OPTIONS]", &["--write <PATH>"]),
         ("plugins", "plugins", &[]),
@@ -335,6 +344,11 @@ fn compact_without_inspect_is_a_usage_error() {
 #[test]
 fn run_command_failures() {
     assert_fails(&invoke(&["run", "--cmd", "nosuch.cmd"]), "nosuch.cmd: unknown command `nosuch.cmd`");
+    // A window command (#2242) says it needs the window rather than that it is unknown.
+    assert_fails(
+        &invoke(&["run", "--cmd", "window.plugin"]),
+        "window.plugin: `window.plugin` is not available: it needs the open SoundCraft window: run it through `soundcraft-cli mcp` while SoundCraft is open",
+    );
     assert_fails(&invoke(&["run", "--in", "nope.scraft"]), &format!("nope.scraft: {}", not_found()));
     assert_fails(&invoke(&["run", "--in=nope.scraft"]), &format!("nope.scraft: {}", not_found()));
 }
