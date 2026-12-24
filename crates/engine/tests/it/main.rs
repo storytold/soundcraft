@@ -49,3 +49,4 @@ mod time_key_signatures;
 mod track_name_collisions;
 mod track_palette_color;
 mod trim_to_selection;
+mod undo_midi_settings;

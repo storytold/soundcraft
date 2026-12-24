@@ -1,8 +1,10 @@
-//! The Options settings an undo step keeps from each of its ends, so Undo and Redo move only the
-//! settings the step itself changed.
+//! The Options settings, the settings of the Setup menu, and the tracks' MIDI settings
+//! an undo step keeps from each of its ends, so Undo and Redo move only the settings the step itself
+//! changed.
 
-use soundcraft_model::EditState;
+use soundcraft_model::{EditState, Session, TrackId};
 use soundcraft_time::Samples;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The flags of the `options.*` toggles in `cmd/setup_more.rs`, and which groups the Groups list shows.
 const FLAGS: [&str; 12] = [
@@ -37,18 +39,169 @@ fn fold_change<T: Clone + PartialEq>(start: &mut T, end: &mut T, before: &T, aft
     }
 }
 
+/// Names of tracks' MIDI settings, as in the edit values.
+pub(crate) type MidiNames = BTreeSet<String>;
+
+/// The MIDI Track Offset (`midi.offset.<track>`) and MIDI Real-Time Properties (`rtp.<track>.<name>`)
+/// of every track, by their names in the edit values.
+#[derive(Debug, Clone, PartialEq)]
+struct TrackMidi(BTreeMap<String, f64>);
+
+impl TrackMidi {
+    const PREFIXES: [&str; 2] = ["midi.offset.", "rtp."];
+
+    fn of(ed: &EditState) -> Self {
+        let named = |prefix: &'static str| ed.values.range(prefix.to_string()..).take_while(move |(name, _)| name.starts_with(prefix));
+        TrackMidi(Self::PREFIXES.into_iter().flat_map(named).map(|(name, v)| (name.clone(), *v)).collect())
+    }
+
+    fn apply(&self, ed: &mut EditState) {
+        ed.values.retain(|name, _| !Self::PREFIXES.iter().any(|prefix| name.starts_with(prefix)));
+        ed.values.extend(self.0.iter().map(|(name, v)| (name.clone(), *v)));
+    }
+
+    fn track(name: &str) -> Option<TrackId> {
+        let id = Self::PREFIXES.iter().find_map(|prefix| name.strip_prefix(prefix))?;
+        id.split('.').next()?.parse().ok().map(TrackId)
+    }
+
+    /// As [`Options::across`], but what the step changed always moves with it, also when it was set
+    /// since: the step wrote the properties into the notes, so with both the track would play them
+    /// twice. What it changed is added to `moved`, which knows it from then on. A track that is not
+    /// in both `left`, the session the step leaves, and `doc`, the one it restores, gets what `doc`
+    /// holds for it: Undo frees the track's number for a new track, which must not take over these
+    /// settings, and a track that comes back has its own.
+    fn across(&self, from: &Self, now: &Self, moved: &mut MidiNames, left: &Session, doc: &Session) -> Self {
+        moved.extend(self.0.keys().chain(from.0.keys()).filter(|name| self.0.get(*name) != from.0.get(*name)).cloned());
+        let held = Self::of(&doc.edit);
+        let names: BTreeSet<&String> = [self, from, now, &held].into_iter().flat_map(|m| m.0.keys()).collect();
+        let value = |name: &String| {
+            if Self::track(name).is_some_and(|t| left.track(t).is_some() && doc.track(t).is_some()) {
+                if moved.contains(name) { self.0.get(name) } else { now.0.get(name) }
+            } else {
+                held.0.get(name)
+            }
+        };
+        TrackMidi(names.into_iter().filter_map(|name| Some((name.clone(), *value(name)?))).collect())
+    }
+}
+
+/// As [`fold_change`], for each setting by its name.
+fn fold_changes<T: Clone + PartialEq>(
+    start: &mut BTreeMap<String, T>,
+    end: &mut BTreeMap<String, T>,
+    before: &BTreeMap<String, T>,
+    after: &BTreeMap<String, T>,
+) {
+    if before == after {
+        return;
+    }
+    let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    for name in names {
+        let (mut first, mut last) = (start.get(name).cloned(), end.get(name).cloned());
+        fold_change(&mut first, &mut last, &before.get(name).cloned(), &after.get(name).cloned());
+        for (map, v) in [(&mut *start, first), (&mut *end, last)] {
+            match v {
+                Some(v) => map.insert(name.clone(), v),
+                None => map.remove(name),
+            };
+        }
+    }
+}
+
+/// A setting kept by name: a flag that is on, a text (kept as the flag `name=text`) or a number.
+#[derive(Debug, Clone, PartialEq)]
+enum Named {
+    On,
+    Text(String),
+    Number(f64),
+}
+
+/// The session's MIDI Input Quantize, Input Filter, Input Devices, Beat Clock and MIDI Studio
+/// settings, its click sound, Video Track Online, its video, timecode and feet+frames positions,
+/// and its hardware, disk, peripherals and transcription settings (`setup.*`, `video.online` and
+/// `event.input_quantize`), by their names in the edit flags and values.
+#[derive(Debug, Clone, PartialEq)]
+struct Setup(BTreeMap<String, Named>);
+
+impl Setup {
+    const PREFIXES: [&str; 14] = [
+        "click.",
+        "disk.",
+        "engine.",
+        soundcraft_model::FEET_FRAMES_START,
+        "midi.beat_clock",
+        "midi.filter.",
+        "midi.input.",
+        "midi.input_quantize",
+        "midi.studio.",
+        "peripherals.",
+        "sync.external_offset",
+        "transcription.",
+        "video.offline",
+        "video.sync_offset",
+    ];
+
+    fn holds(name: &str) -> bool {
+        Self::PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    }
+
+    fn of(ed: &EditState) -> Self {
+        let flags = ed.flags.iter().filter(|f| Self::holds(f)).map(|f| match f.split_once('=') {
+            Some((name, text)) => (name.to_string(), Named::Text(text.to_string())),
+            None => (f.clone(), Named::On),
+        });
+        let values = ed.values.iter().filter(|(name, _)| Self::holds(name)).map(|(name, v)| (name.clone(), Named::Number(*v)));
+        Setup(flags.chain(values).collect())
+    }
+
+    fn apply(&self, ed: &mut EditState) {
+        ed.flags.retain(|f| !Self::holds(f));
+        ed.values.retain(|name, _| !Self::holds(name));
+        for (name, v) in &self.0 {
+            match v {
+                Named::On => drop(ed.flags.insert(name.clone())),
+                Named::Text(text) => drop(ed.flags.insert(format!("{name}={text}"))),
+                Named::Number(v) => drop(ed.values.insert(name.clone(), *v)),
+            }
+        }
+    }
+
+    /// The track whose record folder `name` holds.
+    fn track(name: &str) -> Option<TrackId> {
+        name.strip_prefix("disk.track.")?.parse().ok().map(TrackId)
+    }
+
+    /// As [`Options::across`], but a track that is not in both `left` and `doc` gets the record folder
+    /// `doc` holds for it, as [`TrackMidi::across`] does.
+    fn across(&self, from: &Self, now: &Self, left: &Session, doc: &Session) -> Self {
+        let held = Self::of(&doc.edit);
+        let names: BTreeSet<&String> = [self, from, now, &held].into_iter().flat_map(|m| m.0.keys()).collect();
+        let value = |name: &String| {
+            if Self::track(name).is_none_or(|t| left.track(t).is_some() && doc.track(t).is_some()) {
+                pick(&self.0.get(name), &from.0.get(name), &now.0.get(name)).cloned()
+            } else {
+                held.0.get(name).cloned()
+            }
+        };
+        Setup(names.into_iter().filter_map(|name| Some((name.clone(), value(name)?))).collect())
+    }
+}
+
 macro_rules! options {
     ($($field:ident: $ty:ty),* $(,)?) => {
-        /// The settings the `options.*` commands change.
+        /// The settings the `options.*` commands change, the settings of the Setup menu, and the tracks' MIDI settings.
         #[derive(Debug, Clone, PartialEq)]
         pub(crate) struct Options {
             $($field: $ty,)*
             flags: [bool; FLAGS.len()],
+            setup: Setup,
+            track_midi: TrackMidi,
         }
 
         impl Options {
             pub(crate) fn of(ed: &EditState) -> Self {
-                Options { $($field: ed.$field.clone(),)* flags: FLAGS.map(|f| ed.flag(f)) }
+                Options { $($field: ed.$field.clone(),)* flags: FLAGS.map(|f| ed.flag(f)), setup: Setup::of(ed), track_midi: TrackMidi::of(ed) }
             }
 
             pub(crate) fn apply(&self, ed: &mut EditState) {
@@ -56,15 +209,20 @@ macro_rules! options {
                 for (f, on) in FLAGS.iter().zip(self.flags) {
                     ed.set_flag(f, on);
                 }
+                self.setup.apply(ed);
+                self.track_midi.apply(ed);
             }
 
             /// The settings after Undo or Redo of a step from `from` to `self`: each as it is
             /// `now`, except one the step changed that is still as the step left it, which moves
-            /// with the step.
-            pub(crate) fn across(&self, from: &Self, now: &Self) -> Self {
+            /// with the step. The tracks' MIDI settings go by [`TrackMidi::across`] instead. The step
+            /// leaves the session `left` and restores `doc`.
+            pub(crate) fn across(&self, from: &Self, now: &Self, midi_moved: &mut MidiNames, left: &Session, doc: &Session) -> Self {
                 Options {
                     $($field: pick(&self.$field, &from.$field, &now.$field).clone(),)*
                     flags: std::array::from_fn(|i| *pick(&self.flags[i], &from.flags[i], &now.flags[i])),
+                    setup: self.setup.across(&from.setup, &now.setup, left, doc),
+                    track_midi: self.track_midi.across(&from.track_midi, &now.track_midi, midi_moved, left, doc),
                 }
             }
 
@@ -74,6 +232,8 @@ macro_rules! options {
                 for (i, end) in self.flags.iter_mut().enumerate() {
                     fold_change(&mut start.flags[i], end, &before.flags[i], &after.flags[i]);
                 }
+                fold_changes(&mut start.setup.0, &mut self.setup.0, &before.setup.0, &after.setup.0);
+                fold_changes(&mut start.track_midi.0, &mut self.track_midi.0, &before.track_midi.0, &after.track_midi.0);
             }
         }
     };
@@ -94,6 +254,7 @@ options!(
     layered_editing: bool,
     click: bool,
     countoff: bool,
+    countoff_bars: u32,
     midi_merge: bool,
     pre_fader_metering: bool,
     delay_compensation: bool,
@@ -104,3 +265,25 @@ options!(
     pre_roll: Samples,
     post_roll: Samples,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn midi(offset: Option<f64>) -> TrackMidi {
+        TrackMidi(offset.map(|v| ("midi.offset.1".to_string(), v)).into_iter().collect())
+    }
+
+    #[test]
+    fn a_gesture_spans_the_midi_settings_its_ticks_changed() {
+        // The first tick sets the offset, the second takes it off again.
+        let (mut start, mut end) = (midi(None), midi(Some(1.0)));
+        fold_changes(&mut start.0, &mut end.0, &midi(Some(1.0)).0, &midi(None).0);
+        assert_eq!((start, end), (midi(None), midi(None)));
+
+        // An offset set by hand between the ticks is where the change starts.
+        let (mut start, mut end) = (midi(None), midi(Some(1.0)));
+        fold_changes(&mut start.0, &mut end.0, &midi(Some(5.0)).0, &midi(Some(2.0)).0);
+        assert_eq!((start, end), (midi(Some(5.0)), midi(Some(2.0))));
+    }
+}

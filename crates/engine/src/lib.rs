@@ -477,6 +477,9 @@ struct HistoryEntry {
     /// Each setting spans the changes made by this step since its last manual override.
     before: undo_options::Options,
     after: undo_options::Options,
+    /// The tracks' MIDI settings the step itself changed, by name. Undo and Redo replace `before` and
+    /// `after` with what they found, so once one has run, the two no longer tell.
+    midi_moved: undo_options::MidiNames,
     /// The plugin-state generations that went with `doc` (see [`Engine::state_generations`]).
     gens: Arc<StateGenerations>,
     /// Tracks whose height edit separates this snapshot from its neighbor.
@@ -1260,9 +1263,10 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode, tool, view, Options settings and live input flags.
+    /// Restore the previous document while retaining current edit mode, tool, view, Options, MIDI and click
+    /// settings and live input flags.
     pub fn undo(&mut self) -> bool {
-        let Some(h) = self.undo.pop() else { return false };
+        let Some(mut h) = self.undo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
         self.merge_key = None;
         self.merge_start = None;
@@ -1273,20 +1277,21 @@ impl Engine {
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
-        let (before, after) = self.keep_options(&cur, &h.before, &h.after);
+        let (before, after) = self.keep_options(&cur, &h.before, &h.after, &mut h.midi_moved);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
+        self.redo.push(HistoryEntry { doc: cur, gens, before, after, ..h });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
     }
 
-    /// Restore the next document while retaining current edit mode, tool, view, Options settings and live input flags.
+    /// Restore the next document while retaining current edit mode, tool, view, Options, MIDI and click
+    /// settings and live input flags.
     pub fn redo(&mut self) -> bool {
-        let Some(h) = self.redo.pop() else { return false };
+        let Some(mut h) = self.redo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
         self.merge_key = None;
         self.merge_start = None;
@@ -1295,12 +1300,12 @@ impl Engine {
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
-        let (after, before) = self.keep_options(&cur, &h.after, &h.before);
+        let (after, before) = self.keep_options(&cur, &h.after, &h.before, &mut h.midi_moved);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
+        self.undo.push(HistoryEntry { doc: cur, gens, before, after, ..h });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -1336,9 +1341,12 @@ impl Engine {
         }
     }
 
-    /// The `options.*` commands make no undo step, so Undo and Redo keep each Options setting as
-    /// it is now, unless the step itself changed it (Create Click Track turns Click on) and it is
-    /// still as the step left it: then it moves with the step. The step goes from `from` to `to`.
+    /// The `options.*` commands, the MIDI and click setup, MIDI Track Offsets and MIDI Real-Time
+    /// Properties make no undo step, so Undo and Redo keep each of these settings as it is now,
+    /// unless the step itself changed it. Then it moves with the step: a track's MIDI settings
+    /// always, the others (Create Click Track turns Click on) only while they are still as the step
+    /// left them. The step goes from `from` to `to`; `midi_moved` collects the tracks' MIDI settings
+    /// it changed.
     /// Return the actual destination and source so reversing this step only reverses settings
     /// it moved. A manual override preserved here must survive the return trip too.
     fn keep_options(
@@ -1346,9 +1354,10 @@ impl Engine {
         now: &Session,
         to: &undo_options::Options,
         from: &undo_options::Options,
+        midi_moved: &mut undo_options::MidiNames,
     ) -> (undo_options::Options, undo_options::Options) {
         let current = undo_options::Options::of(&now.edit);
-        let want = to.across(from, &current);
+        let want = to.across(from, &current, midi_moved, now, &self.doc);
         // Copy only when some setting has to change, so shared snapshots stay shared.
         if undo_options::Options::of(&self.doc.edit) != want {
             want.apply(&mut Arc::make_mut(&mut self.doc).edit);
@@ -1441,7 +1450,15 @@ impl Engine {
         // The clips that the edit took out leave no Clip Effects behind. Undo has them in `before`.
         clip_effects::forget_gone(&before, &mut self.doc);
         let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, before: from, after: to, height_boundaries: Vec::new() });
+        self.undo.push(HistoryEntry {
+            label: label.to_string(),
+            doc: before,
+            gens,
+            before: from,
+            after: to,
+            midi_moved: Default::default(),
+            height_boundaries: Vec::new(),
+        });
         let excess = self.undo.len().saturating_sub(self.history_limit);
         if let Some(key) = self.merge_capture.take() {
             // A gesture's first step: keep what it displaces, for a cancel to put back.

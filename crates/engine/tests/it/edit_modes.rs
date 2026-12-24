@@ -717,7 +717,8 @@ fn undo_and_redo_leave_the_options_settings_alone() {
     // Each round gives every Options setting a new value, then undoes or redoes the cut.
     for (round, step, clips_now) in [(0, Engine::undo as fn(&mut Engine) -> bool, &before), (1, Engine::redo, &cut)] {
         let mut changed = std::collections::BTreeSet::new();
-        for spec in soundcraft_engine::command_specs().iter().filter(|s| s.id.starts_with("options.") && !s.undoable) {
+        let is_option = |id: &str| id.starts_with("options.") || id == "video.online";
+        for spec in soundcraft_engine::command_specs().iter().filter(|s| is_option(s.id) && !s.undoable) {
             let p = match (spec.id, round) {
                 ("options.scrolling", 0) => json!({"mode": "center"}),
                 ("options.scrolling", _) => json!({"mode": "page"}),
