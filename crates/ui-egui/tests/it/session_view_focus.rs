@@ -112,6 +112,22 @@ fn the_focused_session_view_keeps_tab_until_the_last_stop() {
     assert!(focused(&h).is_some() && focused(&h) != edit_view(), "past the last stop Tab moves on");
 }
 
+/// Shift+Tab grows the selection stop by stop and leaves its start alone, so only the end tells when it is done.
+#[test]
+fn shift_tab_leaves_the_session_view_once_the_selection_reaches_the_last_stop() {
+    let mut h = harness();
+    let stops = kick_clips(&h).len() * 2;
+    select(&mut h, json!({"tracks": ["Kick"], "start": 0, "exact": true}));
+    let mut presses = 0;
+    while focused(&h) == edit_view() {
+        press(&mut h, Modifiers::SHIFT, Key::Tab);
+        presses += 1;
+        assert!(presses <= stops + 1, "Shift+Tab is stuck in the view");
+    }
+    let selection = h.state().engine.session().edit.selection;
+    assert_eq!((selection.start, Some(selection.end)), (0, kick_clips(&h).into_iter().map(|clip| clip.2).max()));
+}
+
 #[test]
 fn a_held_tab_that_reaches_the_last_stop_stays_in_the_session_view() {
     let mut h = harness();

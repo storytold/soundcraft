@@ -831,7 +831,8 @@ impl DockPanels<Panel> for Panels<'_> {
         // Tab is the view's to its release: the repeats of the one that reached the last stop stay here.
         let shortcuts_run = ui.ctx().viewport_id() == egui::ViewportId::ROOT;
         let held = self.app.docks.view_focus(self.edit).kept_tab && ui.input(|input| input.key_down(egui::Key::Tab));
-        let keeps_tab = |app: &crate::SoundApp| shortcuts_run && (held || crate::shortcuts::tab_has_work(app));
+        let shift = ui.input(|input| input.modifiers.shift);
+        let keeps_tab = |app: &crate::SoundApp| shortcuts_run && (held || crate::shortcuts::tab_has_work(app, shift));
         // Declared before the widgets drawn over it, for its place in Tab order, and again after this pass's input has
         // changed what Tab has to do.
         crate::framework::host_canvas(ui.ctx(), id, keeps_tab(self.app));
