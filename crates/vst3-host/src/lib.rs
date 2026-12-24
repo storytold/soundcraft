@@ -60,11 +60,13 @@ mod ffi;
 pub mod isolated;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin;
+mod preset;
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use plugin::Vst3Plugin;
+pub use preset::{PRESET_HEAD, preset_dirs, preset_is_for, preset_state};
 
 use soundcraft_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
