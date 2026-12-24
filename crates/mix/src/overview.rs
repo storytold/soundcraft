@@ -136,7 +136,10 @@ impl RecordedOverview {
         let (channels, frames) = (self.channels, self.frames);
         // Nothing is left over when the frames end with a whole run, as in a take file that is full.
         let done = if self.part.frames() == 0 { Some(self) } else { self.close() };
-        let Some(overview) = done.map(|o| o.done) else { return };
+        let Some(mut overview) = done.map(|o| o.done) else { return };
+        // It grew with the take, and the placed take holds it for as long as the session is open.
+        overview.peaks.iter_mut().for_each(Vec::shrink_to_fit);
+        overview.power.iter_mut().for_each(Vec::shrink_to_fit);
         let Some(source) = File::open(path).ok().and_then(|f| identity(&f, stamp(&f)?.1, rate, channels, frames)) else { return };
         let mut kept = RECORDED.lock().unwrap_or_else(PoisonError::into_inner);
         kept.retain(|r| r.path != path);
@@ -324,6 +327,23 @@ mod tests {
             assert_eq!(drawn(&second), drawn(&fresh), "{name}");
             assert_eq!(second.decode_whole().unwrap().channels, fresh.decode_whole().unwrap().channels, "{name}: the take plays the same");
         }
+    }
+
+    #[test]
+    fn a_recorded_overview_takes_no_more_memory_than_a_scanned_one() {
+        let dir = Scratch::new("room");
+        let path = dir.0.join("take.wav");
+        // A minute, mono.
+        let samples: Vec<f32> = (0..48_000 * 60).map(|i| (i % 2_001) as f32 / 1_100.0 - 0.8).collect();
+        let mut bytes = craft_audio::wav_float_header(48_000, 1, samples.len() as u64).unwrap();
+        bytes.extend(samples.iter().flat_map(|v| v.to_le_bytes()));
+        std::fs::write(&path, bytes).unwrap();
+        let room = |st: &StreamedAudio| (st.overview()[0].len(), st.overview()[0].capacity(), st.power()[0].capacity());
+        let scanned = built(&path);
+        samples.chunks(4_800).try_fold(RecordedOverview::new(1).unwrap(), |o, s| o.push(s)).unwrap().keep(&path, 48_000);
+        let recorded = built(&path);
+        assert!(recorded.overview_loaded() && !scanned.overview_loaded());
+        assert_eq!(room(&recorded), room(&scanned), "runs, room for their peaks, room for their power");
     }
 
     /// The take's bytes as its decoder reads them, counted.
