@@ -134,6 +134,44 @@ fn enter_toggles_the_step_through_the_command() {
     assert!(h.state().engine.can_undo(), "the toggle is an undoable engine edit");
 }
 
+/// Play/Stop moved to another key (#2080) plays from the grid by that key, and Space with no command left does not.
+#[test]
+fn a_key_given_to_play_plays_from_a_focused_cell() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "transport.toggle", "shortcut": "P"})).unwrap();
+    press(&mut h, Key::ArrowRight);
+    press(&mut h, Key::P);
+    assert!(h.state().is_playing(), "P starts playback from the grid");
+    assert_eq!(focused_label(&h), Some(format!("{KICK}, step 2")), "the cell keeps the focus");
+    press(&mut h, Key::P);
+    assert!(!h.state().is_playing(), "and stops it");
+    // Play and Stop have Space by default too: without them it has no command left.
+    for id in ["transport.play", "transport.stop"] {
+        h.state_mut().run("ui.shortcut", json!({"command": id, "shortcut": null})).unwrap();
+    }
+    press(&mut h, Key::Space);
+    assert!(!h.state().is_playing(), "Space was let go");
+    assert_eq!(notes(&h).len(), 1, "with no command it presses the focused cell, as on any control");
+}
+
+/// An arrow key that is held can come in the same pass as the key given to Play. A cell has no text to edit, so that key
+/// still plays. After Tab it may be meant for a field.
+#[test]
+fn a_key_given_to_play_plays_right_after_an_arrow_key() {
+    for (first, plays) in [(Key::ArrowRight, true), (Key::Tab, false)] {
+        let mut h = harness();
+        h.state_mut().run("ui.shortcut", json!({"command": "transport.toggle", "shortcut": "P"})).unwrap();
+        for key in [first, Key::P] {
+            h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(2);
+        assert_eq!(h.state().is_playing(), plays, "{first:?}, then P");
+        if plays {
+            assert_eq!(focused_label(&h), Some(format!("{KICK}, step 2")), "the arrow key moved on");
+        }
+    }
+}
+
 /// While a pattern is programmed Space stays Play/Stop, as everywhere else in the session: it never edits a step.
 #[test]
 fn space_on_a_focused_cell_plays_and_stops_and_leaves_the_step_alone() {
@@ -162,6 +200,54 @@ fn undo_and_redo_work_from_a_focused_cell() {
     h.run_steps(2);
     assert_eq!(notes(&h).len(), 1, "Redo brings it again");
     assert!(focused_label(&h).is_some(), "the cell keeps the focus");
+}
+
+/// Undo moved to another key (#2080) works from the grid by that key, and its default keys no longer undo there.
+#[test]
+fn a_key_given_to_undo_works_from_a_focused_cell() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "edit.undo", "shortcut": "Cmd+Alt+Shift+U"})).unwrap();
+    press(&mut h, Key::Enter);
+    assert_eq!(notes(&h).len(), 1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert_eq!(notes(&h).len(), 1, "the default keys were let go");
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT, Key::U);
+    h.run_steps(2);
+    assert!(notes(&h).is_empty(), "the new keys take the step back");
+    assert!(focused_label(&h).is_some(), "the cell keeps the focus");
+}
+
+/// With Shift held the system reports the character, `?` for the key a shortcut names `/`. Undo and Play given such keys
+/// work from the grid like any others.
+#[test]
+fn keys_reported_by_their_shifted_character_work_from_a_focused_cell() {
+    let slash = |h: &mut Harness<'_, SoundApp>| {
+        for pressed in [true, false] {
+            h.event(egui::Event::Key { key: Key::Questionmark, physical_key: Some(Key::Slash), pressed, repeat: false, modifiers: Modifiers::SHIFT });
+        }
+        h.run_steps(2);
+    };
+    let mut h = harness();
+    press(&mut h, Key::Enter);
+    assert_eq!(notes(&h).len(), 1);
+    h.state_mut().run("ui.shortcut", json!({"command": "edit.undo", "shortcut": "Shift+/"})).unwrap();
+    slash(&mut h);
+    assert!(notes(&h).is_empty(), "Shift+/ takes the step back");
+    h.state_mut().run("ui.shortcut", json!({"command": "transport.play", "shortcut": "Shift+/"})).unwrap();
+    slash(&mut h);
+    assert!(h.state().is_playing(), "and plays, once that has it");
+}
+
+/// Space given to a command that doesn't run from the grid is the cell's again: it sets the step, as on any focused
+/// control, and is not lost.
+#[test]
+fn space_given_to_another_command_sets_the_focused_step() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "Space"})).unwrap();
+    press(&mut h, Key::Space);
+    assert_eq!(notes(&h).len(), 1);
+    assert!(!h.state().ui.show_shortcuts && !h.state().is_playing());
 }
 
 /// Save works from a focused cell as Undo does (#2975).
@@ -521,25 +607,49 @@ fn a_second_press_right_after_the_first_is_its_own_undo_step() {
 fn a_velocity_drag_keeps_the_piano_roll_selection_on_its_note() {
     let mut h = lane_harness();
     let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
-    // Two notes at the same place: the lane changes the first, and past the other's velocity it sorts behind it.
+    // Two notes at the same place: the lane changes the louder one, and below the other's velocity it keeps its place.
     let p = json!({"clip": clip.0, "pitch": 36, "start_ticks": 0, "length_ticks": 240, "velocity": 110});
     h.state_mut().engine.execute("midi.note_add", &p).unwrap();
     h.state_mut().midi.clip = Some(clip);
     let of = |h: &Harness<'_, SoundApp>, i: usize| velocities(h)[i].1;
-    let other = (0..2).find(|i| of(&h, *i) == 110).unwrap();
+    let other = (0..2).find(|i| of(&h, *i) == 100).unwrap();
     h.state_mut().midi.selected = vec![other];
     h.run_steps(2);
-    // Up past the other note's velocity, down again and up, all in one drag on the step.
+    // Up, down past the other note's velocity and up again, all in one drag on the step.
     pointer_at(&mut h, 1, 1.0, Some(true));
     pointer_at(&mut h, 1, 0.3, None);
     // Level with the other note, where the two differ in nothing.
-    pointer_at(&mut h, 1, 110.0 / 127.0, None);
+    pointer_at(&mut h, 1, 100.0 / 127.0, None);
     pointer_at(&mut h, 1, 1.0, None);
     pointer_at(&mut h, 1, 1.0, Some(false));
     let selected = h.state().midi.selected.clone();
     assert_eq!(selected.len(), 1, "{selected:?} of {:?}", velocities(&h));
-    assert_eq!(of(&h, selected[0]), 110, "the other note keeps its velocity: {:?}", velocities(&h));
-    assert!(velocities(&h).iter().any(|(start, v)| *start == 0 && *v > 110), "the first one followed the pointer: {:?}", velocities(&h));
+    assert_eq!(of(&h, selected[0]), 100, "the other note keeps its velocity: {:?}", velocities(&h));
+    assert!(velocities(&h).iter().any(|(start, v)| *start == 0 && *v > 110), "the louder one followed the pointer: {:?}", velocities(&h));
+}
+
+#[test]
+fn two_downward_drags_past_the_other_note_stay_on_one_note() {
+    let mut h = lane_harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let p = json!({"clip": clip.0, "pitch": 36, "start_ticks": 0, "length_ticks": 240, "velocity": 110});
+    h.state_mut().engine.execute("midi.note_add", &p).unwrap();
+    h.run_steps(2);
+    // The first drag takes the louder note (110) below the other (100); the second goes lower still.
+    let mut after_first = None;
+    for fraction in [0.6, 0.4] {
+        pointer_at(&mut h, 1, fraction, Some(true));
+        pointer_at(&mut h, 1, fraction, Some(false));
+        after_first.get_or_insert_with(|| velocities(&h).iter().filter(|(start, _)| *start == 0).map(|(_, v)| *v).min().unwrap());
+    }
+    let at_start: Vec<u8> = velocities(&h).iter().filter(|(start, _)| *start == 0).map(|(_, v)| *v).collect();
+    let after_first = after_first.unwrap();
+    assert!(after_first < 100, "the first drag took the louder note below the other: {after_first}");
+    assert!(at_start.iter().copied().min().unwrap() < after_first, "the second drag lowered the same note further: {:?}", velocities(&h));
+    assert_eq!(at_start.len(), 2, "{:?}", velocities(&h));
+    assert!(at_start.contains(&100), "the quieter note was never touched: {:?}", velocities(&h));
+    assert!(at_start.iter().any(|v| *v < 100), "the louder one followed both drags: {:?}", velocities(&h));
+    assert_eq!(bar_value(&h, 1).map(|v| v < 100.0), Some(true), "the bar shows the note the drags changed");
 }
 
 /// An edit from outside that moves the note a held drag wrote leaves the step's other notes alone.
@@ -552,13 +662,13 @@ fn a_held_drag_does_not_change_another_note_once_its_own_has_moved() {
         h.state_mut().engine.execute("midi.note_add", &p).unwrap();
     }
     h.run_steps(2);
-    // The drag writes the step's first note (100) and it sorts behind the other two.
+    // The drag writes the step's loudest note (120), which stays behind the other two.
     pointer_at(&mut h, 1, 1.0, Some(true));
-    assert_eq!(velocities(&h)[..3], [(0, 110), (0, 120), (0, 127)], "{:?}", velocities(&h));
+    assert_eq!(velocities(&h)[..3], [(0, 100), (0, 110), (0, 127)], "{:?}", velocities(&h));
     // Another edit removes the first note, so the drag's index points elsewhere.
     h.state_mut().engine.execute("midi.note_delete", &json!({"clip": clip.0, "indices": [0]})).unwrap();
     pointer_at(&mut h, 1, 0.3, None);
-    assert_eq!(velocities(&h)[..2], [(0, 120), (0, 127)], "the held drag left the other notes alone: {:?}", velocities(&h));
+    assert_eq!(velocities(&h)[..2], [(0, 110), (0, 127)], "the held drag left the other notes alone: {:?}", velocities(&h));
     pointer_at(&mut h, 1, 0.3, Some(false));
 }
 
