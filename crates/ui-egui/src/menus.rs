@@ -889,6 +889,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         crate::edit_window::zoom_toggle_to_track_area(app);
         return;
     }
+    if id == "event.change_duration" {
+        open_change_duration(app);
+        return;
+    }
     let params = params_for(path, id);
     let _ = crate::dialogs::run_or_ask(app, id, params);
 }
@@ -905,6 +909,10 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if app.engine.blocked_while_recording(id) {
         return false;
     }
+    if id == "event.change_duration" {
+        open_change_duration(app);
+        return true;
+    }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return true;
     }
@@ -913,6 +921,12 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         return true;
     }
     crate::dialogs::ask_to_save(app, id, &json!({}))
+}
+
+/// The MIDI Operations window on Change Duration: the notes change once Apply is pressed.
+fn open_change_duration(app: &mut SoundApp) {
+    app.ops.midi_op = "change duration".into();
+    app.ui.show_midi_ops = true;
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
