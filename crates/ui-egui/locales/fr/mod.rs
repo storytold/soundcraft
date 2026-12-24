@@ -478,6 +478,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hardware..." => "Matériel...",
         "Harmonic" => "Harmonique",
         "Heal Separation" => "Réparer la séparation",
+        "Groups resumed" => "Groupes réactivés",
+        "Groups suspended" => "Groupes suspendus",
         "HEAT" => "HEAT",
         "HF Damping" => "Amortissement HF",
         "HF Freq" => "Fréq HF",
@@ -631,6 +633,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Main output" => "Sortie principale",
         "Main Output Format" => "Format de la sortie principale",
         "Main output: {}" => "Sortie principale : {}",
+        "Make Active" => "Rendre active",
         "Make Inactive" => "Rendre inactive",
         "Makeup" => "Gain de compensation",
         "Manual" => "Manuel",
@@ -1098,8 +1101,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Send to Back" => "Mettre à l'arrière-plan",
         "Send To..." => "Envoyer vers...",
         "Send {which}" => "Départ {which}",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Départ {which} vers {name} : {db} dB\nCliquez pour le fader du départ · glissez verticalement pour régler · Maj-glisser pour un réglage fin · Alt-clic pour 0 dB · clic droit pour les options"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
+            "Départ {which} vers {name} : {db} dB\nCliquez pour le fader du départ · glissez verticalement pour régler · {fine_drag} ou Maj-glisser pour un réglage fin · Alt-clic pour 0 dB · clic {mute_key} pour couper le départ · clic droit pour les options"
         }
         "Send {which} · Choose destination" => "Départ {which} · Choisir la destination",
         "Send {} · {}" => "Départ {} · {}",
@@ -1188,6 +1191,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espacer les clips…",
         "Spanish" => "Espagnol",
         "Simplified Chinese" => "Chinois simplifié",
+        "Finnish" => "Finnois",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
         "Split into Mono" => "Scinder en mono",
@@ -1222,6 +1226,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Surround pan: drag the puck · double-click: front centre · Alt-drag: divergence" => {
             "Pan surround : faites glisser le palet · double-clic : centre avant · Alt-glisser : divergence"
         }
+        "Suspend All Groups" => "Suspendre tous les groupes",
         "Sustain" => "Maintien",
         "Swing %" => "Swing %",
         "Sync Point" => "Point de synchro",
