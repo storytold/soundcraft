@@ -575,7 +575,7 @@ impl PreviewSource {
             None => open_read(&self.path).map_err(|e| e.to_string())?,
         };
         // The others may have to be held in memory whole only to be opened.
-        let in_blocks = matches!(ext.as_deref(), Some("wav" | "wave" | "bwf" | "aif" | "aiff" | "aifc"));
+        let in_blocks = matches!(ext.as_deref(), Some("wav" | "wave" | "bwf" | "rf64" | "aif" | "aiff" | "aifc"));
         let large = craft_audio::ByteSource::len(&file) > self.most;
         let too_large = || format!("{}: {TOO_LARGE}", self.path.display());
         if large && !in_blocks {
@@ -593,8 +593,8 @@ impl PreviewSource {
             match plays.map(|dec| dec.info().codec == craft_audio::CodecId::Pcm) {
                 Ok(true) => {}
                 Ok(false) => return Err(too_large()),
-                // An AIFF-C may have its header at the end.
-                Err(_) if aiff => return Err(too_large()),
+                // An AIFF-C may have its header at the end, and a WAV long chunks before the one that tells.
+                Err(_) if aiff || form.ends_with(b"WAVE") => return Err(too_large()),
                 Err(e) => return Err(format!("{}: {e}", self.path.display())),
             }
         }
