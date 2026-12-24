@@ -152,6 +152,13 @@ pub struct Tokens {
     pub marker_ruler: Color32,
     /// The small readouts and the clip gain fader (see [`ReadoutColours`]).
     pub readouts: ReadoutColours,
+    /// The unlit dot on a track's Record button, from its top to its bottom.
+    pub rec_light: Color32,
+    pub rec_deep: Color32,
+    /// The surround panner and the Renderer window, the Score Editor's page, and what surrounds the video picture.
+    pub surround: SurroundColours,
+    pub score: ScoreColours,
+    pub video: VideoColours,
     /// The rulers' own colours: the tempo flags, the tempo graph and the chords row (see [`RulerColours`]).
     pub rulers: RulerColours,
     pub playlist_bg: Color32,
@@ -306,6 +313,120 @@ impl ReadoutColours {
 
     /// The same as Dark: they are dark in both modes.
     pub const LIGHT: ReadoutColours = Self::DARK;
+}
+
+/// The colours of the surround panner and of the Renderer window's room, which are dark in both modes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurroundColours {
+    /// The panner: its ground, edge and grid, the mark for the front, ear-level and height speakers, the spread round
+    /// the puck and its edge, and the rails of the sliders below.
+    pub panner: Color32,
+    pub panner_edge: Color32,
+    pub panner_grid: Color32,
+    pub front: Color32,
+    pub speaker_mark: Color32,
+    pub height_mark: Color32,
+    pub spread: Color32,
+    pub spread_edge: Color32,
+    pub rail: Color32,
+    /// The room: its ground, the rings of ear-level and height speakers, and its text.
+    pub room: Color32,
+    pub ring: Color32,
+    pub height_ring: Color32,
+    pub text: Color32,
+    /// A speaker in the room when silent and at full level, its edge and its name.
+    pub speaker: Color32,
+    pub speaker_loud: Color32,
+    pub speaker_edge: Color32,
+    pub speaker_text: Color32,
+    /// An object in the room and its name.
+    pub object: Color32,
+    pub object_text: Color32,
+}
+
+impl SurroundColours {
+    pub const DARK: SurroundColours = SurroundColours {
+        panner: Color32::from_rgb(14, 18, 22),
+        panner_edge: Color32::from_rgb(70, 74, 80),
+        panner_grid: Color32::from_rgb(38, 44, 50),
+        front: Color32::from_rgb(90, 110, 130),
+        speaker_mark: Color32::from_rgb(170, 170, 176),
+        height_mark: Color32::from_rgb(150, 150, 170),
+        spread: Color32::from_rgba_unmultiplied_const(80, 160, 230, 28),
+        spread_edge: Color32::from_rgb(70, 130, 190),
+        rail: Color32::from_rgb(24, 26, 30),
+        room: Color32::from_rgb(16, 19, 23),
+        ring: Color32::from_rgb(60, 68, 78),
+        height_ring: Color32::from_rgb(44, 50, 58),
+        text: Color32::from_rgb(178, 178, 180),
+        speaker: Color32::from_rgb(40, 90, 70),
+        speaker_loud: Color32::from_rgb(100, 230, 110),
+        speaker_edge: Color32::from_rgb(150, 160, 170),
+        speaker_text: Color32::WHITE,
+        object: Color32::from_rgb(240, 180, 60),
+        object_text: Color32::from_rgb(240, 200, 120),
+    };
+
+    /// The same as Dark: they are dark in both modes.
+    pub const LIGHT: SurroundColours = Self::DARK;
+
+    /// A speaker's colour at `level`, 0 to 1.
+    pub fn speaker_at(&self, level: f32) -> Color32 {
+        let mix = |quiet: u8, loud: u8| (f32::from(quiet) + (f32::from(loud) - f32::from(quiet)) * level) as u8;
+        let (a, b) = (self.speaker, self.speaker_loud);
+        Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+    }
+}
+
+/// The colours of the Score Editor's page, which is paper in both modes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScoreColours {
+    pub paper: Color32,
+    /// The staves, clefs and notes.
+    pub ink: Color32,
+    pub bar_number: Color32,
+}
+
+impl ScoreColours {
+    pub const DARK: ScoreColours =
+        ScoreColours { paper: Color32::from_rgb(246, 243, 236), ink: Color32::from_rgb(20, 20, 24), bar_number: Color32::from_rgb(120, 110, 100) };
+
+    /// The same as Dark: paper is light in both modes.
+    pub const LIGHT: ScoreColours = Self::DARK;
+}
+
+/// The colours around the picture in the Video window, the Video Universe window and a Video track, which are dark in
+/// both modes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoColours {
+    /// A message in place of the picture, and the status line above it.
+    pub message: Color32,
+    pub status: Color32,
+    /// A message that a movie can't be shown, on a Video track.
+    pub missing: Color32,
+    /// A frame that is still loading, on a Video track.
+    pub thumb: Color32,
+    /// The Video Universe window: its ground, a clip, the part the Edit window shows, and the playhead.
+    pub strip: Color32,
+    pub strip_clip: Color32,
+    pub view: Color32,
+    pub playhead: Color32,
+}
+
+impl VideoColours {
+    pub const DARK: VideoColours = VideoColours {
+        message: Color32::from_gray(170),
+        status: Color32::from_gray(150),
+        missing: Color32::from_rgb(220, 120, 120),
+        thumb: Color32::from_rgb(24, 24, 26),
+        strip: Color32::from_rgb(14, 14, 15),
+        strip_clip: Color32::from_rgb(30, 30, 34),
+        view: Color32::from_rgb(230, 200, 80),
+        playhead: Color32::from_rgb(240, 240, 240),
+    };
+
+    /// The same as Dark: they are dark in both modes.
+    pub const LIGHT: VideoColours = Self::DARK;
 }
 
 /// The colours of the rulers that keep a look of their own.
@@ -533,6 +654,11 @@ impl Tokens {
         meter_ruler: Color32::from_rgb(44, 108, 140),
         marker_ruler: Color32::from_rgb(46, 46, 48),
         readouts: ReadoutColours::DARK,
+        rec_light: Color32::from_rgb(218, 112, 106),
+        rec_deep: Color32::from_rgb(176, 76, 72),
+        surround: SurroundColours::DARK,
+        score: ScoreColours::DARK,
+        video: VideoColours::DARK,
         rulers: RulerColours::DARK,
         playlist_bg: Color32::from_rgb(36, 36, 37),
         playlist_alt: Color32::from_rgb(40, 40, 41),
@@ -642,6 +768,11 @@ impl Tokens {
         meter_ruler: Color32::from_rgb(80, 144, 172),
         marker_ruler: Color32::from_rgb(186, 189, 194),
         readouts: ReadoutColours::LIGHT,
+        rec_light: Color32::from_rgb(218, 112, 106),
+        rec_deep: Color32::from_rgb(176, 76, 72),
+        surround: SurroundColours::LIGHT,
+        score: ScoreColours::LIGHT,
+        video: VideoColours::LIGHT,
         rulers: RulerColours::LIGHT,
         playlist_bg: Color32::from_rgb(210, 212, 216),
         playlist_alt: Color32::from_rgb(202, 204, 208),
@@ -1789,6 +1920,10 @@ mod tests {
                 ("a track's readout", t.readouts.text, t.readouts.ground),
                 ("a track's readout under the pointer", t.readouts.text, t.readouts.hover),
                 ("the tempo ruler", t.marker_text, t.tempo_ruler),
+                ("the Renderer window's text", t.surround.text, t.surround.room),
+                ("an object's name in the Renderer window", t.surround.object_text, t.surround.room),
+                ("the Video Universe window's message", t.video.status, t.video.strip),
+                ("a message in the Video window", t.video.message, Color32::BLACK),
                 ("the tempo graph", t.rulers.tempo_graph_text, t.rulers.tempo_graph),
                 ("the meter ruler", t.marker_text, t.meter_ruler),
             ];
