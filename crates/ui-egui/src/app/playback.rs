@@ -144,15 +144,19 @@ impl SoundApp {
         // Stopped before the takes are placed: a long take then plays from its file, which the
         // engine opens only once the transport no longer runs.
         self.engine.transport.playing = false;
-        if self.engine.transport.recording {
-            self.finish_recording();
+        // An automation pass ends here, not on the next frame: a Play queued after this Stop
+        // starts a new pass instead of carrying this one on. It ends before the take is placed, so
+        // the take is the newest step and one Undo removes it. The record pass stops taking in
+        // first, so what is heard or played while the automation pass ends is not in the take.
+        let recording = self.engine.transport.recording;
+        let midi_pass = if recording { self.end_capture() } else { None };
+        self.write_automation();
+        if recording {
+            self.finish_recording(midi_pass);
         }
         self.sim = None;
         self.play_loop = None;
         self.engine.transport.recording = false;
-        // An automation pass ends here, not on the next frame: a Play queued after this Stop
-        // starts a new pass instead of carrying this one on.
-        self.write_automation();
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
@@ -375,10 +379,10 @@ impl SoundApp {
         Ok(dir)
     }
 
-    /// Ends recording, clears the punch state and places the recorded takes
-    /// (from the recorder or the take plan when the recorder is already gone).
-    fn finish_recording(&mut self) {
-        self.engine.transport.recording = false;
+    /// Ends what the record pass takes in, MIDI and audio, without placing the takes: what is
+    /// played or heard from now on is not part of them. No input device is open when the pass
+    /// was MIDI only. Returns the MIDI pass for [`Self::finish_recording`] to wait for.
+    fn end_capture(&mut self) -> Option<u64> {
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
             match midi_pass {
@@ -386,9 +390,17 @@ impl SoundApp {
                 None => p.set_recording(false),
             }
         }
-        // The audio input stops taking in first: waiting for the MIDI below would otherwise add
-        // what the input hears meanwhile to the audio takes. No input device is open when the
-        // pass was MIDI only.
+        if let Some(r) = &self.recorder {
+            r.stop_capture();
+        }
+        midi_pass
+    }
+
+    /// Ends recording, clears the punch state and places the recorded takes (from the recorder
+    /// or the take plan when the recorder is already gone). The caller has ended the capture
+    /// ([`Self::end_capture`], which returned `midi_pass`).
+    fn finish_recording(&mut self, midi_pass: Option<u64>) {
+        self.engine.transport.recording = false;
         // The audio thread writes down what was played up to the stop; the clips wait for that.
         let plan = self.take_plan.take();
         self.punch = None;
@@ -1128,7 +1140,8 @@ impl SoundApp {
                         // running, like QuickPunch. `finish_recording` places the take
                         // without touching playback.
                         if self.is_playing() {
-                            self.finish_recording();
+                            let midi_pass = self.end_capture();
+                            self.finish_recording(midi_pass);
                         } else {
                             self.stop_play();
                         }
@@ -1556,6 +1569,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&a);
     }
 
+    /// Stop ends a take recorded while a fader was ridden: one Undo removes the take and leaves the
+    /// ride whole, the next one removes the ride.
+    #[test]
+    fn one_undo_after_stop_removes_the_take_recorded_during_a_ride() {
+        use soundcraft_model::AutoParam;
+        for mode in ["touch", "latch", "write"] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+            let (vox, ride) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+            app.run("automation.set_point", json!({"track": ride.0, "param": "volume", "at": 0, "value": -3.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [ride.0], "mode": mode})).unwrap();
+            let take = std::env::temp_dir().join(format!("soundcraft-undo-after-stop-{mode}-{}.wav", std::process::id()));
+            let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 48_000]] };
+            std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+            app.record_start = 0;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track: vox, path: take.clone(), channels: 1 }],
+            });
+            let clips = |app: &SoundApp| app.engine.session().track(vox).unwrap().clips().len();
+            let lane = |app: &SoundApp| app.engine.session().track(ride).unwrap().lane(&AutoParam::Volume).map(|l| l.points.clone());
+            let before = lane(&app);
+            app.start_play(0, None, None);
+            app.engine.transport.recording = true;
+            app.pointer_down = true;
+            app.gesture = Some(crate::Gesture::Fader { track: ride, start_db: 0.0 });
+            for frame in 0..10 {
+                app.handle_transport(0.1);
+                let db = -10.0 + frame as f32;
+                app.engine.execute_merged("mix.volume", &json!({"track": ride.0, "db": db}), &format!("fader:{}", ride.0)).unwrap();
+                app.write_automation();
+            }
+            app.engine.transport_requests.push(TransportRequest::Stop);
+            app.handle_transport(0.0);
+            app.write_automation();
+            let _ = std::fs::remove_file(&take);
+            let ridden = lane(&app);
+            assert_eq!(clips(&app), 1, "{mode}: Stop places the take");
+            assert_ne!(ridden, before, "{mode}: the ride is written");
+            let steps = app.engine.undo_history();
+            app.engine.undo();
+            assert_eq!(clips(&app), 0, "{mode}: one Undo removes the take; the steps were {steps:?}");
+            assert_eq!(lane(&app), ridden, "{mode}: and leaves the ride whole");
+            app.engine.undo();
+            assert_eq!(lane(&app), before, "{mode}: the next one removes the ride");
+        }
+    }
+
     /// Punching out (Record pressed again mid-take) ends the take and leaves the transport
     /// running, like QuickPunch: the punch clears, the take is placed inside the punch range,
     /// and playback continues from where it was.
@@ -1618,7 +1683,7 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: clip.clone(), channels: 1 }],
         });
         app.engine.transport.recording = true;
-        app.finish_recording();
+        app.finish_recording(None);
         assert_eq!(app.engine.session().track(track).unwrap().clips().len(), 1, "the earlier take is placed");
         // Loop 3 s..4 s after 2 s of pre-roll, with the track armed and no input open.
         app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
@@ -1672,7 +1737,7 @@ mod tests {
             });
             app.engine.transport.recording = true;
             app.engine.transport.position = stopped_at;
-            app.finish_recording();
+            app.finish_recording(None);
             assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "no clip is placed");
             assert_eq!(app.engine.undo_label().map(str::to_string), undo_before, "nothing to undo");
             app.ui.status.clone()
