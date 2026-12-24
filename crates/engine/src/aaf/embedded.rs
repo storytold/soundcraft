@@ -223,7 +223,7 @@ fn approximations<'a>(media: &Media, sr: u32, tracks: impl IntoIterator<Item = &
         warnings.push(format!("Fades that don't fit in their clip beside its other fade become hard cuts ({cuts} occurrences)"));
     }
     if shortened > 0 {
-        warnings.push(format!("Fades from or into silence that don't fit in their clip are shortened ({shortened} occurrences)"));
+        warnings.push(format!("Fades from or into silence that don't fit are shortened ({shortened} occurrences)"));
     }
     if covered > 0 {
         warnings.push(format!("Clips that lie wholly under such fades are left out ({covered} occurrences)"));
@@ -576,7 +576,11 @@ fn arrange(items: &[CItem], sr: u32) -> Places {
                 out.faded.insert(b);
                 (begins, faded_in)
             }
-            _ => (start.max(used), start.max(used)),
+            _ => {
+                // A fade out that is longer than the gap after it reaches into this clip.
+                out.shortened += usize::from(later(used, start));
+                (start.max(used), start.max(used))
+            }
         };
         let (ends, fades_out) = match (transition(i + 1), clip(i + 2)) {
             (None, _) => (end, end),

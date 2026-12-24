@@ -1454,6 +1454,15 @@ fn a_fade_beside_a_gap_that_does_not_fit_is_shortened_and_its_clip_stays_whole()
     }
 }
 
+/// A fade into a gap shorter than it runs into the next clip, which then comes in after it, and a note says so.
+#[test]
+fn a_fade_longer_than_the_gap_after_it_is_noted_when_the_next_clip_starts_later() {
+    use Faded::{Clip, Fade, Gap};
+    let (clips, notes, _) = import_fades(false, 1, &[Clip(10), Fade(6, 3), Gap(2), Clip(10)]);
+    assert_eq!(clips, [[0, 10, 0, 0, 6], [10, 16, 24, 0, 0]]);
+    assert!(notes.contains("are shortened (1 occurrences)"), "{notes}");
+}
+
 /// The preview and the import say a transition becomes an equal-power fade, or a second gain line on
 /// one edit is bypassed, only for tracks that have one.
 #[test]
