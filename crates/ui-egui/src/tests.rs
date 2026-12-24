@@ -4522,3 +4522,45 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
     assert_eq!(cutoff(&part), Some(440.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A knob turned in a plugin's window during playback with a track in Touch, and right after it a control dragged in
+/// SoundCraft's own window with a real press: two steps.
+#[test]
+fn a_press_in_soundcrafts_window_ends_a_turn_in_a_plugins() {
+    use egui::{Event, Modifiers, PointerButton, accesskit::Role, vec2};
+    use egui_kittest::kittest::Queryable;
+    let (mut app, kick, _) = kick_ride("touch");
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    app.run("mix.insert", json!({"track": snare.0, "slot": 1, "plugin": "gain"})).unwrap();
+    app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor"})).unwrap();
+    app.advance_test_clock(std::time::Duration::ZERO);
+    app.ui.plugin_windows = vec![(snare, 1)];
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let from = h.get_by_role_and_label(Role::SpinButton, "Gain").rect().center();
+    h.event(Event::PointerMoved(from));
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(3);
+    let before = h.state().engine.undo_history().len();
+    let p = soundcraft_dsp::plugin_info("compressor").unwrap().params.iter().find(|p| p.max - p.min > 10.0).unwrap();
+    for i in 1..=5 {
+        h.state_mut().store_editor_changes(vec![(kick, 1, p.id.into(), p.min + (p.max - p.min) * 0.05 * i as f32)], Vec::new());
+        h.run_steps(1);
+    }
+    assert_eq!(h.state().engine.undo_history().len(), before + 1, "the turn");
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(button(from, true));
+    h.run_steps(1);
+    for i in 1..=5 {
+        h.event(Event::PointerMoved(from + vec2(6.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    assert_eq!(h.state().engine.undo_history().len(), before + 2, "and the drag");
+}
