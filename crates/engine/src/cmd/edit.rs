@@ -559,6 +559,7 @@ fn reset_clip_gain(e: &mut Engine, p: &Value, _id: &str) -> Result<Value> {
             c.gain_db = 0.0;
             c.gain_env.clear();
         }
+        crate::clip_effects::bypass_gain(s, *id, false);
     }
     Ok(json!({"clips": ids.len()}))
 }

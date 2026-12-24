@@ -117,10 +117,12 @@ pub fn refuse_longer(s: &Session, cmd: &str, name: &str, verb: &str, len: Sample
 
 /// Render clip gain into a new source and reset the clip's gain. With `effects` the clip's effects go into it too, for
 /// the caller to take off the clip; without, they stay on the clip alone, so they are not heard twice.
+/// A bypassed clip gain isn't heard, so it stays on the clip, bypassed.
 pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId, effects: bool) -> Result<bool> {
     let s = e.session();
     let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { return Ok(false) };
-    if !c.is_audio() {
+    let bypassed = soundcraft_mix::clip_gain_bypassed(s, id);
+    if !c.is_audio() || (bypassed && !effects) {
         return Ok(false);
     }
     refuse_longer(s, cmd, &c.name, "render", c.length, render_limit(s.track(t).map_or(1, |x| x.channels())))?;
@@ -142,8 +144,10 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     let src = add_source(s, &format!("{}_gain", c.name), buf, None, FileFormat::Wav);
     if let Some(cl) = s.find_clip_mut(id) {
         cl.content = ClipContent::Audio { source: src, offset: 0 };
-        cl.gain_db = 0.0;
-        cl.gain_env.clear();
+        if !bypassed {
+            cl.gain_db = 0.0;
+            cl.gain_env.clear();
+        }
         // The new source is the clip as it already sounds, stretch included.
         // Keeping the old ratio would play that audio through the stretch again.
         cl.stretch = 1.0;

@@ -1,4 +1,5 @@
 use super::{Bound, Clip, ClipContent, Plugin, Range, Samples, Session, db_to_gain};
+use soundcraft_model::ClipId;
 
 /// Clip Effects: an EQ and a compressor per clip, configured from `edit.values`
 /// (`clip_fx.<clip>.eq.<param>`, `clip_fx.<clip>.comp.<param>`, `clip_fx.<clip>.gain`).
@@ -16,6 +17,23 @@ pub(crate) fn clip_fx_params(s: &Session, clip: u64) -> Option<impl Iterator<Ite
         return None;
     }
     stored_clip_fx_params(s, clip)
+}
+
+/// Whether the clip's own gain, its gain line included, is bypassed: kept, but not heard.
+pub fn clip_gain_bypassed(s: &Session, clip: ClipId) -> bool {
+    !s.edit.flags.is_empty() && Key::new(format_args!("clip_gain.bypass.{}", clip.0)).is_some_and(|k| s.edit.flag(k.as_str()))
+}
+
+/// What an audio clip whose gain is bypassed sounds and looks like: the clip without its gain, or None when its gain
+/// counts. Allocates nothing, so the audio thread can use it.
+pub fn without_bypassed_gain(s: &Session, clip: &Clip) -> Option<Clip> {
+    let ClipContent::Audio { source, offset } = clip.content else { return None };
+    if !clip_gain_bypassed(s, clip.id) {
+        return None;
+    }
+    let mut plain = Clip::audio(clip.id, "", source, offset, clip.start, clip.length);
+    (plain.fade_in, plain.fade_out, plain.stretch) = (clip.fade_in, clip.fade_out, clip.stretch);
+    Some(plain)
 }
 
 /// Clip-effect parameters the session holds for a clip, bypassed or not. None when it has none.
@@ -152,6 +170,8 @@ pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize,
     let stretch = if clip.stretch.is_finite() && clip.stretch > 0.0 { clip.stretch } else { 1.0 };
     let i0 = usize::try_from(isect.start - pos).unwrap_or(0);
     let i1 = usize::try_from(isect.end - pos).unwrap_or(0).min(frames);
+    let plain = without_bypassed_gain(s, clip);
+    let clip = plain.as_ref().unwrap_or(clip);
     let span = Span { clip, pos, i0, i1, offset, stretch };
     let first = (offset as f64 + isect.start.saturating_sub(clip.start) as f64 / stretch).floor() as i64;
     let streamed = crate::stream::render_streamed(

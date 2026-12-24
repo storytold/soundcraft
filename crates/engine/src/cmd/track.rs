@@ -1057,6 +1057,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let (pl, auto, ins, snd) =
         (bool_or(p, "playlists", true), bool_or(p, "automation", true), bool_or(p, "inserts", true), bool_or(p, "sends", true));
     let s = e.session_mut();
+    let gain_bypassed = crate::clip_effects::bypassed_gains(s);
     let mut out = Vec::new();
     for t in tracks {
         let Some(idx) = s.track_index(t) else { continue };
@@ -1070,7 +1071,9 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         } else {
             for p in &mut nt.playlists {
                 for c in &mut p.clips {
+                    let bypassed = gain_bypassed.contains(&c.id);
                     c.id = s.new_clip_id();
+                    crate::clip_effects::bypass_gain(s, c.id, bypassed);
                 }
             }
         }

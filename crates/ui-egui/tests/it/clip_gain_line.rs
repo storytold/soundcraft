@@ -246,3 +246,18 @@ fn dragging_a_breakpoint_straight_up_in_grid_mode_keeps_its_time() {
     assert!(env.iter().any(|p| p.0 == rel), "a straight-up drag moved the point in time: {env:?}");
     assert!(level(&k.app, k.clip.id, rel) > before, "the drag raised the point");
 }
+
+#[test]
+fn a_bypassed_gain_is_checked_in_the_menu_and_stays_bypassed_while_it_changes() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+    app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    app.run("clip.gain", json!({"clips": [clip.0], "db": -6.0})).unwrap();
+    let checked = |app: &SoundApp| soundcraft_ui_egui::menus::item_state(app, "Clip > Clip Gain > Bypass", Some("clip.gain_bypass")).1;
+    assert!(!checked(&app));
+    app.run("clip.gain_bypass", json!({})).unwrap();
+    assert!(checked(&app));
+    app.run("clip.gain", json!({"clips": [clip.0], "db": -3.0})).unwrap();
+    assert!(checked(&app), "changing a bypassed gain leaves it bypassed");
+    assert_eq!(level(&app, clip, 0), -3.0);
+}
