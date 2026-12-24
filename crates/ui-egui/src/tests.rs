@@ -4280,3 +4280,44 @@ fn an_autosave_during_a_freeze_does_not_stop_it() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(app.engine.session().track(kick).unwrap().frozen, "{}", app.ui.status);
 }
+
+/// What a plugin on another track changes by itself during a freeze is stored as soon as the freeze is over.
+#[test]
+fn an_autosave_due_during_a_freeze_follows_it() {
+    for cancel in [false, true] {
+        let dir = std::env::temp_dir().join(format!("soundcraft-freeze-autosave-due-{}-{cancel}", std::process::id()));
+        let mut e = soundcraft_engine::demo::demo_engine();
+        for track in ["Kick", "Snare"] {
+            e.execute("mix.insert", &json!({"track": track, "slot": "a", "plugin": "gain"})).unwrap();
+        }
+        let [kick, snare] = ["Kick", "Snare"].map(|t| e.session().track_by_name(t).unwrap().id);
+        let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+        let mut app = SoundApp::new(e, Some(player), Services::default());
+        app.autosave_dir = Some(dir.clone());
+        let gives = |app: &SoundApp, state: &'static [u8]| {
+            app.player.as_ref().unwrap().set_state_reader(snare, 0, Box::new(move || Some(state.to_vec())));
+        };
+        gives(&app, b"settings");
+        crate::freeze::start(&mut app, json!({"tracks": ["Kick"]}));
+        assert!(app.freeze.is_some(), "{}", app.ui.status);
+        gives(&app, b"another program");
+        app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
+        app.autosave();
+        if cancel {
+            app.freeze = None;
+        }
+        let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+        for _ in 0..100_000 {
+            if h.state().freeze.is_none() {
+                break;
+            }
+            h.step();
+        }
+        h.run_steps(1);
+        let s = h.state().engine.session_arc();
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+        let kept = s.track(snare).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes();
+        assert_eq!((s.track(kick).unwrap().frozen, kept.as_deref()), (!cancel, Some(&b"another program"[..])));
+    }
+}
