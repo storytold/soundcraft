@@ -382,6 +382,9 @@ struct Autosave {
     dir: PathBuf,
     #[cfg(any(unix, windows))]
     directory: same_file::Handle,
+    #[cfg(any(unix, windows))]
+    lock: Option<same_file::Handle>,
+    #[cfg(not(any(unix, windows)))]
     lock: Option<std::fs::File>,
     copies: BTreeMap<SourceId, (Weak<SourceAudio>, String)>,
     /// A pooled buffer can remain unchanged while its on-disk recovery copy is replaced.
@@ -472,7 +475,13 @@ impl Autosave {
         }
         #[cfg(any(unix, windows))]
         let directory = same_file::Handle::from_path(&dir).map_err(|err| io_error(&dir, err))?;
-        let lock = Self::new_lock(&dir)?;
+        let lock = Self::new_lock(&dir).inspect_err(|_| {
+            // Failed initialization must not accumulate empty folders on retries.
+            #[cfg(any(unix, windows))]
+            if same_file::Handle::from_path(&dir).is_ok_and(|current| current == directory) {
+                let _ = std::fs::remove_dir(&dir);
+            }
+        })?;
         Ok(Autosave {
             dir,
             #[cfg(any(unix, windows))]
@@ -487,12 +496,35 @@ impl Autosave {
     }
 
     #[cfg(any(unix, windows))]
-    fn new_lock(dir: &Path) -> Result<std::fs::File> {
+    fn new_lock(dir: &Path) -> Result<same_file::Handle> {
         // A scanner may open LOCK as soon as it appears, even during repair of a
         // populated folder. Publish the already locked file without replacing a winner.
         let staged = tempfile::NamedTempFile::new_in(dir).map_err(|err| io_error(dir, err))?;
         staged.as_file().try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
-        staged.persist_noclobber(dir.join(LOCK)).map_err(|err| io_error(dir, err.error))
+        let file = match staged.persist_noclobber(dir.join(LOCK)) {
+            Ok(file) => file,
+            #[cfg(target_os = "macos")]
+            Err(err) if err.error.raw_os_error() == Some(rustix::io::Errno::NOTSUP.raw_os_error()) => Self::create_under_guard(dir)?,
+            Err(err) => return Err(io_error(dir, err.error)),
+        };
+        same_file::Handle::from_file(file).map_err(|err| io_error(dir, err))
+    }
+
+    // macOS exFAT and FAT volumes may support neither exclusive rename nor hard
+    // links. Exclude scanners during exclusive creation. Never rename over a lock.
+    #[cfg(target_os = "macos")]
+    fn create_under_guard(dir: &Path) -> Result<std::fs::File> {
+        let guard = std::fs::File::open(dir).map_err(|err| io_error(dir, err))?;
+        guard.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
+        let file = std::fs::File::create_new(dir.join(LOCK)).map_err(|err| io_error(dir, err))?;
+        file.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
+        // Empty FAT files have no data cluster and can change file identity
+        // across a remount. Allocate one before saving its identity.
+        // A full disk must not release a published lock on a live snapshot.
+        if let Err(err) = std::io::Write::write_all(&mut &file, b"1") {
+            log::warn!("{}: could not allocate autosave lock data: {err}", dir.display());
+        }
+        Ok(file)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -504,7 +536,7 @@ impl Autosave {
 
     #[cfg(any(unix, windows))]
     fn check_lock(&self) -> Result<bool> {
-        Self::owns_lock(&self.dir, self.lock.as_ref())
+        Self::owns_lock(&self.dir, self.lock.as_ref().map(same_file::Handle::as_file))
     }
 
     #[cfg(any(unix, windows))]
@@ -534,6 +566,35 @@ impl Autosave {
         }
     }
 
+    // A remount can reuse the original device number but invalidate both
+    // descriptors. Reopen only the original directory and lock, without stealing
+    // either from a replacement or another instance.
+    #[cfg(target_os = "macos")]
+    fn relock_after_remount(&mut self) -> Result<()> {
+        let Some(old) = &self.lock else { return Ok(()) };
+        let dir = same_file::Handle::from_path(&self.dir).map_err(|err| io_error(&self.dir, err))?;
+        if dir != self.directory {
+            return Err(EngineError::Io(format!("{}: autosave folder changed", self.dir.display())));
+        }
+        let path = self.dir.join(LOCK);
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        match std::fs::OpenOptions::new().write(true).custom_flags(flags.bits() as i32).open(&path) {
+            Ok(file) => {
+                let current = same_file::Handle::from_file(file).map_err(|err| io_error(&path, err))?;
+                if &current != old {
+                    return Err(EngineError::Io(format!("{}: autosave lock changed", path.display())));
+                }
+                current.as_file().try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+                self.lock = Some(current);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(io_error(&path, err)),
+        }
+        self.directory = dir;
+        Ok(())
+    }
+
     /// Recovery needs a lock at this path. Repair it in place only in the original directory.
     fn ensure_locked(&mut self) -> Result<bool> {
         #[cfg(any(unix, windows))]
@@ -542,6 +603,10 @@ impl Autosave {
         }
         #[cfg(any(unix, windows))]
         {
+            #[cfg(target_os = "macos")]
+            if self.lock.as_ref().is_some_and(|held| held.as_file().metadata().is_err()) {
+                self.relock_after_remount()?;
+            }
             if !self.check_lock()? {
                 // The missing entry may still be held open by our old handle.
                 self.lock = None;
@@ -733,6 +798,12 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
     let mut out = Vec::new();
     for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path()) {
         let Ok(lock) = std::fs::OpenOptions::new().write(true).open(dir.join(LOCK)) else { continue };
+        // If this handle was opened during non-atomic publication, skip it.
+        // Once opened outside that window it cannot refer to a future lock.
+        #[cfg(target_os = "macos")]
+        if !std::fs::File::open(&dir).is_ok_and(|guard| guard.try_lock_shared().is_ok()) {
+            continue;
+        }
         if lock.try_lock().is_err() {
             continue;
         }
@@ -1374,6 +1445,53 @@ mod tests {
         assert_eq!(paths, [(true, false), (false, true)]);
         assert_eq!(levels(&r), [0.5, -0.25]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn guarded_publication_hides_an_unlocked_file_and_refuses_to_replace_it() {
+        let root = tempfile::tempdir().unwrap();
+        let mut active = Autosave::create(root.path(), "Open").unwrap();
+        active.write(&Session::default(), None, None).unwrap();
+        let dir = active.dir.clone();
+        drop(active);
+        let guard = std::fs::File::open(&dir).unwrap();
+        guard.try_lock().unwrap();
+        assert!(leftovers(root.path()).is_empty());
+        drop(guard);
+        assert_eq!(leftovers(root.path()).len(), 1);
+        let lock = dir.join(LOCK);
+        std::fs::write(&lock, b"foreign").unwrap();
+        assert!(Autosave::create_under_guard(&dir).is_err());
+        assert_eq!(std::fs::read(&lock).unwrap(), b"foreign");
+        std::fs::remove_file(&lock).unwrap();
+        let held = Autosave::create_under_guard(&dir).unwrap();
+        assert!(held.metadata().unwrap().len() > 0);
+        assert!(leftovers(root.path()).is_empty());
+        drop(held);
+        assert_eq!(leftovers(root.path()).len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remount_reacquires_only_the_original_uncontended_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let mut active = Autosave::create(root.path(), "Open").unwrap();
+        active.write(&Session::default(), None, None).unwrap();
+        let path = active.dir.join(LOCK);
+        // Model loss of the kernel lock while retaining the cached file identity.
+        active.lock.as_ref().unwrap().as_file().unlock().unwrap();
+        let other = std::fs::File::open(&path).unwrap();
+        other.try_lock().unwrap();
+        assert!(active.relock_after_remount().is_err());
+        drop(other);
+        active.relock_after_remount().unwrap();
+        assert!(leftovers(root.path()).is_empty());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"another owner").unwrap();
+        assert!(active.relock_after_remount().is_err());
+        active.discard();
+        assert_eq!(std::fs::read(&path).unwrap(), b"another owner");
     }
 
     #[cfg(unix)]
