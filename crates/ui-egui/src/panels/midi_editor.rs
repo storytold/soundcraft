@@ -2615,6 +2615,28 @@ mod tests {
         }
     }
 
+    /// With no MIDI clip to open, the editor says to select one: the audio selected in the tracks stays.
+    #[test]
+    fn delete_and_cut_over_a_midi_editor_without_a_clip_take_nothing() {
+        for (view, clips) in VIEWS.iter().flat_map(|v| [(v, true), (v, false)]) {
+            for (key, modifiers) in [(egui::Key::Backspace, Modifiers::NONE), (egui::Key::X, Modifiers::COMMAND)] {
+                let (mut rig, _) = second_clip_in(view, &[60]);
+                rig.app.run("track.new", json!({"name": "Take", "format": "mono"})).unwrap();
+                let tone = json!({"process": "signal_generator", "tracks": ["Take"], "params": {"freq": 440.0}, "start": 0, "end": 48_000});
+                rig.app.run("audiosuite.process", tone).unwrap();
+                let audio = rig.app.engine.session().track_by_name("Take").unwrap().clips()[0].id;
+                let select = if clips { json!({"clips": [audio]}) } else { json!({"tracks": ["Take"], "start": 0, "end": 24_000, "exact": true}) };
+                rig.app.run("edit.select", select).unwrap();
+                rig.frame(vec![]);
+                assert_eq!(target_clip(&rig.app), None);
+                let before = rig.app.engine.session().tracks.clone();
+                press(&mut rig, key, modifiers);
+                assert!(rig.app.engine.session().tracks == before, "{view}, {key:?}, a clip selected {clips}");
+                assert_eq!(rig.app.ui.status, "Select a MIDI clip.", "{view}, {key:?}");
+            }
+        }
+    }
+
     /// A locked clip stays, and stays selected: once it is unlocked, the same key takes it.
     #[test]
     fn delete_and_cut_over_a_midi_editor_keep_a_locked_clip_selected() {

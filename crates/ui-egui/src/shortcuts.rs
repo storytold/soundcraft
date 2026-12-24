@@ -470,8 +470,8 @@ fn run_shortcut(app: &mut SoundApp, id: &str) {
 }
 
 /// Select All, Clear and Cut with the pointer over a MIDI editor, or a Step Sequencer cell or fret focused, stay inside the clip it has open,
-/// whatever else is selected: the other clips are out of sight there. False when `id` is another
-/// command, or no editor with a clip is under the pointer.
+/// whatever else is selected: the other clips are out of sight there. With no clip open, Clear and Cut take
+/// nothing and say so. False when `id` is another command, or no editor is under the pointer.
 fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
     use crate::panels::midi_editor::target_clip;
     if !matches!(id, "edit.select_all" | "edit.clear" | "edit.cut") {
@@ -485,7 +485,14 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
     if !docked && !listed {
         return false;
     }
-    let Some(open) = target_clip(app) else { return false };
+    let Some(open) = target_clip(app) else {
+        if id == "edit.select_all" {
+            return false;
+        }
+        // Nothing is open here, and what is selected in the tracks isn't what the pointer is on.
+        app.ui.status = crate::localization::text("Select a MIDI clip.").into();
+        return true;
+    };
     if id == "edit.select_all" {
         let _ = app.run("edit.select", json!({"clips": [open]}));
         if docked && piano_roll_shown(app) {
