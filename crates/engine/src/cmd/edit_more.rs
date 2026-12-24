@@ -756,9 +756,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
             Dest::New | Dest::Duplicate => {
                 let mut clips: Vec<Clip> =
                     if dest == Dest::Duplicate { s.track(*t).map(|tr| tr.clips().to_vec()).unwrap_or_default() } else { Vec::new() };
-                for c in &mut clips {
-                    c.id = crate::clip_effects::id_for_copy(s, c.id);
-                }
+                ops::renew_ids(s, &mut clips);
                 let Some(tr) = s.track_mut(*t) else { continue };
                 let name = format!("{}.{:02}", tr.name, tr.playlists.len() + 1);
                 tr.playlists.push(Playlist { name, clips });
@@ -767,14 +765,17 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
         };
         // A move carries only what it clears from the main playlist; locked clips stay there.
         let clips = if mv { ops::take_range(s, *t, r) } else { ops::copy_range(s, *t, r) };
+        let performances = ops::copied_performances(s, *t, r, &clips);
         let main = s.track(*t).map_or(0, |tr| tr.active_playlist);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = idx;
         }
-        for mut c in clips {
+        for (mut c, performance) in clips.into_iter().zip(performances) {
             c.id = crate::clip_effects::id_for_copy(s, c.id);
             c.start = c.start.saturating_add(r.start);
+            let id = c.id;
             ops::place_clip(s, *t, c);
+            ops::keep_performances(s, &[id], vec![performance]);
         }
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = main;

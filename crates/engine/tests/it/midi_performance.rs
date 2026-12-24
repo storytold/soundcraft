@@ -366,3 +366,70 @@ fn a_note_edited_since_goes_by_when_it_was_played() {
     restore(&mut e, &clips);
     assert_eq!(heard(&e, track), [(60, 20), (60, 1000)]);
 }
+
+/// Make playlist `index` the track's main one.
+fn show_playlist(e: &mut Engine, track: TrackId, index: usize) {
+    e.execute("track.playlist_select", &json!({"track": track, "index": index})).unwrap();
+}
+
+#[test]
+fn copies_on_another_playlist_restore_the_performance() {
+    let played = [(60, 20), (62, 1900), (64, 2900)];
+    let commands = [
+        "track.playlist_duplicate",
+        "edit.copy_to_new_playlist",
+        "edit.copy_to_duplicate_playlist",
+        "edit.move_to_new_playlist",
+        "edit.move_to_duplicate_playlist",
+    ];
+    for command in commands {
+        let (mut e, track, id) = quantized_take(&played);
+        let before = e.session().midi_originals.clone();
+        e.execute(command, &json!({"tracks": [track], "start": at(0), "end": at(7680)})).unwrap();
+        // Saved and opened again.
+        let saved = serde_json::to_string(e.session()).unwrap();
+        let mut opened: Session = serde_json::from_str(&saved).unwrap();
+        opened.edit.edit_mode = EditMode::Slip;
+        let mut o = Engine::new(opened);
+        show_playlist(&mut o, track, 1);
+        let copy = clip_ids(&o, track);
+        assert!(copy.len() == 1 && copy != [id], "{command}");
+        restore(&mut o, &copy);
+        assert_eq!(heard(&o, track), played, "{command}");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.session().midi_originals, before, "{command}: undo");
+    }
+}
+
+#[test]
+fn comping_part_of_a_take_brings_that_part_of_the_performance() {
+    // The second note was played just before the line it now sits on, and the third just after it.
+    let played = [(60, 20), (62, 1900), (64, 3860), (65, 5000)];
+    let (mut e, track, _) = quantized_take(&played);
+    e.execute("track.playlist_new", &json!({"track": track})).unwrap();
+    // Two parts of the take that meet at the second note's line.
+    for (start, end) in [(0, 1920), (1920, 4800)] {
+        e.execute("track.playlist_promote", &json!({"track": track, "playlist": 0, "start": at(start), "end": at(end)})).unwrap();
+    }
+    let clips = clip_ids(&e, track);
+    assert_eq!(clips.len(), 2);
+    restore(&mut e, &clips);
+    // Every note once, and none from past the end.
+    assert_eq!(heard(&e, track), [(60, 20), (62, 1920), (64, 3860)]);
+    // The take itself keeps its whole performance.
+    show_playlist(&mut e, track, 0);
+    let whole = clip_ids(&e, track);
+    restore(&mut e, &whole);
+    assert_eq!(heard(&e, track), played);
+}
+
+#[test]
+fn a_copy_cut_between_two_ticks_restores_only_what_it_showed() {
+    // The second note is shown past the cut, but was played before it.
+    let (mut e, track, _) = quantized_take(&[(60, 20), (62, 1900)]);
+    e.execute("edit.copy_to_new_playlist", &json!({"tracks": [track], "start": at(0), "end": at(1910) + 10})).unwrap();
+    let copy = clip_ids(&e, track);
+    assert_eq!(heard(&e, track), [(60, 0)]);
+    restore(&mut e, &copy);
+    assert_eq!(heard(&e, track), [(60, 20)]);
+}

@@ -643,6 +643,56 @@ pub fn copy_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
     out
 }
 
+/// Give each clip a new id, for a copy of its whole playlist, along with a copy of its Clip Effects and its kept performance.
+pub(crate) fn renew_ids(s: &mut Session, clips: &mut [Clip]) {
+    for c in clips {
+        let copy = crate::clip_effects::id_for_copy(s, c.id);
+        let old = std::mem::replace(&mut c.id, copy);
+        if let Some(played) = s.midi_originals.get(&old.0).cloned() {
+            s.midi_originals.insert(c.id.0, played);
+        }
+    }
+}
+
+/// The kept performance for each of `parts`, which [`copy_range`] took from `range` of the track's active
+/// playlist: the clip's own, cut where the part is cut. Notes past the part's end stay, as the part keeps its
+/// own. Give them to the pasted copies with [`keep_performances`].
+pub(crate) fn copied_performances(s: &Session, track: TrackId, range: Range, parts: &[Clip]) -> Vec<Option<Sequence>> {
+    let t = TimeCtx::of(s);
+    let clips = s.track(track).map_or(&[][..], |tr| tr.clips());
+    let performance = |part: &Clip| {
+        let mut own = Performances::from([(part.id.0, s.midi_originals.get(&part.id.0)?.clone())]);
+        let clip = clips.iter().find(|c| c.id == part.id)?;
+        let (start, end) = (range.start.saturating_add(part.start), range.start.saturating_add(part.end()));
+        trim_performance(&mut own, clip, start, t);
+        let mut played = own.remove(&part.id.0)?;
+        if end < clip.end()
+            && let ClipContent::Midi { sequence } = &part.content
+        {
+            let cut = t.ticks(end).saturating_sub(t.ticks(start));
+            let shown = shown_starts(&played, sequence, &[cut]);
+            for (n, &at) in played.notes.iter_mut().zip(&shown).filter(|(n, _)| n.start >= 0) {
+                if at < cut {
+                    // One played just after the cut stays before it.
+                    n.start = n.start.min(cut.saturating_sub(1)).max(0);
+                } else if n.start < cut {
+                    // One played just before the cut belongs after it, where it is shown.
+                    n.length = length_after_cut(n, n.start.saturating_sub(at));
+                    n.start = at;
+                }
+            }
+            played.sort();
+        }
+        Some(played)
+    };
+    parts.iter().map(performance).collect()
+}
+
+/// Keep `performances` (from [`copied_performances`]) for the copies `ids`, in the same order.
+pub(crate) fn keep_performances(s: &mut Session, ids: &[ClipId], performances: Vec<Option<Sequence>>) {
+    s.midi_originals.extend(ids.iter().zip(performances).filter_map(|(id, played)| Some((id.0, played?))));
+}
+
 /// The material [`clear_range`] removes from `range`: [`copy_range`] without the time- and edit-locked
 /// clips, which it keeps whole. Cut and the Move Selection commands carry this, so a move never leaves a
 /// locked clip in place and also puts a copy of it elsewhere.
