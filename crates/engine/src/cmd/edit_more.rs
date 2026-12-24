@@ -128,10 +128,10 @@ pub fn specs() -> Vec<CommandSpec> {
             paste_to_current_automation
         ),
         cmd!(noundo "edit.play_timeline", "Play Timeline", ["Edit", "Selection"], None, "{} — plays the timeline selection", always, |e, _| {
-            let s = e.session();
-            let r = if s.edit.timeline_selection.is_empty() { s.edit.selection } else { s.edit.timeline_selection };
+            let edit = &e.session().edit;
+            let r = if edit.link_timeline_edit { edit.selection } else { edit.timeline_selection };
             e.transport_requests.push(TransportRequest::Locate(r.start));
-            e.transport_requests.push(TransportRequest::Play);
+            e.transport_requests.push(TransportRequest::PlayRange(r));
             Ok(json!({"start": r.start, "end": r.end}))
         }),
         cmd!(
@@ -247,6 +247,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{tracks?} — folds all clip gain into volume automation",
             has_selection,
             coalesce_clip_gain_to_volume
+        ),
+        cmd!(
+            "edit.automation_trim_to_current",
+            "Trim to Current",
+            ["Edit", "Automation"],
+            None,
+            "{tracks?, start?, end?} — edit.automation_trim_to_all for the parameter each track shows (volume if its view is no parameter)",
+            has_range,
+            |e, p| trim_glide_shown(e, p, false, "edit.automation_trim_to_current")
+        ),
+        cmd!(
+            "edit.automation_glide_to_current",
+            "Glide to Current",
+            ["Edit", "Automation"],
+            None,
+            "{tracks?, start?, end?} — edit.automation_glide_to_all for the parameter each track shows (volume if its view is no parameter)",
+            has_range,
+            |e, p| trim_glide_shown(e, p, true, "edit.automation_glide_to_current")
         ),
         cmd!(
             "edit.automation_trim_to_all",
@@ -465,7 +483,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "edit.paste_merge_midi";
     let tracks = tracks_required(e, id, p)?;
     let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
-    let cb = super::edit::clipboard_for_paste(e);
+    let cb = super::edit::clipboard_for_paste(e, id, tracks.len(), Samples::MAX)?;
     let s = e.session_mut();
     let tempo = s.tempo.clone();
     let sr = s.sample_rate;
@@ -698,22 +716,20 @@ fn snap(e: &mut Engine, p: &Value, next: bool) -> Result<Value> {
     let mut order: Vec<(ClipId, Samples)> = ids.iter().filter_map(|id| s.find_clip(*id).map(|(_, c)| (*id, c.start))).collect();
     // Snap the clip nearest the destination first so neighbours stay put.
     order.sort_by_key(|x| if next { -x.1 } else { x.1 });
-    let mut moved = 0;
-    for (id, _) in order {
-        let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { continue };
+    let order: Vec<ClipId> = order.into_iter().map(|(id, _)| id).collect();
+    // Each clip snaps against where the ones before it have landed; their automation is read first.
+    let moved = ops::move_clips_in_turn(s, &order, |s, id| {
+        let (t, c) = s.find_clip(id)?;
         // Selected neighbours are real destinations. Ignoring them made Snap to Next
         // pile every selected clip onto the same later clip, and Snap to Previous
         // leave the gap between the selected clips in place.
-        let others = s.track(t).map(|tr| tr.clips().iter().filter(|x| x.id != id).cloned().collect::<Vec<_>>()).unwrap_or_default();
-        let delta = if next {
+        let others = s.track(t).map(|tr| tr.clips().iter().filter(|x| x.id != id).collect::<Vec<_>>()).unwrap_or_default();
+        if next {
             others.iter().filter(|x| x.start >= c.end()).map(|x| x.start).min().map(|st| st - c.end())
         } else {
-            others.iter().filter(|x| x.end() <= c.start).map(Clip::end).max().map(|en| en - c.start)
-        };
-        if let Some(d) = delta.filter(|d| *d != 0) {
-            moved += ops::move_clips(s, &[id], d, &[]);
+            others.iter().filter(|x| x.end() <= c.start).map(|x| x.end()).max().map(|en| en - c.start)
         }
-    }
+    });
     Ok(json!({"moved": moved}))
 }
 
@@ -948,6 +964,23 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
     Ok(json!({"lanes": lanes}))
 }
 
+/// [`trim_glide`] for the one parameter each track shows, as Write to Current picks it.
+fn trim_glide_shown(e: &mut Engine, p: &Value, glide: bool, id: &str) -> Result<Value> {
+    let tracks = tracks_required(e, id, p)?;
+    let r = nonempty_range(e, p, id)?;
+    let s = e.session_mut();
+    let mut lanes = 0;
+    for t in &tracks {
+        let Some(tr) = s.track_mut(*t) else { continue };
+        let shown = AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume);
+        if trim_params(tr, false).contains(&shown) {
+            trim_lane(tr, &shown, r, glide);
+            lanes += 1;
+        }
+    }
+    Ok(json!({"lanes": lanes}))
+}
+
 fn has_marker_clipboard(e: &Engine) -> std::result::Result<(), String> {
     if e.clipboard.markers.is_empty() { Err("no markers on the clipboard".into()) } else { Ok(()) }
 }
@@ -1152,6 +1185,32 @@ mod tests {
         let l = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
         assert!((l.value_at(450, 0.0)).abs() < 1e-3);
         assert!((l.value_at(700, 0.0) + 10.0).abs() < 1e-3);
+    }
+
+    /// Trim keeps the shape of the curve in the selection and Glide ramps through it, on the lane the track shows only.
+    #[test]
+    fn trim_and_glide_to_current_change_the_shown_lane_only() {
+        for (id, want) in [("edit.automation_trim_to_current", [0.0, 4.0]), ("edit.automation_glide_to_current", [-10.0, -5.0])] {
+            let (mut e, t, _) = session_with_clips(&[(0, 1000)]);
+            for (param, at, value) in [("volume", 0, -10.0), ("volume", 100, -10.0), ("volume", 300, -2.0), ("pan", 0, -1.0)] {
+                e.execute("automation.set_point", &json!({"track": t.0, "param": param, "at": at, "value": value})).unwrap();
+            }
+            e.execute("mix.volume", &json!({"db": 0.0})).unwrap();
+            let pan = e.session().track(t).unwrap().lane(&AutoParam::Pan(0)).unwrap().clone();
+            let r = e.execute(id, &json!({"start": 100, "end": 300})).unwrap();
+            let volume = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+            let got = [100, 200].map(|at| volume.value_at(at, 0.0));
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.1), "{id}: {got:?}");
+            assert_eq!(e.session().track(t).unwrap().lane(&AutoParam::Pan(0)), Some(&pan), "{id}");
+            assert_eq!(r["lanes"], 1, "{id}");
+
+            // A mute is on or off, so there is nothing to shift or ramp.
+            e.execute("automation.set_point", &json!({"track": t.0, "param": "mute", "at": 0, "value": 1.0})).unwrap();
+            e.execute("track.view", &json!({"track": t.0, "view": "mute"})).unwrap();
+            let before = e.session_arc();
+            assert_eq!(e.execute(id, &json!({"start": 100, "end": 300})).unwrap()["lanes"], 0, "{id}");
+            assert_eq!(e.session_arc(), before, "{id}");
+        }
     }
 
     #[test]

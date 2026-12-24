@@ -16,6 +16,7 @@ use std::sync::Arc;
 mod automation;
 mod clips;
 mod drag;
+pub(crate) mod file_drop;
 mod gain_line;
 mod header;
 mod input;
@@ -23,6 +24,7 @@ mod layout;
 mod overlay;
 mod rulers;
 mod scroll;
+mod start_hint;
 mod track_markers;
 mod tracks;
 mod universe;
@@ -105,6 +107,13 @@ fn dock_tabs(app: &mut SoundApp, ui: &mut Ui) {
     }
 }
 
+/// The right end of the status bar: the undo label, then the frame time when the option is on, however slow the
+/// frames are (a slow frame is what the readout is for). While the app is idle, frames are only drawn every quarter
+/// second or so, and the readout counts those gaps too.
+fn status_right(undo: String, show_frame_time: bool, frame_ms: f32) -> String {
+    if show_frame_time { crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = frame_ms) } else { undo }
+}
+
 /// The session's details and the last message on the left, wrapped to the room the undo readout
 /// leaves, so a long message (what inserting on many tracks skipped) stays on screen; the bar grows
 /// to fit it.
@@ -124,7 +133,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
     let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
-    let right = if app.frame_ms < 50.0 { crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = app.frame_ms) } else { undo };
+    let right = status_right(undo, app.ui.show_frame_time, app.frame_ms);
     let right = ui.painter().layout_no_wrap(right, regular(11.0), t.text_dim);
     let left = ui.painter().layout(left, regular(11.0), t.text_dim, (ui.available_width() - right.size().x - 40.0).max(80.0));
     let height = (left.size().y + 8.0).max(22.0);
@@ -237,6 +246,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let header = Rect::from_min_max(full.min, pos2(tl.min.x, tl.max.y));
     let rulers_rect = Rect::from_min_max(pos2(full.min.x, full.min.y), pos2(full.max.x, tl.min.y));
     app.edit_layout.body = [full.min.x, full.min.y, full.max.x, full.max.y];
+    app.file_drops.timeline(tl, ui.clip_rect());
     app.edit_layout.timeline = [tl.min.x, tl.min.y, tl.max.x, tl.max.y];
     follow_zoom_toggle(app);
     ui.painter().rect_filled(full, 0.0, t.window_bg);
@@ -298,12 +308,14 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     if empty.height() > 4.0 {
         let resp = ui.interact(empty, ui.scope_id().with("empty"), Sense::click());
         if resp.double_clicked() {
-            let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+            let _ = crate::dialogs::open_or_refuse(app, "track.new");
         } else if resp.clicked() {
             let _ = app.run("edit.select_none", json!({}));
         }
     }
     overlay(app, ui, tl, Rect::from_min_max(pos2(tl.min.x, rulers_rect.min.y), tl.max));
+    // An empty session offers the ways to start over the timeline.
+    start_hint::show(app, ui, empty);
     let _ = header;
     // Horizontal scrollbar.
     let sb = Rect::from_min_max(pos2(tl.min.x, tl.max.y), pos2(tl.max.x, full.max.y));
@@ -315,8 +327,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         let frac = tl.height() / content_h;
         let off = app.edit_layout.scroll_y / content_h;
         let thumb = Rect::from_min_size(pos2(vs.min.x + 2.0, vs.min.y + vs.height() * off), vec2(vs.width() - 4.0, (vs.height() * frac).max(20.0)));
-        ui.painter().rect_filled(thumb, 3.0, t.button_hi);
         let resp = ui.interact(vs, ui.scope_id().with("vscroll"), Sense::drag());
+        ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
         if resp.dragged() {
             app.edit_layout.scroll_by(resp.drag_delta().y / frac, tl.height());
         }
