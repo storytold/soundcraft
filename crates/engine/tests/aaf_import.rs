@@ -2599,15 +2599,19 @@ fn long_names_and_taken_track_names_import_with_a_notice() {
         second.number = 2;
         let mut third = second.clone();
         (third.number, third.name) = (3, long.clone());
-        c.tracks.extend([second, third]);
+        let mut fourth = third.clone();
+        fourth.number = 4;
+        c.tracks.extend([second, third, fourth]);
         f.write(&Document { compositions: vec![c], sources: vec![source], ..Default::default() });
         let mut e = Engine::default();
         let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
         assert_eq!(p["plan"].get("embedded_aaf").is_some(), embedded, "{p}");
-        let r = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2]})).unwrap();
+        let r = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2, 3]})).unwrap();
         let s = e.session();
         let names: Vec<&str> = s.tracks.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["A1", "A1 1", &long[..MAX_NAME_CHARS]]);
+        assert_eq!(names[..3], ["A1", "A1 1", &long[..MAX_NAME_CHARS]]);
+        // Cut back to the length a session holds when it is opened again, it would be the third one's name.
+        assert!(names[3].len() <= MAX_NAME_CHARS && names[3] != names[2], "{}", names[3]);
         let kept = s.tracks.iter().flat_map(|t| t.clips()).map(|c| &c.name).chain(s.sources.iter().map(|s| &s.name)).chain([&s.name]);
         assert!(kept.into_iter().all(|n| long.starts_with(n.as_str()) && n.len() == MAX_NAME_CHARS), "{embedded}");
         let said = |what: &str| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(what));

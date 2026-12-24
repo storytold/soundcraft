@@ -7,7 +7,7 @@ mod linked;
 use crate::{Engine, EngineError, Result};
 use serde_json::{Value, json};
 use soundcraft_interchange::{Imported, Plan, build_session};
-use soundcraft_model::{ClipContent, ClipId, MarkerId, Session, SourceAudio, SourceId, TrackId};
+use soundcraft_model::{ClipContent, ClipId, MAX_NAME_CHARS, MarkerId, Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
 use std::{
     collections::{HashMap, HashSet},
@@ -151,7 +151,13 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
     let (mut track_ids, mut renamed) = (Vec::new(), Vec::new());
     for mut track in incoming.tracks {
         track.id = TrackId(target.alloc());
-        let name = target.unique_track_name(&track.name);
+        let mut name = target.unique_track_name(&track.name);
+        if name.chars().nth(MAX_NAME_CHARS).is_some() {
+            // Its number makes it too long, and cut back it would be the taken name again.
+            let mut base = track.name.clone();
+            soundcraft_model::truncate_chars(&mut base, MAX_NAME_CHARS - 8);
+            name = target.unique_track_name(&base);
+        }
         if name != track.name {
             renamed.push(format!("Track {} is renamed to {name}", track.name));
         }
