@@ -325,3 +325,19 @@ fn a_step_edit_maps_each_note_to_its_new_index() {
     let r = set(&mut e, clip, 36, 0, false);
     assert_eq!(r["note_map"], json!([]));
 }
+
+/// A file keeps one of the notes that start together on one pitch: at the velocity the step shows and plays here,
+/// quieter or louder than the other note's.
+#[test]
+fn an_exported_file_has_the_velocity_of_a_step() {
+    for velocity in [40, 110] {
+        let (mut e, clip) = fixture();
+        for other in [76, 100] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 2 * SIXTEENTH, "velocity": other})).unwrap();
+        }
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": velocity})).unwrap();
+        let file = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(&e, None).unwrap()).unwrap();
+        let notes: Vec<u8> = file.tracks.iter().flat_map(|t| &t.sequence.notes).map(|n| n.velocity).collect();
+        assert_eq!(notes, [velocity]);
+    }
+}

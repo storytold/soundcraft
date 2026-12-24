@@ -662,6 +662,11 @@ pub(super) fn sort_tracked(seq: &mut Sequence) -> Vec<usize> {
     new_of
 }
 
+/// [`sort_tracked`] for a sequence whose old indices nobody holds.
+pub(crate) fn sort_edited_notes(seq: &mut Sequence) {
+    sort_tracked(seq);
+}
+
 /// Puts the notes in order by `key` with a stable sort, so notes it ties keep their places, and
 /// returns the new index of every note by its old index. An edit that leaves every note where it
 /// starts uses a key without velocity: of two notes that start together on one pitch, the next edit
