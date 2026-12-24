@@ -341,6 +341,13 @@ pub(crate) fn close_name(app: &mut SoundApp) {
     }
 }
 
+/// [`close_name`], unless the editor is still shown.
+pub(crate) fn close_name_if_hidden(app: &mut SoundApp) {
+    if !app.ui.show_midi_editor {
+        close_name(app);
+    }
+}
+
 /// After Undo or Redo: a name being typed is dropped, as the Rename Clip dialog is. Kept later, it
 /// would be a new edit, which clears what Redo can bring back; and its clip can be gone, and a new
 /// one get the same id.

@@ -67,7 +67,7 @@ struct Row {
     instrument: bool,
 }
 
-/// The rows `plugin_search` shows for `query`, computed from the same caches so the test can move
+/// The rows an insert menu's search shows for `query` on a track that hosts an instrument, computed from the same caches so the test can move
 /// to a row that actually exists instead of assuming that only built-ins are installed.
 fn search_rows(query: &str) -> Vec<Row> {
     let mut rows = Vec::new();
@@ -76,11 +76,16 @@ fn search_rows(query: &str) -> Vec<Row> {
     rows
 }
 
+/// A name as a list of both kinds shows it: an instrument says that it is one.
+fn marked(name: &str, instrument: bool) -> String {
+    if instrument { format!("{name} — Instrument") } else { name.to_string() }
+}
+
 fn collect_rows(instruments: bool, query: &str, rows: &mut Vec<Row>) {
     let mut built: Vec<&soundcraft_dsp::PluginInfo> =
         soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && p.name.to_lowercase().contains(query)).collect();
     built.sort_by_key(|p| p.name.to_lowercase());
-    rows.extend(built.iter().map(|p| Row { id: p.id.to_string(), label: p.name.to_string(), instrument: instruments }));
+    rows.extend(built.iter().map(|p| Row { id: p.id.to_string(), label: marked(p.name, instruments), instrument: instruments }));
 
     let mut hosted: Vec<(String, String, String, &str)> = Vec::new();
     for d in soundcraft_clap_host::cached().into_iter().flatten().filter(|d| d.is_instrument == instruments) {
@@ -95,6 +100,7 @@ fn collect_rows(instruments: bool, query: &str, rows: &mut Vec<Row>) {
     hosted.retain(|(_, name, vendor, _)| name.to_lowercase().contains(query) || vendor.to_lowercase().contains(query));
     hosted.sort_by_cached_key(|(_, name, _, format)| (name.to_lowercase(), *format));
     rows.extend(hosted.into_iter().map(|(id, name, vendor, format)| {
+        let name = marked(&name, instruments);
         let label = if vendor.is_empty() { format!("{name} ({format})") } else { format!("{name} — {vendor} ({format})") };
         Row { id, label, instrument: instruments }
     }));
@@ -191,8 +197,8 @@ fn an_instrument_menu_searches_as_soon_as_it_opens() {
     h.state_mut().ui.mix_views.push("instruments".into());
     h.run_steps(2);
     // A new instrument track has a built-in instrument: a click opens its window (#2242), and
-    // right-click opens the picker, as on a used insert.
-    h.get_by_label("Instrument for Keys").click_secondary();
+    // right-click opens the picker, as on a used insert. The slot's name starts with the instrument it holds.
+    h.get_by_label_contains("Instrument for Keys").click_secondary();
     h.run_steps(3);
     type_text(&mut h, "drum");
     press(&mut h, Key::Enter);

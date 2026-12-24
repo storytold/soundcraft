@@ -111,6 +111,8 @@ impl SoundApp {
         let os = (self.ui.theme == crate::theme::ThemeMode::System).then(|| crate::theme::os_theme(ctx, raw.system_theme));
         self.frame_os_theme = os.map(|os| (ctx.cumulative_frame_nr(), os));
         let light = crate::theme::wants_light(self.ui.theme, os.flatten());
+        // The same goes for the custom look: put it in force before the root takes the theme.
+        self.sync_look();
         embed::before_input(ctx, |output| self.frame_input(output, mac, light));
     }
 
