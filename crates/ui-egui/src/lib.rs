@@ -29,13 +29,18 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod localization;
+pub mod look;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
 pub mod menus;
 pub mod mix_window;
+mod name_fit;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
+pub mod plugin_browser;
+pub mod plugin_manager;
+pub mod plugin_slot;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
@@ -52,7 +57,7 @@ use soundcraft_model::TrackId;
 use soundcraft_playback::record::Trouble;
 use soundcraft_playback::{OutputTrouble, Player};
 use soundcraft_time::{Range, Samples};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 
 pub use control::ControlRequest;
@@ -72,6 +77,7 @@ mod capture;
 mod services;
 mod solo_mute;
 mod state;
+mod track_reorder;
 
 #[cfg(test)]
 mod exit_hook_tests;
@@ -80,7 +86,8 @@ mod exit_hook_tests;
 use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_status};
 pub use channel_titles::{os_title, os_title_with_section};
 pub use services::Services;
-pub use state::{DragSource, MainWindow};
+pub use state::{DragSource, InsertDrag, InstrumentDrag, MainWindow, SendDrag};
+pub use track_reorder::DROP_MARKER_WIDTH;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
@@ -115,6 +122,12 @@ pub struct UiState {
     pub show_memory_locations: bool,
     pub show_big_counter: bool,
     pub show_undo_history: bool,
+    /// The Plugin Manager window.
+    pub show_plugins: bool,
+    /// The Plugin Browser window.
+    pub show_plugin_browser: bool,
+    /// The slot panel, filling an empty insert slot.
+    pub show_plugin_slot: bool,
     pub show_session_info: bool,
     pub show_audio_health: bool,
     pub show_about: bool,
@@ -144,14 +157,44 @@ pub struct UiState {
     pub output_window: Option<TrackId>,
     pub audiosuite: Option<String>,
     pub status: String,
+    /// A status message screen readers should hear: published as a live region while the status
+    /// line still shows it (see `app::status_live_region`).
+    #[serde(skip)]
+    pub announcement: String,
+    /// How many announcements were made: each gets a live region of its own, so a message the same
+    /// as the last one is heard again.
+    #[serde(skip)]
+    pub announcements: u64,
     pub show_automation: bool,
     pub show_color_palette: bool,
+    /// Color Palette's Hold: the swatch marked as chosen stays on `color_palette_held` while the selection changes.
+    #[serde(skip)]
+    pub color_palette_hold: bool,
+    /// The colour Hold keeps marked: the selected track's when Hold went on, then whatever the palette applies.
+    #[serde(skip)]
+    pub color_palette_held: Option<[u8; 3]>,
+    /// What the Color Palette colours.
+    #[serde(skip)]
+    pub color_palette_target: crate::panels::PaletteTarget,
+    /// The group or memory location id the Color Palette colours, when it colours one.
+    #[serde(skip)]
+    pub color_palette_item: Option<u64>,
     pub show_disk_usage: bool,
     pub show_system_usage: bool,
+    /// The status bar shows the UI frame time, a readout for debugging, at any value (idle gaps between frames count
+    /// too); Window › System Usage always shows it. A preference, not part of the layout: recalling a window
+    /// configuration keeps the current one.
+    pub show_frame_time: bool,
     pub show_task_manager: bool,
     pub show_metadata: bool,
     pub show_event_list: bool,
     pub show_midi_keyboard: bool,
+    /// The Event menu asked for the Step Sequencer: its grid takes the keyboard focus on its next frame.
+    #[serde(skip)]
+    pub focus_step_grid: bool,
+    /// The MIDI Editor was asked for while it may be a tab behind another panel: brought to the front on the next layout sync.
+    #[serde(skip)]
+    pub reveal_midi_editor: bool,
     pub show_workspace: bool,
     pub show_configurations: bool,
     pub show_playback_engine: bool,
@@ -159,6 +202,8 @@ pub struct UiState {
     /// live in [`preferences::PreferencesState`] and are discarded when the window closes.
     pub show_preferences: bool,
     pub preferences_page: preferences::PreferencesPage,
+    /// Includes disabled controls in Preferences when explicitly enabled.
+    pub show_unavailable_preferences: bool,
     pub preferences_window_pos: Option<[f32; 2]>,
     pub reduce_visual_effects: preferences::ReduceVisualEffects,
     pub undo_levels: usize,
@@ -180,18 +225,26 @@ pub struct UiState {
     pub show_time_ops: bool,
     pub show_midi_ops: bool,
     pub show_rtp: bool,
+    pub show_midi_offsets: bool,
     pub show_score: bool,
     pub show_search: bool,
     /// Window › Video, Window › Video Universe, timecode burn-in in the Video window.
     pub show_video: bool,
     pub show_video_universe: bool,
     pub video_burn_in: bool,
+    /// The Video window is an OS window of its own (Window › Video in Separate Window), full screen or not,
+    /// at the place it was last left: `[x, y, width, height]` in points.
+    pub video_separate: bool,
+    pub video_fullscreen: bool,
+    pub video_window_rect: Option<[f32; 4]>,
     pub workspace_dir: String,
     pub configurations: Vec<(String, Value)>,
     /// Interface language (`ui.language`).
     pub language: localization::Language,
     /// Appearance (`ui.theme`): dark by default, light or follow the system on request.
     pub theme: theme::ThemeMode,
+    /// The user's own colours over SoundCraft's theme (`ui.theme.color`, Window › UI Customization).
+    pub custom_look: look::CustomLook,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
     pub window_size: [f32; 2],
@@ -199,6 +252,22 @@ pub struct UiState {
     pub ui_scale: f32,
     /// MIDI input ports switched off in Setup, by name (all others are used).
     pub midi_inputs_off: Vec<String>,
+}
+
+impl UiState {
+    /// Has screen readers hear the status line's current message (see `app::status_live_region`),
+    /// again even when it is the same as the last one.
+    pub(crate) fn announce_status(&mut self) {
+        self.announcement.clone_from(&self.status);
+        self.announcements += 1;
+    }
+
+    /// Puts `message` on the status line and has screen readers hear it ([`Self::announce_status`]);
+    /// the same message again is heard again.
+    pub fn say(&mut self, message: String) {
+        self.status = message;
+        self.announce_status();
+    }
 }
 
 impl Default for UiState {
@@ -215,6 +284,9 @@ impl Default for UiState {
             show_memory_locations: false,
             show_big_counter: false,
             show_undo_history: false,
+            show_plugins: false,
+            show_plugin_browser: false,
+            show_plugin_slot: false,
             show_session_info: false,
             show_audio_health: false,
             show_about: false,
@@ -231,19 +303,29 @@ impl Default for UiState {
             output_window: None,
             audiosuite: None,
             status: String::new(),
+            announcement: String::new(),
+            announcements: 0,
             show_automation: false,
             show_color_palette: false,
+            color_palette_hold: false,
+            color_palette_held: None,
+            color_palette_target: crate::panels::PaletteTarget::Tracks,
+            color_palette_item: None,
             show_disk_usage: false,
             show_system_usage: false,
+            show_frame_time: false,
             show_task_manager: false,
             show_metadata: false,
             show_event_list: false,
             show_midi_keyboard: false,
+            focus_step_grid: false,
+            reveal_midi_editor: false,
             show_workspace: false,
             show_configurations: false,
             show_playback_engine: false,
             show_preferences: false,
             preferences_page: preferences::PreferencesPage::default(),
+            show_unavailable_preferences: false,
             preferences_window_pos: None,
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
@@ -260,15 +342,20 @@ impl Default for UiState {
             show_time_ops: false,
             show_midi_ops: false,
             show_rtp: false,
+            show_midi_offsets: false,
             show_score: false,
             show_search: false,
             show_video: false,
             show_video_universe: false,
             video_burn_in: false,
+            video_separate: false,
+            video_fullscreen: false,
+            video_window_rect: None,
             workspace_dir: String::new(),
             configurations: Vec::new(),
             language: localization::Language::default(),
             theme: theme::ThemeMode::Dark,
+            custom_look: look::CustomLook::default(),
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,
@@ -314,6 +401,48 @@ impl MeterDisplay {
     }
 }
 
+/// What an automation pass needs to end a stretch of writing: the curve each lane had before the
+/// pass wrote it, to step or glide back to, and the levels the pass started with.
+#[derive(Default)]
+pub(crate) struct WritePass {
+    /// Lanes being written now, by track and lane id, with the curve they had before.
+    pub(crate) writing: std::collections::HashMap<(TrackId, String), soundcraft_model::AutomationLane>,
+    /// Each track's fader and send levels when the pass started: what a lane with no points played.
+    pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
+    /// Where each lane being written started: its pin to the old curve sits one sample before.
+    pub(crate) began: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
+    /// A fader still held when the loop wrapped writes nothing until it is let go and grabbed again.
+    pub(crate) held_over_wrap: bool,
+    /// Lanes let go of in Touch this round: the curve they had before, and where their glide back
+    /// to it ends. Stop or the loop end cuts a glide still running, and a lane grabbed again
+    /// returns to that same curve.
+    pub(crate) returning: Vec<((TrackId, String), soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
+    /// Each send slot's `Engine::send_generation` as the pass last saw a send in it: a different one is another send.
+    pub(crate) send_gens: std::collections::HashMap<(TrackId, usize), u64>,
+    /// What the pass held for a send that another send took the slot of, by track, slot and the generation the send
+    /// had: Undo can bring that send back, and the pass then goes on with it.
+    pub(crate) parked: std::collections::HashMap<(TrackId, usize, u64), SendPass>,
+    /// The pass has written a point: the pass and what is dragged during it stay one undo step
+    /// until Stop, through rounds where nothing is touched.
+    pub(crate) wrote: bool,
+}
+
+/// What an automation pass holds for one send: its entries in [`WritePass`] and whether Latch has it touched.
+#[derive(Default)]
+pub(crate) struct SendPass {
+    pub(crate) writing: Option<soundcraft_model::AutomationLane>,
+    pub(crate) level: Option<f32>,
+    pub(crate) began: Option<soundcraft_time::Samples>,
+    pub(crate) returning: Vec<(soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
+    pub(crate) touched: bool,
+}
+
+impl SendPass {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.writing.is_none() && self.level.is_none() && self.began.is_none() && self.returning.is_empty() && !self.touched
+    }
+}
+
 /// An in-progress mouse gesture in the Edit window.
 ///
 /// `GainPoint` drags a clip gain breakpoint (`at` is its offset from the clip start); `GainLine` drags the
@@ -325,6 +454,10 @@ pub enum Gesture {
         track: TrackId,
         anchor: Samples,
         tracks: Vec<TrackId>,
+        /// Tracks a Shift-press drag keeps selected besides the rows it spans.
+        kept: Vec<TrackId>,
+        /// A range a Shift-press inside the selection keeps: the drag only grows it.
+        hold: Option<soundcraft_time::Range>,
     },
     MoveClips(edit_window::ClipDrag),
     TrimStart {
@@ -404,15 +537,53 @@ pub enum Gesture {
     },
 }
 
+/// One instrument parameter edited in the plugin's own editor, held until the gesture ends.
+///
+/// `session_at_queue` is the value in the instrument's `params` map when this parameter was
+/// first queued (`None` when the map did not hold it). [`SoundApp::logic`] drains control
+/// commands before it polls editor edits, so a command can change that stored value before the
+/// flush. The flush drops the entry when the stored value no longer matches: the command owns
+/// the parameter. Queueing the same parameter again replaces `value` and keeps this first snapshot,
+/// but only while the instrument has not been replaced.
+/// `generation` is the slot's state generation then: another one means the instrument the value
+/// came from has been replaced, and the entry is dropped too (a new edit of the parameter then
+/// starts a fresh snapshot).
+#[derive(Debug, Clone)]
+pub(crate) struct QueuedInstrumentParam {
+    pub(crate) track: TrackId,
+    pub(crate) param: String,
+    pub(crate) value: f32,
+    pub(crate) session_at_queue: Option<f32>,
+    pub(crate) generation: u64,
+}
+
+/// A plugin window (or a hosted plugin's own editor) to open once the audio engine has the
+/// instance a command just gave `key`. The request holds for that instance only: once the document
+/// is replaced, or the slot is given another state (an Undo, another move onto it), it is dropped.
+pub(crate) struct DeferredOpen {
+    pub(crate) key: (TrackId, usize),
+    /// Whether the SoundCraft window opens (a kept one when `kept`), or only the plugin's own
+    /// editor, which was open without a window.
+    pub(crate) window: bool,
+    pub(crate) kept: bool,
+    epoch: u64,
+    generation: u64,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
+    /// The Plugin Manager.s table, search and settings.
+    pub plugin_manager: plugin_manager::PluginManager,
+    /// The Plugin Browser's filters, cards and keyboard place.
+    pub plugin_browser: plugin_browser::PluginBrowser,
+    pub plugin_slot: plugin_slot::SlotPanel,
     /// The session path as of the last frame, and whether the recent list changed since the host
     /// last saved it (see `recent`).
     recent_seen: Option<String>,
     recent_changed: bool,
     /// When the recent sessions were last checked for existence, which list, and the result.
     recent_checked: Option<(web_time::Instant, Vec<String>, Vec<bool>)>,
-    pub player: Option<Player>,
+    player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     record_start: Samples,
@@ -420,9 +591,12 @@ pub struct SoundApp {
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
     /// MIDI take starts that much earlier: MIDI is placed where it was heard.
     record_heard_lag: Samples,
-    /// Punch range to trim the take to (pre/post-roll recordings).
+    /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
+    /// start at when loop recording.
     punch: Option<Range>,
     recorder_failed: bool,
+    /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
+    presses_after_panels: Vec<shortcuts::Press>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
@@ -431,16 +605,20 @@ pub struct SoundApp {
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
-    /// The MIDI input each record-enabled track had when the current pass started: the pass
-    /// records from it even if the track is switched to another device meanwhile.
-    midi_take_inputs: Vec<(TrackId, soundcraft_model::Route)>,
+    /// Per-track routes and the recording filter captured when this pass started.
+    midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
+    /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
     pub ui: UiState,
+    /// The status text of the last invalid-parameter error from a document edit command, which
+    /// a session replacement should clear. A later command error, an explicit status or a
+    /// replacement resets it.
+    document_command_status: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
@@ -469,6 +647,9 @@ pub struct SoundApp {
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
     pub gesture: Option<Gesture>,
+    /// Tracks whose static fader value should remain visible while stopped. Playback clears
+    /// these so Read automation takes control again.
+    pub(crate) stopped_volume_overrides: HashSet<TrackId>,
     pub edit_layout: edit_window::EditLayout,
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,
@@ -477,6 +658,9 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
     pub(crate) focus_mix: bool,
+    pub(crate) video_window: video_window::SeparateState,
+    /// The first PRE value per changed send, to speak only its final state on the next focused draw.
+    pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
     /// next draws, so a window not on screen catches up when it is shown.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
@@ -487,6 +671,8 @@ pub struct SoundApp {
     synthetic_batch: Option<Vec<egui::Event>>,
     /// A scripted press was injected and its release has not been applied by a UI pass yet.
     synthetic_pointer_active: bool,
+    synthetic_modifiers: Option<egui::Modifiers>,
+    host_modifiers: egui::Modifiers,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
     /// `ui.key` requests waiting for the framework's injected input to run.
@@ -520,8 +706,16 @@ pub struct SoundApp {
     /// on the previous pass's stale input.
     pointer_down: bool,
     wants_keyboard: bool,
+    /// Where a dropped audio file becomes an IR Reverb's response: its window, track and slot (last frame's rects).
+    pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
     /// Where a dropped audio file loads into a track's sampler (last frame's rects).
     pub sample_drop_targets: Vec<(egui::Rect, TrackId)>,
+    /// Where audio files dragged in from outside land in the Edit window, and the one hovering.
+    pub(crate) file_drops: edit_window::file_drop::FileDrops,
+    /// How far to the front each of `sample_drop_targets` and `impulse_drop_targets` is drawn, in
+    /// their order: of targets that overlap, the one in front takes a drop.
+    pub(crate) sample_drop_fronts: Vec<usize>,
+    pub(crate) impulse_drop_fronts: Vec<usize>,
     /// Files dropped on the window, captured at the start of the UI pass before the font gate.
     pending_drops: Vec<(egui::DroppedFileHandle, Option<egui::Pos2>)>,
     /// Dropped files the side panels did not claim, for the native/browser shell to open or import.
@@ -558,15 +752,40 @@ pub struct SoundApp {
     /// When the last settled UI pass (a rendered frame) ran. Frame statistics describe rendered
     /// frames, not layout passes or hidden logic ticks.
     last_rendered_tick: Option<web_time::Instant>,
-    /// An insert just picked from its menu, opened once the audio engine has its instance.
-    pub(crate) pending_open: Option<(TrackId, usize)>,
+    /// A plugin just picked or moved, opened once the audio engine has its instance (see
+    /// [`DeferredOpen`]).
+    pub(crate) pending_open: Option<DeferredOpen>,
+    /// Plugin editors a loaded preset closes, to open again.
+    pub(crate) reopening: Vec<DeferredOpen>,
+    /// Slots whose window was shown before the audio engine had their plugin's instance: the
+    /// plugin's own editor opens once it does, if the window is still open.
+    pub(crate) pending_editors: Vec<(TrackId, usize)>,
+    /// The document epoch, and what the source held, when the current insert drag
+    /// started: a drop after either changed (another session opened, an Undo
+    /// mid-drag) moves nothing.
+    pub(crate) drag_origin: Option<(u64, String)>,
     last_rev: u64,
+    /// The auditions playback was last given (`Engine::auditions_rev`).
+    last_audition_rev: u64,
+    /// The auditions a plugin editor started while a button is down (their ids); they stop in the
+    /// first frame with no button down, even if the editor is gone or the insert moved.
+    pub(crate) held_auditions: Vec<u64>,
+    /// The plugin windows open last frame, so one that closed stops its audition.
+    shown_plugin_windows: Vec<(TrackId, usize)>,
+    /// `Engine::state_generation_count` as of the last session handed to the player.
+    last_gen_count: u64,
     fonts_ready: bool,
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.
     system_fonts: bool,
-    /// The palette last applied to the context (light?), so visuals are set only on a change.
-    theme_applied: Option<bool>,
+    /// The palette last applied to the context (light?, and the custom look's generation), so visuals are set only
+    /// on a change.
+    theme_applied: Option<(bool, u64)>,
+    /// The custom look this app last put in force; see [`SoundApp::sync_look`].
+    look_applied: look::CustomLook,
+    /// The OS theme Follow System uses, as `before_input` read it, and the frame (`cumulative_frame_nr`) it is for. None
+    /// when that hook ran in Dark or Light, which read no OS theme.
+    frame_os_theme: Option<(u64, Option<egui::Theme>)>,
     /// Last panel host context, used to cancel renderer-owned gestures on explicit replacement.
     pub(crate) docking_context: Option<egui::Context>,
     /// The workspaces and panel specs the Edit and Mix docks show.
@@ -582,22 +801,47 @@ pub struct SoundApp {
     pub quit_requested: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
+    /// Where playback started, was moved to or came round to: an automation pass writes nothing before it.
+    write_start: Samples,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).
     touched: std::collections::HashSet<TrackId>,
+    /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is
+    /// live, so the next frame keeps it one undo step; taken every frame, so it lapses by itself.
+    keep_merge: bool,
     /// Sends whose level was touched during this pass (Touch/Latch writing), as (track, slot).
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.
     last_write_at: Samples,
+    /// How the lanes an automation pass writes end: the curve each had before it was written.
+    write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
+    /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
+    linked_echoes: app::LinkEchoes,
+    /// Source controls updated by the panel since the last editor poll.
+    panel_corrections: std::collections::HashSet<(TrackId, usize, String)>,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    /// Tests stand in for the player's live instances: the state generation they were made for.
+    #[cfg(test)]
+    live_generation_fixture: Option<u64>,
+    /// Instrument parameters changed in their editors that the session also holds (set by
+    /// command): stored with the instrument's state (see `store_plugin_states`), or by
+    /// `mix.insert_params` when a due capture returns no state. Each entry remembers the
+    /// session value at queue time so a later command is not overwritten (see
+    /// [`QueuedInstrumentParam`]).
+    editor_instrument_params: Vec<QueuedInstrumentParam>,
+    /// Tests stand in for an editor that shows host values: the corrections it was given.
+    #[cfg(test)]
+    editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
+    /// Plugin scans started from the native menu bar that have not finished (#2632).
+    menu_scans: crate::menus::dynamic::MenuScans,
     last_meter_poll: f64,
     /// When a meter take last brought new audio blocks (uptime, seconds).
     last_meter_block: f64,
@@ -619,7 +863,8 @@ pub struct SoundApp {
 }
 
 #[cfg(test)]
-type EditorPollFixture = Box<dyn FnMut(&mut Vec<(TrackId, usize)>) -> (Vec<soundcraft_playback::EditorEdit>, soundcraft_playback::PluginStates)>;
+type EditorPollFixture =
+    Box<dyn FnMut(&mut Vec<(TrackId, usize)>) -> (Vec<soundcraft_playback::EditorEdit>, soundcraft_playback::PluginStates, Vec<TrackId>)>;
 
 #[cfg(test)]
 mod tests;
