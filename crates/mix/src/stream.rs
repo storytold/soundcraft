@@ -1774,4 +1774,22 @@ mod tests {
             }
         }
     }
+
+    /// A clip about to start whose effects read it already asks like one that plays. Otherwise clips that start
+    /// later can keep its first block from being read in time.
+    #[test]
+    fn a_clip_its_effects_read_ahead_is_read_before_clips_that_start_later() {
+        let dir = Scratch::new("lookahead-first");
+        let (mut s, st) = shared_source(&dir, 40);
+        let later: Vec<(i64, i64)> = (0..HINTS as u64).map(|k| (5_000, block_offset(2 * k))).collect();
+        one_clip_tracks(&mut s, &later);
+        // Starts 88 samples after the first block of 512, and is read 480 samples ahead.
+        let soon = 30;
+        let t = one_clip_tracks(&mut s, &[(600, block_offset(soon))])[0];
+        let clip = s.track(t).unwrap().clips()[0].id.0;
+        s.edit.values.insert(format!("clip_fx.{clip}.comp.lookahead"), 10.0);
+        let hinted = Arc::clone(&st);
+        render_until(s, 0, move || hinted.wanted().contains(&soon));
+        assert!(st.wanted().contains(&soon), "{:?}", st.wanted());
+    }
 }

@@ -11,6 +11,10 @@ pub(crate) struct ClipFx {
     /// Where on the timeline the clip's audio goes on: up to here the modules have heard it. None
     /// after a reset.
     fed: Option<Samples>,
+    /// Where the clip ended when it was read last.
+    end: Option<Samples>,
+    /// The end of a clip that got shorter after audio past it was read.
+    cut: Option<Samples>,
 }
 
 /// The longest a clip's effects can read ahead ([`ClipFx::render`]), in seconds: the top of the
@@ -18,7 +22,7 @@ pub(crate) struct ClipFx {
 const MAX_LOOKAHEAD_SECONDS: f64 = 0.010;
 
 /// How much of the audio before a block the EQ hears again when it has heard past that block, in seconds.
-const EQ_SETTLE_SECONDS: f64 = 0.040;
+const EQ_SETTLE_SECONDS: f64 = 0.1;
 
 /// Clip-effect parameters of a clip, or None when it has none or they are bypassed.
 pub(crate) fn clip_fx_params(s: &Session, clip: u64) -> Option<impl Iterator<Item = (&str, f32)> + Clone> {
@@ -80,11 +84,11 @@ impl std::fmt::Write for Key {
 
 impl ClipFx {
     pub(crate) fn new(sr: f32, ch: usize) -> ClipFx {
-        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, fed: None }
+        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, fed: None, end: None, cut: None }
     }
     /// Clear filter, detector and lookahead history (transport stop / locate).
     pub(crate) fn reset(&mut self) {
-        self.fed = None;
+        (self.fed, self.end, self.cut) = (None, None, None);
         for p in self.eq.iter_mut().chain(self.comp.iter_mut()) {
             p.reset();
         }
@@ -179,9 +183,18 @@ impl ClipFx {
             }
             at = at.saturating_add(n as i64);
         }
-        // Only a clip that plays takes one of the read-ahead slots of the playing ones, and only one a block.
-        let playing = clip.range().overlaps(&Range { start: pos, end: pos.saturating_add(frames as i64) });
-        self.feed(s, clip, ahead, frames, buf, playing);
+        // One read-ahead slot a block, and like a playing clip: also one about to start needs its audio now.
+        self.feed(s, clip, ahead, frames, buf, true);
+        // A clip cut or trimmed while it plays was read past its new end: that audio is another clip's now.
+        let end = clip.range().end;
+        if self.fed.is_some_and(|fed| fed > end) && self.end.is_some_and(|before| before > end) {
+            self.cut = Some(end);
+        }
+        if self.cut == Some(end) {
+            let from = usize::try_from(end.saturating_sub(pos)).unwrap_or(0).min(frames);
+            buf.iter_mut().filter_map(|c| c.get_mut(from..frames)).for_each(|c| c.fill(0.0));
+        }
+        self.end = Some(end);
         self.fed = Some(ahead.saturating_add(frames as i64));
     }
     fn feed(&mut self, s: &Session, clip: &Clip, at: Samples, frames: usize, buf: &mut [Vec<f32>], hint: bool) {

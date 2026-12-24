@@ -1475,10 +1475,74 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     assert_eq!(eng.meters[&b].plugin_failures, PluginFailures::default());
     let m = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
     s.track_mut(m).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.nan"));
+    let failed = |eng: &MixEngine, s: &Session, bus| eng.failed_plugins(s, bus, Range::new(0, 4096));
     eng.adopt(nan(m, 0, 2));
     assert_eq!(render_block(&mut eng, &s, 512), 0.0);
     assert_eq!(eng.meters[&m].plugin_failures, PluginFailures { count: 1, last: 0 });
     assert_eq!(render_block(&mut eng, &s, 1024), only_b);
+    assert_eq!(failed(&eng, &s, None), [(synth, INSTRUMENT_SLOT), (m, 0)]);
+    // Muted, the synth is heard only by a send before its fader.
+    s.track_mut(synth).unwrap().mixer.mute = true;
+    render_block(&mut eng, &s, 1536);
+    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.track_mut(synth).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    let send = |s: &mut Session, change: fn(&mut soundcraft_model::SendSlot)| change(s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap());
+    send(&mut s, |x| x.pre_fader = true);
+    render_block(&mut eng, &s, 2048);
+    assert_eq!(failed(&eng, &s, Some(bus)), [], "a new send is all the way down");
+    send(&mut s, |x| x.level_db = 0.0);
+    assert_eq!(failed(&eng, &s, None), [(m, 0)], "nothing plays the bus");
+    assert_eq!(failed(&eng, &s, Some(bus)), [(synth, INSTRUMENT_SLOT)], "the master fader comes after the busses");
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    render_block(&mut eng, &s, 2560);
+    assert_eq!(failed(&eng, &s, None), [(synth, INSTRUMENT_SLOT), (m, 0)]);
+    s.track_mut(aux).unwrap().mixer.volume_db = -144.0;
+    assert_eq!(failed(&eng, &s, None), [(m, 0)], "a fader all the way down");
+    // Its VCA master and trim automation add to it before silence is decided.
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.vca = Some(vca.0);
+    s.track_mut(vca).unwrap().mixer.volume_db = 12.0;
+    let all = [(synth, INSTRUMENT_SLOT), (m, 0)];
+    assert_eq!(failed(&eng, &s, None), all, "the VCA lifts it");
+    for t in [aux, vca] {
+        s.track_mut(t).unwrap().mixer.volume_db = -80.0;
+    }
+    assert_eq!(failed(&eng, &s, None), [(m, 0)], "-160 dB together");
+    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    s.track_mut(aux).unwrap().lane_mut(&trim).points =
+        [(0, 0.0), (100, 30.0), (200, 0.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value }).into();
+    assert_eq!(failed(&eng, &s, None), all, "trim lifts it for a while");
+    for (range, heard) in [((200, 4096), &all[1..]), ((0, 40), &all[1..]), ((60, 90), &all[..]), ((110, 4096), &all[..])] {
+        assert_eq!(eng.failed_plugins(&s, None, Range::new(range.0, range.1)), heard, "{range:?}");
+    }
+    s.track_mut(vca).unwrap().inactive = true;
+    s.track_mut(aux).unwrap().lane_mut(&trim).points.clear();
+    assert_eq!(failed(&eng, &s, None), all, "the mixer leaves an inactive VCA out");
+    // A master turned all the way down lets nothing through, and doesn't touch the busses.
+    s.track_mut(m).unwrap().mixer.volume_db = -144.0;
+    assert_eq!((failed(&eng, &s, None), failed(&eng, &s, Some(bus))), (vec![], vec![(synth, INSTRUMENT_SLOT)]));
+    s.track_mut(m).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(vca).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(aux).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(aux).unwrap().mixer.mute = true;
+    render_block(&mut eng, &s, 3072);
+    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
+    // A muted send counts again once a mute lane is read, and not by a lane the mixer skips.
+    let heard = [(synth, INSTRUMENT_SLOT)];
+    send(&mut s, |x| x.mute = true);
+    assert_eq!(failed(&eng, &s, Some(bus)), []);
+    s.track_mut(synth).unwrap().lane_mut(&AutoParam::SendMute(0)).points.push(soundcraft_model::AutomationPoint { at: 0, value: 0.0 });
+    assert_eq!(failed(&eng, &s, Some(bus)), heard);
+    s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Ambisonics(1);
+    assert_eq!(failed(&eng, &s, Some(bus)), [], "the mixer reads no mute lane into an ambisonic bus");
+    s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Stereo;
+    s.track_mut(synth).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
+    assert_eq!(failed(&eng, &s, Some(bus)), []);
+    // The mixer plays no send to the main mix.
+    send(&mut s, |x| (x.mute, x.target) = (false, Route::Main));
+    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
 }
 
 #[test]
@@ -3767,6 +3831,78 @@ fn turning_the_lookahead_down_keeps_later_audio_out_of_the_eq() {
     }
     let first = got[0].iter().position(|x| x.abs() > 1e-6);
     assert_eq!(first, Some(980 - 512), "nothing before the click");
+}
+
+/// The EQ has settled again after Lookahead goes down, also a steep low cut far down.
+#[test]
+fn turning_the_lookahead_down_leaves_a_low_tone_as_it_is() {
+    let run = |before: f64| {
+        let (mut s, t) = session_with_dc(0.5, 48_000);
+        s.edit.click = false;
+        let sine = (0..48_000).map(|i| 0.5 * (i as f64 * 20.0 * std::f64::consts::TAU / 48_000.0).sin() as f32).collect();
+        s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![sine] })));
+        if let ClipContent::Audio { source, .. } = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0].content {
+            *source = SourceId(903);
+        }
+        let clip = s.track(t).unwrap().clips()[0].id.0;
+        for (key, value) in [("eq.hpf_on", 1.0), ("eq.hpf_freq", 20.0), ("eq.hpf_slope", 3.0), ("comp.threshold", 0.0)] {
+            s.edit.values.insert(format!("clip_fx.{clip}.{key}"), value);
+        }
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut heard = Vec::new();
+        for b in 0..80 {
+            s.edit.values.insert(format!("clip_fx.{clip}.comp.lookahead"), if b < 60 { before } else { 0.0 });
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            eng.render(&s, b * 512, 512, &mut out);
+            heard.extend_from_slice(&out[0]);
+        }
+        heard
+    };
+    let (got, want) = (run(10.0), run(0.0));
+    let off = got.iter().zip(&want).skip(60 * 512).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(off < 0.02, "off by {off}");
+}
+
+/// A cut made while the clip plays, in audio its effects have read already: both pieces play once.
+#[test]
+fn a_cut_made_while_a_clip_with_lookahead_plays_leaves_the_sound_alone() {
+    for block in [48usize, 512, 1024] {
+        for at in [1i64, 100, 300, 479, 481, 700] {
+            let (mut s, t) = session_with_dc(0.5, 48_000);
+            s.edit.click = false;
+            let id = s.track(t).unwrap().clips()[0].id;
+            let effects = |s: &mut Session, clip: u64| {
+                s.edit.values.insert(format!("clip_fx.{clip}.comp.lookahead"), 10.0);
+                s.edit.values.insert(format!("clip_fx.{clip}.comp.threshold"), 0.0);
+            };
+            effects(&mut s, id.0);
+            let whole = s.clone();
+            let (mut eng, mut one) = (MixEngine::new(48_000.0, block), MixEngine::new(48_000.0, block));
+            let before = 5_000usize.div_ceil(block);
+            for b in 0..before + 2_000usize.div_ceil(block) {
+                if b == before {
+                    let cut = (before * block) as i64 + at;
+                    let right = s.new_clip_id();
+                    let clips = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips;
+                    let mut piece = clips[0].clone();
+                    piece.id = right;
+                    piece.length -= cut - piece.start;
+                    if let ClipContent::Audio { offset, .. } = &mut piece.content {
+                        *offset += cut - piece.start;
+                    }
+                    piece.start = cut;
+                    clips[0].length = cut - clips[0].start;
+                    clips.push(piece);
+                    effects(&mut s, right.0);
+                }
+                let (mut got, mut want) = (vec![vec![0.0f32; block]; 2], vec![vec![0.0f32; block]; 2]);
+                eng.render(&s, (b * block) as i64, block, &mut got);
+                one.render(&whole, (b * block) as i64, block, &mut want);
+                let off = got[0].iter().zip(&want[0]).position(|(a, b)| (a - b).abs() > 1e-5);
+                assert_eq!(off, None, "blocks of {block}, cut after {at}, block {b}");
+            }
+        }
+    }
 }
 
 #[test]
