@@ -354,17 +354,16 @@ impl Clipboard {
         }
     }
 
-    /// The clipboard tracks that a paste onto `dest` tracks places clips from: the destination
-    /// tracks take them in turn, starting over when there are more of them.
-    fn placed_tracks(&self, dest: usize) -> std::collections::BTreeSet<usize> {
-        let n = self.tracks.len();
-        if n == 0 { Default::default() } else { (0..dest).map(|i| i % n).collect() }
+    /// The clipboard tracks that a paste onto `dest` tracks places clips from: they go to the
+    /// destination tracks one to one.
+    fn placed_tracks(&self, dest: usize) -> std::ops::Range<usize> {
+        0..dest.min(self.tracks.len())
     }
 
     /// The sources of the audio clips that a paste onto `dest` tracks places, of those that start
     /// less than `until` after the paste point.
     fn placed_sources(&self, dest: usize, until: Samples) -> std::collections::BTreeSet<soundcraft_model::SourceId> {
-        self.placed_tracks(dest).into_iter().flat_map(|i| self.tracks[i].iter().filter(|c| c.start < until).filter_map(Clip::source)).collect()
+        self.placed_tracks(dest).flat_map(|i| self.tracks[i].iter().filter(|c| c.start < until).filter_map(Clip::source)).collect()
     }
 
     /// Why the audio that a paste onto `dest` tracks places can't go into `s`, the session of the
