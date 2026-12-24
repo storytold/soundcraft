@@ -71,7 +71,8 @@ pub(crate) fn midi_input_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             Route::Hardware(h) => h,
             _ => "none".to_string(),
         };
-        let _ = app.run("track.input", json!({"track": id.0, "input": input}));
+        // A bus may have the name of this device and channel; this menu has no bus rows.
+        let _ = app.run("track.input", json!({"track": id.0, "input": input, "hardware": true}));
     }
 }
 
@@ -182,6 +183,8 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     let (used_paths, used_busses) = used_by_others(app.engine.session(), id, input);
     let row = |ui: &mut Ui, highlighted: bool, label: &str, used: bool| path_row(ui, label, used, |ui, text| styled_menu_row(ui, highlighted, text));
     if search.typing() {
+        // The fixed rows come first. A bus may have the name of a hardware input, so those rows say which they are.
+        let fixed_rows = fixed.iter().filter(|(l, _)| search.matches(l)).count();
         let fixed = fixed.iter().map(|(label, value)| (label, value, used_paths.contains(value)));
         let visible: Vec<(&String, &String, bool)> =
             fixed.chain(busses.iter().map(|b| (b, b, used_busses.contains(b)))).filter(|(l, ..)| search.matches(l)).collect();
@@ -197,8 +200,9 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
             Some((l, _, used)) => row(ui, highlighted, l, *used),
             None => tracks.get(i - visible.len()).is_some_and(|(_, name)| row(ui, highlighted, &format!("{track_label}: {name}"), false)),
         });
-        if let Some((_, value, _)) = picked.and_then(|i| visible.get(i)) {
-            let _ = app.run(cmd, json!({"track": id.0, key: value}));
+        if let Some((i, (_, value, _))) = picked.and_then(|i| Some((i, visible.get(i)?))) {
+            let hardware = input && i < fixed_rows && value.as_str() != "none";
+            let _ = app.run(cmd, json!({"track": id.0, key: value, "hardware": hardware}));
             ui.close();
         } else if let Some((destination, _)) = picked.and_then(|i| tracks.get(i.checked_sub(visible.len())?)) {
             let _ = app.run("track.route_to_track", json!({"track": id.0, "destination": destination.0}));
@@ -221,6 +225,8 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
             picked = Some(value);
         }
     }
+    // Only a fixed row can be picked so far: an input one other than "no input" is a hardware input.
+    let hardware = input && picked.is_some_and(|v| v.as_str() != "none");
     ui.separator();
     let bus_label = crate::localization::text("Bus");
     let mut bus_rows = |ui: &mut Ui| {
@@ -241,7 +247,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         });
     }
     if let Some(value) = picked {
-        let _ = app.run(cmd, json!({"track": id.0, key: value}));
+        let _ = app.run(cmd, json!({"track": id.0, key: value, "hardware": hardware}));
         ui.close();
         return;
     }
