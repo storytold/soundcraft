@@ -577,12 +577,12 @@ pub(crate) struct ProcessInput<'a> {
     pub transport: Option<&'a Transport>,
 }
 
-/// The plugin's [`Instance`], which goes on the UI thread whichever thread lets go of it: VST3
-/// terminates a plugin there, and what the plugin still has waiting there needs it alive.
-/// An audio stream that ends late, say, lets go of its plugins on its own thread.
+/// The plugin's [`Instance`]. Dropped on another thread, it waits for the UI thread if it was made there or has its
+/// editor open there: VST3 terminates a plugin there, and what the plugin still has waiting there needs it alive.
+/// Otherwise it goes where it is dropped. An audio stream that ends late, say, lets go of its plugins on its own thread.
 pub(crate) struct Hosted {
     inst: ManuallyDrop<Instance>,
-    /// Made on the UI thread. One that a worker made for itself goes there again.
+    /// Made on the UI thread.
     made_on_ui: bool,
 }
 
