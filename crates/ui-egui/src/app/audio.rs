@@ -159,14 +159,21 @@ impl SoundApp {
         self.take_unread && self.ui.status.contains(crate::localization::text("A take couldn't be read from its Media Folder."))
     }
 
-    /// `said`, after that notice while it still shows.
+    /// `said`, after that notice while it still shows. The notice is the one Stop left, not the
+    /// status as it is: that already holds the line of an earlier fault, which `said` replaces.
     fn after_take_notice(&self, said: String) -> String {
-        if self.take_notice_shown() { format!("{} {said}", self.ui.status) } else { said }
+        match &self.take_notice {
+            Some(notice) if self.take_notice_shown() => format!("{notice} {said}"),
+            _ => said,
+        }
     }
 
-    /// Why a recording stopped, in front of what Stop said about the take it couldn't read back.
-    fn stopped_with_take_unread(&self, cause: &str) -> String {
-        format!("{} {}", crate::localized_format!("Recording stopped: {cause}.", cause = cause), self.ui.status)
+    /// Why a recording stopped, in front of what Stop said about the take it couldn't read back,
+    /// which becomes the notice later faults follow.
+    fn stopped_with_take_unread(&mut self, cause: &str) -> String {
+        let notice = format!("{} {}", crate::localized_format!("Recording stopped: {cause}.", cause = cause), self.ui.status);
+        self.take_notice = Some(notice.clone());
+        notice
     }
 
     /// Reopen the audio devices, keeping a take in progress.

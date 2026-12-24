@@ -25,6 +25,7 @@ impl SoundApp {
         // A plan kept from a Stop that couldn't read a take is the old session's.
         self.take_plan = None;
         self.take_unread = false;
+        self.take_notice = None;
         self.take_just_ended = false;
         self.take_unsaved = false;
         self.file_drops.forget_times();

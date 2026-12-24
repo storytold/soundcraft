@@ -608,6 +608,9 @@ pub struct SoundApp {
     take_plan: Option<soundcraft_engine::io::Recording>,
     /// The last Stop couldn't read a take back, and its status says what becomes of it.
     take_unread: bool,
+    /// The status Stop (or the failure that ended the recording) left about that take: a later fault
+    /// is said after it, replacing what an earlier one said there. Cleared with `take_unread`.
+    take_notice: Option<String>,
     /// The recording that ended with `take_unread` ended since the input was last checked: a fault of
     /// its disk that the recorder reports now is that recording's, and its status already says what
     /// becomes of the take. Cleared by the first check of the input after that.

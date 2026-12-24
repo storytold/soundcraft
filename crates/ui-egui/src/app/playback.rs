@@ -388,6 +388,7 @@ impl SoundApp {
     fn finish_recording(&mut self) {
         self.engine.transport.recording = false;
         self.take_unread = false;
+        self.take_notice = None;
         self.take_just_ended = false;
         self.take_unsaved = false;
         let midi_pass = self.end_midi_pass();
@@ -427,7 +428,10 @@ impl SoundApp {
         // A take in a Media Folder that couldn't be read keeps its plan, for recovery to place it
         // once the folder is back: the autosaves after this Stop still hold it.
         let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &plan, takes);
-        self.take_plan = kept;
+        // A pass stopped before its punch range never reached it: its takes hold nothing to place,
+        // so an unreadable file there leaves no take waiting.
+        let before_punch = plan.pass.is_none() && plan.punch.is_some_and(|p| stopped_at < p.start);
+        self.take_plan = kept.filter(|_| !before_punch);
         // How many passes of a loop were placed on each track: a playlist holds one, whole or in
         // the clips of several files.
         let placed_ids: std::collections::HashSet<_> = placed.clips.iter().copied().collect();
@@ -460,7 +464,6 @@ impl SoundApp {
         let (midi_range, midi_kind) =
             super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
-        let before_punch = plan.pass.is_none() && plan.punch.is_some_and(|p| stopped_at < p.start);
         self.ui.status = if waiting && ids.is_empty() && midi_clips == 0 && !before_punch {
             crate::localization::text("Nothing could be placed in the session").to_string()
         } else if plan.pass.is_some() && midi_clips == 0 {
@@ -496,6 +499,7 @@ impl SoundApp {
                 Err(fix) => fix,
             });
             self.ui.status = format!("{recorded}. {unread} {next}");
+            self.take_notice = Some(self.ui.status.clone());
             self.ui.announce_status();
         }
     }
@@ -1397,12 +1401,21 @@ mod tests {
             app.engine.transport.recording = true;
             app.stop_play();
             let status = app.ui.status.clone();
+            // A pass stopped before its punch range reached nothing to place: no take waits for it.
+            let waits = punch.is_none();
+            let plan_kept = app.take_plan.is_some();
             app.close_autosave();
             let _ = std::fs::remove_dir_all(&dir);
             assert!(status.starts_with(placed), "{status}");
-            assert_eq!(status.contains("open it again to recover the take"), autosaves, "quitting is only advised once the plan is saved: {status}");
-            assert_eq!(status.contains("before you quit"), !autosaves, "{status}");
-            assert_eq!(status.contains("Autosave failed"), !autosaves, "{status}");
+            assert_eq!(plan_kept, waits, "{status}");
+            assert_eq!(status.contains("A take couldn't be read"), waits, "{status}");
+            assert_eq!(
+                status.contains("open it again to recover the take"),
+                autosaves && waits,
+                "quitting is only advised once the plan is saved: {status}"
+            );
+            assert_eq!(status.contains("before you quit"), !autosaves && waits, "{status}");
+            assert_eq!(status.contains("Autosave failed"), !autosaves && waits, "{status}");
         }
     }
 
@@ -1589,6 +1602,31 @@ mod tests {
             }
             assert!(after_notice.starts_with(&notice), "{after_notice}");
             assert!(!later.contains("take") && !later.contains("Something else"), "{later}");
+        }
+    }
+
+    /// A device lost again while the notice shows replaces the line of the one lost before: the status doesn't
+    /// grow by a line for each.
+    #[test]
+    fn a_device_lost_again_replaces_its_earlier_line_after_the_notice() {
+        use soundcraft_playback::record::Trouble;
+        for output in [true, false] {
+            let (mut app, dir) = app_whose_take_waits(if output { "output-lost-twice" } else { "input-lost-twice" }, true);
+            let notice = app.ui.status.clone();
+            let mut said = Vec::new();
+            for _ in 0..3 {
+                if output {
+                    app.output_failed(crate::app::OutputTrouble::Gone, "Interface");
+                } else {
+                    app.input_failed(Trouble::Device("“Interface” is unavailable".into()));
+                }
+                said.push(app.ui.status.clone());
+            }
+            app.close_autosave();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(said[0].starts_with(&notice) && said[0].contains("“Interface” is unavailable"), "{}", said[0]);
+            assert_eq!(said[0], said[1], "{}", said[1]);
+            assert_eq!(said[1], said[2], "{}", said[2]);
         }
     }
 
