@@ -52,8 +52,8 @@ pub use record::{
     take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
-pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain, render_limit, sanitize_name};
+pub(crate) use render::{refuse_missing_audio, refuse_missing_clip, render_track_checked};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::{SourceReader, cut_short, frames_to_save, linked, open_session_linked};
@@ -1532,6 +1532,8 @@ impl From<StripNames> for soundcraft_model::AutoName {
 /// through [`write_file`]). Returns how many were written, and how many an integer depth cut off at full scale.
 pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str, opts: &EncodeOptions) -> Result<(usize, usize)> {
     let s = e.session();
+    // Before anything is written.
+    ids.iter().filter_map(|id| s.find_clip(*id)).try_for_each(|(_, c)| refuse_missing_clip(s, "file.export_clips", c))?;
     // A clip the format can't hold is refused before anything is written.
     for (t, _) in ids.iter().filter_map(|id| s.find_clip(*id)) {
         let channels = s.track(t).map_or(1, |t| t.channels());
