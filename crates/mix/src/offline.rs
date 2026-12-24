@@ -12,17 +12,18 @@ pub const MAX_RENDER_SAMPLES: usize = 1 << 29;
 /// order). The mix's delay-compensation latency is removed, so the result lines up with the
 /// timeline.
 pub fn render_range(s: &Session, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, None, range, block)
+    render_in_memory(s, None, range, block).0
 }
 
 /// Offline render of one bus over `range` (planar, the bus format's channel count).
 /// The compensation delay written onto the bus is removed (track inserts, and the aux returns
 /// when an aux returns onto it), so the bus lines up with the timeline. An unknown bus is silent.
 pub fn render_bus(s: &Session, bus: BusId, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, Some(bus), range, block)
+    render_in_memory(s, Some(bus), range, block).0
 }
 
-fn render_in_memory(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Vec<Vec<f32>> {
+/// The audio, and the plugins that dropped out of it ([`MixEngine::failed_plugins`]).
+fn render_in_memory(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> (Vec<Vec<f32>>, Vec<(TrackId, usize)>) {
     let nch = source_channels(s, bus);
     let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / nch.max(1));
     let mut out: Vec<Vec<f32>> = (0..nch).map(|_| Vec::with_capacity(len)).collect();
@@ -32,7 +33,7 @@ fn render_in_memory(s: &Session, bus: Option<BusId>, range: Range, block: usize)
             o.extend_from_slice(c.get(..n).unwrap_or_default());
         }
     }
-    out
+    (out, render.failed_plugins(s))
 }
 
 /// Channels of the main mix, or of `bus` (none for an unknown bus).
@@ -71,6 +72,11 @@ impl RangeRender {
     /// clip read so far overlaps it.
     pub fn rendered(&self) -> Range {
         Range::new(self.start, self.start.saturating_add(i64::try_from(self.done).unwrap_or(i64::MAX)))
+    }
+
+    /// The plugins that dropped out of the render so far ([`MixEngine::failed_plugins`]).
+    pub fn failed_plugins(&self, s: &Session) -> Vec<(TrackId, usize)> {
+        self.eng.failed_plugins(s, self.bus, self.rendered())
     }
 
     /// Renders the main mix over `range`, or `bus` when one is named.
@@ -422,6 +428,8 @@ pub struct PreFader {
     /// each further one is a change of the delay of the instrument and inserts. With Delay Compensation off `by` is
     /// that delay; with it on, how far the delay is from that of the first block, which is taken off the head.
     pub late: Vec<(Samples, Samples)>,
+    /// The plugins that dropped out of the render ([`MixEngine::failed_plugins`]).
+    pub failed: Vec<(TrackId, usize)>,
 }
 
 /// Render one track through its inserts (pre-fader) — Commit / Freeze.
@@ -433,7 +441,8 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
             o.extend_from_slice(c.get(..n).unwrap_or_default());
         }
     }
-    PreFader { audio, late: render.into_late() }
+    let failed = render.failed_plugins();
+    PreFader { audio, late: render.into_late(), failed }
 }
 
 /// The session in which only `track` plays, and only up to its fader.
@@ -484,6 +493,11 @@ impl PreFaderRender {
         let render = RangeRender::new(&solo, None, Range::new(range.start, range.start + len as i64), 1024);
         let mono = s.track(track).is_some_and(|t| t.channels() == 1);
         PreFaderRender { solo, render, track, mono, len, block: vec![Vec::new()], late: Vec::new() }
+    }
+
+    /// See [`PreFader::failed`], of the render so far.
+    pub fn failed_plugins(&self) -> Vec<(TrackId, usize)> {
+        self.render.failed_plugins(&self.solo)
     }
 
     fn channels(&self) -> usize {

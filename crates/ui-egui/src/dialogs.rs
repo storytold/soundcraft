@@ -1467,7 +1467,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         } else {
                             // Something replaced the named tracks while the question was open: delete nothing.
                             keep = false;
-                            app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
+                            app.ui.say(crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned());
                         }
                     }
                 }
@@ -1596,6 +1596,14 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::SaveChanges { then } => {
                     let name = &app.engine.session().name;
                     let revert = then.0 == "session.revert";
+                    // Discarding here is the whole point: carry `replace: true` so `session.open` doesn't refuse it (#2027).
+                    let discard = || {
+                        let mut params = then.1.clone();
+                        if let (true, Value::Object(map)) = (then.0 == "session.open", &mut params) {
+                            map.insert("replace".into(), json!(true));
+                        }
+                        (then.0.clone(), params)
+                    };
                     if revert || cfg!(target_arch = "wasm32") {
                         let (question, ok) = if revert {
                             (crate::localized_format!("Revert “{name}” to its last saved version?", name = name), "Revert")
@@ -1604,14 +1612,14 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         };
                         ui.label(crate::localized_format!("{question} Your changes will be lost.", question = question));
                         if buttons(ui, ok, false) {
-                            action = Some(then.clone());
+                            action = Some(discard());
                         }
                     } else {
                         ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button(crate::localization::text("Don't Save")).clicked() {
-                                action = Some(then.clone());
+                                action = Some(discard());
                             }
                             if buttons(ui, "Save", enter) {
                                 save_first = Some(then.clone());
@@ -1894,7 +1902,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
         ui.ctx().memory_mut(|m| m.data.remove::<Vec<String>>(list_key));
     }
     if let Some(n) = chosen {
-        match app.run("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json")).to_string_lossy()})) {
+        match app.run_quietly("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json")).to_string_lossy()})) {
             Ok(v) => {
                 let loaded: Vec<&str> = v["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 for (flag, on) in flags.iter_mut().zip(attribute_flags(&loaded)) {
@@ -1907,8 +1915,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
                 });
             }
             Err(err) => {
-                app.ui.status = crate::localization::error_text(&err);
-                let said = crate::localization::text("Could not load the preset").to_owned();
+                let said = format!("{}: {}", crate::localization::text("Could not load the preset"), crate::localization::error_text(&err));
                 ui.ctx().memory_mut(|m| m.data.insert_temp(outcome_key, said));
             }
         }
