@@ -33,20 +33,30 @@ pub struct Vst3Plugin {
     info: &'static PluginInfo,
     /// VST3 id of each `info.params` entry (same order).
     ids: Vec<u32>,
+    /// The plugin's own unit label of each param (same order as `ids`), read once.
+    units: Vec<String>,
     maps: Vec<Mapping>,
     values: Vec<f32>,
-    /// Normalized values waiting for the next block (coalesced per id; bounded).
-    pending: Vec<(u32, f64)>,
+    /// Values waiting for the next block: (param id, normalized value, call order). Coalesced per
+    /// id; bounded.
+    pending: Vec<(u32, f64, u64)>,
     /// Host-set normalized values the controller has not seen yet (same order as `ids`; the bits
     /// of an `f64`, or [`SYNCED`]). `set_param` may run on the audio thread, so it never calls the
     /// controller; the state reader, which already does, hands them over first.
     unsynced: Arc<[AtomicU64]>,
+    /// The call order of each parameter's last host write (same order as `ids`; 0 before any), so
+    /// a resend of the values keeps its place among the controller points queued meanwhile.
+    written: Vec<u64>,
     /// Pending notes, kept sorted by time. Never grows past `EVENT_CAP`.
     notes: Vec<NoteEvent>,
     /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
     midi_map: Vec<Option<u32>>,
-    /// Controller points for the next block: (time, param id, normalized value). Bounded.
-    controls: Vec<(u32, u32, f64)>,
+    /// Controller points for the next block: (time, param id, normalized value, call order).
+    /// Bounded.
+    controls: Vec<(u32, u32, f64, u64)>,
+    /// How many host values and controller messages came in: their call order, so the later of the
+    /// two wins at one sample.
+    calls: u64,
     inputs: BusBuffers,
     outputs: BusBuffers,
     has_input: bool,
@@ -85,14 +95,18 @@ impl Vst3Plugin {
                 }
             })
             .collect();
+        let reported = inst.params();
+        let units: Vec<String> = ids.iter().map(|id| reported.iter().find(|p| p.id == *id).map(|p| p.units.clone()).unwrap_or_default()).collect();
         let mut p = Vst3Plugin {
             info,
             values: Vec::with_capacity(ids.len()),
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
+            written: vec![0; ids.len()],
             notes: Vec::with_capacity(EVENT_CAP),
             midi_map: Vec::new(),
             controls: Vec::with_capacity(EVENT_CAP),
+            calls: 0,
             inputs: BusBuffers::new(&[], 0),
             outputs: BusBuffers::new(&[], 0),
             has_input: false,
@@ -106,6 +120,7 @@ impl Vst3Plugin {
             position: 0,
             transport: None,
             ids,
+            units,
             maps,
             inst,
         };
@@ -116,6 +131,7 @@ impl Vst3Plugin {
             })
             .collect();
         p.values = values;
+        p.inst.size_param_queues(p.ids.len());
         p
     }
 
@@ -174,6 +190,16 @@ impl Vst3Plugin {
         self.inst.editor().ok_or_else(|| "this plugin has no edit controller".to_string())?.probe()
     }
 
+    /// How the editor would take a user resize of its window to `w`×`h`, without opening it:
+    /// `None` when it can't be resized (`IPlugView::canResize`), else the size it constrains the
+    /// request to (`checkSizeConstraint`), as the host window negotiates it. For diagnostics and
+    /// tests, on the main thread only (an error elsewhere). The view is not attached, so a plugin
+    /// that only knows its constraints once attached may accept any size here.
+    #[doc(hidden)]
+    pub fn editor_resize(&self, w: u32, h: u32) -> Result<Option<(u32, u32)>, String> {
+        self.inst.editor().ok_or_else(|| "this plugin has no edit controller".to_string())?.probe_resize(w, h)
+    }
+
     /// Re-reads every parameter value from the controller (after a state load) and drops
     /// changes still queued from before it.
     fn refresh_values(&mut self) {
@@ -186,20 +212,34 @@ impl Vst3Plugin {
             }
         }
         self.pending.clear();
+        // A controller point queued before the load would overwrite the loaded value.
+        self.controls.clear();
+        // The loaded state is the latest write of every value.
+        let order = self.next_call();
+        self.written.fill(order);
         for u in self.unsynced.iter() {
             u.store(SYNCED, Ordering::Relaxed);
         }
     }
 
     /// Queues every parameter value for the next block, so a re-activated plugin matches the
-    /// session even when it reset its parameters while activating.
+    /// session even when it reset its parameters while activating. Each keeps the call order of
+    /// its last write, so a controller point that came in after that write still wins at a shared
+    /// sample.
     fn requeue_all_values(&mut self) {
         self.pending.clear();
         for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
-                self.pending.push((id, n));
+                let order = self.written.get(i).copied().unwrap_or(0);
+                self.pending.push((id, n, order));
             }
         }
+    }
+
+    /// The order of a host value or controller message that comes in now.
+    fn next_call(&mut self) -> u64 {
+        self.calls = self.calls.wrapping_add(1);
+        self.calls
     }
 
     /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
@@ -207,6 +247,51 @@ impl Vst3Plugin {
     fn push_note(&mut self, e: NoteEvent) {
         push_sorted(&mut self.notes, e);
     }
+}
+
+/// Same bound as the AU and CLAP hosts: 256 Unicode scalars are still parsed, one more is refused
+/// before either attempt. Checked with `chars().nth` so a huge paste is not scanned or allocated.
+const MAX_PARAM_TEXT_SCALARS: usize = 256;
+
+fn param_text_too_long(text: &str) -> bool {
+    text.chars().nth(MAX_PARAM_TEXT_SCALARS).is_some()
+}
+
+/// The plugin's normalized value for `text`, then once more with the appended unit removed.
+/// `None` before either `parse` when `text` is longer than [`MAX_PARAM_TEXT_SCALARS`].
+fn normalized_from_param_text(text: &str, units: &str, mut parse: impl FnMut(&str) -> Option<f64>) -> Option<f64> {
+    if param_text_too_long(text) {
+        return None;
+    }
+    parse(text).or_else(|| {
+        let stripped = without_appended_unit(text, units)?;
+        parse(stripped)
+    })
+}
+
+/// Drops the one `" {units}"` suffix `value_text` appends, matched without regard to case.
+/// `None` when `units` is empty, `text` does not end with that suffix, or `text` is longer than
+/// [`MAX_PARAM_TEXT_SCALARS`] (that check runs before the scalar buffer is built).
+fn without_appended_unit<'a>(text: &'a str, units: &str) -> Option<&'a str> {
+    let units = units.trim();
+    if units.is_empty() || param_text_too_long(text) {
+        return None;
+    }
+    let trimmed = text.trim_end();
+    let unit_chars = units.chars().count();
+    let text_chars: Vec<char> = trimmed.chars().collect();
+    let split = text_chars.len().checked_sub(unit_chars + 1)?;
+    if text_chars.get(split) != Some(&' ') {
+        return None;
+    }
+    let tail = text_chars.get(split + 1..)?;
+    let same_unit =
+        tail.len() == unit_chars && tail.iter().copied().zip(units.chars()).all(|(got, expected)| got.to_lowercase().eq(expected.to_lowercase()));
+    if !same_unit {
+        return None;
+    }
+    let end = trimmed.char_indices().nth(split)?.0;
+    Some(&trimmed[..end])
 }
 
 fn push_sorted(notes: &mut Vec<NoteEvent>, e: NoteEvent) {
@@ -230,9 +315,18 @@ fn keep_releases(notes: &mut Vec<NoteEvent>) {
     }
 }
 
-/// Copy `n` frames from `start` of the host buffers into the plugin's input `port` (mono sources
-/// fill every port channel).
+/// Copy `n` frames from `start` of the host buffers into the plugin's input `port` (a mono source
+/// fills every port channel; a mono port takes the average of the first two).
 fn feed_input(inputs: &mut BusBuffers, port: usize, io: &[Vec<f32>], ch: usize, (start, n): (usize, usize)) {
+    if ch >= 2 && inputs.channels(port) == 1 {
+        let side = |c: usize| io.get(c).and_then(|s| s.get(start..start + n));
+        if let (Some(l), Some(r), Some(dst)) = (side(0), side(1), inputs.channel_mut(port, 0).and_then(|d| d.get_mut(..n))) {
+            for ((d, a), b) in dst.iter_mut().zip(l).zip(r) {
+                *d = 0.5 * (a + b);
+            }
+        }
+        return;
+    }
     for c in 0..inputs.channels(port) {
         let src = io.get(c.min(ch - 1)).and_then(|s| s.get(start..start + n));
         if let (Some(src), Some(dst)) = (src, inputs.channel_mut(port, c).and_then(|d| d.get_mut(..n))) {
@@ -301,6 +395,10 @@ impl Plugin for Vst3Plugin {
         self.controls.clear();
         self.all_notes_off();
         self.held = [false; 128];
+        // What the processor still holds (a reverb's tail) would play when the transport starts
+        // again (#2011). The releases above are sent with the next block, which processing
+        // again begins.
+        self.inst.stop_processing();
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
@@ -314,10 +412,14 @@ impl Plugin for Vst3Plugin {
         if let Some(u) = self.unsynced.get(i) {
             u.store(n.to_bits(), Ordering::Relaxed);
         }
-        if let Some(e) = self.pending.iter_mut().find(|(pid, _)| *pid == vid) {
-            e.1 = n;
+        let order = self.next_call();
+        if let Some(w) = self.written.get_mut(i) {
+            *w = order;
+        }
+        if let Some(e) = self.pending.iter_mut().find(|(pid, ..)| *pid == vid) {
+            (e.1, e.2) = (n, order);
         } else if self.pending.len() < self.pending.capacity() {
-            self.pending.push((vid, n));
+            self.pending.push((vid, n, order));
         }
         true
     }
@@ -325,6 +427,34 @@ impl Plugin for Vst3Plugin {
     fn param(&self, id: &str) -> Option<f32> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
         self.values.get(i).copied()
+    }
+
+    fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let pi = self.info.params.get(i)?;
+        // Identity-mapped parameters are the ones whose real units exist only in the plugin's
+        // text. Other mappings already have accurate SoundCraft ranges and formatting.
+        if !matches!(self.maps.get(i)?, Mapping::Plain) || pi.min != 0.0 || pi.max != 1.0 {
+            return None;
+        }
+        let vid = *self.ids.get(i)?;
+        let text = self.inst.value_text(vid, self.normalized_from_plain(i, value)?)?;
+        let units = self.units.get(i).map_or("", |u| u.trim());
+        if units.is_empty() || text.trim_end().to_lowercase().ends_with(&units.to_lowercase()) { Some(text) } else { Some(format!("{text} {units}")) }
+    }
+
+    fn value_from_text(&mut self, id: &str, text: &str) -> Option<f32> {
+        // Refuse before the id lookup and both parses, so a huge paste never reaches the host or
+        // the suffix buffer in `without_appended_unit`.
+        if param_text_too_long(text) {
+            return None;
+        }
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let vid = *self.ids.get(i)?;
+        // Owned so the parse closure can borrow `self.inst` while the units stay available.
+        let units = self.units.get(i).map_or("", |u| u.trim()).to_string();
+        let normalized = normalized_from_param_text(text, &units, |piece| self.inst.value_from_text(vid, piece))?;
+        self.plain_from_normalized(i, normalized).map(|value| self.info.params.get(i).map_or(value, |p| p.clamp(value)))
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
@@ -444,7 +574,8 @@ impl Plugin for Vst3Plugin {
         if let Some(&Some(id)) = self.midi_map.get(ctrl)
             && self.controls.len() < self.controls.capacity()
         {
-            self.controls.push((time, id, value));
+            let order = self.next_call();
+            self.controls.push((time, id, value, order));
         }
     }
 
@@ -571,6 +702,10 @@ impl PluginEditor for Vst3Editor {
         out
     }
 
+    fn shows_host_values(&self) -> bool {
+        true
+    }
+
     fn set_param(&mut self, id: &str, value: f32) {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return };
         if let (Some(&vid), Some(n)) = (self.ids.get(i), self.normalized(i, value)) {
@@ -592,6 +727,27 @@ impl PluginEditor for Vst3Editor {
         let units = self.units.get(i).map_or("", |u| u.trim());
         if units.is_empty() || text.trim_end().to_lowercase().ends_with(&units.to_lowercase()) { Some(text) } else { Some(format!("{text} {units}")) }
     }
+
+    fn value_from_text(&mut self, id: &str, text: &str) -> Option<f32> {
+        // Same bound as `Plugin::value_from_text`: refuse before either parse so a huge paste
+        // never reaches the controller or the suffix buffer.
+        if param_text_too_long(text) {
+            return None;
+        }
+        let &i = self.index.get(id)?;
+        let vid = *self.ids.get(i)?;
+        // Owned so the parse closure can borrow `self.link` while the units stay available.
+        let units = self.units.get(i).map_or("", |u| u.trim()).to_string();
+        // The fixture's parser does not strip "dB" itself; the helper removes one appended unit.
+        let normalized = normalized_from_param_text(text, &units, |piece| self.link.value_from_text(vid, piece))?;
+        self.plain(i, normalized)
+    }
+
+    fn param(&self, id: &str) -> Option<f32> {
+        let &i = self.index.get(id)?;
+        let normalized = self.link.normalized_value(*self.ids.get(i)?)?;
+        self.plain(i, normalized)
+    }
 }
 
 #[cfg(test)]
@@ -612,5 +768,78 @@ mod tests {
         for key in 0..128u8 {
             assert!(notes.iter().any(|e| matches!(*e, NoteEvent::Off { key: k, .. } if k == key)), "key {key} was never released");
         }
+    }
+
+    #[test]
+    fn appended_unit_suffix_comes_off_once() {
+        assert_eq!(without_appended_unit("\u{2212}6.0 dB", "dB"), Some("\u{2212}6.0"));
+        assert_eq!(without_appended_unit("-6.0 DB", " dB "), Some("-6.0"));
+        assert_eq!(without_appended_unit("\u{2212}6.0 dB  ", "dB"), Some("\u{2212}6.0"));
+        assert_eq!(without_appended_unit("1 dB dB", "dB"), Some("1 dB"));
+        assert_eq!(without_appended_unit("3.0dB", "dB"), None, "only the spaced suffix value_text appends");
+        assert_eq!(without_appended_unit("3.0 Hz", "dB"), None);
+        assert_eq!(without_appended_unit("3.0 dB", ""), None);
+        assert_eq!(without_appended_unit("3.0 dB", "   "), None);
+    }
+
+    /// Both parse attempts (the text as typed, then the text with one unit suffix removed) are
+    /// skipped once the string is past 256 scalars. 256 scalars still tries both.
+    #[test]
+    fn param_text_over_256_scalars_is_refused_before_either_parse() {
+        let mut calls = 0u32;
+        let over = "1".repeat(257);
+        assert_eq!(
+            normalized_from_param_text(&over, "dB", |_| {
+                calls += 1;
+                Some(1.0)
+            }),
+            None
+        );
+        assert_eq!(calls, 0, "the raw parse and the suffix fallback both stay uncalled");
+        assert_eq!(without_appended_unit(&over, "dB"), None);
+
+        calls = 0;
+        let with_suffix = format!("{} dB", "1".repeat(254));
+        assert_eq!(with_suffix.chars().count(), 257);
+        assert!(param_text_too_long(&with_suffix));
+        assert_eq!(
+            normalized_from_param_text(&with_suffix, "dB", |_| {
+                calls += 1;
+                Some(1.0)
+            }),
+            None
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(without_appended_unit(&with_suffix, "dB"), None);
+
+        calls = 0;
+        let body = "1".repeat(253);
+        let bounded = format!("{body} dB");
+        assert_eq!(bounded.chars().count(), 256);
+        let parsed = normalized_from_param_text(&bounded, "dB", |text| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(text, bounded);
+                None
+            } else {
+                assert_eq!(text, body);
+                Some(0.25)
+            }
+        });
+        assert_eq!(parsed, Some(0.25));
+        assert_eq!(calls, 2, "a 256-scalar string still tries the raw text and the stripped suffix");
+        assert_eq!(without_appended_unit(&bounded, "dB"), Some(body.as_str()));
+
+        calls = 0;
+        let exact = "2".repeat(256);
+        assert_eq!(
+            normalized_from_param_text(&exact, "dB", |text| {
+                calls += 1;
+                assert_eq!(text, exact);
+                Some(0.5)
+            }),
+            Some(0.5)
+        );
+        assert_eq!(calls, 1, "a successful first parse does not try the suffix");
     }
 }

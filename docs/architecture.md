@@ -5,7 +5,8 @@
 SoundCraft is a Cargo workspace of small crates with enforced layering (`cargo xtask layers`).
 Nothing below the UI knows about egui, so the interface can be replaced.
 
-The UI package pins `craft-ui` for common icon-button and track record-enable interactions.
+The UI package pins `craft-ui` for common icon-button and track record-enable interactions, and draws the
+Undo History window's steps with its List.
 SoundCraft supplies each state's colors, border, radius and icon painter; selection and command
 dispatch remain in the toolbar and track controls. The single-shape frame option preserves the
 existing fill/border blending when controls are disabled. Specialized transport Play/Stop/Record styling,
