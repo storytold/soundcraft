@@ -180,9 +180,17 @@ impl BusTap {
 
     /// The output callback's work after a block of a record pass: add what the bus holds, the `n` frames `mix` has just
     /// rendered at `pos`. The bus is late by its delay compensation, and the take lines up with the tracks it was made
-    /// from: what the bus holds of the time before the take is left out, and what it doesn't hold (any more) is silence.
-    /// `scratch` has room for a block of the widest format.
-    pub(crate) fn capture(&self, mix: &MixEngine, pos: Samples, looped: Option<Range>, n: usize, scratch: &mut (Vec<Vec<f32>>, Vec<f32>)) {
+    /// from: what the bus holds of the time before the take, or after the `end` of the pass, is left out, and what it doesn't
+    /// hold (any more) is silence. `scratch` has room for a block of the widest format.
+    pub(crate) fn capture(
+        &self,
+        mix: &MixEngine,
+        pos: Samples,
+        end: Option<Samples>,
+        looped: Option<Range>,
+        n: usize,
+        scratch: &mut (Vec<Vec<f32>>, Vec<f32>),
+    ) {
         if !self.shared.armed.load(Ordering::Acquire) {
             return;
         }
@@ -196,13 +204,18 @@ impl BusTap {
             }
         }
         self.played.store(played.saturating_add(n as i64), Ordering::Relaxed);
-        // How far the bus is ahead of the end of the take, if it is, and how far behind. That changes when the delay does.
-        let ahead = played.saturating_sub(self.behind(mix)).saturating_sub(self.held.load(Ordering::Relaxed));
-        let (missing, skip) = (usize::try_from(ahead).unwrap_or(0), usize::try_from(ahead.saturating_neg()).unwrap_or(0).min(n));
-        self.held.fetch_add((missing + n - skip) as i64, Ordering::Relaxed);
+        // Where in the take the block belongs, how much of it the take holds already and how much is before the end. That
+        // changes when the delay does.
+        let from = played.saturating_sub(self.behind(mix));
+        let length = end.map_or(i64::MAX, |end| played.saturating_add(end.saturating_sub(pos)));
+        let held = self.held.load(Ordering::Relaxed);
+        let within = |at: i64| usize::try_from(at.saturating_sub(from)).unwrap_or(0).min(n);
+        let (skip, kept) = (within(held), within(length).saturating_sub(within(held)));
+        let missing = usize::try_from(from.min(length).saturating_sub(held)).unwrap_or(0);
+        self.held.fetch_add((missing + kept) as i64, Ordering::Relaxed);
         let mut owed = self.owed.load(Ordering::Relaxed).saturating_add(missing.saturating_mul(channels));
         let (heard, frames) = scratch;
-        if let (Some(heard), Some(frames)) = (heard.get_mut(..channels), frames.get_mut(..(n - skip) * channels)) {
+        if let (Some(heard), Some(frames)) = (heard.get_mut(..channels), frames.get_mut(..kept * channels)) {
             mix.read_bus(self.bus, self.format, n, heard);
             for (i, x) in frames.iter_mut().enumerate() {
                 *x = heard.get(i % channels).and_then(|c| c.get(skip + i / channels)).copied().unwrap_or(0.0);

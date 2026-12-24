@@ -967,13 +967,11 @@ impl AudioState {
         Some(end.saturating_add(behind))
     }
 
-    /// Give each take the frames just rendered, up to the end as it reaches that bus.
+    /// Give each take the frames just rendered.
     fn record_busses(&mut self, n: usize) {
         if let Some(taps) = self.taps.as_ref().filter(|_| self.playing && self.recording) {
             for tap in taps.iter() {
-                let left = self.end.map(|end| end.saturating_add(tap.behind(&self.mix)).saturating_sub(self.next));
-                let n = left.map_or(n, |left| usize::try_from(left).unwrap_or(0).min(n));
-                tap.capture(&self.mix, self.next, self.looped, n, &mut self.tapped);
+                tap.capture(&self.mix, self.next, self.pass_end(), self.looped, n, &mut self.tapped);
             }
         }
     }

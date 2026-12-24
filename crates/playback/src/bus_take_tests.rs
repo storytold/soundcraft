@@ -345,6 +345,32 @@ fn a_take_of_a_bus_stays_in_step_when_the_delay_changes() {
     assert!(off.iter().all(|&i| take[0][i] == 0.0), "that is silence");
 }
 
+/// The pass plays on for a bus that is later still. When the delay of the other one goes meanwhile, what its take lacks up
+/// to the end is silence, and nothing comes after that.
+#[test]
+fn a_take_of_a_bus_is_as_long_as_the_pass_when_the_delay_goes_at_its_end() {
+    let (mut s, bus) = session();
+    let later = s.add_bus("Later", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let mixer = &mut s.track_mut(aux).unwrap().mixer;
+    (mixer.input, mixer.output, mixer.inserts[0]) = (Route::Bus(bus), Route::Bus(later), delay());
+    let mut prompt = s.clone();
+    prompt.tracks[0].mixer.inserts[0] = None;
+    for before in 1..8 {
+        let mut pass = Pass::new(&format!("delay-goes-{before}"), &s, bus, ChannelFormat::Stereo);
+        let other = Pass::new(&format!("later-{before}"), &s, later, ChannelFormat::Stereo);
+        pass.tx.send(Cmd::Busses([&pass, &other].map(|p| p.recorder.tap(None).unwrap()).into())).unwrap();
+        pass.tx.send(Cmd::Recording(true, 0)).unwrap();
+        pass.play(1_000, Some(5_000), None);
+        pass.callbacks(before);
+        pass.tx.send(Cmd::Session(Arc::new(prompt.clone()), Vec::new(), None)).unwrap();
+        pass.callbacks(8);
+        assert!(!pass.playing());
+        other.take();
+        assert_eq!(pass.take()[0].len(), 4_000, "after {before} callbacks");
+    }
+}
+
 #[test]
 fn takes_of_busses_are_freed_on_the_ui_thread() {
     let (s, bus) = session();
