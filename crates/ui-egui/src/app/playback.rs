@@ -1602,6 +1602,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The newest events of a pass were dropped and nothing was played after them: a recovery says so as Stop
+    /// does, whether that was noticed while the pass ran or as it ended.
+    #[test]
+    fn midi_dropped_last_before_a_crash_is_told_on_recovery() {
+        for (while_recording, at_stop) in [(0, 0), (3, 0), (0, 3)] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-midi-lost-tail-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            app.autosave_dir = Some(dir.clone());
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.attach_midi(app.player.as_ref().unwrap());
+            let track = app.engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].clone();
+            app.engine.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+            app.start_recording();
+            assert!(app.engine.transport.recording, "{}", app.ui.status);
+            app.midi_take_lost = while_recording;
+            app.service_midi(0.0);
+            if at_stop > 0 {
+                app.midi_take_lost = at_stop;
+                app.finish_midi_take(Range::new(0, 48_000), None, false, true, soundcraft_engine::io::MidiPass::Linear);
+            }
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+
+            // What a launch after a crash now would find (this one still holds the folder's lock).
+            let folder = std::fs::read_dir(&dir).unwrap().flatten().map(|d| d.path()).find(|d| d.join("recording.json").is_file()).unwrap();
+            let saved = std::time::SystemTime::now();
+            let left = soundcraft_engine::autosave::Leftover { dir: folder, name: "Untitled".into(), origin: None, saved, recording: true };
+            let got = soundcraft_engine::autosave::recover_reporting(&mut soundcraft_engine::Engine::default(), &left).unwrap();
+            app.stop_play();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(got.midi_gaps > 0, while_recording + at_stop > 0, "{while_recording} while recording, {at_stop} at Stop");
+        }
+    }
+
     /// Loop recording: what was played in the loop comes back in the loop, as Stop places it, however
     /// long the pre-roll before it was.
     #[test]

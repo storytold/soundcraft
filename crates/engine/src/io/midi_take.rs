@@ -444,8 +444,17 @@ pub struct MidiRecording {
 }
 
 /// Make the clips of a pass that a crash cut off when the playhead was at `playhead`; keys still
-/// down end there. `same_pass` as in [`add_midi_recording`].
-pub fn place_midi_recording(e: &mut Engine, plan: &MidiRecording, events: &[MidiTakeEvent], playhead: Samples, same_pass: bool) -> MidiTake {
+/// down end there. `lost`: some of what was played is in `events` neither itself nor as a mark, so that may be
+/// the mark of the loop going round, and keys still down in a loop are held to its end, as Stop does.
+/// `same_pass` as in [`add_midi_recording`].
+pub fn place_midi_recording(
+    e: &mut Engine,
+    plan: &MidiRecording,
+    events: &[MidiTakeEvent],
+    playhead: Samples,
+    lost: bool,
+    same_pass: bool,
+) -> MidiTake {
     // The playhead is noted now and then, so the last events can be past it; the range takes them in.
     let stopped = events.iter().map(|ev| ev.at.saturating_add(1)).fold(playhead, Samples::max);
     let (range, pass) = match (plan.looped, plan.punch) {
@@ -453,7 +462,7 @@ pub fn place_midi_recording(e: &mut Engine, plan: &MidiRecording, events: &[Midi
             // The playhead goes round before what is heard does: one behind the newest event is in the
             // next round, and the keys still down were held to the end of this one.
             let round = events.rsplit(|ev| ev.status == MidiTakeEvent::WRAP).next().unwrap_or_default();
-            let stopped = round.last().is_none_or(|ev| ev.at <= playhead).then_some(playhead);
+            let stopped = (!lost && round.last().is_none_or(|ev| ev.at <= playhead)).then_some(playhead);
             (l, MidiPass::Loop { stopped, marked: true })
         }
         (None, Some(p)) => (Range { start: p.start, end: p.end.min(stopped) }, MidiPass::Linear),
@@ -1124,7 +1133,7 @@ mod tests {
         let plan = MidiRecording { start: on.start, punch: Some(on), looped: Some(on), devices: vec!["Keys".into()], inputs: midi_record_inputs(&e) };
         // A note late in the loop, a jump back, then a key that is still down at the crash.
         let events = [ev(90_000, 0, 0x90, 60, 100), ev(92_000, 0, 0x80, 60, 0), ev(72_000, 0, 0x90, 64, 100)];
-        place_midi_recording(&mut e, &plan, &events, 84_000, false);
+        place_midi_recording(&mut e, &plan, &events, 84_000, false, false);
         let held: Vec<_> = sequence(&e, keys, on).notes.iter().filter(|n| n.pitch == 64).map(|n| (n.start, n.length)).collect();
         assert_eq!(held, [(960, 480)]);
     }

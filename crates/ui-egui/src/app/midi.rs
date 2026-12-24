@@ -123,6 +123,7 @@ impl SoundApp {
                 MidiPass::Loop { stopped, .. } => stopped.unwrap_or(range.end),
                 MidiPass::Linear => range.end,
             };
+            w.midi_state(uncollected, matches!(pass, MidiPass::Loop { .. }).then_some(range));
             w.midi_played(events.get(known..).unwrap_or_default().to_vec(), stopped);
             w.midi_placed();
         }
@@ -133,7 +134,7 @@ impl SoundApp {
     /// finds it after a crash: until Stop it is in no clip.
     pub(crate) fn autosave_midi_take(&mut self, pass: Option<Samples>) {
         let looped = loop_of_pass(pass, self.punch, self.record_start, self.play_loop);
-        self.midi_playhead = PassPlayhead { looped, ..PassPlayhead::default() };
+        self.midi_playhead = PassPlayhead { looped, loop_recording: pass.is_some(), told: (0, looped), ..PassPlayhead::default() };
         let (Some(w), Some(m)) = (&self.autosaver, &self.midi_inputs) else { return };
         if self.autosave_dir.is_none() || self.midi_take_inputs.is_empty() {
             return;
@@ -165,11 +166,16 @@ impl SoundApp {
                 }
                 if self.engine.transport.recording {
                     let known = self.midi_take.len();
+                    self.midi_playhead.goes_round(self.play_loop);
                     let playhead = self.midi_playhead.collect(&mut self.midi_take, |take| m.feed().take_recorded(take), || p.position());
+                    self.midi_take_lost = self.midi_take_lost.saturating_add(u64::from(m.feed().take_recorded_lost()));
                     if let Some(w) = self.autosaver.as_ref().filter(|_| !self.midi_take_inputs.is_empty()) {
+                        let state = (self.midi_take_lost, self.midi_playhead.looped);
+                        if std::mem::replace(&mut self.midi_playhead.told, state) != state {
+                            w.midi_state(state.0, state.1);
+                        }
                         w.midi_played(self.midi_take.iter().skip(known).map(take_event).collect(), playhead);
                     }
-                    self.midi_take_lost = self.midi_take_lost.saturating_add(u64::from(m.feed().take_recorded_lost()));
                     // A take longer than the engine keeps: say so instead of growing without end.
                     let most = soundcraft_engine::io::MAX_MIDI_TAKE_EVENTS;
                     if self.midi_take.len() > most {
@@ -226,12 +232,23 @@ impl SoundApp {
 pub(crate) struct PassPlayhead {
     /// The loop the pass goes round.
     looped: Option<Range>,
+    /// That is the one of loop recording: a new start of playback doesn't change it.
+    loop_recording: bool,
+    /// The events lost and the loop, as the autosave was last told.
+    told: (u64, Option<Range>),
     last: Option<Samples>,
     /// The playhead went round and the take has no mark of it yet: that comes with the next entry.
     ahead: bool,
 }
 
 impl PassPlayhead {
+    /// Playback goes round `playing` now: a pass that isn't loop recording goes with it, as at Stop ([`loop_of_pass`]).
+    fn goes_round(&mut self, playing: Option<Range>) {
+        if !self.loop_recording {
+            self.looped = playing;
+        }
+    }
+
     /// Take what the audio engine wrote down (`drain`), then read where the playhead is (`position`).
     /// The engine puts the mark of a new round in the take after the playhead went round, so a position
     /// read before the entries could be one of the round before. One in a round the take has no mark of
