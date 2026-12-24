@@ -298,7 +298,10 @@ impl Autosave {
     fn write(&mut self, session: &Session, origin: Option<&str>, recording: Option<&Recording>) -> Result<()> {
         // Relative paths are taken from the session file the session came from: `origin`, or with
         // none (a recovery that got no file) the folder the session still holds.
+        // The anchor is text: a folder whose name isn't valid Unicode can't be named by it, so
+        // nothing is kept relative to it and the audio is copied.
         let links = origin.map(PathBuf::from).or_else(|| session.folder.as_ref().and_then(|f| std::path::absolute(f.join(SESSION)).ok()));
+        let links = links.filter(|l| l.to_str().is_some());
         let base = links.as_deref().and_then(Path::parent).and_then(|p| std::path::absolute(p).ok());
         let audio_dir = self.dir.join("Audio Files");
         let mut s = session.clone();
@@ -1234,6 +1237,23 @@ mod tests {
         let mut r = Engine::default();
         assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
         assert_eq!(levels(&r), [0.5]);
+        // A song in a folder whose name isn't valid Unicode (where the file system takes one), with
+        // no session file: no anchor can name the folder, so its audio is copied, not kept relative.
+        let odd = dir.join(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(b"odd-\xff".to_vec()));
+        if std::fs::create_dir_all(odd.join("Audio Files")).is_ok() {
+            let name = take.file_name().unwrap();
+            std::fs::copy(&take, odd.join("Audio Files").join(name)).unwrap();
+            e.session_mut().sources[0].path = Path::new("Audio Files").join(name).to_string_lossy().into_owned();
+            e.session_mut().folder = Some(odd);
+            let root = dir.join("Odd");
+            let mut a = Autosave::create(&root, "Song").unwrap();
+            a.write(e.session(), None, None).unwrap();
+            assert!(a.dir.join("Audio Files").is_dir(), "the audio is copied");
+            drop(a);
+            let mut r = Engine::default();
+            assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
+            assert_eq!(levels(&r), [0.5]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
