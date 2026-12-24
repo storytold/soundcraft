@@ -662,12 +662,43 @@ fn draw_bypassed_gain_line(painter: &egui::Painter, pts: &[Pos2], breakpoints: u
             strokes.insert(0, Stroke::new(3.0, MARK_HALO));
         }
         for stroke in strokes {
-            p.extend(Shape::dashed_line(pts, stroke, 5.0, 4.0));
+            p.extend(dashes(pts, p.clip_rect().x_range(), stroke));
             for at in pts.iter().skip(1).take(breakpoints) {
                 p.circle_stroke(*at, 2.5, stroke);
             }
         }
     }
+}
+
+/// The dashes of the line through `pts` that show within `shown`. A long clip zoomed in is millions of points wide, so
+/// those off screen are never made. Each segment's dashes count from its own start, so they stay put on the clip while
+/// the view scrolls.
+fn dashes(pts: &[Pos2], shown: egui::Rangef, stroke: Stroke) -> Vec<Shape> {
+    const DASH: f32 = 5.0;
+    const GAP: f32 = 4.0;
+    let mut shapes = Vec::new();
+    for w in pts.windows(2) {
+        let [a, b] = *w else { continue };
+        if a.x.max(b.x) < shown.min || a.x.min(b.x) > shown.max {
+            continue;
+        }
+        // In f64: an f32 is off by several points at the far end of a long clip.
+        let (ax, ay) = (f64::from(a.x), f64::from(a.y));
+        let (dx, dy) = (f64::from(b.x) - ax, f64::from(b.y) - ay);
+        let length = dx.hypot(dy);
+        let along = |x: f32| if dx == 0.0 { None } else { Some(((f64::from(x) - ax) / dx * length).clamp(0.0, length)) };
+        let (from, to) = match (along(shown.min), along(shown.max)) {
+            (Some(p), Some(q)) => (p.min(q), p.max(q)),
+            _ => (0.0, length),
+        };
+        let period = f64::from(DASH + GAP);
+        let from = (from / period).floor() * period;
+        if length > 0.0 {
+            let at = |d: f64| pos2((ax + dx * (d / length)) as f32, (ay + dy * (d / length)) as f32);
+            shapes.extend(Shape::dashed_line(&[at(from), at(to)], stroke, DASH, GAP));
+        }
+    }
+    shapes
 }
 
 /// The clip gain line and its icon.

@@ -261,3 +261,34 @@ fn a_bypassed_gain_is_checked_in_the_menu_and_stays_bypassed_while_it_changes() 
     assert!(checked(&app), "changing a bypassed gain leaves it bypassed");
     assert_eq!(level(&app, clip, 0), -3.0);
 }
+
+/// How many shapes the window paints, and how many of them are lines that show within the lane.
+fn shapes(k: &mut Kick) -> (usize, usize) {
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), ..Default::default() };
+    let mut out = k.ctx.run_ui(raw, |ui| {
+        k.app.logic(ui.ctx());
+        k.app.ui(ui);
+    });
+    out.textures_delta.clear();
+    let shown = out.shapes.iter().filter(|c| matches!(c.shape, egui::Shape::LineSegment { .. }) && k.lane.intersects(c.shape.visual_bounding_rect()));
+    (out.shapes.len(), shown.count())
+}
+
+#[test]
+fn a_bypassed_gain_line_of_a_long_clip_draws_only_what_is_on_screen() {
+    let mut k = kick();
+    let id = k.clip.id;
+    // An hour long and seen from the middle, once so close that a whole line of dashes would never end.
+    k.app.engine.session_mut().find_clip_mut(id).unwrap().length = 48_000 * 3_600;
+    k.app.run("clip.gain", json!({"clips": [id.0], "db": -6.0})).unwrap();
+    for zoom in [10.0, 1.0] {
+        k.app.run("view.zoom_set", json!({"samples_per_px": zoom})).unwrap();
+        k.app.engine.session_mut().edit.zoom.scroll = k.clip.start + 48_000 * 1_800;
+        k.app.run("clip.gain_bypass", json!({"clips": [id.0], "value": false})).unwrap();
+        let on = shapes(&mut k);
+        k.app.run("clip.gain_bypass", json!({"clips": [id.0], "value": true})).unwrap();
+        let off = shapes(&mut k);
+        assert!(off.0 < on.0 + 2_000, "{} shapes with the gain on, {} with it bypassed", on.0, off.0);
+        assert!(off.1 > on.1 + 20, "the dashes show in the lane: {} lines with the gain on, {} with it bypassed", on.1, off.1);
+    }
+}
