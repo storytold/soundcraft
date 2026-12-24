@@ -75,8 +75,7 @@ impl NoteEvent {
 struct Piece {
     from: Samples,
     to: Samples,
-    /// The whole block. Clips are chosen by it: rounding can put the first tick of a clip on a sample
-    /// right before the clip, in the piece before.
+    /// The whole block. Clips are chosen by it.
     block: Range,
     /// Strike the notes already sounding at its start.
     chase: bool,
@@ -526,6 +525,13 @@ fn play_events(s: &Session, piece: Piece, inst: &mut PluginSlot, notes: &mut Cli
     notes.events = events;
 }
 
+/// The sample where `clip` plays an event at `tick` (from the session start): never before the clip's
+/// own start. A clip that starts between two ticks counts its ticks from the nearest one. When that is
+/// the one before, a block that starts in between would miss what the clip begins with.
+fn event_sample(s: &Session, clip: &Clip, tick: i64) -> Samples {
+    s.tempo.tick_to_samples(tick, s.sample_rate).max(clip.start)
+}
+
 /// Send note on/offs and controllers for MIDI clips overlapping the block. With `chase` (the
 /// first block after a start or seek), notes already sounding at `pos` are struck at the block
 /// start too, so a chord that began before a seek is heard rather than skipped until the next one.
@@ -684,7 +690,7 @@ fn each_event(
             if !wanted((start_tick, true, on_seq)) && !wanted((tick, false, off_seq)) {
                 continue;
             }
-            let on = s.tempo.tick_to_samples(start_tick, sr);
+            let on = event_sample(s, clip, start_tick);
             let off = s.tempo.tick_to_samples(tick, sr);
             if on >= clip.end() {
                 continue;
@@ -854,7 +860,7 @@ fn play_piece(s: &Session, t: &Track, piece: Piece, inst: &mut PluginSlot, notes
                     continue;
                 }
                 let tick = base.saturating_add(tick);
-                let at = s.tempo.tick_to_samples(tick, sr);
+                let at = event_sample(s, clip, tick);
                 if at < from || at >= to || at >= clip.end() {
                     continue;
                 }
@@ -926,7 +932,7 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
                 CtrlKind::Program => PROGRAM,
                 CtrlKind::PolyPressure(_) => continue,
             };
-            let at = s.tempo.tick_to_samples(base.saturating_add(delayed_tick(c.tick, delay)), sr);
+            let at = event_sample(s, clip, base.saturating_add(delayed_tick(c.tick, delay)));
             if at < until
                 && let Some(l) = last.get_mut(slot)
                 && at >= l.0
