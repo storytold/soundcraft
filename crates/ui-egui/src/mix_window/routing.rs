@@ -229,6 +229,13 @@ fn path_row(ui: &mut Ui, label: &str, used: bool, draw: impl FnOnce(&mut Ui, egu
     row.clicked()
 }
 
+/// Whether the numbered input paths `a` and `b` are the same inputs on a track `width` channels wide: a stereo track on
+/// `In 3`, as older sessions have it, records inputs 3 and 4 as one on `In 3-4` does.
+fn same_inputs(a: &str, b: &str, width: usize) -> bool {
+    let inputs = soundcraft_engine::no_input::numbered_inputs(a, width);
+    !inputs.is_empty() && inputs == soundcraft_engine::no_input::numbered_inputs(b, width)
+}
+
 /// Input or output menu: no route and buses on both, plus the hardware inputs, or the output paths in I/O Setup and
 /// the Track submenu. `channels` is the device's input count (0 when unknown). Its search field takes typing at once
 /// and finds any of them, not just the buses: the tracks an output can go into show as "Track: name" rows.
@@ -245,7 +252,8 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
     let width = app.engine.session().track(id).map_or(1, |track| track.channels().max(1));
     if input {
         let channels = if channels == 0 { soundcraft_engine::no_input::NUMBERED_INPUT_COUNT } else { channels };
-        fixed.extend((width..=channels).map(|last| {
+        // A device with fewer inputs than the track has channels records them on all of its channels.
+        fixed.extend((width..=channels.max(width)).map(|last| {
             let first = last + 1 - width;
             if width == 1 {
                 (crate::localized_format!("In {}", first), format!("In {first}"))
@@ -255,7 +263,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         }));
         if let Some(track) = app.engine.session().track(id)
             && let Route::Hardware(name) = &track.mixer.input
-            && !fixed.iter().any(|(_, value)| value.eq_ignore_ascii_case(name))
+            && !fixed.iter().any(|(_, value)| value.eq_ignore_ascii_case(name) || same_inputs(value, name, width))
         {
             fixed.push((format!("{name} ({})", crate::localization::text("Unavailable")), name.clone()));
         }
@@ -726,6 +734,41 @@ mod tests {
             let described = |label: &str| h.get_by_label(label).accesskit_node().description().is_some();
             assert!(described(taken), "{taken}");
             assert!(!described(free), "{free}");
+        }
+    }
+
+    /// The input menu offers what the track records from: on a device with fewer inputs than the track has channels
+    /// too, and an input an older session stored by its first number alone isn't called unavailable.
+    #[test]
+    fn a_stereo_tracks_input_menu_offers_the_input_it_records() {
+        let _palette = crate::theme::lock_test_palette();
+        for (input, channels, take, offered) in
+            [("In 1-2", 1, Some([0, 0]), "In 1-2"), ("none", 1, None, "In 1-2"), ("In 3", 8, Some([2, 3]), "In 3-4")]
+        {
+            let mut engine = soundcraft_engine::Engine::default();
+            engine.execute("track.new", &json!({"format": "stereo"})).unwrap();
+            let id = engine.session().tracks[0].id;
+            engine.execute("track.input", &json!({"tracks": [id.0], "input": input})).unwrap();
+            engine.execute("mix.record_arm", &json!({"tracks": [id.0], "value": true})).unwrap();
+            if let Some(take) = take {
+                let plan = soundcraft_engine::io::plan_takes(&engine, std::path::Path::new("unused"), channels).unwrap();
+                assert_eq!(plan[0].1, take, "{input} records on {channels} inputs");
+            }
+            let app = SoundApp::new(engine, None, Services::default());
+            let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
+                move |ui, app: &mut SoundApp| {
+                    let button = ui.button("Choose input");
+                    egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, channels));
+                },
+                app,
+            );
+            h.run();
+            h.get_by_label("Choose input").click();
+            h.run();
+            assert!(h.query_by_label_contains("(Unavailable)").is_none(), "{input} works on {channels} inputs");
+            h.get_by_label(offered).click();
+            h.run();
+            assert_eq!(h.state().engine.session().tracks[0].mixer.input, soundcraft_model::Route::Hardware(offered.into()));
         }
     }
 
