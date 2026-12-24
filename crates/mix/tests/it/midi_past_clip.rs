@@ -494,7 +494,22 @@ fn a_pedal_waits_for_the_notes_that_end_on_its_crowded_sample() {
     *notes.last_mut().unwrap() = (60, 2, 4800);
     let taken_over = heard(&[(start, start + 500, &notes), (start, start + 100, &[(60, 1, 4800)])]);
     assert!(index(&taken_over, (60, false)) < index(&taken_over, (PEDAL, true)), "taken over");
-    for h in [&long, &own_end, &taken_over] {
+    // The note is long, but a short one of its pitch that started earlier ends on the second tick, and ends both.
+    let mut ended_by = |short: (u8, i64, i64)| {
+        *notes.last_mut().unwrap() = (60, 1, 4800);
+        notes.push(short);
+        let heard = heard(&[(start, start + 500, &notes)]);
+        notes.pop();
+        heard
+    };
+    let other_end = ended_by((60, 0, 2));
+    let offs = other_end.iter().filter(|h| (h.1, h.2) == (60, false)).count();
+    let before = other_end[..index(&other_end, (PEDAL, true))].iter().filter(|h| (h.1, h.2) == (60, false)).count();
+    assert_eq!((before, offs), (2, 2), "the end of another note of its pitch");
+    // One that is over before the long note starts leaves it alone.
+    let over_before = ended_by((60, 0, 1));
+    assert!(index(&over_before, (PEDAL, true)) < index(&over_before, (61, true)), "the long note goes on");
+    for h in [&long, &own_end, &taken_over, &other_end, &over_before] {
         assert_eq!(h.iter().filter(|h| h.1 == PEDAL).count(), 1);
     }
 }

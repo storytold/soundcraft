@@ -759,39 +759,55 @@ fn end_earlier_notes(s: &Session, t: &Track, piece: Piece, props: RealTime, inst
     );
 }
 
+/// What the crowded sample `piece` holds of one pitch around the tick of a pedal down, for [`ends_in_crowd`].
+#[derive(Clone, Copy, Default)]
+struct Around {
+    /// The last note to start before the pedal.
+    started: Option<(EventOrder, NoteEnd)>,
+    /// The last note-off before the pedal.
+    ended: Option<EventOrder>,
+    /// What comes first from the pedal on: a note-off, or a note of this clip.
+    next: Option<(EventOrder, Option<ClipId>)>,
+}
+
 /// Whether a note that starts on the crowded sample `piece` before `at` ends there too, at `at` or later: a pedal
-/// down at `at` waits for its note-off, whichever round that is in.
+/// down at `at` waits for its note-off, whichever round that is in. As in `play_events`, any note-off of its pitch
+/// ends it, also that of a note that started earlier.
 fn ends_in_crowd(s: &Session, t: &Track, piece: Piece, props: RealTime, at: i64) -> bool {
-    // By pitch, the last note to start before `at` and the first to start from there on.
-    let mut around: [(Option<(EventOrder, NoteEnd)>, Option<(EventOrder, ClipId)>); PITCHES] = [(None, None); PITCHES];
-    let over = !each_event(
+    let mut around = [Around::default(); PITCHES];
+    each_event(
         s,
         t,
         piece,
         props,
         |_| true,
-        |event, earlier| {
-            let Some((_, note)) = event.on.filter(|_| !earlier) else { return true };
-            let Some((before, after)) = around.get_mut(usize::from(event.pitch)) else { return true };
+        |event, _| {
+            let Some(a) = around.get_mut(usize::from(event.pitch)) else { return true };
             let order = event.order();
-            if note.start >= at {
-                if after.is_none_or(|(o, _)| order < o) {
-                    *after = Some((order, note.clip));
+            if event.tick >= at {
+                if a.next.is_none_or(|(o, _)| order < o) {
+                    a.next = Some((order, event.on.map(|(_, note)| note.clip)));
                 }
-                return true;
+            } else if let Some((_, note)) = event.on {
+                if a.started.is_none_or(|(o, _)| order > o) {
+                    a.started = Some((order, note));
+                }
+            } else {
+                a.ended = a.ended.max(Some(order));
             }
-            if before.is_none_or(|(o, _)| order > o) {
-                *before = Some((order, note));
-            }
-            // Its own end.
-            note.tick < at || s.tempo.tick_to_samples(note.tick, s.sample_rate) >= piece.to
+            true
         },
     );
-    // Or a note of another clip that takes over from it, as in `play_events`.
-    let taken_over = |(before, after): &(Option<(EventOrder, NoteEnd)>, Option<(EventOrder, ClipId)>)| {
-        before.zip(*after).is_some_and(|((_, old), (_, new))| old.past_clip && old.tick >= at && old.clip != new)
-    };
-    over || around.iter().any(taken_over)
+    around.iter().any(|a| {
+        let Some((_, note)) = a.started.filter(|(order, _)| a.ended.is_none_or(|e| e < *order)) else { return false };
+        // A note that rings on past its clip can also be over here, or be taken over by a note of another clip.
+        let rings_until = note.past_clip && note.tick >= at;
+        match a.next {
+            Some((_, None)) => true,
+            Some((_, Some(clip))) => rings_until && clip != note.clip,
+            None => rings_until && s.tempo.tick_to_samples(note.tick, s.sample_rate) < piece.to,
+        }
+    })
 }
 
 /// Play the collected events of `piece`: the note-offs, the controllers, and then the
