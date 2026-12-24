@@ -510,6 +510,25 @@ mod tests {
         assert!(e.session().find_clip(take).is_some() && !e.has_unsaved_recording());
     }
 
+    /// A save of the take is gone from the file once a template is written over it.
+    #[test]
+    fn a_saved_midi_take_is_unsaved_again_once_a_template_replaces_the_session_file() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-replaced-take-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::default();
+        armed(&mut e, "Keys", "none");
+        let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
+        add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false);
+        let session = dir.join("Song.scraft").to_string_lossy().into_owned();
+        e.execute("session.save_as", &json!({"path": session})).unwrap();
+        assert!(!e.has_unsaved_recording());
+        e.execute("session.save_template", &json!({"path": session, "replace": true})).unwrap();
+        assert!(e.has_unsaved_recording(), "the file holds the template now");
+        e.execute("session.save", &json!({"replace": true})).unwrap();
+        assert!(!e.has_unsaved_recording());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn midi_played_during_a_pass_becomes_a_clip_on_each_record_enabled_midi_track() {
         let mut e = Engine::default();

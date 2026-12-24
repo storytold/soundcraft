@@ -1059,7 +1059,8 @@ impl Engine {
     }
 
     /// Whether the session holds a recording that the session as last saved doesn't, so closing
-    /// without saving loses it.
+    /// without saving loses it. After another session was written over the session's file
+    /// ([`Self::wrote_other_session`]), nothing of what the session holds is in it until a save.
     pub fn has_unsaved_recording(&self) -> bool {
         let there = |take: &RecordedTake| take.source.is_none_or(|id| self.doc.sources.iter().any(|src| src.id == id));
         // A save while the take was cleared didn't write it, and Undo can bring it back since.
@@ -1076,7 +1077,7 @@ impl Engine {
                 has(&self.doc, take.clip) && !has(&self.saved, take.clip) && !self.saved.all_clips().any(elsewhere)
             }
         };
-        self.takes.iter().any(|take| there(take) && (!self.saved_takes.contains(take) || back(take)))
+        self.takes.iter().any(|take| there(take) && (self.file_replaced || !self.saved_takes.contains(take) || back(take)))
     }
 
     /// Call after writing something other than this whole session to `file`. If that is the file
