@@ -91,6 +91,7 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     let now = cfg!(target_arch = "wasm32")
         || app.work.at_once
         || app.work.busy()
+        || crate::bounce::publishing(app)
         || app.engine.transport.recording
         || !soundcraft_engine::work::runs_apart(id);
     if now {
@@ -143,6 +144,11 @@ fn finish(app: &mut SoundApp, r: Running, done: Result<Done, String>) -> Result<
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.work.stopping.retain(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     let Some(r) = &app.work.running else { return };
+    // No command runs while a bounce publishes its file: the result waits for that, or it would be lost.
+    if crate::bounce::publishing(app) {
+        ctx.request_repaint_after(Duration::from_millis(50));
+        return;
+    }
     let done = match r.rx.try_recv() {
         Ok(done) => done,
         Err(mpsc::TryRecvError::Empty) => {
@@ -284,6 +290,39 @@ mod tests {
         assert!(app.ui.announcement.contains("finished"), "{}", app.ui.announcement);
         app.run("edit.undo", json!({})).unwrap();
         assert!(app.engine.session().tracks[0].playlists == before.tracks[0].playlists);
+    }
+
+    /// A bounce writing its file holds back every command. The result waits for that instead of being lost,
+    /// and comes in afterwards.
+    #[test]
+    fn a_result_waits_while_a_bounce_publishes() {
+        let mut app = app_with_a_clip();
+        let ctx = egui::Context::default();
+        let before = app.engine.session_arc();
+        start(&mut app);
+        let dir = tempfile::tempdir().unwrap();
+        crate::bounce::start(&mut app, &json!({"path": dir.path().join("Mix.wav"), "start": 0, "end": 1024}));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !crate::bounce::publishing(&app) {
+            assert!(app.bounce.is_some() && Instant::now() < deadline, "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // (long enough for the command to be done)
+        while app.work.progress().is_some_and(|(_, done)| done < 1.0) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        step(&mut app, &ctx);
+        assert!(app.work.busy() && app.engine.session().tracks == before.tracks, "{}", app.ui.status);
+        while app.bounce.is_some() {
+            assert!(Instant::now() < deadline, "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wait(&mut app);
+        assert!(app.engine.session().tracks != before.tracks, "{}", app.ui.status);
+        assert_eq!(app.engine.undo_history().len(), 1);
     }
 
     /// A session changed in a way the result doesn't fit is left as it is, and the person is told.

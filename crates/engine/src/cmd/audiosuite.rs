@@ -108,6 +108,10 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         if !clip.is_audio() {
             continue;
         }
+        // A generator doesn't use the clip's audio.
+        if !soundcraft_dsp::is_generator(&name) {
+            crate::io::refuse_missing_clip(e.session(), "audiosuite.process", clip)?;
+        }
         let channels = e.session().track(track).map_or(1, |t| t.channels()).max(1);
         crate::io::refuse_longer(e.session(), "audiosuite.process", &clip.name, "process", clip.length, most.min(crate::io::render_limit(channels)))?;
         lengths.push((*id, clip.length.max(0) as f32));
