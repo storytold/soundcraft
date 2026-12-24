@@ -72,6 +72,22 @@ impl SoundApp {
         }
     }
 
+    /// Write what a Stop the user asked for left, and wait for it: the autosave of the pass holds
+    /// its plan with no Stop's mark, and a crash before the next write would recover the take as
+    /// one cut off. With nothing to keep, the folder goes.
+    pub(super) fn autosave_after_stop(&mut self) {
+        let Some(root) = self.autosave_dir.clone() else { return };
+        if self.engine.is_dirty() || self.take_plan.is_some() {
+            self.queue_autosave(root);
+        } else {
+            self.autosaved_rev = self.engine.revision;
+            self.release_autosave(false);
+        }
+        if let Some(Err(e)) = self.autosaver.as_ref().map(soundcraft_engine::autosave::Autosaver::flush) {
+            self.ui.status = crate::localized_format!("{status} Autosave failed: {e}", status = self.ui.status, e = e);
+        }
+    }
+
     /// Hand the session to the autosaver for its folder under `root`.
     pub(super) fn queue_autosave(&mut self, root: std::path::PathBuf) {
         self.autosaved_rev = self.engine.revision;
