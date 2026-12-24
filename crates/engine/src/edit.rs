@@ -1027,7 +1027,9 @@ fn heal_pair(
     if a.loop_id.is_some() || b.loop_id.is_some() {
         return Err("looped");
     }
-    if has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) {
+    // The tempo that Conform to Tempo recorded is the same for the pieces of one clip.
+    let tempo = |c: &Clip| s.edit.values.get(&format!("clip.bpm.{}", c.id.0));
+    if has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) || tempo(a) != tempo(b) {
         return Err("clip_metadata");
     }
     Ok((length, parent))
@@ -1038,7 +1040,7 @@ fn has_heal_metadata(s: &Session, id: ClipId) -> bool {
     has_prefix(format!("clip_fx.{}.", id.0))
         || has_prefix(format!("elastic.{}.", id.0))
         || s.edit.flag(&format!("clip_fx.bypass.{}", id.0))
-        || ["pitch", "bpm", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
+        || ["pitch", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
         || s.midi_originals.contains_key(&id.0)
 }
 
