@@ -130,10 +130,10 @@ fn pieces(clips: &[Clip], a: &Clip, b: &Clip) -> bool {
     {
         return true;
     }
-    // The last copy of a loop can be pulled out longer. The equally long copies before it are still no pieces, as long as two
-    // of them don't fit into it.
-    let whole = if a.length == b.length { a.length.saturating_add(b.length).saturating_sub(2) } else { a.length.max(b.length).saturating_add(3) };
-    clips.iter().any(|x| x.loop_id == a.loop_id && x.length >= whole)
+    // A split copy leaves pieces that start at different places in it, so a longer clip with the very same material is no whole
+    // copy of theirs: it is a copy that was pulled out longer, or one that an import brought to a slower part of the song.
+    let whole = a.length.saturating_add(b.length).saturating_sub(2);
+    clips.iter().any(|x| x.loop_id == a.loop_id && x.length >= whole && !(same_content(a, b) && same_content(a, x)))
 }
 
 /// Whether `short` is the last iteration of `full`'s loop, cut short at its end. It shares the loop,
@@ -558,15 +558,36 @@ mod tests {
         }
     }
 
-    /// A last copy that was pulled out longer doesn't make pieces of the ones before it.
+    /// A last copy that was pulled out longer doesn't make pieces of the ones before it, however long it is.
     #[test]
     fn unloop_still_finds_a_loop_whose_last_copy_was_made_longer() {
+        let audio = || {
+            let (e, t, ids) = engine_with(&[(0, 100, 0)]);
+            (e, t, ids[0])
+        };
+        for end in [450, 498, 600] {
+            for (mut e, t, id) in [midi_engine(), audio()] {
+                e.execute("clip.loop", &json!({"clip": id.0, "count": 4})).unwrap();
+                let last = e.session().track(t).unwrap().clips()[3].id;
+                e.execute("edit.trim_clip", &json!({"clip": last.0, "end": end})).unwrap();
+                e.execute("clip.unloop", &json!({"clip": id.0})).unwrap();
+                assert_eq!(spans(&e, t), vec![(0, 100), (300, end - 300)]);
+            }
+        }
+    }
+
+    /// The copies of an imported loop can differ by a sample. That stays a loop when the last one is a little longer.
+    #[test]
+    fn unloop_finds_an_uneven_loop_whose_last_copy_is_longer() {
         let (mut e, t, id) = midi_engine();
         e.execute("clip.loop", &json!({"clip": id.0, "count": 4})).unwrap();
-        let last = e.session().track(t).unwrap().clips()[3].id;
-        e.execute("edit.trim_clip", &json!({"clip": last.0, "end": 450})).unwrap();
+        let mut at = 0;
+        for (c, length) in e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips.iter_mut().zip([100, 101, 100, 110]) {
+            (c.start, c.length) = (at, length);
+            at += length;
+        }
         e.execute("clip.unloop", &json!({"clip": id.0})).unwrap();
-        assert_eq!(spans(&e, t), vec![(0, 100), (300, 150)]);
+        assert_eq!(spans(&e, t), vec![(0, 100), (301, 110)]);
     }
 
     #[test]
