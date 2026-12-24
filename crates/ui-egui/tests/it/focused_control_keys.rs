@@ -98,6 +98,24 @@ fn the_clipboard_chords_reach_the_clips_from_a_focused_control() {
     assert!(h.state().engine.session().find_clip(clip).is_some(), "undone");
 }
 
+/// Copy and Paste too: Copy fills the session clipboard, and Paste adds an edit.
+#[test]
+fn copy_and_paste_reach_the_clips_from_a_focused_control() {
+    let mut h = harness();
+    let clip = h.state().engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    let empty = h.state().engine.clipboard.clone();
+    h.get_by_role_and_label(Role::Button, "Solo for Kick").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::C);
+    h.run_steps(2);
+    assert_ne!(h.state().engine.clipboard, empty, "copied");
+    let history = h.state().engine.undo_history();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::V);
+    h.run_steps(2);
+    assert_ne!(h.state().engine.undo_history(), history, "pasted");
+}
+
 /// A text field keeps its own chords: they edit the text, never the session.
 #[test]
 fn a_text_field_keeps_its_chords() {
@@ -187,4 +205,88 @@ fn a_dock_tabs_menu_keeps_every_chord() {
     h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
     h.run_steps(2);
     assert_eq!(volume(&h), before - 7.0);
+}
+
+/// The control that had the keyboard does not take the key after the one that opened Search.
+#[test]
+fn a_key_right_after_one_that_opened_search_does_not_reach_the_focused_control() {
+    let mut h = harness();
+    let soloed = |h: &Harness<'_, SoundApp>| h.state().engine.session().track_by_name("Kick").unwrap().mixer.solo;
+    h.get_by_role_and_label(Role::Button, "Solo for Kick").focus();
+    h.run_steps(2);
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let cmd = Modifiers::COMMAND | Modifiers::MAC_CMD;
+    for (key, modifiers) in [(Key::S, cmd | Modifiers::CTRL), (Key::Space, Modifiers::NONE)] {
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    }
+    h.run_steps(2);
+    assert!(h.state().ui.show_search);
+    assert!(!soloed(&h), "Space does not press Solo behind Search");
+}
+
+/// Enter on a control that opens a menu, then Save, in one pass: the menu is about to open, so the chord is not the session's.
+/// (A session with no file asks where to save, which is what shows Save ran.)
+#[test]
+fn a_chord_right_after_a_key_that_opens_the_controls_menu_stays_off_the_session() {
+    let mut h = harness();
+    h.get_by_role_and_label(Role::ComboBox, "Output for Kick").focus();
+    h.run_steps(2);
+    for (key, modifiers) in [(Key::Enter, Modifiers::NONE), (Key::S, Modifiers::COMMAND | Modifiers::CTRL)] {
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    }
+    h.run_steps(3);
+    assert!(egui::Popup::is_any_open(&h.ctx), "Enter opens the menu");
+    assert!(h.state().dialogs.open.is_none(), "Save does not run behind the menu");
+}
+
+/// A dock column's flyout is a popup of the framework's too, but no menu: its controls pass the chords.
+#[test]
+fn a_control_in_a_dock_columns_flyout_passes_the_chords() {
+    use craft_behavior::dock::{Action, Permissions};
+    use soundcraft_ui_egui::docking::Panel;
+    let mut h = harness();
+    h.state_mut().run("window.edit", json!({})).unwrap();
+    h.run_steps(4);
+    h.state_mut().ui.docking.apply(Action::set_iconic(Panel::Clips, true), false, |_| Permissions::default()).unwrap();
+    h.run_steps(4);
+    let before = volume(&h);
+    h.state_mut().run("mix.volume", json!({"track": "Kick", "db": before - 7.0})).unwrap();
+    h.get_by_role_and_label(Role::Button, "Clips").click();
+    h.run_steps(8);
+    // The flyout opens on the list's Keyboard Focus button: Tab on to the first clip.
+    let on_clip = |h: &Harness<'_, SoundApp>| h.query_all_by_role(Role::ListBoxOption).any(|n| n.is_focused());
+    for _ in 0..8 {
+        if on_clip(&h) {
+            break;
+        }
+        h.key_press(Key::Tab);
+        h.run_steps(2);
+    }
+    assert!(on_clip(&h), "a clip in the flyout has the focus");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert_eq!(volume(&h), before);
+}
+
+/// A key that may start a text edit in the control, then a chord a field has no use for, in one pass: it is not the
+/// session's either.
+#[test]
+fn a_chord_no_field_uses_right_after_a_key_the_control_got_stays_off_the_session() {
+    let mut h = harness();
+    let clip = h.state().engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    h.get_by_role_and_label(Role::Button, "Solo for Kick").focus();
+    h.run_steps(2);
+    let press = |h: &mut Harness<'_, SoundApp>, keys: &[(Key, Modifiers)]| {
+        for &(key, modifiers) in keys {
+            for pressed in [true, false] {
+                h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+            }
+        }
+        h.run_steps(2);
+    };
+    press(&mut h, &[(Key::Num5, Modifiers::NONE), (Key::B, Modifiers::COMMAND)]);
+    assert!(h.state().engine.session().find_clip(clip).is_some(), "not cleared");
+    press(&mut h, &[(Key::B, Modifiers::COMMAND)]);
+    assert!(h.state().engine.session().find_clip(clip).is_none(), "the same chord alone clears the clip");
 }
