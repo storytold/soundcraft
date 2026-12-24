@@ -32,6 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             group
         ),
         cmd!("track.ungroup", "Delete Group", [], None, "{group: id|name}", always, delete_group),
+        cmd!("track.groups_delete_active", "Delete Active Groups", [], None, "{} — inactive groups stay", has_active_groups, delete_active_groups),
         cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
         cmd!(
             "track.group_modify",
@@ -68,6 +69,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{group: id|name, name?, tracks?, edit?, mix?, attributes?: [names]} — a new group with the same tracks and settings (or those given) and the next free letter",
             has_free_group_letter,
             duplicate_group
+        ),
+        cmd!(
+            "track.restore_shown",
+            "Restore Previously Shown Tracks",
+            [],
+            None,
+            "{} — hides and shows the tracks as they were before the first Hide or Show Only Tracks in Group since the last restore or Show All Tracks",
+            has_shown_before,
+            restore_shown_tracks
         ),
         cmd!("track.group_hide", "Hide Tracks in Group", [], None, "{group: id|name, hidden?: true}", has_groups, hide_group_tracks),
         cmd!(
@@ -317,7 +327,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
+            "{tracks?, input: none|bus name|hardware name, hardware?: true takes a hardware name even if a bus has it; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -498,6 +508,18 @@ fn delete_group(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+fn has_active_groups(e: &Engine) -> std::result::Result<(), String> {
+    if e.session().groups.iter().any(|g| g.active) { Ok(()) } else { Err("no group is active".into()) }
+}
+
+fn delete_active_groups(e: &mut Engine, _: &Value) -> Result<Value> {
+    has_active_groups(e).map_err(|why| bad("track.groups_delete_active", why))?;
+    let s = e.session_mut();
+    let before = s.groups.len();
+    s.groups.retain(|g| !g.active);
+    Ok(json!({"deleted": before - s.groups.len()}))
+}
+
 fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
     let g = find_group(e, p, "track.group_toggle")?;
     let s = e.session_mut();
@@ -671,6 +693,7 @@ fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let body = json!({"format": ATTRIBUTE_PRESET_FORMAT, "version": ATTRIBUTE_PRESET_VERSION, "name": name, "attributes": attributes});
     let text = serde_json::to_string_pretty(&body).map_err(|err| crate::EngineError::Io(err.to_string()))?;
     crate::io::write_file_replacing(&path, text.as_bytes())?;
+    e.wrote_other_session(std::path::Path::new(&path));
     Ok(json!({"path": path, "name": name, "attributes": attributes}))
 }
 
@@ -850,6 +873,63 @@ fn group_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
     Ok(s.tracks.iter().filter(|t| members.contains(&t.id)).map(|t| t.id).collect())
 }
 
+/// The edit flag set while [`restore_shown_tracks`] has a view to go back to; `{SHOWN_BEFORE}.<track id>`
+/// marks each track that was hidden in it, and `{SHOWN_BEFORE}.closed.<track id>` each closed folder. `{SHOWN_BEFORE}.last.<track id>` is the newest
+/// track it knows. Edit flags are saved with the session and undone with the edit.
+const SHOWN_BEFORE: &str = "groups_shown_before";
+
+/// Remembers which tracks are hidden, unless an earlier group command already did: a second one in a
+/// row still goes back to the view before the first. Tracks made between the two join it as they are now.
+fn remember_shown(s: &mut Session) {
+    // Ids only grow, so the tracks made since have higher ones.
+    let known = last_known(s);
+    if s.edit.flag(SHOWN_BEFORE) && known.is_none() {
+        return;
+    }
+    s.edit.set_flag(SHOWN_BEFORE, true);
+    if let Some(known) = known {
+        s.edit.set_flag(&format!("{SHOWN_BEFORE}.last.{known}"), false);
+    }
+    let new = |t: &soundcraft_model::Track| known.is_none_or(|known| t.id.0 > known);
+    let last = s.tracks.iter().map(|t| t.id.0).chain(known).max().unwrap_or(0);
+    s.edit.set_flag(&format!("{SHOWN_BEFORE}.last.{last}"), true);
+    for t in s.tracks.iter().filter(|t| new(t) && t.hidden) {
+        s.edit.set_flag(&format!("{SHOWN_BEFORE}.{}", t.id.0), true);
+    }
+    for t in s.tracks.iter().filter(|t| new(t) && t.is_folder() && !t.folder_open) {
+        s.edit.set_flag(&format!("{SHOWN_BEFORE}.closed.{}", t.id.0), true);
+    }
+}
+
+/// The newest track the view to go back to knows.
+fn last_known(s: &Session) -> Option<u64> {
+    s.edit.flags.iter().find_map(|f| f.strip_prefix(SHOWN_BEFORE)?.strip_prefix(".last.")?.parse().ok())
+}
+
+fn forget_shown(s: &mut Session) {
+    s.edit.flags.retain(|f| f.strip_prefix(SHOWN_BEFORE).is_none_or(|rest| !rest.is_empty() && !rest.starts_with('.')));
+}
+
+fn has_shown_before(e: &Engine) -> std::result::Result<(), String> {
+    if e.session().edit.flag(SHOWN_BEFORE) { Ok(()) } else { Err("no group command has changed which tracks are shown".into()) }
+}
+
+fn restore_shown_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
+    has_shown_before(e).map_err(|why| bad("track.restore_shown", why))?;
+    let s = e.session_mut();
+    // Ids only grow: a track made since has a higher one, and stays as it is.
+    let last = last_known(s);
+    for t in s.tracks.iter_mut().filter(|t| last.is_none_or(|last| t.id.0 <= last)) {
+        t.hidden = s.edit.flag(&format!("{SHOWN_BEFORE}.{}", t.id.0));
+        // Show Only opened the folders holding the group's tracks, and others may have been closed since.
+        if t.is_folder() {
+            t.folder_open = !s.edit.flag(&format!("{SHOWN_BEFORE}.closed.{}", t.id.0));
+        }
+    }
+    forget_shown(s);
+    Ok(json!({"hidden": s.tracks.iter().filter(|t| t.hidden).map(|t| t.id).collect::<Vec<_>>()}))
+}
+
 fn hide_group_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = group_tracks(e, "track.group_hide", p)?;
     let hidden = bool_or(p, "hidden", true);
@@ -857,6 +937,7 @@ fn hide_group_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"tracks": tracks, "hidden": hidden, "changed": false}));
     }
     let s = e.session_mut();
+    remember_shown(s);
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             tr.hidden = hidden;
@@ -944,6 +1025,7 @@ fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let targets = show_only_targets(e.session(), group);
     let mut opened = Vec::new();
+    remember_shown(e.session_mut());
     for (t, &(_, hidden, open)) in e.session_mut().tracks.iter_mut().zip(&targets) {
         if open && !t.folder_open {
             opened.push(t.id);
@@ -955,10 +1037,12 @@ fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn show_all_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
     let mut shown = Vec::new();
-    if !e.session().tracks.iter().any(|t| t.hidden) {
+    if !e.session().tracks.iter().any(|t| t.hidden) && !e.session().edit.flag(SHOWN_BEFORE) {
         return Ok(json!({"tracks": shown, "changed": false}));
     }
-    for t in &mut e.session_mut().tracks {
+    let s = e.session_mut();
+    forget_shown(s);
+    for t in &mut s.tracks {
         if t.hidden {
             t.hidden = false;
             shown.push(t.id);
@@ -1971,13 +2055,16 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let tracks = tracks_required(e, "track.route", p)?;
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
     let create_bus = bool_or(p, "create_bus", true);
-    let mut r = parse_route(e.session(), &v);
+    // `hardware` says the name is a hardware input, so a bus of the same name does not take it.
+    let hardware = input && bool_or(p, "hardware", false) && !v.is_empty() && built_in_route(&v).is_none();
+    let mut r = if hardware { Route::Hardware(v.clone()) } else { parse_route(e.session(), &v) };
     if input {
         midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
     }
     let s = e.session_mut();
     if let Route::Hardware(name) = &r
         && create_bus
+        && !hardware
         && !name.to_ascii_lowercase().starts_with("in ")
         // A MIDI input (device and channel) of a MIDI or instrument track, see `MidiInput`.
         && !name.starts_with("MIDI:")
@@ -2070,6 +2157,25 @@ mod tests {
         // The audio track alone still takes it.
         e.execute("track.input", &json!({"tracks": [audio], "input": "Return"})).unwrap();
         assert!(matches!(e.session().track(TrackId(audio)).unwrap().mixer.input, Route::Bus(_)));
+    }
+
+    /// With `hardware` the name is a hardware input whatever busses there are; without it a bus of that name is taken.
+    #[test]
+    fn a_hardware_input_is_taken_over_a_bus_of_its_name_when_asked_for() {
+        let mut e = Engine::default();
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "In 4"})).unwrap();
+        let bus = e.session().bus_by_name("In 4").unwrap().id;
+        let t = e.execute("track.new", &json!({"name": "Vox"})).unwrap()["tracks"][0].as_u64().unwrap();
+        for (input, hardware, expected) in [
+            ("In 4", true, Route::Hardware("In 4".into())),
+            ("In 4", false, Route::Bus(bus)),
+            ("Mic", true, Route::Hardware("Mic".into())),
+            ("none", true, Route::None),
+        ] {
+            e.execute("track.input", &json!({"tracks": [t], "input": input, "hardware": hardware})).unwrap();
+            assert_eq!(e.session().track(TrackId(t)).unwrap().mixer.input, expected, "{input}, hardware: {hardware}");
+        }
+        assert_eq!(e.session().busses.len(), 1, "no bus is made for a hardware input");
     }
 
     /// New Aux tracks start Solo Safe, so a solo leaves effect returns and submixes audible.

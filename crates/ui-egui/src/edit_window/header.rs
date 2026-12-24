@@ -1,10 +1,12 @@
+use egui::emath::GuiRounding as _;
+
 use super::layout::{HEADER_W, METER_W, meter_channels, meter_width};
 use super::tracks::{
     FOLDER_TAB_LIGHTEN, click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu,
 };
 use super::{
-    Align2, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold,
-    groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
+    Align2, Color32, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold, groove, json,
+    level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
 
 /// Draw one track header: resize edge, selection and context menu, options control, automation-lane toggle,
@@ -851,7 +853,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let pannable = has_pan && !crate::mix_window::surround_panned(app, track);
         let vol_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 1.5..=vr.min.y + 14.0).shrink2(vec2(1.5, 0.0));
         let pan_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 15.0..=vr.max.y - 1.5).shrink2(vec2(1.5, 0.0));
-        let vol_text = crate::widgets::db_text(m.volume_db);
+        let display_db = crate::mix_window::mixer_display_volume_db(app, track, id);
+        let vol_text = crate::widgets::db_text(display_db);
         let vol = readout_button(
             &ui,
             vol_row,
@@ -871,9 +874,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             )
         });
         let alt = ui.input(|i| i.modifiers.alt);
-        if vol.clicked() && alt && m.volume_db.abs() > f32::EPSILON {
-            // Merged, so a reset during an automation pass joins the pass's undo step; the merge ends by itself on the next frame.
-            let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": 0.0}), &format!("fader:{}", id.0));
+        if vol.clicked() && alt && (display_db.abs() > f32::EPSILON || m.volume_db.abs() > f32::EPSILON) {
+            crate::mix_window::commit_volume(app, id, 0.0);
         }
         if let Some(resp) = &pan_resp
             && resp.clicked()
@@ -895,7 +897,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
 
 /// Fit the compact route's text beside the selector arrow or Output window button.
 fn compact_route_label(p: &egui::Painter, rect: Rect, text: &str, color: Color32) {
-    let inner = rect.shrink(1.0);
+    let scale = p.pixels_per_point();
+    let inner = rect.shrink(1.0).round_to_pixels(scale);
     let layout = |size| {
         let mut job = egui::text::LayoutJob::simple(text.to_owned(), regular(size), color, inner.width() - 1.0);
         job.wrap.max_rows = 1;
@@ -911,8 +914,47 @@ fn compact_route_label(p: &egui::Painter, rect: Rect, text: &str, color: Color32
     } else {
         normal
     };
-    let pos = inner.center() - galley.size() * 0.5;
+    // Text is painted from a whole pixel, which can take a name that just fits over the edge: move it back inside.
+    let mut pos = (inner.center() - galley.size() * 0.5).round_to_pixels(scale);
+    let ink = galley.mesh_bounds.translate(pos.to_vec2());
+    if ink.width() <= inner.width() {
+        pos.x += (inner.left() - ink.left()).max(0.0) - (ink.right() - inner.right()).max(0.0);
+    }
     p.with_clip_rect(inner).galley(pos, galley, color);
+}
+
+#[cfg(test)]
+#[test]
+fn a_route_name_that_fits_its_box_is_painted_whole() {
+    for (system_fonts, scale) in [(false, 1.0), (false, 1.5), (true, 1.0), (true, 1.5)] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        crate::fonts::install(&ctx, system_fonts);
+        let draw = || {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                for name in ["In 1-2", "no input", "no output", "All MIDI", "Drum Bus"] {
+                    for w in 24..60 {
+                        compact_route_label(ui.painter(), Rect::from_min_size(pos2(10.0, 10.0), vec2(w as f32, 15.0)), name, Color32::WHITE);
+                    }
+                }
+            })
+        };
+        // The fonts and the scale apply from the second frame.
+        draw().textures_delta.clear();
+        let mut out = draw();
+        out.textures_delta.clear();
+        let mut whole = 0;
+        for shape in &out.shapes {
+            let egui::Shape::Text(text) = &shape.shape else { continue };
+            let (ink, clip) = (text.galley.mesh_bounds.translate(text.pos.round_to_pixels(scale).to_vec2()), shape.clip_rect.expand(0.01));
+            if text.galley.elided || ink.width() > clip.width() {
+                continue;
+            }
+            whole += 1;
+            assert!(clip.contains_rect(ink), "{} is cut at {scale}x: {ink:?} in {clip:?}", text.galley.text());
+        }
+        assert!(whole > 0, "a name fits somewhere");
+    }
 }
 
 /// A readout row of the I/O column as a button, named `name` (the track's, so two tracks showing the same value differ) and its value. It lights up under the pointer, with the keyboard focus or while its popup is open,
@@ -954,12 +996,11 @@ fn reset_pan(app: &mut SoundApp, track: &Track) {
 }
 
 /// The volume popup: a fader like the Mix window's, over a readout that takes a typed value.
-/// A drag is one undo step and goes through [`Gesture::Fader`], so Touch and Latch automation write it.
+/// A drag is one undo step and goes through [`crate::Gesture::Fader`], so Touch and Latch automation write it.
 fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     let t = Tokens::current();
     let id = track.id;
-    let db = track.mixer.volume_db;
-    let key = format!("fader:{}", id.0);
+    let db = crate::mix_window::mixer_display_volume_db(app, track, id);
     let (well, _) = ui.allocate_exact_size(vec2(56.0, 16.0), Sense::hover());
     crate::widgets::inset(ui.painter(), well, t.counter_bg);
     let readout_id = ui.scope_id().with(("io-vol", id.0));
@@ -976,14 +1017,13 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
         },
     );
     if let Some(db) = typed {
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &key);
+        crate::mix_window::commit_volume(app, id, db);
     }
     ui.add_space(4.0);
     // ponytail: the fader is drawn, not focusable, so the keyboard sets the volume in the readout above it. Upgrade: arrow keys in `widgets::fader`.
     let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
     if let Some(moved) = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name)) {
-        app.gesture = Some(Gesture::Fader { track: id, start_db: db });
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": moved}), &key);
+        crate::mix_window::move_track_fader(app, id, db, moved);
     }
 }
 
