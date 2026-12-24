@@ -72,6 +72,21 @@ fn what_starts_playback_over_goes_by_the_requests_before_it() {
     }
 }
 
+/// A script reads from the list which commands it can run: what waits for the take is off there, with the reason.
+#[test]
+fn the_command_list_shows_what_waits_for_the_take() {
+    let mut e = Engine::default();
+    for (recording, listed) in [(true, json!([false, "stop recording first"])), (false, json!([true, null]))] {
+        e.transport.recording = recording;
+        let list = e.execute("engine.commands", &json!({})).unwrap();
+        let entry = |id: &str| list.as_array().unwrap().iter().find(|c| c["id"] == id).map(|c| json!([c["enabled"], c["disabled_reason"]])).unwrap();
+        for id in ["transport.play_selection", "edit.play_timeline", "transport.half_speed", "session.new"] {
+            assert_eq!(entry(id), listed, "{id}, recording: {recording}");
+        }
+        assert_eq!(entry("transport.play"), json!([true, null]), "without a position it does nothing while playing");
+    }
+}
+
 /// Stop only asks the host to end the take. Until it has, the session with the take can't be replaced.
 #[test]
 fn a_new_session_waits_until_the_take_has_ended() {
