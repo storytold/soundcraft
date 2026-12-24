@@ -1,39 +1,71 @@
-//! A take whose last header is older than its audio, because the take writer hit a bug: Stop places all of it.
+//! A take whose last header is older than its audio, because the take writer hit a bug: Stop places all of it, or keeps
+//! its files and says so.
 
-use soundcraft_engine::io::{Recording, Take, finish_recording_keeping, take_header};
+use soundcraft_engine::io::{Recording, Take, finish_recording_keeping, take_header, take_part};
 use soundcraft_model::TrackId;
 use soundcraft_time::Range;
+use std::path::Path;
 
-/// Stops a recording with `pass` and `punch` whose take holds `frames`, `header` of them in its header. Returns the
-/// lengths of the clips, and whether the take's file is still there.
-fn stop(name: &str, (header, frames): (u64, u64), pass: Option<i64>, punch: Option<Range>) -> (Vec<i64>, bool) {
+fn header(frames: u64) -> Vec<u8> {
+    take_header(Path::new("Vox_01.wav"), 48_000, 1, frames).unwrap()
+}
+
+fn range(start: i64, end: i64) -> Option<Range> {
+    Some(Range::new(start, end))
+}
+
+/// Stops a recording with `pass` and `punch` whose take is `files`, each its header and the frames after it. Returns the
+/// lengths of the clips, whether all the files are still there, and what Stop said went wrong.
+fn stop(name: &str, files: &[(Vec<u8>, usize)], pass: Option<i64>, punch: Option<Range>) -> (Vec<i64>, bool, Vec<String>) {
     let dir = std::env::temp_dir().join(format!("soundcraft-old-header-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("Vox_01.wav");
-    let mut bytes = take_header(&path, 48_000, 1, header).unwrap();
-    bytes.extend((0..frames).flat_map(|_| 0.25f32.to_le_bytes()));
-    std::fs::write(&path, bytes).unwrap();
     let mut e = soundcraft_engine::Engine::default();
     let made = e.execute("track.new", &serde_json::json!({"name": "Vox", "format": "mono"})).unwrap();
     let track = TrackId(made["tracks"][0].as_u64().unwrap());
-    let plan = Recording { start: 0, pass, punch, rate: 48_000, takes: vec![Take { track, path: path.clone(), channels: 1 }] };
-    finish_recording_keeping(&mut e, &plan, vec![(track, path.clone())]);
+    let first = dir.join("Vox_01.wav");
+    let paths: Vec<_> = (1..=files.len()).map(|n| if n == 1 { first.clone() } else { take_part(&first, n) }).collect();
+    for (path, (header, frames)) in paths.iter().zip(files) {
+        std::fs::write(path, [header.clone(), 0.25f32.to_le_bytes().repeat(*frames)].concat()).unwrap();
+    }
+    let plan = Recording { start: 0, pass, punch, rate: 48_000, takes: vec![Take { track, path: first, channels: 1 }] };
+    let (placed, _) = finish_recording_keeping(&mut e, &plan, paths.iter().map(|path| (track, path.clone())).collect());
     let lengths = e.session().track(track).unwrap().clips().iter().map(|c| c.length).collect();
-    let there = path.exists();
+    let there = paths.iter().all(|path| path.exists());
     let _ = std::fs::remove_dir_all(&dir);
-    (lengths, there)
+    (lengths, there, placed.load_errors)
 }
 
 /// Measured by its old header, such a take loses its end. One that no loop pass or punch keeps any of by that length is
 /// not placed at all, and its file would be deleted with the audio in it.
 #[test]
 fn a_take_with_an_old_header_is_placed_whole() {
-    let at = |start, end| Some(Range::new(start, end));
     // 1 s in the header, 1.9 s in the file.
-    let take = (48_000, 91_200);
-    assert_eq!(stop("plain", take, None, None), (vec![91_200], true));
-    assert_eq!(stop("loop", take, Some(120_000), at(0, 120_000)), (vec![91_200], true), "past the middle of its first pass");
-    assert_eq!(stop("punch", take, None, at(72_000, 120_000)), (vec![19_200], true), "punched in after the header was written");
-    assert_eq!(stop("whole", (91_200, 91_200), None, None), (vec![91_200], true));
+    let take = [(header(48_000), 91_200)];
+    let placed = |length| (vec![length], true, Vec::new());
+    assert_eq!(stop("plain", &take, None, None), placed(91_200));
+    assert_eq!(stop("loop", &take, Some(120_000), range(0, 120_000)), placed(91_200), "past the middle of its first pass");
+    assert_eq!(stop("punch", &take, None, range(72_000, 120_000)), placed(19_200), "punched in after the header was written");
+    assert_eq!(stop("whole", &[(header(91_200), 91_200)], None, None), placed(91_200));
+}
+
+/// When Stop can't bring that header up to date (here it isn't quite one the recorder writes, so it is left alone), the
+/// take is placed as far as its header goes. None of its files is deleted, whatever a loop pass or punch keeps of that
+/// length, and Stop names the file.
+#[test]
+fn a_take_whose_header_stays_old_is_kept_and_reported() {
+    let mut damaged = header(48_000);
+    damaged[20] = 1;
+    let take = [(damaged, 91_200)];
+    let two_files = [(header(30_000), 30_000), take[0].clone()];
+    for (name, files, pass, punch, lengths) in [
+        ("kept-plain", &take[..], None, None, vec![48_000]),
+        ("kept-loop", &take[..], Some(120_000), range(0, 120_000), vec![]),
+        ("kept-punch", &take[..], None, range(72_000, 120_000), vec![]),
+        ("kept-files", &two_files[..], None, range(100_000, 120_000), vec![]),
+    ] {
+        let (placed, there, errors) = stop(name, files, pass, punch);
+        assert_eq!((placed, there), (lengths, true), "{name}");
+        assert!(errors.len() == 1 && errors[0].contains("Vox_01"), "{name}: {errors:?}");
+    }
 }

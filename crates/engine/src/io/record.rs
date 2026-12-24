@@ -142,7 +142,8 @@ pub fn take_file_samples(rate: u32, session_rate: u32) -> u64 {
 }
 
 /// What [`place_recording`] placed: the clips, and what went wrong reading or decoding a take
-/// file (each also goes to the engine's messages). A take whose file failed ends at that file.
+/// file, or bringing its header up to date at Stop (each also goes to the engine's messages). A
+/// take whose file couldn't be read ends at that file.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PlacedRecording {
     pub clips: Vec<soundcraft_model::ClipId>,
@@ -156,9 +157,11 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
     add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[]).recording()
 }
 
-/// A take file that couldn't be read as its take was placed, which ended that take there.
+/// A take file that couldn't be read as its take was placed, which ended that take there, or whose
+/// header Stop couldn't bring up to date.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Unread {
+    pub track: TrackId,
     /// The take was recorded into a Media Folder.
     pub managed: bool,
     /// What went wrong, naming the file.
@@ -183,9 +186,9 @@ pub(crate) fn place_recording_reporting(
 /// placed from: a pass stopped in the pre-roll, before the punch range, leaves no file behind. A
 /// take with a placed clip keeps all its files, even those that hold only pre-roll: until the
 /// finished session is saved, recovering an interrupted session finds the take from its first
-/// file on. A take with a file that couldn't be read (that is reported) is kept, and so is a file
-/// a source names, in the session, in a document Undo or Redo can bring back, or in the session
-/// as last saved.
+/// file on. A take with a file that couldn't be read, or whose header couldn't be brought up to
+/// date (both are reported), is kept, and so is a file a source names, in the session, in a
+/// document Undo or Redo can bring back, or in the session as last saved.
 pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> PlacedRecording {
     finish_recording_keeping(e, plan, takes).0
 }
@@ -196,8 +199,17 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// from because the pre-roll, a punch or a loop keeps none of it isn't one of them, nor is one
 /// whose placed files recovery couldn't tell from the rest (one kept in memory, or a loop pass).
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
-    cover_unfinished(plan, &takes);
+    let not_covered = cover_unfinished(plan, &takes);
     let mut placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[]);
+    for take in not_covered {
+        // What a pass or the punch keeps of it isn't known: none of its files is unused for certain.
+        placed.unused.retain(|(track, _)| *track != take.track);
+        // (a take that couldn't be read either is reported already)
+        if !placed.unread.iter().any(|u| u.track == take.track) {
+            e.message(take.error.clone());
+            placed.unread.push(take);
+        }
+    }
     let unused = std::mem::take(&mut placed.unused);
     let retry = std::mem::take(&mut placed.retry);
     let placed = placed.recording();
@@ -220,7 +232,7 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
             used.insert(super::resolved(&d.join(path)));
         }
     }
-    for path in unused {
+    for (_, path) in unused {
         if !used.contains(&super::resolved(&path))
             && let Err(err) = super::remove_file(&path)
         {
@@ -233,16 +245,21 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
 /// Makes the header of each take file that holds more audio than its header says cover all of it, as
 /// recovery does: the take writer hit a bug before it wrote the last one. Placed by the old length,
 /// the take would lose its end, and a file no pass or punch keeps any of would be removed with
-/// that audio in it.
-fn cover_unfinished(plan: &Recording, takes: &[(TrackId, PathBuf)]) {
+/// that audio in it. Returns the files this couldn't be done for, or couldn't be told for.
+fn cover_unfinished(plan: &Recording, takes: &[(TrackId, PathBuf)]) -> Vec<Unread> {
+    let mut not_covered = Vec::new();
     for (track, path) in takes {
         let Some(take) = plan.takes.iter().find(|t| t.track == *track) else { continue };
-        let (file, _) = take_file(path);
-        let Ok(info) = probe_file(&file) else { continue };
-        if let Err(err) = crate::autosave::cover_take(path, &file, info.frames, take.channels, plan.rate) {
-            log::warn!("recording: {}: the end of the take is not in its header: {err}", file.display());
+        let (file, managed) = take_file(path);
+        let covered = probe_file(&file)
+            .map_err(|err| err.to_string())
+            .and_then(|info| crate::autosave::cover_take(path, &file, info.frames, take.channels, plan.rate).map_err(|err| err.to_string()));
+        if let Err(err) = covered {
+            let error = format!("{}: the end of this take may be missing from the session, so its file is kept: {err}", file.display());
+            not_covered.push(Unread { track: *track, managed, error });
         }
     }
+    not_covered
 }
 
 /// Turn recorded take files into clips at `start`, as one undo step ("Record"); each file is the
@@ -260,7 +277,7 @@ pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBu
 struct Placed {
     clips: Vec<soundcraft_model::ClipId>,
     /// The files of the takes nothing was placed from, whose files could all be read.
-    unused: Vec<PathBuf>,
+    unused: Vec<(TrackId, PathBuf)>,
     /// The files that couldn't be read, each of which ended its take.
     unread: Vec<Unread>,
     /// The tracks whose take, recorded into a Media Folder, ended at a file that couldn't be read,
@@ -364,11 +381,11 @@ fn add_recording_in(
         }
         for problem in problems.into_iter().chain(placing) {
             e.message(problem.clone());
-            unread.push(Unread { managed, error: problem });
+            unread.push(Unread { track: tid, managed, error: problem });
         }
         out.extend(clips);
         if all_read {
-            unused.extend(skipped);
+            unused.extend(skipped.into_iter().map(|path| (tid, path)));
         }
     }
     if !out.is_empty() {
