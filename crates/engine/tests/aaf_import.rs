@@ -2081,6 +2081,318 @@ fn a_session_with_a_foreign_mxf_hint_is_saved_to_another_folder() {
     assert!(!deeper.exists());
 }
 
+/// The file in the chosen folder is the recording, but not as long as the AAF says, so it can't be
+/// used. Another copy from the Media Folders with other audio doesn't quietly take its place.
+#[cfg(any(unix, windows))]
+#[test]
+fn an_unusable_mxf_in_the_chosen_folder_is_still_checked_against_the_media_folders() {
+    let (f, mut e, args) = direct_mxf();
+    let direct = f.dir.join("Media/Dialogue.A1.mxf");
+    let catalog = std::path::absolute(f.dir.join("Catalog")).unwrap();
+    std::fs::create_dir(&catalog).unwrap();
+    std::fs::rename(f.dir.join("Media/other.mxf"), catalog.join("other.mxf")).unwrap();
+    e.execute("media.configure", &json!({"enabled":true,"folders":[catalog]})).unwrap();
+    std::fs::write(&direct, recordings_with_frames(&f, 1_000)(0, 1)).unwrap();
+    let import = |e: &mut Engine| {
+        let preview = e.execute("file.preview_aaf", &args).unwrap();
+        let plan = json!({"plan":preview["plan"],"media_dir":args["media_dir"],"selected":[0]});
+        e.execute("file.import_aaf", &plan).unwrap()["offline"].to_string()
+    };
+    let offline = import(&mut e);
+    assert!(offline.contains("conflict"), "{offline}");
+    assert!(e.session().pool.is_empty());
+    e.execute("edit.undo", &json!({})).unwrap();
+    // A copy cut off partway through its audio still names the recording, so it counts as a conflict too.
+    let whole = recordings(&f)(0, 1);
+    std::fs::write(&direct, &whole[..whole.len() * 3 / 4]).unwrap();
+    let offline = import(&mut e);
+    assert!(offline.contains("conflict"), "{offline}");
+    assert!(e.session().pool.is_empty());
+    e.execute("edit.undo", &json!({})).unwrap();
+    // Another recording, a damaged file or none at all in the chosen folder doesn't rule out the copy.
+    for bytes in [Some(recordings(&f)(1, 1)), Some(b"not an MXF".to_vec()), None] {
+        match bytes {
+            Some(bytes) => std::fs::write(&direct, bytes).unwrap(),
+            None => std::fs::remove_file(&direct).unwrap(),
+        }
+        assert_eq!(import(&mut e), "[]");
+        assert!(!e.session().pool.is_empty());
+        e.execute("edit.undo", &json!({})).unwrap();
+    }
+    // Something there that can't be opened could be the recording: no copy takes its place.
+    std::fs::create_dir(&direct).unwrap();
+    let offline = import(&mut e);
+    assert_ne!(offline, "[]");
+    assert!(e.session().pool.is_empty());
+}
+
+/// Writes `doc` as an OMF with the shared writer (the one OMF export uses) and returns its path.
+fn write_omf(f: &DocAaf, doc: &craft_aaf::model::Document) -> PathBuf {
+    let identity =
+        craft_aaf::Identity { company: "Craft", product: "soundcraft tests", version: "1", platform: "test", product_id: *b"soundcraft-test." };
+    let path = f.dir.join("Doc.omf");
+    std::fs::write(&path, craft_aaf::omf::write(doc, &identity, &mut craft_aaf::Report::default()).unwrap()).unwrap();
+    path
+}
+
+/// An OMF with embedded audio comes in through the same import as an embedded AAF: the edits keep
+/// their timeline position, source offset, static gain and transitions (as fades), and share one
+/// complete source whose samples are the embedded ones.
+#[test]
+fn an_omf_with_embedded_audio_imports_its_edits_gain_and_fades() {
+    use craft_aaf::model::{CItem, CTransition, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let CItem::Clip(mut quiet) = cut(0, 73, 10) else { unreachable!() };
+    quiet.gain = Some(Gain::Constant(0.5));
+    let fade = CItem::Transition(CTransition { len: Tick::from_units(4, 25), cut: Tick::from_units(2, 25), effect: "constant_power".into() });
+    let items = vec![CItem::Filler(Tick::from_units(4, 25)), CItem::Clip(quiet), fade, cut(0, 19200, 10)];
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("Omf", FrameRate::FPS_25, items)],
+        sources: vec![f.source("Embedded", 96000, true)],
+        ..Default::default()
+    };
+    let path = write_omf(&f, &doc);
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+    assert_eq!(p["tracks"].as_array().unwrap().len(), 1, "{p}");
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    let t = &e.session().tracks[0];
+    let [first, second] = t.clips() else { panic!("two clips expected, got {}", t.clips().len()) };
+    assert!(first.start > 0, "the filler before the first edit is kept");
+    assert_eq!(first.source_offset(), 73);
+    assert!(second.start > first.start && second.source_offset() > first.source_offset());
+    assert!(first.gain_db < second.gain_db, "the first edit's lower gain is kept");
+    assert!(first.fade_out.len > 0 && second.fade_in.len > 0, "the transition becomes fades");
+    assert_eq!(p["format"], "omf");
+    assert_eq!(second.source(), first.source(), "both edits share one source");
+    let pcm = e.session().pool.get(first.source().unwrap()).unwrap().channel(0).unwrap();
+    assert_eq!(pcm.len(), 96000);
+    assert!(pcm.iter().enumerate().all(|(i, s)| *s == f32::from(i as i16) / 32768.0), "the embedded samples come in unchanged");
+}
+
+/// Replaces every `from` in the file at `path` with `to` of the same length: what the shared writer never writes.
+fn patch(path: &std::path::Path, from: &[u8], to: &[u8]) {
+    assert_eq!(from.len(), to.len());
+    let mut bytes = std::fs::read(path).unwrap();
+    let at: Vec<usize> = bytes.windows(from.len()).enumerate().filter(|(_, w)| *w == from).map(|(i, _)| i).collect();
+    assert!(!at.is_empty(), "nothing to replace");
+    for i in at {
+        bytes[i..i + to.len()].copy_from_slice(to);
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The OMF specification writes 29.97 fps as 2997/100. It is the same session as with 30000/1001, start timecode
+/// included.
+#[test]
+fn an_omf_at_2997_over_100_is_a_29_97_session() {
+    use craft_aaf::time::FrameRate;
+    let import = |rate: FrameRate| {
+        let f = DocAaf::new();
+        let mut c = sound_composition("Rate", rate, vec![cut(0, 0, 10)]);
+        c.start_tc = 108_000;
+        let path =
+            write_omf(&f, &craft_aaf::model::Document { compositions: vec![c], sources: vec![f.source("Take", 48000, true)], ..Default::default() });
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+        (e.session().frame_rate, e.session().timecode_start)
+    };
+    let standard = import(FrameRate { num: 30000, den: 1001 });
+    assert_eq!(import(FrameRate { num: 2997, den: 100 }), standard);
+    assert!(standard.1 > 0, "the start timecode is kept");
+}
+
+/// 48000/1001 is a session rate the shared library's rounding does not know: it stays 47.952 fps.
+#[test]
+fn an_omf_at_47_952_fps_is_a_47_952_session() {
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let c = sound_composition("Rate", FrameRate { num: 48000, den: 1001 }, vec![cut(0, 0, 10)]);
+    let path =
+        write_omf(&f, &craft_aaf::model::Document { compositions: vec![c], sources: vec![f.source("Take", 48000, true)], ..Default::default() });
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    assert_eq!(e.session().frame_rate, soundcraft_time::FrameRate::Fps47_952);
+}
+
+/// OMF has no clip name of its own: only the shared writer adds one. Without it a clip takes its source's name.
+#[test]
+fn an_omf_clip_without_a_name_takes_its_sources() {
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("Names", FrameRate::FPS_25, vec![cut(0, 0, 10)])],
+        sources: vec![f.source("Boom", 48000, true)],
+        ..Default::default()
+    };
+    let path = write_omf(&f, &doc);
+    patch(&path, b"FilmCraft:SCLP:ClipName", b"FilmCraft:SCLP:NoneName");
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+    let r = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    assert_eq!(e.session().tracks[0].clips()[0].name, "Boom");
+    assert!(r.to_string().contains("\"clip\":\"Boom\""), "the handle report names it too: {r}");
+}
+
+/// A fade a clip carries itself is not read, and the preview says so. A file without one gets no such notice.
+#[test]
+fn an_omf_with_fades_on_its_clips_says_they_were_not_imported() {
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("Fades", FrameRate::FPS_25, vec![cut(0, 0, 10)])],
+        sources: vec![f.source("Take", 48000, true)],
+        ..Default::default()
+    };
+    let path = write_omf(&f, &doc);
+    let noted = || {
+        let p = Engine::default().execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+        p.to_string().contains("clip fades were not imported")
+    };
+    assert!(!noted());
+    // The clip's name property becomes its fade length: any value but zero is a fade.
+    patch(&path, b"FilmCraft:SCLP:ClipName\0", b"OMFI:SCLP:FadeInLength\0\0");
+    assert!(noted());
+}
+
+/// An OMF whose edits use media files beside it, not embedded audio, is refused with a message that
+/// says so, before anything is imported.
+#[test]
+fn an_omf_with_external_media_is_refused_clearly() {
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("External", FrameRate::FPS_25, vec![cut(0, 0, 10)])],
+        sources: vec![f.source("External.wav", 48000, false)],
+        ..Default::default()
+    };
+    let path = write_omf(&f, &doc);
+    let mut e = Engine::default();
+    let err = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap_err().to_string();
+    assert!(err.contains("OMF") && err.contains("embedded"), "{err}");
+    assert!(e.session().tracks.is_empty());
+}
+
+/// Two tracks of one clip each, on sources `a` and `b`.
+fn two_track_omf(f: &DocAaf, a: craft_aaf::model::Source, b: craft_aaf::model::Source) -> PathBuf {
+    let mut c = sound_composition("Two", craft_aaf::time::FrameRate::FPS_25, vec![cut(0, 0, 10)]);
+    c.tracks.push(craft_aaf::model::CTrack { name: "A2".into(), number: 2, items: vec![cut(1, 0, 10)], ..c.tracks[0].clone() });
+    write_omf(f, &craft_aaf::model::Document { compositions: vec![c], sources: vec![a, b], ..Default::default() })
+}
+
+/// The shared OMF reader leaves out embedded audio over 16 MiB per source (craft-libs#7189). Such a
+/// source never imports as silence or passes for an external file: its track is refused by name and
+/// the others still import, and with nothing else to import the preview itself is refused.
+#[test]
+fn an_omf_source_too_large_for_the_reader_is_refused_by_name_and_never_imports_as_silence() {
+    let f = DocAaf::new();
+    const FRAMES: usize = 9 << 20; // 18 MiB of 16-bit mono
+    let path = two_track_omf(&f, f.source("Long take", FRAMES, true), f.source("Short take", 48000, true));
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+    let says = |text: &str| text.contains("Long take") && text.contains("16 MiB") && !text.contains("external");
+    assert!(p["tracks"][0]["importable"] == false && says(p["tracks"][0]["problem"].as_str().unwrap()), "{p}");
+    assert_eq!(p["tracks"][1]["importable"], true, "{p}");
+    assert!(p["warnings"].as_array().unwrap().iter().any(|w| says(w.as_str().unwrap())), "{p}");
+    let refused = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap_err().to_string();
+    assert!(says(&refused), "{refused}");
+    assert!(e.session().tracks.is_empty());
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [1]})).unwrap();
+    assert_eq!(e.session().tracks.len(), 1);
+
+    let path = two_track_omf(&f, f.source("Long take", FRAMES, true), f.source("Other long take", FRAMES, true));
+    let refused = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap_err().to_string();
+    assert!(says(&refused), "{refused}");
+}
+
+/// 8-bit embedded audio is refused with its depth named; the rest of the file still imports.
+#[test]
+fn an_omf_track_with_8_bit_audio_is_refused_by_its_depth() {
+    let f = DocAaf::new();
+    let mut low = f.source("Low", 48000, true);
+    (low.bits, low.embedded) = (8, Some(vec![128; 48000]));
+    let path = two_track_omf(&f, low, f.source("Full", 48000, true));
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+    assert!(p["tracks"][0]["problem"].as_str().unwrap().contains("8-bit"), "{p}");
+    assert_eq!(p["tracks"][1]["importable"], true, "{p}");
+}
+
+/// An OMF over 1 GiB is refused before it is read, and one saved again after the preview is refused
+/// by the import.
+#[test]
+fn an_omf_that_is_too_large_or_changed_since_the_preview_is_refused() {
+    let f = DocAaf::new();
+    let path = two_track_omf(&f, f.source("A", 48000, true), f.source("B", 48000, true));
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    two_track_omf(&f, f.source("A", 48000, true), f.source("B", 96000, true));
+    let refused = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap_err().to_string();
+    assert!(refused.contains("changed since analysis"), "{refused}");
+    assert!(e.session().tracks.is_empty());
+
+    // Sparse: only the container label at its end is written.
+    use std::io::{Seek, SeekFrom, Write};
+    let large = f.dir.join("Large.omf");
+    let mut file = std::fs::File::create(&large).unwrap();
+    file.seek(SeekFrom::Start(1 << 30)).unwrap();
+    file.write_all(&bytes[bytes.len() - 24..]).unwrap();
+    let refused = e.execute("file.preview_aaf", &json!({"path": large, "media_dir": f.dir})).unwrap_err().to_string();
+    assert!(refused.contains("larger than 1024 MiB"), "{refused}");
+}
+
+/// A linear crossfade that our OMF export named comes back linear; any other transition becomes
+/// equal-power, and only that one is reported as such.
+#[test]
+fn an_omf_transition_named_linear_keeps_its_curve() {
+    use craft_aaf::model::{CItem, CTransition};
+    use craft_aaf::time::{FrameRate, Tick};
+    let import = |effect: &str| {
+        let f = DocAaf::new();
+        let fade = CItem::Transition(CTransition { len: Tick::from_units(4, 25), cut: Tick::from_units(2, 25), effect: effect.into() });
+        let doc = craft_aaf::model::Document {
+            compositions: vec![sound_composition("Curve", FrameRate::FPS_25, vec![cut(0, 0, 10), fade, cut(0, 19200, 10)])],
+            sources: vec![f.source("Embedded", 96000, true)],
+            ..Default::default()
+        };
+        let path = write_omf(&f, &doc);
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+        let [a, b] = e.session().tracks[0].clips() else { panic!("two clips expected") };
+        assert!(a.fade_out.len > 0 && a.fade_out.shape == b.fade_in.shape);
+        (a.fade_out.shape, p["warnings"].to_string().contains("equal-power"))
+    };
+    assert_eq!(import("linear"), (soundcraft_model::FadeShape::Linear, false));
+    assert_eq!(import("constant_power"), (soundcraft_model::FadeShape::EqualPower, true));
+    assert_eq!(import("other"), (soundcraft_model::FadeShape::EqualPower, true));
+}
+
+/// An AAF is recognised by how it starts: one whose last bytes happen to be an OMF's container
+/// label still imports as AAF.
+#[test]
+fn an_aaf_that_ends_like_an_omf_is_still_read_as_aaf() {
+    let f = DocAaf::new();
+    let doc = craft_aaf::model::Document {
+        compositions: vec![sound_composition("Aaf", craft_aaf::time::FrameRate::FPS_25, vec![cut(0, 0, 10)])],
+        sources: vec![f.source("Embedded", 48000, true)],
+        ..Default::default()
+    };
+    f.write(&doc);
+    let omf = std::fs::read(write_omf(&f, &doc)).unwrap();
+    let mut aaf = std::fs::read(f.path()).unwrap();
+    // One more 4096-byte sector, which the compound file does not use.
+    aaf.extend(vec![0; 4096 - 24]);
+    aaf.extend(&omf[omf.len() - 24..]);
+    std::fs::write(f.path(), aaf).unwrap();
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert_eq!(p["format"], "aaf", "{p}");
+    assert_eq!(p["tracks"][0]["importable"], true, "{p}");
+}
+
 /// Takes every locator as a stereo WAV, so a damaged copy is read as far as it goes.
 struct AnyMedia;
 impl MediaResolver for AnyMedia {
