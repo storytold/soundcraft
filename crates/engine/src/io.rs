@@ -38,7 +38,7 @@ pub use midi_take::{
     records_midi,
 };
 #[cfg(test)]
-pub(crate) use record::{FAIL_TAKE_LOAD, FAIL_TAKE_READS, REFUSE_PUBLICATION};
+pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
     PlacedRecording, Recording, Take, add_recording, finish_recording, finish_recording_cut_off, finish_recording_keeping, live_span,
     place_recording, record_folder, take_file_samples, take_header, take_into, take_part,
