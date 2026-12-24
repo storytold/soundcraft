@@ -60,10 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             quantize
         ),
-        cmd!("event.transpose", "Transpose...", ["Event", "MIDI Operations"], Some("Alt+T"), "{semitones, clips?}", has_selection, |e, p| {
-            let st = i64_or(p, "semitones", 0).clamp(-127, 127) as i32;
-            midi_op(e, p, move |n| soundcraft_midi::ops::transpose(n, st))
-        }),
+        cmd!("event.transpose", "Transpose...", ["Event", "MIDI Operations"], Some("Alt+T"), "{semitones, clips?}", has_selection, transpose),
         cmd!(
             "event.change_velocity",
             "Change Velocity...",
@@ -436,6 +433,22 @@ fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) 
         }
     }
     Ok(json!({"notes": n, "note_map": maps}))
+}
+
+fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
+    let st = i64_or(p, "semitones", 0).clamp(-127, 127);
+    let clips: std::collections::HashSet<_> = clip_ids_param(e, p).into_iter().collect();
+    let reply = midi_op(e, p, |notes| soundcraft_midi::ops::transpose(notes, st as i32))?;
+    // Polyphonic aftertouch goes with the key it belongs to.
+    for id in clips {
+        let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
+        for c in &mut sequence.ctrls {
+            if let soundcraft_midi::CtrlKind::PolyPressure(key) = &mut c.kind {
+                *key = (i64::from(*key) + st).clamp(0, 127) as u8;
+            }
+        }
+    }
+    Ok(reply)
 }
 
 fn grid_ticks(p: &Value) -> i64 {
