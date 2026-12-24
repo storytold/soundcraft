@@ -161,11 +161,13 @@ struct Writer {
 impl Writer {
     fn run(mut self, jobs: &Receiver<Job>) {
         loop {
-            let wait = match (&self.pending, self.last) {
+            let session = match (&self.pending, self.last) {
                 (None, _) => Duration::MAX,
                 (Some(_), last) => last.map_or(Duration::ZERO, |t| INTERVAL.saturating_sub(t.elapsed())),
             };
-            match jobs.recv_timeout(wait) {
+            // MIDI that couldn't be written is tried again, though nothing else may come after Stop.
+            let midi = self.folder.as_ref().and_then(|_| self.midi.iter().filter_map(MidiLog::retry_in).min()).unwrap_or(Duration::MAX);
+            match jobs.recv_timeout(session.min(midi)) {
                 Ok(Job::Write(session, origin, recording)) => {
                     // Noted for every change handed over, as only the newest of them is written.
                     if recording.is_some() {
@@ -196,9 +198,8 @@ impl Writer {
                     self.write_midi();
                 }
                 Ok(Job::MidiPlaced) => {
-                    for m in &mut self.midi {
-                        m.placed = true;
-                    }
+                    self.midi.iter_mut().filter(|m| !m.placed).for_each(MidiLog::place);
+                    self.write_midi();
                 }
                 Ok(Job::Flush(reply)) => {
                     self.write_pending();
@@ -221,6 +222,7 @@ impl Writer {
                         a.discard();
                     }
                 }
+                Err(RecvTimeoutError::Timeout) if midi < session => self.write_midi(),
                 Err(RecvTimeoutError::Timeout) => self.write_pending(),
                 Err(RecvTimeoutError::Disconnected) => {
                     self.write_pending();
@@ -290,8 +292,13 @@ impl Writer {
     fn write_midi(&mut self) {
         let Some(a) = &self.folder else { return };
         for m in &mut self.midi {
+            let before = m.failed.clone();
             if let Err(e) = m.write(&a.dir) {
-                report(&self.failure, e.to_string());
+                // It is tried again every second: the same failure is said once.
+                let e = e.to_string();
+                if before.as_ref() != Some(&e) {
+                    report(&self.failure, e);
+                }
             }
         }
     }
@@ -1133,6 +1140,17 @@ mod midi_log {
             self.playhead = playhead;
         }
 
+        /// The pass stopped: the next write takes in where, and leaves nothing of it off the disk itself.
+        pub(super) fn place(&mut self) {
+            self.placed = true;
+            (self.last, self.synced) = (None, None);
+        }
+
+        /// How long until a write that failed is tried again (`None`: none failed).
+        pub(super) fn retry_in(&self) -> Option<Duration> {
+            self.failed.as_ref().map(|_| self.last.map_or(Duration::ZERO, |t| RETRY.saturating_sub(t.elapsed())))
+        }
+
         /// The folder it was written into is gone: the next one gets all of it.
         pub(super) fn left_folder(&mut self) {
             self.written = None;
@@ -1144,7 +1162,9 @@ mod midi_log {
         pub(super) fn write(&mut self, dir: &Path) -> Result<()> {
             let new = self.events.get(self.written.map_or(0, |(events, _)| events)..).unwrap_or_default();
             let since = self.last.map(|t| t.elapsed());
-            let idle = self.written.is_some() && new.is_empty() && (self.placed || since.is_some_and(|t| t < PLAYHEAD));
+            // A stopped pass is done after one more write that worked.
+            let up_to_date = if self.placed { since.is_some() && self.failed.is_none() } else { since.is_some_and(|t| t < PLAYHEAD) };
+            let idle = self.written.is_some() && new.is_empty() && up_to_date;
             if idle || (self.failed.is_some() && since.is_some_and(|t| t < RETRY)) {
                 return Ok(());
             }
@@ -2103,6 +2123,44 @@ mod tests {
         w.flush().unwrap();
         assert!(!first.exists(), "removed with the next write");
         drop(w);
+    }
+
+    /// Where a pass stopped is written down however soon that is after the last write, so that a key held
+    /// to Stop comes back whole while the clips can't be saved. When that write fails it is tried again
+    /// though nothing else happens in the session, and after it worked the file is left alone.
+    #[test]
+    fn the_stop_of_a_midi_pass_is_in_its_file() {
+        let dir = Gone(folder("autosave-midi-stop"));
+        let root = dir.0.join("Autosave");
+        let e = Engine::default();
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() }));
+        w.begin_midi(MidiRecording { start: 0, punch: None, looped: None, devices: Vec::new(), inputs: Vec::new() });
+        w.flush().unwrap();
+        let folder = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let (file, away) = (folder.join("midi-recording-1.jsonl"), dir.0.join("away"));
+        w.midi_played(vec![MidiTakeEvent { at: 10, device: 0, status: 0x90, data1: 60, data2: 100 }], 20);
+        w.flush().unwrap();
+        // The file can't be written at that moment.
+        std::fs::rename(&file, &away).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        w.midi_played(Vec::new(), 4_000);
+        w.midi_placed();
+        assert!(w.flush().is_err());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&away, &file).unwrap();
+        let started = Instant::now();
+        while midi_log::read(&folder, 0)[0].2 != 4_000 {
+            assert!(started.elapsed() < Duration::from_secs(20), "where the pass stopped was never written");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        w.flush().unwrap();
+        let written = std::fs::read(&file).unwrap();
+        w.midi_placed();
+        std::thread::sleep(Duration::from_millis(200));
+        w.midi_placed();
+        w.flush().unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), written, "a stopped pass is written once");
     }
 
     /// The loop went round and the crash cut off the playhead after it: the key still down ends with
