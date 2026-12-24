@@ -831,7 +831,7 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
 pub(crate) fn invoke_clip_gain_dialog(app: &mut SoundApp) -> Result<(), &'static str> {
     let Some(clip) = crate::dialogs::selected_audio_clip(&app.engine) else {
         let message = app.ui.language.text("Select an audio clip.");
-        app.ui.status = message.to_owned();
+        app.ui.say(message.to_owned());
         return Err(message);
     };
     app.dialogs.open_clip_gain(app.engine.session(), clip);
@@ -865,7 +865,7 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         return;
     }
     if let Some((item, why)) = unavailable_parts(id, path) {
-        app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why));
+        app.ui.say(crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why)));
         return;
     }
     // A command that waits for the take is greyed out in its menu, but Search and `ui.menu.invoke` reach it all
@@ -938,7 +938,7 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     }
     // Keys saved for one of these before it was refused (or typed into the state): the menu item says it is not available.
     if let Some(why) = not_implemented(id) {
-        app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = id, why = crate::localization::text(why));
+        app.ui.say(crate::localized_format!("`{item}` isn't available yet: {why}", item = id, why = crate::localization::text(why)));
         return true;
     }
     // The command of an item that opens a window does so from the window command, as the menu item does.
@@ -1064,7 +1064,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             // reporting a check that will never run.
             if !app.update_services_allowed() {
                 let message = "SoundCraft Nightly is updated by ArtCraft Launcher; this build has no update check".to_owned();
-                app.ui.status = message.clone();
+                app.ui.say(message.clone());
                 return Some(Err(message));
             }
             crate::updates_ui::check(app);
