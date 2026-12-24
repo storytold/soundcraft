@@ -91,10 +91,9 @@ impl Switch {
             }
             return;
         }
-        if self.level == 0.0 {
-            // What it holds is from before it was switched off.
-            section.reset();
-        }
+        // A section stops at the end of its fade out, not at the end of the block, so the gain it
+        // holds until it comes back does not depend on the block size.
+        let frames = if on { frames } else { frames.min((self.level / step).ceil() as usize) };
         for (d, x) in dry.iter_mut().zip(io.iter()) {
             if let (Some(d), Some(x)) = (d.get_mut(..frames), x.get(..frames)) {
                 d.copy_from_slice(x);
@@ -233,6 +232,11 @@ impl Plugin for ChannelStrip {
         let at_once = frames > self.dry.first().map_or(0, Vec::len);
         if frames > 0 && (std::mem::take(&mut self.fresh) || at_once) {
             self.switches = on.map(|on| Switch { level: if on { 1.0 } else { 0.0 } });
+        }
+        if on[2] && self.switches[2].level == 0.0 {
+            // The sound it holds is from before it was switched off. The gate and the compressor
+            // hold only a gain, and go on from there.
+            self.eq.reset();
         }
         let sections: [&mut dyn Plugin; 3] = [&mut self.gate, &mut self.comp, &mut self.eq];
         for ((switch, on), section) in self.switches.iter_mut().zip(on).zip(sections) {

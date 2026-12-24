@@ -1088,3 +1088,47 @@ fn channel_strip_sections_switch_without_a_click() {
         }
     }
 }
+
+#[test]
+fn channel_strip_compressor_comes_back_no_louder_than_without_it() {
+    let mut p = prepared("channel_strip");
+    for (id, v) in [("comp_threshold", -30.0), ("comp_ratio", 4.0), ("comp_makeup", 12.0)] {
+        p.set_param(id, v);
+    }
+    p.reset();
+    let x = sine(1000.0, 0.5, 24_000);
+    let mut play = |on: f32| {
+        p.set_param("comp_on", on);
+        peak(&run(p.as_mut(), &[x.clone(), x.clone()])[0])
+    };
+    play(1.0);
+    let (without, back) = (play(0.0), play(1.0));
+    assert!(back < 1.01 * without, "back on it reaches {back}, without the compressor the tone is at {without}");
+}
+
+#[test]
+fn channel_strip_compressor_comes_back_the_same_at_every_block_size() {
+    // The tone ends with the fade out of the compressor, in the middle of a long block.
+    let mut x = sine(1000.0, 0.5, 12_288 + 480);
+    x.resize(16_384, 0.0);
+    x.extend(sine(1000.0, 0.5, 4096));
+    let play = |block: usize| {
+        let mut p = create("channel_strip").unwrap();
+        p.prepare(SR, 2048, 1);
+        for (id, v) in [("comp_on", 1.0), ("comp_threshold", -40.0), ("comp_release", 5.0), ("comp_makeup", 12.0)] {
+            p.set_param(id, v);
+        }
+        p.reset();
+        let mut out = Vec::new();
+        for (n, x) in x.chunks(block).enumerate() {
+            p.set_param("comp_on", if (12_288..16_384).contains(&(n * block)) { 0.0 } else { 1.0 });
+            let mut io = vec![x.to_vec()];
+            p.process(&mut io, x.len());
+            out.append(&mut io[0]);
+        }
+        out
+    };
+    let (short, long) = (play(32), play(2048));
+    let off = short.iter().zip(&long).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(off < 1e-3, "blocks of 32 and 2048 samples differ by {off}");
+}
