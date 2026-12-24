@@ -76,6 +76,50 @@ fn export_midi_releases_a_sustain_held_past_the_trim() {
 }
 
 #[test]
+fn export_midi_holds_the_sustain_pedal_across_clips_that_touch() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind};
+    let pedal = |tick, value| CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(64), value };
+    // One clip with the pedal down from tick 10 to `up`, or left down.
+    let song = |up: Option<i64>| {
+        let mut e = Engine::default();
+        let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Pedal", "instrument": "subtractive_synth"})).unwrap()["tracks"][0]
+            .as_u64()
+            .unwrap();
+        e.execute("midi.new_clip", &json!({"track": track, "start": 0, "length": 96_000})).unwrap();
+        let id = e.session().tracks[0].clips()[0].id;
+        if let soundcraft_model::ClipContent::Midi { sequence } = &mut e.session_mut().find_clip_mut(id).unwrap().content {
+            sequence.ctrls = [Some(pedal(10, 127)), up.map(|tick| pedal(tick, 0))].into_iter().flatten().collect();
+        }
+        e
+    };
+    let split = |e: &mut Engine, at| {
+        let track = e.session().tracks[0].id;
+        assert_eq!(soundcraft_engine::edit::separate_at(e.session_mut(), track, at), 1);
+    };
+    let exported = |e: &Engine| -> Vec<(i64, bool)> {
+        let smf = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(e, None).unwrap()).unwrap();
+        smf.tracks[0].sequence.ctrls.iter().filter(|c| c.kind == CtrlKind::Cc(64)).map(|c| (c.tick, c.value >= 64)).collect()
+    };
+
+    let mut e = song(Some(3500));
+    split(&mut e, 48_000);
+    assert_eq!(exported(&e), [(10, true), (3500, false)], "the pedal stays down over the cut");
+
+    // Left down, it is let go where the last piece ends, even when that piece has no pedal of its own.
+    let mut e = song(None);
+    split(&mut e, 48_000);
+    split(&mut e, 72_000);
+    assert_eq!(exported(&e), [(10, true), (3840, false)]);
+
+    // With a gap after the first piece, it is let go there.
+    let mut e = song(Some(3500));
+    split(&mut e, 48_000);
+    let second = e.session().tracks[0].clips()[1].id;
+    e.execute("edit.move_clips", &json!({"clip": second.0, "by": 24_000})).unwrap();
+    assert_eq!(exported(&e)[..2], [(10, true), (1920, false)]);
+}
+
+#[test]
 fn export_midi_keeps_the_notes_of_a_clip_trimmed_at_both_ends_in_place() {
     let mut e = Engine::default();
     let r = e.execute("track.new", &json!({"kind": "instrument", "name": "Both", "instrument": "subtractive_synth"})).unwrap();
