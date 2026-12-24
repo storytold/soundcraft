@@ -1527,7 +1527,81 @@ mod tests {
         let third = app.ui.status.clone();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(first.starts_with("Recording stopped: ") && first.contains("open it again to recover the take"), "{first}");
-        assert_eq!((&second, &third), (&first, &first), "the notice stays, with nothing to record again");
+        assert!(second.starts_with(&first) && second.contains("Reconnect audio device"), "the device's line comes after the notice: {second}");
+        assert_eq!(third, second, "nothing to record again");
+    }
+
+    /// An app that stopped recording with a take it can't read back, and its folder. Without `autosaves`, every
+    /// autosave fails.
+    fn app_whose_take_waits(name: &str, autosaves: bool) -> (SoundApp, std::path::PathBuf) {
+        use soundcraft_engine::io::{Recording, Take, take_into};
+        let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        if !autosaves {
+            std::fs::write(&root, b"a file where the folder goes").unwrap();
+        }
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(root);
+        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let path = take_into(&media, std::path::Path::new("Vox_01.wav"));
+        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.stop_play();
+        assert!(app.ui.status.contains("A take couldn't be read"), "{}", app.ui.status);
+        (app, dir)
+    }
+
+    /// A device that goes away while a take waits is named, with what to do: alone once the status has moved on
+    /// from the take, and after Stop's notice while that still shows.
+    #[test]
+    fn a_lost_device_is_said_while_a_take_waits() {
+        use soundcraft_playback::record::Trouble;
+        for output in [true, false] {
+            let (mut app, dir) = app_whose_take_waits(if output { "output-while-waiting" } else { "input-while-waiting" }, true);
+            let lose = |app: &mut SoundApp| {
+                if output {
+                    app.output_failed(crate::app::OutputTrouble::Gone, "Interface");
+                } else {
+                    app.input_failed(Trouble::Device("“Interface” is unavailable".into()));
+                }
+                app.ui.status.clone()
+            };
+            let notice = app.ui.status.clone();
+            let after_notice = lose(&mut app);
+            app.ui.status = "Something else.".into();
+            let later = lose(&mut app);
+            app.close_autosave();
+            let _ = std::fs::remove_dir_all(&dir);
+            for said in [&after_notice, &later] {
+                assert!(said.contains("“Interface” is unavailable") && said.contains("Reconnect audio device"), "{said}");
+            }
+            assert!(after_notice.starts_with(&notice), "{after_notice}");
+            assert!(!later.contains("take") && !later.contains("Something else"), "{later}");
+        }
+    }
+
+    /// An autosave tried again after the one at Stop failed fails too, a moment later or with the one every two
+    /// minutes, due at once after a long take: the status still says that a take couldn't be read.
+    #[test]
+    fn stops_notice_outlives_an_autosave_that_fails_again() {
+        let (mut app, dir) = app_whose_take_waits("retry-while-waiting", false);
+        let notice = app.ui.status.clone();
+        // Frames for longer than the autosaver waits between two writes.
+        for _ in 0..100 {
+            app.autosave_changes();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let retried = std::mem::replace(&mut app.ui.status, notice.clone());
+        app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
+        app.autosave();
+        let timed = app.ui.status.clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((&retried, &timed), (&notice, &notice));
     }
 
     /// Stop whose autosave fails says to fix that before quitting, and the autosave is tried again

@@ -59,6 +59,11 @@ impl SoundApp {
         let Some(p) = &self.player else { return };
         let Some(trouble) = p.trouble() else { return };
         let name = p.device_name.clone();
+        self.output_failed(trouble, &name);
+    }
+
+    /// What [`Self::watch_output`] does once the output, the device `name`, can't go on.
+    pub(super) fn output_failed(&mut self, trouble: OutputTrouble, name: &str) {
         let (cause, then) = match trouble {
             OutputTrouble::Bug => (
                 crate::localization::text("the audio engine hit an internal error (see the log)").to_string(),
@@ -74,12 +79,6 @@ impl SoundApp {
             ),
         };
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
-        if !recording && !playing && self.take_unread {
-            // A recording that ended with a take it couldn't read back already said why it ended
-            // (possibly for this very fault) and what becomes of the take: that stays.
-            log::warn!("audio output: {cause}");
-            return;
-        }
         if recording || playing {
             self.stop_play_unasked();
         }
@@ -90,7 +89,7 @@ impl SoundApp {
         } else if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
         } else {
-            crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)
+            self.after_take_notice(crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then))
         };
         if recording && self.take_unread {
             self.ui.announce_status();
@@ -125,25 +124,34 @@ impl SoundApp {
                 self.recorder_failed = true;
                 (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))
             }
+            Trouble::Disk(what) if !recording && self.take_unread => {
+                // Another fault of a recording that already ended with a take it couldn't read back:
+                // its status says what becomes of the take, and "record again" would be refused.
+                log::warn!("audio input: {what}");
+                return;
+            }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
         };
-        if !recording && self.take_unread {
-            // Another fault of a recording that already ended with a take it couldn't read back
-            // (the output's, or the drive's and the device's together): its status says what
-            // becomes of the take, and "record again" would be refused.
-            log::warn!("audio input: {what}");
-            return;
-        }
         self.ui.status = if recording && self.take_unread {
             self.stopped_with_take_unread(&what)
         } else if recording {
             crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
         } else {
-            crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
+            self.after_take_notice(crate::localized_format!("Audio input: {what} {then}", what = what, then = then))
         };
         if recording && self.take_unread {
             self.ui.announce_status();
         }
+    }
+
+    /// Whether the status still shows what Stop said about the take it couldn't read back.
+    pub(super) fn take_notice_shown(&self) -> bool {
+        self.take_unread && self.ui.status.contains(crate::localization::text("A take couldn't be read from its Media Folder."))
+    }
+
+    /// `said`, after that notice while it still shows.
+    fn after_take_notice(&self, said: String) -> String {
+        if self.take_notice_shown() { format!("{} {said}", self.ui.status) } else { said }
     }
 
     /// Why a recording stopped, in front of what Stop said about the take it couldn't read back.

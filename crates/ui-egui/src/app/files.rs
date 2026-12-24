@@ -55,15 +55,26 @@ impl SoundApp {
         }
         self.last_autosave = Some(std::time::Instant::now());
         self.capture_plugin_states();
-        self.autosave_to(&dir);
+        let said = self.failed_autosave_said();
+        if !self.autosave_to(&dir)
+            && let Some(said) = said
+        {
+            self.ui.status = said;
+        }
+    }
+
+    /// The status, while it shows Stop's notice of a take it couldn't read and that the autosave
+    /// failed: another failure has nothing to add to it.
+    fn failed_autosave_said(&self) -> Option<String> {
+        (self.take_unsaved && self.take_notice_shown()).then(|| self.ui.status.clone())
     }
 
     /// Autosave a modified session within a second of every change, also while recording. The
     /// plugins' own state reaches the session every two minutes (`autosave`).
     pub(super) fn autosave_changes(&mut self) {
         if let Some(e) = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::failure) {
+            self.ui.status = self.failed_autosave_said().unwrap_or_else(|| self.autosave_failure_status(e));
             self.take_unsaved |= self.take_plan.is_some();
-            self.ui.status = self.autosave_failure_status(e);
         }
         if self.autosave_dir.is_none() || self.engine.revision == self.autosaved_rev {
             return;
