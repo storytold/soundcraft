@@ -1527,6 +1527,15 @@ fn note_drag_held(app: &SoundApp, ui: &Ui) -> bool {
     app.midi.drag.is_some() && ui.input(|i| i.pointer.any_down())
 }
 
+/// Whether the roll's note keys are off: a widget has the keyboard, a note drag is held, or the
+/// notes are behind Preferences, a dialog that holds back the shortcuts, or a modal.
+fn note_keys_held(app: &SoundApp, ui: &Ui) -> bool {
+    crate::framework::widget_has_keyboard(ui.ctx())
+        || note_drag_held(app, ui)
+        || crate::shortcuts::shortcuts_held(app)
+        || crate::framework::modal_open(ui.ctx())
+}
+
 /// A note pressed in the roll sounds, at its velocity, until the button goes up, or the pointer
 /// drags it: it would then go on sounding a pitch the drag is leaving. A dragged note stays silent
 /// until a new press, also when the pointer comes back, and so does one deleted or changed
@@ -1765,7 +1774,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let Roll { sequence, roll, grid_ticks, .. } = *g;
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
-    if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) && !note_drag_held(app, ui) {
+    if ui.rect_contains_pointer(roll) && !note_keys_held(app, ui) {
         let (all, up, down, left, right) = ui.input(|i| {
             let press = |key, fits: fn(Modifiers) -> bool| pressed_for_itself(i, key, mac, fits);
             let arrow = |m: Modifiers| !m.alt && !m.command && !m.ctrl;
@@ -1801,8 +1810,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     // Not while a note is held in a drag: deleting would leave the drag naming whichever note takes its index.
     if !app.midi.selected.is_empty()
         && app.midi.drag.is_none()
-        && !crate::framework::widget_has_keyboard(ui.ctx())
-        && !note_drag_held(app, ui)
+        && !note_keys_held(app, ui)
         && ui.input(|i| i.events.iter().filter_map(Press::of).any(|(press, _)| deletes_notes(press, mac)))
     {
         let _ = app.run_note_edit("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));

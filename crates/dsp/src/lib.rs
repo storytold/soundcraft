@@ -256,6 +256,17 @@ pub struct Transport {
     pub bar: i64,
 }
 
+/// Whether a parameter target was admitted by the plugin setter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParamAdmission {
+    /// Accepted now or queued for later processing.
+    Accepted,
+    /// This target is valid, but the host's queue is temporarily full.
+    Retry,
+    /// This ID/target cannot be admitted. Retry only after a new target or instance.
+    Rejected,
+}
+
 /// A realtime audio processor or instrument.
 ///
 /// Contract: `process` never allocates or panics. It processes `min(frames, io[c].len())` frames
@@ -271,8 +282,15 @@ pub trait Plugin: Send {
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
     fn reset(&mut self);
-    /// Sets a parameter (clamped into range; NaN becomes the default). `false` if `id` is unknown.
+    /// Sets a parameter (clamped into range; NaN becomes the default).
+    /// Returns `false` if the ID is unknown or the setter refuses the target.
+    /// Acceptance does not mean later processing has consumed the target.
     fn set_param(&mut self, id: &str, value: f32) -> bool;
+    /// Setters with bounded queues override this to tell backpressure from rejection.
+    /// Synchronous setters (including Audio Units) have no host queue to drain.
+    fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
+    }
     fn param(&self, id: &str) -> Option<f32>;
     /// The plugin's own text for a parameter value (SoundCraft units); `None` means format it
     /// with [`ParamInfo::format`]. Call it on the main thread, as the plugin formats expect:
@@ -374,6 +392,11 @@ pub trait PluginEditor: Send {
     /// Closes the editor window.
     fn close(&mut self);
     fn is_open(&self) -> bool;
+    /// Hides the open editor window for a while (`true`), or shows it again (`false`) without
+    /// giving it the keyboard. It stays open meanwhile, and saying the same twice does nothing. For
+    /// windows the system keeps above SoundCraft's, which would cover a question asked there; an
+    /// editor whose window can go behind SoundCraft's ignores it. Main thread only.
+    fn set_aside(&mut self, _aside: bool) {}
     /// Call every UI frame while the handle exists, not only while [`PluginEditor::is_open`]:
     /// gives a playing plugin its main-thread time (the callbacks and restarts it asked for, after
     /// which [`Plugin::latency`] may differ), services the plugin's GUI requests, notices a window the user closed, finishes a close
