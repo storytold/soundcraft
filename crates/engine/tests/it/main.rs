@@ -2,9 +2,13 @@
 
 mod armed_input_monitoring;
 mod automation_follows_slip;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod big_session_memory;
 mod bounce;
 mod clap_e2e;
 mod cleanq_solo;
+mod clip_effects;
+mod commit_mix;
 mod commit_multichannel;
 mod consolidate_selection;
 mod crossfade_handles;
@@ -25,6 +29,7 @@ mod midi_offset;
 mod midi_settings_of_copies;
 mod min_secs_with_timecode_counter;
 mod missing_audio_names;
+mod missing_audio_renders;
 mod mix_required_params;
 mod muted_clip_audio;
 mod new_track_rows;
