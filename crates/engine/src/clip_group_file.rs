@@ -44,10 +44,35 @@ struct Beside {
     /// The performance that Restore Performance goes back to.
     #[serde(default)]
     performance: Option<soundcraft_midi::Sequence>,
-    /// Where a MIDI clip starts and ends, in ticks from the start of the group. Its notes count ticks, so at another tempo
-    /// it needs another length to hold them.
+    /// The beats that a MIDI clip covers. Its notes count ticks, so at another tempo it needs another length to hold them.
     #[serde(default)]
-    ticks: Option<(f64, f64)>,
+    ticks: Option<Beats>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Beats {
+    /// Where the clip starts and ends, in ticks from the start of the group.
+    start: f64,
+    end: f64,
+    /// Its events before this tick are heard. They count from the whole tick nearest its start, so this can be a part of a
+    /// tick more or less than its length.
+    heard: f64,
+}
+
+impl Beats {
+    fn of(s: &Session, c: &Clip, origin: Samples) -> Beats {
+        let tick = |at| s.tempo.samples_to_ticks_f(at, s.sample_rate);
+        Beats {
+            start: tick(c.start) - tick(origin),
+            end: tick(c.end()) - tick(origin),
+            heard: tick(c.end()) - s.tempo.samples_to_ticks(c.start, s.sample_rate) as f64,
+        }
+    }
+
+    /// From a file, so any number can be there.
+    fn is_sound(&self) -> bool {
+        self.start >= 0.0 && self.start < self.end && self.end <= MAX_POSITION as f64 && (self.heard - (self.end - self.start)).abs() <= 1.0
+    }
 }
 
 impl Beside {
@@ -55,12 +80,11 @@ impl Beside {
     fn of(s: &Session, c: &Clip, origin: Samples) -> Beside {
         let prefix = format!("clip_fx.{}.", c.id.0);
         let effects = s.edit.values.range(prefix.clone()..).map_while(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value)));
-        let tick = |at| s.tempo.samples_to_ticks_f(at, s.sample_rate);
         Beside {
             effects: effects.collect(),
             effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
             performance: s.midi_originals.get(&c.id.0).cloned(),
-            ticks: matches!(c.content, ClipContent::Midi { .. }).then(|| (tick(c.start) - tick(origin), tick(c.end()) - tick(origin))),
+            ticks: matches!(c.content, ClipContent::Midi { .. }).then(|| Beats::of(s, c, origin)),
         }
     }
 
@@ -83,27 +107,42 @@ impl Beside {
     }
 }
 
-/// Puts a MIDI clip of a group at `at` on the beats it had there, `ticks` from the start of the group, so all its notes
-/// are inside it. With `room`, the clip keeps the time it starts at and grows no further than there, so it doesn't run
-/// into the next one. Nothing moves at the same tempo.
-fn on_its_beats(c: &mut Clip, ticks: (f64, f64), at: Samples, room: Option<Samples>, s: &Session) {
+/// What limits a MIDI clip of a group that comes in at another tempo.
+#[derive(Clone, Copy)]
+enum Fit {
+    /// It goes to its beats. When the next clip `touches` its end, it still ends where that one starts.
+    Beats { touches: bool },
+    /// It keeps the time it starts at and grows no further than here, so it doesn't run into the next one.
+    Until(Samples),
+}
+
+/// Gives a MIDI clip of a group at `at` the length its `beats` have here, so the same events are heard, as far as `fit`
+/// lets it. Nothing moves at the same tempo. Returns whether notes at its end are no longer heard.
+fn on_its_beats(c: &mut Clip, beats: Beats, at: Samples, fit: Fit, s: &Session) -> bool {
+    if !beats.is_sound() {
+        return false;
+    }
     let origin = s.tempo.samples_to_ticks_f(at, s.sample_rate);
     let place = |tick: f64| {
         let whole = tick.floor();
         let [before, after] = [0, 1].map(|n| s.tempo.tick_to_samples((whole as i64).saturating_add(n), s.sample_rate));
         soundcraft_time::to_samples(before as f64 + (tick - whole) * after.saturating_sub(before) as f64)
     };
-    // From a file, so any number can be there.
-    if !(ticks.0 >= 0.0 && ticks.0 < ticks.1 && ticks.1 <= MAX_POSITION as f64) {
-        return;
-    }
-    let first = if room.is_none() { origin + ticks.0 } else { s.tempo.samples_to_ticks_f(c.start, s.sample_rate) };
-    let start = if room.is_none() { place(first) } else { c.start };
-    let end = place(first + ticks.1 - ticks.0).min(room.unwrap_or(Samples::MAX));
+    let (first, start, limit) = match fit {
+        Fit::Beats { touches } => {
+            let first = origin + beats.start;
+            (first, place(first), if touches { place(origin + beats.end) } else { Samples::MAX })
+        }
+        Fit::Until(room) => (s.tempo.samples_to_ticks_f(c.start, s.sample_rate), c.start, room),
+    };
     // Rounding alone can make a sample of difference.
-    if start.abs_diff(c.start) <= 1 && end.abs_diff(c.end()) <= 1 {
-        return;
+    if start.abs_diff(c.start) <= 1 && place(first + beats.end - beats.start).abs_diff(c.end()) <= 1 {
+        return false;
     }
+    // Playback counts the events from here.
+    let base = s.tempo.samples_to_ticks(start, s.sample_rate);
+    let uncut = place(base as f64 + beats.heard);
+    let end = uncut.min(limit);
     let was = c.length.max(1);
     (c.start, c.length) = (start, end.saturating_sub(start).max(1));
     let scale = c.length as f64 / was as f64;
@@ -116,6 +155,10 @@ fn on_its_beats(c: &mut Clip, ticks: (f64, f64), at: Samples, room: Option<Sampl
         *x = scaled(*x).max(free);
         free = x.saturating_add(1);
     }
+    let ClipContent::Midi { sequence } = &c.content else { return false };
+    // On its beats, a clip gives up less than a tick to the one it touches.
+    let lost = |tick| (end..uncut).contains(&s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate));
+    matches!(fit, Fit::Until(_)) && sequence.notes.iter().any(|n| lost(n.start))
 }
 
 /// Write the clips `ids` (grouped by track) to `path`. Returns the number of clips written.
@@ -228,8 +271,9 @@ fn plays(kind: TrackKind, lane: &[Clip]) -> bool {
 
 /// Import a clip group file at `at`: one lane per track, from the first of `tracks` that can play it down, past tracks
 /// that can't (new tracks are made when the session runs out). When none of `tracks` can play it, `named` ones are
-/// refused; otherwise it gets new tracks. Returns the ids of the placed clips.
-pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: Samples) -> Result<Vec<ClipId>> {
+/// refused; otherwise it gets new tracks. Returns the ids of the placed clips, and how many of them had no room for all
+/// their notes at this tempo.
+pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: Samples) -> Result<(Vec<ClipId>, usize)> {
     let id = "file.import_clip_groups";
     let text = crate::io::read_text(path)?;
     let mut file: GroupFile =
@@ -255,7 +299,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, id)?;
     // Nothing to place (video only, or no lanes): leave the session as it is, with no sources or tracks added.
     if file.lanes.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let s = e.session_mut();
     let sources: Vec<SourceId> = decoded
@@ -271,6 +315,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     // leaves this where it was, so the next lane still searches the same free tracks.
     let mut next = 0;
     let mut placed = Vec::new();
+    let mut shortened = 0;
     let group_id = s.alloc();
     // Audio keeps its time at another tempo, so the MIDI that came with it does too: what started together still does.
     let with_audio = file.lanes.iter().any(|lane| is_audio(lane));
@@ -320,10 +365,10 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
         let mut starts: Vec<Samples> = arrived.iter().map(|(c, ..)| c.start).collect();
         starts.sort_unstable();
         for (mut c, mut end, beside) in arrived {
-            if let Some(ticks) = beside.ticks.filter(|_| !c.is_audio()) {
-                let next = starts.get(starts.partition_point(|start| *start < c.end())).copied();
-                let room = (!on_bars).then(|| next.unwrap_or(Samples::MAX));
-                on_its_beats(&mut c, ticks, at, room, s);
+            if let Some(beats) = beside.ticks.filter(|_| !c.is_audio()) {
+                let next = starts.get(starts.partition_point(|start| *start < c.end())).copied().unwrap_or(Samples::MAX);
+                let fit = if on_bars { Fit::Beats { touches: next == c.end() } } else { Fit::Until(next) };
+                shortened += usize::from(on_its_beats(&mut c, beats, at, fit, s));
                 end = c.end();
             }
             c.group = Some(group_id);
@@ -345,7 +390,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
             pl.sort();
         }
     }
-    Ok(placed)
+    Ok((placed, shortened))
 }
 
 pub(crate) fn with_extension(path: &str) -> PathBuf {

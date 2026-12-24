@@ -170,6 +170,11 @@ fn midi_clips_that_touch_do_not_run_into_each_other_on_a_track_that_keeps_to_sam
         assert!(here.windows(2).all(|c| c[0].end() <= c[1].start), "none plays over the next at {bpm} BPM");
         let last = here.last().unwrap();
         assert_eq!(heard(n.session(), last), heard(e.session(), was.last().unwrap()), "with room, all notes play");
+        // Without room, the notes at the end of a clip wait behind its end, and the import says so.
+        let cut = was.iter().zip(&here).filter(|(was, is)| heard(n.session(), is) < heard(e.session(), was)).count();
+        assert_eq!(cut > 0, bpm < 120.0, "{bpm} BPM");
+        assert_eq!(r["shortened"].as_u64().unwrap_or(0), cut as u64);
+        assert_eq!(n.messages.iter().any(|m| m.contains("no room for the last notes")), cut > 0);
     }
 }
 
@@ -194,8 +199,8 @@ fn absurd_beats_and_performances_in_a_clip_group_do_no_harm() {
     let beside = &mut file["beside"][was.id.0.to_string()];
     beside["performance"]["notes"][0]["start"] = json!(i64::MAX);
     beside["performance"]["notes"][0]["length"] = json!(-5);
-    for ticks in [[-1e308, 1e308], [0.0, 1e308]] {
-        file["beside"][was.id.0.to_string()]["ticks"] = json!(ticks);
+    for (start, end, heard) in [(-1e308, 1e308, 1.0), (0.0, 1e308, 1e308), (0.0, 1.0, 1e308)] {
+        file["beside"][was.id.0.to_string()]["ticks"] = json!({"start": start, "end": end, "heard": heard});
         std::fs::write(&path, file.to_string()).unwrap();
         let mut n = Engine::default();
         let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
@@ -225,4 +230,39 @@ fn a_midi_loop_in_a_clip_group_is_still_a_loop_at_another_tempo() {
         let first = placed(&n, &r)[0].id.0;
         assert_eq!(n.execute("clip.unloop", &json!({"clips": [first]})).unwrap()["copies"], 3, "{bpm} BPM");
     }
+}
+
+/// Notes count from the whole tick nearest the start of their clip. A clip that starts between two ticks must still end
+/// before a note that it was trimmed at.
+#[test]
+fn a_trimmed_midi_clip_in_a_group_plays_the_same_notes_wherever_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    for off in 0..50 {
+        let path = dir.path().join(format!("{off}.scgrp"));
+        let mut e = Engine::default();
+        let track = e.execute("track.new", &json!({"kind": "midi"})).unwrap()["tracks"][0].clone();
+        let clip = e.execute("midi.new_clip", &json!({"track": track, "start": 960 + off, "length": 96_000})).unwrap()["clip"].clone();
+        for tick in [0, 1919, 1920] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": tick, "length_ticks": 1})).unwrap();
+        }
+        let s = e.session();
+        let end = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(960 + off, s.sample_rate) + 1920, s.sample_rate);
+        e.execute("edit.trim_clip", &json!({"clip": clip, "end": end})).unwrap();
+        let first = e.session().tracks[0].clips()[0].clone();
+        assert_eq!(played(e.session(), &first), 2);
+        export(&mut e, &path, &[first.id]);
+        for (bpm, at) in [(60.0, 0), (97.0, 13), (60.0, 31)] {
+            let mut n = Engine::default();
+            n.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": at})).unwrap();
+            assert_eq!(played(n.session(), &placed(&n, &r)[0]), 2, "{bpm} BPM, {off} samples off, at {at}");
+        }
+    }
+}
+
+/// How many notes of a MIDI clip start inside it, placed as playback does.
+fn played(s: &Session, c: &Clip) -> usize {
+    let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+    let ClipContent::Midi { sequence } = &c.content else { panic!("a MIDI clip") };
+    sequence.notes.iter().filter(|n| s.tempo.tick_to_samples(base + n.start, s.sample_rate) < c.end()).count()
 }
