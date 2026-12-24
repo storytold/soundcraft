@@ -675,3 +675,30 @@ fn typing_the_shown_timecode_again_changes_nothing() {
         assert_eq!(h.state().engine.session().timecode_start, before, "typed {typed}");
     }
 }
+
+/// A control client can replace the session and open the form again before the next pass. That form is the new session's:
+/// it doesn't take over what was typed for the old one, nor an OK the old form was given, though both opened with the same
+/// value.
+#[test]
+fn a_position_form_opened_again_for_a_new_session_starts_afresh() {
+    for (n, typed) in ["02:00:00:00", "100+00", "7"].into_iter().enumerate() {
+        let (id, path, ..) = POSITION_FORMS[n];
+        let hosted = |h: &AppHarness| h.state().framework_dialogs.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some(id));
+        for confirmed in [false, true] {
+            let mut h = position_form(n, 0, |_| {});
+            let old = hosted(&h).unwrap();
+            type_over(&mut h, typed);
+            let ctx = h.ctx.clone();
+            let app = h.state_mut();
+            if confirmed {
+                app.framework_dialogs.confirm_by_id(&ctx, old.id);
+            }
+            app.run("session.new", json!({})).unwrap();
+            let before = app.engine.session().to_json().unwrap();
+            menus::invoke_menu(app, id, path);
+            h.run_steps(4);
+            assert_eq!(h.state().engine.session().to_json().unwrap(), before, "{id} leaves the new session alone, confirmed: {confirmed}");
+            assert_eq!(hosted(&h).map(|new| new.fields), Some(old.fields), "{id} shows the new session's value, confirmed: {confirmed}");
+        }
+    }
+}

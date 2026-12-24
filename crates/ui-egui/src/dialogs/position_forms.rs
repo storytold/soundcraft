@@ -39,13 +39,15 @@ pub struct PositionForm {
     value: FieldValue,
     /// The value it opened with.
     opened: FieldValue,
+    /// The document it opened for.
+    document_epoch: u64,
     /// What the status line says about a value the command refused.
     refusal: Option<String>,
 }
 
-/// The form for command `id`, filled in from `s`: the reading at the insertion point, or the stored offset in frames.
-/// None when `id` has no form here.
-pub(super) fn open(s: &Session, id: &str) -> Option<Dialog> {
+/// The form for command `id`, filled in from `s`, the document of `document_epoch`: the reading at the insertion point, or
+/// the stored offset in frames. None when `id` has no form here.
+pub(super) fn open(s: &Session, id: &str, document_epoch: u64) -> Option<Dialog> {
     let form = FORMS.iter().find(|f| f.command == id)?;
     // The insertion point as the commands take it.
     let at = s.edit.selection.start.max(0);
@@ -59,7 +61,7 @@ pub(super) fn open(s: &Session, id: &str) -> Option<Dialog> {
             FieldValue::Number((frames * shown).round() / shown)
         }
     };
-    Some(Dialog::Position(PositionForm { form, opened: value.clone(), value, refusal: None }))
+    Some(Dialog::Position(PositionForm { form, opened: value.clone(), value, document_epoch, refusal: None }))
 }
 
 impl PositionForm {
@@ -77,9 +79,10 @@ impl PositionForm {
         self.form.title
     }
 
-    /// What it opened with, so the form opened again for another reading is a new one, without the old one's text.
-    pub(super) fn instance(&self) -> String {
-        format!("{:?}", self.opened)
+    /// The document it opened for and the value it opened with, so the form opened again for another session or reading is
+    /// a new one, without the old one's text.
+    pub(super) fn instance(&self) -> (u64, String) {
+        (self.document_epoch, format!("{:?}", self.opened))
     }
 
     /// The form's row. A reading takes the focus with its text selected, so typing replaces it.
