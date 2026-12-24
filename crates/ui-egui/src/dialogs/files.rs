@@ -12,6 +12,11 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if app.engine.transport.recording {
         app.stop_play_unasked();
     }
+    if !app.engine.is_dirty() {
+        // An insert edit an export held back, or one not polled yet, reaches the session first.
+        app.editor_poll_due = true;
+        app.apply_editor_edits();
+    }
     if !app.engine.is_dirty() && (app.has_unsaved_changes() || !app.unstored_plugins.is_empty()) {
         // A plugin changed in its own window: the session takes that change now. One that can't be read is asked about.
         let unread = app.capture_plugin_states_checked();

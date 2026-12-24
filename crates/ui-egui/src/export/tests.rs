@@ -549,3 +549,16 @@ fn a_later_command_supersedes_an_insert_edit_drained_by_a_refused_export() {
     app.apply_editor_edits();
     assert_eq!(gain(&app.engine), -12.0);
 }
+
+/// A knob turned in a plug-in's window just before a copy was saved still waits for the open session: leaving asks.
+#[test]
+fn leaving_asks_about_an_insert_edit_an_export_holds_back() {
+    let (mut app, track) = fixture();
+    app.engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": "gain"})).unwrap();
+    app.engine.mark_clean();
+    let mut reports = vec![(track, 0, "gain".into(), -6.0)];
+    app.editor_poll_fixture = Some(Box::new(move |_| (std::mem::take(&mut reports), vec![], vec![])));
+    assert!(app.run("session.save_copy", json!({})).is_err());
+    assert!(!app.engine.is_dirty(), "the open session doesn't have the edit yet");
+    assert!(crate::dialogs::ask_to_save(&mut app, "session.new", &json!({})));
+}
