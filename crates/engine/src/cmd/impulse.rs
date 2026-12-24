@@ -424,10 +424,10 @@ mod tests {
         e
     }
 
-    /// Whether the session streams the source called `name` from its file.
-    fn streams(e: &Engine, name: &str) -> bool {
+    /// The stream of the source called `name`, if the session streams it from its file.
+    fn stream(e: &Engine, name: &str) -> Option<std::sync::Arc<soundcraft_mix::StreamedAudio>> {
         let source = e.session().sources.iter().find(|s| s.name == name).unwrap();
-        soundcraft_mix::streamed(e.session().pool.get(source.id).unwrap()).is_some()
+        soundcraft_mix::streamed(e.session().pool.get(source.id).unwrap())
     }
 
     /// In the session that saved it, a preset brings its response back after the reverb was given
@@ -453,7 +453,9 @@ mod tests {
         let mut again = Engine::default();
         again.execute("session.open", &json!({"path": session})).unwrap();
         let mut streaming = opened_streaming(&session);
-        assert!(streams(&streaming, "room") && !streams(&again, "room"));
+        let streamed = stream(&streaming, "room").unwrap();
+        assert!(stream(&again, "room").is_none());
+        let reads = streamed.whole_reads();
         for e in [&mut e, &mut again, &mut streaming] {
             for t in [t, aux] {
                 let r = load_preset(e, &preset, t);
@@ -462,6 +464,7 @@ mod tests {
             }
             assert_eq!(loudest(e, 1).0, through_both, "the track is heard through both again");
         }
+        assert_eq!(streamed.whole_reads(), reads + 1, "what is played is the audio that was compared, not another read of the file");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -503,11 +506,20 @@ mod tests {
         let session = d.join("96000.scraft").to_string_lossy().into_owned();
         c.execute("session.save_as", &json!({"path": session})).unwrap();
         let mut c = opened_streaming(&session);
-        assert!(streams(&c, "room"));
+        assert!(stream(&c, "room").is_some());
         let track = c.session().tracks.last().unwrap().id.0;
         let r = load_preset(&mut c, &preset, track);
         assert_eq!(held(&c, track)[0], Some("room"), "{r}");
         assert!(r.get("missing_samples").is_none(), "{r}");
+
+        // A preset saved there describes the file as before, also when the file is gone by then.
+        let source = c.session().sources.iter().find(|s| s.name == "room").unwrap();
+        std::fs::remove_file(crate::io::stored_path(&source.path, Path::new(&session)).unwrap()).unwrap();
+        let next = d.join("next.json");
+        c.execute("track.save_preset", &json!({"path": next.to_string_lossy(), "track": track})).unwrap();
+        let file = |p: &Path| serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).unwrap()).unwrap()["insert_samples"][0]["file"].clone();
+        assert!(file(&preset).is_object());
+        assert_eq!(file(&next), file(&preset));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
