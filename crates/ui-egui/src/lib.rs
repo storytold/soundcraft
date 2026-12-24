@@ -588,6 +588,9 @@ pub struct SoundApp {
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
     punch: Option<Range>,
+    /// The record pass got to the start of `punch` at some time, also when the playhead was moved
+    /// back before it later: the pass ran through its range, so a take it couldn't read waits.
+    punch_reached: bool,
     recorder_failed: bool,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
