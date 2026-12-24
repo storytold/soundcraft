@@ -103,6 +103,45 @@ fn a_velocity_change_on_a_step_with_extra_notes_of_one_pitch_changes_only_the_fi
 }
 
 #[test]
+fn velocity_changes_stay_on_one_of_two_notes_that_start_together() {
+    // Each sweep passes the other note's velocity, 100.
+    for sweep in [[101, 99, 90, 90], [98, 110, 95, 101], [120, 120, 90, 96]] {
+        let (mut e, clip) = fixture();
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 100})).unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 2 * SIXTEENTH, "length_ticks": SIXTEENTH, "velocity": 105}))
+            .unwrap();
+        for v in sweep {
+            e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": v})).unwrap();
+            // Setting another step in between must not swap the two either.
+            set(&mut e, clip, 60, 5, v % 4 == 0);
+            let mut held: Vec<_> =
+                notes(&mut e, clip).iter().filter(|n| n["start"] == 2 * SIXTEENTH).map(|n| n["velocity"].as_i64().unwrap()).collect();
+            held.sort_unstable();
+            let mut want = vec![v, 100];
+            want.sort_unstable();
+            assert_eq!(held, want, "setting {v} in {sweep:?} must leave the other note at 100");
+            let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+            assert_eq!(g["rows"][0]["steps"][0], json!({"step": 2, "velocity": v}), "the grid shows the note the command changes");
+        }
+    }
+}
+
+#[test]
+fn of_two_notes_that_start_together_the_step_changes_the_one_that_is_heard() {
+    let (mut e, clip) = fixture();
+    for velocity in [100, 105] {
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": SIXTEENTH, "velocity": velocity})).unwrap();
+    }
+    let mut level = |v: i64| {
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 0, "on": true, "velocity": v})).unwrap();
+        soundcraft_mix::render_range(e.session(), Range::new(0, CLIP_LEN), 512).iter().flatten().map(|x| x * x).sum::<f32>()
+    };
+    let (quiet, middle, loud) = (level(20), level(60), level(120));
+    // Clearly louder: a change to the note underneath also moves the level, but only a little.
+    assert!(quiet * 2.0 < middle && middle * 2.0 < loud, "a higher velocity must sound louder: {quiet}, {middle}, {loud}");
+}
+
+#[test]
 fn the_grid_read_shows_the_earliest_note_of_a_step_even_if_the_notes_are_unsorted() {
     let (mut e, clip) = fixture();
     let make = |start: i64, velocity: u8| soundcraft_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start, length: 10 };
@@ -221,4 +260,22 @@ fn bad_parameters_are_refused_with_an_error() {
     soundcraft_engine::edit::place_clip(s, track, audio_clip);
     assert!(e.execute("midi.step_grid", &json!({"clip": id})).is_err(), "an audio clip is not a step grid");
     assert!(e.execute("midi.step_set", &json!({"clip": id, "pitch": 60, "step": 0, "on": true})).is_err());
+}
+
+/// A step edit says where every note of the clip went, as the other note commands do, so a client
+/// holding note indices (the MIDI Editor's selection) can follow them (#2836).
+#[test]
+fn a_step_edit_maps_each_note_to_its_new_index() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 4, true);
+    set(&mut e, clip, 38, 8, true);
+    // Adding a note before both shifts them up by one.
+    let r = set(&mut e, clip, 36, 0, true);
+    assert_eq!(r["note_map"], json!([{"clip": clip, "new_of": [1, 2]}]));
+    // Clearing the first one shifts them back, and the cleared note maps to nothing.
+    let r = set(&mut e, clip, 36, 0, false);
+    assert_eq!(r["note_map"], json!([{"clip": clip, "new_of": [null, 0, 1]}]));
+    // A step edit that changes nothing has no map.
+    let r = set(&mut e, clip, 36, 0, false);
+    assert_eq!(r["note_map"], json!([]));
 }
