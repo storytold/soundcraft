@@ -3445,6 +3445,25 @@ fn a_fresh_offline_render_services_a_new_plugin_before_its_first_process() {
 }
 
 #[test]
+fn an_offline_render_services_an_instrument_between_its_warm_up_and_first_block() {
+    let mut s = Session::default();
+    let vi = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(vi).unwrap().instrument = Some(Insert::new("clap:test.warm-order"));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    instances::register_test_plugin("clap:test.warm-order", move || {
+        Box::new(RenderOrder { inner: soundcraft_dsp::create("gain").unwrap(), events: Arc::clone(&factory_events) })
+    });
+    let _out = render_range(&s, Range::new(0, 512), 512);
+    instances::unregister_test_plugin("clap:test.warm-order");
+    let events = events.lock().unwrap();
+    // The range is one block, so the last `process` is that block and the ones before it warm-up.
+    let first_block = events.iter().rposition(|&e| e == "process").expect("the block was processed");
+    assert!(events[..first_block].contains(&"process"), "no warm-up: {events:?}");
+    assert_eq!(events[first_block - 1], "idle", "events: {events:?}");
+}
+
+#[test]
 fn an_offline_render_services_a_plugin_after_its_final_process() {
     let (mut s, t) = session_with_dc(0.5, 512);
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("test.render-order"));
