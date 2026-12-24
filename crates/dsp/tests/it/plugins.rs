@@ -1050,3 +1050,41 @@ fn freq_shifter_parameter_changes_do_not_click() {
         }
     }
 }
+
+#[test]
+fn channel_strip_sections_switch_without_a_click() {
+    const AT: usize = 24_060;
+    // Each switch lands on a peak of the tone.
+    let x = sine(200.0, 0.5, 4 * AT);
+    // Settings under which each section changes the level a lot, or the EQ the phase too.
+    let set = [
+        ("gate_threshold", 0.0),
+        ("gate_range", 30.0),
+        ("comp_threshold", -40.0),
+        ("comp_ratio", 10.0),
+        ("comp_attack", 1.0),
+        ("comp_makeup", 12.0),
+        ("low_gain", 12.0),
+        ("low_freq", 300.0),
+        ("eq_on", 0.0),
+    ];
+    for section in ["gate_on", "comp_on", "eq_on"] {
+        let mut p = prepared("channel_strip");
+        for (id, v) in set {
+            p.set_param(id, v);
+        }
+        p.reset();
+        let mut out: Vec<f32> = Vec::new();
+        // On, off, and on again, so that a section also comes back with old sound in it.
+        for (on, x) in [0.0, 1.0, 0.0, 1.0].into_iter().zip(x.chunks(AT)) {
+            p.set_param(section, on);
+            out.extend(&run(p.as_mut(), &[x.to_vec(), x.to_vec()])[0]);
+        }
+        let settled = max_step(&out[12_000..AT]).max(max_step(&out[AT + 12_000..2 * AT]));
+        for switch in 1..4 {
+            let seam = switch * AT;
+            let step = max_step(&out[seam - 1..seam + 2_000]);
+            assert!(step <= 1.6 * settled, "{section}, switch {switch}: step {step}, settled {settled}");
+        }
+    }
+}
