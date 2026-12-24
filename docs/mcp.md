@@ -125,8 +125,10 @@ works across the suite) keep the agent to the folders you give it:
   `media.configure` takes only Media Folders inside a read root, and its `record_to` inside a write
   root. `session.templates` lists only a folder inside a read root. `track.save_preset` writes, and
   may also read the file of a sampler's sample or an IR Reverb's impulse response to record its
-  identity at the file's own rate; where that file is outside the read roots, the preset is saved
-  without it, and finds that audio only in a session at the rate it was saved at.
+  identity at the file's own rate. An identity SoundCraft already has for that audio is recorded
+  without reading the file again, wherever the file is. Where it would have to read a file outside
+  the read roots, the preset is saved without the identity, and finds that audio only in a session
+  at the rate it was saved at.
 - Every file a command writes must lie inside a **write root**: `save_session`, `session.save`,
   `session.save_as`, `session.save_copy`, `session.save_template`, `bounce_mix` and
   `file.bounce_mix`, `file.bounce_stems`, `file.export_clips`, `file.export_midi`,
