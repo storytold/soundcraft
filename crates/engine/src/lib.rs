@@ -1103,6 +1103,25 @@ impl Engine {
         Arc::make_mut(&mut self.state_gens).insert((track, slot), g);
     }
 
+    /// Marks the state of each hosted plugin on a track that has another width than in `from`, the document before the
+    /// command running now, as given on purpose. Its new instance is made from that state, which a host stores first
+    /// (see [`Engine::plugin_slots_taken`]), and Undo makes one from the state the document had, not from the live one.
+    pub(crate) fn replace_rewidened_states(&mut self, from: &Session) {
+        let width =
+            |s: &Session, t: &soundcraft_model::Track| soundcraft_mix::strip_processing_format(t, soundcraft_mix::main_channels(s)).channels();
+        let mut slots = Vec::new();
+        for t in &self.doc.tracks {
+            if from.track(t.id).is_some_and(|was| width(from, was) != width(&self.doc, t)) {
+                let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, i)| Some((slot, i.as_ref()?)));
+                let hosted = inserts.chain(t.instrument.iter().map(|i| (soundcraft_mix::INSTRUMENT_SLOT, i)));
+                slots.extend(hosted.filter(|(_, i)| soundcraft_mix::is_third_party(&i.plugin)).map(|(slot, _)| (t.id, slot)));
+            }
+        }
+        for (t, slot) in slots {
+            self.replace_plugin_state(t, slot);
+        }
+    }
+
     /// Which send a send slot holds: it changes when the send in the slot is taken out or replaced by another one (a
     /// removed send, a deleted bus, a preset that takes it out, a send moved or copied onto it), and not when the
     /// same send is given a level or another destination. Never reused, and Undo and Redo bring back the one that
@@ -1133,9 +1152,9 @@ impl Engine {
         cmd::plugin_slots_moved(self, id, params)
     }
 
-    /// The plugin slots whose plugins command `id` would copy, replace or remove with `params`
-    /// without moving them, so a host can store their live state first: a copy is made from it, and
-    /// Undo brings a replaced or removed plugin back with it. Empty for any other command.
+    /// The plugin slots whose plugins command `id` would copy, replace, remove or make again at another width with
+    /// `params` without moving them, so a host can store their live state first: a copy and an instance of another
+    /// width are made from it, and Undo brings the plugin back with it. Empty for any other command.
     pub fn plugin_slots_taken(&self, id: &str, params: &serde_json::Value) -> Vec<(TrackId, usize)> {
         cmd::plugin_slots_taken(self, id, params)
     }
