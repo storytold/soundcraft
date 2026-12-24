@@ -151,9 +151,9 @@ fn write_again_after_undo(e: &mut Engine, saved: &Session, file: &Path, gone: &s
 
 /// A save at `file` that failed can have written the files `given` first, under names of audio whose
 /// files were gone, and the next save would take them for that audio's: the session, and those Undo
-/// and Redo bring back, have to have it written again. Only those names count: while a drive is away
-/// nothing is written, and its files come back with it. [`still_write_again`] keeps the marks when the
-/// command that saved is undone.
+/// and Redo bring back, have to have it written again. So does the audio of a file left unfinished.
+/// Only those names count: while a drive is away nothing is written, and its files come back with it.
+/// [`still_write_again`] keeps the marks when the command that saved is undone.
 fn write_again_after_failure(e: &mut Engine, file: &Path, given: &NewFiles) {
     let Some(dir) = file.parent().filter(|_| !given.is_empty()) else { return };
     // The same file can have another name on a disk that ignores case, or how an accent is stored.
@@ -165,7 +165,7 @@ fn write_again_after_failure(e: &mut Engine, file: &Path, given: &NewFiles) {
     let again = |s: &Session| -> Vec<_> {
         let taken = |src: &&Source| {
             let Some((audio, path)) = s.pool.get(src.id).zip(saved_here(src, dir)) else { return false };
-            let own = |new: &NewFile| Arc::ptr_eq(&new.audio, audio) || new.sources.contains(&src.id);
+            let own = |new: &NewFile| new.whole && (Arc::ptr_eq(&new.audio, audio) || new.sources.contains(&src.id));
             if let Some(new) = given.get(&path) {
                 return !own(new);
             }
@@ -912,6 +912,34 @@ mod save_tests {
             while e.undo() {}
             save_session(&mut e, &path).unwrap();
             assert_eq!(levels_at(&path), [0.25, 0.5, 0.75], "streamed: {streamed}");
+        }
+    }
+
+    /// The disk goes away while a clip's missing file is written again, under the name it had.
+    #[test]
+    fn an_unfinished_file_is_not_taken_for_the_audio_it_was_written_for() {
+        for streamed in [false, true] {
+            let dir = Scratch::new(&format!("disk-goes-own-{streamed}"));
+            let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+            let mut e = with_take(0.5);
+            save_session(&mut e, &path).unwrap();
+            let id = e.session().sources[0].id;
+            let file = dir.0.join("Song").join(&e.session().sources[0].path);
+            let kept = dir.0.join("kept.wav");
+            std::fs::rename(&file, &kept).unwrap();
+            if streamed {
+                let _threshold = StreamThreshold::set(1);
+                e.session_mut().pool.insert(id, stream_file(&kept, 48_000).unwrap().unwrap());
+            }
+            let gone = crate::io::DiskGoes::after(0);
+            assert!(e.execute("session.save", &json!({})).is_err());
+            drop(gone);
+            let left = std::fs::File::options().write(true).open(&file).unwrap();
+            left.set_len(left.metadata().unwrap().len() / 2).unwrap();
+            e.execute("session.save", &json!({})).unwrap();
+            let s = reopen(&path);
+            let frames = |e: &Engine| soundcraft_mix::source_frames(e.session().pool.get(id).unwrap());
+            assert_eq!(frames(&s), frames(&e), "streamed: {streamed}");
         }
     }
 
