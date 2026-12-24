@@ -221,8 +221,15 @@ pub struct Recorder {
     /// The bus it records, as a track of this format hears it, instead of a device's input.
     bus: Option<(BusId, ChannelFormat)>,
     pub device_name: String,
+    /// The open device's id, as in [`crate::devices::DeviceInfo::id`].
+    pub device_id: String,
     pub sample_rate: u32,
     pub channels: usize,
+    /// The buffer it was opened with (`None`: the device default), the range its driver reports
+    /// and the size the stream reports it runs at ([`Recorder::buffer_note`]).
+    buffer: Option<u32>,
+    buffer_range: Option<(u32, u32)>,
+    buffer_running: Option<u32>,
     /// The take writer, and what each track's take holds so far.
     writer: Option<(std::thread::JoinHandle<Takes>, Vec<(TrackId, Arc<Mutex<LiveTake>>)>)>,
     /// The callback count last seen, and since when.
@@ -339,7 +346,8 @@ impl Recorder {
             return Err(format!("unsupported input sample format {format:?}"));
         }
         let mut config = cfg.config();
-        config.buffer_size = crate::devices::buffer_size(audio.buffer_size, cfg.buffer_size());
+        let want = crate::devices::runnable_buffer(&device, audio.buffer_size, config.sample_rate);
+        config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
         let channels = usize::from(config.channels).max(1);
         let shared = Arc::new(Shared::new(ring_for(config.sample_rate, channels)));
         let monitor = InputRing::new(usize::from(config.channels), config.sample_rate);
@@ -359,9 +367,26 @@ impl Recorder {
             Err(e) => return Err(e.to_string()),
         };
         stream.play().map_err(|e| e.to_string())?;
-        let seen = (0, Instant::now());
-        let (stream, sample_rate) = (Some(stream), config.sample_rate);
-        Ok(Recorder { monitor, shared, _stream: stream, bus: None, device_name: name, sample_rate, channels, writer: None, seen })
+        let buffer = match config.buffer_size {
+            cpal::BufferSize::Fixed(n) => Some(n),
+            cpal::BufferSize::Default => None,
+        };
+        let (device_id, seen) = (crate::devices::device_id(&device), (0, Instant::now()));
+        Ok(Recorder {
+            monitor,
+            shared,
+            buffer,
+            buffer_range: crate::devices::buffer_range(cfg.buffer_size()),
+            buffer_running: crate::stream::running_buffer(&stream),
+            _stream: Some(stream),
+            bus: None,
+            device_name: name,
+            device_id,
+            sample_rate: config.sample_rate,
+            channels,
+            writer: None,
+            seen,
+        })
     }
 
     /// A recorder for a take of `bus` as a track of `format` hears it, at the session's rate. It has no device: once
@@ -374,8 +399,12 @@ impl Recorder {
             _stream: None,
             bus: Some((bus, format)),
             device_name: String::new(),
+            device_id: String::new(),
             sample_rate,
             channels,
+            buffer: None,
+            buffer_range: None,
+            buffer_running: None,
             writer: None,
             seen: (0, Instant::now()),
         }
@@ -386,6 +415,11 @@ impl Recorder {
         let (bus, format) = self.bus?;
         let (shared, played) = (Arc::clone(&self.shared), AtomicI64::new(BusTap::UNSET));
         Some(BusTap { bus, format, start, shared, played, held: AtomicI64::new(0), owed: AtomicUsize::new(0) })
+    }
+
+    /// Why the input does not run at the chosen buffer (`want`), when it does not.
+    pub fn buffer_note(&self, want: Option<u32>) -> Option<crate::devices::BufferNote> {
+        crate::devices::buffer_note(want, self.buffer, self.buffer_range, self.buffer_running)
     }
 
     /// The input latency the audio backend reports: from when an input callback's first frame was
@@ -735,8 +769,12 @@ mod tests {
             _stream: None,
             bus: None,
             device_name: "Mic In".into(),
+            device_id: "mic".into(),
             sample_rate: 48_000,
             channels: 1,
+            buffer: None,
+            buffer_range: None,
+            buffer_running: None,
             writer: None,
             seen: (0, Instant::now()),
         }

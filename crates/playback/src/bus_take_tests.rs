@@ -62,6 +62,7 @@ impl Pass {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            audition: Default::default(),
         });
         let (tx, rx) = channel();
         let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, channel().0);
@@ -271,7 +272,7 @@ fn a_take_of_a_bus_stays_in_step_when_the_delay_changes() {
     pass.record(None);
     pass.play(1_000, None, None);
     for s in [&s, &prompt, &s] {
-        pass.tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+        pass.tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
         pass.callbacks(4);
     }
     let played = usize::try_from(pass.position() - 1_000).unwrap();
