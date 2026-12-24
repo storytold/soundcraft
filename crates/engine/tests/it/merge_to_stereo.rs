@@ -214,3 +214,98 @@ fn a_fader_under_the_same_automation_does_not_count_as_different() {
         assert_eq!(new.automation.iter().any(|lane| lane.param == AutoParam::Volume), !off);
     }
 }
+
+/// Whether the merged track plays what the two did, and what the merge named.
+fn merged_sounds_the_same(e: &mut Engine, tracks: [TrackId; 2]) -> (bool, serde_json::Value) {
+    let heard = |e: &Engine, off: &[TrackId]| {
+        let mut s = e.session().clone();
+        off.iter().for_each(|t| s.track_mut(*t).unwrap().inactive = true);
+        soundcraft_mix::render_range(&s, Range::new(0, 900), 64)
+    };
+    let before = heard(e, &[]);
+    let out = e.execute("track.merge_to_stereo", &json!({"tracks": tracks.map(|t| t.0)})).unwrap();
+    let after = heard(e, &tracks);
+    let same = before.iter().flatten().zip(after.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-4);
+    (same, out["started_fresh"].clone())
+}
+
+/// The mixer decides when a volume lane is heard: also with `enabled` off, but not in Write.
+#[test]
+fn shared_automation_is_judged_as_the_mixer_plays_it() {
+    use AutomationMode::{Read, Write};
+    for (modes, enabled, named) in
+        [([Read, Read], false, json!([])), ([Write, Write], true, json!(["level"])), ([Write, Read], true, json!(["level", "automation"]))]
+    {
+        let (mut e, tracks) = fixture(["Pad.L", "Pad.R"], [&[(0, 900)], &[(0, 900)]]);
+        for ((t, pan), (mode, db)) in tracks.into_iter().zip([-1.0, 1.0]).zip(modes.into_iter().zip([-6.0, -11.0])) {
+            e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 400, "value": -20.0})).unwrap();
+            let track = e.session_mut().track_mut(t).unwrap();
+            track.automation.iter_mut().for_each(|lane| lane.enabled = enabled);
+            (track.mixer.automation_mode, track.mixer.volume_db, track.mixer.pan) = (mode, db, vec![pan]);
+        }
+        let (same, fresh) = merged_sounds_the_same(&mut e, tracks);
+        assert_eq!((same, fresh), (named == json!([]), named), "{modes:?}");
+    }
+}
+
+/// A difference in the trim automation leaves the shared level alone, and a mute lane does not hide a mute button.
+#[test]
+fn trim_and_mute_are_named_for_themselves() {
+    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    for what in ["trim", "mute"] {
+        let (mut e, tracks) = fixture(["A", "B"], [&[(0, 100)], &[(0, 100)]]);
+        for t in tracks {
+            e.execute("mix.volume", &json!({"tracks": [t.0], "db": -6.0})).unwrap();
+            e.execute("automation.set_point", &json!({"track": t.0, "param": "mute", "at": 50, "value": 0.0})).unwrap();
+        }
+        let left = e.session_mut().track_mut(tracks[0]).unwrap();
+        if what == "trim" {
+            let lane = left.automation[0].clone();
+            left.automation.push(soundcraft_model::AutomationLane { param: trim.clone(), ..lane });
+        } else {
+            left.mixer.mute = true;
+        }
+        let out = e.execute("track.merge_to_stereo", &json!({"tracks": tracks.map(|t| t.0)})).unwrap();
+        assert_eq!(out["started_fresh"], json!([what]));
+        let new = e.session().track(TrackId(out["track"].as_u64().unwrap())).unwrap();
+        assert_eq!((new.mixer.volume_db, new.mixer.mute), (-6.0, false));
+    }
+}
+
+/// Two mono ambiences on the rear speakers of a 5.1 mix: the stereo track plays there too, LFE send and sends included.
+/// Where no stereo track can stand, the merge says so.
+#[test]
+fn merging_a_rear_pair_stays_in_the_rear() {
+    for (x, own, named) in [(1.0, false, json!([])), (1.0, true, json!([])), (0.0, false, json!(["pan"]))] {
+        let (mut e, tracks) = fixture(["Amb.L", "Amb.R"], [&[(0, 900)], &[(0, 900)]]);
+        for (cmd, params) in [
+            ("setup.main_format", json!({"format": "5.1"})),
+            ("mix.new_bus", json!({"name": "Rear", "format": "5.1"})),
+            ("track.new", json!({"kind": "aux", "name": "Verb", "format": "5.1"})),
+            ("track.input", json!({"tracks": ["Verb"], "input": "Rear"})),
+        ] {
+            e.execute(cmd, &params).unwrap();
+        }
+        for (t, x) in tracks.into_iter().zip([-x, x]) {
+            e.execute("mix.surround_pan", &json!({"tracks": [t.0], "x": x, "y": -1.0, "lfe_db": -16.0})).unwrap();
+            e.execute("mix.send", &json!({"track": t.0, "slot": 0, "bus": "Rear", "level_db": -6.0})).unwrap();
+            let mixer = &mut e.session_mut().track_mut(t).unwrap().mixer;
+            let at = mixer.surround.unwrap();
+            let send = mixer.sends[0].as_mut().unwrap();
+            // A send of its own place, in front, or one that stays out of the surround field.
+            send.surround = own.then_some(soundcraft_model::SurroundPan { y: 1.0, ..at });
+            (send.follow_main_pan, send.pan) = (false, x);
+        }
+        assert_eq!(merged_sounds_the_same(&mut e, tracks), (x != 0.0, named), "{x} {own}");
+    }
+}
+
+/// Two tracks that are switched off don't come back as one that plays.
+#[test]
+fn merging_inactive_tracks_stays_silent() {
+    let (mut e, tracks) = fixture(["A", "B"], [&[(0, 100)], &[(0, 100)]]);
+    e.execute("track.make_inactive", &json!({"tracks": tracks.map(|t| t.0), "inactive": true})).unwrap();
+    merge(&mut e, tracks);
+    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, 100), 64);
+    assert!(mix.iter().flatten().all(|x| *x == 0.0));
+}

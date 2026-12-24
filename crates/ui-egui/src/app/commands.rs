@@ -400,6 +400,7 @@ impl SoundApp {
             "vca" => text("VCA"),
             "sends" => text("sends"),
             "automation" => text("automation mode"),
+            "inactive" => text("inactive state"),
             _ => text("timebase"),
         });
         let fresh = names.collect::<Vec<_>>().join(", ");
@@ -407,12 +408,9 @@ impl SoundApp {
         self.ui.say(match (fresh.is_empty(), plugins) {
             (true, false) => return,
             (true, true) => text("Merged into stereo without the plug-ins, which stay on the mono tracks").to_string(),
-            (false, false) => crate::localized_format!("Merged into stereo. Different on the two tracks, so not kept: {settings}", settings = fresh),
+            (false, false) => crate::localized_format!("Merged into stereo. Not kept: {settings}", settings = fresh),
             (false, true) => {
-                crate::localized_format!(
-                    "Merged into stereo without the plug-ins. Different on the two tracks, so not kept: {settings}",
-                    settings = fresh
-                )
+                crate::localized_format!("Merged into stereo without the plug-ins. Not kept: {settings}", settings = fresh)
             }
         });
     }

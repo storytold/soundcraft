@@ -114,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge into Stereo",
             ["Track"],
             None,
-            "{tracks?: [two mono audio tracks]} — makes a stereo track below them with their clips rendered at the same times (clip gain, fades and mutes as heard). Mixer settings, sends and automation the two share are kept, and each side keeps its pan (hard left and right if both are centered); `started_fresh` lists what differed, and `plugins_left_out` counts the plug-ins, which stay on the mono tracks. The upper track is the left side, unless the names end in L and R. The mono tracks stay as they are",
+            "{tracks?: [two mono audio tracks]} — makes a stereo track below them with their clips rendered at the same times (clip gain, fades and mutes as heard). Mixer settings, sends and automation the two share are kept, and each side keeps its pan (hard left and right if both are centered); `started_fresh` lists what differed or can't be kept, and `plugins_left_out` counts the plug-ins, which stay on the mono tracks. The upper track is the left side, unless the names end in L and R. The mono tracks stay as they are",
             has_mono_pair,
             merge_to_stereo
         ),
