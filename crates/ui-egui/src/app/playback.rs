@@ -489,7 +489,7 @@ impl SoundApp {
         let may_write =
             playing && self.engine.session().tracks.iter().any(|t| matches!(t.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
         self.engine.hold_merge(may_write.then_some(PASS));
-        if !self.pointer_down {
+        if !self.control_held() {
             self.write_pass.held_over_wrap = false;
         }
         if !playing && self.touched.is_empty() && self.touched_sends.is_empty() && !self.write_pass.wrote {
@@ -637,12 +637,17 @@ impl SoundApp {
         }
     }
 
+    /// Whether a fader can be held now: a mouse button is down, or the wheel is turning a control.
+    fn control_held(&self) -> bool {
+        self.pointer_down || self.wheel_turning
+    }
+
     /// The lanes this pass writes now, each with its track's level and mode, by the rules of
     /// [`Self::write_automation`]. Marks them touched, so Latch keeps writing them.
     fn pass_points(&mut self) -> Vec<(TrackId, String, f32, soundcraft_model::AutomationMode)> {
         use soundcraft_model::AutomationMode as M;
         // The gesture state cached from the known UI phase, never hidden-tick stale input.
-        let dragging = self.pointer_down && !self.write_pass.held_over_wrap;
+        let dragging = self.control_held() && !self.write_pass.held_over_wrap;
         let fader_track = match &self.gesture {
             Some(Gesture::Fader { track, .. }) => Some(*track),
             _ => None,
@@ -828,7 +833,7 @@ impl SoundApp {
         let s = self.engine.session();
         self.touched.retain(|t| mode(s, *t) == Some(M::Write));
         self.touched_sends.retain(|(t, _)| mode(s, *t) == Some(M::Write));
-        self.write_pass.held_over_wrap = self.pointer_down && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
+        self.write_pass.held_over_wrap = self.control_held() && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
     }
 
     /// The playhead leaves `at` while playing (a locate, Play From, or Play Edit or Half-Speed

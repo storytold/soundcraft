@@ -153,6 +153,7 @@ impl SoundApp {
             arrange_request: false,
             touched: std::collections::HashSet::new(),
             keep_merge: false,
+            wheel_turning: false,
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
@@ -312,6 +313,7 @@ impl SoundApp {
         let hidden = !ctx.input(|i| i.viewport().visible()).unwrap_or(true);
         if hidden {
             self.pointer_down = false;
+            self.wheel_turning = false;
             self.wants_keyboard = false;
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
@@ -341,10 +343,10 @@ impl SoundApp {
         }
         let keep_merge = std::mem::take(&mut self.keep_merge);
         if !self.pointer_down {
-            if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+            if !self.wheel_turning && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
-            // The CleanQ editor's wheel or key gesture goes on: it stays one undo step.
+            // A wheel gesture, or the CleanQ editor's key gesture, goes on: it stays one undo step.
             if !keep_merge && !self.wants_keyboard {
                 self.end_idle_merge();
             }
@@ -529,6 +531,10 @@ impl SoundApp {
         self.impulse_drop_targets.clear();
         self.sample_drop_fronts.clear();
         self.impulse_drop_fronts.clear();
+        if crate::widgets::begin_wheel(&ctx, self.ui.wheel_controls) {
+            self.end_idle_merge();
+        }
+        self.wheel_turning = false;
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
         }
@@ -558,6 +564,13 @@ impl SoundApp {
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
         mix_window::announce_send_pre_fader_changes(self, &ctx);
+        // Every fader and knob is drawn; `show_separate` has added the separate Mix window's.
+        self.wheel_turning |= crate::widgets::wheel_turning(&ctx);
+        if self.wheel_turning {
+            self.keep_merge = true;
+            // A frame to end the gesture in, once the wheel rests.
+            ctx.request_repaint_after_secs(crate::widgets::WHEEL_REST as f32);
+        }
         // Last of the windows: a text field focused anywhere in this pass keeps the next Escape.
         panels::floating_end(&ctx);
         // The sampler's drop rects are current now, so route any captured drop in this pass.

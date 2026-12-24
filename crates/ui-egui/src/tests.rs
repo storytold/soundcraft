@@ -1061,6 +1061,7 @@ fn preferences_saved_before_the_window_was_remembered_keep_full_scale() {
     assert_eq!(ui.reduce_visual_effects, crate::preferences::ReduceVisualEffects::Never);
     assert_eq!(ui.undo_levels, 64);
     assert_eq!(ui.sends_default, crate::preferences::SendsDefault::NegativeInfinity);
+    assert!(!ui.wheel_controls, "the wheel leaves the mix alone until it is asked to turn it");
 }
 
 #[test]

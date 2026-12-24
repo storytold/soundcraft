@@ -208,6 +208,8 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// Whether the mouse wheel turns the fader or pan knob under the pointer (Preferences › Mixing).
+    pub wheel_controls: bool,
     /// This computer's Media Folders (Preferences › Operation).
     #[cfg(any(unix, windows))]
     pub media_catalog: soundcraft_engine::managed::Settings,
@@ -326,6 +328,7 @@ impl Default for UiState {
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            wheel_controls: false,
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
@@ -793,6 +796,8 @@ pub struct SoundApp {
     /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is
     /// live, so the next frame keeps it one undo step; taken every frame, so it lapses by itself.
     keep_merge: bool,
+    /// The wheel is turning a fader or knob, as of the last UI pass: that control counts as held.
+    wheel_turning: bool,
     /// Sends whose level was touched during this pass (Touch/Latch writing), as (track, slot).
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.

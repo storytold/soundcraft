@@ -330,7 +330,129 @@ pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &st
     resp.on_hover_text(tooltip)
 }
 
-/// Rotary knob for pan / send pan (-1..1). Drag vertically; double-click resets. While Ctrl
+/// Seconds without a wheel event that end a run of wheel turns.
+pub const WHEEL_REST: f64 = 0.5;
+
+/// A run of wheel turns in one viewport, from its first event until the wheel has rested for
+/// [`WHEEL_REST`]. The control under the pointer when it began owns it to the end; a run that began
+/// anywhere else scrolls, whatever slides under the pointer meanwhile.
+#[derive(Clone, Copy)]
+struct WheelRun {
+    owner: Option<egui::Id>,
+    /// The run began in this pass: the control under the pointer may take it.
+    claimable: bool,
+    last: f64,
+    /// Movement short of a whole step of the owner's scale, kept for the next event.
+    rest: f32,
+}
+
+/// Each viewport (the main window, the separate Mix window) has its own pointer, wheel and clock.
+fn wheel_run_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("wheel_run", ctx.viewport_id()))
+}
+
+/// The notches of wheel in an event, `y` positive for a turn away from you. A notch is one line; a
+/// trackpad counts `per_line` points to the notch. With Shift the wheel scrolls sideways.
+fn wheel_notches(e: &egui::Event, per_line: f32) -> Vec2 {
+    let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e else { return Vec2::ZERO };
+    let n = match unit {
+        egui::MouseWheelUnit::Point => *delta / per_line,
+        egui::MouseWheelUnit::Line => *delta,
+        egui::MouseWheelUnit::Page => *delta * 3.0,
+    };
+    if !n.is_finite() {
+        Vec2::ZERO
+    } else if modifiers.shift {
+        vec2(n.x + n.y, 0.0)
+    } else {
+        n
+    }
+}
+
+fn points_per_notch(ctx: &egui::Context) -> f32 {
+    ctx.options(|o| o.input_options.line_scroll_speed).max(1.0)
+}
+
+/// Follows this viewport's wheel for the faders and knobs drawn after it in the pass; without it, or
+/// with `on` false (Preferences › Mixing), they leave the wheel alone. Returns whether a control's
+/// run just ended, which ends its undo step.
+pub(crate) fn begin_wheel(ctx: &egui::Context, on: bool) -> bool {
+    let id = wheel_run_id(ctx);
+    let per_line = points_per_notch(ctx);
+    let before = ctx.data(|d| d.get_temp::<WheelRun>(id));
+    let (now, turned) = ctx.input(|i| (i.time, i.events.iter().fold(Vec2::ZERO, |sum, e| sum + wheel_notches(e, per_line))));
+    let moved = turned != Vec2::ZERO;
+    let run = match before.filter(|r| on && now - r.last < WHEEL_REST) {
+        Some(r) => Some(WheelRun { claimable: false, last: if moved { now } else { r.last }, ..r }),
+        // A swipe that starts out sideways scrolls sideways.
+        None => (on && moved).then_some(WheelRun { owner: None, claimable: turned.y.abs() > turned.x.abs(), last: now, rest: 0.0 }),
+    };
+    ctx.data_mut(|d| match run {
+        Some(run) => {
+            d.insert_temp(id, run);
+        }
+        None => d.remove::<WheelRun>(id),
+    });
+    let owned = run.is_some_and(|r| r.owner.is_some());
+    if owned {
+        // egui smooths a notch over several frames: what is left of it must not scroll the strips.
+        ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+    }
+    before.is_some_and(|r| r.owner.is_some()) && !owned
+}
+
+/// Whether a run of wheel turns on a fader or knob is on in this viewport.
+pub(crate) fn wheel_turning(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<WheelRun>(wheel_run_id(ctx))).is_some_and(|r| r.owner.is_some())
+}
+
+/// Whole steps the wheel turned the control `resp` this pass, at `coarse` steps a notch or `fine`
+/// with Ctrl (Command on a Mac). Less than a step is kept, so a slow trackpad adds up.
+fn wheel_steps(ui: &Ui, resp: &Response, coarse: f32, fine: f32) -> f32 {
+    if !resp.hovered() {
+        return 0.0;
+    }
+    let id = wheel_run_id(ui.ctx());
+    let Some(mut run) = ui.data(|d| d.get_temp::<WheelRun>(id)) else { return 0.0 };
+    if std::mem::take(&mut run.claimable) {
+        run.owner = Some(resp.id);
+        // Sideways movement is still the strips'.
+        ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+    }
+    if run.owner != Some(resp.id) {
+        return 0.0;
+    }
+    let per_line = points_per_notch(ui.ctx());
+    run.rest += ui.input(|i| {
+        let steps = |e: &egui::Event| match e {
+            egui::Event::MouseWheel { modifiers, .. } if modifiers.command || modifiers.ctrl => fine,
+            _ => coarse,
+        };
+        // A drag has the control to itself.
+        if i.pointer.any_down() { 0.0 } else { i.events.iter().map(|e| wheel_notches(e, per_line).y * steps(e)).sum::<f32>() }
+    });
+    // The margin takes ten tenths of a step as one, whatever their sum rounds to.
+    let whole = (run.rest + 1e-3_f32.copysign(run.rest)).trunc();
+    run.rest -= whole;
+    ui.data_mut(|d| d.insert_temp(id, run));
+    whole
+}
+
+/// A fader's level after the wheel moved it `tenths` of a dB, on a 0.1 dB grid. From -inf the first
+/// step up lands on -60 dB; below -80 dB it drops to -inf, as dragging does near the bottom.
+fn wheel_db(db: f32, tenths: f32) -> f32 {
+    if tenths == 0.0 {
+        return db;
+    }
+    if db <= -143.9 {
+        return if tenths > 0.0 { -60.0 } else { -144.0 };
+    }
+    let v = (db * 10.0 + tenths).round() / 10.0;
+    if v < -80.0 { -144.0 } else { v.min(12.0) }
+}
+
+/// Rotary knob for pan / send pan (-1..1). Drag vertically; double-click resets. The wheel turns it
+/// 2 a notch on the -100..100 scale, 1 with Ctrl, when that is on (see [`begin_wheel`]). While Ctrl
 /// (Command on a Mac) is held, a drag turns it a tenth as far, as on a [`fader`].
 pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response {
     let t = Tokens::current();
@@ -343,6 +465,10 @@ pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response 
     }
     if resp.double_clicked() {
         *value = 0.0;
+    }
+    let steps = wheel_steps(ui, &resp, 2.0, 1.0);
+    if steps != 0.0 {
+        *value = ((*value * 100.0 + steps).round() / 100.0).clamp(-1.0, 1.0);
     }
     let p = ui.painter();
     let c = r.center();
@@ -516,7 +642,8 @@ pub fn fader_slot(r: Rect) -> Rect {
     Rect::from_center_size(r.center(), vec2(4.0, r.height() - FADER_CAP_H))
 }
 
-/// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
+/// A fader: returns the new dB value when dragged, or turned with the wheel (1 dB a notch, 0.1 dB
+/// with Ctrl) when that is on (see [`begin_wheel`]). `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
 pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
     let t = Tokens::current();
@@ -564,7 +691,8 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
         let np = (pos - dy).clamp(0.0, 1.0);
         return Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0));
     }
-    None
+    let to = wheel_db(db, wheel_steps(ui, &resp, 10.0, 1.0));
+    (to != db).then_some(to)
 }
 
 pub fn db_text(db: f32) -> String {
@@ -1346,6 +1474,16 @@ mod tests {
         for db in [-144.0, -90.0, -36.0, -12.5, 0.0, 6.0, 36.0] {
             assert!((clip_gain_from_pos(clip_gain_to_pos(db)) - db).abs() < 0.01, "{db}");
         }
+    }
+
+    #[test]
+    fn the_wheel_moves_a_fader_between_minus_infinity_and_the_top_stop() {
+        use super::wheel_db;
+        assert_eq!(wheel_db(11.5, 20.0), 12.0, "stops at the top");
+        assert_eq!(wheel_db(-144.0, 1.0), -60.0, "up from -inf");
+        assert_eq!(wheel_db(-144.0, -10.0), -144.0);
+        assert_eq!(wheel_db(-80.0, -1.0), -144.0, "down to -inf");
+        assert_eq!(wheel_db(-3.27, 0.0), -3.27, "no whole step leaves a level off the grid alone");
     }
 
     /// A fader receives its updated value every frame. Its drag is therefore incremental: after
