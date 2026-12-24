@@ -86,6 +86,22 @@ impl SoundApp {
         failed
     }
 
+    /// As [`Self::capture_plugin_states`], for `slots` only, with the edits made in their editors
+    /// that the next poll would have stored.
+    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)]) {
+        if slots.is_empty() {
+            return;
+        }
+        self.editor_poll_due = true;
+        self.apply_editor_edits();
+        if let Some(p) = &self.player {
+            let states = p.capture_states_of(slots);
+            let _ = self.store_plugin_states(states);
+        }
+        let queued: Vec<TrackId> = slots.iter().filter(|(_, slot)| *slot == soundcraft_mix::INSTRUMENT_SLOT).map(|(t, _)| *t).collect();
+        self.persist_queued_instrument_params(&queued);
+    }
+
     /// Stores states read from live instances, returning the slots whose state couldn't be stored.
     pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) -> Vec<(TrackId, usize)> {
         let mut failed = Vec::new();
@@ -112,10 +128,13 @@ impl SoundApp {
                     // that moved is one undo step inside that command.
                     let values: serde_json::Map<String, Value> = edited.iter().map(|e| (e.param.clone(), json!(e.value))).collect();
                     params["params"] = json!(values);
-                    self.end_other_plugins_turn(t);
                 }
             }
-            if !self.execute_in_gesture("mix.insert_state", &params) {
+            let stored = match edited.first().map(|e| e.param.clone()) {
+                Some(param) => self.store_instrument_turn("mix.insert_state", &params, t, &param),
+                None => self.execute_in_gesture("mix.insert_state", &params),
+            };
+            if !stored {
                 self.requeue_held_instrument_params(edited);
                 failed.push(key);
             }
@@ -216,24 +235,38 @@ impl SoundApp {
                 continue;
             }
             edited.retain(|e| self.queued_param_matches_session(e));
-            if edited.is_empty() {
-                continue;
-            }
+            let Some(param) = edited.first().map(|e| e.param.clone()) else { continue };
             let values: serde_json::Map<String, Value> = edited.iter().map(|e| (e.param.clone(), json!(e.value))).collect();
             let params = json!({"track": t.0, "slot": "instrument", "params": values});
-            self.end_other_plugins_turn(t);
-            if !self.execute_in_gesture("mix.insert_params", &params) {
+            if !self.store_instrument_turn("mix.insert_params", &params, t, &param) {
                 self.requeue_held_instrument_params(edited);
             }
         }
     }
 
     /// Runs a command that stores what a plugin editor changed. While a knob is dragged (or a pass
-    /// recorded) it joins that gesture, so it stays one undo step. False when the command failed
-    /// (the caller still holds whatever it took out of a queue).
+    /// recorded) it joins that gesture, so it stays one undo step. A velocity lane drag is not a
+    /// gesture it belongs to: the write is its own undo step, and ends the drag's. False when the
+    /// command failed (the caller still holds whatever it took out of a queue).
     fn execute_in_gesture(&mut self, id: &str, params: &Value) -> bool {
-        let stored = match self.engine.merge_key().map(str::to_string) {
-            Some(key) => self.engine.execute_merged(id, params, &key),
+        let key = self.engine.merge_key().filter(|key| *key != crate::panels::VELOCITY_GESTURE).map(str::to_string);
+        self.store_plugin_edit(id, params, key.as_deref())
+    }
+
+    /// As [`Self::execute_in_gesture`], for values of `t`'s instrument turned in its own window, `param` one of them.
+    /// They belong to that turn, unless a gesture in SoundCraft's own window is going on.
+    fn store_instrument_turn(&mut self, id: &str, params: &Value, t: TrackId, param: &str) -> bool {
+        if self.engine.merge_key().is_some() && !self.plugin_turn.as_ref().is_some_and(|turn| turn.in_window && self.holds_step(turn)) {
+            return self.execute_in_gesture(id, params);
+        }
+        let now = self.clock_now();
+        let key = self.plugin_turn_key(t, soundcraft_mix::INSTRUMENT_SLOT, param, now);
+        self.store_plugin_edit(id, params, Some(&key))
+    }
+
+    fn store_plugin_edit(&mut self, id: &str, params: &Value, key: Option<&str>) -> bool {
+        let stored = match key {
+            Some(key) => self.engine.execute_merged(id, params, key),
             None => self.engine.execute(id, params),
         };
         if let Err(e) = stored {
@@ -248,8 +281,17 @@ impl SoundApp {
     /// plugin's own editor, once the audio engine has the instance the command just run gave the
     /// slot; dropped if the slot is given another first (see [`crate::DeferredOpen`]).
     pub(crate) fn defer_open(&mut self, key: (TrackId, usize), window: bool, kept: bool) {
+        self.pending_open = Some(self.deferred(key, window, kept));
+    }
+
+    pub(crate) fn deferred(&self, key: (TrackId, usize), window: bool, kept: bool) -> crate::DeferredOpen {
         let (epoch, generation) = (self.doc_epoch, self.engine.state_generation(key.0, key.1));
-        self.pending_open = Some(crate::DeferredOpen { key, window, kept, epoch, generation });
+        crate::DeferredOpen { key, window, kept, epoch, generation }
+    }
+
+    /// Whether the slot still has the instance `d` was queued for.
+    pub(crate) fn still_holds(&self, d: &crate::DeferredOpen) -> bool {
+        (d.epoch, d.generation) == (self.doc_epoch, self.engine.state_generation(d.key.0, d.key.1))
     }
 
     /// Opens the insert just picked from its menu in the reusable plugin window, and a hosted
@@ -258,8 +300,9 @@ impl SoundApp {
     /// windows shown before the player had the session open first.
     pub(crate) fn open_inserted(&mut self) {
         self.open_pending_editors();
+        self.reopen_editors();
         let Some(d) = self.pending_open.take() else { return };
-        if (d.epoch, d.generation) != (self.doc_epoch, self.engine.state_generation(d.key.0, d.key.1)) {
+        if !self.still_holds(&d) {
             return;
         }
         let ((track, slot), keep) = (d.key, d.kept);
@@ -349,6 +392,7 @@ impl SoundApp {
                 // on top of the state when the session is opened again. A command that changes the
                 // stored value after the queue owns the parameter instead.
                 self.queue_editor_instrument_param(t, param, value);
+                self.keep_instrument_turn(t, now);
                 continue;
             }
             // A member's editor reporting a value a linked edit just gave it is that link's echo.
@@ -399,7 +443,10 @@ impl SoundApp {
     ) -> Option<(f32, Vec<TrackId>)> {
         let args = json!({"track": t.0, "slot": slot, "param": param, "value": value});
         let reply = self.engine.execute_merged("mix.insert_param", &args, key).ok()?;
-        self.history_moves.remove(&(t, slot));
+        // This one is an edit now. What the plugin still reports of the others Undo changed isn't.
+        for m in self.history_moves.iter_mut().filter(|m| m.plugin == (t, slot)) {
+            m.left.remove(param);
+        }
         if from_panel {
             self.plugin_turn = Some(PluginTurn { key: key.to_string(), at: self.clock_now(), in_window: false });
         }
@@ -479,7 +526,7 @@ impl SoundApp {
             }
         }
         let at = self.clock_now();
-        self.history_moves.retain(|_, m| at.saturating_duration_since(m.at) < HISTORY_ECHO);
+        self.history_moves.retain(|m| at.saturating_duration_since(m.at) < HISTORY_ECHO);
         for (key, left) in moved {
             for id in left.keys() {
                 if let Some(held) = self.held_param(key, id)
@@ -488,7 +535,7 @@ impl SoundApp {
                     self.resend_param(key, id);
                 }
             }
-            self.history_moves.insert(key, HistoryMove { at, left });
+            self.history_moves.push(HistoryMove { plugin: key, at, left });
         }
     }
 
@@ -527,9 +574,13 @@ impl SoundApp {
     /// that shows the values it is given is shown the session's value again. For one that doesn't
     /// (CLAP) only the values before and after the step are echoes, and the plugin gets its value again.
     fn is_history_echo(&mut self, t: TrackId, slot: usize, param: &str, value: f32, now: web_time::Instant) -> bool {
-        let Some(m) = self.history_moves.get(&(t, slot)).filter(|m| now.saturating_duration_since(m.at) < HISTORY_ECHO) else { return false };
-        let Some(left) = m.left.get(param) else { return false };
-        let left = left.is_some_and(|was| same_value(was, value));
+        // Every step taken back or brought back a moment ago counts, not only the last.
+        let recent = self.history_moves.iter().filter(|m| m.plugin == (t, slot) && now.saturating_duration_since(m.at) < HISTORY_ECHO);
+        let mut lefts = recent.filter_map(|m| m.left.get(param)).peekable();
+        if lefts.peek().is_none() {
+            return false;
+        }
+        let left = lefts.any(|left| left.is_some_and(|was| same_value(was, value)));
         let Some(held) = self.held_param((t, slot), param) else { return left };
         if same_value(held, value) || self.show_restored_param((t, slot), param, held) {
             return true;
@@ -554,10 +605,10 @@ impl SoundApp {
     fn plugin_turn_key(&mut self, t: TrackId, slot: usize, param: &str, now: web_time::Instant) -> String {
         let slot_key = format!("param:{}:{slot}:", t.0);
         let last = self.plugin_turn.take();
-        // A finished turn's step can still be open: no frame came since, or a control has the keyboard, which
-        // keeps that control's own gesture open but has nothing to do with a plugin's window.
-        let finished = |turn: &PluginTurn| turn.in_window && !self.is_newest_turn(turn, now) && self.engine.merge_key() == Some(turn.key.as_str());
-        if last.as_ref().is_some_and(finished) && !self.write_pass.wrote {
+        let same = |turn: &PluginTurn| turn.key.starts_with(&slot_key) && self.is_newest_turn(turn, now);
+        // The step of a finished turn, or of another plugin's, can still be open: no frame came since, or a control has
+        // the keyboard, which keeps that control's own gesture open but has nothing to do with a plugin's window.
+        if last.as_ref().is_some_and(|turn| turn.in_window && !same(turn) && self.holds_step(turn)) && !self.write_pass.wrote {
             self.engine.end_merge();
         }
         let going_on = last.filter(|turn| turn.key.starts_with(&slot_key) && self.is_newest_turn(turn, now));
@@ -576,18 +627,36 @@ impl SoundApp {
         key
     }
 
-    /// Before an edit of `t`'s instrument is stored, which joins the gesture going on: a knob turned
-    /// in another plugin's window is not that gesture.
-    fn end_other_plugins_turn(&mut self, t: TrackId) {
+    /// The instrument on `t` reported a value, which is stored once it stops for a moment: until then its turn, if one is
+    /// going on, goes on.
+    fn keep_instrument_turn(&mut self, t: TrackId, now: web_time::Instant) {
         let instrument = format!("param:{}:{}:", t.0, soundcraft_mix::INSTRUMENT_SLOT);
-        let other = self.plugin_turn_goes_on() && self.plugin_turn.as_ref().is_some_and(|turn| !turn.key.starts_with(&instrument));
-        if other && !self.write_pass.wrote {
+        if self.plugin_turn.as_ref().is_some_and(|turn| turn.key.starts_with(&instrument) && self.is_newest_turn(turn, now))
+            && let Some(turn) = self.plugin_turn.as_mut()
+        {
+            turn.at = now;
+        }
+    }
+
+    /// The pointer was pressed in SoundCraft's own window: a turn in a plugin's window is over, and what is dragged now is
+    /// a step of its own. While a track may write automation both would have the same merge key.
+    pub(crate) fn end_plugin_turn(&mut self) {
+        if let Some(turn) = self.plugin_turn.take_if(|turn| turn.in_window)
+            && self.holds_step(&turn)
+            && !self.write_pass.wrote
+        {
             self.engine.end_merge();
         }
     }
 
+    /// Whether the open undo step is the one of `turn`. While a track may write automation every gesture has the key of
+    /// the pass (see `hold_merge`).
+    fn holds_step(&self, turn: &PluginTurn) -> bool {
+        self.engine.merge_key().is_some_and(|key| key == turn.key || key == super::playback::PASS)
+    }
+
     fn is_newest_turn(&self, turn: &PluginTurn, now: web_time::Instant) -> bool {
-        self.engine.merge_key() == Some(turn.key.as_str()) && now.saturating_duration_since(turn.at) < ONE_TURN
+        self.holds_step(turn) && now.saturating_duration_since(turn.at) < ONE_TURN
     }
 
     /// Whether a knob in a plugin's own window is being turned: only its reports tell.
@@ -605,8 +674,9 @@ const ONE_TURN: std::time::Duration = std::time::Duration::from_millis(500);
 /// the session didn't hold).
 type ChangedParams = std::collections::BTreeMap<String, Option<f32>>;
 
-/// A plugin whose values Undo or Redo changed.
+/// A plugin whose values one Undo or Redo changed.
 pub(crate) struct HistoryMove {
+    plugin: (TrackId, usize),
     at: web_time::Instant,
     left: ChangedParams,
 }
@@ -715,6 +785,28 @@ mod tests {
         app.defer_open((track, 0), true, false);
         app.open_inserted();
         assert!(app.ui.plugin_windows.contains(&(track, 0)), "the insert picked still opens");
+    }
+
+    /// A plugin editor's stored change joins a gesture it belongs to, but not a velocity lane drag's undo step.
+    #[test]
+    fn a_plugin_edit_joins_a_gesture_but_not_a_velocity_drag() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "compressor"})).unwrap();
+        let params = |threshold: f64| json!({"track": t, "slot": 0, "params": {"threshold": threshold}});
+        let fader = |app: &mut crate::SoundApp, db: f64, key: &str| {
+            app.engine.execute_merged("mix.volume", &json!({"track": t, "db": db}), key).unwrap();
+        };
+        fader(&mut app, -3.0, "fader:1");
+        let steps = app.engine.undo_history().len();
+        assert!(app.execute_in_gesture("mix.insert_params", &params(-20.0)));
+        assert_eq!(app.engine.undo_history().len(), steps, "a knob drag's gesture takes the write in");
+        app.engine.end_merge();
+        fader(&mut app, -4.0, crate::panels::VELOCITY_GESTURE);
+        let steps = app.engine.undo_history().len();
+        assert!(app.execute_in_gesture("mix.insert_params", &params(-25.0)));
+        assert_eq!(app.engine.undo_history().len(), steps + 1, "the write is an undo step of its own");
+        assert_eq!(app.engine.merge_key(), None, "and the velocity drag's step is closed");
     }
 
     /// A fake plugin editor that only records being open.
