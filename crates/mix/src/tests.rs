@@ -3603,14 +3603,12 @@ fn render_clips_full_span(s: &Session, track: TrackId, range: Range) -> Vec<Vec<
     let mut scratch = Vec::new();
     for c in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&range)) {
         let params = crate::clips::clip_fx_params(s, c.id.0).unwrap();
-        let mut tmp = vec![vec![0.0f32; len]; out.len()];
-        crate::clips::render_clip(s, c, range.start, len, &mut tmp, &mut scratch);
-        let mut fx = crate::clips::ClipFx::new(48_000.0, tmp.len());
+        let mut fx = crate::clips::ClipFx::new(48_000.0, out.len());
         fx.configure(params);
         for done in (0..len).step_by(4096) {
             let n = (len - done).min(4096);
-            let mut block: Vec<Vec<f32>> = tmp.iter().map(|ch| ch[done..done + n].to_vec()).collect();
-            fx.process(&mut block, n);
+            let mut block = vec![vec![0.0f32; n]; out.len()];
+            fx.render(s, c, range.start + done as i64, n, &mut block, &mut scratch);
             for (o, b) in out.iter_mut().zip(&block) {
                 o[done..done + n].iter_mut().zip(b).for_each(|(x, y)| *x += y);
             }
@@ -3638,8 +3636,9 @@ fn consolidate_clip_effects_cover_the_clip_and_its_tail() {
         assert_eq!(got.len(), want.len());
         assert!(want[0].iter().any(|x| x.abs() > 0.05), "the fixture should sound");
         if k == 0 {
-            // The compressor's lookahead output after the clip's end is kept.
-            assert!(got[0][20_000 + 4800 - 5_000 + 10].abs() > 1e-3);
+            // The compressor's lookahead moves nothing: the clip sounds from its first sample to its last.
+            let sounds: Vec<usize> = (0..got[0].len()).filter(|&i| got[0][i].abs() > 1e-3).collect();
+            assert_eq!(sounds, (15_000..19_800).collect::<Vec<_>>());
         }
         for (i, (a, b)) in got[0].iter().zip(&want[0]).enumerate() {
             assert!((a - b).abs() < 1e-5, "set {k}, sample {i}: {a} vs {b}");
@@ -3664,6 +3663,86 @@ fn consolidate_clip_effects_keep_the_reference_chunk_grid() {
         for (i, (a, b)) in got[0].iter().zip(&want[0]).enumerate() {
             assert!((a - b).abs() < 1e-5, "clip at {offset}, sample {i}: {a} vs {b}");
         }
+    }
+}
+
+/// The compressor of a clip reads ahead by its lookahead: the clip plays where it lies, whole, and a
+/// cut leaves no hole, wherever it falls in the block and wherever playback starts.
+#[test]
+fn a_clip_with_lookahead_plays_in_place_and_a_cut_leaves_no_hole() {
+    const LEN: i64 = 24_000;
+    let song = |lookahead: Option<f64>, cut: Option<i64>, loud: bool| {
+        let mut s = Session::default();
+        s.edit.click = false;
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        // Every sample has a value of its own, so one that is late is told apart.
+        let audio = (0..LEN).map(|i| 0.3 + 0.1 * (i as f32 * 0.37).sin()).collect();
+        s.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![audio] })));
+        let end = 700 + LEN;
+        let pieces = cut.map_or(vec![(700, end)], |cut| vec![(700, cut), (cut, end)]);
+        for (from, to) in pieces {
+            let cid = s.new_clip_id();
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "a", SourceId(900), from - 700, from, to - from));
+            if let Some(ms) = lookahead {
+                s.edit.values.insert(format!("clip_fx.{}.comp.lookahead", cid.0), ms);
+                s.edit.values.insert(format!("clip_fx.{}.comp.threshold", cid.0), if loud { 0.0 } else { -20.0 });
+            }
+        }
+        (s, t)
+    };
+    let play = |s: &Session, start: i64, block: usize| {
+        let mut eng = MixEngine::new(48_000.0, block);
+        let mut heard = Vec::new();
+        while (start + heard.len() as i64) < 700 + LEN + 2_000 {
+            let mut out = vec![vec![0.0f32; block]; 2];
+            eng.render(s, start + heard.len() as i64, block, &mut out);
+            heard.extend_from_slice(&out[0]);
+        }
+        heard
+    };
+    let (plain, _) = song(None, None, true);
+    for ms in [0.02, 1.0, 5.0, 10.0] {
+        for cut in [None, Some(10_000), Some(10_239), Some(10_240), Some(10_241), Some(702)] {
+            let (s, t) = song(Some(ms), cut, true);
+            for (start, block) in [(0, 512), (0, 64), (333, 1024), (5_000, 512), (10_239, 512), (10_100, 48)] {
+                let (got, want) = (play(&s, start, block), play(&plain, start, block));
+                let off = got.iter().zip(&want).position(|(a, b)| (a - b).abs() > 1e-5);
+                assert_eq!(off, None, "{ms} ms, cut {cut:?}, from {start}, blocks of {block}");
+            }
+            let range = Range::new(0, 700 + LEN + 2_000);
+            let off =
+                render_clips(&s, t, range)[0].iter().zip(&render_clips(&plain, plain.tracks[0].id, range)[0]).position(|(a, b)| (a - b).abs() > 1e-5);
+            assert_eq!(off, None, "Consolidate, {ms} ms, cut {cut:?}");
+            // While it compresses, the level changes but nothing goes silent.
+            let (s, _) = song(Some(ms), cut, false);
+            let quiet = play(&s, 0, 512).iter().skip(700).take(LEN as usize).filter(|x| x.abs() < 0.01).count();
+            assert_eq!(quiet, 0, "{ms} ms, cut {cut:?}: silent samples while it compresses");
+        }
+    }
+}
+
+/// Turning Lookahead up or down while the clip plays neither moves nor repeats its audio.
+#[test]
+fn changing_the_lookahead_while_a_clip_plays_keeps_it_in_place() {
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.edit.click = false;
+    let ramp = SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![(0..48_000).map(|i| 0.1 + i as f32 / 100_000.0).collect()] });
+    s.pool.insert(SourceId(903), Arc::new(ramp));
+    if let ClipContent::Audio { source, .. } = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0].content {
+        *source = SourceId(903);
+    }
+    let plain = s.clone();
+    let key = format!("clip_fx.{}.comp.lookahead", s.track(t).unwrap().clips()[0].id.0);
+    let threshold = key.replace("lookahead", "threshold");
+    let (mut eng, mut dry) = (MixEngine::new(48_000.0, 512), MixEngine::new(48_000.0, 512));
+    for (b, ms) in [5.0, 5.0, 10.0, 2.0, 0.0, 0.0, 7.0, 7.0, 1.0, 10.0].into_iter().enumerate() {
+        s.edit.values.insert(key.clone(), ms);
+        s.edit.values.insert(threshold.clone(), 0.0);
+        let (mut got, mut want) = (vec![vec![0.0f32; 512]; 2], vec![vec![0.0f32; 512]; 2]);
+        eng.render(&s, b as i64 * 512, 512, &mut got);
+        dry.render(&plain, b as i64 * 512, 512, &mut want);
+        let off = got[0].iter().zip(&want[0]).position(|(a, b)| (a - b).abs() > 1e-5);
+        assert_eq!(off, None, "block {b}, {ms} ms");
     }
 }
 

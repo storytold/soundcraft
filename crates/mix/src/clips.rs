@@ -8,7 +8,14 @@ pub(crate) struct ClipFx {
     gain_db: f32,
     sr: f32,
     ch: usize,
+    /// Where on the timeline the clip's audio goes on: up to here the modules have heard it. None
+    /// after a reset.
+    fed: Option<Samples>,
 }
+
+/// The longest a clip's effects can read ahead ([`ClipFx::render`]), in seconds: the top of the
+/// compressor's Lookahead.
+const MAX_LOOKAHEAD_SECONDS: f64 = 0.010;
 
 /// Clip-effect parameters of a clip, or None when it has none or they are bypassed.
 pub(crate) fn clip_fx_params(s: &Session, clip: u64) -> Option<impl Iterator<Item = (&str, f32)> + Clone> {
@@ -30,6 +37,13 @@ pub(crate) fn stored_clip_fx_params(s: &Session, clip: u64) -> Option<impl Itera
         .peekable();
     params.peek()?;
     Some(params)
+}
+
+/// Whether `clip` starts so soon after `end` that its effects, if it has any, may have to read it
+/// now ([`ClipFx::lookahead`] says how far they do).
+pub(crate) fn within_lookahead(s: &Session, clip: &Clip, end: Samples) -> bool {
+    let ahead = s.sample_rate.samples(MAX_LOOKAHEAD_SECONDS).saturating_add(1);
+    clip.start >= end && clip.start.saturating_sub(end) <= ahead
 }
 
 /// A short key formatted on the stack: lookups made on the audio thread must not allocate.
@@ -63,10 +77,11 @@ impl std::fmt::Write for Key {
 
 impl ClipFx {
     pub(crate) fn new(sr: f32, ch: usize) -> ClipFx {
-        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch }
+        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, fed: None }
     }
     /// Clear filter, detector and lookahead history (transport stop / locate).
     pub(crate) fn reset(&mut self) {
+        self.fed = None;
         for p in self.eq.iter_mut().chain(self.comp.iter_mut()) {
             p.reset();
         }
@@ -123,6 +138,36 @@ impl ClipFx {
     /// Whether the EQ or compressor is on: only they carry parameters that settle (a gain does not).
     pub(crate) fn has_smoothed_modules(&self) -> bool {
         self.eq.is_some() || self.comp.is_some()
+    }
+    /// How many samples ahead of what they put out the modules need the clip's audio.
+    pub(crate) fn lookahead(&self) -> Samples {
+        self.comp.as_ref().map_or(0, |c| c.latency() as Samples)
+    }
+    /// Put the `frames` of `clip` from `pos` into `buf` (replacing what it holds), through the
+    /// effects. The clip is read ahead by the compressor's lookahead, so it is heard where it
+    /// lies on the timeline, from its first sample to its last.
+    pub(crate) fn render(&mut self, s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>], scratch: &mut [f32]) {
+        let ahead = pos.saturating_add(self.lookahead());
+        // At a start, after a jump and when Lookahead was changed the modules haven't heard all that
+        // comes before `ahead` yet.
+        let mut at = self.fed.filter(|fed| (pos..=ahead).contains(fed)).unwrap_or(pos);
+        while at < ahead {
+            let n = buf.first().map_or(0, Vec::len).min(usize::try_from(ahead - at).unwrap_or(0));
+            if n == 0 {
+                break;
+            }
+            self.feed(s, clip, at, n, buf, scratch);
+            at = at.saturating_add(n as i64);
+        }
+        self.feed(s, clip, ahead, frames, buf, scratch);
+        self.fed = Some(ahead.saturating_add(frames as i64));
+    }
+    fn feed(&mut self, s: &Session, clip: &Clip, at: Samples, frames: usize, buf: &mut [Vec<f32>], scratch: &mut [f32]) {
+        for c in buf.iter_mut() {
+            c.iter_mut().take(frames).for_each(|x| *x = 0.0);
+        }
+        render_clip(s, clip, at, frames, buf, scratch);
+        self.process(buf, frames);
     }
     pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         if let Some(eq) = &mut self.eq {
