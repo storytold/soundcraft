@@ -576,7 +576,7 @@ fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
     }
     // Every clip view (waveform, blocks, notes, regions, clip gain, playlists) edits the active
     // playlist; an automation view would mean editing that lane alone, which this planner doesn't.
-    if soundcraft_model::AutoParam::parse(&track.view).is_some() {
+    if soundcraft_model::parse_auto_param(&track.view).is_some() {
         return Err(unsupported("tracks shown in an automation view are not supported"));
     }
     if s.edit.tool == soundcraft_model::Tool::Grabber && track.kind.is_midi() {

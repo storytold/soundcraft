@@ -33,6 +33,27 @@ soundcraft-cli commands --json --compact
 soundcraft-cli describe file.bounce_mix
 ```
 
+## Render a MIDI file to WAV
+
+Next to `song.mid`, save this line in a UTF-8 file named `render-midi.txt`.
+
+```text
+file.import_midi {"path":"song.mid"}
+```
+
+Run this command from that folder.
+
+```sh
+soundcraft-cli script render-midi.txt --bounce song.wav
+```
+
+This imports the MIDI file into a new session and uses its tempo map when present. SoundCraft
+assigns its built-in Drum Synth to percussion-only tracks on MIDI channel 10 and its Subtractive
+Synth to other tracks. The WAV contains the resulting session mix. With neither `--start` nor `--end`,
+`--bounce` renders from the start through the end of the session content. To leave time for synth
+release or effects to decay, add `--start 0 --end 12.5`, replacing `12.5` with an end time in seconds
+that extends far enough past the last note.
+
 ## Output and exit codes
 
 Results go to standard output, as JSON where a program is meant to read them. `info` (on an audio
@@ -61,13 +82,20 @@ those paths must be valid Unicode (`--bounce`, `--save`, and the `--in` session 
 `--in-place`: exit 1).
 
 An output that is one of the inputs is a usage error too, however the path is spelt (`a.wav`,
-`./a.wav`, a symbolic or hard link):
+`./a.wav`, a symbolic or hard link, or `--save a`, which writes `a.scraft` unless there is a file `a`):
 
 | Subcommand | Inputs | Outputs | `--in-place` lets an output replace |
 |---|---|---|---|
 | `convert` | `IN` | `OUT` | `IN` |
 | `run` | `--in` | `--bounce`, `--save` | the `--in` session, by `--save` only |
 | `script` | `FILE`, `--in` | `--bounce`, `--save` | the `--in` session, by `--save` only; never `FILE` |
+
+`run` and `script` refuse to replace an existing bounce output unless you pass `--replace`
+with `--bounce`. This does not allow replacing an input session, script, or session media.
+On Unix filesystems that lack atomic no-replace publication (such as some FAT volumes), a completed
+render is copied to an exclusively created new file. That file can be visible during the copy;
+if the transfer fails, the command reports the error and the new file may be incomplete. Existing
+files are never overwritten by this fallback.
 
 `run` and `script` take `--in-place` only with `--in`. A `--bounce` naming the `--in` session, and
 `--bounce` and `--save` naming one file, are refused with or without `--in-place`. With
@@ -139,6 +167,19 @@ The desktop app logs a warning that names the variable.
 | `--control <PORT>` | Start the control server on this port (`0` picks a free port and prints it); falls back to `SOUNDCRAFT_CONTROL_PORT` |
 | `--version`, `-V` | Print the version |
 | `--help`, `-h` | Print the flags and the environment variables |
+
+## Linux AppImage
+
+For stable Linux AppImages built with this launcher, pass `--cli` as the first
+argument to run the bundled command-line program. For example:
+
+```sh
+./SoundCraft.AppImage --cli --version
+./SoundCraft.AppImage --cli commands bounce
+```
+
+The second command lists bounce commands without opening a window. Relative paths remain relative
+to the directory from which you launched the AppImage.
 
 ## Man pages and completions
 

@@ -201,9 +201,18 @@ fn note_mode(p: Option<NotePort>) -> NoteMode {
     }
 }
 
-/// Copy `n` frames from `start` of the host buffers into the plugin's input `port` (mono sources
-/// fill every port channel).
+/// Copy `n` frames from `start` of the host buffers into the plugin's input `port` (a mono source
+/// fills every port channel; a mono port takes the average of the first two).
 fn feed_input(inputs: &mut PortBuffers, port: usize, io: &[Vec<f32>], ch: usize, (start, n): (usize, usize)) {
+    if ch >= 2 && inputs.channels(port) == 1 {
+        let side = |c: usize| io.get(c).and_then(|s| s.get(start..start + n));
+        if let (Some(l), Some(r), Some(dst)) = (side(0), side(1), inputs.channel_mut(port, 0).and_then(|d| d.get_mut(..n))) {
+            for ((d, a), b) in dst.iter_mut().zip(l).zip(r) {
+                *d = 0.5 * (a + b);
+            }
+        }
+        return;
+    }
     for c in 0..inputs.channels(port) {
         let src = io.get(c.min(ch - 1)).and_then(|s| s.get(start..start + n));
         if let (Some(src), Some(dst)) = (src, inputs.channel_mut(port, c).and_then(|d| d.get_mut(..n))) {
@@ -310,6 +319,19 @@ impl Plugin for ClapPlugin {
     fn param(&self, id: &str) -> Option<f32> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
         self.values.get(i).copied()
+    }
+
+    fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let (&cid, pi) = (self.ids.get(i)?, self.info.params.get(i)?);
+        self.inst.value_text(cid, f64::from(pi.clamp(value)))
+    }
+
+    fn value_from_text(&mut self, id: &str, text: &str) -> Option<f32> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let (&cid, pi) = (self.ids.get(i)?, self.info.params.get(i)?);
+        let value = self.inst.value_from_text(cid, text)? as f32;
+        value.is_finite().then(|| pi.clamp(value))
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
@@ -495,6 +517,26 @@ impl PluginEditor for ClapEditor {
 
     fn state_changed(&mut self) -> bool {
         self.link.host().dirty.swap(false, Ordering::Relaxed)
+    }
+
+    fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let (&cid, pi) = (self.ids.get(i)?, self.info.params.get(i)?);
+        self.link.value_text(cid, f64::from(pi.clamp(value)))
+    }
+
+    fn value_from_text(&mut self, id: &str, text: &str) -> Option<f32> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let (&cid, pi) = (self.ids.get(i)?, self.info.params.get(i)?);
+        let value = self.link.value_from_text(cid, text)? as f32;
+        value.is_finite().then(|| pi.clamp(value))
+    }
+
+    fn param(&self, id: &str) -> Option<f32> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        let (&cid, pi) = (self.ids.get(i)?, self.info.params.get(i)?);
+        let value = self.link.param_value(cid)? as f32;
+        value.is_finite().then(|| pi.clamp(value))
     }
 }
 
