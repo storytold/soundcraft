@@ -17,6 +17,14 @@ mod import;
 pub mod managed;
 mod midi;
 mod midi_take;
+#[cfg(not(target_arch = "wasm32"))]
+mod overviews;
+#[cfg(target_arch = "wasm32")]
+#[path = "io/overviews_wasm.rs"]
+mod overviews;
+#[cfg(any(unix, windows))]
+pub(crate) use overviews::MediaFolders;
+pub use overviews::finish_overviews;
 mod record;
 mod render;
 mod session;
@@ -412,6 +420,16 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
     let checked = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     crate::file_access::check_write(checked).map_err(EngineError::Io)?;
     std::fs::create_dir_all(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
+}
+
+/// Create the folder `dir`, but not its parents, inside the automation write root when there is one.
+#[cfg(not(target_arch = "wasm32"))]
+fn make_folder_in_place(dir: &Path) -> Result<()> {
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    match std::fs::create_dir(dir) {
+        Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => Err(EngineError::Io(format!("{}: {err}", dir.display()))),
+        _ => Ok(()),
+    }
 }
 
 /// An error unless files can be written to Media Folder `dir` now: inside the automation write root

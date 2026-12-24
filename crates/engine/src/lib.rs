@@ -505,6 +505,9 @@ pub struct Engine {
     /// This computer's Media Folders, from its preferences.
     #[cfg(any(unix, windows))]
     pub media_catalog: managed::Settings,
+    /// `media_catalog` for the thread that writes waveform overviews.
+    #[cfg(any(unix, windows))]
+    media_folders: io::MediaFolders,
     /// The file that keeps what the last search of the Media Folders found. Without one (the CLI),
     /// they are searched whenever they are needed.
     #[cfg(any(unix, windows))]
@@ -728,6 +731,8 @@ impl Engine {
         Engine {
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
+            #[cfg(any(unix, windows))]
+            media_folders: Default::default(),
             #[cfg(any(unix, windows))]
             catalog_index: None,
             #[cfg(any(unix, windows))]
@@ -1157,6 +1162,17 @@ impl Engine {
     pub(crate) fn kept_docs(&self) -> impl Iterator<Item = &Session> {
         let displaced = self.merge_start.iter().flat_map(|m| m.redo.iter().chain(&m.evicted).chain(m.undo_before_zoom_cancel.iter().flatten()));
         self.undo.iter().chain(&self.redo).chain(displaced).map(|h| h.doc.as_ref()).chain(std::iter::once(self.saved.as_ref()))
+    }
+
+    /// Uses `settings` as this computer's Media Folders, for the thread that writes waveform
+    /// overviews too: every way of changing them comes here, so that thread starts no job from
+    /// older ones. A change waits up to two seconds for the overview being written, so it is
+    /// not still writing in a Media Folder just turned on when this returns (a drive that hangs
+    /// can leave that write under way; it still writes nothing under its real name there).
+    #[cfg(any(unix, windows))]
+    pub fn set_media_catalog(&mut self, settings: managed::Settings) {
+        self.media_folders.activate(&settings);
+        self.media_catalog = settings;
     }
 
     /// Bound Undo and Redo together, dropping farthest redo entries before oldest undo entries.
