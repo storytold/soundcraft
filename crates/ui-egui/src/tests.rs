@@ -944,7 +944,7 @@ fn a_detached_export_takes_an_edit_the_editor_had_not_yet_handed_over() {
     use std::rc::Rc;
     let dir = std::env::temp_dir().join(format!("soundcraft-ui-export-detached-edit-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    for id in ["session.save_copy", "file.bounce_mix", "file.bounce_stems", "bounce dialog"] {
+    for id in ["session.save_copy", "file.bounce_mix", soundcraft_engine::io::BOUNCE_STEMS_ID, "bounce dialog"] {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
         let keys = app.engine.session().track_by_name("Keys").unwrap().id;
         app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
