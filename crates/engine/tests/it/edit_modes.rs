@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::edit::SHUFFLE_LOCK;
-use soundcraft_model::{AutoParam, Clip, ClipId, EditMode, Session, Source, SourceId, TrackHeight, TrackId, ZoomToggle};
+use soundcraft_model::{AutoParam, Clip, ClipId, EditMode, Session, Source, SourceAudio, SourceId, TrackHeight, TrackId, ZoomToggle};
 
 fn source(id: u64, frames: u64) -> Source {
     Source {
@@ -42,6 +42,8 @@ fn long(mode: &str, spans: &[(i64, i64, i64)]) -> (Engine, TrackId, Vec<ClipId>)
     let t = new_track(&mut e);
     let s = e.session_mut();
     s.sources.push(source(8, 1_000_000));
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 1_000_000]] };
+    s.pool.insert(SourceId(8), std::sync::Arc::new(SourceAudio::new(audio)));
     let ids: Vec<ClipId> = spans.iter().map(|_| s.new_clip_id()).collect();
     s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips =
         spans.iter().zip(&ids).map(|(&(start, len, offset), id)| Clip::audio(*id, "c", SourceId(8), offset, start, len)).collect();
@@ -1824,7 +1826,8 @@ fn moving_to_the_next_track_takes_the_automation_only_with_automation_follows_ed
         set_points(&mut e, first, &[300, 1500]);
         set_points(&mut e, second, &[600, 1700]);
         run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0]}));
-        let expected = if follow { (vec![1500], vec![300, 1700]) } else { (vec![300, 1500], vec![600, 1700]) };
+        // The moved curve and the place it left are pinned at the clip's edges.
+        let expected = if follow { (vec![0, 1000, 1500], vec![0, 300, 999, 1000, 1700]) } else { (vec![300, 1500], vec![600, 1700]) };
         assert_eq!((points(&e, first), points(&e, second)), expected, "follow: {follow}");
     }
 }
@@ -1844,7 +1847,8 @@ fn moving_to_the_next_track_keeps_the_automation_under_a_locked_clip() {
     set_points(&mut e, second, &[200, 600, 1200]);
     run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0]}));
     assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
-    assert_eq!(points(&e, second), [300, 600, 1200]);
+    // 500 and 499 pin the curve where the locked clip begins.
+    assert_eq!(points(&e, second), [0, 300, 499, 500, 600, 1200]);
 }
 
 /// #1623: only the track changes, also for a clip a paste put partly before the session's start.
@@ -1883,7 +1887,7 @@ fn moving_to_the_next_track_leaves_the_automation_under_a_locked_clip_on_the_sou
     set_points(&mut e, first, &[300, 700]);
     run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0]}));
     assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
-    assert_eq!((points(&e, first), points(&e, second)), (vec![700], vec![300]));
+    assert_eq!((points(&e, first), points(&e, second)), (vec![0, 500, 700], vec![0, 300, 700, 999, 1000]));
 }
 
 /// #1623: with a locked clip left behind, a linked timeline selection follows the edit selection; a separate one stays.
