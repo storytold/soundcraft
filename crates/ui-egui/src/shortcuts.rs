@@ -371,7 +371,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         }
         let press = Press { key, physical, mods };
-        if root && !repeat && !focused && roll_pointer_decides(app, press, mac, windows) {
+        // A shortcut the person set runs its command wherever the pointer is.
+        if root && !repeat && !focused && rebound_for(named, mods, mac).is_none() && roll_pointer_decides(app, press, mac, windows) {
             app.presses_after_panels.push(press);
             continue;
         }

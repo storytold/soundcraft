@@ -449,3 +449,26 @@ fn delete_during_a_held_note_trim_changes_no_other_note() {
     assert!(others.iter().all(|n| after.contains(n)), "a note that was not dragged changed");
     assert_eq!(after.len(), before.len(), "and Delete waits for the drag to end");
 }
+
+/// The keys that wait to see whether the pointer is over the roll run a command they were given at once: with the pointer
+/// over the roll as well as elsewhere.
+#[test]
+fn a_changed_shortcut_runs_with_the_pointer_over_the_roll() {
+    for (keys, key, mods) in
+        [("I", Key::I, Modifiers::NONE), ("O", Key::O, Modifiers::NONE), ("Cmd+E", Key::E, Modifiers::COMMAND), ("Cmd+V", Key::V, Modifiers::COMMAND)]
+    {
+        for over in [false, true] {
+            let mut h = harness();
+            let id = clip(&h).0.id.0;
+            // Paste is the roll's only with notes copied.
+            h.state_mut().run("midi.notes_copy", json!({"clip": id, "indices": [0]})).unwrap();
+            h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": keys})).unwrap();
+            let r = roll(&h);
+            let at = if over { r.center() } else { r.left_top() - vec2(20.0, 20.0) };
+            send(&mut h, Event::PointerMoved(at));
+            press(&mut h, key, mods);
+            h.run_steps(2);
+            assert!(h.state().ui.show_shortcuts, "{keys} runs its command, pointer over the roll: {over}");
+        }
+    }
+}
