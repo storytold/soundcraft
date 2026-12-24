@@ -927,12 +927,25 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         "ui.bounce_dialog" => {
             let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
         }
+        // The tempo is chosen in the Tempo Operations window.
+        "event.tempo_constant" => open_tempo_op(app, "constant"),
+        "event.tempo_linear" => open_tempo_op(app, "linear"),
+        "event.tempo_parabolic" => open_tempo_op(app, "parabolic"),
+        "event.tempo_s_curve" => open_tempo_op(app, "s-curve"),
+        "event.tempo_scale" => open_tempo_op(app, "scale"),
+        "event.tempo_stretch" => open_tempo_op(app, "stretch"),
         "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
         _ => return false,
     }
     true
+}
+
+/// The Tempo Operations window on `curve`: nothing changes until Apply is pressed.
+fn open_tempo_op(app: &mut SoundApp, curve: &str) {
+    app.ops.tempo_curve = curve.into();
+    app.ui.show_tempo_ops = true;
 }
 
 /// Keyboard shortcut for a dialog command, one that would close a modified session, or one only its menu item can do:

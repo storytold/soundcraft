@@ -831,6 +831,38 @@ mod tests {
         assert_eq!(rtp_form_values(e.session(), &[t]), (-12, 7, 50.0, 480));
     }
 
+    /// Each menu item opens the window on its own operation, and Apply runs that one. Before, they ran without a tempo.
+    #[test]
+    fn tempo_operation_menu_items_open_the_window_on_their_operation() {
+        use egui_kittest::kittest::Queryable;
+        for (leaf, command) in [
+            ("Constant...", "event.tempo_constant"),
+            ("Linear...", "event.tempo_linear"),
+            ("Parabolic...", "event.tempo_parabolic"),
+            ("S-Curve...", "event.tempo_s_curve"),
+            ("Scale...", "event.tempo_scale"),
+            ("Stretch...", "event.tempo_stretch"),
+        ] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::new(96_000, 192_000);
+            let before = app.engine.undo_history().len();
+            let path = format!("Event > Tempo Operations > {leaf}");
+            let id = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()).unwrap();
+            crate::menus::invoke_menu(&mut app, &id, &path);
+            assert!(std::mem::take(&mut app.ui.show_tempo_ops), "{leaf}");
+            assert!(crate::menus::invoke_shortcut_dialog(&mut app, &id) && app.ui.show_tempo_ops, "{leaf} from a shortcut");
+            assert_eq!(tempo_ops_apply(&app.ops.tempo_curve, 100.0, 120.0).0, command);
+            assert_eq!(app.engine.undo_history().len(), before, "nothing changes before Apply");
+            let mut h = egui_kittest::Harness::builder()
+                .with_context_setup(crate::framework::install_headless)
+                .build_ui_state(|ui, app: &mut SoundApp| tempo_ops(app, ui.ctx()), app);
+            h.run_steps(2);
+            h.get_by_label("Apply").click();
+            h.run_steps(2);
+            assert_eq!(h.state().engine.undo_history().len(), before + 1, "{leaf}");
+        }
+    }
+
     /// Undo keeps the same targets but changes their stored values: the form follows.
     #[test]
     fn the_rtp_form_follows_an_undo_on_the_same_targets() {
