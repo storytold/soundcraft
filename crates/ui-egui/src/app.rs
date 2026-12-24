@@ -49,6 +49,9 @@ impl SoundApp {
             record_heard_lag: 0,
             punch: None,
             recorder_failed: false,
+            output_wait_said: false,
+            presses_after_panels: Vec::new(),
+            before_first_frame: true,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
@@ -152,6 +155,8 @@ impl SoundApp {
             sim: None,
             record_hint: None,
             quit_requested: false,
+            bounce_close_pending: false,
+            bounce_close_decided: false,
             arrange_request: false,
             write_start: 0,
             touched: std::collections::HashSet::new(),
@@ -163,6 +168,7 @@ impl SoundApp {
             linked_echoes: LinkEchoes::default(),
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
+            export_edits: Vec::new(),
             #[cfg(test)]
             editor_poll_fixture: None,
             #[cfg(test)]
@@ -182,6 +188,10 @@ impl SoundApp {
             media: Default::default(),
             #[cfg(test)]
             _palette_lock: theme::lock_test_palette(),
+            #[cfg(test)]
+            captured_states_for_test: None,
+            #[cfg(test)]
+            captured_generation_for_test: None,
             #[cfg(test)]
             synthetic_applied_batches: 0,
         };
@@ -372,16 +382,29 @@ impl SoundApp {
                 p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
             }
         }
+        // After the player has the session as it is now: the plugin states a late output takes
+        // over are read from the player's instances and stored by track and slot, so they must
+        // be the instances of the plugins the session has there, not of ones just replaced.
+        self.await_output();
         // While hidden the pointer state is stale (see above): a held audition ends.
         self.follow_auditions(!hidden && ctx.input(|i| i.pointer.any_down()));
         // Auditions go after the session that has their track.
         self.forward_auditions_in_frame();
         self.open_inserted();
+        // Plugin windows stay above SoundCraft's, where its questions are drawn. After the session went to the
+        // player, so the window of a plugin the answer removed is gone and doesn't flash up again.
+        if let Some(p) = &self.player {
+            p.set_editors_aside(crate::framework::question_open(self, ctx));
+        }
         self.autosave_changes();
         self.write_automation();
         self.autosave();
         self.service_midi(self.uptime);
-        if self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
+        // Not while the output device's answer is outstanding: the input opens on this thread,
+        // through the audio system that has not answered, and would hold the window up as the
+        // output did (#2222). It opens on the first frame after the output is settled.
+        let output_pending = self.player.as_ref().is_some_and(Player::output_pending);
+        if !output_pending && self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
             self.ensure_input();
         }
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
@@ -575,6 +598,7 @@ impl SoundApp {
         self.route_dropped_files(&ctx, ctx.input(|i| i.modifiers.command));
         // After the drop was routed: a file still hovering shows where it would land.
         edit_window::file_drop::show(self, &ctx);
+        shortcuts::run_after_panels(self, &ctx);
         // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.
         crate::midi_editor::settle_audition(self, &ctx);
         // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host

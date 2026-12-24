@@ -319,6 +319,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
                 crate::edit::clear_range(s, t, soundcraft_time::Range::new(r.start + first, r.start + last), false);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
+                crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()));
                 Ok(json!({"clips": ids}))
             }
         ),
@@ -1238,7 +1239,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
             crate::no_input::assign_first_input(s, id);
             let mut clips = src.clips().to_vec();
             for c in &mut clips {
-                c.id = s.new_clip_id();
+                c.id = crate::clip_effects::id_for_copy(s, c.id);
                 if let ClipContent::Audio { source, .. } = &mut c.content {
                     let audio =
                         s.pool.get(*source).ok_or_else(|| bad("track.split_into_mono", format!("audio unavailable for clip `{}`", c.name)))?;
@@ -1914,7 +1915,7 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
             clips = tr.clips().to_vec();
         }
         for c in &mut clips {
-            c.id = s.new_clip_id();
+            c.id = crate::clip_effects::id_for_copy(s, c.id);
         }
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| format!("{}.{:02}", tr.name, tr.playlists.len() + 1));
