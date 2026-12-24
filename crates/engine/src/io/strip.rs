@@ -113,8 +113,9 @@ pub fn strip_silence(
     named: bool,
 ) -> Result<usize> {
     let r = bounded_to_track(s, t, r);
-    // Only here: the preview can still show where the other clips would be cut.
-    super::refuse_missing_audio(s, "edit.strip_silence", t, r)?;
+    // Only here: the preview can still show where the other clips would be cut. A clip that is left alone may miss its file.
+    let heard = |c: &&Clip| strippable(c) && !c.muted && c.range().overlaps(&r);
+    s.track(t).into_iter().flat_map(|x| x.clips()).filter(heard).try_for_each(|c| super::refuse_missing_clip(s, "edit.strip_silence", c))?;
     let keep = non_silent(s, t, r, thr, min_len, pad, &AtomicBool::new(false))?;
     let mut cut_points = vec![r.start];
     for (a, b) in &keep {
