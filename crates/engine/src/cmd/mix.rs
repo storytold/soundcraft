@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Record Enable",
             [],
             Some("Shift+R"),
-            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks. Tracks in Record Safe are left out and listed as `record_safe`",
+            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks. Tracks in Record Safe are left out and listed as `record_safe`; when all of `tracks` that can record are, the call is refused, unless `value` is false",
             has_selection,
             record_arm
         ),
@@ -452,12 +452,16 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     // `"false"` read as the default would change tracks the caller meant to leave out.
     let follow_groups = p.get("follow_groups").is_none() || super::flag_param(p, CMD, "follow_groups")?;
     let s = e.session();
-    let value = p.get("value").and_then(Value::as_bool);
-    if value != Some(false) && tracks.iter().all(|t| safe::is_on(s, *t)) {
+    let value = match p.get("value") {
+        None => None,
+        Some(_) => Some(super::flag_param(p, CMD, "value")?),
+    };
+    let recordable: Vec<_> = tracks.iter().filter_map(|t| s.track(*t)).filter(|tr| tr.kind.has_playlist()).collect();
+    if value != Some(false) && !recordable.is_empty() && recordable.iter().all(|tr| safe::is_on(s, tr.id)) {
         return Err(EngineError::Disabled(CMD.into(), safe::REFUSAL.into()));
     }
-    // A safe track is never armed, so it has no say in which way the others switch.
-    let v = value.unwrap_or_else(|| !tracks.iter().filter(|t| !safe::is_on(s, **t)).all(|t| s.track(*t).is_some_and(|tr| tr.mixer.record_arm)));
+    // A track that can't be armed (a safe one, a bus) has no say in which way the others switch.
+    let v = value.unwrap_or_else(|| recordable.is_empty() || recordable.iter().any(|tr| !tr.mixer.record_arm && !safe::is_on(s, tr.id)));
     if follow_groups {
         for t in tracks.clone() {
             // A safe track that is not armed doesn't arm its group either.

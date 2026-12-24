@@ -77,13 +77,14 @@ pub fn specs() -> Vec<CommandSpec> {
             let s = e.session_mut();
             let keep = (s.edit.selection, s.edit.selected_tracks.clone());
             // A group suspension is not an edit setting: keep it and the groups it will bring back.
+            // Nor is Record Safe: a reset must not open protected tracks to recording.
             let suspended = super::track::GROUPS_SUSPENDED;
-            let suspension: Vec<_> =
-                s.edit.flags.iter().filter(|f| f.as_str() == suspended || f.strip_prefix(suspended).is_some_and(|r| r.starts_with('.'))).cloned().collect();
+            let suspension = |f: &str| f == suspended || f.strip_prefix(suspended).is_some_and(|r| r.starts_with('.'));
+            let kept: Vec<_> = s.edit.flags.iter().filter(|f| suspension(f) || crate::record_safe::is_flag(f)).cloned().collect();
             s.edit = EditState::default();
             s.edit.selection = keep.0;
             s.edit.selected_tracks = keep.1;
-            s.edit.flags.extend(suspension);
+            s.edit.flags.extend(kept);
             Ok(json!({}))
         }),
     ]

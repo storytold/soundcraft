@@ -55,6 +55,36 @@ fn arming_several_tracks_or_a_group_leaves_the_safe_one_out() {
     }
 }
 
+/// A track that can't record neither keeps the others from switching off nor hides the refusal.
+#[test]
+fn a_bus_among_the_tracks_has_no_say_in_arming() {
+    let mut e = demo_engine();
+    run(&mut e, "track.new", json!({"kind": "aux", "name": "Room"}));
+    let both = json!({"tracks": ["Kick", "Room"]});
+    run(&mut e, "mix.record_arm", both.clone());
+    assert!(armed(&e, "Kick"));
+    run(&mut e, "mix.record_arm", both.clone());
+    assert!(!armed(&e, "Kick"));
+    run(&mut e, "mix.record_safe", json!({"track": "Kick"}));
+    assert!(e.execute("mix.record_arm", &both).is_err());
+}
+
+#[test]
+fn a_value_that_is_no_switch_arms_nothing() {
+    let mut e = demo_engine();
+    assert!(e.execute("mix.record_arm", &json!({"track": "Kick", "value": "false"})).is_err());
+    assert!(!armed(&e, "Kick"));
+}
+
+#[test]
+fn resetting_the_edit_settings_keeps_tracks_protected() {
+    let mut e = demo_engine();
+    run(&mut e, "mix.record_safe", json!({"track": "Kick"}));
+    run(&mut e, "setup.reset_edit_state", json!({}));
+    assert!(safe(&e, "Kick") && !safe(&e, "Snare"));
+    assert!(e.execute("mix.record_arm", &json!({"track": "Kick"})).is_err());
+}
+
 /// Arming is no undo step, so a track armed after Undo must not stay armed when Redo protects it again.
 #[test]
 fn undo_and_redo_of_record_safe_never_leave_a_safe_track_armed() {

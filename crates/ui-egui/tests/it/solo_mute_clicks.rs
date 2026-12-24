@@ -254,6 +254,14 @@ fn command_click_on_record_toggles_record_safe_and_a_plain_click_then_says_why_n
         click(&mut h, "Record enable for Kick", CMD);
         assert_ne!(h.state().ui.status, refusal, "mix {mix}: the hint goes once it is no longer true");
         assert!(record_safe(&h).is_empty() && !says(&h, "Record enable for Kick"), "mix {mix}");
+
+        click(&mut h, "Record enable for Kick", CMD);
+        click(&mut h, "Record enable for Kick", Modifiers::NONE);
+        assert_eq!(h.state().ui.status, refusal, "mix {mix}");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        click(&mut h, "Record enable for Kick", Modifiers::NONE);
+        assert!(armed(&h).contains(&"Kick".into()), "mix {mix}");
+        assert_ne!(h.state().ui.status, refusal, "mix {mix}: nor does it stay when Undo released the track");
     }
 }
 

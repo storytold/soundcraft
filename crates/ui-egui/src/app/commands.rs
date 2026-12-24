@@ -379,7 +379,13 @@ impl SoundApp {
     /// Says how many tracks Record Safe kept from being record-enabled with the others.
     fn report_record_safe(&mut self, v: &Value) {
         self.ui.status = match v["record_safe"].as_array().map_or(0, Vec::len) {
-            0 => return,
+            0 => {
+                // Undo can have released the track the hint is about.
+                if self.ui.status == crate::solo_mute::record_safe_refusal() {
+                    self.ui.status.clear();
+                }
+                return;
+            }
             1 => crate::localization::text("1 track in Record Safe was not record-enabled").to_string(),
             n => crate::localized_format!("{n} tracks in Record Safe were not record-enabled", n = n),
         };

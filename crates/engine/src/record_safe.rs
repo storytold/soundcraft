@@ -6,8 +6,15 @@ use soundcraft_model::{Session, TrackId};
 /// Why `mix.record_arm` refuses when every track it is given is in Record Safe.
 pub const REFUSAL: &str = "the track is in Record Safe: turn that off first (mix.record_safe)";
 
+const FLAG: &str = "track.record_safe.";
+
 fn key(t: TrackId) -> String {
-    format!("track.record_safe.{}", t.0)
+    format!("{FLAG}{}", t.0)
+}
+
+/// Whether the session flag `flag` protects a track.
+pub(crate) fn is_flag(flag: &str) -> bool {
+    flag.starts_with(FLAG)
 }
 
 /// Whether `t` is in Record Safe.
