@@ -285,7 +285,15 @@ unsafe fn push_gui_edit(pr: &clap_process) {
         value: 0.25,
     };
     let out = unsafe { &*pr.out_events };
-    assert!(unsafe { (out.try_push.unwrap())(pr.out_events, &e.header) });
+    // The hand on the control: a gesture around the value.
+    let gesture = |type_| clap_event_param_gesture {
+        header: clap_event_header { size: std::mem::size_of::<clap_event_param_gesture>() as u32, time: 0, space_id: CLAP_CORE_EVENT_SPACE_ID, type_, flags: 0 },
+        param_id: 7,
+    };
+    let (begin, end) = (gesture(CLAP_EVENT_PARAM_GESTURE_BEGIN), gesture(CLAP_EVENT_PARAM_GESTURE_END));
+    for event in [&begin.header, &e.header, &end.header] {
+        assert!(unsafe { (out.try_push.unwrap())(pr.out_events, event) });
+    }
     // Other event types are accepted and ignored by the host.
     let note = clap_event_note {
         header: clap_event_header {
@@ -330,12 +338,17 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
         }
         Some(unsafe { &*pr.audio_inputs })
     };
+    let mut next = 0u32;
     if f.gui_edit_pending {
+        // The edit comes after what the host sets at the start of the block.
+        while next < count && unsafe { &*(ev.get.unwrap())(pr.in_events, next) }.time == 0 {
+            apply(f, unsafe { &*(ev.get.unwrap())(pr.in_events, next) });
+            next += 1;
+        }
         f.gui_edit_pending = false;
         f.gain = 0.25;
         unsafe { push_gui_edit(pr) };
     }
-    let mut next = 0u32;
     let mut last_time = 0u32;
     for i in 0..n {
         while next < count {

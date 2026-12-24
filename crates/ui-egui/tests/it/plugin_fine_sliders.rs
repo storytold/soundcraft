@@ -3,7 +3,7 @@ use egui::{Event, Id, Modifiers, PointerButton, Pos2, Rect, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_dsp::ParamInfo;
-use soundcraft_model::TrackId;
+use soundcraft_model::{AutoParam, TrackId};
 use soundcraft_ui_egui::{Services, SoundApp};
 use std::collections::BTreeMap;
 
@@ -361,6 +361,53 @@ fn audiosuite_value_boxes_move_a_tenth_as_far_with_ctrl_held() {
         let boxed = value_box(&h, rail);
         assert_tenth(label, plain_and_fine(&mut h, boxed, &read), 0.07..=0.13);
     }
+}
+
+/// Turning a slider of the plugin window while the track is in Touch writes that parameter's lane,
+/// and no other's.
+#[test]
+fn a_plugin_window_slider_writes_automation_in_touch() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.ui.plugin_windows = vec![(kick, 0)];
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "touch"})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    let mut h = harness(app);
+    let lanes = |h: &Harness<'_, SoundApp>| {
+        let lanes = &h.state().engine.session().track(kick).unwrap().automation;
+        lanes.iter().filter(|l| matches!(l.param, AutoParam::Plugin { .. })).map(|l| (l.param.clone(), l.points.len())).collect::<Vec<_>>()
+    };
+    let before = lanes(&h);
+    let rail = window_sliders(&h, Id::unique(("plugin", kick.0, 0usize)))[0];
+    let input = slider_params("eq_7band")[0];
+    drag(&mut h, rail, 30.0, Modifiers::NONE, &|h| insert_param(h, kick, 0, input));
+    // However fast the drag went, the pass is due once more after it.
+    h.state_mut().advance_test_clock(std::time::Duration::from_millis(100));
+    h.run_steps(2);
+    let new: Vec<_> = lanes(&h).into_iter().filter(|l| !before.contains(l)).collect();
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert_eq!(new[0].0, AutoParam::Plugin { slot: 0, param: input.id.into() });
+}
+
+/// A whole-number slider shows a value a command left between two numbers as the nearest one. That
+/// is not a hand on it.
+#[test]
+fn a_value_the_plugin_window_rounds_writes_no_automation() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let t = app.run("track.new", json!({"name": "Hit", "kind": "instrument", "instrument": "sampler"})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.ui.plugin_windows = vec![(TrackId(t), soundcraft_mix::INSTRUMENT_SLOT)];
+    app.run("mix.automation_mode", json!({"tracks": ["Hit"], "mode": "latch"})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    let mut h = harness(app);
+    h.state_mut().run("mix.instrument_param", json!({"track": t, "param": "root_note", "value": 60.4})).unwrap();
+    // The window rounds it, and then the pass is due.
+    h.run_steps(1);
+    // Long enough for a pass to write what the window did.
+    h.state_mut().advance_test_clock(std::time::Duration::from_millis(100));
+    h.run_steps(8);
+    let track = h.state().engine.session().track(TrackId(t)).unwrap();
+    assert_eq!(track.instrument.as_ref().unwrap().params["root_note"], 60.0, "the window rounded it");
+    assert!(track.automation.is_empty(), "{:?}", track.automation);
 }
 
 /// A hosted plug-in's own curve sets where the handle sits (#1801): the middle of the rail is the

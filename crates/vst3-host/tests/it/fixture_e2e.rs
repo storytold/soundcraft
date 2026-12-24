@@ -511,6 +511,7 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
     // The fixture "edits" Gain to 0.9 (normalized) when it gets the component handler.
     assert_eq!(ed.idle(), vec![("7".to_string(), 1.8)]);
+    assert_eq!(ed.gestures(), vec![soundcraft_dsp::ParamGesture { id: "7".into(), value: 1.8, before: None, held: false }]);
     assert!(ed.idle().is_empty());
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert!(ed.open().unwrap_err().contains("main thread"), "test threads are not the main thread");

@@ -97,6 +97,12 @@ pub fn on_main_thread() -> bool {
     MainThreadMarker::new().is_some()
 }
 
+/// Whether a mouse button is down. Not known here, so a control held without moving it counts as
+/// nobody's (see `soundcraft_dsp::GestureTracker::begin`).
+pub fn mouse_down() -> bool {
+    false
+}
+
 /// An `NSWindow` (titled, closable, floating above the app's windows) whose content view is
 /// the plugin view's parent. Holds one retain of the window; main thread only.
 pub struct HostWindow {

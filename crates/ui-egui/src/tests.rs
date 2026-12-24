@@ -580,7 +580,9 @@ fn a_written_point_is_where_the_sound_is_that_the_control_acts_on() {
         s.track_mut(vox).unwrap().mixer.sends[slot] = Some(send);
     }
     let fader = |fader| Late { fader, ..Late::default() };
-    for (track, late) in [(vox, Late { fader: 300, pre_fader_sends: 100, post_fader_sends: 500 }), (keys, fader(200)), (parked, fader(100))] {
+    for (track, late) in
+        [(vox, Late { fader: 300, pre_fader_sends: 100, post_fader_sends: 500, ..Late::default() }), (keys, fader(200)), (parked, fader(100))]
+    {
         s.track_mut(track).unwrap().mixer.vca = Some(vca.0);
         app.meter_snapshot.tracks.insert(track, StripMeter { late, ..StripMeter::default() });
     }

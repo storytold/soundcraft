@@ -10,7 +10,7 @@ use super::{
     db_to_gain,
 };
 use soundcraft_dsp::ParamAdmission;
-use soundcraft_model::{AutomationLane, INSTRUMENT_AUTO_SLOT};
+use soundcraft_model::{AutomationLane, INSERT_SLOTS, INSTRUMENT_AUTO_SLOT};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -148,6 +148,8 @@ pub(crate) struct Strip {
     /// Sample ages of the selected send taps after their actual applied alignment.
     /// How late the sound was that the inserts got in the last block.
     pub(crate) input_age: SignalAge,
+    /// How late the sound was that each insert slot got in the last block.
+    pub(crate) insert_ages: [SignalAge; INSERT_SLOTS],
     pub(crate) send_pre_age: SignalAge,
     pub(crate) send_post_age: SignalAge,
     /// Delay compensation: align this strip with the slowest one (post- and pre-fader paths),
@@ -315,6 +317,7 @@ impl Strip {
             clipbuf: Vec::new(),
             latency: 0,
             input_age: SignalAge::Known(0),
+            insert_ages: [SignalAge::Known(0); INSERT_SLOTS],
             send_pre_age: SignalAge::Known(0),
             send_post_age: SignalAge::Known(0),
             align: DelayLine::default(),
@@ -717,6 +720,9 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     let mut latency = inst_latency;
     let mut send_age = input_age.delayed(inst_latency);
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
+        if let Some(age) = strip.insert_ages.get_mut(i) {
+            *age = send_age;
+        }
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !ins.active || ins.bypass || slot.failed {
             continue;

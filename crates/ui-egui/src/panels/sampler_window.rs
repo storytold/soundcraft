@@ -274,6 +274,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
         && let (Some(id), Some(pos)) = (grabbed.as_deref(), resp.interact_pointer_pos())
     {
         let pct = ((pos.x - r.min.x) / r.width().max(1.0) * 100.0).clamp(0.0, 100.0);
+        app.touch_panel_param(tid, soundcraft_mix::INSTRUMENT_SLOT, id, pct);
         let _ = app.engine.execute_merged(
             "mix.instrument_param",
             &json!({"track": tid.0, "param": id, "value": pct}),

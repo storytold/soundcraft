@@ -1,17 +1,17 @@
 use super::sizer::{ViewSizer, sizing_rect};
 use std::ffi::{c_char, c_void};
 use std::sync::{Arc, OnceLock};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetAsyncKeyState, SetActiveWindow, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_OWNER,
-    GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsIconic, IsWindow,
-    IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
-    WS_THICKFRAME,
+    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_ROOT, GW_OWNER,
+    GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED,
+    SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED,
+    WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
 
 pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeHWND);
@@ -20,6 +20,27 @@ pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatform
 /// can be called "main", while plugin callbacks documented as UI-thread calls must not follow it.
 pub fn on_main_thread() -> bool {
     super::on_registered_ui_thread()
+}
+
+/// Whether a mouse button is down with the pointer on one of these host windows: taking hold of a
+/// control in a plugin's window begins so.
+pub fn mouse_down() -> bool {
+    // SAFETY: reads the state of three keys; no pointers.
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().any(|key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0) && pointer_on_host_window()
+}
+
+fn pointer_on_host_window() -> bool {
+    let (mut at, mut name) = (POINT { x: 0, y: 0 }, [0u16; 64]);
+    // SAFETY: `at` and `name` are valid, writable and live through the calls, and `name`'s length is
+    // passed along; the window functions accept a null or stale handle.
+    let len = unsafe {
+        if GetCursorPos(&mut at) == 0 {
+            return false;
+        }
+        GetClassNameW(GetAncestor(WindowFromPoint(at), GA_ROOT), name.as_mut_ptr(), name.len() as i32)
+    };
+    let name = usize::try_from(len).ok().and_then(|len| name.get(..len)).unwrap_or_default();
+    !name.is_empty() && class_name().is_some_and(|class| class.strip_suffix(&[0]) == Some(name))
 }
 
 fn wide(s: &str) -> Vec<u16> {

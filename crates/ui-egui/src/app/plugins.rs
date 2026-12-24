@@ -348,11 +348,14 @@ impl SoundApp {
             self.persist_queued_instrument_params(&queued);
             self.editor_states.clear();
             self.panel_corrections.clear();
+            self.note_editor_gestures(Vec::new());
             return;
         };
         reports.extend(p.idle());
+        let gestures = p.gestures();
         let (edits, states, missed) =
             editor_changes(&mut self.editor_states, reports, p.changed_states(), |(t, slot)| !p.editor_open(t, slot), |due| p.capture_states_of(due));
+        self.note_editor_gestures(gestures);
         self.finish_editor_capture(edits, states, &missed);
     }
 
@@ -363,10 +366,15 @@ impl SoundApp {
         self.persist_queued_instrument_params(missed);
     }
 
-    pub(crate) fn store_editor_changes(&mut self, edits: Vec<soundcraft_playback::EditorEdit>, states: soundcraft_playback::PluginStates) {
+    /// Drops the echoes no report can be of any more: call before asking [`LinkEchoes::is_echo`].
+    pub(crate) fn prune_linked_echoes(&mut self) {
         let now = self.clock_now();
         let session = self.engine.session();
         self.linked_echoes.prune(now, |(t, slot, param)| insert_value(session, *t, *slot, param));
+    }
+
+    pub(crate) fn store_editor_changes(&mut self, edits: Vec<soundcraft_playback::EditorEdit>, states: soundcraft_playback::PluginStates) {
+        self.prune_linked_echoes();
         for (t, slot, param, value) in edits {
             // A plugin can report NaN or infinity. JSON has no such number, so the value would be
             // sent as null: an insert command fails, and a queued instrument value would fail on

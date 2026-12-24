@@ -1,6 +1,9 @@
 use super::activation::{Setup, Turn};
 use super::bundle::Bundle;
-use super::events::{Event, RawEvent, ReadCursor, in_events_get, in_events_size, istream_read, out_events_try_push, transport_event};
+use super::events::{
+    Event, HostSet, RawEvent, ReadCursor, Report, ReportSink, hand_over, in_events_get, in_events_size, istream_read, out_events_try_push,
+    transport_event,
+};
 use super::gui::GuiLink;
 use super::host::HostState;
 use super::{
@@ -157,7 +160,9 @@ pub(crate) struct Instance {
     pub(super) gui: Arc<GuiLink>,
     pub(super) raw: Vec<RawEvent>,
     /// Parameter values the plugin reported through output events in the current `process`.
-    pub(super) out_params: Vec<(u32, f64)>,
+    pub(super) out_params: Vec<Report>,
+    /// What the host set each parameter to, for the gestures among them.
+    pub(crate) host_set: Arc<HostSet>,
     pub(super) max_frames: usize,
     pub(super) created: bool,
     // Field order matters for drop: the plugin is destroyed in `Drop::drop` first; then the host
@@ -444,9 +449,8 @@ impl Instance {
             size: Some(in_events_size),
             get: Some(in_events_get),
         };
-        self.out_params.clear();
-        let out_events =
-            clap_output_events { ctx: (&mut self.out_params as *mut Vec<(u32, f64)>).cast::<c_void>(), try_push: Some(out_events_try_push) };
+        let mut sink = ReportSink { queue: &mut self.out_params, host_set: &self.host_set };
+        let out_events = clap_output_events { ctx: (&mut sink as *mut ReportSink<'_>).cast::<c_void>(), try_push: Some(out_events_try_push) };
         let transport = transport.map(transport_event);
         let p = clap_process {
             steady_time,
@@ -467,14 +471,9 @@ impl Instance {
         if !self.out_params.is_empty()
             && let Ok(mut edits) = self.state.edits.try_lock()
         {
-            // Never blocks or grows: a busy UI or a full queue drops the edits.
-            for &e in &self.out_params {
-                if edits.len() < edits.capacity() {
-                    edits.push(e);
-                }
-            }
+            // Never blocks or grows.
+            hand_over(&mut self.out_params, &mut edits);
         }
-        self.out_params.clear();
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }
     }
 }

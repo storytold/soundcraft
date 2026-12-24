@@ -1,4 +1,5 @@
 use super::instances::PluginFailures;
+use soundcraft_model::INSERT_SLOTS;
 use soundcraft_time::Samples;
 
 /// Peak meter values for one strip (linear, per channel). [`MixEngine`] measures one block; a
@@ -16,13 +17,15 @@ pub struct StripMeter {
     pub late: Late,
 }
 
-/// How far behind the playhead, in samples, the sound is that a strip's fader and sends act on: the plugins and buses
+/// How far behind the playhead, in samples, the sound is that a strip's inserts, fader and sends act on: the plugins and buses
 /// before them made it late. A move during playback belongs there on the timeline, where their automation is read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Late {
     pub fader: Samples,
     pub pre_fader_sends: Samples,
     pub post_fader_sends: Samples,
+    /// By insert slot: what the plugins before it made late, not its own delay.
+    pub inserts: [Samples; INSERT_SLOTS],
 }
 
 impl StripMeter {

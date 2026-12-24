@@ -109,7 +109,7 @@ pub(super) fn plugin_range(track: &Track, p: &AutoParam) -> (f32, f32) {
     (0.0, 1.0)
 }
 
-pub(super) fn automation_id(p: &AutoParam) -> String {
+pub(crate) fn automation_id(p: &AutoParam) -> String {
     match p {
         AutoParam::Volume => "volume".into(),
         AutoParam::Pan(0) => "pan".into(),

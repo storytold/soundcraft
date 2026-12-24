@@ -479,7 +479,7 @@ struct HistoryEntry {
     before: undo_options::Options,
     after: undo_options::Options,
     /// The plugin-state generations that went with `doc` (see [`Engine::state_generations`]).
-    gens: Arc<StateGenerations>,
+    gens: Arc<SlotMarks>,
     /// Tracks whose height edit separates this snapshot from its neighbor.
     /// A cancelled fit can make the heights equal without removing the edit.
     height_boundaries: Vec<TrackId>,
@@ -489,6 +489,14 @@ struct HistoryEntry {
 /// the plugin state the document holds for it. Absent means 0. A send slot has an entry too, past any
 /// plugin slot (see [`Engine::send_generation`]).
 pub type StateGenerations = std::collections::BTreeMap<(TrackId, usize), u64>;
+
+/// What goes with a document's plugin slots, brought back by Undo and Redo.
+#[derive(Debug, Clone, Default)]
+struct SlotMarks {
+    states: StateGenerations,
+    /// See [`Engine::lanes_moved`].
+    lanes: StateGenerations,
+}
 
 /// What a merged gesture's undo step displaced when it was pushed, so cancelling the gesture
 /// (see [`Engine::cancel_merge`]) can put the history back as it was.
@@ -536,7 +544,7 @@ pub struct Engine {
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     /// See [`Engine::state_generations`].
-    state_gens: Arc<StateGenerations>,
+    state_gens: Arc<SlotMarks>,
     /// The generation the next intentional state change gets; never reused, even after Undo.
     next_state_gen: u64,
     pub history_limit: usize,
@@ -1175,19 +1183,32 @@ impl Engine {
     /// player makes a new instance from the stored state when its generation is not the one its
     /// instance was made for, even if those bytes were seen before.
     pub fn state_generations(&self) -> &StateGenerations {
-        &self.state_gens
+        &self.state_gens.states
     }
 
     /// The state generation of one plugin slot (0 when it was never replaced on purpose).
     pub fn state_generation(&self, track: TrackId, slot: usize) -> u64 {
-        self.state_gens.get(&(track, slot)).copied().unwrap_or(0)
+        self.state_gens.states.get(&(track, slot)).copied().unwrap_or(0)
+    }
+
+    /// Which plugin moved or copied into an insert slot last brought its automation along and
+    /// replaced the slot's own: another number each time, 0 for none. Undo and Redo bring back the
+    /// number that went with the lanes they restore.
+    pub fn lanes_moved(&self, track: TrackId, slot: usize) -> u64 {
+        self.state_gens.lanes.get(&(track, slot)).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn note_lanes_moved(&mut self, track: TrackId, slot: usize) {
+        let n = self.next_state_gen;
+        self.next_state_gen = n.wrapping_add(1);
+        Arc::make_mut(&mut self.state_gens).lanes.insert((track, slot), n);
     }
 
     /// Marks the state now stored for a slot as given on purpose: its live instance must take it.
     pub(crate) fn replace_plugin_state(&mut self, track: TrackId, slot: usize) {
         let g = self.next_state_gen;
         self.next_state_gen = g.wrapping_add(1);
-        Arc::make_mut(&mut self.state_gens).insert((track, slot), g);
+        Arc::make_mut(&mut self.state_gens).states.insert((track, slot), g);
     }
 
     /// Which send a send slot holds: it changes when the send in the slot is taken out or replaced by another one (a
@@ -1435,7 +1456,7 @@ impl Engine {
         self.merge_key = None;
     }
 
-    fn push_history(&mut self, label: &str, before: Arc<Session>, gens: Arc<StateGenerations>) {
+    fn push_history(&mut self, label: &str, before: Arc<Session>, gens: Arc<SlotMarks>) {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }

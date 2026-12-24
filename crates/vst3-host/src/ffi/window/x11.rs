@@ -19,6 +19,12 @@ pub fn on_main_thread() -> bool {
     super::on_registered_ui_thread()
 }
 
+/// Whether a mouse button is down. Not known here, so a control held without moving it counts as
+/// nobody's (see `soundcraft_dsp::GestureTracker::begin`).
+pub fn mouse_down() -> bool {
+    false
+}
+
 struct X {
     conn: RustConnection,
     root: Window,

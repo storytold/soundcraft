@@ -420,6 +420,12 @@ pub(crate) struct WritePass {
     pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
     /// Where each lane being written started: its pin to the old curve sits one sample before.
     pub(crate) began: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
+    /// Which plugin had last brought its lanes to the slot of each plugin lane when the pass started
+    /// writing it (see [`soundcraft_engine::Engine::lanes_moved`]): with another since, the lane is
+    /// not the one this pass rides.
+    pub(crate) lanes_moved: std::collections::HashMap<(TrackId, String), u64>,
+    /// Where each lane was last written: with no point there, someone else has rewritten it since.
+    pub(crate) last: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
     /// A fader still held when the loop wrapped writes nothing until it is let go and grabbed again.
     pub(crate) held_over_wrap: bool,
     /// Lanes let go of in Touch this round: the curve they had before, and where their glide back
@@ -827,6 +833,8 @@ pub struct SoundApp {
     keep_merge: bool,
     /// Sends whose level was touched during this pass (Touch/Latch writing), as (track, slot).
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
+    /// Plugin parameters moved by hand, for the same passes.
+    touched_params: app::ParamTouches,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.
     last_write_at: Samples,
     /// How the lanes an automation pass writes end: the curve each had before it was written.

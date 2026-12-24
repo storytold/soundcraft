@@ -1880,9 +1880,11 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let slot8 = |k: usize| u8::try_from(k).map_err(|_| bad("mix.insert_move", "slot"));
     let (from8, to8) = (slot8(from)?, slot8(to)?);
+    let mut moved_lanes = false;
     if let Some(tr) = e.session_mut().track_mut(t) {
         let used = |k: usize| tr.mixer.inserts.get(k).is_some_and(Option::is_some);
         let (from_used, to_used) = (used(from), used(to));
+        moved_lanes = from_used || to_used;
         tr.mixer.inserts.swap(from, to);
         // Automation is keyed by slot: each plugin's goes with it, the lane on show too. A slot with no plugin has
         // nothing to hand over: moving a plugin into it replaces the curves there, as a drag does, and when both are
@@ -1907,6 +1909,10 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
                 tr.view = format!("plugin:{}:{param}", char::from(b'a' + moved(slot)));
             }
         }
+    }
+    if moved_lanes {
+        e.note_lanes_moved(t, from);
+        e.note_lanes_moved(t, to);
     }
     e.swap_auditions(t, from, to);
     // Two instances of one plugin swapped must swap their live settings too.
@@ -1999,6 +2005,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.view = "volume".into();
     }
     e.replace_plugin_state(to_t, to);
+    e.note_lanes_moved(to_t, to);
     e.retake_insert(to_t, to);
     Ok(json!({"track": to_t, "slot": to, "widened": widened}))
 }
