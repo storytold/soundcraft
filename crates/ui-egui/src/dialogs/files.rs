@@ -44,9 +44,6 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
     path.to_str().ok_or_else(|| NotUnicode(path.to_path_buf()))
 }
 
-/// The extensions of the movie files File › Import › Video reads (MP4 and QuickTime containers).
-const MOVIE_EXTENSIONS: [&str; 3] = [".mp4", ".mov", ".m4v"];
-
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
 /// first), an AAF or OMF opens the Session Data window, MIDI imports, a movie imports as File ›
 /// Import › Video does (its picture on the Video track and its audio, #2237), and anything else
@@ -68,7 +65,7 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         app.run("window.import_aaf", json!({"path": p}))
     } else if lower.ends_with(".mid") || lower.ends_with(".midi") || lower.ends_with(".smf") {
         app.run("file.import_midi", json!({"path": p}))
-    } else if MOVIE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+    } else if crate::edit_window::file_drop::is_movie(path) {
         let at = app.engine.session().edit.selection.start;
         crate::import::start_video(app, json!({"path": p, "at": at}));
         Ok(Value::Null)

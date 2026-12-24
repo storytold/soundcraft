@@ -2424,25 +2424,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sc-ui-movie-drop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = soundcraft_video::synth::h264_mp4(30, 10).unwrap();
+        let mkv = soundcraft_video::synth::h264_mkv(0, None).unwrap();
         // The upper-case extension is as some cameras and exports write it.
-        let movie = dir.join("Picture.MP4");
-        std::fs::write(&movie, soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
-        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
-        app.run("edit.select", json!({"start": 4800, "end": 4800})).unwrap();
-        open_path(&mut app, &movie);
-        assert!(app.imports.busy() && app.engine.session().tracks.is_empty(), "read in the background (#2252)");
-        let ctx = egui::Context::default();
-        for _ in 0..2_000 {
-            crate::import::step(&mut app, &ctx);
-            if !app.imports.busy() {
-                break;
+        for (name, bytes) in [("Picture.MP4", mp4), ("picture.mkv", mkv)] {
+            let movie = dir.join(name);
+            std::fs::write(&movie, bytes).unwrap();
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.run("edit.select", json!({"start": 4800, "end": 4800})).unwrap();
+            open_path(&mut app, &movie);
+            assert!(app.imports.busy() && app.engine.session().tracks.is_empty(), "{name}: read in the background (#2252)");
+            let ctx = egui::Context::default();
+            for _ in 0..2_000 {
+                crate::import::step(&mut app, &ctx);
+                if !app.imports.busy() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            let s = app.engine.session();
+            let video: Vec<_> = s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Video).collect();
+            assert_eq!(video.len(), 1, "{name}, status line: {}", app.ui.status);
+            assert_eq!(video[0].clips().iter().map(|c| c.start).collect::<Vec<_>>(), vec![4800], "{name}: at the edit selection");
         }
-        let s = app.engine.session();
-        let video: Vec<_> = s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Video).collect();
-        assert_eq!(video.len(), 1, "status line: {}", app.ui.status);
-        assert_eq!(video[0].clips().iter().map(|c| c.start).collect::<Vec<_>>(), vec![4800], "at the edit selection");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
