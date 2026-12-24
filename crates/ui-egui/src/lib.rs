@@ -755,6 +755,10 @@ pub struct SoundApp {
     editor_states: Vec<(TrackId, usize)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
+    /// The plugins whose values Undo or Redo just changed, per (track, slot).
+    history_moves: std::collections::HashMap<(TrackId, usize), app::HistoryMove>,
+    /// The turn of a plugin's knob that its newest undo step holds.
+    plugin_turn: Option<app::PluginTurn>,
     /// Source controls updated by the panel since the last editor poll.
     panel_corrections: std::collections::HashSet<(TrackId, usize, String)>,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
@@ -763,6 +767,9 @@ pub struct SoundApp {
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    /// Tests read which plugin values were sent again.
+    #[cfg(test)]
+    resent_params: Vec<(TrackId, usize, &'static str)>,
     /// Tests stand in for the player's live instances: the state generation they were made for.
     #[cfg(test)]
     live_generation_fixture: Option<u64>,

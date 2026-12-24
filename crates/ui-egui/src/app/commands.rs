@@ -179,6 +179,7 @@ impl SoundApp {
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {
             self.drag_origin = None;
+            self.take_waiting_edits();
         }
         let stored = self.store_moved_plugin_states(id, &params)?;
         if !stored && (id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset") {
@@ -224,6 +225,7 @@ impl SoundApp {
                     && v[result] == true
                 {
                     self.queue_restored_send_pre_fader(&before);
+                    self.show_restored_params(&before);
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {

@@ -324,6 +324,7 @@ impl AudioState {
                     self.audition_from = self.audition_from.wrapping_add(k);
                 }
                 Cmd::Unload(slots) => self.mix.unload(slots),
+                Cmd::ResendParam(track, slot, id) => self.mix.resend_param(&self.session, track, slot, id),
                 Cmd::Forget(gone) => {
                     self.unsent.forget(&gone);
                     if self.forget_shared.is_empty() {
@@ -1473,11 +1474,17 @@ impl Side {
     /// Shows a value set elsewhere in the open editor at `key`. False when there is none, or it
     /// can't show a value from the host (`PluginEditor::shows_host_values`).
     pub(crate) fn editor_set_param(&mut self, key: (TrackId, usize), id: &str, value: f32) -> bool {
-        let Some(e) = self.editors.get_mut(&key) else { return false };
-        e.set_param(id, value);
-        let shows = e.shows_host_values();
+        let shows = self.editor_show_param(key, id, value);
         self.value_set(key);
         shows
+    }
+
+    /// As [`Self::editor_set_param`], for a value that goes back to an earlier one: what the plugin
+    /// reports then is no edit.
+    pub(crate) fn editor_show_param(&mut self, key: (TrackId, usize), id: &str, value: f32) -> bool {
+        let Some(e) = self.editors.get_mut(&key) else { return false };
+        e.set_param(id, value);
+        e.shows_host_values()
     }
 
     /// A value of the plugin at `key` was set from here: what it reports in the next moment moved with it.

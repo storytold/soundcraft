@@ -18,7 +18,7 @@ mod plugins;
 
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
-pub(crate) use plugins::LinkEchoes;
+pub(crate) use plugins::{HistoryMove, LinkEchoes, PluginTurn};
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 
@@ -151,10 +151,14 @@ impl SoundApp {
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
             linked_echoes: LinkEchoes::default(),
+            history_moves: std::collections::HashMap::new(),
+            plugin_turn: None,
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
+            #[cfg(test)]
+            resent_params: Vec::new(),
             #[cfg(test)]
             live_generation_fixture: None,
             editor_instrument_params: Vec::new(),

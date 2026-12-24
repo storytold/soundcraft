@@ -73,7 +73,9 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
         ui.add(egui::Label::new(line));
     }
     if let Some(i) = picked {
-        for _ in 0..n.saturating_sub(i + 1) {
+        // An edit in a plugin's window that was still waiting is a step of its own, above the ones shown.
+        app.take_waiting_edits();
+        for _ in 0..app.engine.undo_history().len().saturating_sub(i + 1) {
             let _ = app.run("edit.undo", json!({}));
         }
     }

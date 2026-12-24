@@ -526,6 +526,8 @@ impl SoundApp {
             && self.touched.is_empty()
             && self.touched_sends.is_empty()
             && !self.write_pass.wrote
+            // The pointer turning a knob in a plugin's own window isn't seen here.
+            && !self.plugin_turn_goes_on()
             // A gesture in the separate Mix window has a pointer of its own; once that window
             // is gone, nothing else will end its merge.
             && !(self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine))
