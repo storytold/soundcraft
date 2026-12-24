@@ -80,8 +80,10 @@ impl SoundApp {
         if recording || playing {
             self.stop_play_unasked();
         }
-        self.ui.status = if recording {
+        self.ui.status = if recording && self.last_take_kept {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
+        } else if recording {
+            crate::localized_format!("Recording stopped: {cause} Nothing was recorded yet. {then}", cause = cause, then = then)
         } else if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
         } else {
@@ -113,8 +115,10 @@ impl SoundApp {
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
         };
-        self.ui.status = if recording {
+        self.ui.status = if recording && self.last_take_kept {
             crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
+        } else if recording {
+            crate::localized_format!("Recording stopped: {what} Nothing was recorded yet. {then}", what = what, then = then)
         } else {
             crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
         };

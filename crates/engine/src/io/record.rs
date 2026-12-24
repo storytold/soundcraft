@@ -153,7 +153,17 @@ pub struct PlacedRecording {
 /// no clip (a loop take stopped before the middle of its first pass, or one whose file could not
 /// be read) adds no step.
 pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> PlacedRecording {
-    add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[]).recording()
+    add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[], Ended::Stopped).recording()
+}
+
+/// How a pass ended, which decides what a partial last loop pass keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// The user stopped it: a partial last pass is kept only past its middle.
+    Stopped,
+    /// Something else ended it (the device went, the disk failed, the session closed, a crash):
+    /// every partial pass is kept, however short.
+    CutOff,
 }
 
 /// A take file that couldn't be read as its take was placed, which ended that take there.
@@ -165,8 +175,10 @@ pub(crate) struct Unread {
     pub error: String,
 }
 
-/// [`place_recording`], also returning the take files that couldn't be read. A file left out
-/// because the pre-roll, a punch or a loop keeps none of it isn't one of them. The files of
+/// [`place_recording`] for recovery, also returning the take files that couldn't be read. A crash
+/// is no choice to discard a take: every loop pass it reached is placed, as [`finish_recording_cut_off`]
+/// does, unless the plan is one a Stop kept (`stopped`, a take Stop couldn't read), which keeps the
+/// Stop's rule. A file left out because the pre-roll, a punch or a loop keeps none of it isn't one of them. The files of
 /// `takes` in `placed` are already in the session: they only hold their place in their take, so
 /// the files after them go where they were recorded.
 pub(crate) fn place_recording_reporting(
@@ -174,8 +186,10 @@ pub(crate) fn place_recording_reporting(
     plan: &Recording,
     takes: Vec<(TrackId, PathBuf)>,
     placed: &[PathBuf],
+    stopped: bool,
 ) -> (Vec<soundcraft_model::ClipId>, Vec<Unread>) {
-    let placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, placed);
+    let ended = if stopped { Ended::Stopped } else { Ended::CutOff };
+    let placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, placed, ended);
     (placed.clips, placed.unread)
 }
 
@@ -196,7 +210,19 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// from because the pre-roll, a punch or a loop keeps none of it isn't one of them, nor is one
 /// whose placed files recovery couldn't tell from the rest (one kept in memory, or a loop pass).
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
-    let mut placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[]);
+    finish_recording_as(e, plan, takes, Ended::Stopped)
+}
+
+/// [`finish_recording_keeping`] for a pass that something other than a Stop ended: the audio
+/// device went, the disk failed, or the session closed. The rule that a loop take stopped before
+/// the middle of its first pass is discarded is for a Stop only; here every pass the take reached
+/// is placed, however short, and its files stay. A take cut off in the pre-roll reached none.
+pub fn finish_recording_cut_off(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
+    finish_recording_as(e, plan, takes, Ended::CutOff)
+}
+
+fn finish_recording_as(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>, ended: Ended) -> (PlacedRecording, Option<Recording>) {
+    let mut placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[], ended);
     let unused = std::mem::take(&mut placed.unused);
     let retry = std::mem::take(&mut placed.retry);
     let placed = placed.recording();
@@ -237,7 +263,7 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
 /// `pass` (loop recording), a take becomes one clip per complete pass plus a final partial pass
 /// past its midpoint (at most 1000), each pass after the first on a new playlist.
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, start, takes, pass, None, &[]).clips
+    add_recording_in(e, start, takes, pass, None, &[], Ended::Stopped).clips
 }
 
 /// What [`add_recording_in`] placed and left.
@@ -271,6 +297,7 @@ fn add_recording_in(
     pass: Option<Samples>,
     punch: Option<Range>,
     placed: &[PathBuf],
+    ended: Ended,
 ) -> Placed {
     let before = e.session_arc();
     let hz = e.session().sample_rate.hz();
@@ -341,7 +368,7 @@ fn add_recording_in(
             }
         }
         let all_read = files.len() == count;
-        let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, pass, punch, stream);
+        let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, pass.map(|p| (p, ended)), punch, stream);
         let failed = !problems.is_empty() || !placing.is_empty();
         if managed && failed && linked && (pass.is_none() || clips.is_empty()) {
             retry.push(tid);
@@ -488,10 +515,11 @@ fn place_take(
     tid: TrackId,
     files: Vec<TakeFile>,
     start: Samples,
-    pass: Option<Samples>,
+    pass: Option<(Samples, Ended)>,
     punch: Option<Range>,
     stream: bool,
 ) -> (Vec<soundcraft_model::ClipId>, Vec<PathBuf>, Vec<String>) {
+    let (pass, ended) = pass.map_or((None, Ended::Stopped), |(p, ended)| (Some(p), ended));
     let mut problems = Vec::new();
     // A track deleted while it recorded gets nothing: none of its files is placed from.
     if s.track(tid).is_none() {
@@ -510,12 +538,12 @@ fn place_take(
         .collect();
     // Work out what each pass keeps first, so a file nothing is placed from isn't read or registered:
     // what each pass keeps, as a span of the take, and where that span starts on the timeline.
-    let kept_passes: Vec<_> = recording_clips(start, len, pass, punch)
+    let kept_passes: Vec<_> = recording_clips(start, len, pass, punch, ended)
         .into_iter()
         .map(|(index, offset, clip_start, clip_len)| (index, Range::new(offset, offset.saturating_add(clip_len)), clip_start))
         .collect();
     // A loop take stopped before the middle of its first pass keeps nothing, and its files are
-    // not registered.
+    // not registered. One cut off keeps any pass it reached.
     let mut sources = Vec::new();
     let mut unused = Vec::new();
     for (file, span) in files {
@@ -577,9 +605,15 @@ fn place_take(
 /// The pass index, offset in the take, timeline start, and length of each clip a take of `len`
 /// samples recorded from `origin` keeps. Without `pass` it is the take within `selection` (a
 /// punch). With `pass` (loop recording), passes start at the selection, after any pre-roll; each
-/// complete pass is kept, and a partial final pass only past its midpoint (at most 1000 passes).
-/// The take's files keep all the audio.
-fn recording_clips(origin: Samples, len: Samples, pass: Option<Samples>, selection: Option<Range>) -> Vec<(Samples, Samples, Samples, Samples)> {
+/// complete pass is kept, and a partial final pass only past its midpoint (at most 1000 passes),
+/// or of any length when the pass was cut off (`ended`). The take's files keep all the audio.
+fn recording_clips(
+    origin: Samples,
+    len: Samples,
+    pass: Option<Samples>,
+    selection: Option<Range>,
+    ended: Ended,
+) -> Vec<(Samples, Samples, Samples, Samples)> {
     let audio = Range::new(origin, origin.saturating_add(len));
     let Some(pass) = pass.filter(|p| *p > 0) else {
         let range = selection.unwrap_or_else(|| Range::new(origin, audio.end));
@@ -590,7 +624,8 @@ fn recording_clips(origin: Samples, len: Samples, pass: Option<Samples>, selecti
     for index in 0..1_000 {
         let Some(elapsed) = pass.checked_mul(index) else { break };
         let from = start.saturating_add(elapsed);
-        if audio.end.saturating_sub(from) <= pass / 2 {
+        let least = if ended == Ended::Stopped { pass / 2 } else { 0 };
+        if audio.end.saturating_sub(from) <= least {
             break;
         }
         if let Some(kept) = audio.intersect(&Range::new(from, from.saturating_add(pass))) {
@@ -786,6 +821,57 @@ mod record_tests {
         e.execute("session.save", &json!({})).unwrap();
         assert!(finish_recording(&mut e, &plan(10_000, &kept), vec![(vox, kept.clone())]).clips.is_empty());
         assert!(kept.exists(), "a file the session uses as a source stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A loop pass cut off by something other than a Stop (the device went, the disk failed, the
+    /// session closed) keeps every partial pass and its file. A Stop still discards a first pass
+    /// stopped before its middle. A pass cut off in the pre-roll keeps nothing, as a Stop there.
+    #[test]
+    fn a_loop_pass_cut_off_keeps_its_partial_passes() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-cut-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        e.execute("session.save_as", &json!({"path": dir.join("Song.scraft").to_string_lossy()})).unwrap();
+        // A 1,000-sample loop from 5,000, with a pre-roll from 4,000.
+        let plan = |path: &Path| Recording {
+            start: 4_000,
+            pass: Some(1_000),
+            punch: Some(Range::new(5_000, 6_000)),
+            rate: 48_000,
+            takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1 }],
+        };
+        let lengths = |e: &Engine| {
+            e.session().track(vox).unwrap().playlists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect::<Vec<_>>()
+        };
+
+        // 400 samples into the first pass: a Stop discards it.
+        let stopped = dir.join("Audio Files/Vox_01.wav");
+        write_take(&stopped, 1_400);
+        assert!(finish_recording(&mut e, &plan(&stopped), vec![(vox, stopped.clone())]).clips.is_empty());
+        assert!(!stopped.exists(), "a Stop before the middle of the first pass removes the take");
+
+        // The same take cut off is placed, from the loop start, and its file stays.
+        let cut = dir.join("Audio Files/Vox_02.wav");
+        write_take(&cut, 1_400);
+        let (placed, kept) = finish_recording_cut_off(&mut e, &plan(&cut), vec![(vox, cut.clone())]);
+        assert_eq!((placed.clips.len(), kept), (1, None));
+        assert_eq!(lengths(&e), [(5_000, 400)]);
+        assert!(cut.exists(), "the cut-off take keeps its file");
+
+        // Cut off 300 samples into the second round: both passes are placed.
+        e.execute("edit.undo", &json!({})).unwrap();
+        let later = dir.join("Audio Files/Vox_03.wav");
+        write_take(&later, 2_300);
+        assert_eq!(finish_recording_cut_off(&mut e, &plan(&later), vec![(vox, later.clone())]).0.clips.len(), 2);
+        assert_eq!(lengths(&e), [(5_000, 1_000), (5_000, 300)]);
+
+        // Cut off in the pre-roll: nothing reached the loop, so nothing is placed.
+        let early = dir.join("Audio Files/Vox_04.wav");
+        write_take(&early, 600);
+        assert!(finish_recording_cut_off(&mut e, &plan(&early), vec![(vox, early.clone())]).0.clips.is_empty());
+        assert!(!early.exists(), "a pass cut off in the pre-roll leaves no file, as after a Stop");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1390,7 +1476,7 @@ mod record_tests {
     #[test]
     fn loop_passes_start_after_preroll_and_keep_only_a_majority_tail() {
         let selection = Some(Range::new(1_000, 1_400));
-        let clips = |len| recording_clips(700, len, Some(400), selection);
+        let clips = |len| recording_clips(700, len, Some(400), selection, Ended::Stopped);
         assert!(clips(499).is_empty(), "an early stop on the first pass places no clip");
         assert!(clips(500).is_empty(), "at the midpoint no majority was recorded");
         assert_eq!(clips(501), vec![(0, 300, 1_000, 201)]);

@@ -22,6 +22,8 @@ const LINKS: &str = "links";
 const LOCK: &str = "lock";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
+/// The key in [`RECORDING`] that marks a plan a Stop the user asked for kept.
+const STOPPED_PLAN: &str = "stopped";
 /// The folders that recording's session has recorded into since it started: saving the session
 /// somewhere else meanwhile leaves the running takes where they were begun.
 const TAKE_FOLDERS: &str = "take-folders.json";
@@ -37,7 +39,7 @@ pub struct Autosaver {
 }
 
 enum Job {
-    Write(Arc<Session>, Option<String>, Option<Recording>),
+    Write(Arc<Session>, Option<String>, Option<(Recording, bool)>),
     /// Done with the session's folder: keep it for the next launch, or delete it.
     Close(bool),
     Flush(Sender<std::result::Result<(), String>>),
@@ -60,7 +62,13 @@ impl Autosaver {
     /// Autosave `session`, opened from the session file `origin`, soon, with the plan of the
     /// recording running in it.
     pub fn write(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>) {
-        self.send(Job::Write(session, origin, recording));
+        self.write_plan(session, origin, recording, false);
+    }
+
+    /// [`Self::write`], saying whether `recording` is a plan a Stop the user asked for kept (a take
+    /// Stop couldn't read): recovery then places it by the Stop's rule, not as a take cut off.
+    pub fn write_plan(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>, stopped: bool) {
+        self.send(Job::Write(session, origin, recording.map(|r| (r, stopped))));
     }
 
     /// Done with the open session's folder: keep it for the next launch, or delete it.
@@ -109,7 +117,7 @@ struct Writer {
     /// The open session's folder.
     folder: Option<Autosave>,
     /// The newest session not written yet.
-    pending: Option<(Arc<Session>, Option<String>, Option<Recording>)>,
+    pending: Option<(Arc<Session>, Option<String>, Option<(Recording, bool)>)>,
     /// Where the takes of the recording still running can be (see [`TAKE_FOLDERS`]).
     take_folders: Vec<PathBuf>,
     last: Option<Instant>,
@@ -170,7 +178,7 @@ impl Writer {
             }
             let Some(a) = &mut self.folder else { return Ok(()) };
             // Before the plan, so a crash in between never leaves a plan without its folders.
-            if let Some(r) = &recording {
+            if let Some((r, _)) = &recording {
                 // (JSON holds no name that isn't UTF-8: a folder left out costs its takes, not the autosave)
                 let folders: Vec<&PathBuf> = self.take_folders.iter().filter(|d| d.to_str().is_some()).collect();
                 let folders = serde_json::to_string(&folders).map_err(|err| EngineError::Io(err.to_string()))?;
@@ -186,7 +194,7 @@ impl Writer {
                     report(&self.failure, err.to_string());
                 }
             }
-            a.write(&session, origin.as_deref(), recording.as_ref())?;
+            a.write(&session, origin.as_deref(), recording.as_ref().map(|(r, stopped)| (r, *stopped)))?;
             // Only now, and only when no plan is left on disk: until then it still needs them.
             if recording.is_none() && !a.recording {
                 self.take_folders.clear();
@@ -334,7 +342,8 @@ impl Autosave {
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
     /// running in it. Audio saved with it is referenced where it is; audio that exists only in
     /// memory is copied, once per recording or render.
-    fn write(&mut self, session: &Session, origin: Option<&str>, recording: Option<&Recording>) -> Result<()> {
+    /// With the plan, whether a Stop the user asked for kept it ([`Autosaver::write_plan`]).
+    fn write(&mut self, session: &Session, origin: Option<&str>, recording: Option<(&Recording, bool)>) -> Result<()> {
         // Relative paths are taken from the session file the session came from: `origin`, or with
         // none (a recovery that got no file) the folder the session still holds.
         // The anchor is text: a folder whose name isn't valid Unicode can't be named by it, so
@@ -428,8 +437,12 @@ impl Autosave {
                 let _ = std::fs::remove_file(audio_dir.join(name));
             }
         }
-        if let Some(r) = recording {
-            let plan = serde_json::to_string(r).map_err(|err| EngineError::Io(err.to_string()))?;
+        if let Some((r, stopped)) = recording {
+            let mut plan = serde_json::to_value(r).map_err(|err| EngineError::Io(err.to_string()))?;
+            if stopped && let Some(fields) = plan.as_object_mut() {
+                fields.insert(STOPPED_PLAN.into(), true.into());
+            }
+            let plan = plan.to_string();
             write_atomically(&self.dir.join(RECORDING), plan.as_bytes())?;
             self.recording = true;
         } else if self.recording {
@@ -512,7 +525,8 @@ fn saved_name(file: &Path) -> Option<String> {
 }
 
 /// Open `left` as an unsaved version of the session it came from, with the takes of a recording
-/// that never finished placed as Stop would have. Save writes it back to the session's file only
+/// that never finished placed with every loop pass they reached (by the Stop's rule for a plan a
+/// Stop kept). Save writes it back to the session's file only
 /// when that file is strictly older than the autosave and still the length recorded with it; when
 /// it may have been saved since (or its length can't be told), the recovery has no file and Save
 /// asks where. Returns the media that couldn't be loaded.
@@ -550,7 +564,8 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     let mut missing = open_session_linked(&mut r, &session, links.as_deref().unwrap_or(&session))?;
     let mut s = r.session().clone();
     let mut keep_plan = None;
-    let unfinished = unfinished_takes(e, left, links.as_deref().unwrap_or(&session), &s, &mut missing, &mut keep_plan);
+    let mut stopped = false;
+    let unfinished = unfinished_takes(e, left, links.as_deref().unwrap_or(&session), &s, &mut missing, &mut keep_plan, &mut stopped);
     // A session file saved since this autosave (one kept to place a take again) holds newer work:
     // the recovery gets no file, so saving it asks where instead of replacing that work.
     let origin_len = std::fs::read_to_string(left.dir.join(ORIGIN_LEN)).ok().and_then(|l| l.trim().parse().ok());
@@ -574,7 +589,7 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     if let Some((plan, takes, placed)) = unfinished {
         // A take repaired in a Media Folder whose drive went away before it could be read is
         // placed by recovering again from the plan, once the drive is back.
-        for unread in crate::io::place_recording_reporting(e, &plan, takes, &placed).1 {
+        for unread in crate::io::place_recording_reporting(e, &plan, takes, &placed, stopped).1 {
             if unread.managed {
                 keep_plan.get_or_insert(PlanKept::Away);
             }
@@ -608,6 +623,7 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 /// Media Folder take, `keep_plan` says why a later recovery may still place it ([`why_kept`]); it
 /// stays empty when none can. When the plan's start lies beyond ±[`MAX_POSITION`], none of its
 /// takes is placed: each is added to `skipped`, its file untouched, and `None` is returned.
+/// `stopped` is set from the same read of the plan: whether a Stop the user asked for kept it.
 fn unfinished_takes(
     e: &Engine,
     left: &Leftover,
@@ -615,8 +631,12 @@ fn unfinished_takes(
     s: &Session,
     skipped: &mut Vec<String>,
     keep_plan: &mut Option<PlanKept>,
+    stopped: &mut bool,
 ) -> Option<(Recording, Vec<(soundcraft_model::TrackId, PathBuf)>, Vec<PathBuf>)> {
-    let plan = unfinished_plan(left)?;
+    // The plan and its mark come from one read: a second read that failed would otherwise place a
+    // plan a Stop kept by the cut-off rule.
+    let (plan, plan_stopped) = unfinished_plan(left)?;
+    *stopped = plan_stopped;
     // A start off the timeline is a damaged plan: placing the takes at the nearest end instead
     // would overwrite what is there, so they are left where they are and reported.
     if !(-MAX_POSITION..=MAX_POSITION).contains(&plan.start) {
@@ -772,9 +792,12 @@ fn find_next_part(part: &Path, previous: &Path, managed: bool, mut exists: impl 
     Ok(false)
 }
 
-/// The plan of the recording that never finished in `left`.
-fn unfinished_plan(left: &Leftover) -> Option<Recording> {
-    serde_json::from_str(&std::fs::read_to_string(left.dir.join(RECORDING)).ok()?).ok()
+/// The plan of the recording that never finished in `left`, and whether a Stop the user asked for
+/// kept it (a take Stop couldn't read) rather than a crash cutting the pass off.
+fn unfinished_plan(left: &Leftover) -> Option<(Recording, bool)> {
+    let plan: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(left.dir.join(RECORDING)).ok()?).ok()?;
+    let stopped = plan.get(STOPPED_PLAN).and_then(serde_json::Value::as_bool).unwrap_or(false);
+    Some((serde_json::from_value(plan).ok()?, stopped))
 }
 
 /// The Media Folders `e` has in use that are connected.
@@ -1352,14 +1375,14 @@ mod tests {
             let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: file, channels: 1 }] };
             let root = dir.join("Plan");
             let mut a = Autosave::create(&root, "Vox").unwrap();
-            a.write(t.session(), Some(&song), Some(&plan)).unwrap();
+            a.write(t.session(), Some(&song), Some((&plan, false))).unwrap();
             drop(a);
             let mut placed = Engine::default();
             recover(&mut placed, &leftovers(&root)[0]).unwrap();
             assert_eq!(placed.session().sources.len(), 1);
             let root = dir.join("PlanAgain");
             let mut a = Autosave::create(&root, "Vox").unwrap();
-            a.write(placed.session(), placed.path.as_deref(), Some(&plan)).unwrap();
+            a.write(placed.session(), placed.path.as_deref(), Some((&plan, false))).unwrap();
             drop(a);
             let mut again = Engine::default();
             recover(&mut again, &leftovers(&root)[0]).unwrap();
@@ -1546,6 +1569,48 @@ mod tests {
         let mut again = Engine::default();
         recover(&mut again, &leftovers(&root)[0]).unwrap();
         assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 480)], 1), "placed once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crash early in the first pass of a loop recording is no choice to discard the take:
+    /// recovery places the partial pass from the loop start, however short it is.
+    #[test]
+    fn a_loop_take_cut_off_early_in_its_first_pass_is_placed_on_recovery() {
+        use crate::io::Take;
+        let dir = folder("autosave-loop-take");
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        let track =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
+        std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+        // 480 samples of a 4,800-sample loop, a tenth of the first pass.
+        let audio: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
+        std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 480).unwrap(), audio].concat()).unwrap();
+        let plan = Recording {
+            start: 48_000,
+            pass: Some(4_800),
+            punch: Some(soundcraft_time::Range::new(48_000, 52_800)),
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+        };
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(plan.clone()));
+        drop(w);
+        let left = leftovers(&root);
+        let mut r = Engine::default();
+        recover(&mut r, &left[0]).unwrap();
+        let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+        assert_eq!(clips, [(48_000, 480)], "the partial first pass is placed");
+        discard(&left[0]);
+        // The same plan kept by a Stop the user asked for (its take couldn't be read then) keeps
+        // the Stop's rule: a first pass stopped before its middle is not placed.
+        let w = Autosaver::new(root.clone());
+        w.write_plan(e.session_arc(), None, Some(plan), true);
+        drop(w);
+        let mut stopped = Engine::default();
+        recover(&mut stopped, &leftovers(&root)[0]).unwrap();
+        assert!(stopped.session().track(track).unwrap().clips().is_empty(), "a Stop's plan keeps the Stop's rule");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

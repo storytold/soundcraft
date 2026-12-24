@@ -44,12 +44,14 @@ impl SoundApp {
         self.engine.is_dirty() || !self.editor_states.is_empty() || !self.editor_instrument_params.is_empty()
     }
 
-    /// Every two minutes, copy a modified session to the autosave folder (not while recording).
+    /// Every two minutes, copy a modified session, or one with a take waiting to be placed, to the
+    /// autosave folder (not while recording).
     /// Timed by the wall clock: egui's stands still while the window is hidden.
     pub(crate) fn autosave(&mut self) {
         let Some(dir) = self.autosave_dir.clone() else { return };
         let last = *self.last_autosave.get_or_insert_with(std::time::Instant::now);
-        if last.elapsed().as_secs() < 120 || !self.has_unsaved_changes() || self.engine.transport.recording {
+        // A take plan waiting for recovery is written again too, in case its last write failed.
+        if last.elapsed().as_secs() < 120 || (!self.has_unsaved_changes() && self.take_plan.is_none()) || self.engine.transport.recording {
             return;
         }
         self.last_autosave = Some(std::time::Instant::now());
@@ -75,11 +77,28 @@ impl SoundApp {
         }
     }
 
+    /// Write what a Stop the user asked for left, and wait for it: the autosave of the pass holds
+    /// its plan with no Stop's mark, and a crash before the next write would recover the take as
+    /// one cut off. With nothing to keep, the folder goes.
+    pub(super) fn autosave_after_stop(&mut self) {
+        let Some(root) = self.autosave_dir.clone() else { return };
+        if self.engine.is_dirty() || self.take_plan.is_some() {
+            self.queue_autosave(root);
+        } else {
+            self.autosaved_rev = self.engine.revision;
+            self.release_autosave(false);
+        }
+        if let Some(Err(e)) = self.autosaver.as_ref().map(soundcraft_engine::autosave::Autosaver::flush) {
+            self.ui.status = crate::localized_format!("{status} Autosave failed: {e}", status = self.ui.status, e = e);
+        }
+    }
+
     /// Hand the session to the autosaver for its folder under `root`.
     pub(super) fn queue_autosave(&mut self, root: std::path::PathBuf) {
         self.autosaved_rev = self.engine.revision;
         let w = self.autosaver.get_or_insert_with(|| soundcraft_engine::autosave::Autosaver::new(root));
-        w.write(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone());
+        let stopped = self.take_plan_stopped && !self.engine.transport.recording;
+        w.write_plan(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone(), stopped);
     }
 
     /// Write the session to its own folder under `root` and wait for it; false when that failed.
