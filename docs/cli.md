@@ -203,11 +203,15 @@ cargo run --release -p soundcraft-cli --example phase1-runner -- --app target/re
 
 | Step | What it does | PASS when |
 |---|---|---|
-| `crash` | Edits a session (two tracks, volumes, a marker), waits for the autosave, kills the app it started, starts it again on the same settings folder and asks you to click Recover | the recovered `session.inspect` (`detail: "full"`, ignoring `path`, `dirty`, `undo`, `redo` and each source's `path`, which moves into the autosave folder) equals the one taken before the kill |
-| `dropouts` | Opens the output at 48 kHz and 256 samples, plays the session, calls `audio.health {reset: true}` five seconds into playback and reads it a second before the end (or after `--seconds`) | `xruns` and `late_callbacks` are both 0 and the output ran callbacks; `worst_load` and the device are printed. A run whose output did not open at 256 frames and 48 kHz (or fell back to the silent clock) counts as `FAIL` |
+| `crash` | Edits a session (two tracks, volumes, a marker), waits for the autosave, kills the app it started, starts it again on the same settings folder and asks you to click Recover | the recovered `session.inspect` (`detail: "full"`, ignoring `path`, `dirty`, `undo`, `redo` and each source's `path`, which moves into the autosave folder; the notes of MIDI clips come from `clip.inspect`) equals the one taken before the kill |
+| `dropouts` | Opens the output at 48 kHz and 256 samples, plays the session, calls `audio.health {reset: true}` five seconds into playback and reads it a second before the end (or after `--seconds`) | `xruns` and `late_callbacks` are both 0 and the output ran callbacks; `worst_load` and the device are printed. A run whose output did not open at 256 frames and 48 kHz (or fell back to the silent clock), or in which playback was stopped, looped or the output opened again, counts as `FAIL` |
 
 Both steps run on the typical test project (#2880), which the runner builds itself: 2 minutes, 10 tracks.
 `--tracks 100` builds the big one from the same parts, and `--session FILE` takes a session of your own.
+The built project plays quietly (a Master fader at -40 dB); a session of your own plays as loud as it is.
+For the packaged macOS app, `--app` is `SoundCraft.app/Contents/MacOS/SoundCraft`. Ctrl-C leaves the
+scratch folder (`soundcraft-phase1…`, a few hundred MB) in the temp folder, and ending only the runner
+leaves the app open.
 On Windows, ASIO4ALL and WASAPI can report 0 `xruns` while
 callbacks run late: read `late_callbacks`, not only `xruns`. Close other audio programs first and
 say which device ran in your report (`audio.health` names it). Some devices run at one buffer size

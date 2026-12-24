@@ -113,9 +113,11 @@ impl App {
         self.call("engine.execute", json!({"command": command, "params": params}))
     }
 
-    fn require_playing(&mut self, hint: &str) -> Result<(), Fail> {
-        let playing = self.call("ui.inspect", json!({}))?["playing"].as_bool().unwrap_or(false);
-        if playing { Ok(()) } else { Err(Fail::Reading(format!("the transport is not playing ({hint})"))) }
+    /// Where the playhead is, in samples; an error when the transport stands still.
+    fn require_playing(&mut self, hint: &str) -> Result<f64, Fail> {
+        let ui = self.call("ui.inspect", json!({}))?;
+        let at = ui["position"].as_f64().filter(|_| ui["playing"] == true);
+        at.ok_or_else(|| Fail::Reading(format!("the transport is not playing ({hint})")))
     }
 
     /// The document as `session.inspect` reports it, without what recovering changes on purpose
@@ -128,13 +130,21 @@ impl App {
         for source in v["sources"].as_array_mut().into_iter().flatten() {
             source.as_object_mut().map(|o| o.remove("path"));
         }
+        // The session view only counts a MIDI clip's notes; the clip's own view lists them.
+        for clip in v["tracks"].as_array_mut().into_iter().flatten().filter_map(|t| t["clips"].as_array_mut()).flatten() {
+            if clip.get("notes").is_some() {
+                *clip = self.run("clip.inspect", json!({"clip": clip["id"]}))?;
+            }
+        }
         Ok(v)
     }
 }
 
-/// Forwards each line a stream prints.
+/// Forwards each line a stream prints, also one that isn't UTF-8.
 fn forward(stream: impl std::io::Read + Send + 'static, lines: std::sync::mpsc::Sender<String>) {
-    std::thread::spawn(move || BufReader::new(stream).lines().map_while(Result::ok).for_each(|l| drop(lines.send(l))));
+    std::thread::spawn(move || {
+        BufReader::new(stream).split(b'\n').map_while(Result::ok).for_each(|l| drop(lines.send(String::from_utf8_lossy(&l).into_owned())));
+    });
 }
 
 /// The two lines the app prints once its control channel is up. If the app ends first, its own
@@ -167,6 +177,9 @@ fn session_file(args: &Args, scratch: &Path) -> Result<PathBuf, Fail> {
     let sources = scratch.join("sources");
     std::fs::create_dir(&sources).map_err(|e| Fail::Setup(format!("{}: {e}", sources.display())))?;
     let mut engine = typical_session::build(&sources, args.tracks - OTHER_TRACKS);
+    // Many tracks of the same tones add up to far over full scale: played quietly, at the same load (the Master comes last).
+    let master = engine.execute("track.new", &json!({"kind": "master"})).map_err(|e| Fail::Setup(format!("track.new: {e}")))?["tracks"][0].clone();
+    engine.execute("mix.volume", &json!({"tracks": [master], "db": -40})).map_err(|e| Fail::Setup(format!("mix.volume: {e}")))?;
     let file = scratch.join("project").join("typical.scraft");
     std::fs::create_dir(scratch.join("project")).map_err(|e| Fail::Setup(format!("{}: {e}", file.display())))?;
     engine.execute("session.save", &json!({"path": file})).map_err(|e| Fail::Setup(format!("session.save: {e}")))?;
@@ -176,7 +189,7 @@ fn session_file(args: &Args, scratch: &Path) -> Result<PathBuf, Fail> {
 /// Starts the app with its settings in `config`, a control channel, and `session` open.
 fn launch(args: &Args, config: &Path, no_audio: bool, session: Option<&Path>) -> Result<App, Fail> {
     let mut cmd = Command::new(&args.app);
-    cmd.env("SOUNDCRAFT_CONFIG_DIR", config).args(["--control", "0"]);
+    cmd.env("SOUNDCRAFT_CONFIG_DIR", config).args(["--control", "0", "--no-update-check"]);
     if no_audio {
         cmd.arg("--no-audio");
     }
@@ -198,7 +211,14 @@ fn launch(args: &Args, config: &Path, no_audio: bool, session: Option<&Path>) ->
         }
     };
     let remote = Remote::control(&ControlTarget { host: None, port }, Some(token));
-    Ok(App { child, remote })
+    let mut app = App { child, remote };
+    // The app only logs a session it can't read, and starts with an empty one.
+    if let Some(file) = session
+        && app.call("session.inspect", json!({}))?["path"].is_null()
+    {
+        return Err(Fail::Setup(format!("the app did not open {}", file.display())));
+    }
+    Ok(app)
 }
 
 /// Waits until the autosave folder holds the edits (the writer runs at most once a second).
@@ -224,23 +244,38 @@ fn crash(args: &Args) -> Step5or6 {
         let track = app.run("track.new", json!({"name": name}))?["tracks"][0].clone();
         app.run("mix.volume", json!({"tracks": [track], "db": db}))?;
     }
-    app.run("markers.add", json!({"name": "Crash test marker", "at": {"seconds": 5}}))?;
+    // Its own name, so a session that was used here before doesn't already hold it.
+    let marker = format!("Crash test marker {}", std::process::id());
+    app.run("markers.add", json!({"name": marker, "at": {"seconds": 5}}))?;
     let before = app.document()?;
     // The last edit, so the autosave on disk is complete (the writer may hold earlier edits back for a second).
-    wait_for_autosave(&scratch.0, "Crash test marker")?;
+    wait_for_autosave(&scratch.0, &marker)?;
     drop(app); // kills the process the runner started, as a crash would
     let mut app = launch(args, &scratch.0, true, None)?;
     println!("The app asks to recover unsaved work. Click Recover in its window, then press Enter here.");
-    std::io::stdin().lock().read_line(&mut String::new()).map_err(|e| Fail::Setup(e.to_string()))?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).map_err(|e| Fail::Setup(e.to_string()))?;
+    if !line.ends_with('\n') {
+        return Err(Fail::Setup("the input ended before Enter, so nobody confirmed the recovery: run this step in a terminal".into()));
+    }
     let after = app.document()?;
     if before == after { Ok("the recovered session equals the one before the kill".into()) } else { Err(Fail::Reading(diff(&before, &after))) }
 }
 
-/// The first top-level key of the two documents that differs, with both values.
+/// The first place where the two documents differ, with both values (the start of long ones).
 fn diff(before: &Value, after: &Value) -> String {
-    let keys = before.as_object().into_iter().flat_map(|o| o.keys());
-    let key = keys.into_iter().find(|k| before.get(k.as_str()) != after.get(k.as_str()));
-    key.map_or_else(|| "the documents differ".into(), |k| format!("`{k}` differs: before {} after {}", before[k.as_str()], after[k.as_str()]))
+    fn first(path: &str, a: &Value, b: &Value) -> Option<String> {
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) if x.keys().eq(y.keys()) => {
+                x.iter().find_map(|(k, v)| first(&format!("{path}/{k}"), v, &y[k.as_str()]))
+            }
+            (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+                x.iter().zip(y).enumerate().find_map(|(i, (v, w))| first(&format!("{path}/{i}"), v, w))
+            }
+            _ => (a != b).then(|| format!("`{path}` differs: before {:.200} after {:.200}", a.to_string(), b.to_string())),
+        }
+    }
+    first("", before, after).unwrap_or_else(|| "the documents differ".into())
 }
 
 fn dropouts(args: &Args, seconds: Option<u64>) -> Step5or6 {
@@ -260,11 +295,13 @@ fn dropouts(args: &Args, seconds: Option<u64>) -> Step5or6 {
     let device = app.run("ui.audio_device", json!({"sample_rate": 48000, "buffer_size": 256}))?;
     app.run("transport.play", json!({}))?;
     std::thread::sleep(Duration::from_secs(WARM_UP));
-    app.require_playing("is the session empty, or the output closed?")?;
+    let from = app.require_playing("is the session empty, or the output closed?")?;
     app.call("audio.health", json!({"reset": true}))?;
+    let started = Instant::now();
     std::thread::sleep(Duration::from_secs(seconds));
-    app.require_playing("playback ended before the run did: use a longer session or a shorter --seconds")?;
+    let to = app.require_playing("playback ended before the run did: use a longer session or a shorter --seconds")?;
     let h = app.call("audio.health", json!({}))?;
+    let ran = started.elapsed().as_secs_f64();
     app.run("transport.stop", json!({}))?;
     let _ = app.call("app.quit", json!({}));
     let (xruns, late, callbacks) = (h["health"]["xruns"].as_u64(), h["health"]["late_callbacks"].as_u64(), h["health"]["callbacks"].as_u64());
@@ -279,6 +316,13 @@ fn dropouts(args: &Args, seconds: Option<u64>) -> Step5or6 {
     }
     if callbacks.unwrap_or(0) == 0 {
         return Err(Fail::Reading(format!("the output ran no callbacks, so this run does not count: {summary}")));
+    }
+    // The counters start again when the output is opened again, and run on while the transport stands still.
+    let (played, heard) = ((to - from) / rate as f64, callbacks.unwrap_or(0) as f64 * 256.0 / 48_000.0);
+    if played < ran - 1.0 || heard < ran * 0.98 {
+        return Err(Fail::Reading(format!(
+            "in {ran:.1} s the playhead moved {played:.1} s and the output asked for {heard:.1} s of audio (was playback stopped, looped, or the output opened again?), so this run does not count: {summary}"
+        )));
     }
     if (xruns, late) == (Some(0), Some(0)) { Ok(summary) } else { Err(Fail::Reading(summary)) }
 }
