@@ -8,6 +8,7 @@ impl SoundApp {
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
+        self.export_edits.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
@@ -133,7 +134,7 @@ impl SoundApp {
             return Ok((true, None));
         }
         let message = crate::localization::text("Could not preserve the unplaced recording. The session was not changed.").to_owned();
-        self.ui.status = message.clone();
+        self.ui.say(message.clone());
         Err(message)
     }
 
