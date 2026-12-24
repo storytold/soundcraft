@@ -2926,7 +2926,7 @@ fn a_pass_stopped_before_the_audio_thread_heard_of_it_ends_at_its_start() {
     st.fill(&mut out, 2);
     assert_eq!(feed.stopped_at(pass), Some(48_000), "not where the playhead stood before");
     assert_eq!(feed.stopped_rendered_at(pass), Some(48_000), "nor how far that one had got");
-    assert!(feed.stopped_at_its_start());
+    assert!(feed.stopped_before_it_ran());
     let mut rec = Vec::new();
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| (e.data1, e.at)).collect::<Vec<_>>(), [(60, 48_000)]);
@@ -2946,7 +2946,7 @@ fn a_pass_stopped_within_the_first_output_latency_has_left_its_start() {
     tx.send(Cmd::Recording(false, pass)).unwrap();
     st.fill(&mut out, 2);
     assert_eq!(feed.stopped_at(pass), Some(48_000));
-    assert!(!feed.stopped_at_its_start());
+    assert!(!feed.stopped_before_it_ran());
 }
 
 #[test]

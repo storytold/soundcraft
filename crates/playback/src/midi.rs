@@ -193,6 +193,8 @@ pub struct MidiFeed {
     stop_at: AtomicI64,
     /// Where the render position stood then: how far the transport had got.
     stop_rendered: AtomicI64,
+    /// The transport had not started for that pass.
+    stop_unstarted: AtomicBool,
     stop_pass: AtomicU64,
     /// A clock set by a test in place of the real one (`i64::MIN`: the real one).
     #[cfg(test)]
@@ -224,6 +226,7 @@ impl Default for MidiFeed {
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             stop_at: AtomicI64::new(0),
             stop_rendered: AtomicI64::new(0),
+            stop_unstarted: AtomicBool::new(false),
             stop_pass: AtomicU64::new(0),
             #[cfg(test)]
             test_clock: AtomicI64::new(i64::MIN),
@@ -538,9 +541,11 @@ impl MidiFeed {
     /// pass that ran to the end of its range from one stopped just before (the heard position
     /// alone cannot: it is held at the first position heard, and lags by the output latency at the
     /// transport speed of the capture).
-    pub(crate) fn capture_done(&self, pass: u64, at: Samples, rendered: Samples) {
+    /// `unstarted`: the transport had not started for the pass.
+    pub(crate) fn capture_done(&self, pass: u64, at: Samples, rendered: Samples, unstarted: bool) {
         self.stop_at.store(at, Ordering::Release);
         self.stop_rendered.store(rendered, Ordering::Release);
+        self.stop_unstarted.store(unstarted, Ordering::Release);
         self.stop_pass.store(pass, Ordering::Release);
         // The last pass that was ended: its cutoff goes, before the UI can see the answer and
         // begin another pass.
@@ -566,13 +571,10 @@ impl MidiFeed {
     }
 
     /// UI thread: whether the last pass, begun from stop ([`Self::begin_pass_from`]), was
-    /// confirmed as ended before the transport had moved for it: neither the render position nor
-    /// the heard one has left the start. A loop pass can stand there again after a round; the take
-    /// then holds a [`RecordedMidi::WRAP`].
-    pub fn stopped_at_its_start(&self) -> bool {
+    /// confirmed as ended before the audio thread had started the transport for it.
+    pub fn stopped_before_it_ran(&self) -> bool {
         let pass = self.passes.load(Ordering::Acquire);
-        let start = self.pass_start();
-        pass > 0 && start.is_some() && self.stopped_at(pass) == start && self.stopped_rendered_at(pass) == start
+        self.stopped_rendered_at(pass).is_some() && self.stop_unstarted.load(Ordering::Acquire)
     }
 
     /// Whether the audio thread has seen the end of `pass` ([`Self::end_pass`]) and has written
