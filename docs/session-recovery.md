@@ -2,8 +2,10 @@
 
 SoundCraft keeps the last ten replaced session files in the project's `Backups`
 folder. For unsaved work the desktop autosaver also keeps up to ten distinct
-checkpoints per open recovery folder. Changes are coalesced in the background,
-normally about once a second during editing. A checkpoint takes longer when
+checkpoints per open recovery folder. At least four slots follow the newest
+edits. During continuous editing, the others keep restore points around one,
+five and thirty minutes back. The exact ages depend on when edits were made.
+The writer combines changes, normally saving about once a second. It takes longer when
 new audio has to be written. The most recent edits may still be in memory
 when power fails.
 
@@ -22,15 +24,19 @@ when power fails.
    plan can stay on disk marked as handled so it stops prompting on startup.
    An older, unnumbered backup also stays on disk marked as handled.
    A fresh autosave can replace a single fully recovered checkpoint.
-4. Saving an earlier edit leaves the newer work available. If a Media Folder
-   is offline, keep your partial recovery with **Save As**, reconnect the
-   folder and restart SoundCraft. Reopen the same checkpoint you used the
+4. When a recovered project has missing audio, **Save As** keeps the
+   recovery files and shows the folder path. Once you save the newest
+   version successfully, that recovery stops appearing at startup. Keep
+   the folder until you have checked your saved project. A failed save
+   or saving an earlier version leaves the newest version available.
+5. If a take was skipped or is still pending, the startup prompt stays
+   available. Save your partial recovery, reconnect any offline Media
+   Folder and restart SoundCraft. Reopen the same checkpoint you used the
    first time. Choose **Recover** for the newest version, or expand
    **Earlier versions** and select the same version number for an older edit.
    Later edits stay in your saved copy. Save this second recovery separately
    and reapply any later edits you want to keep.
-   A failed save or incomplete recovery leaves the original history available.
-   **Discard** followed by **Delete all recovery versions** removes the whole
+6. **Discard** followed by **Delete all recovery versions** removes the whole
    history. Use it only when you no longer need any version or take. If the
    folder contains a separate project or files SoundCraft cannot identify,
    it leaves the folder in place. Save recovered projects outside this folder.
@@ -46,8 +52,8 @@ project, recordings and externally linked media on another device.
 ## What survives an interrupted write
 
 The writer syncs new audio before publishing a numbered directory containing
-the session, its original path, the project file length and any recording
-plan. A BLAKE3 checksum covers all four fields. Recovery skips incomplete
+the session, its original path, the project file length, the base for relative
+media paths and any recording plan. A BLAKE3 checksum covers these fields. Recovery skips incomplete
 staging directories and checkpoints that fail verification.
 An earlier checkpoint can still reference a previous take after undo. The
 writer retires shared audio only when the last retained checkpoint referencing

@@ -106,6 +106,52 @@ fn every_change_is_autosaved_within_a_second() {
 }
 
 #[test]
+fn saving_with_missing_audio_announces_the_retained_folder_once() {
+    use egui::accesskit::{Live, Role};
+    use soundcraft_engine::{Engine, autosave::Autosaver, io};
+    let _one = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Recovery");
+    let project = dir.path().join("Source/Song.scraft");
+    let mut e = Engine::default();
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 480]] };
+    io::add_source(e.session_mut(), "Vocal", audio, None, soundcraft_model::FileFormat::Wav);
+    io::save_session(&mut e, project.to_str().unwrap()).unwrap();
+    let writer = Autosaver::new(root.clone());
+    writer.write(e.session_arc(), e.path.clone(), None);
+    writer.flush().unwrap();
+    drop(writer);
+    drop(e);
+    std::fs::rename(dir.path().join("Source/Audio Files"), dir.path().join("Offline")).unwrap();
+    let left = leftovers(&root).remove(0);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            launch(&root),
+        );
+    h.run_steps(3);
+    h.get_by_label("Recover").click();
+    h.run_steps(3);
+    assert!(h.state().engine.path.is_none());
+    assert!(h.state_mut().run("session.save_as", json!({"path":project.join("Blocked.scraft")})).is_err());
+    assert!(leftovers(&root).contains(&left));
+    let result = h.state_mut().run("session.save_as", json!({"path":dir.path().join("Copy.scraft")})).unwrap();
+    assert_eq!(result["recovery_folder"], json!(left.dir));
+    assert_eq!(result["recovery_acknowledged"], true);
+    h.run_steps(3);
+    let notice = &h.state().ui.status;
+    assert!(notice.contains(&*left.dir.to_string_lossy()), "{notice}");
+    let status = h.get_by_role_and_label(Role::Status, notice.as_str());
+    assert_eq!(status.accesskit_node().data().live(), Some(Live::Polite));
+    assert!(left.dir.join("session.scraft").is_file());
+    assert!(eventually(|| leftovers(&root).is_empty()));
+    assert!(h.state_mut().run("session.save", json!({})).unwrap().get("recovery_folder").is_none());
+}
+
+#[test]
 fn recovering_keeps_the_unsaved_work_it_replaces() {
     let _one = one_at_a_time();
     let dir = folder("recovery-replace");

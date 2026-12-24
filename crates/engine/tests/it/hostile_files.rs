@@ -141,8 +141,8 @@ fn track_preset(dir: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
 }
 
-/// An autosave folder under `root` left by a crash during a recording, with its take file.
-fn crashed_recording(root: &Path) -> (PathBuf, Value, PathBuf, Vec<u8>) {
+/// The session, plan and take file left by a crash during a recording.
+fn crashed_recording(root: &Path) -> (Engine, Value, PathBuf, Vec<u8>) {
     let mut e = Engine::default();
     let track = e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
     let take = root.join(io::sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
@@ -151,12 +151,15 @@ fn crashed_recording(root: &Path) -> (PathBuf, Value, PathBuf, Vec<u8>) {
     let take_bytes = [craft_audio::wav_float_header(48_000, 2, 100).unwrap(), audio].concat();
     let plan = json!({"start": 48_000, "pass": 0, "punch": {"start": 0, "end": 96_000}, "rate": 48_000,
         "takes": [{"track": track, "path": take, "channels": 2}]});
-    let plan: io::Recording = serde_json::from_value(plan).unwrap();
+    (e, plan, take, take_bytes)
+}
+
+// A numbered checkpoint covers the plan with its checksum. Put the damaged
+// values in the checkpoint itself so recovery has to validate them.
+fn write_checkpoint(root: &Path, e: &Engine, plan: Value) {
     let w = autosave::Autosaver::new(root.to_path_buf());
-    w.write(e.session_arc(), None, Some(plan.clone()));
-    drop(w);
-    let dir = autosave::leftovers(root)[0].dir.clone();
-    (dir, serde_json::to_value(plan).unwrap(), take, take_bytes)
+    w.write(e.session_arc(), None, Some(serde_json::from_value(plan).unwrap()));
+    w.flush().unwrap();
 }
 
 fn picks() -> impl Strategy<Value = Vec<(u32, u8)>> {
@@ -169,10 +172,10 @@ fn a_damaged_recording_start_is_recovered_onto_the_timeline() {
     for start in [i64::MIN, -MAX_POSITION - 1, MAX_POSITION + 1, i64::MAX] {
         let base = scratch("start");
         let root = base.path().join("Autosave");
-        let (dir, mut plan, take, take_bytes) = crashed_recording(&root);
+        let (session, mut plan, take, take_bytes) = crashed_recording(&root);
         plan["start"] = json!(start);
         plan["punch"] = Value::Null;
-        std::fs::write(dir.join("recording.json"), plan.to_string()).unwrap();
+        write_checkpoint(&root, &session, plan);
         std::fs::write(&take, &take_bytes).unwrap();
         let mut e = Engine::default();
         let skipped = autosave::recover(&mut e, &autosave::leftovers(&root)[0]).unwrap();
@@ -188,10 +191,10 @@ fn a_recording_start_at_either_end_of_the_timeline_is_still_placed() {
     for start in [-MAX_POSITION, MAX_POSITION] {
         let base = scratch("end");
         let root = base.path().join("Autosave");
-        let (dir, mut plan, take, take_bytes) = crashed_recording(&root);
+        let (session, mut plan, take, take_bytes) = crashed_recording(&root);
         plan["start"] = json!(start);
         plan["punch"] = Value::Null;
-        std::fs::write(dir.join("recording.json"), plan.to_string()).unwrap();
+        write_checkpoint(&root, &session, plan);
         std::fs::write(&take, &take_bytes).unwrap();
         let mut e = Engine::default();
         let skipped = autosave::recover(&mut e, &autosave::leftovers(&root)[0]).unwrap();
@@ -204,9 +207,9 @@ fn a_recording_start_at_either_end_of_the_timeline_is_still_placed() {
 fn a_take_with_an_impossible_channel_count_is_left_as_it_was() {
     let base = scratch("channels");
     let root = base.path().join("Autosave");
-    let (dir, mut plan, take, take_bytes) = crashed_recording(&root);
+    let (session, mut plan, take, take_bytes) = crashed_recording(&root);
     plan["takes"][0]["channels"] = json!(usize::MAX);
-    std::fs::write(dir.join("recording.json"), plan.to_string()).unwrap();
+    write_checkpoint(&root, &session, plan);
     std::fs::write(&take, &take_bytes).unwrap();
     let mut e = Engine::default();
     let skipped = autosave::recover(&mut e, &autosave::leftovers(&root)[0]).unwrap();
@@ -324,7 +327,13 @@ proptest! {
     ) {
         let base = scratch("recovery");
         let root = base.path().join("Autosave");
-        let (dir, plan, take, mut take_bytes) = crashed_recording(&root);
+        let (session, plan, take, mut take_bytes) = crashed_recording(&root);
+        // Legacy folders can carry arbitrary (even truncated) plan bytes without a checksum.
+        let dir = root.join("Legacy autosave");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("lock"), "").unwrap();
+        std::fs::write(dir.join("origin"), "").unwrap();
+        std::fs::write(dir.join("session.scraft"), session.session().to_json().unwrap()).unwrap();
         let picks: Vec<_> = picks.into_iter().filter(|(at, _)| {
             let mut all = Vec::new();
             paths(&plan, String::new(), &mut all);

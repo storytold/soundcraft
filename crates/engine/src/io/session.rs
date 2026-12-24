@@ -52,8 +52,8 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     // Saving a recovered document as a copy also completes recovery. A
     // background copy, a failed write or a scoped agent must not retire it.
     if recovery
-        && let Some(left) = e.recovered.as_ref()
-        && left.retire_saved(&p, e.session())
+        && let Some(recovered) = e.recovered.as_ref()
+        && recovered.saved(&p, e.session())
     {
         e.recovered = None;
         e.recovery_dirs.clear();

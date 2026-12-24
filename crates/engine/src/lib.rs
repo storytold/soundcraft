@@ -560,7 +560,7 @@ pub struct Engine {
     dirty: bool,
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
-    pub(crate) recovered: Option<autosave::Leftover>,
+    pub(crate) recovered: Option<autosave::Recovery>,
     /// Project directories created during recovery whose names still need a directory sync.
     pub(crate) recovery_dirs: std::collections::BTreeSet<std::path::PathBuf>,
     /// Whether the session's file no longer holds `saved`: a command replaced it with something else.
