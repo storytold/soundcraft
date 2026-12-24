@@ -197,6 +197,10 @@ impl SoundApp {
                     "Couldn't keep the open session's unsaved changes, so nothing was recovered. Save the open session, then recover again.",
                 )
                 .into();
+                // The window took it off the list, so offer it again once the session is saved.
+                if !self.leftovers.contains(left) {
+                    self.leftovers.insert(0, left.clone());
+                }
                 return;
             }
             keep_current = true;

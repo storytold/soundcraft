@@ -4168,6 +4168,7 @@ fn recover_keeps_the_open_session_when_its_changes_can_not_be_autosaved() {
     assert!(has(&app, "Mine") && !has(&app, "Earlier"), "{}", app.ui.status);
     assert!(app.ui.status.contains("nothing was recovered"), "{}", app.ui.status);
     assert_eq!(soundcraft_engine::autosave::leftovers(&root).len(), 1, "the work to recover is still there");
+    assert_eq!(app.leftovers, left, "and it is offered again");
 
     let mut app = edited("Mine");
     let other = dir.path().join("Other");
