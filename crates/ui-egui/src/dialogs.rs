@@ -1929,7 +1929,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
         }
     });
     if save {
-        let clean = soundcraft_engine::io::sanitize_name(&name);
+        let clean = crate::panels::preset_name(&name);
         // The name the engine stores: a blank one falls back to the file name.
         let stored_name = if name.trim().is_empty() { clean.as_str() } else { name.trim() };
         let path = dir.join(format!("{clean}.json"));

@@ -1,4 +1,6 @@
 use super::render::sanitize_name;
+#[cfg(not(target_arch = "wasm32"))]
+use super::render::{numbered, with_ending};
 use super::{
     Arc, AudioBuffer, ChannelFormat, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Result, Samples, Session, Source, SourceAudio,
     SourceId, TrackId, TrackKind, Value, file_found, file_key, json, read_file, stored_path,
@@ -629,7 +631,7 @@ fn length_at(path: &Path, rate: u32) -> Length {
 fn new_wav(dir: &Path, stem: &str, named: &std::collections::HashSet<String>) -> Result<(PathBuf, super::OpenFile)> {
     let stem = sanitize_name(stem);
     for n in 1..=10_000u32 {
-        let path = if n == 1 { dir.join(format!("{stem}.wav")) } else { dir.join(format!("{stem}-{n}.wav")) };
+        let path = dir.join(with_ending(&stem, &numbered(n, "wav")));
         if path.file_name().and_then(OsStr::to_str).is_some_and(|name| named.contains(&super::fold_case(name))) {
             continue;
         }

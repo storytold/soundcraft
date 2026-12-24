@@ -613,7 +613,8 @@ pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::
     if std::fs::symlink_metadata(&target).is_ok_and(|meta| !meta.file_type().is_file()) {
         return Err(std::io::Error::other("the preset is not a regular file"));
     }
-    let staged = dir.join(format!(".{name}.json.{}.tmp", std::process::id()));
+    let ending = format!(".json.{}.tmp", std::process::id());
+    let staged = dir.join(format!("{}{ending}", soundcraft_engine::io::fit_name(&format!(".{name}"), &ending)));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&staged)?;
     if let Err(error) = file.write_all(body.to_string().as_bytes()) {
         drop(file);
@@ -627,10 +628,16 @@ pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::
     })
 }
 
+/// `typed` as the name of a preset's file, without its `.json`.
+pub(crate) fn preset_name(typed: &str) -> String {
+    soundcraft_engine::io::fit_name(&soundcraft_engine::io::sanitize_name(typed), ".json").to_owned()
+}
+
 /// Saves a preset under the name that was typed, or as near as a file can have it (`AUX` as `_AUX`), and returns that
-/// name. Saving again under the same name updates the preset; one that got a `_` in front never replaces another's.
+/// name. Saving again under the same name updates the preset; one that got a `_` in front or was cut never replaces
+/// another's.
 pub(crate) fn save_preset_as(dir: &std::path::Path, typed: &str, body: &serde_json::Value) -> Result<String, String> {
-    let name = soundcraft_engine::io::sanitize_name(typed);
+    let name = preset_name(typed);
     if name != soundcraft_engine::io::name_part(typed) && std::fs::symlink_metadata(dir.join(format!("{name}.json"))).is_ok() {
         return Err(crate::localized_format!("{preset} already exists", preset = name));
     }
@@ -797,6 +804,11 @@ mod tests {
         }
         assert_eq!(level("Vox _bright__lead"), 6);
         assert_eq!(save("NUL", 4), Ok("_NUL".into()), "nothing is in the way");
+        // More bytes than a file name holds on Linux: cut, and what was cut never makes one preset of two.
+        let cut = save(&"か".repeat(100), 7).unwrap();
+        assert!(cut.len() + ".json".len() <= 255 && save(&"か".repeat(99), 8).is_err());
+        assert_eq!(save(&cut, 9), Ok(cut.clone()), "saved again under its own name");
+        assert_eq!(level(&cut), 9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

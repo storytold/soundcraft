@@ -1,7 +1,7 @@
 //! Crash-recovery copies of open sessions, one folder each, written in the background, and the
 //! recovery of the ones left behind with unsaved work.
 
-use crate::io::{Recording, followed_from, name_part, open_session_linked, sanitize_name, take_file, take_header, take_part};
+use crate::io::{Recording, followed_from, name_part, open_session_linked, sanitize_name, take_file, take_header, take_part, with_ending};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
 use soundcraft_model::{Session, SourceAudio, SourceId};
@@ -352,9 +352,9 @@ impl Autosave {
     /// same millisecond get folders of their own, never a shared one.
     fn create(root: &Path, name: &str) -> Result<Autosave> {
         let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
-        let base = format!("{} {stamp}-{}", sanitize_name(name), std::process::id());
+        let (name, stamp) = (sanitize_name(name), format!(" {stamp}-{}", std::process::id()));
         create_folder(root).map_err(|err| io_error(root, err))?;
-        let mut dir = root.join(&base);
+        let mut dir = root.join(with_ending(&name, &stamp));
         let mut n = 1;
         loop {
             // Not recursive, so a folder that already exists is reported and the next name tried.
@@ -366,7 +366,7 @@ impl Autosave {
                 Ok(()) => break,
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     n += 1;
-                    dir = root.join(format!("{base}-{n}"));
+                    dir = root.join(with_ending(&name, &format!("{stamp}-{n}")));
                 }
                 Err(err) => return Err(io_error(&dir, err)),
             }
@@ -423,7 +423,7 @@ impl Autosave {
                 Some((copy, name)) if copy.upgrade().is_some_and(|a| Arc::ptr_eq(&a, audio)) => name.clone(),
                 _ if written.contains_key(&Arc::as_ptr(audio)) => written.get(&Arc::as_ptr(audio)).cloned().unwrap_or_default(),
                 _ => {
-                    let name = format!("{} {}.wav", sanitize_name(&src.name), next);
+                    let name = with_ending(&sanitize_name(&src.name), &format!(" {next}.wav"));
                     next += 1;
                     fresh.push((name.clone(), Arc::clone(audio)));
                     name

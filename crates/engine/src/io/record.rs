@@ -836,6 +836,21 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A track whose name is longer than a file name can be on Linux records there, and its take can go on in more files.
+    #[test]
+    fn a_track_with_a_long_name_gets_take_files_that_can_be_made() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        armed(&mut e, &"か".repeat(100), "mono", "In 1");
+        let first = plan_takes(&e, &dir, 2).unwrap()[0].2.clone();
+        for file in [take_part(&first, 100), first] {
+            write_take(&file, 10);
+            assert!(file.file_name().unwrap().len() <= 255, "{file:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Two armed tracks whose names sanitize alike get different take files in one plan.
     #[test]
     fn tracks_whose_names_sanitize_alike_get_their_own_take_files() {
