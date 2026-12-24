@@ -580,7 +580,8 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
 /// malformed, repeated or out-of-range index, a value that is not a whole number, or more than
 /// one of `set`, `add` and `values` is refused and changes nothing. Returns `indices`, where each
 /// edited note sits after the re-sort, in the order the request named them, and `moved`,
-/// `[old, new]` for every note (edited or not) whose index changed.
+/// `[old, new]` for every note (edited or not) whose index changed. The notes are put in order by
+/// start and pitch with a stable sort, so notes that start together on one pitch keep their order.
 fn notes_velocity(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.notes_velocity";
     let id = clip_id(p, CMD)?;
@@ -633,7 +634,10 @@ fn notes_velocity(e: &mut Engine, p: &Value) -> Result<Value> {
         n.velocity = v.clamp(1, 127) as u8;
         edited.push(i);
     }
-    let new_of = sort_tracked(seq);
+    // Velocity and the tie-breakers channel and length stay out of the key: notes that start together
+    // on one pitch keep their stored order, whatever it is, so the last one (the one a synth plays,
+    // and the step shows) is still the last after the edit, as in `midi.step_set`.
+    let new_of = sort_notes_by(seq, |a| (a.start, a.pitch));
     let after: Vec<usize> = edited.iter().filter_map(|&i| new_of.get(i).copied()).collect();
     let moved: Vec<[usize; 2]> = new_of.iter().enumerate().filter(|(old, new)| old != *new).map(|(old, &new)| [old, new]).collect();
     Ok(json!({"changed": after.len(), "indices": after, "moved": moved, "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
@@ -652,11 +656,20 @@ pub(super) fn note_map(id: ClipId, new_of: impl IntoIterator<Item = Option<usize
 /// for release velocity) keep their order and each one's new place is known; `Sequence::sort` then
 /// finds the notes already in order and sorts only the controllers and SysEx.
 pub(super) fn sort_tracked(seq: &mut Sequence) -> Vec<usize> {
+    let new_of = sort_notes_by(seq, |a| (a.start, a.pitch, a.channel, a.length, a.velocity));
+    seq.sort();
+    new_of
+}
+
+/// Puts the notes in order by `key` with a stable sort, so notes it ties keep their places, and
+/// returns the new index of every note by its old index. An edit that leaves every note where it
+/// starts uses a key without velocity: of two notes that start together on one pitch, the next edit
+/// then finds the same one again. [`Sequence::sort`] would let them trade places.
+pub(super) fn sort_notes_by<K: Ord>(seq: &mut Sequence, key: impl Fn(&Note) -> K) -> Vec<usize> {
     let mut order: Vec<usize> = (0..seq.notes.len()).collect();
-    order.sort_by_key(|&i| seq.notes.get(i).map(|a| (a.start, a.pitch, a.channel, a.length, a.velocity)));
+    order.sort_by_key(|&i| seq.notes.get(i).map(&key));
     let sorted: Vec<Note> = order.iter().filter_map(|&i| seq.notes.get(i).copied()).collect();
     seq.notes = sorted;
-    seq.sort();
     let mut new_of = vec![0; order.len()];
     for (new, &old) in order.iter().enumerate() {
         if let Some(slot) = new_of.get_mut(old) {
@@ -1046,22 +1059,37 @@ mod tests {
         let mut e = Engine::default();
         let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
         let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
-        // Two notes identical except for velocity: they sort by it.
+        // Two notes identical except for velocity: velocity is not a sort key, so they keep their places.
         for v in [80, 100] {
             e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
         }
         let vel_at = |e: &mut Engine, i: u64| e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"][i as usize]["velocity"].as_i64();
-        // Raising the first past the second swaps them; the reply follows the edited note.
+        // Raising the first past the second leaves both where they were; the reply follows the edited note.
         let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0], "set": 110})).unwrap();
-        let at = r["indices"][0].as_u64().unwrap();
-        assert_eq!(vel_at(&mut e, at), Some(110), "the reported index holds the edited note");
-        assert!(r["moved"].as_array().is_some_and(|m| m.len() == 2), "both notes changed places: {r}");
-        // Setting a note to its twin's velocity: the reply names the edited note, not the twin.
-        assert_eq!(at, 1);
-        let twin = vel_at(&mut e, 0);
-        let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [1], "set": twin})).unwrap();
-        assert_eq!(r["indices"][0].as_u64(), Some(1), "a tie keeps the edited note where it was, and the reply says so");
-        assert!(r["moved"].as_array().is_some_and(Vec::is_empty));
+        assert_eq!(r["indices"][0].as_u64(), Some(0), "the edited note keeps its place: {r}");
+        assert_eq!(vel_at(&mut e, 0), Some(110), "the reported index holds the edited note");
+        assert_eq!(vel_at(&mut e, 1), Some(100), "the other note is untouched");
+        assert!(r["moved"].as_array().is_some_and(Vec::is_empty), "no note changed places: {r}");
+        // Lowering it below the other note again keeps it in place, so the next edit finds it again.
+        let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0], "set": 76})).unwrap();
+        assert_eq!(r["indices"][0].as_u64(), Some(0), "{r}");
+        assert_eq!(vel_at(&mut e, 0), Some(76));
+        assert_eq!(vel_at(&mut e, 1), Some(100));
+    }
+
+    #[test]
+    fn notes_velocity_keeps_the_stored_order_of_notes_that_start_together() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        // A session from outside can store tied notes out of channel/length order.
+        let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
+        seq.notes = [120, 480, 240].map(|length| Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length }).to_vec();
+        let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [2], "set": 90})).unwrap();
+        assert_eq!(r["indices"][0].as_u64(), Some(2), "the edited note keeps its place: {r}");
+        assert!(r["moved"].as_array().is_some_and(Vec::is_empty), "no note changed places: {r}");
+        let lengths: Vec<i64> = seq_ref(&e, ClipId(clip), "test").unwrap().notes.iter().map(|n| n.length).collect();
+        assert_eq!(lengths, [120, 480, 240], "the stored order is kept");
     }
 
     #[test]
