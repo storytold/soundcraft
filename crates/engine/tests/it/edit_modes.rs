@@ -602,6 +602,17 @@ fn clear_and_cut_of_given_clips_leave_an_overlapping_clip_whole() {
     }
 }
 
+/// Cut takes the automation under the clip with it, but not where another clip that stays overlaps it.
+#[test]
+fn cutting_a_clip_by_id_keeps_the_automation_under_an_overlapping_clip() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, t, ids) = long(mode, &[(0, 10_000, 0), (5_000, 10_000, 0)]);
+        set_points(&mut e, t, &[2_000, 7_000, 12_000]);
+        run(&mut e, "edit.cut", json!({"clips": [ids[1].0]}));
+        assert_eq!(points(&e, t), [2_000, 7_000], "{mode}");
+    }
+}
+
 /// A locked clip can't be cut, and what was copied before stays on the clipboard.
 #[test]
 fn cutting_a_locked_clip_by_id_keeps_the_clipboard() {

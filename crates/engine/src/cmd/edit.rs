@@ -412,7 +412,12 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         let s = e.session_mut();
         if let Some((ids, _)) = &named {
             for (t, part) in parts.iter().filter(|_| follow) {
-                clear_lanes(s, *t, *part);
+                // Under a clip that stays the automation stays too.
+                let stays: Vec<Range> =
+                    s.track(*t).map_or(&[][..], |tr| tr.clips()).iter().filter(|c| !ids.contains(&c.id)).map(|c| c.range()).collect();
+                for bare in uncovered(*part, stays) {
+                    clear_lanes(s, *t, bare);
+                }
             }
             ops::clear_clips(s, ids, Some(range), sh);
         } else {
@@ -435,6 +440,23 @@ fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, f
         clear_lanes(s, t, r);
     }
     ops::clear_range(s, t, r, sh);
+}
+
+/// The parts of `r` that none of `covers` reaches.
+fn uncovered(r: Range, mut covers: Vec<Range>) -> Vec<Range> {
+    covers.sort_by_key(|c| c.start);
+    let mut out = Vec::new();
+    let mut from = r.start;
+    for c in covers {
+        if from < c.start.min(r.end) {
+            out.push(Range::new(from, c.start.min(r.end)));
+        }
+        from = from.max(c.end);
+    }
+    if from < r.end {
+        out.push(Range::new(from, r.end));
+    }
+    out
 }
 
 fn clear_lanes(s: &mut Session, t: TrackId, r: soundcraft_time::Range) {

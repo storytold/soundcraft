@@ -489,7 +489,11 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
         let only = if whole { json!({"clips": [open]}) } else { json!({"tracks": [track], "start": part.start, "end": part.end, "exact": true}) };
         let _ = app.run("edit.select", only);
     }
-    let _ = app.run(id, json!({"clips": [open], "start": part.start, "end": part.end}));
+    let done = app.run(id, json!({"clips": [open], "start": part.start, "end": part.end}));
+    // A locked clip stays, and stays selected.
+    if !done.is_ok_and(|r| r["removed"] != 0) {
+        return true;
+    }
     // In Shuffle the next clip moves into the gap: the next Delete must not take it as well.
     if target_clip(app).is_some_and(|next| selected_part(app, next).is_some()) {
         let _ = app.run("edit.select", json!({"start": part.start}));

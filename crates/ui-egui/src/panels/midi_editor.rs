@@ -2484,6 +2484,20 @@ mod tests {
         }
     }
 
+    /// A locked clip stays, and stays selected: once it is unlocked, the same key takes it.
+    #[test]
+    fn delete_and_cut_over_a_midi_editor_keep_a_locked_clip_selected() {
+        for (key, modifiers) in [(egui::Key::Backspace, Modifiers::NONE), (egui::Key::X, Modifiers::COMMAND)] {
+            let (mut rig, open) = second_clip_in("step_grid", &[60]);
+            rig.app.engine.session_mut().find_clip_mut(open).unwrap().edit_locked = true;
+            press(&mut rig, key, modifiers);
+            assert_eq!(rig.app.engine.session().edit.selected_clips, [open], "{key:?}");
+            rig.app.engine.session_mut().find_clip_mut(open).unwrap().edit_locked = false;
+            press(&mut rig, key, modifiers);
+            assert_eq!(pitches(&rig, open), None, "{key:?}");
+        }
+    }
+
     /// Another clip that overlaps the open one on its own track is another clip all the same.
     #[test]
     fn delete_and_cut_over_a_midi_editor_leave_an_overlapping_clip_whole() {
