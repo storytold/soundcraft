@@ -208,7 +208,7 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// from because the pre-roll, a punch or a loop keeps none of it isn't one of them, nor is one
 /// whose placed files recovery couldn't tell from the rest (one kept in memory, or a loop pass),
 /// nor one whose file was deleted from its connected Media Folder
-/// ([`deleted_from_connected_folder`]): recovery wouldn't find it either.
+/// ([`deleted_from_connected_folder`]) while another file of the recording is still there.
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
     let mut placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[]);
     let unused = std::mem::take(&mut placed.unused);
@@ -306,6 +306,13 @@ fn add_recording_in(
     // loads no more than the files it keeps. A file long enough to stream, at the session's rate,
     // plays from disk when `stream` allows ([`load_take`]); any other is decoded into memory.
     let every_file_placed = pass.is_none() && punch.is_none();
+    // What a drive that is away left at its path can hold files too: only another file of this
+    // recording shows that the folder is the one a missing take was made in.
+    let recorded: Vec<PathBuf> = tracks.iter().flat_map(|(_, files)| files.clone()).collect();
+    let was_deleted = |path: &Path, file: &Path| {
+        let beside = |p: &PathBuf| p != path && p.parent() == path.parent() && super::file_found(take_file(p).0);
+        deleted_from_connected_folder(path, file) && recorded.iter().any(beside)
+    };
     let mut out = Vec::new();
     let mut unused = Vec::new();
     let mut unread = Vec::new();
@@ -329,14 +336,14 @@ fn add_recording_in(
                     Ok(file) => files.push(TakeFile { placed: true, ..file }),
                     Err(err) => {
                         problems.push(err.to_string());
-                        deleted = in_media && deleted_from_connected_folder(&path, &file);
+                        deleted = in_media && was_deleted(&path, &file);
                         break;
                     }
                 }
                 continue;
             }
             // Asked before the take is published, while its folder is as the recorder left it.
-            let gone = in_media && deleted_from_connected_folder(&path, &file);
+            let gone = in_media && was_deleted(&path, &file);
             // A take that can't be named in its Media Folder is kept like any unsaved audio, read
             // from where it is.
             let link = publish_take(&path).unwrap_or_else(|err| {

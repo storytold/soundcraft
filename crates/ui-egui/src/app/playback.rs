@@ -1512,33 +1512,43 @@ mod tests {
         }
     }
 
-    /// A take whose file is gone from a Media Folder that is connected and holds other files was
-    /// deleted: recovery gives it up, so Stop keeps no plan for it, doesn't say it is waiting or
-    /// tell to quit and open SoundCraft again, and Record isn't refused for it.
+    /// A take whose file is gone while another take of the recording is in the same Media Folder was
+    /// deleted: Stop keeps no plan for it, doesn't say it is waiting or tell to quit and open
+    /// SoundCraft again. Any other file in the folder doesn't show that: it can be what a drive that
+    /// is away left at its path, so the plan stays.
     #[test]
-    fn stop_does_not_promise_a_take_deleted_from_a_connected_media_folder() {
-        use soundcraft_engine::io::{Recording, Take};
-        let dir = std::env::temp_dir().join(format!("soundcraft-stop-deleted-take-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let media = dir.join("Stage");
-        std::fs::create_dir_all(&media).unwrap();
-        std::fs::write(media.join("Other.wav"), b"another file in the folder").unwrap();
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        app.autosave_dir = Some(dir.join("Autosave"));
-        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
-        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
-        let track = app.engine.session().tracks[0].id;
-        let path = soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav"));
-        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] });
-        app.start_play(0, None, None);
-        app.engine.transport.recording = true;
-        app.stop_play();
-        let (status, plan_kept, unread) = (app.ui.status.clone(), app.take_plan.is_some(), app.take_unread);
-        app.close_autosave();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(!plan_kept && !unread, "no plan to recover: {status}");
-        for promise in ["waiting", "couldn't be read from its Media Folder", "open it again"] {
-            assert!(!status.contains(promise), "{status}");
+    fn stop_gives_up_a_missing_take_only_beside_another_take_of_the_recording() {
+        use soundcraft_engine::io::{Recording, Take, take_header, take_into};
+        for beside in [false, true] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-stop-deleted-take-{beside}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            std::fs::write(media.join("Other.wav"), b"another file in the folder").unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(dir.join("Autosave"));
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+            let takes: Vec<Take> = app.engine.session().tracks[..1 + usize::from(beside)]
+                .iter()
+                .zip(["Vox_01.wav", "Guitar_01.wav"])
+                .map(|(t, name)| Take { track: t.id, path: take_into(&media, std::path::Path::new(name)), channels: 1 })
+                .collect();
+            for take in &takes[1..] {
+                let header = take_header(&take.path, 48_000, 1, 1_000).unwrap();
+                std::fs::write(&take.path, [header, vec![0; 4_000]].concat()).unwrap();
+            }
+            app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes });
+            app.start_play(0, None, None);
+            app.engine.transport.recording = true;
+            app.stop_play();
+            let (status, plan_kept, unread) = (app.ui.status.clone(), app.take_plan.is_some(), app.take_unread);
+            app.close_autosave();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!((plan_kept, unread), (!beside, !beside), "{status}");
+            for promise in ["waiting", "couldn't be read from its Media Folder", "open it again"] {
+                assert_eq!(status.contains(promise), !beside, "{status}");
+            }
         }
     }
 
