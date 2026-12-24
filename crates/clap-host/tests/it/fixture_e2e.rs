@@ -198,6 +198,28 @@ fn reset_delivers_the_releases_of_held_notes() {
     assert!(silent(&render_block(p.as_mut())), "a note-on from before the reset sounded");
 }
 
+/// A plugin that couldn't be activated comes back with what was played since then, not with what it missed.
+#[test]
+fn a_synth_that_was_off_plays_only_the_notes_after_it_is_back() {
+    const REFUSED: f32 = 1_000_000.0;
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(REFUSED, 64, 2);
+    // No block runs between this note and the plugin coming back.
+    p.note_on(0, 60, 127);
+    p.prepare(48_000.0, 64, 2);
+    assert!(render_block(p.as_mut()).iter().all(|x| x.abs() < 1e-6), "a note played while the plugin was off sounded");
+
+    p.prepare(REFUSED, 64, 2);
+    p.note_off(50, 60);
+    render_block(p.as_mut());
+    p.prepare(48_000.0, 64, 2);
+    p.note_on(10, 61, 127);
+    let block = render_block(p.as_mut());
+    assert!(block[..10].iter().all(|x| x.abs() < 1e-6));
+    assert!(block[10..].iter().all(|x| (x - 1.0).abs() < 1e-6), "an old release cut the new note short: {block:?}");
+}
+
 #[test]
 fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
     fixture_dir();
@@ -273,7 +295,7 @@ fn state_saves_and_restores_into_a_new_instance() {
     assert!(s.save_state().is_none());
     assert!(s.state_reader().is_none());
     assert!(!s.load_state(&blob));
-    assert!(s.editor().is_none(), "the synth has no GUI");
+    assert!(s.editor().is_some_and(|e| !e.has_window()), "the synth has no GUI");
     assert!(s.open_editor().is_err());
 }
 

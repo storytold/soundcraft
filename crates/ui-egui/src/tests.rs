@@ -2534,6 +2534,42 @@ fn assert_history_unchanged(
     assert_eq!(&app.engine.journal, journal);
 }
 
+/// #1702: a MIDI import that replaces the session's tempo says so on the status line; one that keeps it doesn't.
+#[test]
+fn midi_import_that_replaces_the_tempo_says_so_on_the_status_line() {
+    let smf = soundcraft_midi::Smf {
+        format: 1,
+        tracks: vec![soundcraft_midi::SmfTrack {
+            name: "Keys".into(),
+            sequence: soundcraft_midi::Sequence {
+                notes: vec![soundcraft_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
+                ..Default::default()
+            },
+        }],
+        tempos: vec![(0, 100.0)],
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-import-midi-tempo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("keys.mid");
+    std::fs::write(&path, soundcraft_midi::write_smf(&smf).unwrap()).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    for (tempo_map, announced) in [(true, true), (false, false)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("event.tempo", json!({"bpm": 60.0})).unwrap();
+        app.ui.status.clear();
+        let heard = app.ui.announcements;
+        app.run("file.import_midi", json!({"path": path, "tempo_map": tempo_map})).unwrap();
+        assert_eq!(app.ui.status.contains("tempo"), announced, "tempo_map {tempo_map}: {:?}", app.ui.status);
+        // The notice is also heard through the status line's live region, not only seen.
+        assert_eq!(app.ui.announcements > heard, announced, "tempo_map {tempo_map}: heard as well as seen");
+        if announced {
+            assert_eq!(app.ui.announcement, app.ui.status);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A short stereo tone on disk for the file-drop tests.
 fn drop_tone(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("sc-ui-file-drop-{}", std::process::id()));
