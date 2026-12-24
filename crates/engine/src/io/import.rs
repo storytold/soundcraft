@@ -104,9 +104,15 @@ const NO_ROOM: &str = "too large to hold in memory with the audio already in the
 pub(crate) fn decode_whole(bytes: &[u8], ext: Option<&str>, room: u64) -> std::result::Result<(craft_audio::AudioInfo, AudioBuffer), String> {
     let (limit, why) = limit_within(room, MAX_IMPORT_SAMPLES, "");
     craft_audio::decode_with(bytes, ext, &craft_audio::DecodeOptions::default().with_max_samples(limit as u64)).map_err(|err| match err {
-        craft_audio::AudioError::TooLarge(_) if why == NO_ROOM => why.to_owned(),
+        craft_audio::AudioError::TooLarge(reason) if why == NO_ROOM => size_refusal(&reason, why).to_owned(),
         _ => err.to_string(),
     })
+}
+
+/// `why`, unless `reason`, the decoder's, says that the computer has no memory left for the audio:
+/// then the session's own limit isn't what refuses it.
+fn size_refusal<'a>(reason: &str, why: &'a str) -> &'a str {
+    if reason.starts_with("cannot allocate") { "too large for the memory this computer has left" } else { why }
 }
 
 #[cfg(test)]
@@ -642,7 +648,7 @@ fn decode_in_memory(
     let ext = Path::new(name).extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
     let opts = craft_audio::DecodeOptions::default().with_max_samples(limit as u64);
     let (info, buf) = craft_audio::decode_with(bytes, ext.as_deref(), &opts).map_err(|err| match err {
-        craft_audio::AudioError::TooLarge(_) if !full.is_empty() => Decoded::TooLarge(format!("{name}: {full}")),
+        craft_audio::AudioError::TooLarge(reason) if !full.is_empty() => Decoded::TooLarge(format!("{name}: {}", size_refusal(&reason, full))),
         craft_audio::AudioError::TooLarge(_) => Decoded::TooLarge(format!("{name}: {err}")),
         _ => Decoded::Failed(EngineError::Io(format!("{name}: {err}"))),
     })?;
@@ -1104,6 +1110,14 @@ mod rate_tests {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    /// The decoder has one error for audio past the limit and for memory it can't get.
+    #[test]
+    fn a_full_computer_is_not_called_a_full_session() {
+        assert_eq!(super::size_refusal("960 samples exceeds the 480-sample limit", super::NO_ROOM), super::NO_ROOM);
+        let refused = super::size_refusal("cannot allocate decoded audio", super::NO_ROOM);
+        assert!(refused.contains("memory this computer has"), "{refused}");
+    }
 
     /// Cancel reaches a spill of held audio, which can be a long write, between its chunks.
     #[test]
