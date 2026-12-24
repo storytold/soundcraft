@@ -5,8 +5,8 @@ use super::more_util::{set_text, track_key};
 use super::{CommandSpec, bad, flag_param, has_tracks};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{EditState, TrackId};
-use std::collections::BTreeMap;
+use soundcraft_model::{EditState, Session, TrackId};
+use std::collections::{BTreeMap, BTreeSet};
 
 const CMD: &str = "midi.key_names";
 const LONGEST: usize = 40;
@@ -44,6 +44,13 @@ pub fn midi_key_names(edit: &EditState, track: TrackId) -> BTreeMap<u8, String> 
 /// The flags that name the keys of `copy` as `edit` names those of `track`.
 pub(super) fn key_names_of_copy(edit: &EditState, track: TrackId, copy: TrackId) -> Vec<String> {
     midi_key_names(edit, track).into_iter().map(|(note, name)| format!("{}{note}={name}", of_track(copy))).collect()
+}
+
+/// Drops the names of tracks that are not in the session.
+pub(super) fn drop_key_names_without_a_track(s: &mut Session) {
+    let tracks: BTreeSet<u64> = s.tracks.iter().map(|t| t.id.0).collect();
+    let track_of = |flag: &str| flag.strip_prefix("midi.key_name.")?.split('.').next()?.parse::<u64>().ok();
+    s.edit.flags.retain(|flag| track_of(flag).is_none_or(|track| tracks.contains(&track)));
 }
 
 fn note_number(note: &str) -> Option<u8> {

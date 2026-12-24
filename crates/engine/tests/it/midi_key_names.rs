@@ -38,6 +38,42 @@ fn a_track_keeps_the_names_of_its_keys_through_undo_and_a_save() {
 }
 
 #[test]
+fn a_track_made_from_the_notes_of_another_has_the_names_of_its_keys() {
+    let named = json!({"36": "Boom", "38": "Crack snare"});
+    for command in ["track.extract_midi", "event.select_split_notes"] {
+        let mut e = two_tracks();
+        run(&mut e, json!({"track": "Drums", "names": named}));
+        let clip = e.execute("midi.new_clip", &json!({"track": "Drums", "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 38, "step": 0, "on": true})).unwrap();
+        e.execute("edit.select", &json!({"tracks": ["Drums"], "clips": [clip]})).unwrap();
+        e.execute(command, &json!({"pitch_from": 38, "pitch_to": 38, "action": "split"})).unwrap();
+        let new = e.session().tracks.iter().map(|t| t.id).max().unwrap();
+        assert_eq!(run(&mut e, json!({"track": new})), named, "{command}");
+    }
+}
+
+#[test]
+fn the_names_of_a_track_that_is_left_out_or_deleted_go_with_it() {
+    let mut e = two_tracks();
+    for (track, name) in [("Drums", "Boom"), ("Bass", "Slap")] {
+        run(&mut e, json!({"track": track, "names": {"36": name}}));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.scraft").to_string_lossy().into_owned();
+    e.execute("file.export_selected_tracks_as_session", &json!({"path": path, "tracks": ["Drums"]})).unwrap();
+    let mut part = Engine::default();
+    part.execute("session.open", &json!({"path": path})).unwrap();
+    assert_eq!(run(&mut part, json!({"track": "Drums"})), json!({"36": "Boom"}));
+    let kept = |e: &Engine| e.session().edit.flags.iter().any(|flag| flag.contains("Slap"));
+    assert!(!kept(&part) && kept(&e), "Selected Tracks as New Session leaves them out, the open session has them");
+    e.execute("track.delete", &json!({"tracks": ["Bass"]})).unwrap();
+    assert!(!kept(&e), "deleted");
+    assert_eq!(run(&mut e, json!({"track": "Drums"})), json!({"36": "Boom"}));
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(run(&mut e, json!({"track": "Bass"})), json!({"36": "Slap"}), "undone");
+}
+
+#[test]
 fn names_a_session_file_has_are_read_tidied_and_reading_changes_nothing() {
     let mut e = two_tracks();
     e.execute("track.new", &json!({"kind": "audio", "name": "Vocal"})).unwrap();

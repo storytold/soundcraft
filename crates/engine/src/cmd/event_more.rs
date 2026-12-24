@@ -369,6 +369,8 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
             None => {
                 let name = s.track(t).map_or_else(|| "MIDI".to_string(), |x| format!("{} Split", x.name));
                 let nt = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some(&name));
+                let key_names = super::key_names::key_names_of_copy(&s.edit, t, nt);
+                s.edit.flags.extend(key_names);
                 new_tracks.insert(t.0, nt);
                 nt
             }
