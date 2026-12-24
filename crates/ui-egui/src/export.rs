@@ -124,7 +124,7 @@ impl SoundApp {
         match &result {
             Ok(reply) => crate::bounce::explain_what_is_missing(self, reply),
             Err(error) => {
-                self.ui.status = crate::localization::error_text(error);
+                self.ui.say(crate::localization::error_text(error));
                 log::warn!("{id}: {error}");
             }
         }

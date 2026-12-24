@@ -9,7 +9,7 @@ use serde_json::Value;
 /// else has to finish first, so the Bounce dialog can stay open with its settings.
 pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     if app.bounce.is_some() {
-        app.ui.status = crate::localization::text("A bounce is already running").into();
+        app.ui.say(crate::localization::text("A bounce is already running").into());
         return false;
     }
     // Publication refuses to run during a take.
@@ -26,7 +26,7 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     app.take_editor_edits_for_export();
     match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
-        Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+        Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
     }
     true
 }
@@ -205,7 +205,7 @@ pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
     if let Some(job) = &app.bounce {
         let message = if job.is_publishing() { "Wait for the bounce to finish publishing" } else { "Finish or cancel the bounce first" };
-        app.ui.status = crate::localization::text(message).into();
+        app.ui.say(crate::localization::text(message).into());
     }
     app.bounce.is_some()
 }
