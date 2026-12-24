@@ -30,6 +30,7 @@ pub fn loops(range: Range) -> bool {
 
 mod asked;
 pub mod devices;
+pub mod host;
 pub mod latency;
 mod load;
 pub mod midi;
@@ -72,7 +73,7 @@ use callback::{STALL, copy_meter_snapshot};
 use callback::{guarded_block, stalled};
 #[cfg(test)]
 use stream::pick_output_config;
-use stream::{Opened, Output, ReturnedOnDrop, build_output, first_started, open_device, running_buffer, start_stream};
+use stream::{Opened, Output, Picked, ReturnedOnDrop, build_output, first_started, open_device, running_buffer, start_stream};
 
 /// Meter values for the UI: the highest peak (and gain reduction) of every block rendered since
 /// the UI last took them with [`Player::take_meters`]. The audio thread renders blocks faster than
@@ -238,6 +239,8 @@ pub struct Player {
     /// That state once it has come back: the output is gone, nothing renders sessions any more.
     held: Mutex<Option<AudioState>>,
     pub device_name: String,
+    /// The audio system the device was opened on (`"PipeWire"`, `"ALSA"`, …; empty for the silent clock).
+    pub host_name: String,
     /// The open device's id in [`devices::DeviceInfo::id`]: another device can have the same name
     /// (empty for the silent clock, and when the system gives none).
     pub device_id: String,
@@ -339,12 +342,9 @@ impl Player {
             Arc::new(Mutex::new(side))
         };
         match open_device(want, want_ch, cfg) {
-            Ok((device, config, format, name, buffer_range, host_name)) => {
-                // The chosen buffer size first; if the device refuses it, its default.
-                let mut attempts = vec![config];
-                if config.buffer_size != cpal::BufferSize::Default {
-                    attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config });
-                }
+            Ok(Picked { host, device, config, format, name, buffer_range, wired }) => {
+                let host_name = host.id().name();
+                let attempts = stream::output_attempts(config, host.id().to_string() == "jack");
                 let opened = first_started(
                     attempts,
                     |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
@@ -366,6 +366,16 @@ impl Player {
                     },
                     |opened| start_stream(&opened.stream),
                 );
+                // On JACK the stream opened on the system ports: wire it to the chosen interface.
+                // One that is not on it is not the output that was chosen: it is given up.
+                // An interface that was already gone is not wired: the default output plays.
+                let opened = opened.filter(|_| match host::wire_stream(host::Direction::Output, &host, wired.as_deref()) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::warn!("audio output: {e}");
+                        false
+                    }
+                });
                 match opened {
                     Some((config, Opened { stream, tx, grx, fault, load, returned })) => {
                         let rate = config.sample_rate;
@@ -376,7 +386,7 @@ impl Player {
                         };
                         let running = running_buffer(&stream);
                         log::info!(
-                            "audio device: {name} @ {rate} Hz, {channels} ch, {format}, buffer {}{}",
+                            "audio device: {name} ({host_name}) @ {rate} Hz, {channels} ch, {format}, buffer {}{}",
                             buffer.map_or("default".to_string(), |n| n.to_string()),
                             running.map_or(String::new(), |n| format!(" (runs at {n})"))
                         );
@@ -394,7 +404,8 @@ impl Player {
                             returned,
                             held: Mutex::new(None),
                             device_name: name,
-                            device_id: devices::device_id(&device),
+                            host_name: host_name.to_string(),
+                            device_id: host::stream_id(&device, wired.as_deref()),
                             device_rate: rate,
                             device_channels: config.channels,
                             device_buffer: buffer,
@@ -488,6 +499,7 @@ impl Player {
             returned,
             held: Mutex::new(None),
             device_name: "No audio device (silent)".into(),
+            host_name: String::new(),
             device_id: String::new(),
             device_rate: rate,
             device_channels: 0,
@@ -519,6 +531,7 @@ impl Player {
             returned: channel().1,
             held: Mutex::new(None),
             device_name: "No audio device".into(),
+            host_name: String::new(),
             device_id: String::new(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,

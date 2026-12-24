@@ -65,11 +65,63 @@ kept ready for a Flathub submission; the release's `.flatpak` bundles come from
 ### Audio libraries
 
 SoundCraft plays and records through [cpal](https://github.com/RustAudio/cpal): CoreAudio on
-macOS, WASAPI on Windows, ALSA on Linux, PulseAudio on FreeBSD, and WebAudio in the browser.
+macOS, WASAPI on Windows, ALSA on Linux (PulseAudio and PipeWire through their ALSA plugins),
+PulseAudio on FreeBSD, and WebAudio in the browser. Two more hosts are opt-in
+cargo features of `apps/soundcraft` (`soundcraft_playback::host`): native PipeWire (`pipewire`),
+which is then the automatic choice on Linux when it is running, and JACK (`jack`):
+`cargo run --release -p soundcraft --features jack,pipewire`. A build without them still reaches
+PipeWire, through its ALSA plugin: Setup › Playback Engine then offers ALSA as the only audio
+system, with "PipeWire Sound Server" among its devices.
+
+**Release builds do not include the JACK and PipeWire hosts.** They need extra headers and
+libclang at build time (below), and the release jobs install their build packages in the shared
+`storytold/craft-common-actions` workflow (`install-linux-deps`, `install-riscv64-cross`), which
+has none of them. Shipping the hosts takes, in order: those packages in the shared actions (also
+for the aarch64 runner and the riscv64 cross build); the two features made default in
+`apps/soundcraft/Cargo.toml`; `--no-default-features` in the FreeBSD package and the from-source
+Flatpak manifest; and the PipeWire library among the dependencies in `packaging/linux/nfpm.yaml`, under each
+format's own package name (`libpipewire-0.3-0` for the `.deb`, `pipewire-libs` for the `.rpm`). Note that a
+binary with the `pipewire` feature links `libpipewire-0.3.so.0`, so the AppImage and the tarball
+would no longer start on a machine without PipeWire; `jack` has no such cost (libjack is loaded
+at runtime when present). The release `.flatpak` is that same tarball repackaged, with no Rust
+build of its own, so `--no-default-features` in the from-source manifest does not reach it: it
+would carry the PipeWire-linked binary. Before the features become default, either the Linux job
+builds a second tarball without them for the bundle, or the bundle manifest provides
+`libpipewire-0.3.so.0` and a way to the PipeWire socket (the manifests grant only
+`--socket=pulseaudio` today).
 
 - **Linux** builds need the ALSA headers (`libasound2-dev` and `pkg-config` on Ubuntu). The binary
   links `libasound.so.2`, so the `.deb` depends on `libasound2 | libasound2t64` and the `.rpm` on
   `alsa-lib`; the AppImage and tarball expect it on the host (every desktop distro has it).
+- **Linux, `jack` feature** (`--features jack`): needs the JACK headers at build time (`libjack-jackd2-dev` on Ubuntu,
+  `pipewire-jack-audio-connection-kit-devel` or `jack-audio-connection-kit-devel` on Fedora).
+  `libjack.so.0` is loaded at runtime, not linked: without it the JACK host is simply not offered.
+  With PipeWire's JACK library installed, JACK clients land in the PipeWire graph.
+- **Linux, `pipewire` feature** (`--features pipewire`): needs the PipeWire headers and libclang at build time
+  (`libpipewire-0.3-dev libclang-dev` on Ubuntu, `pipewire-devel clang-devel` on Fedora), and the
+  binary then links `libpipewire-0.3.so.0`, so a package built this way must depend on it.
+- **Windows, `asio` feature** (`--features asio`): cpal's ASIO host. The build needs LLVM/Clang
+  (`LIBCLANG_PATH`) and the Steinberg ASIO SDK, which the build downloads unless `CPAL_ASIO_DIR`
+  points at a copy. The SDK is Steinberg's, under its own licence: read it before distributing a
+  build with this feature. The release builds do not include it.
+- **Windows and macOS, `jack` feature** (`--features jack`): no build dependency; `libjack64.dll`
+  / `libjack.0.dylib` is loaded at runtime and the host is offered only when it is found.
+- **Choosing the host and devices** (all platforms): Setup › Playback Engine lists the hosts the build has (remembered
+  in the UI prefs); a host named with `--audio-host <id>` or `SOUNDCRAFT_AUDIO_HOST` (`pipewire`,
+  `jack`, `alsa`) wins over it for that run, and `auto` there lifts that choice, so the dialog's
+  applies again (a device applied in such a run is remembered with that host). Default takes the first host with a default device, in the order
+  PipeWire, JACK, ALSA on Linux; on macOS and Windows the system host (CoreAudio, WASAPI) first,
+  so ASIO and JACK are used when chosen, or when the system host has no default device. A chosen host with no default device (its server is
+  not running) falls back to the automatic order. A host that has a device whose stream cannot
+  start does not: playback then runs on the silent clock, and no other host is tried. The same
+  dialog picks the output and input device of that host. On JACK, a chosen output interface that
+  is not there when the stream opens (it was unplugged) leaves playback on the server's default
+  output, and one that goes away while the stream is being wired gives the silent clock. A chosen
+  input that belongs to another host than the one in use, or a JACK interface that cannot be
+  wired to, gives no input and a message, not another device. A JACK server without capture ports
+  counts as a host with no default input. JACK does not report an interface that is unplugged
+  while its stream runs: the output is silent, or the input records silence, until *Reconnect
+  audio device*, and SoundCraft does not say so yet.
 - **FreeBSD** playback and recording need a running PulseAudio-compatible server. If the
   output device cannot open, the transport continues using its silent clock.
 - **Flatpak**: alsa-lib and its PulseAudio plugin come with the freedesktop runtime; the

@@ -18,11 +18,23 @@ impl SoundApp {
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
 
-    /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the
-    /// transport position, and keeps it as `ui.audio`. Plugin instances and their editors are
-    /// recreated with the new player. Refused while recording, which would lose the take; `ui.audio`
-    /// then stays the configuration of the open device.
+    /// Reopens the audio devices with `cfg`, keeping the transport position, and keeps it as
+    /// `ui.audio`. Plugin instances and their editors are recreated with the new player. Refused
+    /// while recording, which would lose the take; `ui.audio` then stays the configuration of the
+    /// open device.
     pub fn apply_audio_config(&mut self, cfg: soundcraft_playback::AudioConfig) -> Result<(), String> {
+        let before = self.ui.audio.clone();
+        self.apply_audio_edit(cfg, &before)
+    }
+
+    /// [`Self::apply_audio_config`] for a `cfg` that was edited from `before` (Setup › Playback
+    /// Engine › Apply). That is the saved choice as the window read it: a device saved by name has
+    /// its id there, which is no choice of a device.
+    pub(crate) fn apply_audio_edit(
+        &mut self,
+        cfg: soundcraft_playback::AudioConfig,
+        before: &soundcraft_playback::AudioConfig,
+    ) -> Result<(), String> {
         if self.engine.transport.recording {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
@@ -32,6 +44,7 @@ impl SoundApp {
         self.recorder = None;
         self.recorder_failed = false;
         let player = self.reopen_player();
+        self.ui.audio = std::mem::take(&mut self.ui.audio).kept_with_its_system(before, &player.host_name, &player.device_id);
         player.locate(at);
         self.set_player(Some(player));
         self.sync_live_audio();
@@ -133,8 +146,8 @@ impl SoundApp {
     }
 
     /// A player on the device of `ui.audio`, for [`Self::set_player`]. The old one is retired first:
-    /// [`reopen`] may drop it before the new device opens (ASIO), and `set_player` then has no old
-    /// player left to close the editors of.
+    /// [`reopen`] may drop it before the new device opens (see [`closes_first`]), and `set_player`
+    /// then has no old player left to close the editors of.
     fn reopen_player(&mut self) -> Player {
         // A plugin can give a state that a new instance of it refuses: note what the session holds
         // before anything is read, the editors included.
@@ -146,7 +159,8 @@ impl SoundApp {
         self.capture_plugin_states();
         let captured = self.stored_plugin_states();
         self.retire_player();
-        let player = reopen(&mut self.player, &self.ui.audio, || {
+        let close_first = closes_first(&self.ui.audio, self.player.as_ref().map_or("", |p| &p.host_name));
+        let player = reopen(&mut self.player, close_first, || {
             Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
         });
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
@@ -210,26 +224,34 @@ pub(super) fn age_meters(snap: &mut soundcraft_playback::MeterSnapshot, fresh: b
     }
 }
 
-/// Open the new device of `cfg` with `open` in place of the one in `slot`, and return it; the caller
-/// stores it, which closes the old one if it is still there.
-///
-/// On ASIO the old device closes first: in cpal 0.18.2 a process holds one ASIO driver, and while
-/// the old stream keeps it loaded the device list stops at the first other driver, so the new device
-/// (even the same driver again) is often not found and the player falls back to the silent clock
-/// (#1864). Elsewhere (Core Audio, WASAPI, ALSA, JACK) a device opens whatever else is open, and the
-/// old one stays open until the new one is there, as before: closing first there would only make the
-/// new device start cold, which on Core Audio holds Apply on the UI thread for about half a second.
-fn reopen<T>(slot: &mut Option<T>, cfg: &soundcraft_playback::AudioConfig, open: impl FnOnce() -> T) -> T {
-    if one_driver_per_process(cfg) {
+/// Open the new device with `open` in place of the one in `slot`, and return it; the caller stores
+/// it, which closes the old one if it is still there. With `close_first` (see [`closes_first`]) the
+/// old one closes before the new one opens. Otherwise it stays open until the new one is there:
+/// closing first would only make the new device start cold, which on Core Audio holds Apply on the
+/// UI thread for about half a second.
+fn reopen<T>(slot: &mut Option<T>, close_first: bool, open: impl FnOnce() -> T) -> T {
+    if close_first {
         drop(slot.take());
     }
     open()
 }
 
-/// Whether `cfg`'s audio system opens one driver per process (ASIO in cpal 0.18.2), so the device in
-/// use must close before another (or the same one again) can be found.
-fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> bool {
-    cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"))
+/// Whether the device in use, open on the audio system `open_on` (empty for none), must close
+/// before the one of `cfg` opens.
+///
+/// - ASIO: in cpal 0.18.2 a process holds one driver, and while the old stream keeps it loaded the
+///   device list stops at the first other driver, so the new device (even the same driver again) is
+///   often not found and the player falls back to the silent clock (#1864).
+/// - JACK: cpal names every output client of the process alike. While the old one is there the
+///   server renames the new one, and wiring it to the chosen interface, which finds the stream's
+///   ports by that name, would move the old stream instead.
+/// - PipeWire: with two streams of the process open, the old one is reported as a lost device.
+///
+/// The open stream's own system counts, not only the chosen one: `--audio-host` and the automatic
+/// order open systems `cfg` does not name. Elsewhere (Core Audio, WASAPI, ALSA) a device opens
+/// whatever else is open.
+fn closes_first(cfg: &soundcraft_playback::AudioConfig, open_on: &str) -> bool {
+    cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO")) || ["ASIO", "JACK", "PipeWire"].contains(&open_on)
 }
 
 /// Fold one reading into a strip's meter. `peak` is the stereo pair (a mono strip repeats its one
@@ -341,7 +363,7 @@ pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
 
 #[cfg(test)]
 mod reopen_tests {
-    use super::reopen;
+    use super::{closes_first, reopen};
     use soundcraft_playback::AudioConfig;
     use std::cell::Cell;
     use std::rc::Rc;
@@ -386,14 +408,15 @@ mod reopen_tests {
         AudioConfig { system: Some(system.into()), output: Some("ASIO4ALL v2".into()), ..AudioConfig::default() }
     }
 
-    /// Apply, Apply, Reconnect: each step opens the device of `cfg` in place of the open one, as
-    /// `apply_audio_config` and `reconnect_audio` do. Returns whether each step found the device.
-    fn apply_apply_reconnect(host: &FakeHost, cfg: &AudioConfig) -> Vec<bool> {
+    /// Apply, Apply, Reconnect: each step opens the device of `cfg` in place of the open one, which
+    /// runs on `open_on`, as `apply_audio_config` and `reconnect_audio` do. Returns whether each
+    /// step found the device.
+    fn apply_apply_reconnect(host: &FakeHost, cfg: &AudioConfig, open_on: &str) -> Vec<bool> {
         let mut player = Some(host.open());
         assert!(player.as_ref().is_some_and(|p| p.stream.is_some()), "the first open finds the device");
         let mut found = Vec::new();
         for _ in ["first Apply", "second Apply", "Reconnect"] {
-            let new = reopen(&mut player, cfg, || host.open());
+            let new = reopen(&mut player, closes_first(cfg, open_on), || host.open());
             found.push(new.stream.is_some());
             player = Some(new);
         }
@@ -403,15 +426,27 @@ mod reopen_tests {
     #[test]
     fn on_asio_every_apply_and_reconnect_finds_the_device() {
         let host = FakeHost { one_driver: true, ..FakeHost::default() };
-        assert_eq!(apply_apply_reconnect(&host, &config("ASIO")), [true, true, true], "no step falls back to the silent clock");
+        assert_eq!(apply_apply_reconnect(&host, &config("ASIO"), "ASIO"), [true, true, true], "no step falls back to the silent clock");
         assert_eq!(host.opened_while_another_was_open.get(), 0, "the old stream released the driver before each lookup");
+    }
+
+    /// On JACK two streams of the process open at once made the server rename the new one, and the
+    /// wiring then moved the old one. The system counts when the choice does not name it: nothing
+    /// chosen (the automatic order), or another one chosen and `--audio-host jack` given.
+    #[test]
+    fn a_jack_or_pipewire_stream_closes_before_the_next_one_opens() {
+        for (cfg, open_on) in [(AudioConfig::default(), "JACK"), (config("alsa"), "JACK"), (config("pipewire"), "PipeWire")] {
+            let host = FakeHost::default();
+            assert_eq!(apply_apply_reconnect(&host, &cfg, open_on), [true, true, true]);
+            assert_eq!(host.opened_while_another_was_open.get(), 0, "{open_on}: the old stream was closed first");
+        }
     }
 
     #[test]
     fn elsewhere_the_old_device_stays_open_until_the_new_one_is_there() {
         for system in ["CoreAudio", "WASAPI"] {
             let host = FakeHost::default();
-            assert_eq!(apply_apply_reconnect(&host, &config(system)), [true, true, true]);
+            assert_eq!(apply_apply_reconnect(&host, &config(system), system), [true, true, true]);
             assert_eq!(host.opened_while_another_was_open.get(), 3, "{system}: each new device opened before the old one closed, as before");
         }
     }

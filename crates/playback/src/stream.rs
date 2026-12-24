@@ -59,6 +59,21 @@ impl Drop for ReturnedOnDrop {
     }
 }
 
+/// The configurations to try opening the output with, in order: the chosen buffer size first
+/// and, if the device refuses it, its default. On JACK each one twice: cpal connects a new
+/// stream to the server's system ports while it builds it, and fails the build when one of them
+/// went away since it listed them. A second try lists them afresh, so that passing moment does
+/// not cost the output (an interface chosen in the dialog is wired after the build, and never
+/// reached if the build fails).
+pub(crate) fn output_attempts(config: cpal::StreamConfig, jack: bool) -> Vec<cpal::StreamConfig> {
+    let mut sizes = vec![config];
+    if config.buffer_size != cpal::BufferSize::Default {
+        sizes.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config });
+    }
+    let times = if jack { 2 } else { 1 };
+    sizes.into_iter().flat_map(|config| std::iter::repeat_n(config, times)).collect()
+}
+
 /// Build and start the attempts in order; the first that builds and starts wins. A build error or
 /// a stream that will not start is logged, and the next attempt is tried. `None` when none works.
 pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
@@ -154,25 +169,48 @@ where
     )
 }
 
-/// Open the output device `cfg` chooses (else the default) at the chosen rate (else the session
+/// The output device [`open_device`] picked, and how to open its stream.
+pub(crate) struct Picked {
+    pub(crate) host: cpal::Host,
+    pub(crate) device: cpal::Device,
+    pub(crate) config: cpal::StreamConfig,
+    pub(crate) format: cpal::SampleFormat,
+    pub(crate) name: String,
+    /// The buffer range the driver reports, if it reports one.
+    pub(crate) buffer_range: Option<(u32, u32)>,
+    /// The JACK interface to wire the stream to once it is open (see [`wire_target`]).
+    pub(crate) wired: Option<String>,
+}
+
+/// Open the output device `cfg` chooses, on the audio system it chooses (else the defaults, see
+/// [`crate::host`]), at the chosen rate (else the session
 /// rate) if possible, in the best sample format it offers (f32, else 32- or 16-bit integers),
-/// with as many channels as it offers up to `want_ch` (at least stereo when available), and the
-/// chosen buffer size when the device allows it. The audio system's name (cpal's) comes with it,
-/// from the host the device was found on, which does not depend on the device's own id.
-pub(crate) fn open_device(
-    want_rate: u32,
-    want_ch: u16,
-    cfg: &AudioConfig,
-) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>, &'static str), String> {
+/// with as many channels as it offers up to `want_ch` (at least stereo when available; on JACK
+/// one per port of the chosen interface), and the chosen buffer size when the device allows it.
+pub(crate) fn open_device(want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Result<Picked, String> {
     use cpal::traits::DeviceTrait;
-    let host = devices::host(cfg);
-    let device = devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?;
+    let host = devices::host(cfg, true);
+    let output = crate::host::interface_id(crate::host::Direction::Output, &host, cfg.output.as_deref());
+    let device = devices::device(&host, output.as_deref(), true).ok_or_else(|| "no output device".to_string())?;
     let name = devices::device_name(&device).unwrap_or_else(|| "Audio device".into());
     // Prefer a config at the chosen (else session) rate; else the device default (we resample).
     let want_ch = want_ch.max(2);
     let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(want_rate)).collect();
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
-    let (config, format, range) = match pick_output_config(&configs, &rates, want_ch) {
+    // On JACK with an interface chosen: as many channels as the interface has ports (up to what
+    // the session plays), so a one-port interface gets a mono stream the mix folds into.
+    let ports = crate::host::group_ports(crate::host::Direction::Output, &host, output.as_deref());
+    let wired = wire_target(output.as_deref(), ports).map(str::to_string);
+    // On JACK's default output, one port gets a mono stream too: a stereo one would lose its
+    // right side.
+    let default_ports = if wired.is_none() { crate::host::default_ports(crate::host::Direction::Output, &host) } else { None };
+    let name = crate::host::stream_name(name, wired.as_deref(), default_ports);
+    let grouped = ports.or(default_ports.filter(|n| *n == 1)).and_then(|ports| {
+        let rates: Vec<u32> = rates.iter().copied().chain(device.default_output_config().ok().map(|d| d.sample_rate())).collect();
+        devices::port_group_config(&configs, &rates, ports.min(want_ch))
+    });
+    let picked = grouped.map(|c| (c.config(), *c.buffer_size(), c.sample_format())).or_else(|| pick_output_config(&configs, &rates, want_ch));
+    let (config, format, buffer_range) = match picked {
         Some((mut c, buffers, format)) => {
             c.buffer_size = devices::buffer_size(devices::runnable_buffer(&device, cfg.buffer_size, c.sample_rate), &buffers);
             (c, format, devices::buffer_range(&buffers))
@@ -199,7 +237,16 @@ pub(crate) fn open_device(
             (stream_config, c.sample_format(), devices::buffer_range(c.buffer_size()))
         }
     };
-    Ok((device, config, format, name, range, host.id().name()))
+    Ok(Picked { host, device, config, format, name, buffer_range, wired })
+}
+
+/// The output a stream is wired to once it is open (see [`crate::host::wire_stream`]): the chosen
+/// one while it has `ports`. One that was already gone when the device was picked is not wired:
+/// the stream opened on the default output instead (see [`devices::device`]), and wiring it to
+/// ports that are not there would fail and cost that output too. An interface that goes away
+/// after this still fails the wiring.
+pub(crate) fn wire_target(chosen: Option<&str>, ports: Option<u16>) -> Option<&str> {
+    chosen.filter(|_| ports.is_some())
 }
 
 /// Pick the output configuration for the first requested rate the device offers (the configured

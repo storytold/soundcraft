@@ -150,6 +150,8 @@ pub struct Recorder {
     pub monitor: Arc<InputRing>,
     _stream: Option<cpal::Stream>,
     pub device_name: String,
+    /// The audio system the device was opened on (`"PipeWire"`, `"ALSA"`, …).
+    pub host_name: String,
     /// The open device's id, as in [`crate::devices::DeviceInfo::id`].
     pub device_id: String,
     pub sample_rate: u32,
@@ -238,6 +240,26 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         .map(|(_, _, config)| config)
 }
 
+/// The input configuration at the chosen rate, if one is chosen and the device offers it (see
+/// [`pick_input_config`]). Not on JACK: it offers every channel count at its one rate, so "the
+/// most channels" would be all 64 of them; without an interface chosen its default (two, on the
+/// system ports) is kept.
+fn configured_rate_config(configs: &[cpal::SupportedStreamConfigRange], rate: Option<u32>, host: &str) -> Option<cpal::SupportedStreamConfig> {
+    rate.filter(|_| host != "jack").and_then(|rate| pick_input_config(configs, rate))
+}
+
+/// The configuration for an input stream wired to a JACK interface with `ports` inputs: one
+/// channel each. An interface with more inputs than a stream can have channels is refused, since
+/// the inputs beyond would be left out of every take without a word.
+fn port_group_input_config(configs: &[cpal::SupportedStreamConfigRange], rates: &[u32], ports: u16) -> Result<cpal::SupportedStreamConfig, String> {
+    let config = crate::devices::port_group_config(configs, rates, ports)
+        .ok_or_else(|| format!("no input configuration for an interface with {ports} inputs"))?;
+    if config.channels() < ports {
+        return Err(format!("the interface has {ports} inputs and an input stream here has at most {} channels", config.channels()));
+    }
+    Ok(config)
+}
+
 impl Recorder {
     /// Open the default input device. Errors when there is none (the caller shows a message).
     pub fn open() -> Result<Recorder, String> {
@@ -249,13 +271,32 @@ impl Recorder {
     /// drivers usually are) are converted to f32.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         use cpal::traits::{DeviceTrait, StreamTrait};
-        let host = crate::devices::host(audio);
-        let device = crate::devices::device(&host, audio.input.as_deref(), false).ok_or("no audio input device")?;
+        let host = crate::devices::host(audio, false);
+        let host_name = host.id().name().to_string();
+        let input = crate::host::interface_id(crate::host::Direction::Input, &host, audio.input.as_deref());
+        if let Some(chosen) = crate::host::input_elsewhere(&host.id().to_string(), input.as_deref()) {
+            return Err(format!(
+                "the chosen input ({chosen}) is not on {host_name}, the audio system in use. Choose an input in Setup › Playback Engine"
+            ));
+        }
+        let device = crate::devices::device(&host, input.as_deref(), false).ok_or("no audio input device")?;
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
         // At the chosen rate when the device offers it, so input and output run together: the
         // best format first, then the most channels.
         let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
-        let at_rate = audio.sample_rate.and_then(|r| pick_input_config(&configs, r));
+        // On JACK with an interface chosen: one channel per port of it, so every input of the
+        // interface is recorded from its own port and none of another's.
+        // Its default input with one port gets a mono stream: the second channel of a stereo one
+        // would record silence.
+        let one_default = || crate::host::default_ports(crate::host::Direction::Input, &host).filter(|n| *n == 1 && input.is_none());
+        let grouped = match crate::host::group_ports(crate::host::Direction::Input, &host, input.as_deref()).or_else(one_default) {
+            Some(ports) => {
+                let rates: Vec<u32> = audio.sample_rate.into_iter().chain(device.default_input_config().ok().map(|d| d.sample_rate())).collect();
+                Some(port_group_input_config(&configs, &rates, ports)?)
+            }
+            None => None,
+        };
+        let at_rate = grouped.or_else(|| configured_rate_config(&configs, audio.sample_rate, &host.id().to_string()));
         let cfg = match at_rate {
             Some(c) => c,
             None => {
@@ -296,12 +337,21 @@ impl Recorder {
             }
             Err(e) => return Err(e.to_string()),
         };
+        // On JACK the stream opened on the system ports: wire it to the chosen interface. A
+        // stream that is not on it would record another input, and one on nothing silence: no
+        // input, rather than that.
+        // Before it starts (its ports are there once it is built), so the monitor never hears
+        // the system ports first.
+        crate::host::wire_stream(crate::host::Direction::Input, &host, input.as_deref())?;
+        // Named only now: an interface that was plugged in meanwhile is wired too.
+        let name = crate::host::stream_name(name, input.as_deref(), None);
         stream.play().map_err(|e| e.to_string())?;
+        log::info!("audio input: {name} ({host_name}) @ {} Hz, {channels} ch, {format}", config.sample_rate);
         let buffer = match config.buffer_size {
             cpal::BufferSize::Fixed(n) => Some(n),
             cpal::BufferSize::Default => None,
         };
-        let (device_id, seen) = (crate::devices::device_id(&device), (0, Instant::now()));
+        let (device_id, seen) = (crate::host::stream_id(&device, input.as_deref()), (0, Instant::now()));
         Ok(Recorder {
             monitor,
             shared,
@@ -310,6 +360,7 @@ impl Recorder {
             buffer_running: crate::stream::running_buffer(&stream),
             _stream: Some(stream),
             device_name: name,
+            host_name,
             device_id,
             sample_rate: config.sample_rate,
             channels,
@@ -659,12 +710,44 @@ mod tests {
         assert!(pick_input_config(&configs, 192_001).is_none(), "an unsupported rate falls back to the device default");
     }
 
+    /// What cpal's JACK host offers: every channel count from 1 to 64 at the server's rate.
+    fn jack_configs() -> Vec<cpal::SupportedStreamConfigRange> {
+        (1..=64).map(|channels| range(channels, 48_000, 48_000, cpal::SampleFormat::F32)).collect()
+    }
+
+    /// On JACK with a rate chosen and no interface, "the most channels at that rate" opened a
+    /// 64-channel input for the two system ports.
+    #[test]
+    fn a_chosen_rate_does_not_widen_a_jack_input_to_every_channel_it_could_have() {
+        let jack = jack_configs();
+        assert!(configured_rate_config(&jack, Some(48_000), "jack").is_none(), "the host's default configuration is used");
+        assert!(configured_rate_config(&jack, None, "jack").is_none());
+        // Other hosts: the widest configuration at the chosen rate, as before.
+        let alsa = [range(2, 44_100, 48_000, cpal::SampleFormat::F32), range(8, 44_100, 48_000, cpal::SampleFormat::F32)];
+        assert_eq!(configured_rate_config(&alsa, Some(48_000), "alsa").map(|c| c.channels()), Some(8));
+        assert!(configured_rate_config(&alsa, Some(96_000), "alsa").is_none() && configured_rate_config(&alsa, None, "alsa").is_none());
+    }
+
+    /// An interface with more inputs than a stream has channels opened 64 wide and recorded
+    /// nothing from the rest.
+    #[test]
+    fn a_jack_input_wider_than_a_stream_can_be_is_refused() {
+        let jack = jack_configs();
+        let four = port_group_input_config(&jack, &[44_100, 48_000], 4).unwrap();
+        assert_eq!((four.channels(), four.sample_rate()), (4, 48_000));
+        assert_eq!(port_group_input_config(&jack, &[48_000], 64).unwrap().channels(), 64);
+        let e = port_group_input_config(&jack, &[48_000], 65).unwrap_err();
+        assert_eq!(e, "the interface has 65 inputs and an input stream here has at most 64 channels");
+        assert!(port_group_input_config(&jack, &[44_100], 2).is_err(), "no configuration at a rate the server does not run at");
+    }
+
     fn recorder(shared: &Arc<Shared>) -> Recorder {
         Recorder {
             shared: Arc::clone(shared),
             monitor: InputRing::new(1, 48_000),
             _stream: None,
             device_name: "Mic In".into(),
+            host_name: String::new(),
             device_id: "mic".into(),
             sample_rate: 48_000,
             channels: 1,
