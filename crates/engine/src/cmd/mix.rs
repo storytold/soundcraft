@@ -555,9 +555,7 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(usize::try_from(i64_or(p, "index", -1)).ok().filter(|n| whole && *n <= 1).ok_or_else(|| bad("mix.pan", "`index` must be 0 or 1"))?)
         }
     };
-    let mut linked = e.linked_moves();
-    let s = e.session_mut();
-    for tr in tracks.iter().filter_map(|t| s.track(*t)) {
+    for tr in tracks.iter().filter_map(|t| e.session().track(*t)) {
         match (idx, tr.mixer.pan.len()) {
             (None, 2) => return Err(bad("mix.pan", format!("`{}` is stereo: give `index` 0 (left channel) or 1 (right channel)", tr.name))),
             (Some(1), 1) => return Err(bad("mix.pan", format!("`{}` is mono: its only panner is `index` 0", tr.name))),
@@ -565,6 +563,9 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     let idx = idx.unwrap_or(0);
+    // Only once nothing can be refused any more: a refused tick leaves the drag as it was.
+    let mut linked = e.linked_moves();
+    let s = e.session_mut();
     // A linked pan moves each sibling by the same amount, as linked faders do, and only siblings
     // with as many panners as the moved track: a mono pan says nothing about a stereo pair.
     // As for volume, a track moves once, and a target already moved as an earlier target's
@@ -2057,13 +2058,13 @@ pub fn send_level_target(e: &Engine, p: &Value) -> Result<(TrackId, usize)> {
 
 fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = send_level_target(e, p)?;
+    let empty = || bad("mix.send_level", "empty send slot");
+    if e.session().track(t).and_then(|tr| tr.mixer.sends.get(slot)).is_none_or(Option::is_none) {
+        return Err(empty());
+    }
     let mut linked = e.linked_moves();
     let s = e.session_mut();
-    let sl = s
-        .track_mut(t)
-        .and_then(|tr| tr.mixer.sends.get_mut(slot))
-        .and_then(Option::as_mut)
-        .ok_or_else(|| bad("mix.send_level", "empty send slot"))?;
+    let sl = s.track_mut(t).and_then(|tr| tr.mixer.sends.get_mut(slot)).and_then(Option::as_mut).ok_or_else(empty)?;
     let (old_level, old_pan) = (sl.level_db, sl.pan);
     if let Some(db) = p.get("db").and_then(Value::as_f64) {
         sl.level_db = (db as f32).clamp(-144.0, 12.0);

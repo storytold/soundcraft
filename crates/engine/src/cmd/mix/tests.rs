@@ -3301,6 +3301,8 @@ fn a_drag_to_the_end_and_back_keeps_the_balance_of_the_group() {
     tb.mixer.pan[0] = 0.8;
     let send = tb.mixer.sends[0].as_mut().unwrap();
     (send.level_db, send.pan) = (-5.0, -0.5);
+    let a = e.session().track_by_name("A").unwrap().id;
+    e.session_mut().track_mut(a).unwrap().mixer.sends[4] = None;
     let state = |e: &Engine| {
         ["A", "B"].map(|n| {
             let m = &track(e, n).mixer;
@@ -3321,6 +3323,9 @@ fn a_drag_to_the_end_and_back_keeps_the_balance_of_the_group() {
         for v in ticks {
             let target = if cmd == "mix.send_level" { json!({"track": "A", "slot": 0, field: v}) } else { json!({"tracks": ["A"], field: v}) };
             e.execute_merged(cmd, &target, "drag").unwrap();
+            // A move that is refused changes nothing, also for the drag it is part of.
+            let refused = if cmd == "mix.send_level" { json!({"track": "A", "slot": 4}) } else { json!({"tracks": ["A"], "index": 1, "pan": 0.0}) };
+            assert!(e.execute_merged(cmd, &refused, "drag").is_err());
         }
         e.end_merge();
         assert!(near(state(&e), start), "{cmd} {field}: {:?}, started at {start:?}", state(&e));
