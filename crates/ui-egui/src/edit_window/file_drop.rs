@@ -116,6 +116,9 @@ pub(crate) fn drag(app: &mut SoundApp, path: &Path, online: bool) {
     if placeable(path) {
         app.file_drops.dragged = Some(path.to_path_buf());
         app.file_drops.dragged_online = online;
+    } else if is_movie(path) {
+        // A double-click reads a movie's sound, so it doesn't help with one that has none.
+        app.ui.say(crate::localization::text("Only audio files can be dragged onto a track.").to_owned());
     } else {
         app.ui.say(crate::localization::text("Only audio files can be dragged onto a track. Double-click this one instead.").to_owned());
     }
@@ -261,10 +264,13 @@ fn landing_at(app: &SoundApp, p: Pos2, time: Option<Samples>, flip: bool) -> Opt
 /// taken for its soundtrack (the audio decoder reads these too).
 const MOVIE_CONTAINERS: [&str; 5] = ["mp4", "mov", "m4v", "mkv", "webm"];
 
+fn is_movie(path: &Path) -> bool {
+    path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| MOVIE_CONTAINERS.iter().any(|m| e.eq_ignore_ascii_case(m)))
+}
+
 /// A file this app can place from its path: audio by its name, named in full. Movies are left to the shell.
 fn placeable(path: &Path) -> bool {
-    let movie = path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| MOVIE_CONTAINERS.iter().any(|m| e.eq_ignore_ascii_case(m)));
-    path.is_absolute() && !movie && crate::sampler_window::is_audio_name(path)
+    path.is_absolute() && !is_movie(path) && crate::sampler_window::is_audio_name(path)
 }
 
 /// Place the dropped audio file at `path`, released at `pos`, where [`landing`] says. False when

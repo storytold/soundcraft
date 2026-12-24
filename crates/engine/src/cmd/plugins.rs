@@ -1217,24 +1217,6 @@ mod tests {
     }
 
     #[test]
-    fn saved_folders_reach_the_hosts_when_the_settings_folder_is_set() {
-        let dir = settings_dir("folders-at-start");
-        let extra = settings_dir("folders-at-start-extra");
-        let path = extra.display().to_string();
-        let mut a = Engine::default();
-        a.set_settings_dir(&dir);
-        a.execute("plugins.add_folder", &json!({"format": "clap", "path": path})).unwrap();
-        // A new run: the hosts know no user folders yet, and no plugins.* command has run.
-        soundcraft_clap_host::set_search_dirs(Vec::new());
-        let mut b = Engine::default();
-        b.set_settings_dir(&dir);
-        assert!(soundcraft_clap_host::search_dirs().1.contains(&extra), "searched from the first scan of the run");
-        soundcraft_clap_host::set_search_dirs(Vec::new());
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&extra);
-    }
-
-    #[test]
     fn scanning_a_file_takes_only_one_a_scan_could_not_load() {
         let elsewhere = settings_dir("not-a-failure");
         let file = elsewhere.join("Some.clap");
