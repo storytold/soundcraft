@@ -201,6 +201,7 @@ fn open_filter<'a>(purpose: &str, exts: &'a [&'a str]) -> (&'static str, &'a [&'
         "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
         "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
         "file.import_clip_groups" => ("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION]),
+        "ui.theme.import" => ("Theme", &["json"]),
         "mix.load_plugin_preset" => ("Plugin Preset", exts),
         _ => ("Audio", craft_audio::DECODE_EXTENSIONS),
     }
@@ -240,6 +241,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.print_score" => Some(("SVG", &["svg"])),
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
         "track.save_preset" => None,
+        "ui.theme.export" => Some(("Theme", &["json"])),
         _ => Some(("SoundCraft Session", &["scraft"])),
     }
 }
@@ -665,6 +667,13 @@ mod tests {
             assert_eq!(super::open_filter(id, &[]).1.contains(&"wav"), id == "file.import_audio", "{id}");
         }
         assert_eq!(super::open_filter("mix.load_plugin_preset", &["vstpreset"]).1, ["vstpreset"]);
+    }
+
+    /// Import and Export of a look are not menu commands, so the tests above and below don't reach them.
+    #[test]
+    fn a_look_is_picked_and_saved_as_a_theme_file() {
+        assert_eq!(super::open_filter("ui.theme.import", &[]).1, ["json"]);
+        assert_eq!(super::save_filter("ui.theme.export").map(|(_, extensions)| extensions), Some(&["json"][..]));
     }
 
     #[test]

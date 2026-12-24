@@ -103,6 +103,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.set", "Set UI State", "", None),
     ("ui.language", "Language", "", None),
     ("ui.theme", "Appearance", "", None),
+    ("ui.interface_scale", "Interface Scale", "", None),
+    ("ui.theme.colors", "Custom Colors", "", None),
+    ("ui.theme.color", "Set Custom Color", "", None),
+    ("ui.theme.reset", "Reset Custom Colors", "", None),
+    ("ui.theme.export", "Export Look", "", None),
+    ("ui.theme.import", "Import Look", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
@@ -964,6 +970,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id, p));
+    }
+    if let Some(result) = crate::look::command(app, id, p) {
+        return Some(result);
+    }
+    if id == "window.ui_customization" {
+        return Some(crate::panels::look_window::command(app, p));
     }
     if let Some(v) = crate::extra_windows::run(app, id, p) {
         return Some(Ok(v));
