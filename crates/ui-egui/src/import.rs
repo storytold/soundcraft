@@ -7,7 +7,9 @@
 use crate::SoundApp;
 use serde_json::Value;
 use soundcraft_engine::file_access;
+use soundcraft_engine::io::same_bounce_file;
 use std::collections::VecDeque;
+use std::path::Path;
 
 /// Imports waiting and the one decoding now. One file decodes at a time: each can take gigabytes.
 #[derive(Default)]
@@ -61,6 +63,8 @@ struct Running {
     /// The session it is decoded for ([`soundcraft_engine::Engine::session_serial`]): a file
     /// converted into that session's folder belongs to no other.
     session: u64,
+    /// Where it writes a file too long to hold in memory; none for a link or a Media Folder copy.
+    converts_into: Option<std::path::PathBuf>,
     rx: Worker,
     /// Stops a conversion ([`soundcraft_engine::io::LargeImport::cancel`]).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -103,6 +107,28 @@ impl Imports {
         !self.queue.is_empty()
     }
 
+    /// Whether writing `destination` could meet an import: a file the running or a waiting one
+    /// reads, or a WAV in the folder the running one converts into. A Media Folder copy takes a new,
+    /// unique name and never replaces a file, so only what it reads counts.
+    pub(crate) fn uses(&self, destination: &Path) -> bool {
+        let reads = |job: &Queued| {
+            let one = job.params.get("path");
+            let several = job.params.get("paths").and_then(Value::as_array);
+            one.into_iter().chain(several.into_iter().flatten()).filter_map(Value::as_str).any(|p| same_bounce_file(destination, Path::new(p)))
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(r) = &self.running
+            && !r.cancelled
+        {
+            let wav = destination.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+            let converting = wav && r.converts_into.as_deref().zip(destination.parent()).is_some_and(|(dir, parent)| same_bounce_file(parent, dir));
+            if converting || reads(&r.job) {
+                return true;
+            }
+        }
+        self.queue.iter().any(reads)
+    }
+
     /// Stops the file importing now and drops the ones waiting. A conversion stops and removes
     /// its part file; anything the worker still sends is dropped unplaced.
     pub fn cancel(&mut self) {
@@ -128,7 +154,8 @@ impl Imports {
 /// Imports the audio file `params["path"]` names (the `file.import_audio` params) in the
 /// background; several `paths` queue one import each. Anything else (no path, the browser) runs the command now.
 pub fn start(app: &mut SoundApp, params: Value) {
-    if crate::bounce::refuses_session_switch(app) {
+    // While a bounce renders the file waits in the queue ([`step`]); publication holds it off.
+    if crate::bounce::refuse_during_publication(app) {
         return;
     }
     // Several picked files: one queue entry each, so they decode one at a time and the app stays responsive.
@@ -209,6 +236,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     };
     let large = soundcraft_engine::io::LargeImport::for_session(&app.engine, unsaved.as_deref());
     let cancel = large.as_ref().map_or_else(Default::default, |l| std::sync::Arc::clone(&l.cancel));
+    let converts_into = large.as_ref().filter(|_| !linking(params) && !into_media_folder).map(|l| l.dir.clone());
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     #[cfg(any(unix, windows))]
@@ -236,7 +264,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     };
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
-        Ok(_) => app.imports.running = Some(Running { job, name, rate, session, rx, cancel, cancelled: false }),
+        Ok(_) => app.imports.running = Some(Running { job, name, rate, session, converts_into, rx, cancel, cancelled: false }),
         // No thread to spare: import the old way rather than not at all.
         Err(_) => {
             file_access::confine(job.roots.as_ref(), || run_now(app, job.params));
@@ -375,6 +403,7 @@ mod tests {
             name: "old.wav".into(),
             rate: 48_000,
             session: app.engine.session_serial(),
+            converts_into: None,
             rx,
             cancel: Default::default(),
             cancelled: false,
@@ -489,6 +518,26 @@ mod tests {
         drop(still_running);
         settle(&mut app, &ctx);
         assert_eq!(app.engine.session().tracks.len(), 1);
+    }
+
+    #[test]
+    fn a_running_conversion_reserves_the_wavs_in_its_folder() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let folder = std::env::temp_dir().join("Audio Files");
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.imports.running = Some(Running {
+            job: Queued::new(json!({"path":"long.flac"})),
+            name: "long.flac".into(),
+            rate: 48_000,
+            session: app.engine.session_serial(),
+            converts_into: Some(folder.clone()),
+            rx,
+            cancel: Default::default(),
+            cancelled: false,
+        });
+        assert!(app.imports.uses(&folder.join("long.wav")));
+        assert!(!app.imports.uses(&folder.join("long.mp3")));
+        assert!(!app.imports.uses(&std::env::temp_dir().join("long.wav")));
     }
 
     #[test]

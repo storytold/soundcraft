@@ -188,6 +188,15 @@ fn publishing_refuses_link_import_and_competing_export_until_the_worker_is_joine
     assert!(quit["error"].as_str().unwrap().contains("finish publishing"));
     assert!(!app.quit_requested);
     assert_eq!(request(app, "session.inspect", json!({}))["ok"], true);
+    // Stopping playback competes with nothing; starting it waits with the rest.
+    app.engine.transport.playing = true;
+    for command in ["transport.stop", "transport.pause", "transport.toggle"] {
+        assert!(app.run(command, json!({})).is_ok(), "{command}");
+    }
+    app.engine.transport.playing = false;
+    assert!(app.run("transport.toggle", json!({})).is_err());
+    assert!(app.run("transport.play", json!({})).is_err());
+    app.engine.transport_requests.clear();
     assert_eq!(app.engine.session().sources.len(), source_count);
     soundcraft_ui_egui::import::start(app, json!({"path": path, "link": true}));
     assert!(!app.imports.busy());
@@ -288,7 +297,7 @@ fn quit_during_publication_reissues_close_without_approving_unsaved_changes() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn native_quit_during_publication_reissues_close_and_preserves_save_decision() {
-    for (name, native_menu) in [("native", true), ("egui", false)] {
+    for (name, route) in [("native", 0), ("egui", 1), ("shortcut", 2)] {
         let dir = scratch(name);
         let path = dir.join("Mix.wav");
         let mut h = harness();
@@ -297,11 +306,12 @@ fn native_quit_during_publication_reissues_close_and_preserves_save_decision() {
         assert!(app.engine.is_dirty());
         soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
         enter_publication(app);
-        if native_menu {
-            soundcraft_ui_egui::menus::invoke_menu(app, "app.quit", "");
-        } else {
-            let _ = soundcraft_ui_egui::dialogs::run_or_ask(app, "app.quit", json!({}));
+        match route {
+            0 => soundcraft_ui_egui::menus::invoke_menu(app, "app.quit", ""),
+            1 => drop(soundcraft_ui_egui::dialogs::run_or_ask(app, "app.quit", json!({}))),
+            _ => assert!(soundcraft_ui_egui::menus::invoke_shortcut_dialog(app, "app.quit")),
         }
+        assert!(app.dialogs.open.is_none(), "{name} must wait before asking");
         assert!(!app.quit_requested);
         let ctx = h.ctx.clone();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -607,4 +617,52 @@ fn record_shortcuts_do_not_discard_a_rendering_bounce() {
         assert!(!h.state().engine.transport.recording);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn a_bounce_runs_beside_imports_but_not_over_a_file_one_is_to_read() {
+    let dir = scratch("bounce-beside-import");
+    let (source, mix) = (dir.join("Source.wav"), dir.join("Mix.wav"));
+    let mut h = harness();
+    let app = h.state_mut();
+    app.run("file.bounce_mix", json!({"path": source, "start": 0, "end": 1024})).unwrap();
+    let original = std::fs::read(&source).unwrap();
+    let source_count = app.engine.session().sources.len();
+    soundcraft_ui_egui::import::start(app, json!({"path": source}));
+    assert!(!soundcraft_ui_egui::bounce::start(app, &json!({"path": source, "replace": true, "start": 0, "end": 2048})));
+    assert!(app.bounce.is_none());
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    // Another destination bounces with that import waiting, and takes one more meanwhile.
+    assert!(soundcraft_ui_egui::bounce::start(app, &json!({"path": mix, "start": 0, "end": 1024})));
+    soundcraft_ui_egui::import::start(app, json!({"path": source}));
+    assert_eq!(app.engine.session().sources.len(), source_count);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while h.state().bounce.is_some() || h.state().imports.busy() {
+        assert!(std::time::Instant::now() < deadline, "the bounce or the imports never finished");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(mix.exists(), "{}", h.state().ui.status);
+    assert_eq!(h.state().engine.session().sources.len(), source_count + 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bounce_refused_during_a_take_keeps_the_dialog_and_its_settings() {
+    let dir = scratch("bounce-refused-take");
+    let path = dir.join("Mix.wav");
+    let mut h = harness();
+    let app = h.state_mut();
+    app.engine.transport.recording = true;
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    if let Some(Dialog::Bounce { path: chosen, .. }) = &mut app.dialogs.open {
+        *chosen = path.to_string_lossy().into_owned();
+    }
+    h.run_steps(2);
+    h.get_by_label("Bounce").click();
+    h.run_steps(3);
+    assert!(h.state().bounce.is_none());
+    let Some(Dialog::Bounce { path: kept, .. }) = &h.state().dialogs.open else { panic!("the Bounce dialog closed") };
+    assert_eq!(Path::new(kept), path);
+    let _ = std::fs::remove_dir_all(&dir);
 }

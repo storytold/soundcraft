@@ -1519,8 +1519,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.after_save = Some(then);
     }
     if let Some(params) = bounce_params {
-        keep = false;
-        crate::bounce::start(app, &params);
+        keep = !crate::bounce::start(app, &params);
     }
     if let Some((cmd, params)) = &action
         && !confirmed
@@ -1588,6 +1587,10 @@ fn number_params(cmd: &str, key: &str, value: f64) -> Value {
 fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
         open_pending_session(app);
+        return Ok(Value::Null);
+    }
+    // Save Changes can be answered after a publication began: the quit waits for it, like a window close.
+    if cmd == "app.quit" && crate::bounce::defer_close(app) {
         return Ok(Value::Null);
     }
     app.run(cmd, params)

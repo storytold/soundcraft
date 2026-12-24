@@ -364,7 +364,8 @@ mod tests {
         let ctx = egui::Context::default();
         pass(&mut app, &ctx, true, |app| tap(app, a, 60, 100));
         assert_eq!(app.midi.audition.sounding(a), Some(60));
-        let path = std::env::temp_dir().join(format!("soundcraft-audition-publish-{}.wav", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
         crate::bounce::start(&mut app, &json!({"path": path, "start": 0, "end": 1024}));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !app.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
@@ -386,7 +387,6 @@ mod tests {
         }
         assert!(app.ui.status.starts_with("Bounced "), "{}", app.ui.status);
         assert!(path.exists());
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]

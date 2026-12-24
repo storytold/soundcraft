@@ -1141,6 +1141,12 @@ pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: boo
     Ok(())
 }
 
+/// Whether a bounce replacing `destination` could change the file at `media`, compared as the
+/// session-media guard compares them. For a host's files that aren't in the session yet.
+pub fn same_bounce_file(destination: &Path, media: &Path) -> bool {
+    bounce_media_matches(destination, media, true)
+}
+
 // Compare the existing target, or its parent and leaf when the leaf is missing.
 fn bounce_media_matches(destination: &Path, media: &Path, replace: bool) -> bool {
     // Reserve the stored spelling even when the file is absent. Conservatively reserve

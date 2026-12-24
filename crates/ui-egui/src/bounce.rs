@@ -5,21 +5,23 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold};
 use serde_json::Value;
 
-/// Starts the bounce `file.bounce_mix` runs for `params`; [`step`] renders it.
-pub fn start(app: &mut SoundApp, params: &Value) {
+/// Starts the bounce `file.bounce_mix` runs for `params`; [`step`] renders it. False when something
+/// else has to finish first, so the Bounce dialog can stay open with its settings.
+pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     if app.bounce.is_some() {
         app.ui.status = crate::localization::text("A bounce is already running").into();
-        return;
+        return false;
     }
-    // Existing asynchronous import or relink work must settle before taking the render snapshot.
-    if app.imports.busy() || app.engine.transport.recording {
-        app.ui.say(crate::localization::text("Finish importing or recording before bouncing").to_owned());
-        return;
+    // Publication refuses to run during a take.
+    if app.engine.transport.recording {
+        app.ui.say(crate::localization::text("Finish recording before bouncing").to_owned());
+        return false;
     }
-    #[cfg(any(unix, windows))]
-    if app.media.scanning() {
-        app.ui.say(crate::localization::text("Wait for the Media Folders search to finish").to_owned());
-        return;
+    // Imports and Media Folder searches can run beside a bounce, which holds their results back until
+    // it ends. A file an import is still to read, or may be writing, can't be bounced over.
+    if params.get("path").and_then(Value::as_str).is_some_and(|path| app.imports.uses(std::path::Path::new(path))) {
+        app.ui.say(crate::localization::text("An import is using that file: wait for it to finish, or cancel it").to_owned());
+        return false;
     }
     // Third-party plugins keep state the session can't see: store it first.
     app.capture_plugin_states();
@@ -27,6 +29,7 @@ pub fn start(app: &mut SoundApp, params: &Value) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
         Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
     }
+    true
 }
 
 /// Renders the running bounce for a moment. Called from `logic`, which eframe keeps calling while
@@ -102,9 +105,11 @@ pub(crate) fn defer_close(app: &mut SoundApp) -> bool {
     true
 }
 
-/// Apply the same publication hold to programmatic commands and menu invocations.
+/// Apply the same publication hold to programmatic commands and menu invocations. Stopping
+/// playback writes nothing the publication could meet, so it isn't held.
 pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result<Value, String>> {
-    if refuse_during_publication(app) {
+    let stops_playback = matches!(id, "transport.stop" | "transport.pause") || (id == "transport.toggle" && app.is_playing());
+    if !stops_playback && refuse_during_publication(app) {
         return Some(Err(app.ui.status.clone()));
     }
     // Refuse a new recording request while rendering, before it can enter the transport queue.
