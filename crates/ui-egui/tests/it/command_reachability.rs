@@ -110,6 +110,9 @@ fn get_info_opens_the_session_info_window() {
     let id = menus::command_for_path(path, &menus::ui_aliases()).unwrap();
     menus::invoke_menu(&mut app, &id, path);
     assert!(app.ui.show_session_info);
+    app.ui.show_session_info = false;
+    assert!(menus::invoke_shortcut_dialog(&mut app, &id), "a key given to it does the same");
+    assert!(app.ui.show_session_info);
 }
 
 #[test]

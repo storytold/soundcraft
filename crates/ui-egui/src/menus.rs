@@ -879,11 +879,6 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
-    // Get Info shows what the command returns in the Session Info window.
-    if id == "file.get_info" {
-        app.ui.show_session_info = true;
-        return;
-    }
     // A caller with no menu path (Search, for the UI rows) opens a window by its own id, and an open one stays open. A
     // real menu item keeps its own behaviour: Window › UI Customization, a path of no `MENU_WINDOWS` entry, toggles.
     if let Some((_, w)) =
@@ -923,6 +918,8 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
             let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
         }
         "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
+        // Shows what the command returns in the Session Info window.
+        "file.get_info" => app.ui.show_session_info = true,
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
         _ => return false,
