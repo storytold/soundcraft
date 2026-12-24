@@ -333,3 +333,35 @@ fn parallel_folder_pdc_discards_delayed_live_input_after_monitor_off() {
         assert!(out[1].iter().all(|&sample| sample.abs() < 1e-6), "delayed input escaped at {pos}");
     }
 }
+
+/// The folder feeds Main twice. Both copies of the same impulse must arrive together
+/// even without an independent track to establish a common reference.
+#[test]
+fn a_folders_send_return_lines_up_without_other_tracks() {
+    let mut late = Vec::new();
+    for other in [false, true] {
+        for ms in [5.0, 10.0] {
+            let mut s = Session::default();
+            s.edit.delay_compensation = true;
+            let vox = click(&mut s, "Vox", SourceId(902), 0);
+            if other {
+                click(&mut s, "Ref", SourceId(903), 1);
+            }
+            let input = s.add_bus("Folder In", ChannelFormat::Stereo);
+            let fx = s.add_bus("FX In", ChannelFormat::Stereo);
+            s.track_mut(vox).unwrap().mixer.output = Route::Bus(input);
+            let folder = node(&mut s, TrackKind::Folder, "Vocal folder", input, Route::Main);
+            s.track_mut(folder).unwrap().mixer.inserts[0] = Some(lookahead(ms));
+            node(&mut s, TrackKind::Aux, "FX return", fx, Route::Main);
+            send(&mut s, folder, fx, -6.0);
+            for block in [64, 256, 1024] {
+                let pcm = render_range(&s, Range::new(0, FRAMES as i64), block);
+                let found = peaks(&pcm[0], true);
+                if found != [MARKER] {
+                    late.push((other, ms, block, found));
+                }
+            }
+        }
+    }
+    assert!(late.is_empty(), "(reference, ms, block, peaks), expected only {MARKER}: {late:?}");
+}

@@ -1,7 +1,7 @@
 //! Bounded path compensation for acyclic Aux/Folder graphs.
 use super::routing::{acyclic_aux_depths, processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
-use super::{BusId, ChannelFormat, Route, Session, TrackId, is_aux, is_live};
+use super::{BusId, ChannelFormat, Route, Session, TrackId, TrackKind, is_aux, is_live};
 use std::collections::HashMap;
 
 // Reserve in advance, including zero-delay edges; otherwise a later delay increase reads silence.
@@ -170,7 +170,11 @@ impl PreparedPathPdc {
                     Route::None => continue,
                     _ => return None,
                 };
-                lineages[target] = lineages[target].join(lineage);
+                // A folder's send can return alongside its own output even with one
+                // source. Give the send a distinct lineage until the paths meet.
+                let branch =
+                    if slot != 0 && t.kind == TrackKind::Folder && matches!(lineage, Lineage::One(_)) { Lineage::One(t.id) } else { lineage };
+                lineages[target] = lineages[target].join(branch);
                 if lineage != Lineage::Empty {
                     depth[target] = depth[target].max(hops);
                 }
@@ -185,7 +189,7 @@ impl PreparedPathPdc {
             nodes.push(Node { track: t.id, input, first, end: edge_meta.len(), arrival: 0, intrinsic: 0 });
         }
         // A lone nested tap already has well-defined pre/post and mixed-clock behavior.
-        // Restrict this change to a genuine join of independent roots across Aux layers.
+        // Only activate path alignment when distinct contributions rejoin across Aux layers.
         if !lineages.iter().zip(depth).any(|(lineage, hops)| *lineage == Lineage::Mixed && hops >= 2) {
             return None;
         }
@@ -233,7 +237,7 @@ impl PreparedPathPdc {
     }
 
     /// Fixed-size propagation of measured insert latencies through the prepared graph.
-    pub(crate) fn solve(&mut self, master: usize) -> bool {
+    pub(crate) fn solve(&mut self) -> bool {
         self.arrivals.fill(0);
         for n in &mut self.nodes {
             let start = n.input.map_or(0, |i| self.arrivals[i]);
@@ -250,7 +254,7 @@ impl PreparedPathPdc {
             }
         }
         // Being explicit about the cap also bounds offline flush past requested range.
-        let Some(main) = self.arrivals[0].checked_add(master) else { return false };
+        let main = self.arrivals[0];
         if main > super::strip::MAX_LATENCY || self.arrivals.iter().any(|&n| n > super::strip::MAX_LATENCY) {
             return false;
         }
