@@ -40,14 +40,15 @@
 //! neither side can make resizes recurse. X11 windows keep the plugin's size. Content scaling
 //! (`IPlugViewContentScaleSupport`) is not hosted yet.
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
-//! main thread while the instance processes on the audio thread (VST3's own threading model:
-//! the controller and its views live on the UI thread). Parameter edits made in the editor
+//! registered UI thread while the instance processes on the audio thread (VST3's own threading
+//! model: the controller and its views live on the UI thread). Parameter edits made in the editor
 //! (`IComponentHandler::performEdit`) are reported by the handle's `idle` so the host can write
-//! them into the session.
+//! them into the session. The host creates `IMessage`/`IAttributeList` objects for the plugin
+//! and proxies the component and controller connection points: their `notify` calls queue on the
+//! sender's side and are delivered on the registered UI thread, so a processor posting every
+//! block never runs controller work on the audio thread.
 //!
-//! Not hosted yet: `IMessage`/`IAttributeList` creation through the host (plugins that need it
-//! for processor ↔ controller messaging may lose those messages), sidechain (aux buses are kept
-//! inactive) and 64-bit processing.
+//! Not hosted yet: sidechain (aux buses are kept inactive) and 64-bit processing.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -59,12 +60,16 @@ mod ffi;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod isolated;
 #[cfg(not(target_arch = "wasm32"))]
+mod load_error;
+#[cfg(not(target_arch = "wasm32"))]
 mod plugin;
+mod preset;
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use plugin::Vst3Plugin;
+pub use preset::{PRESET_HEAD, preset_dirs, preset_is_for, preset_state};
 
 use soundcraft_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
@@ -182,6 +187,9 @@ mod api {
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
     }
+    pub fn set_system_folders(on: bool) {
+        registry::set_system_folders(on);
+    }
     pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
         registry::scan_paths(dirs)
     }
@@ -200,6 +208,9 @@ mod api {
     pub fn shutdown() {
         crate::isolated::stop_helpers();
         ffi::exit_modules();
+    }
+    pub fn register_ui_thread() {
+        ffi::register_ui_thread();
     }
 }
 
@@ -255,6 +266,7 @@ mod api {
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
     }
+    pub fn set_system_folders(_on: bool) {}
     pub fn scan_paths(_dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
         Vec::new()
     }
@@ -271,6 +283,7 @@ mod api {
         false
     }
     pub fn shutdown() {}
+    pub fn register_ui_thread() {}
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
@@ -385,10 +398,18 @@ pub fn is_scanned() -> bool {
     api::is_scanned()
 }
 
-/// Adds a folder to the search path and merges its plugins into the cache. Returns how many plugins the files read
-/// hold (a file that changed while its code is loaded isn't read again, and isn't counted).
+/// Adds a folder to the search path and returns how many plugins the files read hold (a file that changed while its
+/// code is loaded isn't read again, and isn't counted). A cached scan takes the folder's plugins now; with none
+/// cached, every root is scanned now, this folder's files kept as just read.
 pub fn add_search_dir(dir: &Path) -> usize {
     api::add_search_dir(dir)
+}
+
+/// Whether scans read the machine's standard plugin folders (on by default). A test harness
+/// turns them off, so tests load only fixtures and the `..._PATH` folders, never the installed
+/// plugins; changing it forgets the cached scan.
+pub fn set_system_folders(on: bool) {
+    api::set_system_folders(on);
 }
 
 /// Scans the given folders without touching the cache.
@@ -399,6 +420,15 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
 /// The plugins of the last scan, without scanning: `None` until something has scanned.
 pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     api::cached()
+}
+
+/// Registers the calling thread as the host's UI thread: the only thread that may run plugin
+/// callbacks with a UI-thread contract (editor calls and `IConnectionPoint::notify`). Call it
+/// once at start-up, before plugins are scanned or instantiated. The first registration is
+/// authoritative for the process; a thread's name is never treated as proof of identity. On
+/// macOS the platform's own main-thread check is authoritative instead.
+pub fn register_ui_thread() {
+    api::register_ui_thread()
 }
 
 /// How many times the list of the last scan was replaced: a window that shows the catalog compares two of these to see
@@ -508,6 +538,8 @@ mod tests {
 
     #[test]
     fn garbage_files_are_errors_not_crashes() {
+        // The unknown ids below are looked up by a scan: of the test folders only.
+        set_system_folders(false);
         let d = std::env::temp_dir().join(format!("soundcraft-vst3-garbage-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let arch = if cfg!(target_os = "macos") {
@@ -553,6 +585,9 @@ mod tests {
         let msg = load_bundle(&f).err().map(|e| e.to_string()).unwrap_or_default();
         let reason = msg.split_once("failed: ").map_or("", |(_, r)| r.trim());
         assert!(!reason.is_empty(), "no reason in: {msg}");
+        if cfg!(windows) {
+            assert!(msg.contains("is damaged"), "nothing on what is wrong: {msg}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

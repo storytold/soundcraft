@@ -15,6 +15,8 @@ fn agent_ui_state_mutations_are_refused_at_every_command_entry_point() {
         ("engine.execute", json!({"command": "ui.set", "params": {"show_about": true}})),
         ("command", json!({"command": "ui.set", "params": {"show_about": true}})),
         ("ui.menu.invoke", json!({"id": "ui.set"})),
+        ("engine.execute", json!({"command": "ui.shortcut", "params": {"command": "session.save", "shortcut": null}})),
+        ("ui.menu.invoke", json!({"id": "ui.shortcut"})),
     ];
     for (method, params) in requests {
         let error = agent_refuses(method, &params, &scope).expect_err(method);
@@ -36,12 +38,46 @@ fn direct_agent_ui_set_is_refused_before_mutation() {
     assert_eq!(app.ui.show_about, show_about_before, "the denied patch does not alter local UI state");
 }
 
+/// A changed key is easy to miss, and the next press would run another command as the person's own.
+#[test]
+fn an_agent_cannot_change_the_persons_shortcuts() {
+    let mut app = app();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let params = json!({"command": "ui.shortcut", "params": {"command": "session.save", "shortcut": "Cmd+Alt+K"}});
+    let mut ask = |scope: Option<&Arc<AgentScope>>| {
+        let (reply, _receiver) = channel();
+        let req = match scope {
+            Some(scope) => ControlRequest::for_agent("engine.execute".into(), params.clone(), reply, Arc::clone(scope)),
+            None => ControlRequest::new("engine.execute", params.clone()).0,
+        };
+        let result = handle(&mut app, &egui::Context::default(), &req).expect("the method replies immediately");
+        (result["ok"].clone(), app.ui.shortcuts.is_changed("session.save"))
+    };
+    assert_eq!(ask(Some(&scope)), (json!(false), false));
+    assert_eq!(ask(None), (json!(true), true), "the person's own channel can");
+}
+
 #[test]
 fn local_ui_state_command_remains_available() {
     let mut app = app();
     let result = crate::menus::run_ui_command(&mut app, "ui.set", &json!({"show_about": true}));
     assert!(result.is_some_and(|result| result.is_ok()));
     assert!(app.ui.show_about);
+}
+
+#[test]
+fn inspecting_the_ui_tells_an_agent_nothing_of_where_drives_are_mounted() {
+    let mut app = app();
+    app.ui.media_catalog.mounts.insert(PathBuf::from("/media/drive/audio"), PathBuf::from("/media/drive"));
+    let ctx = egui::Context::default();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (reply, _receiver) = channel();
+    let agent = ControlRequest::for_agent("ui.inspect".into(), json!({}), reply, scope);
+    let seen = handle(&mut app, &ctx, &agent).expect("replies at once");
+    assert!(seen["result"]["ui"]["media_catalog"].get("mounts").is_none(), "{seen}");
+    let (own, _receiver) = ControlRequest::new("ui.inspect", json!({}));
+    let seen = handle(&mut app, &ctx, &own).expect("replies at once");
+    assert!(seen["result"]["ui"]["media_catalog"].get("mounts").is_some(), "the person's own channel sees it: {seen}");
 }
 
 /// A host frame with the given logical size and texture limit, native scale 1.0 and no events.
@@ -146,6 +182,36 @@ fn a_screenshot_completes_once_and_writes_one_file() {
     assert!(reply.try_recv().is_err(), "a late callback must not produce a second reply");
     assert_eq!(pending_shot_count(&a), 0);
     let _ = std::fs::remove_file(&path);
+}
+
+/// A capture taken before a bounce publishes is written when its file is not the one published, also for a
+/// client that may write only its own folder and read nothing: it can't be asked for again.
+#[test]
+fn a_capture_for_another_file_is_written_while_a_bounce_publishes() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    warm(&mut a, &ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let shot = dir.path().join("shot.png");
+    let reply = request(&mut a, Some(&shot));
+    let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let callback = take_callback(&out).expect("the request is issued from the UI pass");
+    let roots = AutomationRoots::new(&[], &[dir.path()]).unwrap().unwrap();
+    for pending in &mut a.pending_shots {
+        pending.roots = Some(roots.clone());
+    }
+    let mix = tempfile::tempdir().unwrap().keep().join("Mix.wav");
+    crate::bounce::start(&mut a, &json!({"path": mix, "start": 0, "end": 1024}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !a.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
+        assert!(a.bounce.is_some() && std::time::Instant::now() < deadline, "{}", a.ui.status);
+        crate::bounce::step(&mut a, &ctx);
+    }
+    callback.complete(Arc::new(ColorImage::filled([800, 600], Color32::RED)));
+    drain_screenshots(&mut a, &ctx);
+    let v = reply.try_recv().expect("one reply");
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(shot.exists());
 }
 
 /// A callback after the deadline sends a timeout and must not create the requested file.
@@ -1148,6 +1214,66 @@ fn menu_invoke_refuses_the_object_command() {
     assert_eq!(flags(&app), before, "no track's object flag changed");
 }
 
+/// The Object view leaf has no command of its own, so a request that names only its menu path, or
+/// gives an empty `id` beside it, still gets the reason it is not available.
+#[test]
+fn menu_invoke_gives_the_reason_for_the_object_leaf_without_a_command() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let path = "View > Mix Window Views > Object";
+    for params in [json!({"path": path}), json!({"path": path, "id": ""})] {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params.clone());
+        let v = handle(&mut app, &ctx, &req).expect("answered at once");
+        assert_eq!(v["ok"], false, "{params}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("object routing isn't implemented")), "{params}: {v}");
+    }
+}
+
+/// Disk Allocation has no window, so `ui.menu.invoke` refuses it whether the caller names its
+/// command or its menu path, instead of answering that it was invoked.
+#[test]
+fn menu_invoke_refuses_disk_allocation_by_id_or_path() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let params = [
+        json!({"id": "setup.disk_allocation"}),
+        json!({"path": "Setup > Disk Allocation..."}),
+        json!({"path": "Setup > Disk Allocation...", "id": ""}),
+    ];
+    for params in params {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params.clone());
+        let v = handle(&mut app, &ctx, &req).expect("answered at once");
+        assert_eq!(v["ok"], false, "{params}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("no window")), "{params}: {v}");
+    }
+}
+
+/// `ui.menu.invoke` of a command that waits for the take being recorded fails with the engine's reason instead of
+/// answering as if it was dispatched; after Stop the same call opens the dialog.
+#[test]
+fn menu_invoke_reports_a_command_that_waits_for_the_take() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp, id: &str| {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", json!({"id": id}));
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    let tracks = app.engine.session().tracks.len();
+    app.engine.transport.recording = true;
+    for id in ["ui.new_tracks_dialog", "track.new", "session.new"] {
+        let v = invoke(&mut app, id);
+        assert_eq!(v["ok"], false, "{id}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("stop recording first")), "{id}: {v}");
+        assert!(app.dialogs.open.is_none(), "{id}: no dialog opened");
+        assert!(app.engine.transport.recording, "{id}: the take goes on");
+    }
+    assert_eq!(app.engine.session().tracks.len(), tracks);
+    app.engine.transport.recording = false;
+    let v = invoke(&mut app, "ui.new_tracks_dialog");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["result"]["dialog"], "new_tracks", "{v}");
+}
+
 /// The disabled Object view leaf is refused even when the caller names the command it sits under,
 /// while that command's other leaves still run.
 #[test]
@@ -1164,6 +1290,28 @@ fn menu_invoke_refuses_the_object_view_leaf_given_its_id() {
     assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
     let v = invoke(&mut app, "Comments");
     assert_eq!(v["ok"], true, "a supported leaf still runs: {v}");
+}
+
+/// `ui.menu.invoke` refuses the Solo Mode leaves for AFL, PFL and Momentary, which the engine
+/// refuses too, instead of answering that it invoked them; SIP, Latch and X-OR still run.
+#[test]
+fn menu_invoke_refuses_the_unavailable_solo_modes() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp, leaf: &str| {
+        let params = json!({"id": "options.solo_mode", "path": format!("Options > Solo Mode > {leaf}")});
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params);
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    for leaf in ["AFL (After Fader Listen)", "PFL (Pre Fader Listen)", "Momentary"] {
+        let v = invoke(&mut app, leaf);
+        assert_eq!(v["ok"], false, "{leaf}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{leaf}: {v}");
+    }
+    for leaf in ["X-OR (Cancels Previous Solo)", "Latch", "SIP (Solo In Place)"] {
+        let v = invoke(&mut app, leaf);
+        assert_eq!(v["ok"], true, "{leaf}: {v}");
+    }
 }
 
 /// A request on the person's own channel may write anywhere on this computer, but a path on

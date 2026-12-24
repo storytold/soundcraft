@@ -567,6 +567,222 @@ fn a_damaged_take_in_a_connected_media_folder_does_not_keep_the_plan() {
     assert_eq!(fs::read(&files[0].1).unwrap(), bytes, "the file is left as it is");
 }
 
+/// An engine that recorded into Media Folder `media` on a drive mounted there, now that the drive
+/// is away and an ordinary folder is at its path (what an unmount can leave behind). A test can't
+/// mount a drive, so what SoundCraft remembered of it is put in by hand.
+fn drive_left_folder(dir: &Path, media: &Path) -> Engine {
+    let (mut e, _) = recording_into(dir, media);
+    e.media_catalog.mounts.insert(media.to_owned(), media.to_owned());
+    e
+}
+
+/// A take or an import copy put there would be on the system disk, and hidden once the drive is
+/// mounted over it.
+#[test]
+fn nothing_goes_into_the_folder_a_drive_that_is_away_left_behind() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Stage");
+    let good = dir.join("good.wav");
+    fs::write(&good, wave(None, 0.25)).unwrap();
+    let mut e = drive_left_folder(&dir, &media);
+    let settings = json!({"enabled": true, "folders": [media], "record_to": media});
+    // Setting the same folders again doesn't make the folder left behind the Media Folder.
+    for again in [false, true] {
+        if again {
+            run(&mut e, "media.configure", settings.clone());
+        }
+        let refused = io::record_folder(&e).unwrap_err().to_string();
+        assert!(refused.contains(&media.display().to_string()), "{refused}");
+        assert!(e.execute("file.import_audio", &json!({"path": good, "media_folder": media})).is_err());
+        assert!(io::decode_into(good.to_str().unwrap(), 48_000, &e.media_catalog, &media).is_err());
+        assert!(fs::read_dir(&media).unwrap().next().is_none());
+        assert_eq!(run(&mut e, "media.refresh", json!({}))["offline_folders"], json!([media]));
+    }
+    // Someone who does want the folder that is there now removes it and adds it again, or says so
+    // in one go. Settings that are refused change nothing.
+    let mut now = settings.clone();
+    now["forget_drives"] = json!([media]);
+    let mut refused = now.clone();
+    refused["preferred"] = json!(dir.join("elsewhere"));
+    let before = e.media_catalog.clone();
+    assert!(e.execute("media.configure", &refused).is_err());
+    assert_eq!(e.media_catalog, before);
+    let mut other = drive_left_folder(&folder(&dir, "Other"), &media);
+    run(&mut other, "media.configure", now);
+    assert_eq!(io::record_folder(&other).unwrap(), Some(media.clone()));
+    run(&mut e, "media.configure", json!({"enabled": true, "folders": []}));
+    run(&mut e, "media.configure", settings);
+    assert_eq!(io::record_folder(&e).unwrap(), Some(media));
+}
+
+/// A folder inside the one a drive left behind is part of it, also when it is added as a Media Folder
+/// of its own while the drive is away.
+#[test]
+fn a_media_folder_added_inside_one_whose_drive_is_away_is_away_too() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Stage");
+    let inside = folder(&media, "Takes");
+    fs::write(inside.join("take.mxf"), mxf("boom", 1)).unwrap();
+    let mut e = drive_left_folder(&dir, &media);
+    let settings = json!({"enabled": true, "folders": [media, inside], "record_to": inside});
+    run(&mut e, "media.configure", settings.clone());
+    let refused = io::record_folder(&e).unwrap_err().to_string();
+    assert!(refused.contains(&format!("{}. Its drive is away", media.display())), "it names the folder to add again: {refused}");
+    let found = run(&mut e, "media.refresh", json!({}));
+    assert_eq!((&found["files"], &found["offline_folders"]), (&json!([]), &json!([media, inside])));
+    // Using the outer folder as it is now takes the inner one along.
+    let mut now = settings;
+    now["forget_drives"] = json!([media]);
+    run(&mut e, "media.configure", now);
+    assert_eq!(io::record_folder(&e).unwrap(), Some(inside));
+    assert_eq!(run(&mut e, "media.refresh", json!({}))["files"].as_array().unwrap().len(), 1);
+}
+
+/// The outer folder was added by a path through a link and the inner one by where it really is, so
+/// their names don't show that one is inside the other.
+#[test]
+fn a_media_folder_inside_one_added_through_a_link_is_away_with_its_drive() {
+    let (_tmp, dir) = scratch();
+    let real = folder(&dir, "Volumes");
+    let inside = folder(&folder(&real, "Stage"), "Takes");
+    let link = dir.join("Linked");
+    #[cfg(windows)]
+    let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).output().is_ok_and(|o| o.status.success());
+    #[cfg(not(windows))]
+    let made = std::os::unix::fs::symlink(&real, &link).is_ok();
+    assert!(made, "the link to the folder");
+    let outer = link.join("Stage");
+    let mut e = engine(&dir, &[]);
+    e.media_catalog.mounts.insert(outer.clone(), fs::canonicalize(&outer).unwrap());
+    let settings = json!({"enabled": true, "folders": [outer, inside], "record_to": inside});
+    run(&mut e, "media.configure", settings.clone());
+    let refused = io::record_folder(&e).unwrap_err().to_string();
+    assert!(refused.contains(&format!("{}. Its drive is away", outer.display())), "it names the folder to add again: {refused}");
+    let found = run(&mut e, "media.refresh", json!({}));
+    assert_eq!(found["offline_folders"], json!([outer, inside]));
+    let mut now = settings;
+    now["forget_drives"] = json!([outer]);
+    run(&mut e, "media.configure", now);
+    assert_eq!(io::record_folder(&e).unwrap(), Some(inside));
+}
+
+/// A copy of the recording in the folder the drive left behind isn't the one on the drive: it is
+/// not listed and doesn't bring the recording back, also when a Media Folder around it is searched.
+/// The drive itself does.
+#[test]
+fn a_recording_is_not_taken_from_the_folder_a_drive_that_is_away_left_behind() {
+    for around in [false, true] {
+        let (_tmp, dir) = scratch();
+        let volumes = folder(&dir, "Volumes");
+        let media = folder(&volumes, "Stage");
+        let take = media.join("take.mxf");
+        fs::write(&take, mxf("boom", 1)).unwrap();
+        let folders = if around { vec![&volumes, &media] } else { vec![&media] };
+        let session = dir.join("mix.scraft");
+        let mut e = engine(&dir, &folders);
+        run(&mut e, "media.refresh", json!({}));
+        link(&mut e, &take);
+        run(&mut e, "session.save", json!({"path": session}));
+
+        let drive = dir.join("drive");
+        fs::rename(&media, &drive).unwrap();
+        fs::create_dir(&media).unwrap();
+        fs::copy(drive.join("take.mxf"), &take).unwrap();
+        fs::write(media.join("other.mxf"), mxf("lav", 1)).unwrap();
+        let mut e = engine(&dir, &folders);
+        // A test can't mount a drive: what SoundCraft remembered of it is put in by hand.
+        e.media_catalog.mounts.insert(media.clone(), media.clone());
+        run(&mut e, "session.open", json!({"path": session}));
+        assert!(!online(&e), "opened from the folder left behind");
+        let found = run(&mut e, "media.refresh", json!({}));
+        assert_eq!((&found["files"], &found["brought_online"]), (&json!([]), &json!([])));
+        assert_eq!(found["offline_folders"], json!([media]));
+        assert!(!online(&e));
+
+        fs::remove_dir_all(&media).unwrap();
+        fs::rename(&drive, &media).unwrap();
+        e.media_catalog.mounts.clear();
+        let found = run(&mut e, "media.refresh", json!({}));
+        assert_eq!(found["files"].as_array().unwrap().len(), 1);
+        assert!(online(&e), "the drive is back");
+    }
+}
+
+/// An import can leave a recording unverified, with only the path the other program named. Other audio
+/// at that path makes a copy found elsewhere doubtful, but not when a drive that is away left it there.
+#[test]
+fn what_an_away_drive_left_behind_does_not_dispute_a_connected_copy() {
+    let (_tmp, dir) = scratch();
+    let (media, other) = (folder(&dir, "Stage"), folder(&dir, "Archive"));
+    let (take, copy) = (media.join("take.mxf"), other.join("copy.mxf"));
+    fs::write(&take, mxf("boom", 1)).unwrap();
+    let session = dir.join("mix.scraft");
+    let mut e = engine(&dir, &[&media, &other]);
+    run(&mut e, "media.refresh", json!({}));
+    link(&mut e, &take);
+    let expected = render(&e);
+    e.session_mut().sources[0].reference.digest = None;
+    run(&mut e, "session.save", json!({"path": session}));
+    fs::rename(&take, &copy).unwrap();
+    fs::write(&take, mxf("boom", -1)).unwrap();
+
+    let mut connected = engine(&dir, &[&media, &other]);
+    let missing = run(&mut connected, "session.open", json!({"path": session}))["missing"].to_string();
+    assert!(missing.contains("conflict") && !online(&connected), "{missing}");
+
+    let mut away = engine(&dir, &[&media, &other]);
+    // A test can't mount a drive: what SoundCraft remembered of it is put in by hand.
+    away.media_catalog.mounts.insert(media.clone(), media.clone());
+    assert_eq!(run(&mut away, "session.open", json!({"path": session}))["missing"], json!([]));
+    assert_eq!(location(&away.session().sources[0]), Ok(copy.as_path()));
+    assert_eq!(render(&away), expected);
+}
+
+/// The folder a drive left behind can hold files (a desktop's own, say): the take isn't there
+/// because the drive is away, not because it was deleted, so its plan is kept.
+#[test]
+fn a_take_on_a_drive_that_left_a_folder_with_files_keeps_its_plan() {
+    let (_tmp, dir) = scratch();
+    let (media, root) = (folder(&dir, "Stage"), dir.join("Autosave"));
+    let (e, _) = recording_into(&dir, &media);
+    let (plan, _) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000)]);
+    Autosaver::new(root.clone()).write(e.session_arc(), None, Some(plan));
+    let left = autosave::leftovers(&root).remove(0);
+    let drive = dir.join("drive");
+    fs::rename(&media, &drive).unwrap();
+    fs::create_dir(&media).unwrap();
+    fs::write(media.join("desktop.ini"), b"left behind").unwrap();
+
+    let mut e = drive_left_folder(&dir, &media);
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    assert_eq!((missing.len(), keep), (1, Some(PlanKept::Away)));
+
+    fs::remove_dir_all(&media).unwrap();
+    fs::rename(&drive, &media).unwrap();
+    let mut e = engine(&dir, &[&media]);
+    assert_eq!(autosave::recover_with_status(&mut e, &left).unwrap(), (Vec::<String>::new(), None));
+}
+
+/// `/dev` is a mounted file system of its own on the Unix systems SoundCraft runs on.
+#[cfg(unix)]
+#[test]
+fn a_media_folder_on_a_mounted_drive_is_remembered_and_connected() {
+    let (_tmp, dir) = scratch();
+    let (drive, local) = (PathBuf::from("/dev"), folder(&dir, "Local"));
+    let mut e = Engine::default();
+    let settings = json!({"enabled": true, "folders": [drive, local], "record_to": drive});
+    let set = run(&mut e, "media.configure", settings.clone());
+    assert_eq!(e.media_catalog.mounts.get(&drive), Some(&drive));
+    assert!(set.get("mounts").is_none(), "a caller isn't told where drives are mounted: {set}");
+    assert_eq!(io::record_folder(&e).unwrap(), Some(drive.clone()));
+    // What a caller says about drives is not believed.
+    let mut forged = settings;
+    forged["mounts"] = json!({local.to_str().unwrap(): local});
+    forged["record_to"] = json!(local);
+    run(&mut e, "media.configure", forged);
+    assert_eq!(io::record_folder(&e).unwrap(), Some(local));
+}
+
 #[test]
 fn a_search_that_ends_after_the_session_changed_touches_only_what_is_still_missing() {
     let (_tmp, dir) = scratch();
@@ -592,6 +808,44 @@ fn a_search_that_ends_after_the_session_changed_touches_only_what_is_still_missi
     assert!(found.apply(&mut other).is_empty());
     assert_eq!(found.apply(&mut e).len(), 1);
     assert!(found.apply(&mut e).is_empty(), "it is online already");
+}
+
+#[test]
+fn recovered_media_remains_online_after_rolling_back_a_merged_zoom_cancel() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    let original = media.join("take.wav");
+    fs::write(&original, wave(Some([7; 16]), 0.25)).unwrap();
+    let session = dir.join("mix.scraft");
+    let mut e = engine(&dir, &[&media]);
+    link(&mut e, &original);
+    run(&mut e, "session.save", json!({"path": session}));
+    let hidden = dir.join("hidden.wav");
+    fs::rename(&original, &hidden).unwrap();
+    run(&mut e, "session.open", json!({"path": session}));
+    assert!(!online(&e));
+
+    let track = e.session().tracks[0].id;
+    let original_height = e.session().track(track).unwrap().height;
+    run(&mut e, "mix.pan", json!({"track": track.0, "pan": 0.5}));
+    run(&mut e, "edit.select", json!({"tracks": [track.0], "start": 0, "end": 3000}));
+    run(&mut e, "view.zoom_toggle", json!({"height_px": 400.0}));
+    e.execute_merged("mix.volume", &json!({"track": track.0, "db": -2.0}), "fader").unwrap();
+    e.execute_merged("view.zoom_toggle_cancel", &json!({}), "fader").unwrap();
+    assert_ne!(e.session().track(track).unwrap().height, original_height);
+
+    let recovered = media.join("recovered.wav");
+    fs::rename(&hidden, &recovered).unwrap();
+    let found = Refresh::new(&e).unwrap().run(|| false).unwrap();
+    assert_eq!(found.apply(&mut e).len(), 1);
+    assert!(online(&e));
+
+    assert!(e.cancel_merge("fader"));
+    assert_eq!(e.session().track(track).unwrap().height, original_height);
+    assert!(online(&e), "rolling back the gesture must keep the recording online");
+    assert_eq!(location(&e.session().sources[0]), Ok(recovered.as_path()));
+    assert!(e.undo());
+    assert!(online(&e), "the earlier Undo snapshot must keep the recording online too");
 }
 
 #[test]

@@ -168,7 +168,8 @@ cd apps/soundcraft-web && trunk serve --release   # then open http://127.0.0.1:8
 Useful shortcuts: <kbd>Space</kbd> play/stop, <kbd>⌘</kbd><kbd>=</kbd> Mix/Edit,
 <kbd>F1</kbd>–<kbd>F4</kbd> edit modes, <kbd>F5</kbd>–<kbd>F9</kbd> tools, <kbd>⌘</kbd><kbd>6</kbd> Pencil, <kbd>⌘</kbd><kbd>E</kbd>
 separate, <kbd>⌘</kbd><kbd>D</kbd> duplicate, <kbd>Enter</kbd> new marker, <kbd>⌘</kbd><kbd>⇧</kbd><kbd>N</kbd>
-new tracks. **Setup › Keyboard Shortcuts** lists them all.
+new tracks. **Setup › Keyboard Shortcuts** lists every command and changes its keys: choose a
+command's keys, then press the new ones.
 
 In **New Tracks**, each row has its own count, format, type, Samples/Ticks timebase and name.
 Use **+** to add a row below or **−** to remove it; **Create** makes all rows in order, with one
@@ -306,7 +307,8 @@ time. All these entries are covered by a test, placeholders match, keys are uniq
 `pt-BR` catalog is chosen automatically when `ui.language` is `pt-BR` (or "Portuguese (Brazil)")
 under `Setup › Appearance`. Engine errors keep their run-time values and a decimal comma in
 `pt-BR`. The remaining localization work is a native-speaker (human) review of wording plus CJK /
-Devanagari / Arabic font fallbacks and RTL layout — not new UI translation. The status, the stage
+Devanagari / Arabic font fallbacks and RTL layout — not new UI translation. A Finnish (`fi`) catalog
+covers most of the same strings (the rest show in English) and is checked by the same tests. The status, the stage
 and our effort estimates are in [`ROADMAP.md`](ROADMAP.md); the full assessment is in
 [`docs/target-app-parity.md`](docs/target-app-parity.md), the ranked list of what's missing in
 [`docs/gaps.md`](docs/gaps.md), and the menu-by-menu comparison in
@@ -343,6 +345,16 @@ Remove-Item Env:WGPU_BACKEND                     # restore the default for later
 
 An explicit `gl` override can bring the driver crash back on affected systems. The macOS, Linux
 and web backend defaults are unchanged.
+
+**If SoundCraft is slow and keeps the processor busy on Windows:** a graphics card without a
+DirectX 12 driver leaves only Windows' software renderer ("Microsoft Basic Render Driver"), which
+draws every frame on the CPU. At start, SoundCraft asks wgpu which DirectX 12 adapters exist (it
+creates no window surface and keeps no device), and when only that software renderer is there it
+draws with OpenGL on the graphics card's own driver instead. `soundcraft.log` names the renderer it picked and why. If OpenGL can't
+start either, SoundCraft stays on the software renderer and says so in the status line; updating
+the graphics driver should fix it. Setting `WGPU_BACKEND` skips the check. In v0.21.0 and earlier,
+which always use DirectX 12, start SoundCraft with `$env:WGPU_BACKEND = "gl"` as in the example
+above to get the same result.
 
 DirectX 12 shaders are compiled with FXC, which is part of Windows, so no `dxcompiler.dll` or
 `dxil.dll` is needed ("Parent device is lost" at start, #185). `$env:WGPU_DX12_COMPILER = "dxc"`

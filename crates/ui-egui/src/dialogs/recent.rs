@@ -44,7 +44,7 @@ pub fn note(list: &mut Vec<String>, path: &str) -> bool {
 }
 
 /// "name — folder" for a session path.
-fn label(path: &str) -> String {
+pub(crate) fn label(path: &str) -> String {
     let p = Path::new(path);
     let name = p.file_stem().and_then(OsStr::to_str).unwrap_or(path);
     match p.parent().and_then(Path::file_name).and_then(OsStr::to_str) {
@@ -67,7 +67,8 @@ impl SoundApp {
         }
     }
 
-    /// For the desktop host: whether the recent list changed since the last call (save it now).
+    /// For the desktop host: whether the recent list or the Media Folders changed since the last call (save
+    /// them now: a crash must not lose them).
     pub fn take_recent_changed(&mut self) -> bool {
         std::mem::take(&mut self.recent_changed)
     }
@@ -75,7 +76,7 @@ impl SoundApp {
     /// Whether each recent session still exists, re-checked at most every [`EXISTS_TTL`]. Timed by
     /// the app's monotonic clock, not egui's input time, which stands still on the logic-only
     /// ticks of a hidden window, when the macOS menu bar still reads this.
-    fn recent_exists(&mut self) -> Vec<bool> {
+    pub(crate) fn recent_exists(&mut self) -> Vec<bool> {
         let now = self.clock_now();
         let stale = self
             .recent_checked
@@ -155,7 +156,7 @@ pub(crate) fn clear(app: &mut SoundApp) {
 pub(crate) fn open_session(app: &mut SoundApp, path: &str) {
     if let Err(e) = crate::dialogs::run_or_ask(app, "session.open", json!({"path": path})) {
         log::warn!("{path}: {e}");
-        app.ui.status = crate::localized_format!("Could not open {path}: {e}", path = path, e = e);
+        app.ui.say(crate::localized_format!("Could not open {path}: {e}", path = path, e = crate::localization::error_text(&e)));
     }
 }
 
