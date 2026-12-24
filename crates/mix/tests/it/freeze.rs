@@ -1,7 +1,7 @@
 //! A frozen track sounds as it did, without its clips and plugins being played.
 use craft_audio::AudioBuffer;
 use soundcraft_midi::{Note, Sequence};
-use soundcraft_mix::{FreezeError, FreezeRender, MAX_RENDER_SAMPLES, MixEngine, render_range, same_freeze, set_frozen_source};
+use soundcraft_mix::{FreezeError, FreezeRender, MAX_RENDER_SAMPLES, MixEngine, render_range, same_freeze, set_frozen_late, set_frozen_source};
 use soundcraft_model::{
     AutoParam, AutomationLane, AutomationMode, ChannelFormat, Clip, Insert, Route, SendSlot, Session, SourceAudio, SourceId, TrackId, TrackKind,
 };
@@ -67,7 +67,6 @@ fn song(format: ChannelFormat) -> Song {
     t.playlist_mut().unwrap().clips.push(Clip::midi(clip, "n", 3_000, 24_000, Sequence { notes: vec![note], ..Default::default() }));
     t.instrument = insert("subtractive_synth", &[("level", -9.0)]);
     t.mixer.sends[0] = send(false);
-    // On the track whose inserts have no latency: a live fader moves that much early against the sound.
     t.mixer.automation_mode = AutomationMode::Read;
     t.automation = vec![
         lane(AutoParam::Volume, &[(0, -10.0), (LEN / 4, 0.0)]),
@@ -87,9 +86,11 @@ fn frozen(s: &Session, track: TrackId) -> Vec<Vec<f32>> {
 }
 
 fn freeze(s: &mut Session, track: TrackId) {
-    let audio = frozen(s, track);
+    let mut r = FreezeRender::new(s, track).unwrap();
+    let audio = r.step(|| true).unwrap().unwrap();
     let id = source(s, 1_000 + track.0, audio);
     set_frozen_source(s, track, Some(id));
+    set_frozen_late(s, track, r.late());
 }
 
 fn mix(s: &Session) -> Vec<Vec<f32>> {
@@ -116,6 +117,101 @@ fn the_mix_sounds_the_same_with_any_of_its_tracks_frozen() {
             tracks.iter().for_each(|t| freeze(&mut f, *t));
             let off = difference(&live, &mix(&f));
             assert!(off < 1e-4, "{format:?}, {tracks:?} frozen: {off}");
+        }
+    }
+}
+
+/// The render has no delay, the live plugins do: each curve still acts on the same sound.
+#[test]
+fn automation_acts_on_the_same_sound_of_a_frozen_track_as_behind_its_plugins() {
+    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    let db = [-30.0, 0.0];
+    for on_return in [false, true] {
+        let Song { mut s, vox, keys, verb } = song(ChannelFormat::Stereo);
+        let track = if on_return { verb } else { vox };
+        let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, Some("Leads"));
+        if !on_return {
+            // A reverb's slow movement starts with the mix, so it falls elsewhere when the mix gets less late.
+            s.track_mut(verb).unwrap().mixer.inserts.iter_mut().for_each(|i| *i = None);
+        }
+        let t = s.track_mut(track).unwrap();
+        t.mixer.vca = Some(vca.0);
+        // 10 ms late, and later than every other track.
+        t.mixer.inserts[2] = insert("compressor", &[("ratio", 1.0), ("lookahead", 10.0)]);
+        for (on, param, [from, to]) in [
+            (track, AutoParam::Volume, db),
+            (track, trim.clone(), db),
+            (track, AutoParam::Mute, [1.0, 0.0]),
+            (track, AutoParam::Pan(0), [-1.0, 1.0]),
+            (vca, AutoParam::Volume, db),
+            (vox, AutoParam::SendLevel(0), db),
+            (vox, AutoParam::SendMute(0), [1.0, 0.0]),
+        ] {
+            let mut s = s.clone();
+            let t = s.track_mut(on).unwrap();
+            t.mixer.automation_mode = AutomationMode::Read;
+            let lane = t.lane_mut(&param);
+            lane.points.clear();
+            // Off the block grid, in the middle of the sound.
+            lane.set_point(20_099, from);
+            lane.set_point(20_100, to);
+            let live = mix(&s);
+            for tracks in [vec![track], vec![vox, keys, verb]] {
+                let mut f = s.clone();
+                tracks.iter().for_each(|t| freeze(&mut f, *t));
+                let off = difference(&live, &mix(&f));
+                assert!(off < 1e-4, "{param:?} of {on:?}, {tracks:?} frozen: {off}");
+            }
+        }
+    }
+}
+
+/// The render can have delay left in it: that of the plugins while delay compensation is off, and that of
+/// a return which feeds the frozen one. Sounds that aren't equally late can meet in it, too.
+#[test]
+fn automation_acts_on_the_same_sound_of_a_render_with_delay_left_in_it() {
+    let late = || insert("compressor", &[("ratio", 1.0), ("lookahead", 10.0)]);
+    for case in ["no compensation", "a chain", "a chain and a dry send", "a chain that opens later", "a lookahead that rises later"] {
+        let compensated = case != "no compensation";
+        let Song { mut s, vox, keys, verb } = song(ChannelFormat::Stereo);
+        s.edit.delay_compensation = compensated;
+        s.track_mut(vox).unwrap().mixer.inserts[2] = late();
+        s.track_mut(verb).unwrap().mixer.inserts = vec![late()];
+        let bus = s.add_bus("Sub", ChannelFormat::Stereo);
+        let sum = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Sum"));
+        let m = &mut s.track_mut(sum).unwrap().mixer;
+        (m.input, m.output) = (Route::Bus(bus), Route::Main);
+        let send = || Some(SendSlot { level_db: 0.0, ..SendSlot::new(Route::Bus(bus)) });
+        let v = s.track_mut(verb).unwrap();
+        if case == "a chain that opens later" {
+            v.mixer.sends[0] = send();
+            v.mixer.automation_mode = AutomationMode::Read;
+            v.automation = vec![lane(AutoParam::SendLevel(0), &[(0, -200.0), (9_999, -200.0), (10_000, 0.0)])];
+        } else {
+            v.mixer.output = Route::Bus(bus);
+        }
+        if case == "a chain and a dry send" {
+            s.track_mut(keys).unwrap().mixer.sends[1] = send();
+        }
+        if case == "a lookahead that rises later" {
+            // (after the last clip)
+            let t = s.track_mut(vox).unwrap();
+            t.mixer.inserts[2] = insert("compressor", &[("ratio", 1.0), ("lookahead", 0.0)]);
+            t.automation.push(lane(AutoParam::Plugin { slot: 2, param: "lookahead".into() }, &[(0, 0.0), (LEN + 500, 0.0), (LEN + 501, 10.0)]));
+        }
+        let track = if case.contains("chain") { sum } else { vox };
+        for (param, [from, to]) in [(AutoParam::Volume, [-30.0, 0.0]), (AutoParam::Mute, [1.0, 0.0]), (AutoParam::Pan(0), [-1.0, 1.0])] {
+            let mut s = s.clone();
+            let t = s.track_mut(track).unwrap();
+            t.mixer.automation_mode = AutomationMode::Read;
+            let lane = t.lane_mut(&param);
+            lane.points.clear();
+            lane.set_point(20_099, from);
+            lane.set_point(20_100, to);
+            let live = mix(&s);
+            freeze(&mut s, track);
+            let off = difference(&live, &mix(&s));
+            assert!(off < 1e-4, "{case}, {param:?}: {off}");
         }
     }
 }
@@ -284,6 +380,30 @@ fn played(s: &mut Session, looped: bool, mut each: impl FnMut(&mut Session, i64)
         whole.iter_mut().zip(&out).for_each(|(w, o)| w.extend_from_slice(o));
     }
     whole
+}
+
+/// A return's render waits for the late buses, and what fills its delay when it joins goes through the fader too.
+#[test]
+fn a_return_frozen_while_its_fader_moves_goes_on_with_the_same_ride() {
+    let Song { mut s, vox, verb, .. } = song(ChannelFormat::Stereo);
+    // Plugin automation moves once per block, and a freeze renders in blocks of its own size.
+    s.track_mut(vox).unwrap().automation.retain(|l| !matches!(l.param, AutoParam::Plugin { .. }));
+    let t = s.track_mut(verb).unwrap();
+    // Only the fader is compared here, not the reverb's own slow movement.
+    t.mixer.inserts[0] = None;
+    t.mixer.automation_mode = AutomationMode::Read;
+    // Every sample of the ride has its own level, and the freeze falls into it.
+    t.automation = vec![lane(AutoParam::Volume, &[(14_000, -12.0), (17_000, 0.0)])];
+    let live = played(&mut s, false, |_, _| ());
+    let audio = frozen(&s, verb);
+    let render = source(&mut s, 1_000, audio);
+    let joined = played(&mut s, false, |s, block| {
+        if block == 30 {
+            set_frozen_source(s, verb, Some(render));
+        }
+    });
+    let off = difference(&live, &joined);
+    assert!(off < 1e-4, "off by {off}");
 }
 
 /// Freezing takes the latency of the track's plugins out of the mix, and what it plays then waits

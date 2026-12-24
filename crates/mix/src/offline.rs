@@ -1,5 +1,6 @@
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::pan::itu_stereo_fold;
+use super::send_automation::SignalAge;
 use super::strip::strip_channels;
 use super::{AutoParam, BusId, ChannelFormat, MixEngine, Range, Route, Samples, Session, TrackId, main_channels};
 
@@ -104,6 +105,14 @@ impl RangeRender {
     #[cfg(test)]
     pub(crate) fn engine(&mut self) -> &mut MixEngine {
         &mut self.eng
+    }
+
+    /// How late what `track` played before its fader in the last block still is in the render.
+    pub(crate) fn left_in(&self, track: TrackId) -> SignalAge {
+        match self.eng.strips.get(&track).map_or(SignalAge::Empty, |st| st.send_pre_age) {
+            SignalAge::Known(age) => SignalAge::Known(age.saturating_sub(self.latency as u64)),
+            age => age,
+        }
     }
 
     fn render(&mut self, s: &Session, pos: Samples, n: usize) {

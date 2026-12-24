@@ -3,11 +3,12 @@
 //! sends stay live: the render is taken before them.
 //!
 //! The render starts at sample 0 of the timeline and is a source of the session. The model keeps
-//! only [`Track::frozen`]; which source it is sits in the session's named values
-//! ([`frozen_source`]).
+//! only [`Track::frozen`]; which source it is, and what delay is left in it, sit in the session's
+//! named values ([`frozen_source`], [`set_frozen_late`]).
 
 use super::clips::Key;
 use super::offline::{RangeRender, Tap};
+use super::send_automation::SignalAge;
 use super::strip::{PluginSlot, Strip, strip_channels};
 use super::{AutoParam, BusId, MAX_RENDER_SAMPLES, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, main_channels, reads_bus};
 use soundcraft_model::{AutomationLane, Clip, SourceId};
@@ -37,16 +38,40 @@ pub fn frozen_source(s: &Session, track: &Track) -> Option<SourceId> {
     (value.is_finite() && value >= 0.0).then_some(SourceId(value as u64))
 }
 
+fn late_key(track: TrackId) -> Option<Key> {
+    Key::new(format_args!("freeze.{}.late", track.0))
+}
+
+/// Keeps how late the sound in the render of a frozen `track` is ([`FreezeRender::late`]): the fader,
+/// pan, mute and sends follow the sound, as they do while the track plays live.
+pub fn set_frozen_late(s: &mut Session, track: TrackId, late: Option<usize>) {
+    let Some(key) = late_key(track) else { return };
+    match late {
+        Some(0) => s.edit.values.remove(key.as_str()),
+        late => s.edit.values.insert(key.as_str().to_string(), late.map_or(-1.0, |n| n as f64)),
+    };
+}
+
+/// How late the sound in the render of `track` is.
+pub(crate) fn frozen_age(s: &Session, track: TrackId) -> SignalAge {
+    match late_key(track).and_then(|k| s.edit.values.get(k.as_str()).copied()) {
+        Some(late) if late < 0.0 => SignalAge::Mixed,
+        late => SignalAge::Known(late.unwrap_or(0.0) as u64),
+    }
+}
+
 /// Whether `track` is frozen and its render can play. One whose file is missing plays live.
 pub fn has_render(s: &Session, track: &Track) -> bool {
     frozen_source(s, track).is_some_and(|id| s.pool.get(id).is_some())
 }
 
-/// Freezes `track` onto `source`, or unfreezes it (`None`). Returns the source it was frozen onto.
+/// Freezes `track` onto `source`, whose sound is on time until [`set_frozen_late`] says otherwise, or
+/// unfreezes it (`None`). Returns the source it was frozen onto.
 pub fn set_frozen_source(s: &mut Session, track: TrackId, source: Option<SourceId>) -> Option<SourceId> {
     let key = source_key(track)?;
     let old = s.track(track).and_then(|t| frozen_source(s, t));
     s.track_mut(track)?.frozen = source.is_some();
+    set_frozen_late(s, track, Some(0));
     match source {
         Some(id) => s.edit.values.insert(key.as_str().to_string(), id.0 as f64),
         None => s.edit.values.remove(key.as_str()),
@@ -237,6 +262,8 @@ pub struct FreezeRender {
     limit: usize,
     /// Samples up to and including the last one heard.
     heard: usize,
+    /// How late the rendered sound is.
+    age: SignalAge,
     /// The read failures there already were.
     unread: Vec<(SourceId, u64)>,
 }
@@ -295,6 +322,7 @@ impl FreezeRender {
             cap,
             limit,
             heard: 0,
+            age: SignalAge::Known(0),
             unread: crate::read_failures_by_source(&session),
             session,
         })
@@ -302,6 +330,17 @@ impl FreezeRender {
 
     pub fn track(&self) -> TrackId {
         self.track
+    }
+
+    /// How many samples late the sound in the render is: with delay compensation off its plugins' delay
+    /// is still in it, and so is that of a return that feeds a return. `None` when it is a mix of
+    /// sounds that aren't equally late.
+    pub fn late(&self) -> Option<usize> {
+        match self.age {
+            SignalAge::Mixed => None,
+            SignalAge::Known(age) => Some(usize::try_from(age).unwrap_or(usize::MAX)),
+            SignalAge::Empty => Some(0),
+        }
     }
 
     /// How far the render is through the track, 0 to 1. The tail after it is not counted.
@@ -354,12 +393,18 @@ impl FreezeRender {
                 };
             };
             let at = self.out.first().map_or(0, Vec::len);
+            let silent = self.heard == 0;
             for (o, c) in self.out.iter_mut().zip(chunk) {
                 let c = c.get(..n).unwrap_or_default();
                 if let Some(i) = c.iter().rposition(|x| x.abs() > QUIET) {
                     self.heard = self.heard.max(at + i + 1);
                 }
                 o.extend_from_slice(c);
+            }
+            // As it is where the track is first heard: a return's sends can be down before that, and a
+            // plugin's lookahead can change later.
+            if silent && self.heard > 0 {
+                self.age = self.render.left_in(self.track);
             }
             let over = self.heard.max(self.end).saturating_add(self.quiet);
             if at + n >= over && at + n >= self.heard.max(self.end).saturating_add(self.quiet()) {

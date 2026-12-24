@@ -6,12 +6,17 @@ use crate::cmd::{bad, tracks_required};
 use crate::{Engine, Result};
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
-use soundcraft_mix::{FreezeError, FreezeRender, can_freeze, freeze_feeds, frozen_source, has_render, same_freeze, set_frozen_source};
+use soundcraft_mix::{
+    FreezeError, FreezeRender, can_freeze, freeze_feeds, frozen_source, has_render, same_freeze, set_frozen_late, set_frozen_source,
+};
 use soundcraft_model::{FileFormat, Session, SourceId, Track, TrackId};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const FREEZE: &str = "track.freeze";
+
+/// A track's rendered audio, and how late the sound in it is ([`FreezeRender::late`]).
+type Render = (TrackId, Vec<Vec<f32>>, Option<usize>);
 
 /// What `track.freeze` renders, some blocks at a time, before anything is changed. The app renders
 /// it behind a progress window and hands it over with [`Engine::offer_freeze`]; the command renders
@@ -21,14 +26,14 @@ pub struct FreezeJob {
     asked: Vec<TrackId>,
     todo: Vec<TrackId>,
     current: Option<FreezeRender>,
-    done: Vec<(TrackId, Vec<Vec<f32>>)>,
+    done: Vec<Render>,
 }
 
 /// Every track a [`FreezeJob`] was asked for, rendered.
 pub struct RenderedFreeze {
     session: Arc<Session>,
     asked: Vec<TrackId>,
-    tracks: Vec<(TrackId, Vec<Vec<f32>>)>,
+    tracks: Vec<Render>,
 }
 
 impl RenderedFreeze {
@@ -109,8 +114,9 @@ impl FreezeJob {
             if let Some((track, plugin)) = render.plugin_left_out().map(|(t, id)| (t, id.to_string())) {
                 return Err(bad(FREEZE, format!("the plugin `{plugin}` on `{}` isn't working, so the freeze would leave it out", self.name(track))));
             }
+            let late = render.late();
             self.current = None;
-            self.done.push((id, audio));
+            self.done.push((id, audio, late));
         }
     }
 
@@ -221,13 +227,14 @@ pub(crate) fn command(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let mut frozen = Vec::new();
     let s = e.session_mut();
-    for (id, channels) in rendered.tracks {
+    for (id, channels, late) in rendered.tracks {
         let Some(name) = s.track(id).map(|t| format!("{}_frozen.wav", t.name)) else { continue };
         let source = crate::io::add_source(s, &name, AudioBuffer { sample_rate: s.sample_rate.hz(), channels }, None, FileFormat::Wav);
         // A render whose file was gone is replaced.
         if let Some(old) = set_frozen_source(s, id, Some(source)) {
             drop_source(s, old);
         }
+        set_frozen_late(s, id, late);
         frozen.push(id);
     }
     Ok(json!({"value": true, "tracks": frozen}))
@@ -311,6 +318,7 @@ pub(crate) fn settle(before: Option<&Session>, doc: &mut Arc<Session>) -> Vec<St
         if let Some(source) = s.edit.values.remove(&key) {
             drop_source(s, SourceId(source as u64));
         }
+        set_frozen_late(s, id, Some(0));
     }
     names
 }

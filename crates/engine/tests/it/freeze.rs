@@ -117,6 +117,41 @@ fn a_frozen_track_opens_frozen() {
     assert!(apart(&mix(&e), &mix(&back)) < 1e-4);
 }
 
+/// With delay compensation off the plugins' delay is in the render, and the fader follows the sound.
+#[test]
+fn a_fader_ride_behind_a_late_plugin_sounds_the_same_frozen_and_opened_again() {
+    let mut e = demo_engine();
+    let kick = track(e.session(), "Kick").id;
+    let start = track(e.session(), "Kick").clips()[0].start;
+    let s = e.session_mut();
+    s.edit.delay_compensation = false;
+    let t = s.track_mut(kick).unwrap();
+    let mut late = soundcraft_model::Insert::new("compressor");
+    late.params.extend([("ratio".to_string(), 1.0), ("lookahead".to_string(), 10.0)]);
+    t.mixer.inserts[0] = Some(late);
+    t.mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+    let lane = t.lane_mut(&soundcraft_model::AutoParam::Volume);
+    lane.points.clear();
+    for (i, db) in (0..40).map(|i| (i, if i % 2 == 0 { 0.0 } else { -30.0 })) {
+        lane.set_point(start + i * 5_000, db);
+        lane.set_point(start + i * 5_000 + 4_999, db);
+    }
+    let live = mix(&e);
+    freeze(&mut e, "Kick");
+    assert!(apart(&live, &mix(&e)) < 1e-4);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("song.scraft");
+    e.execute("session.save_as", &json!({"path": path})).unwrap();
+    let mut back = Engine::new(Session::default());
+    back.execute("session.open", &json!({"path": path})).unwrap();
+    assert!(source(&back, "Kick").is_some());
+    assert!(apart(&live, &mix(&back)) < 1e-4);
+
+    back.execute("track.freeze", &json!({"tracks": ["Kick"], "value": false})).unwrap();
+    assert!(!back.session().edit.values.keys().any(|k| k.starts_with("freeze.")));
+}
+
 #[test]
 fn a_mark_without_a_render_is_taken_off_when_a_session_opens() {
     let mut s = demo_engine().session().clone();

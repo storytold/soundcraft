@@ -153,6 +153,7 @@ impl SoundApp {
             record_hint: None,
             quit_requested: false,
             arrange_request: false,
+            write_start: 0,
             touched: std::collections::HashSet::new(),
             keep_merge: false,
             touched_sends: std::collections::HashSet::new(),
