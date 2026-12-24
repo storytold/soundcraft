@@ -44,6 +44,10 @@ craft-control = { workspace = true, features = ["agents"] }
 # The control channel's sign-in (the challenge handshake and its deadline).
 craft-automation.workspace = true
 
+[dev-dependencies]
+# The start-up check looks at the window's picture (examples/smoke.rs).
+image.workspace = true
+
 [build-dependencies]
 # Icon + VERSIONINFO for soundcraft.exe; build.rs only uses it when the target is Windows.
 winresource = "0.1"

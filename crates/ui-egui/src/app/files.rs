@@ -23,6 +23,7 @@ impl SoundApp {
         self.pending_editors.clear();
         self.dialogs.session_replaced(self.doc_epoch);
         self.ops.clear_beat_analysis_range();
+        self.ops.forget_offset_drag();
         // A plan kept from a Stop that couldn't read a take is the old session's.
         self.take_plan = None;
         self.file_drops.forget_times();
