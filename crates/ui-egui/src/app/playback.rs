@@ -5603,6 +5603,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(take.parent().unwrap());
     }
 
+    /// Loop Record round a one-second loop, and Stop just after the loop goes round into the
+    /// next round: exactly on the loop start, one sample after it, and one buffer after it, after
+    /// one and after two rounds. A record offset of -142 keeps the take in its tail past the Stop:
+    /// there the range is still the whole loop, not cut where the Stop fell. Every finished round
+    /// is then kept whole, and the take is not thrown away.
+    #[test]
+    fn a_stop_just_after_the_loop_goes_round_keeps_every_finished_round() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-stop-wrap-{}", std::process::id()));
+        let mut kept = Vec::new();
+        let mut expected = Vec::new();
+        for rounds in [1, 2] {
+            for into_round in [0, 1, 480] {
+                let file = dir.join(format!("take-{rounds}-{into_round}.wav"));
+                // The take holds the 142 samples it is placed earlier by, too.
+                write_wav(&file, rounds * 48_000 + into_round + 142);
+                let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+                app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+                app.run("options.loop_record", json!({"value": true})).unwrap();
+                app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
+                app.ui.record_offset = -142;
+                let track = app.engine.session().tracks[0].id;
+                app.begin_recording(vec![soundcraft_engine::io::Take { track, path: file.clone(), channels: 1 }]);
+                // The playhead is folded into the loop: just past its start.
+                app.engine.transport.position = 48_000 + into_round as i64;
+                app.stop_play();
+                let range = app.take_tail.as_ref().and(app.take_plan.as_ref()).map(|p| (app.punch, p.punch));
+                app.settle_take_tail();
+                let lists = &app.engine.session().track(track).unwrap().playlists;
+                let clips: Vec<_> = lists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect();
+                kept.push((rounds, into_round, range, clips, file.exists()));
+                let whole = Some(Range::new(48_000, 96_000));
+                expected.push((rounds, into_round, Some((whole, whole)), vec![(48_000, 48_000); rounds], true));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, expected);
+    }
+
     /// Loop Record plays the armed tracks' clips through the pre-roll, as a punch does: the
     /// player gets the loop as its punch range, so before the loop starts an armed track with a
     /// clip there is heard, not silenced (or replaced by its input).
