@@ -365,6 +365,29 @@ fn script_bounce_without_range_covers_the_session() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// One of `--start` and `--end` leaves the other at the session's own start or end, whatever edit selection the
+/// commands left.
+#[test]
+fn a_bounce_with_only_a_start_or_only_an_end_takes_the_rest_from_the_session() {
+    let base = tmpdir("bounce-one-end");
+    let commands = [
+        r#"track.new={"kind":"instrument","name":"Keys"}"#,
+        r#"midi.new_clip={"track":"Keys","start":0,"end":{"seconds":4}}"#,
+        r#"edit.select={"start":{"seconds":1},"end":{"seconds":2}}"#,
+    ];
+    for (flag, at, seconds, name) in [("--start", "3", 1.0, "start.wav"), ("--end", "3", 3.0, "end.wav")] {
+        let out = base.join(name);
+        let mut args = vec!["run"];
+        args.extend(commands.iter().flat_map(|c| ["--cmd", *c]));
+        args.extend(["--bounce", out.to_str().unwrap(), flag, at]);
+        let o = run(&args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let last: Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().last().unwrap()).unwrap();
+        assert_eq!(last["seconds"], seconds, "{flag} {at}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `commands --json` lists every command with the details `describe` prints for one (#744).
 #[test]
 fn commands_json_lists_what_describe_prints() {
@@ -391,4 +414,28 @@ fn commands_json_lists_what_describe_prints() {
     let bad = run(&["commands", "--compact"]);
     assert_eq!(bad.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("--json"), "{}", String::from_utf8_lossy(&bad.stderr));
+}
+
+#[test]
+fn mcp_roots_that_hold_the_settings_folder_keep_plugin_marks() {
+    let settings = tmpdir("plugin-marks");
+    std::fs::write(settings.join("plugins.json"), r#"{"favorites": ["compressor"]}"#).unwrap();
+    let s = settings.to_str().unwrap();
+    let calls = [
+        ("execute", serde_json::json!({"command": "plugins.list", "params": {"favorites": true}})),
+        ("execute", serde_json::json!({"command": "plugins.set_hidden", "params": {"plugin": "room_reverb", "value": true}})),
+    ];
+    let (success, stderr, replies) = mcp_session_with(
+        None,
+        &[("SOUNDCRAFT_CONFIG_DIR", s), ("SOUNDCRAFT_NO_PREFS", "0")],
+        &["--automation-read-root", s, "--automation-write-root", s],
+        &calls,
+    );
+    assert!(success, "{stderr}");
+    let listed: Value = serde_json::from_str(text(&replies[0])).unwrap();
+    let favorites: Vec<&str> = listed["plugins"].as_array().unwrap().iter().filter_map(|p| p["id"].as_str()).collect();
+    assert_eq!(favorites, ["compressor"], "{listed}");
+    let set: Value = serde_json::from_str(text(&replies[1])).unwrap();
+    assert_eq!(set["saved"], true, "{set}");
+    assert!(std::fs::read_to_string(settings.join("plugins.json")).unwrap().contains("room_reverb"));
 }
