@@ -1057,6 +1057,14 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
     }
 }
 
+/// The worker is reading blocks that playback needs soon.
+static READING: AtomicBool = AtomicBool::new(false);
+
+/// Playback is waiting for the disk: reads that can wait, such as for drawing, leave it alone.
+pub fn playback_reading() -> bool {
+    READING.load(Ordering::Relaxed)
+}
+
 fn worker_step() {
     reap(&STREAMS);
     // One pass serves one budget: a block that finds no room in it says nothing about another's.
@@ -1096,6 +1104,7 @@ fn worker_step() {
                     below = rank;
                     break;
                 };
+                READING.store(true, Ordering::Relaxed);
                 if let Some(b) = st.read_block(idx) {
                     st.store(idx, b, room);
                 } else {
@@ -1109,6 +1118,7 @@ fn worker_step() {
             break;
         }
     }
+    READING.store(false, Ordering::Relaxed);
     drop(live);
 }
 
