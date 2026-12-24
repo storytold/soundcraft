@@ -59,12 +59,14 @@ impl SoundApp {
     }
 
     /// Move the edit insertion point to `at`, and the playhead with it while the edit and timeline selections are linked.
+    /// The selected clips stay selected, as step entry goes on in them.
     pub(crate) fn move_insertion(&mut self, at: Samples) {
-        let _ = if self.engine.session().edit.link_timeline_edit {
-            self.run("transport.locate", json!({"at": at}))
+        if self.engine.session().edit.link_timeline_edit {
+            let _ = self.run("transport.locate", json!({"at": at}));
         } else {
-            self.run("edit.select", json!({"start": at}))
-        };
+            // `edit.select` would drop the selected clips.
+            self.engine.session_mut().edit.selection = Range::point(at);
+        }
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {

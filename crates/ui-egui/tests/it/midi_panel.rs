@@ -43,13 +43,15 @@ fn a_selected_video_clip_is_not_a_midi_target() {
     assert!(matches!(clip.content, ClipContent::Midi { .. }));
 }
 
-/// With the selections unlinked, a key of the MIDI Keyboard window still enters its note behind the one before it: the edit
-/// insertion moves on, and the timeline selection stays (#1925).
+/// With the selections unlinked, a key of the MIDI Keyboard window still enters its note behind the one before it, in the
+/// selected clip, also past its end: the edit insertion moves on, and the timeline selection stays (#1925).
 #[test]
 fn unlinked_step_entry_moves_only_the_edit_insertion() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96_000})).unwrap()["clip"].as_u64().unwrap();
-    app.run("edit.select", json!({"tracks": ["Keys"], "start": 0})).unwrap();
+    let [_, clip] = [(0, 96_000), (96_000, 1_000)].map(|(start, length)| {
+        app.run("midi.new_clip", json!({"track": "Keys", "start": start, "length": length})).unwrap()["clip"].as_u64().unwrap()
+    });
+    app.run("edit.select", json!({"clips": [clip]})).unwrap();
     app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
     app.ui.show_midi_keyboard = true;
     let mut h =
@@ -74,7 +76,7 @@ fn unlinked_step_entry_moves_only_the_edit_insertion() {
     let ClipContent::Midi { sequence } = &s.find_clip(ClipId(clip)).unwrap().1.content else { panic!("not a MIDI clip") };
     let starts: Vec<_> = sequence.notes.iter().map(|n| n.start).collect();
     assert_eq!(starts, [0, soundcraft_time::TICKS_PER_QUARTER / 2]);
-    assert_eq!(s.edit.timeline_selection, soundcraft_time::Range::point(0));
+    assert_eq!(s.edit.timeline_selection, soundcraft_time::Range::new(96_000, 97_000));
 }
 
 #[test]
