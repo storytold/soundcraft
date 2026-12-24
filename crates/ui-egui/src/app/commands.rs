@@ -271,6 +271,8 @@ impl SoundApp {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        // The plan of a take still waiting to be placed: it goes with the open session, so it stays when that one does.
+        let waiting_take = replacing.then(|| self.take_plan.clone()).flatten();
         let (keep_take, take_note) = replacing.then(|| self.preserve_unplaced_take()).transpose()?.unwrap_or_default();
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
@@ -387,6 +389,9 @@ impl SoundApp {
                 Ok(v)
             }
             Err(e) => {
+                if replacing {
+                    self.take_plan = waiting_take;
+                }
                 self.show_command_error(id, &e);
                 log::warn!("{id}: {e}");
                 Err(e.to_string())

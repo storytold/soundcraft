@@ -1429,6 +1429,35 @@ mod tests {
         }
     }
 
+    /// A session that isn't opened leaves a waiting take waiting: the open session still has the track it goes on.
+    #[test]
+    fn a_waiting_take_stays_when_another_session_is_not_opened() {
+        use soundcraft_engine::io::{Recording, Take};
+        let dir = tempfile::tempdir().unwrap();
+        let (song, missing) = (dir.path().join("Song.scraft"), dir.path().join("Missing.scraft"));
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("session.save_as", json!({"path": song})).unwrap();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
+        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+        let waiting = app.take_plan.clone();
+
+        assert!(app.run("session.open", json!({"path": song})).unwrap_err().contains("unsaved changes"));
+        assert_eq!(app.take_plan, waiting, "refused for the unsaved changes");
+        assert!(!app.ui.status.contains("won't be placed"), "{}", app.ui.status);
+        app.run("session.open", json!({"path": missing, "replace": true})).unwrap_err();
+        assert_eq!(app.take_plan, waiting, "no such file");
+        app.run("session.save", json!({})).unwrap();
+        crate::dialogs::open_session_bytes(&mut app, "Broken".into(), b"not a session".to_vec());
+        assert!(app.engine.session().track(track).is_some());
+        assert_eq!(app.take_plan, waiting, "not a session");
+
+        app.run("session.open", json!({"path": song})).unwrap();
+        assert!(app.take_plan.is_none(), "given up once the other session is open");
+        assert!(app.ui.status.contains("won't be placed"), "{}", app.ui.status);
+    }
+
     /// Recovering other work says that a take of the session left behind won't be placed, after its own text, also when
     /// the recovery fails.
     #[test]
