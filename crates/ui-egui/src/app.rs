@@ -42,6 +42,8 @@ impl SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
+            recent_checking: None,
+            start_hint_shown: false,
             engine,
             player: None,
             recorder: None,

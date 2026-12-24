@@ -8491,3 +8491,26 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
 }
+
+/// The empty session's hint is announced when it comes up, once, and again when the session is empty again.
+#[test]
+fn the_empty_session_hint_is_announced_once_each_time_it_comes_up() {
+    const TITLE: &str = "This session is empty";
+    let mut h = harness_with(soundcraft_engine::Engine::default());
+    let heard = |h: &mut Harness<SoundApp>, frames: usize| {
+        (0..frames).fold((false, false), |(ever, _), _| {
+            h.run_steps(1);
+            let now = announced(h, TITLE);
+            (ever || now, now)
+        })
+    };
+    // The first frames can have passed while the harness was built, so the hint is brought up here.
+    h.state_mut().run("track.new", serde_json::json!({})).unwrap();
+    heard(&mut h, 60);
+    for _ in 0..2 {
+        h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+        assert_eq!(heard(&mut h, 60), (true, false), "said when it comes up, then not again");
+        h.state_mut().run("edit.redo", serde_json::json!({})).unwrap();
+        assert_eq!(heard(&mut h, 60), (false, false), "nothing to say with a track there");
+    }
+}

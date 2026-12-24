@@ -49,6 +49,7 @@ fn label(action: &Start) -> String {
 /// Shows the hint at the top of `room`, centred across it, when the session has no tracks, and runs the action taken.
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, room: Rect) {
     if !app.engine.session().tracks.is_empty() {
+        app.start_hint_shown = false;
         return;
     }
     // A pane below its minimum size scrolls a larger body (`docking::minimum_body`): keep to what shows.
@@ -56,12 +57,17 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, room: Rect) {
     if !room.is_positive() {
         return;
     }
-    let exists = app.recent_exists();
+    let title = crate::localization::text("This session is empty");
+    // Once each time it comes up: a screen reader isn't told of it otherwise.
+    if !std::mem::replace(&mut app.start_hint_shown, true) {
+        craft_ui::runtime::access::announce(ui.ctx(), title, craft_ui::runtime::access::Politeness::Polite);
+    }
+    let exists = app.recent_exists(Some(ui.ctx()));
     let actions = actions(&app.ui.recent_sessions, &exists);
     let mut notice = Notice::new(Tone::Neutral, crate::localization::text("Add a track, bring in audio or record to begin."))
         .layout(NoticeLayout::Centred)
         .centred_actions(CentredActions::Column)
-        .title(crate::localization::text("This session is empty"));
+        .title(title);
     for action in &actions {
         notice = notice.action(NoticeAction::new(label(action)));
     }

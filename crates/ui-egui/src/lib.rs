@@ -594,6 +594,10 @@ pub struct SoundApp {
     recent_changed: bool,
     /// When the recent sessions were last checked for existence, which list, and the result.
     recent_checked: Option<(web_time::Instant, Vec<String>, Vec<bool>)>,
+    /// The check still running on its own thread; it sends the list it looked for and the result.
+    recent_checking: Option<std::sync::mpsc::Receiver<(Vec<String>, Vec<bool>)>>,
+    /// The empty session's hint is up, so it was announced.
+    start_hint_shown: bool,
     player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
