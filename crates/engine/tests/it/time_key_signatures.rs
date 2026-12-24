@@ -84,6 +84,10 @@ fn of_two_key_changes_at_one_place_the_one_in_force_is_edited() {
     engine.session_mut().key_signatures = vec![(48000, "C major".to_owned()), (48000, "D major".to_owned())];
     engine.execute("event.key_change_edit", &json!({"at": 48000, "key": "E major"})).unwrap();
     assert_eq!(keys(&engine), [k(48000, "C major"), k(48000, "E major")]);
+    // Adding the one in force clears the other one, so that can't come back when this one is removed or moved.
+    engine.execute("event.add_key_change", &json!({"at": 48000, "key": "E major"})).unwrap();
+    assert_eq!(keys(&engine), [k(48000, "E major")]);
+    engine.session_mut().key_signatures = vec![(48000, "C major".to_owned()), (48000, "E major".to_owned())];
     // Adding the one that isn't in force puts it in force.
     engine.execute("event.add_key_change", &json!({"at": 48000, "key": "C major"})).unwrap();
     assert_eq!(keys(&engine), [k(48000, "C major")]);

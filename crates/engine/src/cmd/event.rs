@@ -310,10 +310,10 @@ fn add_key_change(e: &mut Engine, p: &Value) -> Result<Value> {
     if at < 0 {
         return Err(bad("event.add_key_change", "a key change can't be before the start of the session"));
     }
-    // The same key at the same place changes nothing, so it leaves no undo step.
-    // Of several there the last one is in force.
-    let in_force = e.session().key_signatures.iter().rfind(|(t, _)| *t == at);
-    if in_force.is_none_or(|(_, k)| *k != key) {
+    // The same key at the same place changes nothing, so it leaves no undo step. A session file may hold several
+    // there: then the new one replaces them all.
+    let there: Vec<&String> = e.session().key_signatures.iter().filter(|(t, _)| *t == at).map(|(_, k)| k).collect();
+    if there != [&key] {
         let keys = &mut e.session_mut().key_signatures;
         keys.retain(|(t, _)| *t != at);
         keys.push((at, key.clone()));
