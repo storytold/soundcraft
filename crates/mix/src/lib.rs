@@ -329,8 +329,13 @@ impl MixEngine {
 
     /// Takes instances created off the audio thread; the next render's `sync` places them.
     /// An earlier instance waiting for the same slot is retired.
-    pub fn adopt(&mut self, instances: Vec<PreparedInstance>) {
-        for p in instances {
+    pub fn adopt(&mut self, mut instances: Vec<PreparedInstance>) {
+        self.adopt_from(&mut instances);
+    }
+
+    /// Drain instances without releasing the caller's publication buffer.
+    pub fn adopt_from(&mut self, instances: &mut Vec<PreparedInstance>) {
+        for p in instances.drain(..) {
             if let Some(old) = self.adopt.insert((p.track, p.slot), p) {
                 self.retired.push(old.plugin);
             }
@@ -345,15 +350,20 @@ impl MixEngine {
     /// for one of those slots (made for an earlier state the session no longer holds either) is
     /// retired with it; one adopted later takes the slot as usual.
     pub fn unload(&mut self, slots: Vec<(TrackId, usize)>) {
+        self.unload_from(&slots);
+    }
+
+    /// Keep a publication's failed-slot allocation with its owner.
+    pub fn unload_from(&mut self, slots: &[(TrackId, usize)]) {
         if slots.is_empty() {
             return;
         }
-        for k in &slots {
+        for k in slots {
             if let Some(p) = self.adopt.remove(k) {
                 self.retired.push(p.plugin);
             }
         }
-        self.unload.extend_from_slice(&slots);
+        self.unload.extend_from_slice(slots);
         self.synced = (usize::MAX, usize::MAX, usize::MAX);
     }
 
