@@ -800,6 +800,14 @@ fn clip_frame(c: &soundcraft_model::Clip, offset: soundcraft_time::Samples, pos:
     (offset as f64 + rel).max(0.0) as u64
 }
 
+/// The worker is reading blocks that playback needs soon.
+static READING: AtomicBool = AtomicBool::new(false);
+
+/// Playback is waiting for the disk: reads that can wait, such as for drawing, leave it alone.
+pub fn playback_reading() -> bool {
+    READING.load(Ordering::Relaxed)
+}
+
 fn worker_step() {
     reap(&STREAMS);
     let live: Vec<Arc<StreamedAudio>> =
@@ -818,6 +826,7 @@ fn worker_step() {
             let Some(idx) = st.next_missing(tried) else { continue };
             tried.push(idx);
             read_any = true;
+            READING.store(true, Ordering::Relaxed);
             if st.read_block(idx).is_none() {
                 st.playback_error.store(true, Ordering::Relaxed);
             }
@@ -826,6 +835,7 @@ fn worker_step() {
             break;
         }
     }
+    READING.store(false, Ordering::Relaxed);
     drop(live);
 }
 
