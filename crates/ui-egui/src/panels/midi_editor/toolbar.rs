@@ -311,8 +311,8 @@ fn quantize_key(ui: &Ui) -> Id {
 fn run_one(app: &mut SoundApp, ui: &Ui, run: Run, clip: Option<ClipId>) {
     match (run, clip) {
         (Run::Set(id, params), _) => {
-            if let Err(e) = app.run(id, params) {
-                announce(app, e);
+            if let Err(e) = app.run_quietly(id, params) {
+                announce(app, crate::localization::error_text(&e));
             }
         }
         (Run::Quantize, _) => {
@@ -327,7 +327,7 @@ fn run_one(app: &mut SoundApp, ui: &Ui, run: Run, clip: Option<ClipId>) {
                     app.midi.follow_moves(&reply);
                     announce(app, crate::localized_format!("Done: {action}", action = label));
                 }
-                Err(e) => announce(app, e),
+                Err(e) => refuse(app, &e),
             }
         }
         _ => {}
@@ -634,6 +634,12 @@ fn percent(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Opti
     (value != was).then(|| Run::Set("midi.quantize_settings", json!({key: value})))
 }
 
+/// Say why an edit was refused. It is said here, so the status line only shows it.
+fn refuse(app: &mut SoundApp, e: &str) {
+    app.ui.announcement.clear();
+    announce(app, crate::localization::error_text(e));
+}
+
 /// Run `id` on the notes of `cid` and say how it went.
 fn run_on_notes(app: &mut SoundApp, cid: ClipId, label: &str, id: &str, mut params: Value) {
     params["clips"] = json!([cid.0]);
@@ -650,7 +656,7 @@ fn run_on_notes(app: &mut SoundApp, cid: ClipId, label: &str, id: &str, mut para
             }
             announce(app, crate::localized_format!("Done: {action}", action = label));
         }
-        Err(e) => announce(app, e),
+        Err(e) => refuse(app, &e),
     }
 }
 

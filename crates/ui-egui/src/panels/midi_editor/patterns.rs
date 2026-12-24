@@ -256,9 +256,9 @@ fn row(ui: &mut Ui, on: Option<bool>, name: &str, end: &str, spoken: &str) -> eg
 /// pattern, whose automatic name stands unless another is typed.
 fn pick(app: &mut SoundApp, now: &Pattern, picked: Pick) {
     let done = match picked {
-        Pick::Edit(clip) => app.run("midi.pattern_select", json!({"clip": clip})).map(drop),
-        Pick::New => app.run("midi.pattern_new", json!({"clip": now.clip})).map(|v| rename(app, &v)),
-        Pick::Duplicate => app.run("midi.pattern_duplicate", json!({"clip": now.clip})).map(|v| rename(app, &v)),
+        Pick::Edit(clip) => app.run_quietly("midi.pattern_select", json!({"clip": clip})).map(drop),
+        Pick::New => app.run_quietly("midi.pattern_new", json!({"clip": now.clip})).map(|v| rename(app, &v)),
+        Pick::Duplicate => app.run_quietly("midi.pattern_duplicate", json!({"clip": now.clip})).map(|v| rename(app, &v)),
         Pick::Rename => {
             app.midi.patterns.rename = Some(Rename { clip: now.clip, text: now.name.clone(), focused: false, drawn: true });
             Ok(())
@@ -573,7 +573,7 @@ pub(super) fn map(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32, widt
         if focused.is_some() {
             ui.memory_mut(|m| m.request_focus(group.with(clip.0)));
         }
-        if let Err(e) = app.run("midi.pattern_select", json!({"clip": clip})) {
+        if let Err(e) = app.run_quietly("midi.pattern_select", json!({"clip": clip})) {
             announce(app, crate::localization::error_text(&e));
         }
     }
@@ -621,8 +621,40 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, editor: Rect) {
         Some(_) => "midi.pattern_next",
         None => return,
     };
-    if let Err(e) = app.run(id, json!({})) {
+    if let Err(e) = app.run_quietly(id, json!({})) {
         announce(app, crate::localization::error_text(&e));
+    }
+}
+
+/// A pattern command that names no clip is about the one the editor has open. The engine doesn't know which that is
+/// while the selection reaches several, as after Select All.
+pub(crate) fn name_open_clip(app: &SoundApp, id: &str, params: &mut serde_json::Value) {
+    let names_none = params.get("clip").is_none()
+        && match id {
+            "midi.pattern_previous" | "midi.pattern_next" | "midi.pattern_new" | "midi.pattern_duplicate" => true,
+            "midi.patterns" => params.get("track").is_none(),
+            // Off, the editor stays on the clip it shows.
+            "midi.follow_track" => params["on"] == false,
+            _ => false,
+        };
+    if !names_none {
+        return;
+    }
+    if params.is_null() {
+        *params = json!({});
+    }
+    if let (Some(clip), Some(p)) = (super::target_clip(app), params.as_object_mut()) {
+        p.insert("clip".into(), json!(clip));
+    }
+}
+
+/// `midi.patterns` calls the clip the editor has open the current one, for the same reason.
+pub(crate) fn mark_open_clip(app: &SoundApp, id: &str, reply: &mut Value) {
+    if id == "midi.patterns"
+        && let Some(open) = super::target_clip(app)
+        && reply["patterns"].as_array().is_some_and(|all| all.iter().any(|p| p["clip"] == json!(open)))
+    {
+        reply["current"] = json!(open);
     }
 }
 

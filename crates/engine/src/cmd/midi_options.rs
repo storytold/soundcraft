@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "MIDI Editor Follows Track Selection",
             [],
             None,
-            "{on?: bool} (off: selecting a track keeps the clip being edited, selecting a MIDI clip still opens it; without on: the current setting)",
+            "{on?: bool, clip?} (off: selecting a track keeps the clip being edited, or `clip`; selecting a MIDI clip still opens it; without on: the current setting)",
             always,
             follow_track
         ),
@@ -275,10 +275,18 @@ fn quantize_settings(e: &mut Engine, p: &Value) -> Result<Value> {
 fn follow_track(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(on) = given(p, "on") {
         let on = on.as_bool().ok_or_else(|| bad("midi.follow_track", "on must be true or false"))?;
+        // Checked before anything is set.
+        let clip = given(p, "clip").map(|_| super::clip_id(p, "midi.follow_track")).transpose()?;
+        if clip.is_some_and(|id| e.session().find_clip(id).is_none()) {
+            return Err(bad("midi.follow_track", "no such clip"));
+        }
         if on != midi_follows_track(e.session()) {
             // The clip to stay on is the one edited now; `hold_clip` runs after this command.
             e.session_mut().edit.values.remove(HELD_KEY);
             set(e, FOLLOW_KEY, f64::from(u8::from(on)));
+            if let Some(clip) = clip.filter(|_| !on) {
+                set(e, HELD_KEY, clip.0 as f64);
+            }
         }
     }
     let s = e.session();

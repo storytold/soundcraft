@@ -79,24 +79,31 @@ fn is_midi(c: &Clip) -> bool {
 /// follow the track selection (`midi.follow_track`), the clip it was on, else a MIDI clip under the
 /// insertion point on a selected track, else the first clip of a selected MIDI track.
 pub fn edited_midi_clip(s: &Session) -> Option<ClipId> {
+    open_midi_clip(s, None)
+}
+
+/// [`edited_midi_clip`] in an editor that has `open` open: of several clips on the selected tracks that
+/// the selection reaches, `open` stays.
+pub fn open_midi_clip(s: &Session, open: Option<ClipId>) -> Option<ClipId> {
     let held = || super::midi_options::held_clip(s).filter(|id| s.find_clip(*id).is_some_and(|(_, c)| is_midi(c)));
-    picked_clip(s).or_else(held).or_else(|| clip_of_selected_track(s))
+    picked_clip(s).or_else(held).or_else(|| clip_of_selected_track(s, open))
 }
 
 /// The MIDI clip the other MIDI windows show, which always follow the track selection: the first
-/// selected MIDI clip, else one on a selected track as for [`edited_midi_clip`].
-pub fn selected_midi_clip(s: &Session) -> Option<ClipId> {
-    picked_clip(s).or_else(|| clip_of_selected_track(s))
+/// selected MIDI clip, else one on a selected track as for [`open_midi_clip`].
+pub fn selected_midi_clip(s: &Session, open: Option<ClipId>) -> Option<ClipId> {
+    picked_clip(s).or_else(|| clip_of_selected_track(s, open))
 }
 
 fn picked_clip(s: &Session) -> Option<ClipId> {
     s.edit.selected_clips.iter().find(|id| s.find_clip(**id).is_some_and(|(_, c)| is_midi(c))).copied()
 }
 
-fn clip_of_selected_track(s: &Session) -> Option<ClipId> {
+fn clip_of_selected_track(s: &Session, open: Option<ClipId>) -> Option<ClipId> {
     let at = s.edit.selection.start;
     let clips = || s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id) && t.kind.is_midi()).flat_map(|t| t.clips().iter());
-    clips().find(|c| c.range().contains(at) || c.range().overlaps(&s.edit.selection)).or_else(|| clips().next()).map(|c| c.id)
+    let reached = || clips().filter(|c| c.range().contains(at) || c.range().overlaps(&s.edit.selection));
+    reached().find(|c| Some(c.id) == open).or_else(|| reached().next()).or_else(|| clips().next()).map(|c| c.id)
 }
 
 /// The pattern a command acts on: `clip`, or the one the MIDI Editor edits.

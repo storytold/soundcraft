@@ -334,6 +334,31 @@ mod tests {
         assert_eq!(e.session().edit.values.get(&format!("clip_fx.{}.gain", ids[0].0)).copied(), Some(24.0));
     }
 
+    /// Reset Edit Settings has no undo, so it must leave what the session sounds like alone.
+    #[test]
+    fn reset_edit_settings_keeps_the_clip_effects() {
+        let (mut e, _t, ids) = engine_with(&[(0, 100, 0)]);
+        e.execute("clip.effects_set", &json!({"clip": ids[0].0, "params": {"gain": -12.0}})).unwrap();
+        e.execute("clip.effects_bypass", &json!({"clip": ids[0].0})).unwrap();
+        e.execute("options.loop_playback", &json!({"value": true})).unwrap();
+        let before = e.session().edit.clone();
+        e.execute("setup.reset_edit_state", &json!({})).unwrap();
+        let edit = &e.session().edit;
+        assert_eq!((&edit.values, &edit.flags), (&before.values, &before.flags));
+        assert!(!edit.loop_playback, "the editing settings are reset");
+        let lead = e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Mono, None);
+        for (setting, params) in [
+            ("view.clip_sync_point", json!({})),
+            ("view.expanded_send_a", json!({"value": true})),
+            ("midi.reference_tracks", json!({"tracks": [lead.0]})),
+        ] {
+            e.execute(setting, &params).unwrap();
+            assert_ne!(e.session().edit.flags, before.flags, "{setting}");
+            e.execute("setup.reset_edit_state", &json!({})).unwrap();
+            assert_eq!(e.session().edit.flags, before.flags, "{setting}, kept as a flag, is reset too");
+        }
+    }
+
     #[test]
     fn unloop_removes_copies() {
         let (mut e, t, ids) = engine_with(&[(0, 100, 0), (100, 100, 0), (200, 100, 0), (300, 100, 50)]);
