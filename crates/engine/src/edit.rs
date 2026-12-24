@@ -543,25 +543,20 @@ pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
 
 /// End the notes that are still held at `at` there, for an edit that puts other material after it:
 /// they would ring over it. Both a note whose clip goes on past `at` and one that rings on after
-/// its clip. With `keep_locked`, time- and edit-locked clips stay as they are.
+/// its clip. With `keep_locked`, time- and edit-locked clips stay as they are. The notes kept for
+/// Restore Performance end there too, or restoring would bring a held one back.
 pub(crate) fn end_held_notes(s: &mut Session, track: TrackId, at: Samples, keep_locked: bool) {
-    let mut ended: Vec<(ClipId, usize, soundcraft_midi::Note)> = Vec::new();
-    if let Some(tr) = s.track(track) {
-        let t = TimeCtx::of(s);
-        let ringing = soundcraft_mix::notes_ringing_at(s, tr, at);
-        for c in tr.clips().iter().filter(|c| !(keep_locked && locked(c)) && c.start < at) {
-            let ClipContent::Midi { sequence } = &c.content else { continue };
-            let end = t.ticks(at).saturating_sub(t.ticks(c.start));
-            let cut = at < c.end();
-            for (i, n) in sequence.notes.iter().enumerate().filter(|(i, n)| n.start < end && (cut || ringing.contains(&(c.id, *i)))) {
-                let mut short = *n;
-                soundcraft_mix::end_note_at(s, tr, &mut short, end);
-                if short.length != n.length {
-                    ended.push((c.id, i, short));
-                }
-            }
+    let Some(tr) = s.track(track) else { return };
+    let ended = held_notes_ended(s, tr, at, keep_locked);
+    let mut performed = tr.clone();
+    let mut any = false;
+    for c in performed.playlist_mut().into_iter().flat_map(|pl| &mut pl.clips) {
+        if let (Some(played), ClipContent::Midi { sequence }) = (s.midi_originals.get(&c.id.0), &mut c.content) {
+            sequence.clone_from(played);
+            any = true;
         }
     }
+    let performed = if any { held_notes_ended(s, &performed, at, keep_locked) } else { Vec::new() };
     for (id, i, note) in ended {
         if let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(id).map(|c| &mut c.content)
             && let Some(n) = sequence.notes.get_mut(i)
@@ -569,6 +564,32 @@ pub(crate) fn end_held_notes(s: &mut Session, track: TrackId, at: Samples, keep_
             *n = note;
         }
     }
+    for (id, i, note) in performed {
+        if let Some(n) = s.midi_originals.get_mut(&id.0).and_then(|played| played.notes.get_mut(i)) {
+            *n = note;
+        }
+    }
+}
+
+/// The notes of `tr` that are still held at `at`, as they are when they end there: each one's clip and
+/// its place in the clip's sequence. See [`end_held_notes`].
+fn held_notes_ended(s: &Session, tr: &Track, at: Samples, keep_locked: bool) -> Vec<(ClipId, usize, soundcraft_midi::Note)> {
+    let mut ended = Vec::new();
+    let t = TimeCtx::of(s);
+    let ringing = soundcraft_mix::notes_ringing_at(s, tr, at);
+    for c in tr.clips().iter().filter(|c| !(keep_locked && locked(c)) && c.start < at) {
+        let ClipContent::Midi { sequence } = &c.content else { continue };
+        let end = t.ticks(at).saturating_sub(t.ticks(c.start));
+        let cut = at < c.end();
+        for (i, n) in sequence.notes.iter().enumerate().filter(|(i, n)| n.start < end && (cut || ringing.contains(&(c.id, *i)))) {
+            let mut short = *n;
+            soundcraft_mix::end_note_at(s, tr, &mut short, end);
+            if short.length != n.length {
+                ended.push((c.id, i, short));
+            }
+        }
+    }
+    ended
 }
 
 /// Place a recorded MIDI take. A note that is still held where the take begins ends there, rather

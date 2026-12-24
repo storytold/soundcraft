@@ -504,6 +504,27 @@ mod tests {
     }
 
     #[test]
+    fn restore_performance_does_not_bring_back_a_note_that_a_later_take_ended() {
+        // The first take is on the grid, its performance isn't, and its note is held to the end of the clip.
+        // The second take begins inside the clip of the first, and then after it, where the note rings on.
+        for (clip_end, take) in [(48_000, 24_000), (12_000, 24_000)] {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": clip_end})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 100, "length_ticks": 1820})).unwrap();
+            e.execute("event.flatten_performance", &json!({"clips": [clip]})).unwrap();
+            e.execute("event.quantize", &json!({"clips": [clip], "grid": "1/4"})).unwrap();
+            crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", take, 24_000, Sequence::default()));
+            let end = |e: &Engine| soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap(), 48_000 * 600);
+            assert!((take - 25..=take).contains(&end(&e)), "as quantized: {}", end(&e));
+            e.execute("event.restore_performance", &json!({"clips": [clip]})).unwrap();
+            let ClipContent::Midi { sequence } = &e.session().track(t).unwrap().clips()[0].content else { panic!() };
+            assert_eq!(sequence.notes[0].start, 100, "as played");
+            assert!((take - 25..=take).contains(&end(&e)), "as played: {}", end(&e));
+        }
+    }
+
+    #[test]
     fn a_take_keeps_a_note_that_is_too_short_to_end_where_it_begins() {
         // At 1000% duration one tick plays as ten. The note right before the take isn't deleted, so
         // it runs a few ticks into the take.
