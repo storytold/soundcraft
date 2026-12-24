@@ -569,7 +569,8 @@ impl SoundApp {
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
             self.edit_layout.cancel_middle_pan();
             // An Edit window drag let go here has nowhere to land. One still held goes on when that window is back.
-            if !self.pointer_down && !matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+            let let_go = !self.pointer_down || ctx.input(starts_gesture);
+            if let_go && !matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
         }

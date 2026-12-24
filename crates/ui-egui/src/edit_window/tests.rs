@@ -8060,16 +8060,15 @@ fn hidden_edit_cancels_middle_pan_before_reentry() {
 fn a_drag_let_go_over_the_mix_window_does_not_land_in_the_edit_window() {
     let mut drags = vec!["a selection", "a zoom", "a new MIDI clip", "a breakpoint", "a pencil stroke"];
     drags.extend(["a clip's start", "a clip's end", "a clip", "a fade", "a clip's gain"]);
-    let to_mix_and_back = |what: &str, let_go: bool| {
+    let to_mix_and_back = |what: &str, over_mix: &[egui::Event]| {
         let (mut h, from, to) = drag_for(what);
         hold_drag(&mut h, from, from.lerp(to, 0.5));
         assert!(h.state().gesture.is_some(), "{what} is held");
         h.state_mut().ui.window = crate::MainWindow::Mix;
         h.step();
         let held = h.state().engine.session_arc();
-        if let_go {
-            h.drop_at(to);
-        }
+        h.input_mut().events.extend_from_slice(over_mix);
+        h.step();
         h.hover_at(to);
         h.step();
         h.state_mut().ui.window = crate::MainWindow::Edit;
@@ -8079,11 +8078,13 @@ fn a_drag_let_go_over_the_mix_window_does_not_land_in_the_edit_window() {
         (held, h.state().engine.session_arc())
     };
     drags.retain(|what| {
-        let (held, after) = to_mix_and_back(what, true);
+        let (held, after) = to_mix_and_back(what, &[release(Pos2::ZERO)]);
         after != held
     });
     assert_eq!(drags, [""; 0], "these landed");
-    let (_, after) = to_mix_and_back("a clip", false);
+    let (held, after) = to_mix_and_back("a clip", &[release(Pos2::ZERO), button(Pos2::ZERO, egui::PointerButton::Primary, true)]);
+    assert!(after == held, "let go and pressed again at once");
+    let (_, after) = to_mix_and_back("a clip", &[]);
     assert_eq!(after.tracks, dragged("a clip", straight, false).tracks, "still held, it goes on");
 }
 
