@@ -6,6 +6,7 @@ mod fretboard;
 pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
 
 use crate::SoundApp;
+use crate::shortcuts::{Press, deletes_notes, pressed_for_itself};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CursorIcon, Key, Modifiers, PointerButton, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
@@ -1762,20 +1763,18 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
 /// Keyboard: select all, move and delete notes.
 fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let Roll { sequence, roll, grid_ticks, .. } = *g;
-    // A key somebody gave to a command is that command's, not the notes'.
-    let (windows, mac) = (ui.ctx().os() == egui::os::OperatingSystem::Windows, ui.ctx().os() == egui::os::OperatingSystem::Mac);
-    let keeps = |key, mods| crate::shortcuts::roll_keeps(key, mods, windows, mac);
-    let pressed = |i: &egui::InputState, key| i.key_pressed(key) && keeps(key, i.modifiers);
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
     if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) && !note_drag_held(app, ui) {
         let (all, up, down, left, right, shift) = ui.input(|i| {
             let arrows = !i.modifiers.alt && !i.modifiers.command && !i.modifiers.ctrl;
+            let pressed = |key| pressed_for_itself(i, key, mac);
             (
-                i.modifiers.command && pressed(i, egui::Key::A),
-                arrows && pressed(i, egui::Key::ArrowUp),
-                arrows && pressed(i, egui::Key::ArrowDown),
-                arrows && !i.modifiers.shift && pressed(i, egui::Key::ArrowLeft),
-                arrows && !i.modifiers.shift && pressed(i, egui::Key::ArrowRight),
+                i.modifiers.command && pressed(egui::Key::A),
+                arrows && pressed(egui::Key::ArrowUp),
+                arrows && pressed(egui::Key::ArrowDown),
+                arrows && !i.modifiers.shift && pressed(egui::Key::ArrowLeft),
+                arrows && !i.modifiers.shift && pressed(egui::Key::ArrowRight),
                 i.modifiers.shift,
             )
         });
@@ -1809,13 +1808,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         && app.midi.drag.is_none()
         && !crate::framework::widget_has_keyboard(ui.ctx())
         && !note_drag_held(app, ui)
-        && ui.input(|i| {
-            // Plain Delete or Backspace only: Shift+Delete is Windows' Cut chord (#1473).
-            i.events.iter().any(|e| {
-                matches!(e, egui::Event::Key { key: key @ (egui::Key::Delete | egui::Key::Backspace), pressed: true, modifiers, .. }
-                    if modifiers.is_none() && keeps(*key, *modifiers))
-            })
-        })
+        && ui.input(|i| i.events.iter().filter_map(Press::of).any(|(press, _)| deletes_notes(press, mac)))
     {
         let _ = app.run_note_edit("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
         app.midi.selected.clear();

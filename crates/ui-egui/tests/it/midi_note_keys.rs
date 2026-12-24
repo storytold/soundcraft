@@ -349,6 +349,48 @@ fn a_key_on_the_frame_the_roll_moves_goes_by_its_new_place() {
     }
 }
 
+/// An Edit command given other keys works on the selected notes by those, as it did by its own, and its own do nothing.
+#[test]
+fn keys_given_to_an_edit_command_work_on_the_notes() {
+    let commands = [
+        (Key::X, "edit.cut"),
+        (Key::C, "edit.copy"),
+        (Key::V, "edit.paste"),
+        (Key::D, "edit.duplicate"),
+        (Key::E, "edit.separate"),
+        (Key::H, "edit.heal"),
+    ];
+    for (own, command) in commands {
+        // The clip selected, and in it two long notes that overlap on one pitch. One is copied, and the pointer is on the roll.
+        let after = |given: bool, key: Option<(Modifiers, Key)>| {
+            let mut h = harness();
+            let id = clip(&h).0.id.0;
+            // As after a click on the clip in the Edit window.
+            h.state_mut().run("edit.select", json!({"clips": [id]})).unwrap();
+            h.run_steps(2);
+            let app = h.state_mut();
+            app.run("midi.notes_copy", json!({"clip": id, "indices": [0]})).unwrap();
+            app.run("midi.notes_set", json!({"clip": id, "indices": [0], "length_ticks": 1_000_000})).unwrap();
+            let copy = app.run("midi.notes_duplicate", json!({"clip": id, "indices": [0], "ticks": 10})).unwrap()["indices"][0].as_u64().unwrap();
+            app.midi.selected = vec![0, copy as usize];
+            if given {
+                app.run("ui.shortcut", json!({"command": command, "shortcut": "Cmd+Alt+K"})).unwrap();
+            }
+            let at = roll(&h).center();
+            send(&mut h, Event::PointerMoved(at));
+            if let Some((modifiers, key)) = key {
+                press(&mut h, key, modifiers);
+            }
+            (clip(&h), h.state().engine.note_clipboard.notes.clone())
+        };
+        let before = after(true, None);
+        let by_default = after(false, Some((Modifiers::COMMAND, own)));
+        assert_ne!(by_default, before, "{command} does something to the notes");
+        assert_eq!(after(true, Some((Modifiers { alt: true, ..Modifiers::COMMAND }, Key::K))), by_default, "{command} by the keys it was given");
+        assert_eq!(after(true, Some((Modifiers::COMMAND, own))), before, "{command} by the keys it no longer has");
+    }
+}
+
 fn button(pos: egui::Pos2, pressed: bool) -> Event {
     Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
 }

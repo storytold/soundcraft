@@ -6,7 +6,8 @@ use super::Roll;
 use super::properties;
 use super::range::{self, RangeAction};
 use crate::SoundApp;
-use crate::shortcuts::{Clip, mods_match, note_clipboard_chord, roll_keeps};
+use crate::keymap::{keeps_default, shown};
+use crate::shortcuts::{NoteKey, Press, note_key, pressed_for_itself};
 use egui::Ui;
 use serde_json::{Value, json};
 use soundcraft_model::ClipId;
@@ -141,38 +142,23 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let windows = ui.ctx().os() == egui::os::OperatingSystem::Windows;
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     // The browser reports Cut, Copy and Paste as their own events; the desktop as key presses.
-    let (cut, copy, paste, duplicate, split, join) = ui.input(|i| {
-        let chord = |key| {
-            i.events.iter().any(|e| {
-                matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers: m, .. }
-                    if *k == key && mods_match(egui::Modifiers::COMMAND, *m, mac) && roll_keeps(key, *m, windows, mac))
-            })
+    let pressed: Vec<NoteKey> = ui.input(|i| {
+        let note_command = |e: &egui::Event| match e {
+            egui::Event::Cut => keeps_default("edit.cut").then_some(NoteKey::Cut),
+            egui::Event::Copy => keeps_default("edit.copy").then_some(NoteKey::Copy),
+            egui::Event::Paste(_) => keeps_default("edit.paste").then_some(NoteKey::Paste),
+            _ => Press::of(e).filter(|(_, repeat)| !repeat).and_then(|(press, _)| note_key(press, mac, windows)),
         };
-        let event = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
-        let clipboard = |clip| {
-            i.events.iter().any(|e| {
-                matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                    if note_clipboard_chord(*key, *modifiers, windows, mac) == Some(clip) && roll_keeps(*key, *modifiers, windows, mac))
-            })
-        };
-        (
-            event(|e| matches!(e, egui::Event::Cut)) || clipboard(Clip::Cut),
-            event(|e| matches!(e, egui::Event::Copy)) || clipboard(Clip::Copy),
-            event(|e| matches!(e, egui::Event::Paste(_))) || clipboard(Clip::Paste),
-            chord(egui::Key::D),
-            chord(egui::Key::E),
-            chord(egui::Key::H),
-        )
+        i.events.iter().filter_map(note_command).collect()
     });
-    // A key somebody gave to a command is that command's, not the notes'.
-    let pressed = |i: &egui::InputState, key| i.key_pressed(key) && roll_keeps(key, i.modifiers, windows, mac);
+    let has = |key| pressed.contains(&key);
     let (range_start, range_end, open_menu) = ui.input(|i| {
         let m = i.modifiers;
         let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
         (
-            plain && pressed(i, egui::Key::I),
-            plain && pressed(i, egui::Key::O),
-            (plain && pressed(i, egui::Key::Menu)) || (m.shift && !m.command && !m.alt && pressed(i, egui::Key::F10)),
+            plain && pressed_for_itself(i, egui::Key::I, mac),
+            plain && pressed_for_itself(i, egui::Key::O, mac),
+            (plain && pressed_for_itself(i, egui::Key::Menu, mac)) || (m.shift && !m.command && !m.alt && pressed_for_itself(i, egui::Key::F10, mac)),
         )
     });
     // I and O set the range's ends at the pointer.
@@ -193,7 +179,7 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         ui.ctx().request_repaint();
         return;
     }
-    if paste
+    if has(NoteKey::Paste)
         && let Some(p) = pointer
         && !app.engine.note_clipboard.is_empty()
     {
@@ -209,10 +195,10 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         let alt = m.alt && !m.command && !m.shift;
         let plain = !m.alt && !m.command && !m.ctrl && !m.shift;
         (
-            alt && pressed(i, egui::Key::ArrowLeft),
-            alt && pressed(i, egui::Key::ArrowRight),
-            plain && pressed(i, egui::Key::Minus),
-            plain && (pressed(i, egui::Key::Plus) || pressed(i, egui::Key::Equals)),
+            alt && pressed_for_itself(i, egui::Key::ArrowLeft, mac),
+            alt && pressed_for_itself(i, egui::Key::ArrowRight, mac),
+            plain && pressed_for_itself(i, egui::Key::Minus, mac),
+            plain && (pressed_for_itself(i, egui::Key::Plus, mac) || pressed_for_itself(i, egui::Key::Equals, mac)),
         )
     });
     let action = if shorter {
@@ -223,15 +209,15 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         Action::Move(-nudge_ticks(app, cid))
     } else if forward {
         Action::Move(nudge_ticks(app, cid))
-    } else if cut {
+    } else if has(NoteKey::Cut) {
         Action::Cut
-    } else if copy {
+    } else if has(NoteKey::Copy) {
         Action::Copy
-    } else if duplicate {
+    } else if has(NoteKey::Duplicate) {
         Action::Duplicate
-    } else if let Some(p) = pointer.filter(|_| split) {
+    } else if let Some(p) = pointer.filter(|_| has(NoteKey::Split)) {
         Action::SplitAt(split_tick(g, p))
-    } else if join {
+    } else if has(NoteKey::Join) {
         Action::Join
     } else {
         return;
@@ -261,26 +247,27 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
         popup = popup.open_memory(Some(egui::SetOpenCommand::Bool(true)));
     }
     popup.at_position(at).show(|ui| {
-        let mut item = |ui: &mut Ui, enabled: bool, label: &str, key: &str, action: Action| {
+        // `command` is the Edit command whose keys the action has.
+        let mut item = |ui: &mut Ui, enabled: bool, label: &str, command: &str, action: Action| {
             let mut button = egui::Button::new(label);
-            if !key.is_empty() {
-                let command = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "⌘" } else { "Ctrl+" };
-                button = button.shortcut_text(format!("{command}{key}"));
+            let keys = if command.is_empty() { String::new() } else { shown(command, ui.ctx().os() == egui::os::OperatingSystem::Mac) };
+            if !keys.is_empty() {
+                button = button.shortcut_text(keys);
             }
             if ui.add_enabled(enabled, button).clicked() {
                 chosen = Some(action);
                 ui.close();
             }
         };
-        item(ui, selected, crate::localization::text("Cut"), "X", Action::Cut);
-        item(ui, selected, crate::localization::text("Copy"), "C", Action::Copy);
-        item(ui, copied, crate::localization::text("Paste Here"), "V", Action::Paste(paste_tick(g, at.x)));
-        item(ui, selected, crate::localization::text("Duplicate"), "D", Action::Duplicate);
+        item(ui, selected, crate::localization::text("Cut"), "edit.cut", Action::Cut);
+        item(ui, selected, crate::localization::text("Copy"), "edit.copy", Action::Copy);
+        item(ui, copied, crate::localization::text("Paste Here"), "edit.paste", Action::Paste(paste_tick(g, at.x)));
+        item(ui, selected, crate::localization::text("Duplicate"), "edit.duplicate", Action::Duplicate);
         item(ui, selected, crate::localization::text("Delete"), "", Action::Delete);
         ui.separator();
-        item(ui, selected, crate::localization::text("Split Here"), "E", Action::SplitAt(split_tick(g, at)));
+        item(ui, selected, crate::localization::text("Split Here"), "edit.separate", Action::SplitAt(split_tick(g, at)));
         item(ui, selected, crate::localization::text("Split on Grid"), "", Action::SplitOnGrid);
-        item(ui, selected, crate::localization::text("Join Notes"), "H", Action::Join);
+        item(ui, selected, crate::localization::text("Join Notes"), "edit.heal", Action::Join);
         item(ui, selected, crate::localization::text("Fix Overlaps"), "", Action::FixOverlaps);
         ui.separator();
         ui.menu_button(crate::localization::text("Time Range"), |ui| {
