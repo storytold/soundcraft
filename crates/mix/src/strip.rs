@@ -117,7 +117,8 @@ pub(crate) struct Strip {
     pub(crate) instrument: Option<PluginSlot>,
     /// The pool audio handed to the instrument with `set_sample` (sample-playing instruments).
     pub(crate) sample: Option<Arc<SourceAudio>>,
-    /// MIDI notes currently sounding on the instrument (pitch), for note-offs at stops/seek.
+    /// MIDI notes currently sounding on the instrument (pitch), for note-offs at stops/seek. Room
+    /// for [`HELD_NOTES`] from the start, so the audio thread never grows it.
     pub(crate) held: Vec<u8>,
     /// Notes held by live MIDI input.
     pub(crate) live: LiveNotes,
@@ -159,6 +160,9 @@ pub(crate) struct Strip {
     pub(crate) lfe: super::lfe::LfeFeeds,
     pub(crate) failures: PluginFailures,
 }
+
+/// Most clip notes a strip keeps track of for their note-offs.
+pub(crate) const HELD_NOTES: usize = 128;
 
 /// Most latency delay compensation handles: 2^20 samples, about 22 s at 48 kHz. A strip reports
 /// at most this, whatever its plugins claim, so a bogus value can't stall offline renders.
@@ -294,7 +298,7 @@ impl Strip {
             plugins: Vec::new(),
             instrument: None,
             sample: None,
-            held: Vec::new(),
+            held: Vec::with_capacity(HELD_NOTES),
             live: LiveNotes::default(),
             chase: true,
             restore_controllers: false,
@@ -317,6 +321,28 @@ impl Strip {
             lfe: super::lfe::LfeFeeds::new(),
             failures: PluginFailures::default(),
         }
+    }
+}
+
+/// Where a buffer is and how much room it has. A buffer that grows or is replaced shows up here;
+/// memory taken and given back within a block does not.
+#[cfg(test)]
+pub(crate) fn place<T>(v: &Vec<T>) -> (usize, usize) {
+    (v.as_ptr() as usize, v.capacity())
+}
+
+#[cfg(test)]
+impl Strip {
+    /// The [`place`] of the strip's own render buffers. Not the LFE feeds, and not what plugins
+    /// and clip effects keep inside.
+    pub(crate) fn places(&self) -> Vec<(usize, usize)> {
+        let lines = [&self.align, &self.align_pre, &self.out_extra].map(|d| &d.bufs);
+        let planar = [&self.buf, &self.pre, &self.clipbuf, &self.outbuf].into_iter().chain(lines);
+        let slots = self.plugins.iter().flatten().chain(&self.instrument);
+        let mut out = vec![place(&self.scratch), place(&self.held), place(&self.plugins)];
+        out.extend(planar.flat_map(|b| std::iter::once(place(b)).chain(b.iter().map(place))));
+        out.extend(slots.flat_map(|p| [place(&p.applied), place(&p.lanes), place(&p.holds)]));
+        out
     }
 }
 
@@ -848,7 +874,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     }
     strip.muted = t.mixer.mute || soloed_out;
     if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
-        strip.pre.resize_with(strip.buf.len(), Vec::new);
+        // Room for the longest block from the start: this one may be short.
+        let room = strip.buf.first().map_or(0, Vec::len);
+        strip.pre.resize_with(strip.buf.len(), || Vec::with_capacity(room));
         for (d, src) in strip.pre.iter_mut().zip(strip.buf.iter()) {
             d.clear();
             d.extend_from_slice(src.get(..frames).unwrap_or(&[]));

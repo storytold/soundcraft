@@ -2480,6 +2480,113 @@ fn strip_workspace_keeps_its_allocation_between_blocks() {
     assert_eq!(eng.work.capacity(), capacity);
 }
 
+/// The place of the buffers the engine and its strips, busses and meters render with.
+fn places(eng: &MixEngine) -> Vec<(usize, usize)> {
+    use crate::strip::place;
+    let mut strips: Vec<_> = eng.strips.iter().collect();
+    strips.sort_by_key(|(id, _)| **id);
+    let mut busses: Vec<_> = eng.busses.iter().collect();
+    busses.sort_by_key(|(id, _)| **id);
+    let mut meters: Vec<_> = eng.meters.iter().collect();
+    meters.sort_by_key(|(id, _)| **id);
+    let mut out = vec![place(&eng.work), place(&eng.order), place(&eng.aux_fed), place(&eng.main), place(&eng.main_meter.peaks)];
+    out.extend(eng.main.iter().map(place));
+    out.extend(strips.iter().flat_map(|(_, st)| st.places()));
+    out.extend(busses.iter().flat_map(|(_, b)| b.buf.iter().map(place)));
+    out.extend(meters.iter().map(|(_, m)| place(&m.peaks)));
+    out
+}
+
+/// Tracks, sends, an aux and a master with delay compensation, automation, a clip effect and an
+/// instrument whose first notes come well into playback: once the first blocks are over, short ones
+/// included, longer blocks, notes, a fader move and a reset leave the render buffers where they are.
+#[test]
+fn playback_keeps_its_render_buffers_where_they_are() {
+    use soundcraft_midi::{Note, Sequence};
+    let mut s = Session::default();
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 96_000]] })));
+    for i in 0..3 {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let cid = s.new_clip_id();
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(cid, "x", SourceId(903), 0, 0, 96_000));
+        let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+        send.pre_fader = i == 1;
+        tr.mixer.sends[0] = Some(send);
+        let lane = tr.lane_mut(&AutoParam::Volume);
+        lane.set_point(0, 0.0);
+        lane.set_point(48_000, -12.0);
+        s.edit.values.insert(format!("clip_fx.{}.gain", cid.0), -6.0);
+    }
+    let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let cid = s.new_clip_id();
+    let notes = (0..12).map(|i| Note { start: 960 + i, length: 480, pitch: 48 + i as u8, velocity: 100, channel: 0, release_velocity: 64 }).collect();
+    let tr = s.track_mut(inst).unwrap();
+    tr.instrument = Some(Insert::new("subtractive_synth"));
+    tr.playlist_mut().unwrap().clips.push(Clip::midi(cid, "n", 0, 96_000, Sequence { notes, ..Default::default() }));
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    for t in [s.tracks[0].id, aux, master] {
+        let mut c = Insert::new("compressor");
+        c.params.insert("lookahead".into(), 5.0);
+        let tr = s.track_mut(t).unwrap();
+        tr.mixer.inserts[0] = Some(c);
+        tr.lane_mut(&AutoParam::Plugin { slot: 0, param: "threshold".into() }).set_point(0, -30.0);
+    }
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.metronome = true;
+    let mut out = vec![vec![0.0; 512]; 2];
+    for b in 0..4 {
+        eng.render(&s, b * 128, 128, &mut out);
+    }
+    let before = places(&eng);
+    let mut most_held = 0;
+    for b in 1..150 {
+        if b == 20 {
+            s.track_mut(master).unwrap().mixer.volume_db = -6.0;
+            eng.adopt(Vec::new());
+        }
+        if b == 100 {
+            eng.reset();
+            assert_eq!(places(&eng), before, "a reset clears in place");
+        }
+        eng.render(&s, b * 512, 512, &mut out);
+        most_held = most_held.max(eng.strips[&inst].held.len());
+        assert_eq!(places(&eng), before, "block {b}");
+    }
+    assert_eq!(most_held, 12, "the notes sounded after the first blocks");
+}
+
+/// Every edit is followed by a re-sync on the audio thread: a fader move keeps the processing
+/// order the engine has, and a new routing gets a new one.
+#[test]
+fn a_fader_move_keeps_the_processing_order_and_a_new_routing_does_not() {
+    let mut s = Session::default();
+    let busses = [s.add_bus("a", ChannelFormat::Stereo), s.add_bus("b", ChannelFormat::Stereo)];
+    let auxes = busses.map(|b| {
+        let t = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().mixer.input = Route::Bus(b);
+        t
+    });
+    s.track_mut(auxes[0]).unwrap().mixer.output = Route::Bus(busses[1]);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.ensure_synced(&s);
+    assert_eq!(eng.order, [0, 1]);
+    let place = eng.order.as_ptr();
+    s.track_mut(auxes[0]).unwrap().mixer.volume_db = -6.0;
+    eng.adopt(Vec::new());
+    eng.ensure_synced(&s);
+    assert_eq!(eng.order.as_ptr(), place, "a fader move keeps the order");
+    // The other way round: the second aux feeds the first.
+    s.track_mut(auxes[0]).unwrap().mixer.output = Route::Main;
+    s.track_mut(auxes[1]).unwrap().mixer.output = Route::Bus(busses[0]);
+    eng.adopt(Vec::new());
+    eng.ensure_synced(&s);
+    assert_eq!(eng.order, [1, 0]);
+}
+
 #[test]
 fn stopped_monitoring_does_not_click() {
     let mut s = Session::default();
