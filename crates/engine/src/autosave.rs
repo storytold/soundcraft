@@ -157,13 +157,14 @@ mod history {
                 Ok::<_, EngineError>(())
             };
             let result = (|| {
-                write(SESSION, text)?;
                 write(ORIGIN, origin)?;
                 write(ORIGIN_LEN, origin_len)?;
                 if !plan.is_empty() {
                     write(RECORDING, plan)?;
                 }
                 write(DIGEST, &sum)?;
+                // A complete document in staging must already be verifiable.
+                write(SESSION, text)?;
                 sync(&staging)?;
                 #[cfg(windows)]
                 {
@@ -284,6 +285,30 @@ mod history {
         read_small(&dir.join(ORIGIN_LEN))?.trim().parse().ok()
     }
 
+    // Audio is written before the checkpoint that references it. Older writers
+    // used ordinary numbered WAV names, so never claim a complete old-style
+    // file by name alone. Only a torn RIFF copy may lack the reserved suffix.
+    fn interrupted_copy(path: &Path) -> Option<()> {
+        use std::io::Read;
+        let stem = path.file_name()?.to_str()?.strip_suffix(".wav")?;
+        let reserved = stem.strip_suffix(".autosave");
+        let (source, number) = reserved.unwrap_or(stem).rsplit_once(' ')?;
+        let id = number.parse::<u64>().ok()?;
+        if id == 0 || id.to_string() != number || super::sanitize_name(source) != source {
+            return None;
+        }
+        let file = fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let mut header = [0; 12];
+        let n = len.min(12) as usize;
+        (&file).read_exact(&mut header[..n]).ok()?;
+        if header[..n.min(4)] != b"RIFF"[..n.min(4)] || n > 8 && header[8..n] != b"WAVE"[..n - 8] {
+            return None;
+        }
+        let size = u32::from_le_bytes(header[4..8].try_into().ok()?);
+        (reserved.is_some() || n < 12 || len < u64::from(size) + 8).then_some(())
+    }
+
     impl Leftover {
         /// Verified earlier checkpoints, most recent first.
         pub fn earlier(&self) -> &[Self] {
@@ -358,6 +383,28 @@ mod history {
             Some(())
         }
 
+        // A pending directory is never a published version. Its contents can
+        // be incomplete, but it cannot contain subfolders or unrelated files.
+        pub(super) fn pending(folder: &Path) -> Option<()> {
+            let name = folder.file_name()?.to_str()?;
+            let number = name.strip_prefix(".pending-")?.parse::<u64>().ok()?;
+            (number != 0 && name == format!(".pending-{number}")).then_some(())?;
+            Self::version_files(folder, false)?;
+            let session = folder.join(SESSION);
+            if session.try_exists().ok()? && checked(folder).is_none() {
+                // A separate Save As can also be named session.scraft. Only
+                // accept an unverified document if its JSON was cut short.
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                let limit = crate::io::session_limit();
+                fs::File::open(session).ok()?.take(limit + 1).read_to_end(&mut bytes).ok()?;
+                if bytes.len() as u64 > limit || !serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err_and(|e| e.is_eof()) {
+                    return None;
+                }
+            }
+            Some(())
+        }
+
         // A user can Save As inside a backup. Only remove the files the
         // writer owns, including copies referenced by retained checkpoints.
         pub(super) fn owns_children(&self) -> Option<()> {
@@ -369,25 +416,39 @@ mod history {
             let audio = self.dir.join("Audio Files");
             let check_audio = audio.try_exists().ok()?;
             let mut paths = BTreeSet::new();
-            if self.number != 0 && self.digest.as_ref() != Some(&snapshot(&self.dir)?.digest) {
-                return None;
-            }
+            // The flat session is replaced after publication, separately from
+            // its metadata. It may still be any retained version, or absent.
+            let mirror = self.dir.join(SESSION);
+            let mut unmatched = if self.number != 0 && mirror.try_exists().ok()? { Some(crate::io::read_session_text(mirror).ok()?) } else { None };
             for left in std::iter::once(self).chain(&self.earlier) {
                 let folder = left.location();
                 if left.number != 0 {
                     Self::version_files(&folder, true)?;
                 }
+                if !check_audio && unmatched.is_none() {
+                    continue;
+                }
+                let text = crate::io::read_session_text(folder.join(SESSION)).ok()?;
+                if unmatched.as_ref() == Some(&text) {
+                    unmatched = None;
+                }
                 if check_audio {
-                    let text = crate::io::read_session_text(folder.join(SESSION)).ok()?;
                     let copies = serde_json::from_str::<Copies>(&text).ok()?;
                     paths.extend(copies.sources.into_iter().filter(|s| s.unsaved && !crate::io::linked(s)).map(|s| PathBuf::from(s.path)));
                 }
             }
+            if unmatched.is_some() {
+                return None;
+            }
             if check_audio {
                 for entry in fs::read_dir(audio).ok()? {
                     let entry = entry.ok()?;
-                    if !entry.file_type().ok()?.is_file() || !paths.contains(&entry.path()) {
+                    if !entry.file_type().ok()?.is_file() {
                         return None;
+                    }
+                    if !paths.contains(&entry.path()) {
+                        (self.number != 0).then_some(())?;
+                        interrupted_copy(&entry.path())?;
                     }
                 }
             }
@@ -715,7 +776,9 @@ impl Autosave {
                 Some((copy, name)) if copy.upgrade().is_some_and(|a| Arc::ptr_eq(&a, audio)) => name.clone(),
                 _ if written.contains_key(&Arc::as_ptr(audio)) => written.get(&Arc::as_ptr(audio)).cloned().unwrap_or_default(),
                 _ => {
-                    let name = format!("{} {}.wav", sanitize_name(&src.name), next);
+                    // Reserve a suffix so a crash before publication doesn't
+                    // leave a complete copy indistinguishable from user audio.
+                    let name = format!("{} {next}.autosave.wav", sanitize_name(&src.name));
                     next += 1;
                     fresh.push((name.clone(), Arc::clone(audio)));
                     name
@@ -853,8 +916,7 @@ impl Leftover {
         discard_locked(self, &lock).is_ok()
     }
 
-    // Recheck the published versions under the writer lock. Don't recursively
-    // remove a folder with an incomplete write or unrecognized contents.
+    // Recheck published versions and any interrupted write under the writer lock.
     fn lock_current(&self) -> Option<std::fs::File> {
         let legacy = self.number == 0 && self.latest;
         let fallback = self.number == 0 && !self.latest;
@@ -888,9 +950,12 @@ impl Leftover {
             let ty = entry.file_type().ok()?;
             let filename = entry.file_name();
             let name = filename.to_str()?;
-            if ty.is_file()
-                && (name == marker || matches!(name, SESSION | ORIGIN | ORIGIN_LEN | RECORDING) || legacy && matches!(name, "saved" | ".saved.tmp"))
-            {
+            if ty.is_file() {
+                let known = name == marker
+                    || matches!(name, SESSION | ORIGIN | ORIGIN_LEN | RECORDING)
+                    || legacy && matches!(name, "saved" | ".saved.tmp")
+                    || self.number != 0 && matches!(name, "session.tmp" | "origin.tmp" | "origin-length.tmp" | "recording.tmp");
+                known.then_some(())?;
                 continue;
             }
             if !ty.is_dir() {
@@ -899,7 +964,9 @@ impl Leftover {
             if name == "Audio Files" {
                 continue;
             }
-            if needs_damaged_version {
+            if self.number != 0 && name.starts_with(".pending-") {
+                Self::pending(&entry.path())?;
+            } else if needs_damaged_version {
                 self.owns_damaged_version(&entry.path())?;
                 needs_damaged_version = false;
             } else if !std::iter::once(self).chain(&self.earlier).any(|l| l.location() == entry.path()) {
@@ -2699,6 +2766,98 @@ mod tests {
         drop(writer);
         assert!(leftovers(root.path()).is_empty());
         assert!(part.is_dir() && !empty.exists());
+    }
+
+    #[test]
+    fn interrupted_writes_allow_discard_and_retirement_after_save() {
+        use std::fs;
+        let mut failures = Vec::new();
+        for interruption in ["checkpoint", "old mirror", "no mirror", "temporary", "partial audio", "unpublished audio"] {
+            for save in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let backups = root.path().join("Backups");
+                let mut writer = Autosave::create(&backups, "Song").unwrap();
+                let mut e = Engine::default();
+                record(&mut e, 0.5);
+                writer.write(e.session(), None, None).unwrap();
+                let dir = writer.dir.clone();
+                let mirror = dir.join(SESSION);
+                let first = fs::read(&mirror).unwrap();
+                e.session_mut().name = "Latest edit".into();
+                writer.write(e.session(), None, None).unwrap();
+                drop(writer);
+                match interruption {
+                    "checkpoint" => {
+                        let staging = dir.join(".pending-3");
+                        fs::create_dir(&staging).unwrap();
+                        fs::write(staging.join(SESSION), b"{").unwrap();
+                    }
+                    "old mirror" => fs::write(mirror, first).unwrap(),
+                    "no mirror" => fs::remove_file(mirror).unwrap(),
+                    "temporary" => {
+                        for file in [SESSION, ORIGIN, ORIGIN_LEN, RECORDING] {
+                            fs::write(dir.join(file).with_extension("tmp"), b"{").unwrap();
+                        }
+                    }
+                    "partial audio" => fs::write(dir.join("Audio Files/Audio 1_01 2.wav"), b"RIFF").unwrap(),
+                    _ => {
+                        let audio = dir.join("Audio Files");
+                        let take = fs::read_dir(&audio).unwrap().next().unwrap().unwrap().path();
+                        fs::copy(take, audio.join("Take 2.autosave.wav")).unwrap();
+                    }
+                }
+                let left = leftovers(&backups).remove(0);
+                if save {
+                    let mut recovered = Engine::default();
+                    recover(&mut recovered, &left).unwrap();
+                    assert_eq!(recovered.session().name, "Latest edit");
+                    let saved = root.path().join("Saved.scraft");
+                    crate::io::save_session(&mut recovered, saved.to_str().unwrap()).unwrap();
+                    open_session(&mut e, &saved).unwrap();
+                    assert_eq!(levels(&e), [0.5]);
+                } else if discard(&left).is_err() {
+                    failures.push((interruption, "discard"));
+                    continue;
+                }
+                if !leftovers(&backups).is_empty() {
+                    failures.push((interruption, "still offered"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn interrupted_writes_do_not_authorize_deleting_other_files() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        writer.write(e.session(), None, None).unwrap();
+        drop(writer);
+        let left = leftovers(root.path()).remove(0);
+        let audio = left.dir.join("Audio Files");
+        let take = fs::read_dir(&audio).unwrap().next().unwrap().unwrap().path();
+        let data = fs::read(take).unwrap();
+        fs::create_dir(left.dir.join(".pending-2")).unwrap();
+        for name in [".pending-2/Keep.scraft", "other.tmp", "Audio Files/Take 2.wav"] {
+            let other = left.dir.join(name);
+            fs::write(&other, &data).unwrap();
+            assert!(discard(&left).is_err(), "{name}");
+            assert_eq!(fs::read(&other).unwrap(), data);
+            fs::remove_file(other).unwrap();
+        }
+        let project = left.dir.join(SESSION);
+        let other = Session::default().to_json().unwrap();
+        let nested = left.dir.join(".pending-2").join(SESSION);
+        fs::write(&nested, &other).unwrap();
+        assert!(discard(&left).is_err());
+        assert_eq!(fs::read_to_string(&nested).unwrap(), other);
+        fs::remove_file(nested).unwrap();
+        fs::write(&project, &other).unwrap();
+        assert!(discard(&left).is_err());
+        assert_eq!(fs::read_to_string(project).unwrap(), other);
     }
 
     #[test]
