@@ -3058,10 +3058,10 @@ fn named_files(s: &Session, dir: &Path) -> std::collections::HashSet<String> {
 }
 
 /// Whether `file`, a path a session stores (a relative one is taken from `dir`, the session's
-/// folder), is directly in the `Audio Files` folder of `dir`. Only the text of the paths is
-/// compared, as [`fold_case`] gives it, after resolving `.` and `..`, with `\` separating folders
-/// on every system as when the file is opened: the folder may be gone, and a stored path is not
-/// looked up before [`stored_path`] has allowed it.
+/// folder), is directly in the `Audio Files` folder of `dir`. The text of the paths is compared
+/// first, as [`fold_case`] gives it, after resolving `.` and `..`, with `\` separating folders on
+/// every system as when the file is opened: the folder may be gone. A path that names the folder
+/// another way ([`leads_to_audio_files`]) counts too.
 fn in_audio_files(dir: &Path, file: &str) -> bool {
     let normal = |path: &Path| {
         let full = std::path::absolute(Path::new(".").join(path)).unwrap_or_else(|_| path.to_path_buf());
@@ -3077,9 +3077,28 @@ fn in_audio_files(dir: &Path, file: &str) -> bool {
         }
         fold_case(&out.to_string_lossy())
     };
-    let file = normal(&dir.join(file.replace('\\', std::path::MAIN_SEPARATOR_STR)));
+    let text = normal(&dir.join(file.replace('\\', std::path::MAIN_SEPARATOR_STR)));
     let audio_dir = normal(&dir.join("Audio Files"));
-    Path::new(&file).parent() == Some(Path::new(&audio_dir))
+    Path::new(&text).parent() == Some(Path::new(&audio_dir)) || leads_to_audio_files(dir, file)
+}
+
+/// Whether the stored path `file` reaches the `Audio Files` folder of `dir` under another name, such
+/// as through a link. Only a path that opening the session would follow is looked up
+/// ([`stored_path`]), and only when none of its links leads to another computer.
+#[cfg(not(target_arch = "wasm32"))]
+fn leads_to_audio_files(dir: &Path, file: &str) -> bool {
+    let dir = std::path::absolute(Path::new(".").join(dir)).unwrap_or_else(|_| dir.to_path_buf());
+    let Ok(path) = stored_path(file, &dir.join("session.scraft")) else { return false };
+    let Some(folder) = path.parent().filter(|folder| may_look_up_in(folder, &[&dir])) else { return false };
+    let audio_files = folder.file_name().and_then(OsStr::to_str).is_some_and(|name| fold_case(name) == "audio files");
+    // `Audio Files` itself can be gone, or be a link to a folder of another name.
+    same_path(folder, &dir.join("Audio Files")) || audio_files && folder.parent().is_some_and(|parent| same_path(parent, &dir))
+}
+
+/// The browser has no folders.
+#[cfg(target_arch = "wasm32")]
+fn leads_to_audio_files(_: &Path, _: &str) -> bool {
+    false
 }
 
 /// The name of the file `src` plays, as [`fold_case`] gives it.

@@ -189,3 +189,37 @@ fn a_missing_file_keeps_its_name_when_its_folder_is_gone() {
     e.session_mut().sources[0].path = r"Audio Files\Vox.wav".into();
     assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
 }
+
+/// A folder can have two names, here a link and the folder it leads to: a missing file keeps its
+/// name whichever of them its path and the session's use, also with `Audio Files` itself gone or a
+/// link. A path that names another computer is not looked up.
+#[cfg(unix)]
+#[test]
+fn a_missing_file_keeps_its_name_in_a_folder_reached_through_a_link() {
+    let dir = Folder::new("missing-name-link");
+    let (real, link) = (dir.0.join("Real"), dir.0.join("Link"));
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut e = with_a_missing_file(&real.join("Song.scraft"), "Vox");
+    let mut keeps = |file: String, session: &Path| {
+        e.session_mut().sources[0].path = file;
+        e.path = Some(session.join("Song.scraft").to_string_lossy().into_owned());
+        io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav")
+    };
+    let file = |folder: &Path| folder.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
+    assert!(keeps(file(&real), &link) && keeps(file(&link), &real));
+    // Linux and macOS read `//folder` as `/folder`, so only the check of the path keeps it from being followed.
+    assert!(!keeps(format!("/{}", file(&real)), &link));
+    std::fs::remove_dir_all(real.join("Audio Files")).unwrap();
+    assert!(keeps(file(&real), &link));
+    let other = dir.0.join("Other");
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(real.join("Audio Files"), other.join("Audio Files")).unwrap();
+    std::fs::create_dir(real.join("Audio Files")).unwrap();
+    assert!(keeps(file(&real), &other));
+    // Save keeps off the name as well.
+    keeps(file(&real), &link);
+    add(&mut e, "Vox", -0.25);
+    save(&mut e, &link.join("Song.scraft"));
+    assert_eq!(e.session().sources[1].path, "Audio Files/Vox_01.wav");
+}
