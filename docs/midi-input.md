@@ -77,7 +77,9 @@ When the pass stops, each track that was record-enabled and active when it start
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
 program changes. What a pass records is settled when it starts: a track put in record while it
 runs is recorded from the next pass, and one taken out of record keeps what it recorded. A track
-that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A key
+that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
+stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
+it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range.
 One **Undo** removes the take.
@@ -104,12 +106,30 @@ so it cannot remove notes already played in this one.
 Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
 play incoming messages independently of this recording filter.
 
+With **Input Quantize** on, the notes of a take go to the nearest line of its grid when the pass ends,
+or part of the way when its strength is under 100. The grid counts from the start of the session,
+wherever the recording starts. Controllers stay where they were played, and so do a key held into the
+recording and a note that would leave the clip. Repeats of one pitch played one after another stay
+apart: when several would go to the same line only the nearest does, and a note ends by the time the
+next one starts. Notes of one pitch that sounded together may still share a line. **Event › MIDI
+Operations › Restore Performance…** puts the notes of the take back as they were played; do that
+before you trim or split the clip or record over part of it. As with any clip that keeps its
+performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
+doesn't join its pieces again. Input Quantize has no window yet
+([#1818](https://github.com/storytold/soundcraft/issues/1818)): switch it on with
+`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. It is saved
+with the session, and a change during recording applies to the next pass.
+
 ## If something is lost
 
-The path from a device to the engine has a fixed size. If a device sends more than it holds
-(thousands of messages in a few milliseconds), SoundCraft drops the excess and then ends every
-note that device is holding, so nothing is left sounding. Press the keys again to go on. The
-same happens when a device is unplugged with keys down.
+The path from a device to the engine has a fixed size. From all MIDI inputs together it plays about
+24 messages a millisecond without a gap at 48 kHz with a buffer of 512 to 2048 samples, about 15
+with 3072, fewer with a larger one, and more with 256 or less. A short burst above that is played
+late, by up to about a tenth of a second, as long as no more than about 1,000 messages arrive
+during one buffer and no more than about 2,000 are waiting at once. Input that stays above that
+rate fills the waiting list in the end. When either limit is passed, SoundCraft drops the excess
+and then ends every note that device is holding, so nothing is left sounding. Press the keys again
+to go on. The same happens when a device is unplugged with keys down.
 
 If that happens during a record pass, the status line says the take is incomplete, and the notes
 that were held end at that point in the clip. The status line also says so when the audio engine
