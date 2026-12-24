@@ -1,4 +1,5 @@
 use super::instances::PluginFailures;
+use soundcraft_time::Samples;
 
 /// Peak meter values for one strip (linear, per channel). [`MixEngine`] measures one block; a
 /// realtime host folds blocks together with [`StripMeter::accumulate`] so a reader polling less
@@ -12,6 +13,16 @@ pub struct StripMeter {
     /// Gain reduction of the first dynamics insert, dB.
     pub gain_reduction_db: f32,
     pub plugin_failures: PluginFailures,
+    pub late: Late,
+}
+
+/// How far behind the playhead, in samples, the sound is that a strip's fader and sends act on: the plugins and buses
+/// before them made it late. A move during playback belongs there on the timeline, where their automation is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Late {
+    pub fader: Samples,
+    pub pre_fader_sends: Samples,
+    pub post_fader_sends: Samples,
 }
 
 impl StripMeter {
@@ -21,11 +32,12 @@ impl StripMeter {
         self.peaks.clone_from(&o.peaks);
         self.gain_reduction_db = o.gain_reduction_db;
         self.plugin_failures = o.plugin_failures;
+        self.late = o.late;
     }
 
     /// Fold another (later) measurement in: per-channel peaks and the gain reduction keep their
-    /// maximum, plugin failures take the later value (the count only grows). Allocation-free once
-    /// the channel count is stable, so it can run on the audio thread every block.
+    /// maximum, plugin failures (the count only grows) and `late` take the later value. Allocation-free
+    /// once the channel count is stable, so it can run on the audio thread every block.
     pub fn accumulate(&mut self, o: &StripMeter) {
         if self.peaks.len() != o.peaks.len() {
             // The strip's format changed (a document edit): earlier channels no longer line up.
@@ -41,6 +53,7 @@ impl StripMeter {
         }
         self.gain_reduction_db = max_level(self.gain_reduction_db, o.gain_reduction_db);
         self.plugin_failures = o.plugin_failures;
+        self.late = o.late;
     }
 
     /// Zero the levels (peaks and gain reduction) after a reader took them, keeping the channel
@@ -61,6 +74,59 @@ impl StripMeter {
         let last = self.peaks.len().saturating_sub(1);
         self.peak = [self.peaks.first().copied().unwrap_or(0.0), self.peaks.get(1.min(last)).copied().unwrap_or(0.0)];
         self.gain_reduction_db = gr;
+    }
+}
+
+/// Programme loudness of the main mix (ITU-R BS.1770 / EBU R 128), as a realtime host measures it
+/// with [`MixEngine::measure_loudness`](crate::MixEngine::measure_loudness). Every level reads
+/// -144 until there is something to report.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Loudness {
+    /// Momentary loudness (400 ms), LUFS.
+    pub momentary_lufs: f32,
+    /// Short-term loudness (3 s), LUFS.
+    pub short_term_lufs: f32,
+    /// Gated integrated loudness since the last reset, LUFS.
+    pub integrated_lufs: f32,
+    /// Highest momentary loudness since the last reset, LUFS.
+    pub max_momentary_lufs: f32,
+    /// Highest true peak since the last reset, dBTP.
+    pub true_peak_db: f32,
+    /// How much programme the readings cover: the seconds measured since the last reset.
+    pub measured_secs: f64,
+}
+
+impl Default for Loudness {
+    fn default() -> Self {
+        let silent = soundcraft_dsp::MIN_DB;
+        Loudness {
+            momentary_lufs: silent,
+            short_term_lufs: silent,
+            integrated_lufs: silent,
+            max_momentary_lufs: silent,
+            true_peak_db: silent,
+            measured_secs: 0.0,
+        }
+    }
+}
+
+impl Loudness {
+    pub(crate) fn read(m: &soundcraft_dsp::meter::LoudnessMeter) -> Self {
+        Loudness {
+            momentary_lufs: m.momentary_lufs(),
+            short_term_lufs: m.short_term_lufs(),
+            integrated_lufs: m.integrated_lufs(),
+            max_momentary_lufs: m.max_momentary_lufs(),
+            true_peak_db: m.true_peak_db(),
+            measured_secs: m.measured_secs(),
+        }
+    }
+
+    /// The reading to show while nothing plays. Momentary and short-term loudness say how loud the programme is
+    /// now, and now there is none; what was measured over the programme played so far stays.
+    pub fn while_stopped(self) -> Self {
+        let silent = soundcraft_dsp::MIN_DB;
+        Loudness { momentary_lufs: silent, short_term_lufs: silent, ..self }
     }
 }
 

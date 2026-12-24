@@ -1,8 +1,14 @@
-use super::{BusId, Route, Session, Track, TrackKind};
+use super::{BusId, Route, Session, Track, TrackId, TrackKind};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Hash of everything `sync`/`processing_order` depend on (tracks, kinds, routing, plugins, sends).
+/// Whether a track takes a bus as its input: only aux and folder tracks read one in the mix (see
+/// `strip::process_strip`), whatever input another kind is given.
+pub fn reads_bus(t: &Track) -> bool {
+    matches!(t.kind, TrackKind::Aux | TrackKind::Folder)
+}
+
 pub(crate) fn structure_fingerprint(s: &Session) -> usize {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -16,6 +22,10 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
         t.mixer.output.hash(&mut h);
         for i in &t.mixer.inserts {
             i.as_ref().map(|x| x.plugin.as_str()).hash(&mut h);
+            // The impulse response an insert plays, and which decoded audio that is.
+            let response = i.as_ref().and_then(|x| x.sample);
+            response.hash(&mut h);
+            response.and_then(|id| s.pool.get(id)).map(|a| Arc::as_ptr(a) as usize).hash(&mut h);
         }
         for snd in t.mixer.sends.iter().flatten() {
             snd.target.hash(&mut h);
@@ -151,11 +161,15 @@ fn bounded_aux_depths(s: &Session) -> Vec<usize> {
 }
 
 /// Implicit solo: an aux is not muted when a soloed track feeds its input bus.
+/// The bus is looked at first: finding the VCA of a track goes through the whole session.
 pub(crate) fn receives_solo(s: &Session, t: &Track) -> bool {
-    let Route::Bus(b) = &t.mixer.input else { return false };
-    s.tracks
-        .iter()
-        .any(|o| (o.mixer.output == Route::Bus(*b) || o.mixer.sends.iter().flatten().any(|sn| sn.target == Route::Bus(*b))) && solo_source(s, o))
+    matches!(t.mixer.input, Route::Bus(_)) && s.tracks.iter().any(|o| feeds(o, t) && solo_source(s, o))
+}
+
+/// `from` plays into `to`'s input bus, by its output or a send.
+fn feeds(from: &Track, to: &Track) -> bool {
+    let Route::Bus(b) = &to.mixer.input else { return false };
+    from.mixer.output == Route::Bus(*b) || from.mixer.sends.iter().flatten().any(|sn| sn.target == Route::Bus(*b))
 }
 
 /// A track's own solo, or the solo of the active VCA master it belongs to: soloing a VCA solos its members.
@@ -173,15 +187,51 @@ pub(crate) fn any_solo(s: &Session) -> bool {
     s.tracks.iter().any(|t| solo_source(s, t))
 }
 
-/// The solo mutes `t`: it is on (`any_solo`, see [`any_solo`]) and `t` is neither soloed, Solo Safe nor fed by a
-/// soloed track. A VCA passes no audio, so the solo never mutes it: its fader still drives the members that sound.
-pub(crate) fn solo_muted(s: &Session, t: &Track, any_solo: bool) -> bool {
+/// The solo is on, and `t` is neither soloed, Solo Safe nor fed by a soloed track. A VCA passes no audio, so
+/// the solo never mutes it: its fader still drives the members that sound. A folder may still be heard for
+/// what is in it ([`solo_muted_tracks`]).
+fn muted_by_itself(s: &Session, t: &Track, any_solo: bool) -> bool {
     any_solo && t.kind != TrackKind::Vca && !t.mixer.solo_safe && !soloed(s, t) && !receives_solo(s, t)
 }
 
-/// [`solo_muted`] for displays, such as the implied-mute shade of a track's Mute key.
+/// Whether the solo mutes each track, in session order, into `muted`. A folder is heard when anything that
+/// plays into it is: the return of a soloed track, a Solo Safe track or another folder that is heard. So a
+/// return or a soloed track doesn't go silent when it is put in a folder.
+pub(crate) fn solo_muted_tracks(s: &Session, muted: &mut Vec<bool>) {
+    let any_solo = any_solo(s);
+    muted.clear();
+    muted.extend(s.tracks.iter().map(|t| muted_by_itself(s, t, any_solo)));
+    // Each pass reaches one folder further out, and one that opens nothing is the last.
+    let mut opened = any_solo;
+    while opened {
+        opened = false;
+        for (i, t) in s.tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Folder) {
+            let is_muted = |i: usize| muted.get(i).copied().unwrap_or(false);
+            if is_muted(i) && s.tracks.iter().enumerate().any(|(j, o)| !o.inactive && o.kind != TrackKind::Vca && !is_muted(j) && feeds(o, t)) {
+                if let Some(m) = muted.get_mut(i) {
+                    *m = false;
+                }
+                opened = true;
+            }
+        }
+    }
+}
+
+/// The solo mutes `t` ([`solo_muted_tracks`]), for displays such as the implied-mute shade of a track's Mute key.
 pub fn solo_mutes(s: &Session, t: &Track) -> bool {
-    solo_muted(s, t, any_solo(s))
+    muted_with_feeders(s, t, any_solo(s), &mut Vec::new())
+}
+
+/// [`solo_mutes`], following only what plays into a folder. `seen` holds the folders on the way, so busses in a loop end.
+fn muted_with_feeders(s: &Session, t: &Track, any_solo: bool, seen: &mut Vec<TrackId>) -> bool {
+    if !muted_by_itself(s, t, any_solo) {
+        return false;
+    }
+    if t.kind != TrackKind::Folder || seen.contains(&t.id) {
+        return true;
+    }
+    seen.push(t.id);
+    !s.tracks.iter().any(|o| !o.inactive && o.kind != TrackKind::Vca && feeds(o, t) && !muted_with_feeders(s, o, any_solo, seen))
 }
 
 #[cfg(test)]
