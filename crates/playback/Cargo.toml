@@ -30,6 +30,10 @@ cpal = { workspace = true, features = ["wasm-bindgen"] }
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 midir.workspace = true
 
+# The audio threads ask Windows for real-time priority, so a busy computer doesn't hold them up.
+[target.'cfg(windows)'.dependencies]
+cpal = { workspace = true, features = ["realtime"] }
+
 [features]
 # Extra audio hosts next to the system one (see docs/releasing.md, "Audio libraries"). All are
 # opt-in: cargo run -p soundcraft --features jack,pipewire
