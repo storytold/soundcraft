@@ -1125,6 +1125,195 @@ fn too_large() -> String {
     format!("larger than {MAX_PREFS_BYTES} bytes")
 }
 
+/// The file's bytes, read no further than one byte past [`MAX_PREFS_BYTES`].
+fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = crate::io::read_file_capped(path, MAX_PREFS_BYTES).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_PREFS_BYTES { Err(too_large()) } else { Ok(bytes) }
+}
+
+/// Removes the part files (`plugins.json.<process>.<number>.tmp`) that saves left when their run stopped between writing
+/// one and moving it over the file. The caller holds the save lock and has just saved, so no save is writing one now;
+/// what can't be removed is left for the next save.
+fn sweep_part_files(dir: &Path) {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    crate::io::remove_files_named(dir, |name| {
+        let middle = name.strip_prefix(PREFS_FILE).and_then(|n| n.strip_prefix('.')).and_then(|n| n.strip_suffix(".tmp"));
+        middle.and_then(|m| m.split_once('.')).is_some_and(|(process, number)| digits(process) && digits(number))
+    });
+}
+
+/// Tells one file's contents from another's within this run.
+fn hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// Is the file at `path` still one a reader can't use (too large, or not the marks' JSON)?
+fn unusable(path: &Path) -> bool {
+    match crate::io::file_stamp(path) {
+        Ok(Some((len, _))) if len > MAX_PREFS_BYTES => true,
+        // Only a file that grew too large or isn't the marks' JSON: one that can't be read now is left where it is.
+        Ok(Some(_)) => match read_capped(path) {
+            Ok(b) => serde_json::from_slice::<SavedMarks>(&b).is_err(),
+            Err(e) => e == too_large(),
+        },
+        _ => false,
+    }
+}
+
+/// Where a broken file is moved: `plugins.json.unreadable`, or when an earlier one is kept there,
+/// the first free `plugins.json.unreadable.N`, so no earlier copy is ever replaced.
+fn free_aside_name(dir: &Path) -> Option<PathBuf> {
+    (1..=100u32)
+        .map(|n| if n == 1 { dir.join(format!("{PREFS_FILE}.unreadable")) } else { dir.join(format!("{PREFS_FILE}.unreadable.{n}")) })
+        .find(|p| matches!(crate::io::file_stamp(p), Ok(None)))
+}
+
+/// The operating system's lock on [`LOCK_FILE`], held from the read to the write of one change.
+/// Released when dropped, or when its process ends; the file is never deleted, so nothing can
+/// remove a lock someone else holds.
+struct SaveLock {
+    _held: crate::io::FileLock,
+}
+
+/// Puts this run's unsaved inserts (newest first) ahead of `recent`, each once, within the cap.
+fn merge_recent(recent: &mut Vec<String>, unsaved: &[String]) {
+    if unsaved.is_empty() {
+        return;
+    }
+    let mut merged = unsaved.to_vec();
+    merged.extend(recent.iter().filter(|r| !unsaved.contains(r)).cloned());
+    merged.truncate(RECENT_CAP);
+    *recent = merged;
+}
+
+/// Lists each insert a call's roots kept out of the file (newest first) just after the latest-listed plugin this run
+/// inserted after it, or first when there is none, so it keeps its place among this run's inserts.
+fn place_denied(recent: &mut Vec<String>, denied: &[String], run: &[String]) {
+    if denied.is_empty() {
+        return;
+    }
+    recent.retain(|r| !denied.contains(r));
+    for id in denied {
+        let later = run.iter().take_while(|r| *r != id);
+        let at = later.filter_map(|r| recent.iter().position(|x| x == r)).max().map_or(0, |p| p + 1);
+        recent.insert(at, id.clone());
+    }
+    recent.truncate(RECENT_CAP);
+}
+
+impl SaveLock {
+    /// The lock if it is free now, without waiting.
+    fn try_take(dir: &Path) -> Result<Self, String> {
+        crate::io::make_dir(dir).map_err(|e| e.to_string())?;
+        let path = dir.join(LOCK_FILE);
+        match crate::io::try_lock_file(&path).map_err(|e| e.to_string())? {
+            Some(held) => Ok(Self { _held: held }),
+            None => Err(format!("another save holds {}", path.display())),
+        }
+    }
+
+    /// Tries for the lock until [`LOCK_WAIT`] runs out, waiting a little longer between tries.
+    fn take(dir: &Path) -> Result<Self, String> {
+        crate::io::make_dir(dir).map_err(|e| e.to_string())?;
+        let path = dir.join(LOCK_FILE);
+        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        let mut pause = std::time::Duration::from_millis(2);
+        loop {
+            if let Some(held) = crate::io::try_lock_file(&path).map_err(|e| e.to_string())? {
+                return Ok(Self { _held: held });
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("another save holds {}", path.display()));
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(LOCK_PAUSE);
+        }
+    }
+}
+
+/// Gives the CLAP and VST3 hosts the folders the user added. Nothing is scanned or loaded: the next scan reads them.
+pub fn sync_hosts(marks: &SavedMarks) {
+    guard_hosts();
+    soundcraft_clap_host::set_search_dirs(marks.folders(Format::Clap));
+    soundcraft_vst3_host::set_search_dirs(marks.folders(Format::Vst3));
+}
+
+/// Has the hosts' scans of the user's folders (and of each plugin file in them, links followed) take the automation
+/// roots in force on the scanning thread: an agent's scan never walks or loads one outside them. The standard plugin
+/// folders are fixed locations, not agent paths, and stay unchecked.
+pub fn guard_hosts() {
+    soundcraft_clap_host::set_user_path_check(|p| crate::file_access::check_read(p).is_ok());
+    soundcraft_vst3_host::set_user_path_check(|p| crate::file_access::check_read(p).is_ok());
+}
+
+/// How sure the catalog is of a plugin id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Known {
+    /// A built-in plugin, or one the hosts' last scan listed (even if it failed to start since).
+    Listed,
+    /// A hosted plugin with no scan to check it against yet (or an Audio Unit, which has no
+    /// cached list): taken by its id.
+    Unchecked,
+    /// Not built in, and not in a scan that would list it.
+    Unknown,
+}
+
+/// What the catalog knows of `id`, from the built-in plugins and the hosts' last scans only:
+/// nothing is scanned or loaded to answer. A command checking many ids takes one [`KnownIds`] instead.
+pub fn known(id: &str) -> Known {
+    KnownIds::now().of(id)
+}
+
+/// The hosts' last scans, taken once, for checking many ids in one command.
+pub struct KnownIds {
+    clap: Option<HashSet<String>>,
+    vst3: Option<HashSet<String>>,
+}
+
+impl KnownIds {
+    /// The CLAP and VST3 ids the hosts' last scans listed (`None`: not scanned yet).
+    pub fn now() -> Self {
+        Self {
+            clap: soundcraft_clap_host::cached().map(|l| l.into_iter().map(|d| d.id).collect()),
+            vst3: soundcraft_vst3_host::cached().map(|l| l.into_iter().map(|d| d.id).collect()),
+        }
+    }
+
+    /// What the catalog knows of `id`: [`known`], from this snapshot.
+    pub fn of(&self, id: &str) -> Known {
+        classify(id, self.clap.as_ref().map(|s| s.contains(id)), self.vst3.as_ref().map(|s| s.contains(id)))
+    }
+}
+
+/// [`known`], with the CLAP and VST3 scans given (`None`: not scanned yet).
+pub fn known_in(id: &str, clap: Option<&[String]>, vst3: Option<&[String]>) -> Known {
+    let listed = |scan: Option<&[String]>| scan.map(|ids| ids.iter().any(|i| i == id));
+    classify(id, listed(clap), listed(vst3))
+}
+
+/// `in_clap` and `in_vst3`: whether that host's last scan listed `id` (`None`: not scanned yet).
+fn classify(id: &str, in_clap: Option<bool>, in_vst3: Option<bool>) -> Known {
+    let in_scan = |listed: Option<bool>| match listed {
+        None => Known::Unchecked,
+        Some(true) => Known::Listed,
+        Some(false) => Known::Unknown,
+    };
+    if soundcraft_dsp::plugin_info(id).is_some() {
+        Known::Listed
+    } else if id.starts_with("clap:") {
+        in_scan(in_clap)
+    } else if id.starts_with("vst3:") {
+        in_scan(in_vst3)
+    } else if id.starts_with("au:") {
+        Known::Unchecked
+    } else {
+        Known::Unknown
+    }
+}
+
 #[cfg(test)]
 mod retry_order_tests {
     use super::*;
@@ -1818,194 +2007,5 @@ mod retry_order_tests {
             assert!(marks.run_only[0].value);
         });
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// The file's bytes, read no further than one byte past [`MAX_PREFS_BYTES`].
-fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
-    let bytes = crate::io::read_file_capped(path, MAX_PREFS_BYTES).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_PREFS_BYTES { Err(too_large()) } else { Ok(bytes) }
-}
-
-/// Removes the part files (`plugins.json.<process>.<number>.tmp`) that saves left when their run stopped between writing
-/// one and moving it over the file. The caller holds the save lock and has just saved, so no save is writing one now;
-/// what can't be removed is left for the next save.
-fn sweep_part_files(dir: &Path) {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    crate::io::remove_files_named(dir, |name| {
-        let middle = name.strip_prefix(PREFS_FILE).and_then(|n| n.strip_prefix('.')).and_then(|n| n.strip_suffix(".tmp"));
-        middle.and_then(|m| m.split_once('.')).is_some_and(|(process, number)| digits(process) && digits(number))
-    });
-}
-
-/// Tells one file's contents from another's within this run.
-fn hash(bytes: &[u8]) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    h.finish()
-}
-
-/// Is the file at `path` still one a reader can't use (too large, or not the marks' JSON)?
-fn unusable(path: &Path) -> bool {
-    match crate::io::file_stamp(path) {
-        Ok(Some((len, _))) if len > MAX_PREFS_BYTES => true,
-        // Only a file that grew too large or isn't the marks' JSON: one that can't be read now is left where it is.
-        Ok(Some(_)) => match read_capped(path) {
-            Ok(b) => serde_json::from_slice::<SavedMarks>(&b).is_err(),
-            Err(e) => e == too_large(),
-        },
-        _ => false,
-    }
-}
-
-/// Where a broken file is moved: `plugins.json.unreadable`, or when an earlier one is kept there,
-/// the first free `plugins.json.unreadable.N`, so no earlier copy is ever replaced.
-fn free_aside_name(dir: &Path) -> Option<PathBuf> {
-    (1..=100u32)
-        .map(|n| if n == 1 { dir.join(format!("{PREFS_FILE}.unreadable")) } else { dir.join(format!("{PREFS_FILE}.unreadable.{n}")) })
-        .find(|p| matches!(crate::io::file_stamp(p), Ok(None)))
-}
-
-/// The operating system's lock on [`LOCK_FILE`], held from the read to the write of one change.
-/// Released when dropped, or when its process ends; the file is never deleted, so nothing can
-/// remove a lock someone else holds.
-struct SaveLock {
-    _held: crate::io::FileLock,
-}
-
-/// Puts this run's unsaved inserts (newest first) ahead of `recent`, each once, within the cap.
-fn merge_recent(recent: &mut Vec<String>, unsaved: &[String]) {
-    if unsaved.is_empty() {
-        return;
-    }
-    let mut merged = unsaved.to_vec();
-    merged.extend(recent.iter().filter(|r| !unsaved.contains(r)).cloned());
-    merged.truncate(RECENT_CAP);
-    *recent = merged;
-}
-
-/// Lists each insert a call's roots kept out of the file (newest first) just after the latest-listed plugin this run
-/// inserted after it, or first when there is none, so it keeps its place among this run's inserts.
-fn place_denied(recent: &mut Vec<String>, denied: &[String], run: &[String]) {
-    if denied.is_empty() {
-        return;
-    }
-    recent.retain(|r| !denied.contains(r));
-    for id in denied {
-        let later = run.iter().take_while(|r| *r != id);
-        let at = later.filter_map(|r| recent.iter().position(|x| x == r)).max().map_or(0, |p| p + 1);
-        recent.insert(at, id.clone());
-    }
-    recent.truncate(RECENT_CAP);
-}
-
-impl SaveLock {
-    /// The lock if it is free now, without waiting.
-    fn try_take(dir: &Path) -> Result<Self, String> {
-        crate::io::make_dir(dir).map_err(|e| e.to_string())?;
-        let path = dir.join(LOCK_FILE);
-        match crate::io::try_lock_file(&path).map_err(|e| e.to_string())? {
-            Some(held) => Ok(Self { _held: held }),
-            None => Err(format!("another save holds {}", path.display())),
-        }
-    }
-
-    /// Tries for the lock until [`LOCK_WAIT`] runs out, waiting a little longer between tries.
-    fn take(dir: &Path) -> Result<Self, String> {
-        crate::io::make_dir(dir).map_err(|e| e.to_string())?;
-        let path = dir.join(LOCK_FILE);
-        let deadline = std::time::Instant::now() + LOCK_WAIT;
-        let mut pause = std::time::Duration::from_millis(2);
-        loop {
-            if let Some(held) = crate::io::try_lock_file(&path).map_err(|e| e.to_string())? {
-                return Ok(Self { _held: held });
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(format!("another save holds {}", path.display()));
-            }
-            std::thread::sleep(pause);
-            pause = (pause * 2).min(LOCK_PAUSE);
-        }
-    }
-}
-
-/// Gives the CLAP and VST3 hosts the folders the user added. Nothing is scanned or loaded: the next scan reads them.
-pub fn sync_hosts(marks: &SavedMarks) {
-    guard_hosts();
-    soundcraft_clap_host::set_search_dirs(marks.folders(Format::Clap));
-    soundcraft_vst3_host::set_search_dirs(marks.folders(Format::Vst3));
-}
-
-/// Has the hosts' scans of the user's folders (and of each plugin file in them, links followed) take the automation
-/// roots in force on the scanning thread: an agent's scan never walks or loads one outside them. The standard plugin
-/// folders are fixed locations, not agent paths, and stay unchecked.
-pub fn guard_hosts() {
-    soundcraft_clap_host::set_user_path_check(|p| crate::file_access::check_read(p).is_ok());
-    soundcraft_vst3_host::set_user_path_check(|p| crate::file_access::check_read(p).is_ok());
-}
-
-/// How sure the catalog is of a plugin id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Known {
-    /// A built-in plugin, or one the hosts' last scan listed (even if it failed to start since).
-    Listed,
-    /// A hosted plugin with no scan to check it against yet (or an Audio Unit, which has no
-    /// cached list): taken by its id.
-    Unchecked,
-    /// Not built in, and not in a scan that would list it.
-    Unknown,
-}
-
-/// What the catalog knows of `id`, from the built-in plugins and the hosts' last scans only:
-/// nothing is scanned or loaded to answer. A command checking many ids takes one [`KnownIds`] instead.
-pub fn known(id: &str) -> Known {
-    KnownIds::now().of(id)
-}
-
-/// The hosts' last scans, taken once, for checking many ids in one command.
-pub struct KnownIds {
-    clap: Option<HashSet<String>>,
-    vst3: Option<HashSet<String>>,
-}
-
-impl KnownIds {
-    /// The CLAP and VST3 ids the hosts' last scans listed (`None`: not scanned yet).
-    pub fn now() -> Self {
-        Self {
-            clap: soundcraft_clap_host::cached().map(|l| l.into_iter().map(|d| d.id).collect()),
-            vst3: soundcraft_vst3_host::cached().map(|l| l.into_iter().map(|d| d.id).collect()),
-        }
-    }
-
-    /// What the catalog knows of `id`: [`known`], from this snapshot.
-    pub fn of(&self, id: &str) -> Known {
-        classify(id, self.clap.as_ref().map(|s| s.contains(id)), self.vst3.as_ref().map(|s| s.contains(id)))
-    }
-}
-
-/// [`known`], with the CLAP and VST3 scans given (`None`: not scanned yet).
-pub fn known_in(id: &str, clap: Option<&[String]>, vst3: Option<&[String]>) -> Known {
-    let listed = |scan: Option<&[String]>| scan.map(|ids| ids.iter().any(|i| i == id));
-    classify(id, listed(clap), listed(vst3))
-}
-
-/// `in_clap` and `in_vst3`: whether that host's last scan listed `id` (`None`: not scanned yet).
-fn classify(id: &str, in_clap: Option<bool>, in_vst3: Option<bool>) -> Known {
-    let in_scan = |listed: Option<bool>| match listed {
-        None => Known::Unchecked,
-        Some(true) => Known::Listed,
-        Some(false) => Known::Unknown,
-    };
-    if soundcraft_dsp::plugin_info(id).is_some() {
-        Known::Listed
-    } else if id.starts_with("clap:") {
-        in_scan(in_clap)
-    } else if id.starts_with("vst3:") {
-        in_scan(in_vst3)
-    } else if id.starts_with("au:") {
-        Known::Unchecked
-    } else {
-        Known::Unknown
     }
 }

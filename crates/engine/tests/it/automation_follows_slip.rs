@@ -106,6 +106,24 @@ fn a_slip_clear_leaves_a_line_between_the_clip_edges() {
     }
 }
 
+/// Cut of a clip by its id carries the curve under it as a cut of its range does.
+#[test]
+fn a_slip_cut_of_a_clip_by_id_carries_its_curve() {
+    let (mut e, t, id) = setup(true);
+    let heard = OFFSETS.map(|o| value(&e, t, CLIP.0 + o));
+    let edges = (value(&e, t, CLIP.0), value(&e, t, CLIP.1));
+    run(&mut e, "edit.cut", json!({"clips": [id.0]}));
+    assert_flat(&e, t, CLIP, edges, "cut clip");
+    let outside = [199_999, 248_000].map(|at| (at, value(&e, t, at)));
+    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 200_000}));
+    for (o, h) in OFFSETS.iter().zip(heard) {
+        assert!(close(value(&e, t, 200_000 + o), h), "the pasted clip hears {} at offset {o}, it heard {h}", value(&e, t, 200_000 + o));
+    }
+    for (at, v) in outside {
+        assert!(close(value(&e, t, at), v), "the curve at {at} changed");
+    }
+}
+
 #[test]
 fn a_slip_cut_and_paste_carries_the_curve_and_keeps_the_rest() {
     let (mut e, t, _) = setup(true);
@@ -475,6 +493,44 @@ fn clearing_a_clip_by_id_leaves_the_curve_under_a_locked_clip_it_overlaps() {
         let edges = (value(&e, t, PAIR[0].0), value(&e, t, PAIR[1].1));
         run(&mut e, "edit.clear", json!({"clips": [ids[0].0, ids[1].0], "tracks": [t.0], "start": 0}));
         assert_flat(&e, t, (PAIR[0].0, PAIR[1].1), edges, &format!("{what}, both removed"));
+    }
+}
+
+/// A cut of one clip of an overlapping pair takes only the breakpoints it removes: the one under the clip that stays
+/// stays with that clip, and the clipboard doesn't carry it to a paste.
+#[test]
+fn a_named_cut_carries_no_breakpoint_from_under_a_clip_that_stays() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, t, ids) = setup_pair([0, 1]);
+        run(&mut e, "edit.mode", json!({"mode": mode}));
+        let under = (PAIR[1].0, PAIR[0].1);
+        assert!(points(&e, t).iter().any(|p| (under.0..under.1).contains(&p.0)), "{mode}: a breakpoint lies under both clips");
+        run(&mut e, "edit.cut", json!({"clips": [ids[1].0]}));
+        assert!(points(&e, t).iter().any(|p| (under.0..under.1).contains(&p.0)), "{mode}: the breakpoint under the clip that stays stays");
+        let carried: Vec<i64> = e.clipboard.automation.iter().flatten().flat_map(|l| l.points.iter().map(|p| p.at + PAIR[1].0)).collect();
+        assert!(carried.iter().all(|at| !(under.0..under.1).contains(at)), "{mode}: the clipboard carries {carried:?}");
+        assert!(carried.iter().any(|at| *at >= under.1), "{mode}: the breakpoint past the clip that stays is carried: {carried:?}");
+    }
+}
+
+/// A locked clip named in the cut stays like one that isn't: what is under it stays, and isn't carried either.
+#[test]
+fn a_named_cut_carries_no_breakpoint_from_under_a_named_locked_clip() {
+    for time in [true, false] {
+        for mode in ["slip", "shuffle"] {
+            let what = format!("{mode}, {} lock", if time { "time" } else { "edit" });
+            let (mut e, t, ids) = setup_pair([0, 1]);
+            lock(&mut e, ids[0], time);
+            run(&mut e, "edit.mode", json!({"mode": mode}));
+            let under = (PAIR[1].0, PAIR[0].1);
+            run(&mut e, "edit.cut", json!({"clips": [ids[0].0, ids[1].0]}));
+            assert!(e.session().find_clip(ids[0]).is_some(), "{what}: the locked clip stays");
+            assert!(points(&e, t).iter().any(|p| (under.0..under.1).contains(&p.0)), "{what}: the breakpoint under the locked clip stays");
+            let carried: Vec<i64> = e.clipboard.automation.iter().flatten().flat_map(|l| l.points.iter().map(|p| p.at + PAIR[1].0)).collect();
+            assert!(carried.iter().all(|at| !(under.0..under.1).contains(at)), "{what}: the clipboard carries {carried:?}");
+            assert!(carried.iter().any(|at| *at >= under.1), "{what}: the breakpoint past the locked clip is carried: {carried:?}");
+            assert!(e.clipboard.automation_curves.is_empty(), "{what}: no curve over the locked clip is carried");
+        }
     }
 }
 
