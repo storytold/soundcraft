@@ -747,6 +747,8 @@ pub struct SoundApp {
     /// A plugin just picked or moved, opened once the audio engine has its instance (see
     /// [`DeferredOpen`]).
     pub(crate) pending_open: Option<DeferredOpen>,
+    /// Plugin editors a loaded preset closes, to open again.
+    pub(crate) reopening: Vec<DeferredOpen>,
     /// Slots whose window was shown before the audio engine had their plugin's instance: the
     /// plugin's own editor opens once it does, if the window is still open.
     pub(crate) pending_editors: Vec<(TrackId, usize)>,

@@ -294,6 +294,59 @@ pub(crate) fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// A search of folders for files: what it left out, and how many more entries it may look at.
+pub(crate) struct FolderWalk {
+    pub left: usize,
+    pub truncated: bool,
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+impl FolderWalk {
+    /// The files with extension `ext` in `folder` and up to eight folders down.
+    pub(crate) fn files_below(&mut self, folder: &Path, ext: &str) -> Vec<PathBuf> {
+        let (mut files, mut folders) = (Vec::new(), vec![(folder.to_path_buf(), 0)]);
+        while let Some((folder, depth)) = folders.pop() {
+            let listed = crate::file_access::check_read(&folder).and_then(|()| std::fs::read_dir(&folder).map_err(|e| e.to_string()));
+            let entries = match listed {
+                Ok(entries) => entries,
+                Err(why) => {
+                    self.skipped.push((folder, why));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let read = entry.and_then(|entry| Ok((entry.path(), entry.file_type()?)));
+                let (path, kind) = match read {
+                    Ok(read) => read,
+                    Err(why) => {
+                        self.skipped.push((folder.clone(), why.to_string()));
+                        continue;
+                    }
+                };
+                if self.left == 0 {
+                    self.truncated = true;
+                    return files;
+                }
+                self.left -= 1;
+                if kind.is_dir() {
+                    if depth < 8 {
+                        folders.push((path, depth + 1));
+                    } else {
+                        self.skipped.push((path, "more than eight folders down".into()));
+                    }
+                } else if let Some(why) = kind.is_symlink().then(|| crate::file_access::check_read(&path).err()).flatten() {
+                    self.skipped.push((path, why));
+                } else if kind.is_symlink() && path.is_dir() {
+                    self.skipped.push((path, "a link to a folder: give `folder` to look there".into()));
+                } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+}
+
 /// A Media Folder may be on a disconnected drive. Reject a known non-directory,
 /// checking the caller's read scope before inspecting the path.
 #[cfg(any(unix, windows))]

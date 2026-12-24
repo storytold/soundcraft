@@ -131,6 +131,7 @@ impl SoundApp {
             uptime: 0.0,
             last_rendered_tick: None,
             pending_open: None,
+            reopening: Vec::new(),
             pending_editors: Vec::new(),
             drag_origin: None,
             last_rev: 0,

@@ -30,6 +30,7 @@ pub(crate) mod more_util;
 mod options;
 mod param_key;
 mod plugin_params;
+mod plugin_presets;
 mod plugin_state;
 mod plugins;
 mod query;
@@ -194,6 +195,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(vst3::specs());
         v.extend(surround::specs());
         v.extend(plugin_params::specs());
+        v.extend(plugin_presets::specs());
         v.extend(plugin_state::specs());
         v.extend(plugins::specs());
         v.extend(instrument::specs());
