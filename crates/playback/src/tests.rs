@@ -1123,6 +1123,35 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
     assert_eq!(*closed.lock().unwrap(), Some(std::thread::current().id()), "closed on the dropping thread, before the audio side goes");
 }
 
+/// An editor that can't open or come forward, and whether it is open.
+struct Unraisable(Arc<AtomicBool>);
+
+impl PluginEditor for Unraisable {
+    fn open(&mut self) -> Result<(), String> {
+        Err("no view".into())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn an_open_editor_that_cant_come_forward_leaves_no_reason_for_later() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    let open = Arc::new(AtomicBool::new(true));
+    side.editors.insert(k, Box::new(Unraisable(open.clone())));
+    assert!(side.open_editor(k).is_err());
+    assert!(side.editor_errors.is_empty(), "the editor had opened");
+    open.store(false, Ordering::Relaxed);
+    assert!(side.open_editor(k).is_err());
+    assert_eq!(side.editor_errors.get(&k).map(String::as_str), Some("no view"), "a closed one that can't open says why");
+}
+
 #[test]
 fn a_refused_state_is_kept_until_the_editor_opens() {
     let mut side = Side::new(48_000.0, channel().1);

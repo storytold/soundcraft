@@ -718,4 +718,82 @@ mod tests {
         app.open_inserted();
         assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "no editor opens without its window");
     }
+
+    /// A plugin editor that can't open while `.0` is set.
+    struct Stuck(std::sync::Arc<std::sync::atomic::AtomicBool>, bool);
+
+    impl soundcraft_dsp::PluginEditor for Stuck {
+        fn open(&mut self) -> Result<(), String> {
+            if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("no room on this screen".into());
+            }
+            self.1 = true;
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.1 = false;
+        }
+        fn is_open(&self) -> bool {
+            self.1
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn window_plugin_says_what_became_of_the_plugins_own_editor() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (mut app, t, open) = app_with_editors();
+        let track = soundcraft_model::TrackId(t);
+        app.run("mix.insert", json!({"track": t, "slot": 2, "plugin": "compressor"})).unwrap();
+        let ask = |app: &mut crate::SoundApp, slot: usize| {
+            let r = app.run("window.plugin", json!({"track": t, "slot": slot, "keep": true})).unwrap();
+            (r["editor"].as_str().unwrap_or("missing").to_string(), r["editor_reason"].as_str().map(str::to_string))
+        };
+        assert_eq!(ask(&mut app, 2).0, "none", "a built-in effect never gets an editor, so there is none to wait for");
+        ask(&mut app, 0);
+        let insert = |app: &mut crate::SoundApp, slot: usize, plugin: &str| {
+            app.engine.session_mut().tracks[0].mixer.inserts[slot].as_mut().unwrap().plugin = plugin.into();
+        };
+        insert(&mut app, 0, "au:no.such.plugin");
+        assert_eq!(app.editor_report((track, 0)).0, "pending", "the player hasn't taken the new insert yet");
+        insert(&mut app, 0, "compressor");
+        let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
+        player.set_editor(track, 0, Box::new(Editor(open[0].clone())));
+        app.player = Some(player);
+        (app.last_rev, app.last_gen_count) = (app.engine.revision, app.engine.state_generation_count());
+        app.open_inserted();
+        assert_eq!(ask(&mut app, 0), ("open".into(), None));
+        open[0].store(false, Relaxed);
+        assert_eq!(ask(&mut app, 0), ("closed".into(), None), "the user closed it");
+
+        let (editor, reason) = ask(&mut app, 2);
+        assert_eq!(editor, "none", "a built-in effect has no editor of its own");
+        assert!(reason.unwrap().contains("no editor"));
+
+        let stuck = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        app.player.as_ref().unwrap().set_editor(track, 1, Box::new(Stuck(stuck.clone(), false)));
+        assert_eq!(ask(&mut app, 1), ("failed".into(), Some("no room on this screen".into())));
+        assert_eq!(ask(&mut app, 1).0, "failed", "asking again still says why it isn't there");
+        stuck.store(false, Relaxed);
+        app.player.as_ref().unwrap().open_editor(track, 1).unwrap();
+        assert_eq!(ask(&mut app, 1), ("open".into(), None));
+        app.player.as_ref().unwrap().close_editor(track, 1);
+        assert_eq!(ask(&mut app, 1), ("closed".into(), None), "the old failure is forgotten once it opened");
+
+        app.run("window.plugin_close", json!({"track": t, "slot": 1})).unwrap();
+        app.player.as_ref().unwrap().set_state_refused(track, 1);
+        assert_eq!(ask(&mut app, 1).0, "held");
+        stuck.store(true, Relaxed);
+        app.player.as_ref().unwrap().open_editor(track, 1).unwrap_err();
+        let (editor, reason) = ask(&mut app, 1);
+        assert_eq!(editor, "held", "a failed try doesn't lift the hold");
+        assert!(reason.unwrap().contains("no room on this screen"), "and the reply says why it failed");
+
+        app.engine.session_mut().tracks[0].mixer.inserts[2].as_mut().unwrap().plugin = "au:no.such.plugin".into();
+        assert_eq!(app.editor_report((track, 2)).0, "unavailable", "a hosted plugin that didn't load");
+        app.player = None;
+        assert_eq!(ask(&mut app, 0).0, "unavailable");
+    }
 }

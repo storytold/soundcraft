@@ -15,6 +15,7 @@ fn main() {
     let dir = common::fixture_dir();
     let gain = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Gain").expect("fixture").id;
     choice_labels_off_the_main_thread_are_replaced(&gain);
+    a_controller_without_a_view_has_no_window(dir);
     let mut p = soundcraft_vst3_host::instantiate_plugin(&gain).expect("instantiate");
     the_view_is_probed_and_resizes_within_its_constraints(&mut p);
     let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
@@ -57,6 +58,18 @@ fn main() {
     assert!(!ed.is_open());
     assert!(ed.open().is_err(), "the plugin is gone");
     println!("editor_main_thread: ok");
+}
+
+/// A plugin says that it has no view only when asked for one. No window opens for it.
+fn a_controller_without_a_view_has_no_window(dir: &std::path::Path) {
+    let synth = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Synth").expect("fixture").id;
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&synth).expect("instantiate");
+    let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
+    assert!(ed.has_window(), "not known yet");
+    assert!(ed.open().is_err());
+    if cfg!(any(target_os = "macos", windows, unix)) {
+        assert!(!ed.has_window(), "the plugin has no view");
+    }
 }
 
 /// The view's size is probed without a window, and a resize is negotiated with the view.

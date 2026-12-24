@@ -1,19 +1,21 @@
 # Plugin matrix: real plugins, run by hand before a release
 
-> **Last reviewed:** 2026-12-23 · **Last updated:** 2026-12-23 · **Change:** new
+> **Last reviewed:** 2026-12-24 · **Last updated:** 2026-12-24 · **Change:** plays each plugin in the app and opens its window
 
 The tests load the small CLAP and VST3 plugins in this repository. Real plugins break in ways those
 can't: a licence window, a thread of their own, many plugins in one file, settings that don't come
-back. `cargo xtask plugins` runs every plugin installed on a computer through `soundcraft-cli` and
-writes what happened as a table. It isn't part of CI: most plugins need a licence.
+back. `cargo xtask plugins` runs every plugin installed on a computer through `soundcraft-cli`, then
+through the app, and writes what happened as a table. It isn't part of CI: most plugins need a licence.
 
 ```sh
 cargo xtask plugins                       # everything, into target/plugin-matrix/results.md
 cargo xtask plugins --only reverb         # plugins with that in the name, the maker or the id
-cargo xtask plugins --cli <soundcraft-cli> --out <folder> --timeout 30
+cargo xtask plugins --app none            # without the app: no windows open, and it takes less time
+cargo xtask plugins --cli <soundcraft-cli> --app <soundcraft> --out <folder> --timeout 30
 ```
 
-It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin takes a few seconds.
+It builds an optimized `soundcraft-cli` and `soundcraft` first unless `--cli` and `--app` name them. With
+`--cli` alone, the app beside it is used. A plugin takes some ten seconds.
 
 - **Each step is a process of its own with a time limit** (60 seconds, `--timeout`). A plugin that
   crashes, hangs or waits for an answer in a window ends its own row and nothing else. Nothing is
@@ -26,6 +28,15 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
   The plugins are real code, and the first scan loads every installed plugin file, `--only` too, with
   your account's permissions: the time limit stops the wait, not what a plugin already did. Run it on
   a computer whose plugins you trust.
+- **SoundCraft opens and closes once for each plugin**, and comes to the front each time: leave the computer
+  alone meanwhile, or use `--app none`. It is a SoundCraft of the run's own, with the run's settings, which
+  doesn't look for updates. Nothing is armed or recorded, and the track's fader is all the way down, so nothing is heard
+  (unless a plugin plays to a sound device by itself). If you stop the run with Ctrl-C on Windows, close the last SoundCraft yourself.
+- **Without a sound device** the plugins still play in real time, on a clock of SoundCraft's own; whether they keep up with
+  a device is skipped. Without a screen, or without the app, both steps in it are skipped. The line above the table
+  says which of these it was.
+- **On macOS a crashed plugin can leave the system's own crash window on the screen**, one for each crash. The check
+  goes on past it.
 - **Plugin folders you added in SoundCraft aren't searched**, since your settings aren't read: name them
   in `CLAP_PATH` or `VST3_PATH`. A relative folder there is made absolute first, so on Linux and macOS
   one can't be used from a folder whose path has a `:` in it: name it from the root.
@@ -46,6 +57,8 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
 | Setting | The first plain setting is moved well off its default, and what comes out before and after is compared | `not heard` is common: a setting of a part that is switched off |
 | Reopens | The session with that change is saved, opened in a new process and bounced | `different by …`: the settings didn't come back as they were saved. `can't tell` when it never sounds the same twice |
 | Delay left | Where the test noise comes out, against the same bounce without the plugin. The bounce makes up for the delay a plugin reports | `… samples late` or `early`: the reported delay is wrong, unless the effect is a delay with no direct sound. Up to 3 samples count as none: a filter moves a sound that much. `keeps changing`: it reported another delay every time it was asked |
+| Plays | The saved session is opened in the app and played for two seconds | `crashed`, `stopped at the time limit`, `no: it put out invalid audio` (SoundCraft took it out of the sound), `no: the plugin is not loaded` (it loads in the command but not in the app), or `late: … of … blocks`: it took too long for the sound device, in two blocks or more and in more than one of a hundred. Try that one again on a computer with nothing else to do. `yes, without a device`: it played, and whether it keeps up wasn't looked at |
+| Window | The plugin's own window is opened, left open for a second and closed, and then SoundCraft is closed | `crashed`, `stopped at the time limit`, `no: …` with the reason, or `…; closing SoundCraft: …` when the window was fine and the plugin failed at the end. `none` is a plugin without a window of its own |
 
 A row worth a look is repeated at the end, under "To look at".
 
@@ -53,9 +66,9 @@ A row worth a look is repeated at the end, under "To look at".
 
 - A plugin's own saved state. `soundcraft-cli` saves the values of its settings; the app also saves
   what the plugin hands it, such as a loaded sample.
-- Broken numbers: the mixer takes out a plugin that puts out NaN or infinity, and a bounce doesn't
-  say so. The effect then shows as `unchanged` and the instrument as `silent`.
-- Playing in real time, and a plugin's own window (it needs a command that opens one).
+- Broken numbers in a bounce: the mixer takes out a plugin that puts out NaN or infinity, and a bounce doesn't
+  say so. The effect then shows as `unchanged` and the instrument as `silent`. Plays does say it.
+- What a plugin's window looks like, and using it: it is only opened and closed.
 - Several outputs, side-chain inputs, a delay that changes while playing.
 - More than one setting, presets, and channel layouts other than stereo.
 
@@ -63,7 +76,7 @@ A row worth a look is repeated at the end, under "To look at".
 
 One of each: macOS on Apple silicon and on Intel (both with the signed build), Windows x64, Linux on
 X11 and on Wayland. The signed build is the one inside the app, since the command's own isn't signed: on macOS add
-`--cli /Applications/SoundCraft.app/Contents/MacOS/soundcraft-cli`. On each, by kind and not by brand:
+`--cli /Applications/SoundCraft.app/Contents/MacOS/soundcraft-cli`; the app beside it is then used too. On each, by kind and not by brand:
 
 1. an open-source plugin that ships as CLAP and VST3 (and AU on macOS);
 2. a free effect and a free instrument;
@@ -78,25 +91,30 @@ X11 and on Wayland. The signed build is the one inside the app, since the comman
 A computer's own table stays there: it lists what somebody has installed. An empty one, to fill in by
 hand where the command can't run:
 
-| Plugin | Maker | Version | Format | Loads | Sound | Repeats | Setting | Reopens | Delay left |
-|---|---|---|---|---|---|---|---|---|---|
-| | | | | | | | | | |
+| Plugin | Maker | Version | Format | Loads | Sound | Repeats | Setting | Reopens | Delay left | Plays | Window |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| | | | | | | | | | | | |
 
-The plugins this repository builds for its tests, on Windows x64 (`CLAP_PATH` and `VST3_PATH` naming the
-folders they were copied to, and `--only soundcraft`). The four that don't load have more inputs than
-SoundCraft takes, on purpose:
+The plugins this repository builds for its tests, on Linux x64 without a sound device (`CLAP_PATH` and
+`VST3_PATH` naming the folders they were copied to, and `--only soundcraft`). The four that don't load have
+more inputs than SoundCraft takes, on purpose:
 
-| Plugin | Maker | Version | Format | Loads | Sound | Repeats | Setting | Reopens | Delay left |
-|---|---|---|---|---|---|---|---|---|---|
-| Fixture Echo | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | none |
-| Fixture Gain | SoundCraft tests | 1.0.0 | clap | yes | yes | yes | heard | same | none |
-| Fixture Gain | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | heard | same | none |
-| Fixture Synth | SoundCraft tests | 1.0.0 | clap | yes | yes | yes | heard | same | – |
-| Fixture Synth | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | – |
-| Fixture Wide 16x64 | SoundCraft tests | 1.0.0 | clap | yes | yes | yes | not heard | same | can't tell |
-| Fixture Wide 16x64 | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | can't tell |
-| Fixture Wide 17 ports | SoundCraft tests | 1.0.0 | clap | no: clap:org.soundcraft.test.wide17ports: CLAP processing: 17 audio input ports (at most 16 supported) | – | – | – | – | – |
-| Fixture Wide 32 buses | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | can't tell |
-| Fixture Wide 65 buses | SoundCraft tests | 1.2.3 | vst3 | no: vst3:041D0A5C111122223333444455556666: VST3 processing: 65 audio input buses (at most 64 supported) | – | – | – | – | – |
-| Fixture Wide 65 channels | SoundCraft tests | 1.0.0 | clap | no: clap:org.soundcraft.test.wide65ch: CLAP processing: audio input port 0 has 65 channels (at most 64 supported) | – | – | – | – | – |
-| Fixture Wide 65 channels | SoundCraft tests | 1.2.3 | vst3 | no: vst3:051D0A5C111122223333444455556666: VST3 processing: audio input bus 0 has 65 channels (at most 64 supported) | – | – | – | – | – |
+| Plugin | Maker | Version | Format | Loads | Sound | Repeats | Setting | Reopens | Delay left | Plays | Window |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Fixture Any Layout | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | none | yes, without a device | none |
+| Fixture Echo | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | none | yes, without a device | none |
+| Fixture Gain | SoundCraft tests | 1.0.0 | clap | yes | yes | yes | heard | same | none | yes, without a device | yes |
+| Fixture Gain | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | heard | same | none | yes, without a device | yes |
+| Fixture Menu Search Isolation Synth A | SoundCraft tests | 1.0.0 | clap | yes | yes | yes | heard | same | – | yes, without a device | none |
+| Fixture Menu Search Isolation Synth B | SoundCraft tests | 1.0.0 | clap | yes | yes | yes | heard | same | – | yes, without a device | none |
+| Fixture Mono In | SoundCraft tests | 1.0.0 | clap | yes | yes | yes | heard | same | can't tell | yes, without a device | yes |
+| Fixture Mono In | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | can't tell | yes, without a device | none |
+| Fixture Synth | SoundCraft tests | 1.0.0 | clap | yes | yes | yes | heard | same | – | yes, without a device | none |
+| Fixture Synth | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | – | yes, without a device | none |
+| Fixture Wide 16x64 | SoundCraft tests | 1.0.0 | clap | yes | yes | yes | not heard | same | can't tell | yes, without a device | yes |
+| Fixture Wide 16x64 | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | can't tell | yes, without a device | none |
+| Fixture Wide 17 ports | SoundCraft tests | 1.0.0 | clap | no: clap:org.soundcraft.test.wide17ports: CLAP processing: 17 audio input ports (at most 16 supported) | – | – | – | – | – | – | – |
+| Fixture Wide 32 buses | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | can't tell | yes, without a device | none |
+| Fixture Wide 65 buses | SoundCraft tests | 1.2.3 | vst3 | no: vst3:5C0A1D04111122223333444455556666: VST3 processing: 65 audio input buses (at most 64 supported) | – | – | – | – | – | – | – |
+| Fixture Wide 65 channels | SoundCraft tests | 1.0.0 | clap | no: clap:org.soundcraft.test.wide65ch: CLAP processing: audio input port 0 has 65 channels (at most 64 supported) | – | – | – | – | – | – | – |
+| Fixture Wide 65 channels | SoundCraft tests | 1.2.3 | vst3 | no: vst3:5C0A1D05111122223333444455556666: VST3 processing: audio input bus 0 has 65 channels (at most 64 supported) | – | – | – | – | – | – | – |
