@@ -3445,6 +3445,32 @@ fn a_locate_back_while_touch_is_held_or_in_write_keeps_the_ride() {
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
 }
 
+/// While another track writes automation, everything until Stop is one undo step, but each drag of a grouped fader still
+/// starts from where the group is.
+#[test]
+fn a_grouped_fader_waits_at_the_end_for_one_drag_only_during_a_pass() {
+    let (mut app, kick, _) = kick_ride("read");
+    app.run("track.group", json!({"tracks": ["Kick", "Bass"], "attributes": ["volume"]})).unwrap();
+    app.engine.session_mut().tracks.iter_mut().find(|t| t.name == "Bass").unwrap().mixer.volume_db = 0.0;
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "write"})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 2);
+    let bass = |app: &SoundApp| app.engine.session().track_by_name("Bass").unwrap().mixer.volume_db;
+    // The Kick follows its automation again after each drag, so each one moves the Bass up.
+    for _ in 0..2 {
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(&mut app, kick, -10.0, 10.0);
+        play_frames(&mut app, 1);
+        let_go(&mut app);
+        app.end_idle_merge();
+    }
+    assert_eq!(bass(&app), 12.0);
+    let on_screen = crate::mix_window::mixer_display_volume_db(&app, app.engine.session().track(kick).unwrap(), kick);
+    app.pointer_down = true;
+    crate::mix_window::move_track_fader(&mut app, kick, on_screen, on_screen - 10.0);
+    assert!((bass(&app) - 2.0).abs() < 0.01, "10 dB down from the top, not {}", bass(&app));
+}
+
 /// Latch on a fader and a send of one track, then a locate back and Stop: both lanes keep their
 /// ride flat around the stop point.
 #[test]

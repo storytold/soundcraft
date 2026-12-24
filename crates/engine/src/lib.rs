@@ -1611,6 +1611,12 @@ impl Engine {
         if self.merge_continuing { moves } else { Default::default() }
     }
 
+    /// A drag ended whose undo step stays open (an automation pass keeps it until Stop): the next one starts from where
+    /// the linked controls are.
+    pub fn end_linked_moves(&mut self) {
+        self.linked_moves = Default::default();
+    }
+
     pub(crate) fn keep_linked_moves(&mut self, moves: cmd::LinkedMoves) -> &Session {
         self.linked_moves = moves;
         self.session()
