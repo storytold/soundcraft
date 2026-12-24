@@ -31,7 +31,31 @@ impl StreamedAudio {
         match self.0 {}
     }
 
+    pub fn cached_bytes(&self) -> usize {
+        match self.0 {}
+    }
+
+    pub fn overview_bytes(&self) -> usize {
+        match self.0 {}
+    }
+
+    pub fn misses(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn playback_error(&self) -> bool {
+        match self.0 {}
+    }
+
+    pub fn read_failures(&self) -> u64 {
+        match self.0 {}
+    }
+
     pub fn whole_reads(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn decode_span(&self, _: u64, _: usize) -> Result<Vec<Vec<f32>>, String> {
         match self.0 {}
     }
 
@@ -96,4 +120,8 @@ pub fn read_failures_since(_: &soundcraft_model::Session, _: soundcraft_time::Ra
 
 pub fn registry_misses() -> u64 {
     0
+}
+
+pub fn playback_reading() -> bool {
+    false
 }
