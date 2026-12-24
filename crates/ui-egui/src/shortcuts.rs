@@ -207,10 +207,15 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
 /// (except the [`REPEATING`] zoom commands and the [`zoom_key`] zooms) while still running a host press alongside a scripted one.
-/// A press that depends on where the piano roll is waits for [`run_after_panels`].
+/// A press that depends on where the piano roll is waits for [`run_after_panels`], in the main window's pass only: a
+/// pass of another viewport (the separate Video window) runs its presses at once, and leaves the main window's waiting.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
-    // Left by a pass that ended before its panels: too old to run.
-    app.presses_after_panels.clear();
+    let root = ctx.viewport_id() == egui::ViewportId::ROOT;
+    // Left by a pass that ended before its panels: too old to run. Another viewport's pass runs in between and
+    // must not wipe the main window's.
+    if root {
+        app.presses_after_panels.clear();
+    }
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     let floating = app.dialogs.open.as_ref().is_some_and(Dialog::floats);
@@ -317,13 +322,15 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         }
         let press = Press { key, physical, mods };
-        if !repeat && !focused && roll_pointer_decides(app, press, mac, windows) {
+        if root && !repeat && !focused && roll_pointer_decides(app, press, mac, windows) {
             app.presses_after_panels.push(press);
             continue;
         }
         // A key after one that waits: that one runs now, so the two keep their order.
-        for earlier in std::mem::take(&mut app.presses_after_panels) {
-            dispatch(app, earlier, mac, windows);
+        if root {
+            for earlier in std::mem::take(&mut app.presses_after_panels) {
+                dispatch(app, earlier, mac, windows);
+            }
         }
         let ran = if repeat {
             let key = bracket_typing_plus(key, physical, mods, mac).unwrap_or(key);
@@ -1523,6 +1530,37 @@ mod tests {
             assert!(!super::fixed_more(&mut app, key, Modifiers::NONE, false));
             assert_eq!(app.engine.session().edit.zoom.scroll, 0);
         }
+    }
+
+    /// A pass of `viewport` with the given events: the main window's, or another viewport's such as the Video window's.
+    fn viewport_pass(ctx: &egui::Context, viewport: egui::ViewportId, events: Vec<egui::Event>, mut run: impl FnMut(&egui::Context)) {
+        let windows = [egui::ViewportId::ROOT, viewport].into_iter().map(|id| (id, egui::ViewportInfo::default())).collect();
+        let raw = egui::RawInput { viewport_id: viewport, viewports: windows, events, ..Default::default() };
+        ctx.run_ui(raw, |ui| run(ui.ctx())).textures_delta.clear();
+    }
+
+    /// The main window's held presses wait for `run_after_panels` across another viewport's pass, which runs its own
+    /// presses at once and leaves the main window's alone.
+    #[test]
+    fn another_viewports_pass_leaves_the_held_presses_of_the_main_window() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_selection();
+        app.ui.show_midi_editor = true;
+        app.docking_context = Some(ctx.clone());
+        let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+        app.midi.selected = vec![0];
+        let video = egui::ViewportId::from_hash_of("video");
+        let ctrl_e = vec![press(Key::E, PC_CTRL)];
+
+        viewport_pass(&ctx, egui::ViewportId::ROOT, ctrl_e.clone(), |ctx| super::handle(&mut app, ctx));
+        assert_eq!(app.presses_after_panels.len(), 1, "Ctrl+E waits for the panels in the main window's pass");
+        viewport_pass(&ctx, video, Vec::new(), |ctx| super::handle(&mut app, ctx));
+        assert_eq!(app.presses_after_panels.len(), 1, "another viewport's pass keeps the main window's press");
+        viewport_pass(&ctx, video, ctrl_e, |ctx| super::handle(&mut app, ctx));
+        assert_eq!(app.presses_after_panels.len(), 1, "another viewport's own press does not wait");
+        viewport_pass(&ctx, egui::ViewportId::ROOT, Vec::new(), |ctx| super::run_after_panels(&mut app, ctx));
+        assert!(app.presses_after_panels.is_empty(), "the main window's press ran after its panels");
     }
 
     #[test]
