@@ -2050,6 +2050,7 @@ mod tests {
         let mut e = Engine::default();
         let track =
             soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        e.session_mut().timecode_start = 100_000;
         let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
         std::fs::create_dir_all(take.parent().unwrap()).unwrap();
         let audio = |n: usize| (0..n).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect::<Vec<u8>>();
@@ -2064,6 +2065,8 @@ mod tests {
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.name.clone(), c.start, c.length)).collect();
         assert_eq!(clips, [("Vox_01".into(), 48_000, 300), ("Vox_01-2".into(), 48_300, 300), ("Vox_01-3".into(), 48_600, 250)]);
+        let stamps: Vec<_> = r.session().sources.iter().map(|src| src.time_reference).collect();
+        assert_eq!(stamps, [148_000, 148_300, 148_600], "counted from the start of the recovered session");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
