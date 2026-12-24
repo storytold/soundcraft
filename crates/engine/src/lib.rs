@@ -197,7 +197,7 @@ pub struct Clipboard {
     /// Visible duration at copy time. An ordinary paste keeps the underlying clip's trim handles,
     /// whereas merging materializes only its selected MIDI events, even after a tempo change.
     pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
-    /// The Clip Effects of the copied clips that have any, as they were at the copy.
+    /// The Clip Effects and recorded tempos of the copied clips that have any, as they were at the copy.
     pub effects: std::collections::BTreeMap<soundcraft_model::ClipId, ClipEffects>,
     pub automation: Vec<Vec<soundcraft_model::AutomationLane>>,
     /// Per track, the curve of each lane with breakpoints as it played over the copied range, its
@@ -303,7 +303,7 @@ impl Clipboard {
         self.tracks.push(clips);
     }
 
-    /// Give each clip of `s` pasted from one of `copied` the Clip Effects that one was copied with.
+    /// Give each clip of `s` pasted from one of `copied` the Clip Effects and tempo that one was copied with.
     pub(crate) fn give_effects(&self, s: &mut Session, copied: &[Clip], pasted: &[soundcraft_model::ClipId]) {
         for (clip, new) in copied.iter().zip(pasted) {
             if let Some(effects) = self.effects.get(&clip.id) {

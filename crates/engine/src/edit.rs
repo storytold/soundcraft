@@ -246,22 +246,8 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     pl.sort();
     s.auto_names = schemes;
     let count = pieces.len();
-    share_tempo(s, &pieces);
     crate::clip_effects::share(s, pieces);
     count
-}
-
-/// Gives each new piece, the second of a pair, the tempo that Conform to Tempo recorded for the clip it was cut from.
-/// Not for a warped clip: its audio was rendered at another speed, and only the clip itself can go back to the original.
-fn share_tempo(s: &mut Session, pieces: &[(ClipId, ClipId)]) {
-    for (clip, piece) in pieces {
-        if s.edit.values.contains_key(&format!("elastic.{}.src", clip.0)) {
-            continue;
-        }
-        if let Some(bpm) = s.edit.values.get(&format!("clip.bpm.{}", clip.0)).copied() {
-            s.edit.values.insert(format!("clip.bpm.{}", piece.0), bpm);
-        }
-    }
 }
 
 /// Split every clip on a track's active playlist at each of `points`, in one pass over the
@@ -317,7 +303,6 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     }
     pl.clips = out;
     pl.sort();
-    share_tempo(s, &pieces);
     crate::clip_effects::share(s, pieces);
     n_split
 }
@@ -1208,13 +1193,8 @@ fn heal_pair(
         return Err("looped");
     }
     // Pieces of one clip have the same Clip Effects, and so does the clip they are joined to.
-    // The same goes for the tempo that Conform to Tempo recorded.
-    let tempo = |c: &Clip| s.edit.values.get(&format!("clip.bpm.{}", c.id.0));
-    if crate::ClipEffects::of(s, a.id) != crate::ClipEffects::of(s, b.id)
-        || tempo(a) != tempo(b)
-        || has_heal_metadata(s, a.id)
-        || has_heal_metadata(s, b.id)
-    {
+    // The same goes for the tempo that Conform to Tempo recorded, which `ClipEffects` holds too.
+    if crate::ClipEffects::of(s, a.id) != crate::ClipEffects::of(s, b.id) || has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) {
         return Err("clip_metadata");
     }
     Ok((length, parent))
