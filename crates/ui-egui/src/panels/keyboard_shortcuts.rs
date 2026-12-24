@@ -51,6 +51,11 @@ pub(crate) fn change<T>(app: &mut SoundApp, change: impl Fn(&mut keymap::Rebinds
     answer
 }
 
+/// Refuses the shortcuts a `ui.set` call set (`set`) as `ui.shortcut` does. Otherwise they are the ones there already.
+pub(crate) fn check_state(app: &SoundApp, state: &mut crate::UiState, set: bool) -> Result<(), String> {
+    if set { state.shortcuts.check(keymap::on_mac(app)) } else { Ok(()) }
+}
+
 /// Puts `state`, which `ui.set` read back from its saved form, in place of the UI state. What Cancel goes back to is not
 /// saved, so it is kept here. Shortcuts the call set (`set`) are a command's change like any other.
 pub(crate) fn put_state(app: &mut SoundApp, mut state: crate::UiState, set: bool) {
