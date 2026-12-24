@@ -403,6 +403,11 @@ impl Instance {
         }
     }
 
+    /// Reserve the same bounded input-event capacity as the offline host queue before prepare.
+    pub(crate) fn reserve_input_events(&mut self, capacity: usize) {
+        self.raw.reserve_exact(capacity.saturating_sub(self.raw.len()));
+    }
+
     /// Runs one `clap_process` call over `frames` frames. Events must be sorted by time; their
     /// times are made relative to `offset`. Returns the CLAP process status.
     pub fn process(&mut self, _turn: &Turn, input: ProcessInput<'_>) -> Result<i32, ClapError> {
@@ -486,9 +491,14 @@ pub(crate) struct ProcessInput<'a> {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self._bundle.deliver_waiting_messages();
         // Editors first (CLAP: destroy the GUI before the plugin), and no handle may call in after.
         self.gui.kill();
         self.deactivate();
+        // Stopping can make it post more; it is still whole here.
+        #[cfg(windows)]
+        self._bundle.deliver_waiting_messages();
         if self.created
             && let Some(f) = self.vt().destroy
         {
