@@ -520,6 +520,12 @@ impl Plugin for Vst3Plugin {
     }
 
     fn idle(&mut self) {
+        // Offline render blocks have no UI idle: deliver the conn proxy queues here (#1358).
+        // `deliver_conn` runs the delivery on the main thread only — `IConnectionPoint::notify`
+        // is a UI-thread call — so an offline render must be driven there.
+        if let Some(link) = self.inst.editor() {
+            link.deliver_conn();
+        }
         // A new latency is announced with `restartComponent(kLatencyChanged)`, which some plugins
         // send from a timer of their own, long after they started using it (LSP): ask instead.
         if self.inst.is_active() {
@@ -688,6 +694,10 @@ impl PluginEditor for Vst3Editor {
 
     fn is_open(&self) -> bool {
         self.link.is_open()
+    }
+
+    fn set_aside(&mut self, aside: bool) {
+        self.link.set_aside(aside);
     }
 
     fn idle(&mut self) -> Vec<(String, f32)> {
