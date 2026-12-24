@@ -1550,6 +1550,8 @@ mod tests {
         app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
+        app.write_autosave();
+        let while_recording = app.ui.status.clone();
         app.stop_play();
         let stopped = (app.ui.status.clone(), app.autosaved_rev != app.engine.revision);
         app.start_recording();
@@ -1560,6 +1562,7 @@ mod tests {
         let again = app.ui.status.clone();
         let saved = std::fs::read_dir(&root).map(|d| d.flatten().any(|d| d.path().join("recording.json").is_file())).unwrap_or(false);
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(while_recording.contains("Autosave failed") && !while_recording.contains("take"), "{while_recording}");
         assert!(stopped.0.contains("before you quit") && stopped.0.contains("Autosave failed"), "{}", stopped.0);
         assert!(stopped.1, "the revision isn't marked as written");
         assert!(refused.starts_with("Cannot record:") && refused.contains("fix that before you quit"), "{refused}");

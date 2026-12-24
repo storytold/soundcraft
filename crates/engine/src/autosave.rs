@@ -63,18 +63,18 @@ impl Autosaver {
     }
 
     /// Wait until everything handed over so far is done. A failure returned here isn't reported
-    /// again by `failure`, and neither is an older one a successful write has since made good.
+    /// again by `failure`.
     pub fn flush(&self) -> Result<()> {
         let (tx, rx) = channel();
         self.send(Job::Flush(tx));
         let done = rx.recv().unwrap_or_else(|_| Err(STOPPED.into()));
-        // The answer covers the newest write, so a failure of an earlier one not taken yet is
-        // either this answer's own or already superseded by it.
-        drop(self.failure());
+        if done.is_err() {
+            self.failure();
+        }
         done.map_err(EngineError::Io)
     }
 
-    /// The newest failure since the last call.
+    /// The newest failure since the last call, unless a later write made it good.
     pub fn failure(&self) -> Option<String> {
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
@@ -146,6 +146,8 @@ impl Writer {
     fn write_pending(&mut self) {
         let Some((session, origin, recording)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
+        // This write goes over the last one: how that went no longer matters.
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             if self.folder.is_none() {
                 self.folder = Some(Autosave::create(&self.root, &session.name)?);

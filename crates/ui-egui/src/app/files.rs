@@ -102,7 +102,8 @@ impl SoundApp {
     /// what the autosave holds: the status says to fix it before quitting, as Stop did.
     fn autosave_failure_status(&self, e: impl std::fmt::Display) -> String {
         let failed = crate::localized_format!("Autosave failed: {e}", e = e);
-        if self.take_plan.is_none() {
+        // (while it still records, Stop places the take without the autosave)
+        if self.take_plan.is_none() || self.engine.transport.recording {
             return failed;
         }
         let fix = crate::localization::text(
