@@ -113,3 +113,32 @@ fn a_copy_of_a_warped_clip_does_not_take_the_tempo_of_the_original_audio() {
     let copy = clips(&e).iter().find(|c| c.start == 120_000).unwrap().id;
     assert!(!e.session().edit.values.contains_key(&format!("clip.bpm.{}", copy.0)));
 }
+
+/// A loop cut in two at 120: at 60 the first half has to stop at the second. A copy of it is whole again at 120, as the half itself is.
+#[test]
+fn a_copy_of_a_clip_that_was_stopped_short_gets_its_end_back() {
+    for how in ["edit.move_clips", "edit.paste", "clip.loop"] {
+        let mut s = Session::default();
+        let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Loop"));
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 96_000]; 2] };
+        let source = io::add_source(&mut s, "Loop", audio, None, FileFormat::Wav);
+        let ids = [0, 48_000].map(|at| {
+            let clip = s.new_clip_id();
+            edit::place_clip(&mut s, track, Clip::audio(clip, "Loop", source, at, at, 48_000));
+            clip
+        });
+        let mut e = Engine::new(s);
+        for bpm in [120.0, 60.0] {
+            at_tempo(&mut e, bpm);
+            e.execute("clip.conform_to_tempo", &json!({"clips": ids})).unwrap();
+        }
+        e.execute("edit.copy", &json!({"tracks": [track], "start": 0, "end": 48_000})).unwrap();
+        e.execute(how, &json!({"clips": [ids[0]], "copy": true, "to": 480_000, "tracks": [track], "at": 480_000})).unwrap();
+        let at = if how == "clip.loop" { 48_000 } else { 480_000 };
+        let copy = clips(&e).iter().find(|c| c.start == at).unwrap().id;
+        at_tempo(&mut e, 120.0);
+        e.execute("clip.conform_to_tempo", &json!({"clips": [ids[0], copy]})).unwrap();
+        let length = |id| e.session().find_clip(id).unwrap().1.length;
+        assert_eq!((length(ids[0]), length(copy)), (48_000, 48_000), "{how}");
+    }
+}

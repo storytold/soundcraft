@@ -376,8 +376,10 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         for (at, nc) in copies {
             let length = nc.length;
-            let placed = crate::edit::paste(s, tid, at, &[nc], length, false).unwrap_or_default();
-            crate::clip_effects::share(s, placed.into_iter().map(|copy| (id, copy)));
+            let effects = crate::ClipEffects::of_copy(s, &nc);
+            for copy in crate::edit::paste(s, tid, at, &[nc], length, false).unwrap_or_default() {
+                effects.give(s, copy);
+            }
             made += 1;
         }
     }

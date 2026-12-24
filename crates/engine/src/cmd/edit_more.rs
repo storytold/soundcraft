@@ -757,7 +757,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
                 let mut clips: Vec<Clip> =
                     if dest == Dest::Duplicate { s.track(*t).map(|tr| tr.clips().to_vec()).unwrap_or_default() } else { Vec::new() };
                 for c in &mut clips {
-                    c.id = crate::clip_effects::id_for_copy(s, c.id);
+                    c.id = crate::clip_effects::id_for_copy(s, c);
                 }
                 let Some(tr) = s.track_mut(*t) else { continue };
                 let name = format!("{}.{:02}", tr.name, tr.playlists.len() + 1);
@@ -772,7 +772,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
             tr.active_playlist = idx;
         }
         for mut c in clips {
-            c.id = crate::clip_effects::id_for_copy(s, c.id);
+            c.id = crate::clip_effects::id_for_copy(s, &c);
             c.start = c.start.saturating_add(r.start);
             ops::place_clip(s, *t, c);
         }

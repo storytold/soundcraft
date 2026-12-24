@@ -289,7 +289,7 @@ impl Clipboard {
     /// Store one track of range-relative clips and capture the source tempo before a paste.
     pub(crate) fn push_clips(&mut self, session: &Session, range_start: Samples, clips: Vec<Clip>) {
         for clip in &clips {
-            let effects = ClipEffects::of(session, clip.id);
+            let effects = ClipEffects::of_copy(session, clip);
             if effects != ClipEffects::default() {
                 self.effects.insert(clip.id, effects);
             }

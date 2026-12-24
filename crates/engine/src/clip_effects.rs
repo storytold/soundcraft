@@ -3,7 +3,7 @@
 //! bypassed. A piece or a copy of a clip has an id of its own, so whatever makes one gives it these as well, and with
 //! them the tempo that Conform to Tempo recorded for the clip, `clip.bpm.<clip>`.
 
-use soundcraft_model::{ClipId, Session};
+use soundcraft_model::{Clip, ClipId, Session};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -14,6 +14,9 @@ pub struct ClipEffects {
     bypassed: bool,
     /// Not for a warped clip: its audio was rendered at another speed, and only the clip itself can go back to the original.
     tempo: Option<f64>,
+    /// Of a clip that is as long as Conform to Tempo made it: its length at the speed of its file, and the one it got. With
+    /// them a clip that had to stop at the next one gets its end back.
+    lengths: Option<(f64, f64)>,
 }
 
 impl ClipEffects {
@@ -24,7 +27,17 @@ impl ClipEffects {
             s.edit.values.range(prefix.clone()..).map_while(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value))).collect();
         let warped = s.edit.values.contains_key(&format!("elastic.{}.src", clip.0));
         let tempo = s.edit.values.get(&tempo(clip)).copied().filter(|_| !warped);
-        ClipEffects { settings, bypassed: s.edit.flag(&bypass(clip)), tempo }
+        ClipEffects { settings, bypassed: s.edit.flag(&bypass(clip)), tempo, lengths: None }
+    }
+
+    /// Those of a copy of `clip`, or of a part of it, in `s`.
+    pub(crate) fn of_copy(s: &Session, clip: &Clip) -> ClipEffects {
+        let value = |key: &str| s.edit.values.get(&format!("clip.{key}.{}", clip.id.0)).copied();
+        let effects = ClipEffects::of(s, clip.id);
+        let whole = || s.find_clip(clip.id).is_none_or(|(_, c)| c.length == clip.length);
+        let lengths = value("len0").zip(value("conformed_len"));
+        let lengths = lengths.filter(|(_, len)| effects.tempo.is_some() && *len == clip.length as f64 && whole());
+        ClipEffects { lengths, ..effects }
     }
 
     /// Gives them to `clip`, a new one.
@@ -36,6 +49,10 @@ impl ClipEffects {
         }
         if let Some(bpm) = self.tempo {
             s.edit.values.insert(tempo(clip), bpm);
+        }
+        if let Some((len0, conformed)) = self.lengths {
+            s.edit.values.insert(format!("clip.len0.{}", clip.0), len0);
+            s.edit.values.insert(format!("clip.conformed_len.{}", clip.0), conformed);
         }
     }
 }
@@ -54,7 +71,7 @@ fn tempo(clip: ClipId) -> String {
 
 /// The clip whose Clip Effects or recorded tempo the key of a value, or a flag, belongs to.
 fn owner(key: &str) -> Option<ClipId> {
-    if let Some(id) = key.strip_prefix("clip.bpm.") {
+    if let Some(id) = ["clip.bpm.", "clip.len0.", "clip.conformed_len."].iter().find_map(|family| key.strip_prefix(family)) {
         return id.parse().ok().map(ClipId);
     }
     let key = key.strip_prefix("clip_fx.")?;
@@ -90,9 +107,9 @@ pub(crate) fn forget_gone(before: &Session, s: &mut Arc<Session>) {
 }
 
 /// The id for a copy of `clip`, which gets the same Clip Effects and recorded tempo.
-pub(crate) fn id_for_copy(s: &mut Session, clip: ClipId) -> ClipId {
+pub(crate) fn id_for_copy(s: &mut Session, clip: &Clip) -> ClipId {
     let copy = s.new_clip_id();
-    share(s, [(clip, copy)]);
+    ClipEffects::of_copy(s, clip).give(s, copy);
     copy
 }
 
