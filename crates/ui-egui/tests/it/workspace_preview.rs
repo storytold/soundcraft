@@ -345,3 +345,13 @@ fn a_folder_kept_as_a_favorite_is_one_click_away() {
     click(&mut h, Role::Button, "Favorite folder");
     assert!(h.state().ui.workspace_favorites.is_empty() && h.query_by_role_and_label(Role::Button, &name).is_none());
 }
+
+/// A new favorite is saved at once, as a new recent session is, and not only when the app is closed.
+#[test]
+fn a_new_favorite_is_saved_at_once() {
+    let (mut h, _dir) = workspace(1);
+    h.state_mut().take_recent_changed();
+    click(&mut h, Role::Button, "Favorite folder");
+    assert_eq!(h.state().ui.workspace_favorites.len(), 1);
+    assert!(h.state_mut().take_recent_changed());
+}
