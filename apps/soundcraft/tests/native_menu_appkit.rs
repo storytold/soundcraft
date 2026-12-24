@@ -182,6 +182,37 @@ fn main() {
         assert!(commands.contains(&egui::ViewportCommand::RequestPaste), "{what}: {commands:?}");
     }
 
+    /// A key the field moves with, which a session command has too (Track › Designate as Target
+    /// Playlist is ⌘⇧→ and needs a selection, so it is disabled): AppKit would take it, so the
+    /// item stays enabled and the key goes to the field, which selects to the end of the row.
+    /// `frames` runs one frame, or as many as it takes for the item it is given to be enabled.
+    fn select_to_row_end(
+        nsapp: &NSApplication,
+        ctx: &egui::Context,
+        field: egui::Id,
+        chars: usize,
+        mut frames: impl FnMut(Option<&objc2_app_kit::NSMenuItem>),
+    ) {
+        let bar = nsapp.mainMenu().expect("a main menu");
+        let arrow = char::from_u32(0xF703).map(String::from).unwrap_or_default();
+        let flags = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
+        let to_end = (0..bar.numberOfItems())
+            .filter_map(|i| bar.itemAtIndex(i)?.submenu())
+            .flat_map(|menu| (0..menu.numberOfItems()).filter_map(move |i| menu.itemAtIndex(i)))
+            .find(|it| it.keyEquivalent().to_string() == arrow && it.keyEquivalentModifierMask() == flags)
+            .expect("an item with ⌘⇧→");
+        let mut state = egui::text_edit::TextEditState::load(ctx, field).expect("the field has been shown");
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(0))));
+        state.store(ctx, field);
+        frames(Some(&to_end));
+        assert!(ctx.memory(|m| m.has_focus(field)), "the field still has the keyboard");
+        assert!(bar.performKeyEquivalent(&dequeue(nsapp, &key_down(&arrow, 124, flags, false))), "⌘⇧→ in the field");
+        frames(None);
+        let state = egui::text_edit::TextEditState::load(ctx, field).expect("the field has been shown");
+        let selected = state.cursor.char_range().map(|r| r.sorted_cursors().map(|c| c.index.0));
+        assert_eq!(selected, Some([0, chars]), "⌘⇧→ selected to the end of the field's row");
+    }
+
     /// In a focused text field the menu's keys edit the text, as they do without the menu bar:
     /// ⌘C copies the selection, ⌘X cuts it, ⌘V asks for the clipboard and ⌘Z undoes the cut in
     /// the field, while the session's own Undo stays where it was (shortcuts stand aside while a
@@ -309,26 +340,12 @@ fn main() {
         let (_, commands) = typing(app, menu, &mut text);
         asks_for_paste(&commands, "a held ⌘V pastes again");
 
-        // A key the field moves with, which a session command has too (Track › Designate as Target
-        // Playlist is ⌘⇧→ and needs a selection, so it is disabled): AppKit would take it, so the
-        // item stays enabled and the key goes to the field, which selects to the end of the row.
-        let arrow = char::from_u32(0xF703).map(String::from).unwrap_or_default();
-        let flags = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
-        let to_end = (0..bar.numberOfItems())
-            .filter_map(|i| bar.itemAtIndex(i)?.submenu())
-            .flat_map(|menu| (0..menu.numberOfItems()).filter_map(move |i| menu.itemAtIndex(i)))
-            .find(|it| it.keyEquivalent().to_string() == arrow && it.keyEquivalentModifierMask() == flags)
-            .expect("an item with ⌘⇧→");
-        let mut state = egui::text_edit::TextEditState::load(ctx, field).expect("the field has been shown");
-        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(0))));
-        state.store(ctx, field);
-        settle(app, menu, &mut text, &to_end, true);
-        assert!(focused(), "the field still has the keyboard");
-        assert!(bar.performKeyEquivalent(&dequeue(nsapp, &key_down(&arrow, 124, flags, false))), "⌘⇧→ in the field");
-        typing(app, menu, &mut text);
-        let state = egui::text_edit::TextEditState::load(ctx, field).expect("the field has been shown");
-        let selected = state.cursor.char_range().map(|r| r.sorted_cursors().map(|c| c.index.0));
-        assert_eq!(selected, Some([0, text.chars().count()]), "⌘⇧→ selected to the end of the field's row");
+        select_to_row_end(nsapp, ctx, field, text.chars().count(), |item| match item {
+            Some(item) => settle(app, menu, &mut text, item, true),
+            None => {
+                typing(app, menu, &mut text);
+            }
+        });
 
         // A click (Return in the open menu) on Cut and then Undo edits the field too.
         let select_world = || {
