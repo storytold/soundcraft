@@ -468,7 +468,7 @@ impl MixEngine {
 
     /// Rendering pauses (stopped, nothing monitored): drop the live input still in the delay
     /// compensation of the tracks that were hearing it, so monitoring that starts again does not
-    /// replay it. Only those tracks: the rest keep their state. Zeroed in place, no allocation.
+    /// replay it. Only those tracks: the rest keep their state. No allocation.
     pub fn forget_live_input(&mut self) {
         for s in self.strips.values_mut().filter(|s| s.listening) {
             s.forget_delay();
@@ -592,6 +592,23 @@ impl MixEngine {
                 strip.lfe.reset();
             } else if lfe_hz > 0.0 {
                 strip.lfe.prepare(t.mixer.sends.len(), mb);
+            }
+            // Room for the delays that line this strip up with the others, before a plugin asks for
+            // any: the session's latency can then change in a playing block without allocating, and
+            // so can delay compensation and a send's pre-fader switch. A track that is left out of
+            // the blocks forgets what it played before.
+            if !is_live(t) {
+                strip.forget_delay();
+            } else {
+                strip.align.reserve(ch);
+                strip.pre.resize_with(ch, || Vec::with_capacity(mb));
+                // Made with the track, needed yet or not: the first aux, or a send added to every
+                // track at once, would otherwise make them for the whole session in one block.
+                if !is_aux(t) {
+                    strip.align_pre.reserve(ch);
+                    strip.out_extra.reserve(ch);
+                    strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
+                }
             }
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();
@@ -882,6 +899,9 @@ impl MixEngine {
                 st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
                 st.align_pre.process(&mut st.pre, frames);
                 st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
+            } else {
+                // Nothing goes in: what it holds is no longer the audio just before.
+                st.align_pre.clear();
             }
             let waits = match &t.mixer.output {
                 Route::Main => true,
@@ -1145,7 +1165,14 @@ impl MixEngine {
                 strip.out_extra.process(&mut strip.outbuf, frames);
                 &strip.outbuf
             }
-            _ => &strip.buf,
+            Route::Main | Route::Bus(_) => {
+                strip.out_extra.pass(&strip.buf, frames);
+                &strip.buf
+            }
+            _ => {
+                strip.out_extra.clear();
+                &strip.buf
+            }
         };
         // Where the output's LFE feed goes: the main mix, or the number that stands for its bus
         // (never 2: those are odd).

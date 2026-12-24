@@ -151,7 +151,7 @@ pub(crate) struct Strip {
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
-    /// the track stops hearing it ([`listens`]), the lines are zeroed ([`Strip::forget_delay`]). A
+    /// the track stops hearing it ([`listens`]), the lines are emptied ([`Strip::forget_delay`]). A
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
     pub(crate) listening: bool,
     pub(crate) outbuf: Vec<Vec<f32>>,
@@ -164,26 +164,41 @@ pub(crate) struct Strip {
 /// at most this, whatever its plugins claim, so a bogus value can't stall offline renders.
 pub(crate) const MAX_LATENCY: usize = 1 << 20;
 
-/// A multichannel delay line (samples). The rings only grow (keeping their contents), so a delay
+/// Room a strip's delay-compensation lines have from the start: a latency below this can come,
+/// go and change during playback without allocating on the audio thread.
+pub(crate) const DELAY_ROOM: usize = 1 << 12;
+
+/// A multichannel delay line (samples). A line with room ([`DelayLine::reserve`]) also takes in
+/// what passes while its delay is zero, so a delay that comes up during playback starts from the
+/// audio before it instead of a gap. The rings only grow (keeping their contents), so a delay
 /// change in the callback moves the read offset instead of reallocating and zeroing.
 #[derive(Default)]
 pub(crate) struct DelayLine {
     pub(crate) bufs: Vec<Vec<f32>>,
     /// Write position in the rings.
     idx: usize,
+    /// Samples written since the line was last cleared, up to the rings' length: a read further
+    /// back is silent, whatever the rings hold there.
+    held: usize,
     /// Current delay (samples).
     pub(crate) len: usize,
 }
 
 impl DelayLine {
+    /// Room for delays below [`DELAY_ROOM`] on `ch` channels. Allocates the first time.
+    pub(crate) fn reserve(&mut self, ch: usize) {
+        self.make_room(DELAY_ROOM, ch);
+    }
     pub(crate) fn set(&mut self, len: usize, ch: usize) {
         let len = len.min(MAX_LATENCY);
         self.len = len;
+        self.make_room(if len == 0 { 0 } else { len + 1 }, ch);
+    }
+    fn make_room(&mut self, need: usize, ch: usize) {
         let cap = self.bufs.first().map_or(0, Vec::len);
         if self.bufs.len() != ch {
             self.bufs.resize_with(ch, || vec![0.0; cap]);
         }
-        let need = if len == 0 { 0 } else { len + 1 };
         if need > cap {
             let new_cap = need.next_power_of_two().min(MAX_LATENCY + 1);
             let start = self.idx.min(cap);
@@ -199,6 +214,7 @@ impl DelayLine {
     }
     pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         if self.len == 0 {
+            self.pass(io, frames);
             return;
         }
         let start = self.idx;
@@ -209,13 +225,14 @@ impl DelayLine {
             if cap <= self.len {
                 continue;
             }
+            let silent = self.len.saturating_sub(self.held);
             let mut i = start % cap;
-            for x in ch.iter_mut().take(frames) {
+            for (k, x) in ch.iter_mut().take(frames).enumerate() {
                 if let Some(w) = ring.get_mut(i) {
                     *w = *x;
                 }
                 if let Some(r) = ring.get((i + cap - self.len) % cap) {
-                    *x = *r;
+                    *x = if k < silent { 0.0 } else { *r };
                 }
                 i += 1;
                 if i >= cap {
@@ -225,15 +242,44 @@ impl DelayLine {
             end = i;
         }
         self.idx = end;
+        self.hold(frames);
     }
+    /// Take in `io` without delaying it (a zero delay). Nothing to do for a line without room.
+    pub(crate) fn pass(&mut self, io: &[Vec<f32>], frames: usize) {
+        let start = self.idx;
+        let mut end = start;
+        for (ring, ch) in self.bufs.iter_mut().zip(io) {
+            let cap = ring.len();
+            if cap == 0 {
+                continue;
+            }
+            let mut i = start % cap;
+            for part in ch.get(..frames).unwrap_or(ch).chunks(cap) {
+                let (tail, head) = part.split_at(part.len().min(cap - i));
+                if let Some(w) = ring.get_mut(i..i + tail.len()) {
+                    w.copy_from_slice(tail);
+                }
+                if let Some(w) = ring.get_mut(..head.len()) {
+                    w.copy_from_slice(head);
+                }
+                i = (i + part.len()) % cap;
+            }
+            end = i;
+        }
+        self.idx = end;
+        self.hold(frames);
+    }
+    fn hold(&mut self, frames: usize) {
+        self.held = self.held.saturating_add(frames).min(self.bufs.first().map_or(0, Vec::len));
+    }
+    /// Forget what the line holds. Costs nothing however long the rings are.
     pub(crate) fn clear(&mut self) {
-        self.bufs.iter_mut().for_each(|b| b.fill(0.0));
+        self.held = 0;
     }
 }
 
 impl Strip {
-    /// Zero the delay-compensation lines in place (no allocation), so what they hold is never
-    /// played: the live input of a track that stopped hearing it.
+    /// Empty the delay-compensation lines (no allocation), so what they hold is never played: the live input of a track that stopped hearing it.
     pub(crate) fn forget_delay(&mut self) {
         self.align.clear();
         self.align_pre.clear();

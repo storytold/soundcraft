@@ -352,7 +352,8 @@ pub trait Plugin: Send {
     /// Closes the editor opened with [`Plugin::open_editor`] (no-op when none is open).
     fn close_editor(&mut self) {}
     /// A handle to this instance's editor that can be used on the UI thread while the instance
-    /// itself is processing on the audio thread (`None` when the plugin has no editor). The
+    /// itself is processing on the audio thread (`None` when there is nothing to drive from there;
+    /// a handle whose [`PluginEditor::has_window`] is false is for a plugin without an editor). The
     /// handle stays valid after the instance is dropped (its calls then do nothing).
     fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
         None
@@ -373,7 +374,8 @@ pub trait PluginEditor: Send {
     fn close(&mut self);
     fn is_open(&self) -> bool;
     /// Call every UI frame while the handle exists, not only while [`PluginEditor::is_open`]:
-    /// services the plugin's GUI requests, notices a window the user closed, finishes a close
+    /// gives a playing plugin its main-thread time (the callbacks and restarts it asked for, after
+    /// which [`Plugin::latency`] may differ), services the plugin's GUI requests, notices a window the user closed, finishes a close
     /// that had to wait for a plugin call to return (the editor reads as closed meanwhile), and
     /// returns parameter edits made in the editor as `(param id, value)` in SoundCraft units (ids
     /// and ranges of [`PluginInfo::params`]).
@@ -407,8 +409,8 @@ pub trait PluginEditor: Send {
     fn param(&self, _id: &str) -> Option<f32> {
         None
     }
-    /// Whether this handle can open a window. Parameter-only handles (an Audio Unit without a
-    /// Cocoa view) return false so the UI does not offer an editor button.
+    /// Whether this handle can open a window. Handles without one (an Audio Unit without a Cocoa
+    /// view, a CLAP plugin without a GUI) return false so the UI does not offer an editor button.
     fn has_window(&self) -> bool {
         true
     }

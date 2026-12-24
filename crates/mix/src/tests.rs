@@ -2915,6 +2915,215 @@ fn offline_renders_follow_a_latency_reported_after_the_first_block() {
     }
 }
 
+/// A delay whose length changes while it plays, as `latency` says: like a look-ahead being turned.
+struct MovingDelay {
+    inner: Box<dyn Plugin>,
+    latency: Arc<std::sync::atomic::AtomicUsize>,
+    past: Vec<Vec<f32>>,
+}
+
+impl Plugin for MovingDelay {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, ch: usize) {
+        self.past = vec![Vec::new(); ch];
+    }
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _: &str, _: f32) -> bool {
+        false
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        None
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let latency = self.latency();
+        for (c, past) in io.iter_mut().zip(&mut self.past) {
+            for x in c.iter_mut().take(frames) {
+                past.push(*x);
+                *x = past.len().checked_sub(1 + latency).map_or(0.0, |i| past[i]);
+            }
+        }
+    }
+    fn latency(&self) -> usize {
+        self.latency.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// A plugin's latency goes up from nothing, down and up again while it plays, on a track or on an
+/// aux: the flipped copy without the plugin cancels it in every block, the ones of the changes
+/// too, and no delay line or buffer for one is made anew on the audio thread. Neither is it when
+/// delay compensation and the pre-fader switch are only turned on during playback.
+#[test]
+fn a_latency_that_changes_while_playing_stays_lined_up() {
+    for (on_aux, pre_fader) in [(false, false), (true, false), (true, true)] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = false;
+        let n = 48_000;
+        let noise: Vec<f32> = (0..n).map(|i| ((i * 7919) % 1000) as f32 / 4000.0 + 0.01).collect();
+        s.pool.insert(SourceId(904), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![noise.clone(), noise] })));
+        let tracks: Vec<TrackId> = (0..2)
+            .map(|_| {
+                let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+                let cid = s.new_clip_id();
+                s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "noise", SourceId(904), 0, 0, n as i64));
+                t
+            })
+            .collect();
+        s.track_mut(tracks[1]).unwrap().mixer.phase_invert = true;
+        let target = if on_aux {
+            let bus = s.add_bus("fx", ChannelFormat::Stereo);
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+            s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+            let feed = &mut s.track_mut(tracks[0]).unwrap().mixer;
+            if pre_fader {
+                let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+                send.pre_fader = false;
+                send.level_db = 0.0;
+                feed.sends[0] = Some(send);
+                feed.output = Route::None;
+            } else {
+                feed.output = Route::Bus(bus);
+            }
+            aux
+        } else {
+            tracks[0]
+        };
+        s.track_mut(target).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.moving"));
+        let latency = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut plugin = MovingDelay { inner: soundcraft_dsp::create("gain").unwrap(), latency: Arc::clone(&latency), past: Vec::new() };
+        plugin.prepare(48_000.0, 512, 2);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: target, slot: 0, id: "clap:test.moving".into(), ch: 2, plugin: Box::new(plugin) }]);
+        let rings = |eng: &MixEngine| -> Vec<*const f32> {
+            tracks
+                .iter()
+                .chain([&target])
+                .flat_map(|t| {
+                    let st = &eng.strips[t];
+                    let lines = [&st.align, &st.align_pre, &st.out_extra].map(|d| &d.bufs);
+                    lines.into_iter().chain([&st.outbuf, &st.pre]).flatten().map(|b| b.as_ptr()).collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut before = Vec::new();
+        for b in 0..80usize {
+            match b {
+                10 => {
+                    s.edit.delay_compensation = true;
+                    if let Some(send) = &mut s.track_mut(tracks[0]).unwrap().mixer.sends[0] {
+                        send.pre_fader = true;
+                    }
+                }
+                20 => latency.store(240, std::sync::atomic::Ordering::Relaxed),
+                35 => latency.store(4000, std::sync::atomic::Ordering::Relaxed),
+                50 => latency.store(16, std::sync::atomic::Ordering::Relaxed),
+                65 => latency.store(300, std::sync::atomic::Ordering::Relaxed),
+                _ => {}
+            }
+            eng.render(&s, (b * 512) as i64, 512, &mut out);
+            let left = out.iter().flatten().fold(0.0f32, |p, x| p.max(x.abs()));
+            assert!(left < 1e-5, "aux {on_aux}, pre-fader {pre_fader}, block {b}: {left} is left of the two copies");
+            if b == 0 {
+                before = rings(&eng);
+            }
+        }
+        assert!(eng.track_latency + eng.aux_latency > 0, "the latency was followed");
+        assert_eq!(rings(&eng), before, "aux {on_aux}, pre-fader {pre_fader}: a delay line or its buffer was made anew");
+    }
+}
+
+/// The first aux of a session, or a pre-fader send added to every track, makes no delay buffer on
+/// the tracks that were there: a big session would make hundreds in one playing block.
+#[test]
+fn the_first_aux_makes_no_delay_buffers_on_the_other_tracks() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let tracks: Vec<TrackId> = (0..3).map(|_| s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None)).collect();
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let buffers = |eng: &MixEngine| -> Vec<(*const f32, usize)> {
+        let of = |t: &TrackId| {
+            let st = &eng.strips[t];
+            [&st.align.bufs, &st.align_pre.bufs, &st.out_extra.bufs, &st.outbuf, &st.pre]
+                .into_iter()
+                .flatten()
+                .map(|b| (b.as_ptr(), b.capacity()))
+                .collect()
+        };
+        tracks.iter().flat_map(|t| -> Vec<_> { of(t) }).collect()
+    };
+    eng.render(&s, 0, 512, &mut out);
+    let before = buffers(&eng);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    for &t in &tracks {
+        let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+        send.pre_fader = true;
+        s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+    }
+    eng.render(&s, 512, 512, &mut out);
+    assert_eq!(buffers(&eng), before);
+}
+
+/// A track that was left out for a while (inactive, without an output, its pre-fader send off)
+/// comes back just as a delay comes up: nothing it played before is heard again.
+#[test]
+fn a_delay_that_comes_up_does_not_replay_audio_from_before_a_break() {
+    for way in ["inactive", "no output", "send off"] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        let mut tone = vec![0.25f32; 1536];
+        tone.resize(8192, 0.0);
+        s.pool.insert(SourceId(905), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone(), tone] })));
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let other = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let bus = s.add_bus("fx", ChannelFormat::Stereo);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "tone", SourceId(905), 0, 0, 8192));
+        if way == "send off" {
+            let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+            send.level_db = 0.0;
+            let m = &mut s.track_mut(t).unwrap().mixer;
+            m.sends[0] = Some(send);
+            m.output = Route::None;
+        }
+        // The output's own line waits for the auxes, the others for the slowest track.
+        let slow = if way == "no output" { aux } else { other };
+        s.track_mut(slow).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.moving"));
+        let latency = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut plugin = MovingDelay { inner: soundcraft_dsp::create("gain").unwrap(), latency: Arc::clone(&latency), past: Vec::new() };
+        plugin.prepare(48_000.0, 512, 2);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: slow, slot: 0, id: "clap:test.moving".into(), ch: 2, plugin: Box::new(plugin) }]);
+        let take_part = |s: &mut Session, on: bool| {
+            let track = s.track_mut(t).unwrap();
+            match way {
+                "inactive" => track.inactive = !on,
+                "no output" => track.mixer.output = if on { Route::Main } else { Route::None },
+                _ => track.mixer.sends[0].as_mut().unwrap().pre_fader = on,
+            }
+        };
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        for b in 0..8usize {
+            take_part(&mut s, !(3..6).contains(&b));
+            if b == 6 {
+                latency.store(240, std::sync::atomic::Ordering::Relaxed);
+            }
+            eng.render(&s, (b * 512) as i64, 512, &mut out);
+            let peak = out.iter().flatten().fold(0.0f32, |p, x| p.max(x.abs()));
+            assert_eq!(peak > 0.0, b < 3, "{way}, block {b}: {peak}");
+        }
+        assert!(eng.track_latency + eng.aux_latency > 0, "{way}: the delay came up");
+    }
+}
+
 /// An echo 1000 samples later whose memory survives `reset` and is cleared only by `prepare`,
 /// like a VST3 processor: its reset only flushes notes, and activating it again clears its audio.
 struct KeepsTail {
