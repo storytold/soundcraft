@@ -834,6 +834,54 @@ fn a_write_pass_leaves_the_track_in_latch_when_what_it_wrote_was_switched_off_be
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
 }
 
+#[test]
+fn a_write_track_with_volume_off_before_play_leaves_the_next_pass_in_latch() {
+    let (mut app, kick, _) = kick_ride("write");
+    let volume = |app: &SoundApp| app.engine.session().track(kick).unwrap().lane(&soundcraft_model::AutoParam::Volume).cloned();
+    let before = volume(&app);
+    app.run("automation.enable", json!({"param": "volume", "value": false})).unwrap();
+    let steps = app.engine.undo_history().len();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    stop_pass(&mut app);
+    assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+    assert_eq!(app.engine.undo_history().len(), steps + 1, "the mode change is undoable");
+
+    app.run("automation.enable", json!({"param": "volume", "value": true})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    stop_pass(&mut app);
+    assert_eq!(volume(&app), before);
+    assert_eq!(app.engine.undo_history().len(), steps + 1, "the untouched pass adds no step");
+}
+
+/// A jump or Stop can close a lane before the next writing frame notices the switch.
+#[test]
+fn a_jump_after_switching_volume_off_or_a_stop_keeps_the_last_write_and_the_curve() {
+    for action in ["locate", "loop", "stop"] {
+        let (mut app, kick, sec) = kick_ride("write");
+        let end = 2 * sec;
+        let before = kick_volume(&app, end + sec);
+        app.run("options.loop_playback", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": sec, "end": end})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 19);
+        let last = app.engine.transport.position;
+        let written = kick_volume(&app, last);
+        app.run("automation.enable", json!({"param": "volume", "value": false})).unwrap();
+        grab_fader(&mut app, kick, -30.0);
+        if action == "locate" {
+            app.run("transport.locate", json!({"at": sec})).unwrap();
+        }
+        if action != "stop" {
+            play_frames(&mut app, 2);
+        }
+        stop_pass(&mut app);
+        assert_eq!(kick_volume(&app, last), written, "{action}");
+        assert_eq!(kick_volume(&app, end + sec), before, "{action}");
+    }
+}
+
 /// The app with the Automation window open.
 fn automation_window(engine: soundcraft_engine::Engine) -> egui_kittest::Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());

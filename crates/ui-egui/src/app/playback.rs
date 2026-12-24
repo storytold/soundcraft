@@ -497,9 +497,15 @@ impl SoundApp {
         if !self.pointer_down {
             self.write_pass.held_over_wrap = false;
         }
-        if !playing && self.touched.is_empty() && self.touched_sends.is_empty() && !self.write_pass.wrote {
+        if !playing && !self.write_pass.wrote {
             self.last_write_at = i64::MIN;
-            self.write_pass = crate::WritePass::default();
+            if self.write_pass.levels.is_empty() {
+                self.write_pass = crate::WritePass::default();
+            } else {
+                // Every parameter was switched off, so the pass has its starting levels and nothing more: a Write
+                // track goes to Latch all the same.
+                self.finish_pass(&[], self.engine.transport.position, i64::MIN);
+            }
             return;
         }
         self.forget_replaced_sends();
@@ -829,6 +835,28 @@ impl SoundApp {
         true
     }
 
+    /// A jump or Stop can come before the next writing frame sees a switch go off. Keep the last
+    /// point the pass wrote and step back to the old curve without reading the fader again.
+    fn close_switched_off_lanes(&mut self, from: Samples) {
+        let edit = &self.engine.session().edit;
+        let off: Vec<_> = self
+            .write_pass
+            .writing
+            .iter()
+            .filter(|(_, lane)| !soundcraft_model::AutomationKind::of(&lane.param).enabled(edit))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for (t, param) in off {
+            let after = self.heard(t, &param, from).saturating_add(1);
+            if from != i64::MIN
+                && let Some(curve) = self.curve_before(t, &param, after)
+            {
+                self.put_point(t, &param, after, curve, i64::MIN);
+            }
+            self.write_pass.writing.remove(&(t, param));
+        }
+    }
+
     /// Stop at `pos`: a lane let go of since the last write (still being written, but no longer
     /// touched) holds its value to `pos`, from `from`, so it then steps back like a Latch lane.
     fn release_at_stop(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples, from: Samples) {
@@ -854,6 +882,7 @@ impl SoundApp {
         use soundcraft_model::AutomationMode as M;
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
         self.forget_replaced_sends();
+        self.close_switched_off_lanes(from);
         let keys: Vec<(TrackId, String, Samples)> =
             self.write_pass.writing.keys().map(|(t, param)| (*t, param.clone(), self.heard(*t, param, from))).collect();
         let end = round.end;
@@ -895,6 +924,7 @@ impl SoundApp {
             from = i64::MIN;
         }
         self.forget_replaced_sends();
+        self.close_switched_off_lanes(from);
         self.cut_glides(at);
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
         let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();
@@ -928,6 +958,7 @@ impl SoundApp {
     /// there), and Write tracks switch to Latch so the next pass doesn't write over everything.
     fn finish_pass(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples, from: Samples) {
         use soundcraft_model::AutomationMode as M;
+        self.close_switched_off_lanes(from);
         self.release_at_stop(points, pos, from);
         // The sample after the one heard last, as for the lanes still written: soon after a start, `heard(pos + 1)`
         // can be that one still.
