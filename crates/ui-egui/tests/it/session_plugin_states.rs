@@ -185,3 +185,58 @@ fn undo_of_a_width_change_brings_back_the_plugin_settings_from_before_it() {
     assert_eq!(live(&app), gain_state(1.5), "Redo");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Settings changed in the plugin's own window after a width change, with a fader move in between.
+#[test]
+fn redo_past_a_width_change_brings_back_the_settings_made_after_it() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-redo-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    let vox = app.engine.session().tracks[0].id;
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    next_frame(&app);
+    app.run("mix.volume", json!({"track": "Vox", "db": -3.0})).unwrap();
+    next_frame(&app);
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
+    app.run("session.save", json!({})).unwrap();
+    assert_eq!(stored(&app), Some(gain_state(1.5)));
+    for id in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        app.run(id, json!({})).unwrap();
+        next_frame(&app);
+    }
+    app.run("session.save", json!({})).unwrap();
+    assert_eq!(stored(&app), Some(gain_state(1.5)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A knob turned in the plugin's own window changes the session's parameter as well as the plugin's settings.
+#[test]
+fn redo_past_a_width_change_brings_back_a_knob_turned_after_it() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-knob-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    let vox = app.engine.session().tracks[0].id;
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    next_frame(&app);
+    app.run("mix.volume", json!({"track": "Vox", "db": -3.0})).unwrap();
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
+    app.run("mix.insert_param", json!({"track": "Vox", "slot": "a", "param": "Gain", "value": 1.5})).unwrap();
+    next_frame(&app);
+    app.run("session.save", json!({})).unwrap();
+    for id in ["edit.undo", "edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        app.run(id, json!({})).unwrap();
+        next_frame(&app);
+    }
+    assert_eq!(live(&app), gain_state(0.5), "the knob is not turned yet");
+    app.run("edit.redo", json!({})).unwrap();
+    next_frame(&app);
+    assert_eq!(live(&app), gain_state(1.5));
+    app.run("session.save", json!({})).unwrap();
+    assert_eq!(stored(&app), Some(gain_state(1.5)));
+    app.run("edit.undo", json!({})).unwrap();
+    next_frame(&app);
+    assert_eq!(live(&app), gain_state(0.5), "Undo turns it back");
+    let _ = std::fs::remove_dir_all(&dir);
+}

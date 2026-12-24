@@ -1870,6 +1870,7 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             let slots = |t| (0..INSERT_SLOTS).chain([soundcraft_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
             tracks.into_iter().flat_map(slots).collect()
         }
+        "edit.undo" => e.plugin_slots_undone(),
         _ => Vec::new(),
     };
     slots.into_iter().filter(|slot| slot_used(e, *slot)).collect()
