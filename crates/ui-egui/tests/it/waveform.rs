@@ -105,3 +105,129 @@ fn overlapped_crossfades_show_the_outgoing_clip_too() {
     app.engine.execute("view.waveform_overlapped_crossfades", &json!({"value": true})).unwrap();
     assert_eq!(waveforms(&ctx, &mut app, "Bass", 0.0), plain + 1);
 }
+
+/// A 24-bit WAV of `frames` frames, two different channels of swept tones with a few clicks.
+fn write_wav(path: &std::path::Path, frames: usize) -> Vec<Vec<f32>> {
+    let value = |ch: usize, i: usize| {
+        let t = i as f64 / 48_000.0;
+        let click = if i % 9973 == ch * 50 { 0.3 } else { 0.0 };
+        (t * (700.0 + 90.0 * t) * (ch + 1) as f64).sin() * 0.6 * (0.3 + 0.7 * (t * 3.0).sin().abs()) + click
+    };
+    let raw = |ch, i| (value(ch, i) * 8_388_607.0) as i32;
+    let size = (frames * 6) as u32;
+    let mut out = Vec::with_capacity(44 + frames * 6);
+    out.extend(b"RIFF");
+    out.extend((36 + size).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    for v in [1u16, 2] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(48_000u32.to_le_bytes());
+    out.extend((48_000u32 * 6).to_le_bytes());
+    for v in [6u16, 24] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(b"data");
+    out.extend(size.to_le_bytes());
+    for i in 0..frames {
+        for ch in 0..2 {
+            out.extend(raw(ch, i).to_le_bytes().iter().take(3));
+        }
+    }
+    std::fs::write(path, out).unwrap();
+    (0..2).map(|ch| (0..frames).map(|i| raw(ch, i) as f32 / 8_388_608.0).collect()).collect()
+}
+
+/// `audio` drawn over a 400×100 band scrolled to `scroll`: at first, and once nothing more is
+/// being read.
+fn settled(ctx: &egui::Context, audio: &SourceAudio, frames: usize, zoom: f64, scroll: i64, flag: Option<&str>) -> [Vec<Shape>; 2] {
+    let mut s = Session::new("t", SampleRate::HZ_48000);
+    s.edit.zoom.samples_per_px = zoom;
+    s.edit.zoom.scroll = scroll;
+    if let Some(flag) = flag {
+        s.edit.set_flag(flag, true);
+    }
+    let clip = Clip::audio(ClipId(1), "c", SourceId(1), 0, 0, frames as i64);
+    let band = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
+    ctx.set_pixels_per_point(2.0);
+    let (mut first, mut last) = (None, Vec::new());
+    // Repaints are asked for as the detail arrives; 200 ms without a change is long after.
+    let mut same = 0;
+    while same < 20 {
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(band), ..Default::default() }, |ui| {
+            waveform::draw(waveform::Canvas { painter: ui.painter(), s: &s, tl: band }, &clip, audio, 2, band, WAVE);
+        });
+        out.textures_delta.clear();
+        let shapes: Vec<Shape> = out.shapes.into_iter().map(|c| c.shape).filter(|s| matches!(s, Shape::Path(_) | Shape::Mesh(_))).collect();
+        same = if shapes == last { same + 1 } else { 0 };
+        last = shapes;
+        first.get_or_insert_with(|| last.clone());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    [first.unwrap_or_default(), last]
+}
+
+/// The top and bottom of what `shapes` draw in each half point across, for each channel's band.
+fn silhouette(shapes: &[Shape]) -> Vec<(f32, f32)> {
+    let mut out = vec![(f32::MAX, f32::MIN); 1602];
+    let mut add = |p: Pos2| {
+        let at = (p.x * 2.0).round().clamp(0.0, 800.0) as usize + if p.y < 50.0 { 0 } else { 801 };
+        out[at] = (out[at].0.min(p.y), out[at].1.max(p.y));
+    };
+    for shape in shapes {
+        match shape {
+            Shape::Mesh(m) => m.vertices.iter().for_each(|v| add(v.pos)),
+            Shape::Path(p) => p.points.iter().for_each(|&p| add(p)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Zoomed in, a take played from disk (as every long take is once its session is opened again)
+/// looks as it did when it was imported and still in memory, across the parts it is read in.
+#[test]
+fn a_take_played_from_disk_draws_like_one_in_memory_when_zoomed_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("take.wav");
+    let frames = 400_000;
+    let memory = SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: write_wav(&path, frames) });
+    let disk = soundcraft_mix::open_streamed(&path, 48_000, 0).unwrap().expect("a WAV plays from disk");
+    let ctx = egui::Context::default();
+    // Around the ends of the parts at frames 32768 and 131072, and the end of the file.
+    for scroll in [0, 32_700, 131_000, 399_000] {
+        for (zoom, flag) in [(0.25, None), (1.5, None), (8.0, None), (8.0, Some("waveform.power")), (40.0, Some("waveform.rectified")), (63.0, None)]
+        {
+            let ([_, a], [_, b]) = (settled(&ctx, &disk, frames, zoom, scroll, flag), settled(&ctx, &memory, frames, zoom, scroll, flag));
+            assert!(!b.is_empty());
+            for (x, (a, b)) in silhouette(&a).into_iter().zip(silhouette(&b)).enumerate() {
+                assert!((a.0 - b.0).abs() < 0.02 && (a.1 - b.1).abs() < 0.02, "zoom {zoom} at {scroll}, {flag:?}: {a:?} not {b:?} at {x}");
+            }
+        }
+    }
+}
+
+/// Between the overview and the samples, runs shorter than the overview's follow the audio closely.
+#[test]
+fn a_take_played_from_disk_keeps_its_shape_at_middle_zooms() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("take.wav");
+    let frames = 400_000;
+    let memory = SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: write_wav(&path, frames) });
+    let disk = soundcraft_mix::open_streamed(&path, 48_000, 0).unwrap().expect("a WAV plays from disk");
+    let ctx = egui::Context::default();
+    let ([overview, detail], [_, exact]) = (settled(&ctx, &disk, frames, 100.0, 120_000, None), settled(&ctx, &memory, frames, 100.0, 120_000, None));
+    let off = |shapes: &[Shape]| {
+        let pairs = silhouette(shapes).into_iter().zip(silhouette(&exact)).filter(|(a, b)| a.0 <= a.1 && b.0 <= b.1);
+        let (sum, n) = pairs.fold((0.0, 0), |(sum, n), (a, b)| (sum + (a.0 - b.0).abs() + (a.1 - b.1).abs(), n + 2));
+        sum / n as f32
+    };
+    // The overview is drawn at once, before the detail has been read.
+    assert!(
+        !overview.is_empty() && off(&detail) * 1.5 < off(&overview),
+        "off by {} points on average, the overview by {}",
+        off(&detail),
+        off(&overview)
+    );
+}
