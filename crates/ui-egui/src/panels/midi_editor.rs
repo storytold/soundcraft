@@ -38,9 +38,9 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// The clip the other MIDI windows show. It is `clip`, unless the editor stays on its own.
     other_windows: Option<ClipId>,
-    /// This pass's keys are the MIDI Event List's, which showed another clip when they arrived. A key that removes
-    /// that clip can leave the list on the editor's, and is still not for the notes there.
-    pub(crate) keys_over_list: bool,
+    /// This pass's keys were not for the editor's notes when they arrived. A key that removes the selected clip can
+    /// leave the selection on the editor's, and is still not for the notes there.
+    pub(crate) keys_elsewhere: bool,
     /// The clip whose notes the piano roll last scrolled to. The other views open clips too.
     centred: Option<ClipId>,
     /// Rubber-band selection start (screen position).
@@ -1334,8 +1334,8 @@ fn note_keys_held(app: &SoundApp, ui: &Ui) -> bool {
     crate::framework::widget_has_keyboard(ui.ctx())
         || note_drag_held(app, ui)
         || crate::shortcuts::shortcuts_held(app)
-        || app.midi.keys_over_list
-        || crate::shortcuts::event_list_on_another_clip(app)
+        || app.midi.keys_elsewhere
+        || crate::shortcuts::keys_are_elsewhere(app)
         || crate::framework::modal_open(ui.ctx())
 }
 
@@ -2713,6 +2713,76 @@ mod tests {
             let before = clip_notes(rig.app.engine.session(), open).unwrap().to_vec();
             press(&mut rig, key, mods);
             assert_eq!(clip_notes(rig.app.engine.session(), open), Some(&before[..]), "{key:?}");
+        }
+    }
+
+    /// Follow track selection off, both notes of the kept clip selected, then an audio clip selected in the Edit window
+    /// with the pointer there. The keys are for the audio clip.
+    #[test]
+    fn keys_after_selecting_an_audio_clip_leave_the_kept_clips_notes_alone() {
+        use egui::Key::{Backspace, C, D, Delete, Plus, X};
+        let (none, cmd) = (Modifiers::NONE, Modifiers::COMMAND);
+        let mut wrong = Vec::new();
+        for (key, mods) in [(Backspace, none), (Delete, none), (X, cmd), (D, cmd), (Plus, none), (C, cmd)] {
+            let (mut rig, open) = second_clip_in("piano_roll", &[60, 64]);
+            rig.app.run("midi.follow_track", json!({"on": false})).unwrap();
+            rig.app.run("track.new", json!({"name": "Take", "format": "mono"})).unwrap();
+            let tone = json!({"process": "signal_generator", "tracks": ["Take"], "params": {"freq": 440.0}, "start": 0, "end": 48_000});
+            rig.app.run("audiosuite.process", tone).unwrap();
+            let audio = rig.app.engine.session().track_by_name("Take").unwrap().clips()[0].id;
+            rig.app.midi.selected = vec![0, 1];
+            rig.app.run("edit.select", json!({"clips": [audio]})).unwrap();
+            let [x0, y0, x1, _] = rig.app.edit_layout.timeline;
+            rig.at = pos2((x0 + x1) / 2.0, y0 + 30.0);
+            rig.frame(vec![egui::Event::PointerMoved(rig.at)]);
+            let notes = |rig: &NoteRig| clip_notes(rig.app.engine.session(), open).unwrap().to_vec();
+            let takes = |rig: &NoteRig| rig.app.engine.session().track_by_name("Take").unwrap().clips().iter().map(|c| c.start).collect::<Vec<_>>();
+            let (before, was) = (notes(&rig), takes(&rig));
+            press(&mut rig, key, mods);
+            let took = if key == C { rig.app.engine.note_clipboard.is_empty() } else { takes(&rig) != was };
+            if notes(&rig) != before || !took {
+                wrong.push(format!("{key:?}: {} of {} notes left, the audio clip got the key: {took}", notes(&rig).len(), before.len()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The Score Editor shows the selected track's clip too: keys over it are not for the notes selected in the roll.
+    #[test]
+    fn keys_over_a_score_editor_on_another_clip_leave_the_piano_rolls_notes_alone() {
+        use egui::Key::{Backspace, D, Delete, Plus, X};
+        let (none, cmd) = (Modifiers::NONE, Modifiers::COMMAND);
+        let mut wrong = Vec::new();
+        for (key, mods) in [(Backspace, none), (Delete, none), (X, cmd), (D, cmd), (Plus, none)] {
+            let (mut rig, open, _) = list_on_another_clip();
+            rig.app.ui.show_event_list = false;
+            rig.app.ui.show_score = true;
+            rig.frame(vec![]);
+            rig.frame(vec![]);
+            let score = rig.ctx.memory(|m| m.area_rect(egui::Id::unique("Score Editor"))).unwrap();
+            rig.at = score.center();
+            rig.frame(vec![egui::Event::PointerMoved(rig.at)]);
+            let before = clip_notes(rig.app.engine.session(), open).unwrap().to_vec();
+            press(&mut rig, key, mods);
+            if clip_notes(rig.app.engine.session(), open) != Some(&before[..]) {
+                wrong.push(key);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Delete and Cut over the list take its clip, and the piano roll stays on the clip it was kept on.
+    #[test]
+    fn delete_over_an_event_list_leaves_the_editor_on_its_clip() {
+        for (key, mods) in [(egui::Key::Backspace, Modifiers::NONE), (egui::Key::X, Modifiers::COMMAND)] {
+            let (mut rig, open, listed) = list_on_another_clip();
+            rig.app.run("edit.select_all", json!({})).unwrap();
+            rig.frame(vec![]);
+            assert_eq!((target_clip(&rig.app), selected_clip(&rig.app)), (Some(open), Some(listed)));
+            press(&mut rig, key, mods);
+            rig.frame(vec![]);
+            assert!(rig.app.engine.session().find_clip(listed).is_none(), "{key:?} takes the list's clip");
+            assert_eq!((target_clip(&rig.app), &rig.app.midi.selected[..]), (Some(open), &[0, 1][..]), "{key:?}");
         }
     }
 

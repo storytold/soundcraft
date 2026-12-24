@@ -240,7 +240,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // must not wipe the main window's.
     if root {
         app.presses_after_panels.clear();
-        app.midi.keys_over_list = event_list_on_another_clip(app);
+        app.midi.keys_elsewhere = keys_are_elsewhere(app);
     }
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -630,7 +630,8 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
     let Some((track, part)) = selected_part(app, open) else { return true };
     let s = app.engine.session();
     if s.edit.selection != part || s.edit.selected_tracks != [track] {
-        let whole = s.find_clip(open).is_some_and(|(_, c)| c.range() == part);
+        // Selecting the list's clip itself would open it in the editor too, which stays on another.
+        let whole = target_clip(app) == Some(open) && s.find_clip(open).is_some_and(|(_, c)| c.range() == part);
         let only = if whole { json!({"clips": [open]}) } else { json!({"tracks": [track], "start": part.start, "end": part.end, "exact": true}) };
         let _ = app.run("edit.select", only);
     }
@@ -1200,17 +1201,19 @@ fn midi_editor_drawn(app: &SoundApp) -> bool {
     piano_roll_shown(app) && midi_editor_front(app)
 }
 
-/// Whether a key can mean the notes selected in the piano roll: it is on screen, and the pointer isn't on the
-/// MIDI Event List showing another clip, whose keys are the list's.
+/// Whether a key can mean the notes selected in the piano roll: it is on screen, and the key isn't for something else
+/// ([`keys_are_elsewhere`]).
 fn notes_take_keys(app: &SoundApp) -> bool {
-    midi_editor_drawn(app) && !event_list_on_another_clip(app)
+    midi_editor_drawn(app) && !keys_are_elsewhere(app)
 }
 
-/// Whether the pointer is over the MIDI Event List while that shows another clip than the MIDI editor, which can
-/// stay on its clip.
-pub(crate) fn event_list_on_another_clip(app: &SoundApp) -> bool {
+/// Whether a key now is not for the notes selected in the piano roll: the editor stays on a clip the selection has
+/// left, and the pointer isn't over the editor.
+pub(crate) fn keys_are_elsewhere(app: &SoundApp) -> bool {
     use crate::panels::midi_editor::{selected_clip, target_clip};
-    event_list_has_pointer(app) && selected_clip(app) != target_clip(app)
+    let over_editor =
+        midi_dock_has_pointer(app) && !window_has_pointer(app, crate::panels::windows::EVENT_LIST) && !window_has_pointer(app, "Score Editor");
+    selected_clip(app) != target_clip(app) && !over_editor
 }
 
 /// Whether the MIDI editor is on screen, in any of its views. The Mix window has none, and leaves the rect as it was.
@@ -1266,10 +1269,12 @@ fn midi_dock_has_pointer(app: &SoundApp) -> bool {
 
 /// Whether the pointer is over the MIDI Event List window.
 fn event_list_has_pointer(app: &SoundApp) -> bool {
-    app.ui.show_event_list
-        && app.docking_context.as_ref().is_some_and(|c| {
-            c.pointer_hover_pos().and_then(|p| c.layer_id_at(p)).is_some_and(|l| l.id == egui::Id::unique(crate::panels::windows::EVENT_LIST))
-        })
+    app.ui.show_event_list && window_has_pointer(app, crate::panels::windows::EVENT_LIST)
+}
+
+/// Whether the pointer is over the floating window with this id.
+fn window_has_pointer(app: &SoundApp, id: &str) -> bool {
+    app.docking_context.as_ref().is_some_and(|c| c.pointer_hover_pos().and_then(|p| c.layer_id_at(p)).is_some_and(|l| l.id == egui::Id::unique(id)))
 }
 
 /// The MIDI editor is open on the piano roll: the Step Sequencer view has no notes to select or move.
