@@ -123,7 +123,7 @@ pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result
         app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Stop);
         return Some(Ok(serde_json::json!({})));
     }
-    let stops_playback = matches!(id, "transport.stop" | "transport.pause");
+    let stops_playback = matches!(id.strip_prefix("transport."), Some("stop" | "pause"));
     if !stops_playback && refuse_during_publication(app) {
         return Some(Err(app.ui.status.clone()));
     }
