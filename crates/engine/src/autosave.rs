@@ -468,8 +468,7 @@ pub struct Leftover {
 }
 
 /// Leftover autosaves under `root`, newest first: folders no open session holds, but for empty ones and those whose
-/// session file was saved since, which are deleted. A file counts as saved since when it is at least as new and has
-/// another length; the autosave of a recording always stays.
+/// session file is at least as new and holds the same work, which are deleted. The autosave of a recording always stays.
 pub fn leftovers(root: &Path) -> Vec<Leftover> {
     let mut out = Vec::new();
     for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path()) {
@@ -487,8 +486,8 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
             Ok(saved)
                 if recording
                     || origin_saved.is_none_or(|o| saved > o)
-                    // Its time alone doesn't tell: a sync tool or a copy can move that (#925).
-                    || origin.as_ref().is_some_and(|o| !resized_since(Path::new(o), &dir)) =>
+                    // Newer doesn't tell: a sync tool can move its time (#925), and another copy can have saved its own work.
+                    || origin.as_ref().is_some_and(|o| !saved_in(Path::new(o), &dir)) =>
             {
                 let name = saved_name(&dir.join(SESSION)).unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
                 out.push(Leftover { dir, name, origin, saved, recording });
@@ -502,11 +501,54 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
     out
 }
 
-/// Whether the session file `origin` has another length than the autosave in `dir` recorded for it. A file whose length
-/// can't be told isn't known to have changed.
-fn resized_since(origin: &Path, dir: &Path) -> bool {
-    let recorded = std::fs::read_to_string(dir.join(ORIGIN_LEN)).ok().and_then(|l| l.trim().parse::<u64>().ok());
-    recorded.zip(std::fs::metadata(origin).ok()).is_some_and(|(len, now)| len != now.len())
+/// Whether the session file `origin` holds the work autosaved in `dir`, its audio included. Only how the two name their
+/// audio files may differ. `false` when that can't be told.
+fn saved_in(origin: &Path, dir: &Path) -> bool {
+    let read = |file: &Path| crate::io::read_session_text(file).ok().and_then(|text| Session::from_json(&text).ok());
+    let Some((mut ours, theirs)) = read(&dir.join(SESSION)).zip(read(origin)) else { return false };
+    let Some(home) = origin.parent().and_then(|p| std::path::absolute(p).ok()) else { return false };
+    if ours.sources.len() != theirs.sources.len() {
+        return false;
+    }
+    for (a, b) in ours.sources.iter_mut().zip(&theirs.sources) {
+        if a.unsaved {
+            // A save writes such audio into the session's folder. A path to anywhere else, which could be on another
+            // computer, isn't looked up.
+            let beside = Path::new(&b.path).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+            if b.unsaved || !beside || !same_file(Path::new(&a.path), &home.join(&b.path)) {
+                return false;
+            }
+            a.unsaved = false;
+            a.format = b.format;
+            a.reference.clone_from(&b.reference);
+        } else if home.join(&a.path) != home.join(&b.path) {
+            return false;
+        }
+        a.path.clone_from(&b.path);
+    }
+    ours == theirs
+}
+
+/// Whether two files hold the same bytes, read a block at a time.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::io::Read as _;
+    let len = |p: &Path| std::fs::metadata(p).ok().filter(std::fs::Metadata::is_file).map(|m| m.len());
+    if len(a).is_none() || len(a) != len(b) {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    loop {
+        x.clear();
+        y.clear();
+        let read = (&a).take(1 << 16).read_to_end(&mut x).and_then(|_| (&b).take(1 << 16).read_to_end(&mut y));
+        if read.is_err() || x != y {
+            return false;
+        }
+        if x.is_empty() {
+            return true;
+        }
+    }
 }
 
 /// The name of the session saved in `file`, read without keeping the rest of it; `None` when the
@@ -2305,5 +2347,40 @@ mod tests {
         // Now what was autosaved is saved.
         crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
         assert!(leftovers(&root).is_empty(), "the session file was saved since");
+    }
+
+    /// Another copy saved the same session after this one's last autosave, and then this one crashed.
+    #[test]
+    fn work_another_copy_did_not_save_is_offered() {
+        // The other copy did something else, or a take of its own that only sounds different.
+        for own_take in [false, true] {
+            let dir = Gone(folder("autosave-saved-by-another"));
+            let path = dir.0.join("Song/Song.scraft");
+            let root = dir.0.join("Autosave");
+            let mut e = Engine::default();
+            record(&mut e, 0.5);
+            crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+            let mut other = Engine::default();
+            open_session(&mut other, &path).unwrap();
+            record(&mut e, -0.25);
+            let mut a = Autosave::create(&root, "Song").unwrap();
+            a.write(e.session(), e.path.as_deref(), None).unwrap();
+            backdate(&a.dir.join(SESSION));
+            drop(a);
+            if own_take {
+                record(&mut other, 0.75);
+            } else {
+                other.execute("track.new", &json!({"count": 1, "format": "mono"})).unwrap();
+            }
+            crate::io::save_session(&mut other, &path.to_string_lossy()).unwrap();
+            let theirs = std::fs::read(&path).unwrap();
+            let left = leftovers(&root);
+            assert_eq!(left.len(), 1, "own take: {own_take}");
+            let mut r = Engine::default();
+            recover(&mut r, &left[0]).unwrap();
+            assert_eq!(levels(&r), [0.5, -0.25]);
+            assert!(r.execute("session.save", &json!({})).is_err(), "Save asks where");
+            assert_eq!(std::fs::read(&path).unwrap(), theirs);
+        }
     }
 }
