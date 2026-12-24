@@ -47,7 +47,12 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
 /// first), an AAF opens the Session Data window, MIDI imports, and anything else imports as audio, decoded in the background so a long
 /// file doesn't freeze the window (#597). A name that is not valid Unicode goes on the status line.
+/// While a notice about a plugin that crashed is up, the file waits until it is closed.
 pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
+    if !app.plugin_crash_notices.is_empty() {
+        app.open_after_crash_notice.push(path.to_path_buf());
+        return;
+    }
     let p = match unicode(path) {
         Ok(p) => p,
         Err(e) => {

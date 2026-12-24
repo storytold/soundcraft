@@ -237,6 +237,7 @@ impl IComponentTrait for GainProcessor {
 
 impl IAudioProcessorTrait for GainProcessor {
     unsafe fn setBusArrangements(&self, inputs: *mut SpeakerArrangement, n_in: i32, outputs: *mut SpeakerArrangement, n_out: i32) -> tresult {
+        crash_if_asked("arrangement");
         if n_in != 1 || n_out != 1 {
             return kResultFalse;
         }

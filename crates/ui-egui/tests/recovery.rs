@@ -199,11 +199,11 @@ fn the_plugin_that_was_running_at_a_crash_is_named_before_recovery_is_offered() 
     app.engine.plugin_crashes = vec![note.clone()];
     let second = Note { plugin: "Bad Delay".into(), format: "CLAP".into(), action: Action::SetUp };
     app.plugin_crash_notices = vec![note, second];
-    // A session given at launch may hold the same plugin.
+    // A session given at launch or dropped on the window may hold the same plugin.
     let song = dir.join("Song.scraft");
     let mut other = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     other.run("session.save_as", json!({"path": song})).unwrap();
-    app.open_after_crash_notice = vec![song.clone()];
+    soundcraft_ui_egui::dialogs::open_path(&mut app, &song);
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {

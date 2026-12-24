@@ -975,13 +975,14 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
                 None => {
                     let reading = note(crate::FORMAT, &desc.name, Action::Load);
                     let i = build_info(&desc, &inst);
-                    drop(reading);
                     r.infos.insert(id.to_string(), (desc.clone(), i));
                     if inst.mono_to_stereo() {
                         r.mono_to_stereo.insert(id.to_string());
                     } else {
                         r.mono_to_stereo.remove(id);
                     }
+                    // Only now: the plugin answered that question too.
+                    drop(reading);
                     i
                 }
             };

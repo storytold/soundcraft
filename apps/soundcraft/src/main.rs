@@ -572,12 +572,8 @@ fn main() -> eframe::Result {
         {
             app.services.at_exit = Some(Box::new(finish_at_exit));
         }
-        if app.plugin_crash_notices.is_empty() {
-            for f in &files {
-                dialogs::open_path(&mut app, f);
-            }
-        } else {
-            app.open_after_crash_notice = files.iter().map(Into::into).collect();
+        for f in &files {
+            dialogs::open_path(&mut app, f);
         }
         #[cfg(target_os = "windows")]
         if software_notice.get() {

@@ -1046,7 +1046,6 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
                 _ => {
                     let reading = note(crate::FORMAT, &desc.name, Action::Load);
                     let i = build_info(&desc, &inst);
-                    drop(reading);
                     if !on_main_thread() && i.params.iter().any(|p| p.unit == Unit::Choice) {
                         r.provisional.insert(id.to_string());
                     } else {
@@ -1058,6 +1057,8 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
                     } else {
                         r.mono_to_stereo.remove(id);
                     }
+                    // Only now: the plugin answered that question too.
+                    drop(reading);
                     i
                 }
             };

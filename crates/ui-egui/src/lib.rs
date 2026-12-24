@@ -628,7 +628,7 @@ pub struct SoundApp {
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
     /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.
     pub plugin_crash_notices: Vec<soundcraft_dsp::plugin_activity::Note>,
-    /// Files given at launch, opened once those notices were seen: a session among them may load the same
+    /// Files given at launch or dropped on the window, opened once those notices were seen: a session among them may load the same
     /// plugin and crash again.
     pub open_after_crash_notice: Vec<std::path::PathBuf>,
     /// The document revision last autosaved after a caught panic.

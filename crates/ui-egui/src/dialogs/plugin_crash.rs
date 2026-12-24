@@ -33,7 +33,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         app.plugin_crash_notices.retain(|n| *n != note);
         if app.plugin_crash_notices.is_empty() {
             let files = std::mem::take(&mut app.open_after_crash_notice);
-            // The person gave these at launch, whoever closed the notice: an agent's folders don't limit them.
+            // The person gave these, whoever closed the notice: an agent's folders don't limit them.
             soundcraft_engine::file_access::unconfined(|| {
                 for path in files {
                     super::open_path(app, &path);
