@@ -691,6 +691,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     for src in needed.iter().filter_map(|sid| other.source(*sid)) {
         let mut ns = src.clone();
         ns.id = SourceId(s.alloc());
+        // (a time stamp counts samples at the session's rate, as the clips' times do)
+        ns.time_reference = crate::io::stamp_at_rate(src.time_reference, other.sample_rate.hz(), sr);
         let read = reader.read(&mut ns, Path::new(&path), samples.contains(&src.id));
         if let Ok(abs) = crate::io::stored_path(&src.path, Path::new(&path)) {
             ns.path = abs.to_string_lossy().into_owned();
@@ -1288,6 +1290,32 @@ mod tests {
         let volume: Vec<_> = tr.lane(&AutoParam::Volume).unwrap().points.iter().map(|p| (p.at, p.value)).collect();
         assert_eq!(volume, [(96_000, 0.0), (96_001, -6.0), (120_000, -6.0), (120_001, 0.0)]);
         assert_eq!(e.execute("session.audio_health", &json!({})).unwrap()["healthy"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Original Time Stamp of a clip is the same timecode here, so Spot sends the clip where it was recorded.
+    #[test]
+    fn import_session_data_keeps_the_time_stamps_of_a_session_at_another_sample_rate() {
+        use soundcraft_time::{SampleRate, TimeFormat};
+        let dir = std::env::temp_dir().join(format!("sc-import-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (from, to) in [(96_000, 48_000), (44_100, 48_000), (48_000, 96_000)] {
+            let path = dir.join(format!("donor-{from}.scraft")).to_string_lossy().into_owned();
+            let mut donor = Engine::new(Session::new("Donor", SampleRate::new(from).unwrap()));
+            let s = donor.session_mut();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+            let audio = craft_audio::AudioBuffer { sample_rate: from, channels: vec![vec![0.5; 4_800]] };
+            let source = crate::io::add_source(s, "vox", audio, None, soundcraft_model::FileFormat::Wav);
+            s.sources[0].time_reference = 3_605 * u64::from(from);
+            let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "vox", source, 0, 0, 4_800);
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips = vec![clip];
+            crate::io::save_session(&mut donor, &path).unwrap();
+
+            let mut e = Engine::new(Session::new("Here", SampleRate::new(to).unwrap()));
+            e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+            let stamp = e.session().sources[0].time_reference as i64;
+            assert_eq!(e.session().format_position(stamp, TimeFormat::Timecode), "01:00:05:00", "{from} to {to} Hz");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
