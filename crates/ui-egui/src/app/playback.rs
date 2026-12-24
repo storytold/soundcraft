@@ -326,6 +326,17 @@ impl SoundApp {
     /// saved records into its autosave folder. Returns the takes it records.
     fn arm_recorder(&mut self) -> Result<Vec<soundcraft_engine::io::Take>, String> {
         let media_folder = soundcraft_engine::io::record_folder(&self.engine).map_err(|e| e.to_string())?;
+        // It is connected now: its drive is known from here on, also for a folder that was set up
+        // while its drive was away.
+        #[cfg(any(unix, windows))]
+        if let Some(folder) = &media_folder {
+            self.engine.media_catalog.remember_drive(folder);
+            if self.ui.media_catalog != self.engine.media_catalog {
+                self.ui.media_catalog = self.engine.media_catalog.clone();
+                // Saved this frame: recovering the take after a crash needs to know its drive.
+                self.recent_changed = true;
+            }
+        }
         // Takes recorded into a Media Folder don't need a folder for a session never saved, so
         // without an autosave folder no temporary one is made for them.
         let unsaved_dir = if media_folder.is_some() && self.autosave_dir.is_none() { std::path::PathBuf::new() } else { self.unsaved_media_dir()? };

@@ -714,7 +714,7 @@ fn unfinished_takes(
                     }
                     Ok(_) => break,
                     Err(err) => {
-                        if in_media && keep_plan.is_none() && !deleted_from_connected_folder(&path, &file, &err) {
+                        if in_media && keep_plan.is_none() && (drive_away(e, &file) || !deleted_from_connected_folder(&path, &file, &err)) {
                             *keep_plan = why_kept(e, &file, &media, &err);
                         }
                         log::warn!("recovery skipped the take {}: {err}", path.display());
@@ -752,6 +752,9 @@ fn why_kept(e: &Engine, file: &Path, media: &[PathBuf], err: &std::io::Error) ->
         if !e.media_catalog.enabled {
             return Some(PlanKept::CatalogOff);
         }
+        if drive_away(e, file) {
+            return Some(PlanKept::Away);
+        }
         if file.parent().and_then(|d| std::fs::canonicalize(d).ok()).is_some_and(|d| !media.contains(&d)) {
             return Some(PlanKept::NotListed);
         }
@@ -761,6 +764,17 @@ fn why_kept(e: &Engine, file: &Path, media: &[PathBuf], err: &std::io::Error) ->
     }
     let _ = (e, file, media, err);
     Some(PlanKept::Away)
+}
+
+/// Whether the take at `file` was recorded into a Media Folder whose drive is away, though a folder
+/// may be left at its path, with other files in it.
+fn drive_away(e: &Engine, file: &Path) -> bool {
+    #[cfg(any(unix, windows))]
+    if file.parent().is_some_and(|folder| e.media_catalog.drive_away(folder)) {
+        return true;
+    }
+    let _ = (e, file);
+    false
 }
 
 /// `err`, from repairing the take recorded at `path` (at `file` then), is that it isn't there while

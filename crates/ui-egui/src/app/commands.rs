@@ -320,6 +320,7 @@ impl SoundApp {
                 if id == "media.configure" {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
                     self.media.forget();
+                    self.recent_changed = true;
                 } else if id == "file.import_session_data" {
                     self.media.search_after_import(self.engine.session(), sources_before);
                 }

@@ -65,6 +65,21 @@ fn local_ui_state_command_remains_available() {
     assert!(app.ui.show_about);
 }
 
+#[test]
+fn inspecting_the_ui_tells_an_agent_nothing_of_where_drives_are_mounted() {
+    let mut app = app();
+    app.ui.media_catalog.mounts.insert(PathBuf::from("/media/drive/audio"), PathBuf::from("/media/drive"));
+    let ctx = egui::Context::default();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (reply, _receiver) = channel();
+    let agent = ControlRequest::for_agent("ui.inspect".into(), json!({}), reply, scope);
+    let seen = handle(&mut app, &ctx, &agent).expect("replies at once");
+    assert!(seen["result"]["ui"]["media_catalog"].get("mounts").is_none(), "{seen}");
+    let (own, _receiver) = ControlRequest::new("ui.inspect", json!({}));
+    let seen = handle(&mut app, &ctx, &own).expect("replies at once");
+    assert!(seen["result"]["ui"]["media_catalog"].get("mounts").is_some(), "the person's own channel sees it: {seen}");
+}
+
 /// A host frame with the given logical size and texture limit, native scale 1.0 and no events.
 fn raw_input(width: f32, height: f32, max_texture_side: usize) -> RawInput {
     let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
