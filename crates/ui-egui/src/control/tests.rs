@@ -15,6 +15,8 @@ fn agent_ui_state_mutations_are_refused_at_every_command_entry_point() {
         ("engine.execute", json!({"command": "ui.set", "params": {"show_about": true}})),
         ("command", json!({"command": "ui.set", "params": {"show_about": true}})),
         ("ui.menu.invoke", json!({"id": "ui.set"})),
+        ("engine.execute", json!({"command": "ui.shortcut", "params": {"command": "session.save", "shortcut": null}})),
+        ("ui.menu.invoke", json!({"id": "ui.shortcut"})),
     ];
     for (method, params) in requests {
         let error = agent_refuses(method, &params, &scope).expect_err(method);
@@ -34,6 +36,25 @@ fn direct_agent_ui_set_is_refused_before_mutation() {
     let result = handle(&mut app, &ctx, &req).expect("direct method replies immediately");
     assert_eq!(result["ok"], false);
     assert_eq!(app.ui.show_about, show_about_before, "the denied patch does not alter local UI state");
+}
+
+/// A changed key is easy to miss, and the next press would run another command as the person's own.
+#[test]
+fn an_agent_cannot_change_the_persons_shortcuts() {
+    let mut app = app();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let params = json!({"command": "ui.shortcut", "params": {"command": "session.save", "shortcut": "Cmd+Alt+K"}});
+    let mut ask = |scope: Option<&Arc<AgentScope>>| {
+        let (reply, _receiver) = channel();
+        let req = match scope {
+            Some(scope) => ControlRequest::for_agent("engine.execute".into(), params.clone(), reply, Arc::clone(scope)),
+            None => ControlRequest::new("engine.execute", params.clone()).0,
+        };
+        let result = handle(&mut app, &egui::Context::default(), &req).expect("the method replies immediately");
+        (result["ok"].clone(), app.ui.shortcuts.is_changed("session.save"))
+    };
+    assert_eq!(ask(Some(&scope)), (json!(false), false));
+    assert_eq!(ask(None), (json!(true), true), "the person's own channel can");
 }
 
 #[test]
