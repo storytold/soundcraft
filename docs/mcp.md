@@ -128,12 +128,15 @@ works across the suite) keep the agent to the folders you give it:
   identity at the file's own rate. An identity SoundCraft already has for that audio is recorded
   without reading the file again, wherever the file is. Where it would have to read a file outside
   the read roots, the preset is saved without the identity, and finds that audio only in a session
-  at the rate it was saved at.
+  at the rate it was saved at. `transcript.models`, `transcript.download_model` and
+  `transcript.clips` read the speech models, which are in SoundCraft's settings folder and not in
+  the project ([below](#speech-to-text)).
 - Every file a command writes must lie inside a **write root**: `save_session`, `session.save`,
   `session.save_as`, `session.save_copy`, `session.save_template`, `bounce_mix` and
   `file.bounce_mix`, `file.bounce_stems`, `file.export_clips`, `file.export_midi`,
   `file.export_session_text`, `file.export_selected_tracks_as_session`, `file.export_sibelius`,
   `file.send_to_sibelius`, `file.print_score`, `file.export_clip_groups`, `track.save_preset`
+  `transcript.download_model` and `transcript.remove_model` (in the speech-model folder),
   the record folder `setup.disk_allocation` sets and the Media Folder `file.import_audio` copies to, together with what a session save writes beside the session file
   (`Audio Files/`, `Backups/`) and its temporary file. A score command given no `path` writes to
   the temp folder, which is outside the write roots unless you made it one, so it is refused.
@@ -223,6 +226,26 @@ Resources: `soundcraft://session` (full session JSON), `soundcraft://commands`.
 default; pass `tempo_map: false` to keep the session's. Its result's `tempo_map_changed` says whether
 the session's tempo or meter map was replaced. The tempo and meter changes land at the file's own
 positions, counted from the start of the session, whatever `at` is; only the clips move to `at`.
+
+### Speech to text
+
+Through `execute`, on this computer (the audio isn't sent anywhere):
+
+- `transcript.models` lists the speech models with their size, licence and source, whether each is
+  installed, and the folder they are kept in (`dir`: `speech-models` in SoundCraft's settings
+  folder).
+- `transcript.download_model` fetches one from its source and checks it. Show the person its size,
+  source and licence first: running the command is the consent. `transcript.remove_model` deletes it.
+- `transcript.clips` returns the words heard in audio clips of up to an hour each, with start and end
+  in session samples. It changes nothing in the session.
+
+With automation roots, that folder has to be one of them: give `dir` as one more
+`--automation-read-root` to transcribe, and as `--automation-write-root` too to download or remove a
+model. The folder must exist when the server starts. Where it isn't inside a read root,
+`transcript.models` gives `installed` as `null` with the `reason`, and `transcript.clips` is
+refused. In the open window nothing may be written in the settings folder, so an agent can't
+download or remove a model there, and can transcribe only when its read folder holds the
+speech-model folder.
 
 ## Conventions
 

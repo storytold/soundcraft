@@ -190,6 +190,32 @@ fn a_model_outside_the_automation_read_roots_is_not_read() {
     assert!(err.contains(&folder.display().to_string()), "refused for the model's files: {err}");
 }
 
+/// Outside the read roots nothing is looked at, so the list says that, and not that a model is missing.
+#[test]
+fn the_model_list_says_when_the_folder_is_outside_the_read_roots() {
+    let (mut e, _) = engine_with_clip(0);
+    let tmp = tempfile::tempdir().unwrap();
+    let (allowed, models_dir) = (tmp.path().join("allowed"), tmp.path().join("settings").join("speech-models"));
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    e.speech_models = Some(models_dir.clone());
+    let mut listed = |read: &Path| {
+        let roots = crate::file_access::AutomationRoots::new(&[read], &[]).unwrap();
+        let v = crate::file_access::confine(roots.as_ref(), || e.execute("transcript.models", &json!({}))).unwrap();
+        v["models"].as_array().cloned().unwrap()
+    };
+    let outside = listed(&allowed);
+    assert!(!outside.is_empty());
+    for m in &outside {
+        assert!(m["installed"].is_null(), "not looked at, yet reported: {m}");
+        assert!(m["reason"].as_str().is_some_and(|r| r.contains("outside the read root")), "{m}");
+    }
+    for m in &listed(&models_dir) {
+        assert_eq!(m["installed"], false, "{m}");
+        assert!(m["reason"].is_null(), "{m}");
+    }
+}
+
 /// Says "sound" when the audio it is given has any, "silence" when it has none.
 struct HearsSound;
 

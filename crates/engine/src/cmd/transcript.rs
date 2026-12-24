@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Speech Models",
             [],
             None,
-            "{} — the speech models this build knows: id, name, languages, size in bytes, licence, author, source and whether each is installed; `transcribe` and `download` say whether this build can run and fetch them",
+            "{} — the speech models this build knows: id, name, languages, size in bytes, licence, author, source and whether each is installed (null when its files are outside the folders an agent may read; `reason` says so); `transcribe` and `download` say whether this build can run and fetch them",
             always,
             list_models
         ),
@@ -82,6 +82,9 @@ fn list_models(e: &mut Engine, _: &Value) -> Result<Value> {
     let list: Vec<Value> = models::catalogue()
         .iter()
         .map(|m| {
+            // outside the read roots nothing was looked at: say that, not that the model is missing
+            let refused = dir.as_deref().and_then(|d| check_model_read(d, m).err());
+            let installed = refused.is_none().then(|| dir.as_deref().is_some_and(|d| models::installed(d, m)));
             json!({
                 "id": m.id,
                 "name": m.name,
@@ -92,7 +95,8 @@ fn list_models(e: &mut Engine, _: &Value) -> Result<Value> {
                 "license_url": m.license_url,
                 "author": m.author,
                 "source": m.source,
-                "installed": dir.as_deref().is_some_and(|d| check_model_read(d, m).is_ok() && models::installed(d, m)),
+                "installed": installed,
+                "reason": refused,
             })
         })
         .collect();
