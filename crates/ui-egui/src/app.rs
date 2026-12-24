@@ -164,6 +164,7 @@ impl SoundApp {
             linked_echoes: LinkEchoes::default(),
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
+            export_edits: Vec::new(),
             #[cfg(test)]
             editor_poll_fixture: None,
             #[cfg(test)]
@@ -183,6 +184,10 @@ impl SoundApp {
             media: Default::default(),
             #[cfg(test)]
             _palette_lock: theme::lock_test_palette(),
+            #[cfg(test)]
+            captured_states_for_test: None,
+            #[cfg(test)]
+            captured_generation_for_test: None,
             #[cfg(test)]
             synthetic_applied_batches: 0,
         };
@@ -378,6 +383,11 @@ impl SoundApp {
         // Auditions go after the session that has their track.
         self.forward_auditions_in_frame();
         self.open_inserted();
+        // Plugin windows stay above SoundCraft's, where its questions are drawn. After the session went to the
+        // player, so the window of a plugin the answer removed is gone and doesn't flash up again.
+        if let Some(p) = &self.player {
+            p.set_editors_aside(crate::framework::question_open(self, ctx));
+        }
         self.autosave_changes();
         self.write_automation();
         self.autosave();
