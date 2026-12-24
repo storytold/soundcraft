@@ -85,6 +85,10 @@ impl SoundApp {
     /// repainted when the answer is in.
     pub(crate) fn recent_exists(&mut self, ctx: Option<&egui::Context>) -> Vec<bool> {
         self.take_recent_check(std::time::Duration::ZERO);
+        if self.ui.recent_sessions.is_empty() {
+            self.recent_checked = None;
+            return Vec::new();
+        }
         let now = self.clock_now();
         let stale = self
             .recent_checked
@@ -141,6 +145,8 @@ impl SoundApp {
     pub(crate) fn finish_recent_check(&mut self) {
         self.recent_exists(None);
         self.take_recent_check(std::time::Duration::from_secs(60));
+        assert!(self.recent_checking.is_none(), "the check answered");
+        assert!(self.recent_checked.as_ref().is_some_and(|(_, list, _)| *list == self.ui.recent_sessions), "for the list as it is");
     }
 }
 
@@ -249,6 +255,8 @@ mod tests {
         app.advance_test_clock(std::time::Duration::from_secs(60));
         app.finish_recent_check();
         assert_eq!(app.recent_exists(None), [false; 3], "and the next check runs as before");
+        app.ui.recent_sessions.clear();
+        assert!(app.recent_exists(None).is_empty() && app.recent_checking.is_none(), "nothing to look for, no check");
     }
 
     #[test]

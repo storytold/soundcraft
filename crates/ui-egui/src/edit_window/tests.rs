@@ -8513,4 +8513,11 @@ fn the_empty_session_hint_is_announced_once_each_time_it_comes_up() {
         h.state_mut().run("edit.redo", serde_json::json!({})).unwrap();
         assert_eq!(heard(&mut h, 60), (false, false), "nothing to say with a track there");
     }
+    // The track is taken away while the Mix window is in front, where the hint doesn't show.
+    h.state_mut().ui.window = crate::MainWindow::Mix;
+    heard(&mut h, 2);
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    assert_eq!(heard(&mut h, 60), (false, false), "the Mix window has no hint");
+    h.state_mut().ui.window = crate::MainWindow::Edit;
+    assert_eq!(heard(&mut h, 60), (true, false), "said when the Edit window shows it");
 }
