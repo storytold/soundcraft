@@ -458,7 +458,12 @@ impl PreviewSource {
         if !in_blocks && craft_audio::ByteSource::len(&file) > self.most {
             return Err(format!("{}: too large to look into", self.path.display()));
         }
-        let source = WhileWanted { file, wanted };
+        let source = std::sync::Arc::new(WhileWanted { file, wanted });
+        // A movie says in its header that it has no sound; the decoder would read all of it to find out.
+        let movie = matches!(ext.as_deref(), Some("mov" | "mp4" | "mkv" | "webm"));
+        if movie && craft_audio::tracks_of(std::sync::Arc::clone(&source), ext.as_deref()).is_ok_and(|t| t.is_empty()) {
+            return Err(format!("{}: no sound in this movie", self.path.display()));
+        }
         let dec = craft_audio::Decoder::open(source, ext.as_deref(), &craft_audio::DecodeOptions::default())
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
         let format = import::new_track_format(usize::from(dec.info().channels));

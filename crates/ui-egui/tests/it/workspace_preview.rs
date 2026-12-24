@@ -393,3 +393,13 @@ fn a_file_dragged_onto_a_track_lands_there_and_nowhere_else() {
     assert_eq!(grown, [track]);
     assert_eq!(h.state().engine.undo_history().len(), undo + 1);
 }
+
+/// A new favorite is saved at once, as a new recent session is, and not only when the app is closed.
+#[test]
+fn a_new_favorite_is_saved_at_once() {
+    let (mut h, _dir) = workspace(1);
+    h.state_mut().take_recent_changed();
+    click(&mut h, Role::Button, "Favorite folder");
+    assert_eq!(h.state().ui.workspace_favorites.len(), 1);
+    assert!(h.state_mut().take_recent_changed());
+}

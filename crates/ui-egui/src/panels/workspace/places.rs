@@ -43,11 +43,25 @@ impl Places {
                 // Apart, as one drive that doesn't answer would hold up the folders too.
                 let standard: Standard = SystemDirectories.standard().into_iter().filter(|(kind, _)| name(*kind).is_some()).collect();
                 update(&mut found.lock().unwrap_or_else(PoisonError::into_inner).0, standard, &ctx);
-                let drives: Found = SystemDirectories.volumes().into_iter().map(|v| (v.name, v.path)).collect();
+                let drives: Found = SystemDirectories.volumes().into_iter().filter(|v| mounted(&v.path)).map(|v| (v.name, v.path)).collect();
                 update(&mut found.lock().unwrap_or_else(PoisonError::into_inner).1, drives, &ctx);
             })
             .ok();
     }
+}
+
+/// Whether a drive is behind `path`. macOS keeps folders of Time Machine among the drives, which are
+/// on the disk of the folder they are in; the start-up disk's entry there is a link.
+#[cfg(target_os = "macos")]
+fn mounted(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let disk = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+    path.is_symlink() || disk(path) != path.parent().and_then(disk)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mounted(_: &Path) -> bool {
+    true
 }
 
 fn update<T: PartialEq>(old: &mut T, new: T, ctx: &egui::Context) {
@@ -92,6 +106,8 @@ pub(super) fn favorite_button(app: &mut SoundApp, ui: &mut Ui, dir: &str) {
         } else {
             app.ui.workspace_favorites.push(dir.to_owned());
         }
+        // Saved now, not only when the app is closed.
+        app.recent_changed = true;
     }
 }
 
@@ -143,6 +159,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, dir: &str) {
     });
     if let Some(path) = away {
         app.ui.workspace_favorites.retain(|f| *f != path);
+        app.recent_changed = true;
     }
     if let Some(path) = to {
         super::open(app, &path, true);
