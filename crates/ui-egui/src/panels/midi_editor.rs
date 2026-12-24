@@ -990,9 +990,9 @@ fn tool_palette(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32
         }
     }
     if let Some(tool) = chosen
-        && let Err(e) = app.run("midi.editor_tool", json!({"tool": tool.id()}))
+        && let Err(e) = app.run_quietly("midi.editor_tool", json!({"tool": tool.id()}))
     {
-        announce(app, e);
+        announce(app, crate::localization::error_text(&e));
     }
     x + SWITCH_GAP
 }
@@ -1014,9 +1014,9 @@ fn view_switch(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 
         }
     }
     if let Some(view) = chosen
-        && let Err(e) = app.run("midi.editor_view", json!({"view": view.id()}))
+        && let Err(e) = app.run_quietly("midi.editor_view", json!({"view": view.id()}))
     {
-        announce(app, e);
+        announce(app, crate::localization::error_text(&e));
     }
     x + SWITCH_GAP
 }
@@ -1178,7 +1178,11 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
                     app.midi.follow_moves(&reply);
                     announce(app, crate::localized_format!("Done: {action}", action = label));
                 }
-                Err(e) => announce(app, e),
+                Err(e) => {
+                    // Said here, so the status line only shows it.
+                    app.ui.announcement.clear();
+                    announce(app, crate::localization::error_text(&e));
+                }
             }
             return (bar.min.x, bottom);
         }
@@ -1196,7 +1200,11 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
                 }
                 announce(app, crate::localized_format!("Done: {action}", action = label));
             }
-            Err(e) => announce(app, e),
+            Err(e) => {
+                // Said here, so the status line only shows it.
+                app.ui.announcement.clear();
+                announce(app, crate::localization::error_text(&e));
+            }
         }
     }
     (bar.min.x, bottom)
