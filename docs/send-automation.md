@@ -44,11 +44,11 @@ has no single source age; mixed or overflowing age metadata retains the earlier 
 clock for these send readers. This preserves the existing mixed-routing policy and does not
 claim complete graph delay compensation. While nothing goes into its bus, and after its input is
 taken away, an Aux keeps the upstream age of what went in last, which it may still be playing.
-Where an Aux with a silent bus plays into a bus that gets other sound, too, only the age of the
-other sound counts. Sound that a processor on it makes by itself is read with that age, too. The
-age is zero until something goes in, and again after a stop or a locate and while the Aux is
-inactive: what a processor still holds then takes the values at the new position. When delay
-compensation is off, a known path still accounts for its actual processor delay.
+Where such an Aux plays into a bus that gets other sound, too, only the age of the other sound
+counts. Sound that a processor on it makes by itself is read with that age, too. The age is zero
+until something goes in, and again after a stop or a locate and while the Aux is inactive: what
+a processor still holds then takes the values at the new position. When delay compensation is
+off, a known path still accounts for its actual processor delay.
 
 No reader goes back past the position the transport was last moved to. Sound from before a seek
 or a loop's jump that a processor still holds takes the values at the new position. While the

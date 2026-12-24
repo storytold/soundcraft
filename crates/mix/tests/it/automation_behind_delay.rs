@@ -433,16 +433,22 @@ fn a_curve_of_a_folder_acts_where_it_is_drawn_after_a_late_plugin_is_switched_of
     for id in [m.vox, m.aux] {
         m.session.track_mut(id).unwrap().mixer.inserts[0] = Some(delay(LATE));
     }
-    let [want, got] = [0, 2 * LATE].map(|off_from| {
-        play(m.session.clone(), |at, s| {
-            let vox = &mut s.track_mut(m.vox).unwrap().mixer;
-            vox.inserts[0].as_mut().unwrap().bypass = at >= off_from;
-            vox.sends[0].as_mut().unwrap().mute = at >= 2 * LATE;
-        })
-    });
-    let [want, got] = [want, got].map(|heard| heard.iter().map(|c| c[JUMP..].to_vec()).collect::<Vec<_>>());
-    assert!(want[0][LEN - JUMP - 1] > want[0][0] + 0.05, "the jump is heard");
-    assert_eq!(differs(&want, &got), None);
+    for input_taken in [false, true] {
+        let [want, got] = [0, 2 * LATE].map(|off_from| {
+            play(m.session.clone(), |at, s| {
+                let silent = at >= 2 * LATE;
+                if silent && input_taken {
+                    s.track_mut(m.aux).unwrap().mixer.input = Route::None;
+                }
+                let vox = &mut s.track_mut(m.vox).unwrap().mixer;
+                vox.inserts[0].as_mut().unwrap().bypass = at >= off_from;
+                vox.sends[0].as_mut().unwrap().mute = silent && !input_taken;
+            })
+        });
+        let [want, got] = [want, got].map(|heard| heard.iter().map(|c| c[JUMP..].to_vec()).collect::<Vec<_>>());
+        assert!(want[0][LEN - JUMP - 1] > want[0][0] + 0.05, "the jump is heard");
+        assert_eq!(differs(&want, &got), None, "the return has no input any more: {input_taken}");
+    }
 }
 
 /// When nothing else plays into the folder, its curves go by the return. This one plays a tone of its own, which a plugin

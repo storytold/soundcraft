@@ -575,6 +575,7 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
         return input_age;
     }
     // Its input was taken away: it still plays what went in before.
+    strip.resting = true;
     strip.input_age
 }
 
