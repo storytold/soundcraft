@@ -187,7 +187,10 @@ impl SoundApp {
                 || ["file.export_selected_tracks_as_session", "track.save_preset"].contains(&id))
         {
             // Third-party plugins keep state the session can't see: store it first, so it is
-            // saved however the command was reached.
+            // saved however the command was reached. An edit made in a plugin's editor since the last
+            // poll is taken first, or a queued older value would be stored beside the newer state.
+            self.editor_poll_due = true;
+            self.apply_editor_edits();
             self.capture_plugin_states();
         }
         let mut params = params;
