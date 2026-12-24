@@ -572,6 +572,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "audio_thread_priority"
+version = "0.35.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b1b4a0adbf971420cca66a75361a1190f34a6762d66361e5cde03dda35d1ed3"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "log",
+ "mach2 0.4.3",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1297,7 +1310,9 @@ version = "0.18.2"
 source = "git+https://github.com/storytold/cpal?rev=46a1628163deed5c3304e042897cf061df6e6ab1#46a1628163deed5c3304e042897cf061df6e6ab1"
 dependencies = [
  "alsa",
+ "alsa-sys",
  "asio-sys",
+ "audio_thread_priority",
  "block2 0.6.2",
  "coreaudio-rs",
  "dasp_sample",
@@ -1307,7 +1322,7 @@ dependencies = [
  "jni 0.22.4",
  "js-sys",
  "libc",
- "mach2",
+ "mach2 0.6.0",
  "ndk",
  "ndk-context",
  "num-derive",
@@ -4258,6 +4273,15 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "mach2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
@@ -6731,6 +6755,7 @@ dependencies = [
  "soundcraft-clap-host",
  "soundcraft-dsp",
  "soundcraft-interchange",
+ "soundcraft-ltc",
  "soundcraft-midi",
  "soundcraft-mix",
  "soundcraft-model",
@@ -6754,6 +6779,13 @@ dependencies = [
  "soundcraft-model",
  "soundcraft-time",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "soundcraft-ltc"
+version = "0.21.0"
+dependencies = [
+ "soundcraft-time",
 ]
 
 [[package]]
