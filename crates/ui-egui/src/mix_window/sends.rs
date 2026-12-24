@@ -604,6 +604,8 @@ fn header_footer_menu<H, R, F>(
 enum SendFooter {
     /// A new bus in this format (`mono` or `stereo`), with the send going to it.
     NewBus(&'static str),
+    /// The send goes to this track's input bus (`track.route_to_track`).
+    Track(TrackId),
     RemoveSend,
 }
 
@@ -660,6 +662,10 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
                     return Some(SendFooter::NewBus(format));
                 }
             }
+            if let Some(destination) = super::routing::track_submenu(app, ui, id) {
+                ui.close();
+                return Some(SendFooter::Track(destination));
+            }
             if has_send && ui.button(crate::localization::text("Remove send")).clicked() {
                 ui.close();
                 return Some(SendFooter::RemoveSend);
@@ -700,6 +706,15 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
             if app.run("mix.new_bus", json!({"name": format!("Bus {n}"), "format": format})).is_ok()
                 && app.run("mix.send", send_params(app, &format!("Bus {n}"))).is_ok()
             {
+                show_new_send(app);
+            }
+        }
+        Some(SendFooter::Track(destination)) => {
+            let mut p = json!({"track": id.0, "slot": slot, "destination": destination.0});
+            if !has_send {
+                p["level_db"] = json!(app.ui.sends_default.level_db());
+            }
+            if app.run("track.route_to_track", p).is_ok() {
                 show_new_send(app);
             }
         }
