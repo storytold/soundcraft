@@ -479,7 +479,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
         // No thread to spare. A movie is read on a worker or not at all: decoding its soundtrack here would hold
         // the window up.
         Err(why) if kind == Kind::Movie => {
-            app.ui.status = crate::localized_format!("{name}: could not start reading it ({why})", name = name, why = why);
+            app.ui.say(crate::localized_format!("{name}: could not start reading it ({why})", name = name, why = why));
         }
         // An audio file is imported the old way rather than not at all.
         Err(_) => {
@@ -540,7 +540,7 @@ fn finish(app: &mut SoundApp) {
             app.engine.drop_offered_imports();
         }
         Err(e) => {
-            app.ui.status = e;
+            app.ui.say(crate::localization::error_text(&e));
             keep_warnings(app);
         }
     }
@@ -574,8 +574,7 @@ fn read_again(app: &mut SoundApp, mut job: Queued, name: &str) {
         app.ui.status = crate::localized_format!("{name}: the file changed while it was read. Reading it again.", name = name);
         app.imports.queue.push_front(job);
     } else {
-        app.ui.status =
-            crate::localized_format!("{name}: the file kept changing while it was read. Import it again when it is complete.", name = name);
+        app.ui.say(crate::localized_format!("{name}: the file kept changing while it was read. Import it again when it is complete.", name = name));
     }
 }
 
@@ -1080,6 +1079,30 @@ mod tests {
         assert!(app.imports.label().is_some_and(|(name, _)| name == "next-status.wav"), "the second import never started");
         assert!(!app.ui.status.is_empty() && !app.ui.status.starts_with("Importing"), "the failure was overwritten: {}", app.ui.status);
         settle(&mut app, &ctx);
+    }
+
+    #[test]
+    fn a_failure_is_heard_together_with_an_earlier_warning() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.imports.warnings.push((app.engine.session_serial(), "first.wav couldn't be copied.".into()));
+        let path = tone_wav("not-audio.wav");
+        std::fs::write(&path, b"no audio here").unwrap();
+        start(&mut app, json!({"path": path}));
+        settle(&mut app, &egui::Context::default());
+        assert!(app.ui.status.contains("not-audio.wav") && app.ui.status.contains("first.wav"), "{}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status);
+    }
+
+    #[test]
+    fn a_file_without_audio_is_reported_in_the_language_of_the_window() {
+        let _language = crate::localization::enter(crate::localization::Language::Spanish);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let path = tone_wav("sin-nada.wav");
+        let nothing = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![Vec::new()] };
+        std::fs::write(&path, craft_audio::encode(&nothing, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        start(&mut app, json!({"path": path}));
+        settle(&mut app, &egui::Context::default());
+        assert_eq!((app.ui.status.as_str(), app.ui.announcement.as_str()), ("sin-nada.wav: sin audio", "sin-nada.wav: sin audio"));
     }
 
     fn movie(name: &str, bytes: Vec<u8>) -> String {

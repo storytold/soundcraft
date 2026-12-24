@@ -152,17 +152,14 @@ impl SoundApp {
         }
     }
 
-    /// Puts a command's error on the status line, and keeps its text when a session replacement should clear it.
+    /// Puts a command's error on the status line, where screen readers hear it, and keeps its text when a session
+    /// replacement should clear it.
     pub(crate) fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
-        self.ui.status = crate::localization::error_text(&e.to_string());
+        self.ui.say(crate::localization::error_text(&e.to_string()));
         // Only track bad arguments to edit commands. Device, I/O, and replacement errors keep their own lifetime.
         let document_error =
             matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
         self.document_command_status = document_error.then(|| self.ui.status.clone());
-        if matches!(id, "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down") {
-            // A refused drop is heard, like one that lands.
-            self.ui.announce_status();
-        }
     }
 
     /// Stores the live settings of the plugins `id` makes again (moved, given a preset, or on a track it makes stereo).
@@ -193,7 +190,7 @@ impl SoundApp {
             } else {
                 "couldn't read the plugin's current settings, so it wasn't moved"
             };
-            self.ui.status = crate::localization::text(why).to_string();
+            self.ui.say(crate::localization::text(why).to_string());
             return Err(why.to_string());
         }
         Ok(true)
@@ -214,7 +211,7 @@ impl SoundApp {
         let _ = self.engine.execute_merged("track.comments", &params, &format!("comments:{}", track.0));
     }
 
-    /// Run a command; errors go to the status line. Returns the result.
+    /// Run a command; errors go to the status line, and screen readers hear them. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_following(id, params, true)
     }
@@ -384,6 +381,7 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
+                bounce::explain_failed_plugins(self, &v);
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
                     "edit.paste" => self.announce_paste(&v),
@@ -405,6 +403,16 @@ impl SoundApp {
                 Err(e.to_string())
             }
         }
+    }
+
+    /// [`Self::run`] for a caller with a live region of its own that says why the command was refused: the status line
+    /// only shows it, so it isn't heard twice.
+    pub(crate) fn run_quietly(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let result = self.run(id, params);
+        if result.is_err() {
+            self.ui.announcement.clear();
+        }
+        result
     }
 
     fn changed_send_pre_fader(&self, id: &str, params: &Value) -> Option<((TrackId, usize), bool)> {
