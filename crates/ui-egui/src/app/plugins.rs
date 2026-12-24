@@ -1,5 +1,8 @@
 use super::{SoundApp, TrackId, Value, json, mix_window};
 use crate::QueuedInstrumentParam;
+use std::cell::OnceCell;
+use std::rc::Rc;
+use std::sync::Arc;
 
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
@@ -308,9 +311,16 @@ impl SoundApp {
             epoch: self.doc_epoch,
             step: self.engine.newest_step(),
             render: false,
+            lost: Default::default(),
+            after: self.picks_so_far(),
+            window: self.reusable_plugin_window(),
             run,
         });
         self.ui.say(trying_note().to_string());
+    }
+
+    fn picks_so_far(&self) -> Vec<Rc<OnceCell<String>>> {
+        self.waiting_picks.iter().filter(|p| !p.render && p.epoch == self.doc_epoch).map(|p| Rc::clone(&p.lost)).collect()
     }
 
     /// Leaves out every pick that still waits, as going back in Undo History does.
@@ -359,14 +369,16 @@ impl SoundApp {
     }
 
     /// Has the picks that still wait go in now when command `id` renders the session, since it answers with how that
-    /// went. This thread stands still for their tries. What the user started after a pick goes on waiting.
-    pub(crate) fn finish_picks_for(&mut self, id: &str) {
+    /// went. This thread stands still for their tries. What the user started after a pick goes on waiting. An error when
+    /// one of them doesn't go in: the render would be without it.
+    pub(crate) fn finish_picks_for(&mut self, id: &str) -> Result<(), String> {
         if !renders(id) {
-            return;
+            return Ok(());
         }
+        let picks = self.picks_so_far();
         let plugins: Vec<String> = self.waiting_picks.iter().filter(|p| !p.render && p.epoch == self.doc_epoch).map(|p| p.plugin.clone()).collect();
         if plugins.is_empty() {
-            return;
+            return Ok(());
         }
         let _wait = soundcraft_mix::TryWaiting::set(true);
         for id in plugins.iter().filter(|id| soundcraft_mix::plugin_trying(id)) {
@@ -375,6 +387,7 @@ impl SoundApp {
             }
         }
         self.run_tried_picks(|p| p.render);
+        picks.iter().find_map(|p| p.get()).map_or(Ok(()), |why| Err(not_rendered(why)))
     }
 
     fn run_after(&mut self, id: &str, mut params: Value, trying: Option<String>) {
@@ -405,7 +418,8 @@ impl SoundApp {
     /// Has `run` wait until `plugin` has been tried.
     fn wait_for_plugin(&mut self, plugin: String, run: Box<dyn FnOnce(&mut Self)>) {
         let (epoch, step) = (self.doc_epoch, self.engine.newest_step());
-        self.waiting_picks.push(crate::WaitingPick { plugin, slot: None, held: None, epoch, step, render: true, run });
+        let (lost, after, window) = (Default::default(), self.picks_so_far(), None);
+        self.waiting_picks.push(crate::WaitingPick { plugin, slot: None, held: None, epoch, step, render: true, lost, after, window, run });
         self.ui.say(crate::localization::text("Trying a plugin before its first use: the command runs when that's done").to_string());
     }
 
@@ -424,11 +438,7 @@ impl SoundApp {
     /// Whether [`Self::take_back_pick`] has something to take back.
     pub(crate) fn undo_takes_back_pick(&self) -> bool {
         self.waiting_picks.last().is_some_and(|p| {
-            p.epoch == self.doc_epoch
-                && match (&p.step, self.engine.newest_step()) {
-                    (Some(then), Some(now)) => std::sync::Arc::ptr_eq(then, &now),
-                    (then, now) => then.is_none() && now.is_none(),
-                }
+            p.epoch == self.doc_epoch && same_step(&p.step, &self.engine.newest_step())
         })
     }
 
@@ -473,10 +483,19 @@ impl SoundApp {
         if running > 0 {
             ctx.request_repaint_after_secs(0.1);
         }
-        if std::mem::replace(&mut self.tries_ended, ended) == ended {
+        if std::mem::replace(&mut self.tries_ended, ended) != ended {
+            self.player_due = true;
+            self.picks_due = true;
+        }
+        if !self.picks_due {
             return;
         }
-        self.player_due = true;
+        // Going in during a drag, a pick would cut the drag's Undo step in two.
+        if self.pointer_down {
+            ctx.request_repaint_after_secs(0.1);
+            return;
+        }
+        self.picks_due = false;
         // Asked again rather than only looked up: a rescan during the try has the plugin tried anew, and its pick would
         // otherwise wait for that in here, with the window standing still.
         self.run_tried_picks(|p| due_a_try(&p.plugin));
@@ -493,13 +512,39 @@ impl SoundApp {
             if pick.epoch != self.doc_epoch {
                 continue;
             }
+            if let Some(why) = pick.after.iter().filter(|_| pick.render).find_map(|p| p.get()) {
+                self.ui.say(not_rendered(why));
+                continue;
+            }
             // Something else was put in the slot, or taken out of it, since: that stays.
             if pick.slot.is_some_and(|at| crate::plugin_windows::slot_plugin(self, at) != pick.held) {
                 outcome = crate::localization::text("The slot changed while the plugin was tried: choose the plugin again");
                 self.ui.say(outcome.to_string());
                 continue;
             }
+            let before = self.engine.newest_step();
             (pick.run)(self);
+            let now = self.engine.newest_step();
+            // Still missed: not where the slot has that plugin already, or its track was deleted.
+            let missed = pick.slot.is_none_or(|at| {
+                self.engine.session().track(at.0).is_some() && crate::plugin_windows::slot_plugin(self, at).as_ref() != Some(&pick.plugin)
+            });
+            if !same_step(&before, &now) {
+                // For Undo, what was asked for after this pick stays newer than it.
+                for p in &mut self.waiting_picks {
+                    if same_step(&p.step, &before) && p.after.iter().any(|a| Rc::ptr_eq(a, &pick.lost)) {
+                        p.step.clone_from(&now);
+                    }
+                }
+            } else if !pick.render && missed {
+                let _ = pick.lost.set(self.ui.status.clone());
+            }
+            // The window opens late: beside a plugin window opened since, not in its place.
+            let other = self.reusable_plugin_window().filter(|w| Some(*w) != pick.window);
+            if let Some(d) = self.pending_open.as_mut().filter(|d| Some(d.key) == pick.slot) {
+                d.late = true;
+                d.kept |= other.is_some_and(|w| w != d.key);
+            }
         }
         self.settle_try_notes(outcome);
     }
@@ -513,7 +558,7 @@ impl SoundApp {
 
     pub(crate) fn deferred(&self, key: (TrackId, usize), window: bool, kept: bool) -> crate::DeferredOpen {
         let (epoch, generation) = (self.doc_epoch, self.engine.state_generation(key.0, key.1));
-        crate::DeferredOpen { key, window, kept, epoch, generation }
+        crate::DeferredOpen { key, window, kept, late: false, epoch, generation }
     }
 
     /// Whether the slot still has the instance `d` was queued for.
@@ -544,6 +589,11 @@ impl SoundApp {
             return;
         }
         if crate::plugin_windows::slot_plugin(self, (track, slot)).is_none() {
+            return;
+        }
+        // Its window, or the plugin's own, would take the keyboard from the field the user types in by now.
+        if d.late && self.typing {
+            self.ui.say(crate::localized_format!("The plugin is in: {place}", place = self.slot_place((track, slot))));
             return;
         }
         let was_open = self.plugin_window_role((track, slot)).is_some();
@@ -753,6 +803,18 @@ fn renders(id: &str) -> bool {
 /// What the status line and the plugin panels say while a pick waits for its plugin's try.
 pub(crate) fn trying_note() -> &'static str {
     crate::localization::text("Trying the plugin before its first use: it goes in when that's done")
+}
+
+/// What is said of a render that isn't done, since a plugin picked before it didn't go in.
+fn not_rendered(why: &str) -> String {
+    crate::localized_format!("Not rendered, because a plugin picked before it didn't go in: {why}", why = why)
+}
+
+fn same_step(a: &Option<Arc<soundcraft_model::Session>>, b: &Option<Arc<soundcraft_model::Session>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
 }
 
 /// What they say once such a pick was taken back.

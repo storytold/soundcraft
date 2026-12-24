@@ -62,12 +62,15 @@ pub fn hosted_plugin_name(id: &str) -> String {
 /// What to say when [`plugin_info`] has nothing for `id`: why the plugin failed when it was tried, else that it isn't
 /// known.
 pub fn no_plugin(id: &str) -> String {
+    let name = hosted_plugin_name(id);
+    // The name for people, the id for scripts.
+    let plugin = if name == id { format!("`{id}`") } else { format!("{name} (`{id}`)") };
     if soundcraft_mix::plugin_trying(id) {
-        return format!("cannot use plugin `{id}` yet: it is still being tried or loaded before its first use");
+        return format!("cannot use plugin {plugin} yet: it is still being tried or loaded before its first use");
     }
     soundcraft_clap_host::failure_reason(id)
         .or_else(|| soundcraft_vst3_host::failure_reason(id))
-        .map_or_else(|| format!("unknown plugin `{id}`"), |why| format!("cannot use plugin `{id}`: {why}"))
+        .map_or_else(|| format!("unknown plugin `{id}`"), |why| format!("cannot use plugin {plugin}: {why}"))
 }
 
 #[cfg(test)]

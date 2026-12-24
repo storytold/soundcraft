@@ -136,6 +136,8 @@ impl SoundApp {
             pending_open: None,
             waiting_picks: Vec::new(),
             tries_ended: 0,
+            picks_due: false,
+            typing: false,
             player_due: false,
             loading_plugins: None,
             reopening: Vec::new(),
@@ -541,6 +543,7 @@ impl SoundApp {
         // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
         // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.
         let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
+        self.typing = typed_in.is_some();
         let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
         let drag_over = ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in);
         // Keys and text that follow the release in the pass a drag ends in are applied by this pass's widgets: the drag's

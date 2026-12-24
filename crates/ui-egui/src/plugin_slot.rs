@@ -736,8 +736,14 @@ fn take_note(app: &mut SoundApp, plugin: &str, slot: Option<(TrackId, usize)>) -
         pick.run = Box::new(move |app| {
             insert(app);
             app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
-            if let Some(at) = slot.filter(|at| crate::plugin_windows::slot_plugin(app, *at) == Some(plugin)) {
-                app.defer_open(at, true, false);
+            let Some(at) = slot else { return };
+            match crate::plugin_windows::slot_plugin(app, at) {
+                Some(held) if held == plugin => app.defer_open(at, true, false),
+                // It didn't go in: the panel is aimed at the slot again, unless it was aimed elsewhere or closed since.
+                None if app.ui.show_plugin_slot && app.plugin_slot.slot.is_none() && app.engine.session().track(at.0).is_some() => {
+                    app.plugin_slot.slot = slot;
+                }
+                _ => {}
             }
         });
     }

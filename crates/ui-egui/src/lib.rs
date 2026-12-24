@@ -578,6 +578,12 @@ pub(crate) struct WaitingPick {
     pub step: Option<std::sync::Arc<soundcraft_model::Session>>,
     /// Not a pick, but a render started after one, which waits for its plugin.
     pub render: bool,
+    /// Why it didn't go in, once that is known.
+    pub lost: std::rc::Rc<std::cell::OnceCell<String>>,
+    /// `lost` of the picks that waited when this was asked for.
+    pub after: Vec<std::rc::Rc<std::cell::OnceCell<String>>>,
+    /// The reusable plugin window then.
+    pub window: Option<(TrackId, usize)>,
     pub run: Box<dyn FnOnce(&mut SoundApp)>,
 }
 
@@ -590,6 +596,8 @@ pub(crate) struct DeferredOpen {
     /// editor, which was open without a window.
     pub(crate) window: bool,
     pub(crate) kept: bool,
+    /// Its plugin was tried first, so it opens a while after the pick.
+    pub(crate) late: bool,
     epoch: u64,
     generation: u64,
 }
@@ -786,6 +794,10 @@ pub struct SoundApp {
     pub(crate) pending_open: Option<DeferredOpen>,
     /// Plugins picked that a helper process tries first (`follow_tries`).
     pub(crate) waiting_picks: Vec<WaitingPick>,
+    /// Whether a text field had the keyboard in the last pass.
+    typing: bool,
+    /// Tries ended whose picks haven't been carried out yet.
+    picks_due: bool,
     /// How many tries had ended when `follow_tries` last looked.
     pub(crate) tries_ended: u64,
     /// The player gets the session again though it didn't change: a plugin it was missing can be made now.
