@@ -800,8 +800,9 @@ mod save_tests {
     /// Save Copy In next to the open session gives the copy's audio the names of files that are gone.
     #[test]
     fn a_copy_saved_where_the_moved_session_was_leaves_each_clip_its_audio() {
-        for copied in [true, false] {
-            let dir = Scratch::new(&format!("moved-copy-{copied}"));
+        // Undo can come right after the copy, or after the session was saved again.
+        for (copied, saved_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let dir = Scratch::new(&format!("moved-copy-{copied}-{saved_first}"));
             let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
             let mut e = Engine::default();
             let first = add_clip(&mut e, "Vox", 0.25);
@@ -818,14 +819,16 @@ mod save_tests {
             }
             let copy = copy.to_string_lossy().into_owned();
             assert_eq!(save_session_copy(&mut e, &copy).is_ok(), copied);
-            save_session(&mut e, &path).unwrap();
-            assert_eq!(saved_levels(&path), [0.5, 0.75], "copied: {copied}");
+            if saved_first {
+                save_session(&mut e, &path).unwrap();
+                assert_eq!(saved_levels(&path), [0.5, 0.75], "copied: {copied}");
+            }
             if copied {
                 assert_eq!(saved_levels(&copy), [0.5, 0.75], "the copy keeps its own files");
             }
             while e.undo() {}
             save_session(&mut e, &path).unwrap();
-            assert_eq!(saved_levels(&path), [0.25, 0.5, 0.75], "after Undo, copied: {copied}");
+            assert_eq!(saved_levels(&path), [0.25, 0.5, 0.75], "after Undo, copied: {copied}, saved first: {saved_first}");
         }
     }
 
