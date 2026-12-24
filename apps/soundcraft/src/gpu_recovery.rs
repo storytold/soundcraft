@@ -4,7 +4,6 @@
 //! which closes the window before egui-wgpu can panic on the dead device; [`Recovery`] decides
 //! whether the next window is tried in this process, in a new process, or not at all.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -12,6 +11,9 @@ use std::time::Duration;
 /// Window recreations attempted in this process before falling back to a new process. A reset
 /// that keeps happening is more likely to be a driver or adapter state this process cannot leave.
 const IN_PROCESS_RESTARTS: u32 = 2;
+
+/// A window that ran this long had recovered: a loss after it is counted as the first again.
+const RECOVERED_AFTER: Duration = Duration::from_secs(180);
 
 /// What the outer shell does after a graphics failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +36,7 @@ pub(crate) struct Recovery {
 
 impl Recovery {
     /// `relaunched` is set in the child process after the process fallback, so that fallback is
-    /// used at most once.
+    /// used at most once unless a window has recovered since.
     pub(crate) fn new(relaunched: bool) -> Self {
         Self { losses: 0, runs: 0, relaunched }
     }
@@ -52,8 +54,12 @@ impl Recovery {
         self.relaunched || self.runs > 1
     }
 
-    /// A device was lost while its window was open.
-    pub(crate) fn device_lost(&mut self) -> Action {
+    /// A device was lost while its window was open, `ran_for` after the window was opened.
+    pub(crate) fn device_lost(&mut self, ran_for: Duration) -> Action {
+        if ran_for >= RECOVERED_AFTER {
+            self.losses = 0;
+            self.relaunched = false;
+        }
         self.losses = self.losses.saturating_add(1);
         if self.losses <= IN_PROCESS_RESTARTS {
             Action::RetryInProcess
@@ -81,18 +87,11 @@ struct Inner {
     lost: AtomicBool,
     closing: AtomicBool,
     detail: Mutex<String>,
-    autosave_dir: Mutex<Option<PathBuf>>,
 }
 
 impl Default for Inner {
     fn default() -> Self {
-        Self {
-            active: AtomicBool::new(true),
-            lost: AtomicBool::new(false),
-            closing: AtomicBool::new(false),
-            detail: Mutex::new(String::new()),
-            autosave_dir: Mutex::new(None),
-        }
+        Self { active: AtomicBool::new(true), lost: AtomicBool::new(false), closing: AtomicBool::new(false), detail: Mutex::new(String::new()) }
     }
 }
 
@@ -173,16 +172,6 @@ impl Watch {
     pub(crate) fn begin_close(&self) -> bool {
         !self.inner.closing.swap(true, Ordering::SeqCst)
     }
-
-    /// Remember the autosave folder written while closing, for the process fallback.
-    pub(crate) fn set_autosave_dir(&self, dir: PathBuf) {
-        *self.inner.autosave_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
-    }
-
-    /// The autosave folder written while closing, if there is one.
-    pub(crate) fn autosave_dir(&self) -> Option<PathBuf> {
-        self.inner.autosave_dir.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
 }
 
 #[cfg(test)]
@@ -192,12 +181,30 @@ mod tests {
     #[test]
     fn losses_restart_in_process_before_the_process_fallback_is_used_once() {
         let mut recovery = Recovery::new(false);
-        assert_eq!(recovery.device_lost(), Action::RetryInProcess);
-        assert!((0..6).any(|_| recovery.device_lost() == Action::Relaunch), "repeated losses leave this process instead of retrying forever");
+        assert_eq!(recovery.device_lost(Duration::ZERO), Action::RetryInProcess);
+        assert!(
+            (0..6).any(|_| recovery.device_lost(Duration::ZERO) == Action::Relaunch),
+            "repeated losses leave this process instead of retrying forever"
+        );
 
         let mut relaunched = Recovery::new(true);
-        assert!((0..8).any(|_| relaunched.device_lost() == Action::GiveUp), "the fallback process gives up rather than starting another one");
-        assert!((0..4).all(|_| relaunched.device_lost() == Action::GiveUp));
+        assert!(
+            (0..8).any(|_| relaunched.device_lost(Duration::ZERO) == Action::GiveUp),
+            "the fallback process gives up rather than starting another one"
+        );
+        assert!((0..4).all(|_| relaunched.device_lost(Duration::ZERO) == Action::GiveUp));
+    }
+
+    /// Losses hours apart are not one that keeps happening, in the replacement process either.
+    #[test]
+    fn a_window_that_recovered_starts_counting_again() {
+        for relaunched in [false, true] {
+            let mut recovery = Recovery::new(relaunched);
+            for loss in 0..=IN_PROCESS_RESTARTS {
+                recovery.begin_run();
+                assert_eq!(recovery.device_lost(Duration::from_secs(3600)), Action::RetryInProcess, "loss {loss}");
+            }
+        }
     }
 
     #[test]

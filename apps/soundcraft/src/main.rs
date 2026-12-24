@@ -4,7 +4,8 @@
 //!
 //! `--control <port>` (or `SOUNDCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server
 //! (`0` picks a free port and prints it): `{"id":1,"method":"ui.inspect","params":{}}` →
-//! `{"id":1,"ok":true,"result":…}`. See `soundcraft_ui_egui::control` for the methods.
+//! `{"id":1,"ok":true,"result":…}`, after signing in with the run's token (see [`control_server`]).
+//! See `soundcraft_ui_egui::control` for the methods.
 //!
 //! `log` records go to standard error and `<settings dir>/logs/soundcraft.log` (`RUST_LOG` sets the
 //! levels); see [`logging`].
@@ -16,6 +17,8 @@ mod build_channel;
 mod build_flavor;
 mod config;
 mod control_server;
+#[cfg(any(target_os = "macos", windows))]
+mod drag_pointer;
 mod env;
 mod gpu_recovery;
 #[cfg(any(target_os = "windows", test))]
@@ -31,12 +34,11 @@ mod switch;
 
 use env::Env;
 use soundcraft_engine::Engine;
-use soundcraft_ui_egui::{GraphicsRestartSave, Services, SoundApp, UiState, dialogs, os_window};
+use soundcraft_ui_egui::{GraphicsRestartSave, Services, SessionHandover, SoundApp, UiState, dialogs, os_window, video_window};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// The session and engine live outside any one eframe window, so closing a window after a graphics
 /// device loss does not close the document or stop playback.
@@ -60,10 +62,23 @@ fn set_title(ctx: &egui::Context, title: String) {
     }
 }
 
+/// Tells the Video window where the connected monitors are, when it wants to know: only the real window can say.
+fn hand_over_monitors(app: &mut SoundApp, frame: &eframe::Frame) {
+    if video_window::wants_monitors(app)
+        && let Some(window) = frame.winit_window()
+    {
+        let monitors = window.available_monitors().map(|m| {
+            let (at, size) = (m.position(), m.size());
+            video_window::monitor([at.x as f32, at.y as f32], [size.width as f32, size.height as f32], m.scale_factor() as f32)
+        });
+        video_window::set_monitors(app, monitors.collect());
+    }
+}
+
 impl eframe::App for App {
     /// Per-frame app logic: report audio-thread logs, run the shared app logic with the macOS menu driven around it,
     /// then handle dropped paths, quit/close requests, window geometry, recent-list persistence and the window title.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // What the realtime audio thread logged is written here, off that thread.
         if let Some(logger) = self.logger {
             logger.report_audio_thread();
@@ -74,14 +89,7 @@ impl eframe::App for App {
             if self.gpu.begin_close() {
                 log::error!("{}", self.gpu.detail());
                 if let Some(app) = self.app.borrow_mut().as_mut() {
-                    let saved = app.prepare_graphics_restart();
-                    if saved == GraphicsRestartSave::Written
-                        && let Some(file) = app.latest_autosave()
-                        && let Some(dir) = file.parent()
-                    {
-                        self.gpu.set_autosave_dir(dir.to_path_buf());
-                    }
-                    let key = match saved {
+                    let key = match app.prepare_graphics_restart() {
                         GraphicsRestartSave::Written => {
                             "The graphics device was reset. Your changes were autosaved; SoundCraft is reopening its window."
                         }
@@ -104,6 +112,7 @@ impl eframe::App for App {
         if let Some(menu) = &mut self.menu {
             menu.process(app);
         }
+        hand_over_monitors(app, frame);
         app.guarded(|app| app.logic(ctx));
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.menu {
@@ -147,9 +156,11 @@ impl eframe::App for App {
     /// Forward raw input to the shared app hook so scripted gestures and host-key protection behave like the desktop
     /// shell.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(any(target_os = "macos", windows))]
+        drag_pointer::feed(ctx, raw);
         if let Some(app) = self.app.borrow_mut().as_mut() {
             app.raw_input_hook(ctx, raw);
-            app.before_input(ctx);
+            app.before_input(ctx, raw);
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -180,7 +191,7 @@ impl eframe::App for App {
                 // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
                 // returns: release the player's plugin instances and shut plugin hosting down here, and
                 // start the helper of an update that waits for the app to close.
-                app.player = None;
+                app.set_player(None);
                 soundcraft_engine::shutdown_plugin_hosts();
                 app.start_pending_update();
                 // The binary's last step: on Nightly, finishing the session-health record. macOS ends the
@@ -221,26 +232,53 @@ fn save_prefs(env: &Env, ui: &UiState) {
     }
 }
 
+// rfd sends the Linux portal a case-sensitive *.ext glob for each extension.
+#[cfg(any(target_os = "linux", test))]
+fn linux_open_extensions(extensions: &[&str]) -> Vec<String> {
+    let mut patterns = Vec::new();
+    for &ext in extensions {
+        patterns.push(ext.to_owned());
+        let upper = ext.to_ascii_uppercase();
+        if upper != ext {
+            patterns.push(upper);
+        }
+    }
+    patterns
+}
+
+fn open_dialog(name: &str, extensions: &[&str]) -> rfd::FileDialog {
+    #[cfg(target_os = "linux")]
+    let extensions = &linux_open_extensions(extensions);
+    rfd::FileDialog::new().add_filter(name, extensions)
+}
+
+/// The files an open dialog offers for `purpose`, a command that reads one: what they are called, and their extensions
+/// (`exts`, the caller's, for a plugin preset: they depend on the plugin's format).
+fn open_filter<'a>(purpose: &str, exts: &'a [&'a str]) -> (&'static str, &'a [&'a str]) {
+    match purpose {
+        "session.open" | "session.new" | "file.import_session_data" => ("SoundCraft Session", &["scraft"]),
+        "file.import_aaf" => ("Session data (AAF, OMF)", &["aaf", "omf"]),
+        "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
+        "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
+        "file.import_clip_groups" => ("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION]),
+        "ui.theme.import" => ("Theme", &["json"]),
+        "mix.load_plugin_preset" => ("Plugin Preset", exts),
+        _ => ("Audio", craft_audio::DECODE_EXTENSIONS),
+    }
+}
+
 fn services() -> Services {
     Services {
-        pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
-            let d = rfd::FileDialog::new();
-            let d = match purpose {
-                "session.open" => d.add_filter("SoundCraft Session", &["scraft"]),
-                "file.import_aaf" => d.add_filter("AAF session data", &["aaf"]),
-                "file.import_midi" => d.add_filter("MIDI", &["mid", "midi", "smf"]),
-                _ => d.add_filter("Audio", craft_audio::DECODE_EXTENSIONS),
-            };
-            d.pick_file()
+        pick_open: Some(Box::new(|purpose: &str, exts: &[&str]| {
+            let (name, extensions) = open_filter(purpose, exts);
+            open_dialog(name, extensions).pick_file()
         })),
-        pick_open_many: Some(Box::new(|_purpose: &str| {
-            rfd::FileDialog::new().add_filter("Audio", craft_audio::DECODE_EXTENSIONS).pick_files().unwrap_or_default()
-        })),
+        pick_open_many: Some(Box::new(|_purpose: &str| open_dialog("Audio", craft_audio::DECODE_EXTENSIONS).pick_files().unwrap_or_default())),
         pick_save: Some(Box::new(|purpose: &str, path: &std::path::Path| {
-            let mut d = match purpose {
-                "file.bounce_mix" => rfd::FileDialog::new().add_filter("Audio", craft_audio::ENCODE_EXTENSIONS),
-                _ => rfd::FileDialog::new().add_filter("SoundCraft Session", &["scraft"]),
-            };
+            let mut d = rfd::FileDialog::new();
+            if let Some((name, extensions)) = save_filter(purpose) {
+                d = d.add_filter(name, extensions);
+            }
             if let Some(dir) = path.parent().filter(|dir| dir.is_dir()) {
                 d = d.set_directory(dir);
             }
@@ -252,6 +290,61 @@ fn services() -> Services {
         pick_folder: Some(Box::new(|start: &std::path::Path| rfd::FileDialog::new().set_directory(start).pick_folder())),
         ..Services::default()
     }
+}
+
+/// The files `purpose`, a command that writes one, makes: what the save dialog calls them, and their extensions. A track
+/// preset has no extension of its own.
+fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match purpose {
+        "file.bounce_mix" => Some(("Audio", craft_audio::ENCODE_EXTENSIONS)),
+        "file.export_sibelius" => Some(("MusicXML", &["musicxml"])),
+        "file.print_score" => Some(("SVG", &["svg"])),
+        "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
+        "track.save_preset" => None,
+        "ui.theme.export" => Some(("Theme", &["json"])),
+        _ => Some(("SoundCraft Session", &["scraft"])),
+    }
+}
+
+/// The window's agents link: the ArtCraft Launcher's switch (with the suite's `AI-MCP` flag) or
+/// SoundCraft's own consent (without it), the agent settings saved in the
+/// settings folder `dir` (where `soundcraft-cli mcp` reads them) and the folders agent requests run
+/// in. With `--control` the launch options manage the control channel for the whole run instead.
+fn agents(repaint: &control_server::RepaintTarget, dir: Option<std::path::PathBuf>, control_port: Option<u16>) -> soundcraft_ui_egui::agents::Agents {
+    use soundcraft_automation::agents as cli;
+    // A file a crashed (or, on macOS, quit) launch left behind names a port nothing serves.
+    if let Some(dir) = &dir {
+        craft_control::agents::remove_stale_connection(dir);
+    }
+    let switch = craft_control::agents::AgentSwitch::watch(cli::LAUNCHER_APP_ID, {
+        let repaint = repaint.clone();
+        move || repaint.request_repaint()
+    });
+    // One read of the file, so the settings and the consent come from the same save.
+    let (settings, connect_agents) = dir.as_deref().map(cli::read_agents).unwrap_or_default();
+    let save_dir = dir.clone();
+    let save: soundcraft_ui_egui::agents::SaveFn = Box::new(move |settings, connect_agents| match &save_dir {
+        Some(dir) => cli::write_settings(dir, settings, connect_agents).map_err(|e| format!("couldn't save the agent settings: {e}")),
+        None => Err("SoundCraft has no settings folder, so the agent settings can't be saved".into()),
+    });
+    let app = format!("SoundCraft {}", env!("SOUNDCRAFT_BUILT_VERSION"));
+    let scope_dir = dir.clone();
+    let scope: soundcraft_ui_egui::agents::ScopeFn = Box::new(move |folders| agent_scope(folders, scope_dir.as_deref()));
+    let agents = soundcraft_ui_egui::agents::Agents::new(dir, app, switch, connect_agents, settings, save, scope);
+    match control_port {
+        Some(port) => agents.launched_with_control(port),
+        None => agents,
+    }
+}
+
+/// What agent requests in the window may do with `folders`: the folder checks a headless agent
+/// session runs under (`soundcraft-cli mcp`), nothing writable in the settings folder `settings`.
+fn agent_scope(
+    folders: &craft_control::agents::AgentFolders,
+    settings: Option<&std::path::Path>,
+) -> Result<soundcraft_ui_egui::control::AgentScope, soundcraft_engine::file_access::RootError> {
+    let roots = soundcraft_automation::agents::roots_for(folders, settings)?;
+    Ok(soundcraft_ui_egui::control::AgentScope { folders: soundcraft_automation::agents::folders_answer(Some(&roots)), roots })
 }
 
 /// The window, Dock, taskbar and Alt-Tab icon. macOS gets Apple's icon grid (transparent margin);
@@ -369,14 +462,14 @@ fn native_options(window_size: [f32; 2], maximized: bool, _forced_x11: bool) -> 
             .with_min_inner_size([960.0, 600.0])
             .with_drag_and_drop(true)
             .with_app_id(os_window::app_id()),
+        // Cmd/Ctrl+X/C/V arrive as keys, for Edit › Cut, Copy and Paste on clips; text fields get
+        // them back as clipboard events from `shortcuts::clipboard_keys` (#1473).
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     if let Some(icon) = app_icon() {
         options.viewport = options.viewport.with_icon(icon);
     }
-    // Before eframe creates the wgpu instance: default Windows to DirectX 12 with FXC (see graphics.rs).
-    #[cfg(target_os = "windows")]
-    graphics::configure(&mut options, eframe::wgpu::Backends::from_env(), eframe::wgpu::Dx12Compiler::from_env());
     #[cfg(all(unix, not(target_os = "macos")))]
     if _forced_x11 {
         options.event_loop_builder = Some(Box::new(|b| {
@@ -389,18 +482,24 @@ fn native_options(window_size: [f32; 2], maximized: bool, _forced_x11: bool) -> 
 
 /// The final process cleanup after recovery has decided not to open another window in this
 /// process. This is the normal `App::on_exit` cleanup, delayed because recovery closes are not exits.
-fn finish_after_recovery(shared: &SharedApp, env: &Env, logger: Option<&'static logging::AppLogger>) {
+/// Returns what a replacement process opens: asked of the session itself, so it holds however many
+/// windows failed in between.
+fn finish_after_recovery(shared: &SharedApp, env: &Env, logger: Option<&'static logging::AppLogger>) -> SessionHandover {
+    let mut handover = SessionHandover::Nothing;
     if let Some(app) = shared.borrow_mut().as_mut() {
-        app.close_autosave();
+        handover = app.hand_over_session();
         save_prefs(env, &app.ui);
         if let Some(logger) = logger {
             logger.report_audio_thread();
         }
-        app.player = None;
+        app.set_player(None);
         soundcraft_engine::shutdown_plugin_hosts();
         app.start_pending_update();
         app.services.run_exit_hook();
     }
+    // Before a replacement process starts: on the same port it writes its own token to that file.
+    control_server::remove_token();
+    handover
 }
 
 fn recovery_text(shared: &SharedApp, key: &str) -> String {
@@ -441,22 +540,15 @@ fn graphics_terminal_error(shared: &SharedApp, key: &str) -> eframe::Error {
 }
 
 /// Finish this process after its recovery decision: either a replacement process carries the
-/// autosave on, or this process reports why no further window opens.
-fn relaunch_recovery_process(
-    shared: &SharedApp,
-    env: &Env,
-    logger: Option<&'static logging::AppLogger>,
-    arguments: &[OsString],
-    autosave_dir: Option<&std::path::Path>,
-    relaunch_key: &str,
-) -> eframe::Result {
-    finish_after_recovery(shared, env, logger);
+/// session on, or this process reports why no further window opens.
+fn relaunch_recovery_process(shared: &SharedApp, env: &Env, logger: Option<&'static logging::AppLogger>, arguments: &[OsString]) -> eframe::Result {
+    let handover = finish_after_recovery(shared, env, logger);
     log::warn!("starting a replacement process for the graphics-device recovery");
-    match relaunch_after_gpu_loss(arguments, autosave_dir) {
+    match relaunch_after_gpu_loss(arguments, &handover) {
         Ok(()) => Ok(()),
         Err(error) => {
             log::error!("graphics-recovery relaunch failed: {error}");
-            Err(graphics_terminal_error(shared, relaunch_key))
+            Err(graphics_terminal_error(shared, RECOVERY_RELAUNCH_FAILED))
         }
     }
 }
@@ -471,11 +563,12 @@ fn flag_with_value(arg: &OsString, name: &str) -> bool {
 
 /// Arguments for the one process fallback. Internal recovery and simulation flags are replaced,
 /// never duplicated; everything after `--` remains a file name even when it looks like one.
-fn relaunch_arguments(arguments: &[OsString], autosave_dir: Option<&std::path::Path>) -> Vec<OsString> {
+fn relaunch_arguments(arguments: &[OsString], handover: &SessionHandover) -> Vec<OsString> {
     let mut out = vec![OsString::from("--gpu-restarted")];
-    if let Some(dir) = autosave_dir {
-        out.push(OsString::from("--gpu-recover"));
-        out.push(dir.as_os_str().to_os_string());
+    match handover {
+        SessionHandover::Recover(dir) => out.extend(["--gpu-recover".into(), dir.into()]),
+        SessionHandover::Open(file) => out.extend(["--gpu-reopen".into(), file.into()]),
+        SessionHandover::Nothing => {}
     }
     let mut options = true;
     let mut skip_value = false;
@@ -493,11 +586,12 @@ fn relaunch_arguments(arguments: &[OsString], autosave_dir: Option<&std::path::P
             if flag(arg, "--gpu-restarted") {
                 continue;
             }
-            if flag(arg, "--gpu-recover") || flag(arg, "--simulate-device-loss") {
+            const WITH_VALUE: [&str; 3] = ["--gpu-recover", "--gpu-reopen", "--simulate-device-loss"];
+            if WITH_VALUE.iter().any(|name| flag(arg, name)) {
                 skip_value = true;
                 continue;
             }
-            if flag_with_value(arg, "--gpu-recover") || flag_with_value(arg, "--simulate-device-loss") {
+            if WITH_VALUE.iter().any(|name| flag_with_value(arg, name)) {
                 continue;
             }
         }
@@ -508,12 +602,8 @@ fn relaunch_arguments(arguments: &[OsString], autosave_dir: Option<&std::path::P
 
 /// The replacement process's full arguments. A Nightly profile header must stay first in the
 /// process command line; the internal recovery flags are application arguments after its `--`.
-fn recovery_process_arguments(
-    profile_root: Option<&std::path::Path>,
-    arguments: &[OsString],
-    autosave_dir: Option<&std::path::Path>,
-) -> Vec<OsString> {
-    let args = relaunch_arguments(arguments, autosave_dir);
+fn recovery_process_arguments(profile_root: Option<&std::path::Path>, arguments: &[OsString], handover: &SessionHandover) -> Vec<OsString> {
+    let args = relaunch_arguments(arguments, handover);
     match profile_root {
         Some(root) => craft_nightly::launch_arguments(root, &args),
         None => args,
@@ -521,13 +611,22 @@ fn recovery_process_arguments(
 }
 
 /// Start the process fallback for a graphics device this process could not recreate.
-fn relaunch_after_gpu_loss(arguments: &[OsString], autosave_dir: Option<&std::path::Path>) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|error| format!("the current executable is unavailable: {error}"))?;
-    let args = recovery_process_arguments(launch_profile::current().root(), arguments, autosave_dir);
-    std::process::Command::new(exe).args(args).spawn().map(|_| ()).map_err(|error| format!("the replacement process could not be started: {error}"))
+fn relaunch_after_gpu_loss(arguments: &[OsString], handover: &SessionHandover) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let args = recovery_process_arguments(launch_profile::current().root(), arguments, handover);
+    std::process::Command::new(exe).args(args).spawn().map(|_| ())
 }
 
 fn main() -> eframe::Result {
+    // A plugin-scan helper, started by the app itself to load one plugin file out of process
+    // (`soundcraft_vst3_host::isolated`): answer and exit before anything else, so it never opens
+    // a window, the user's log file or a launch profile.
+    let helper_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) =
+        soundcraft_vst3_host::isolated::worker_main(&helper_args).or_else(|| soundcraft_clap_host::isolated::worker_main(&helper_args))
+    {
+        std::process::exit(code);
+    }
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     // Keep the application arguments, without the Nightly launch-profile header, for the one
     // graphics-recovery process fallback. That header is reconstructed around them when needed.
@@ -551,8 +650,10 @@ fn main() -> eframe::Result {
     // and a malformed switch is logged.
     let env = Env::read();
     let (demo, no_audio, control_port) = (launch.demo, launch.no_audio, launch.control_port);
-    let files = launch.files;
-    let simulate_device_loss = launch.simulate_device_loss;
+    // A replacement process opens what its parent had open, not the files of the original launch.
+    let files = if launch.gpu_restarted { launch.gpu_reopen.into_iter().collect() } else { launch.files };
+    // A diagnostic loss per window: each one given is used once, so a recreated window stays up.
+    let simulated_losses = RefCell::new(launch.simulate_device_loss.into_iter());
     let mut recovery = gpu_recovery::Recovery::new(launch.gpu_restarted);
     log::info!("SoundCraft {}", soundcraft_automation::args::long_version());
     // The log file lives in the settings directory; opened after the arguments, so `--version`
@@ -573,8 +674,29 @@ fn main() -> eframe::Result {
         }
     }
 
-    let engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+    // Scan VST3 and CLAP plugins in helper copies of this program, so one that crashes while it loads
+    // costs that plugin, not the session, and keep the results beside the log for next time.
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let dir = env.config_dir.as_deref().filter(|_| env.prefs_enabled()).map(|d| d.join("plugin-scan"));
+            soundcraft_vst3_host::isolated::enable(exe.clone(), dir.as_ref().map(|d| d.join("vst3.json")));
+            soundcraft_clap_host::isolated::enable(exe, dir.map(|d| d.join("clap.json")));
+        }
+        Err(e) => log::warn!("plugins are scanned in-process: cannot find this program's path: {e}"),
+    }
+
+    let mut engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+    // Plugin favorites and hidden plugins are kept per user, beside `ui.json`; with saved
+    // preferences turned off they last for this run only.
+    if let Some(dir) = env.config_dir.as_ref().filter(|_| env.prefs_enabled()) {
+        engine.set_settings_dir(dir);
+    }
     let prefs = load_prefs(&env).unwrap_or_default();
+    #[cfg(any(unix, windows))]
+    {
+        engine.media_catalog = prefs.media_catalog.clone();
+        engine.catalog_index = env.config_dir.as_ref().map(|d| d.join("media-catalog.sqlite"));
+    }
     let initial_window = (prefs.window_size, prefs.window_maximized);
     // winit has no file drag-and-drop on Wayland (only on X11), so dropping files from the file
     // manager showed a "no" cursor. Run through XWayland when it's there; SOUNDCRAFT_WAYLAND=1
@@ -598,184 +720,184 @@ fn main() -> eframe::Result {
     // Set once a window has posted the interruption notice; until then the record must survive.
     let unclean_notice_shown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let nightly_session: nightly_session::Shared = std::sync::Arc::new(std::sync::Mutex::new(nightly_session));
-
-    let startup = Rc::new(RefCell::new(Some(Startup { engine, prefs, files, no_audio, control_port, recover_autosave: launch.gpu_recover })));
+    let startup = RefCell::new(Some(Startup { engine, prefs, files, no_audio, control_port, recover_autosave: launch.gpu_recover }));
     let shared_app: SharedApp = Rc::new(RefCell::new(None));
     // Every window gets a fresh egui context: texture deltas already consumed by the dead painter
     // cannot be replayed into the replacement one. The long-lived control server is instead pointed
     // at each new context, and the craft-ui runtime is installed on it again.
     let control_repaint = control_server::RepaintTarget::default();
-    // A diagnostic loss is one shot: without it, every recreated window would immediately fail again
-    // and a basic recovery check would exercise only the give-up path.
-    let simulation_armed = Rc::new(Cell::new(true));
+    // Creates the session app for the first window; later windows show the same one.
+    let create_session = |start: Startup| {
+        let player = if start.no_audio {
+            None
+        } else {
+            Some(soundcraft_playback::Player::with_generations(start.engine.session_arc(), start.engine.state_generations(), &start.prefs.audio))
+        };
+        let mut app = SoundApp::new(start.engine, player, services());
+        // Nightly is updated by ArtCraft Launcher only, never from inside the app.
+        app.set_startup_update_check(!launch_profile::current().is_nightly());
+        app.set_system_fonts(env.system_fonts());
+        app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
+        app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
+        app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
+        app.dialogs.template_dir = env.config_dir.as_ref().map(|d| d.join("Templates"));
+        app.extra.ui_scale = start.prefs.ui_scale;
+        app.ui = start.prefs;
+        // The Nightly window has no control server: no inherited port, no stable token file.
+        if let Some(port) = start.control_port.filter(|_| !launch_profile::current().is_nightly()) {
+            let rx = control_server::start(port, control_repaint.clone(), env.config_dir.as_deref());
+            app = app.with_control(rx);
+        }
+        // Agents in the open window: while agents may use SoundCraft (Let AI agents use this window on
+        // Preferences › AI Agents; with the `AI-MCP` flag, the ArtCraft Launcher's switch), the
+        // window serves agents and publishes where. Not in a Nightly
+        // session, which the launcher doesn't list, nor in a run without preferences.
+        if !launch_profile::current().is_nightly() && env.prefs_enabled() {
+            app = app.with_agents(agents(&control_repaint, env.config_dir.clone(), start.control_port));
+        }
+        if previous_nightly_unclean || session_health_warning {
+            app.ui.status = if previous_nightly_unclean {
+                "The previous SoundCraft Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent."
+                    .to_owned()
+            } else {
+                "SoundCraft Nightly could not record session health in its private profile; abnormal-exit detection is unavailable.".to_owned()
+            };
+            unclean_notice_shown.store(previous_nightly_unclean, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // The app's exit hook is the controlled return on macOS, where every quit ends the process
+            // inside AppKit's terminate and `run_native` never returns.
+            let (session, shown) = (nightly_session.clone(), unclean_notice_shown.clone());
+            app.services.at_exit = Some(Box::new(move || {
+                control_server::remove_token();
+                nightly_session::finish_once(&session, shown.load(std::sync::atomic::Ordering::Relaxed));
+            }));
+        }
+        for f in &start.files {
+            dialogs::open_path(&mut app, f);
+        }
+        if let Some(dir) = &start.recover_autosave {
+            if let Some(left) = app.leftovers.iter().find(|left| &left.dir == dir).cloned() {
+                if app.recover(&left) {
+                    app.leftovers.retain(|other| other != &left);
+                }
+            } else {
+                log::warn!("graphics-recovery autosave is not recoverable: {}", dir.display());
+            }
+        }
+        app
+    };
 
     let result = loop {
         let watch = recovery.begin_run();
+        let opened = std::time::Instant::now();
         let (window_size, window_maximized) =
             shared_app.borrow().as_ref().map_or(initial_window, |app| (app.ui.window_size, app.ui.window_maximized));
         let options = native_options(window_size, window_maximized, forced_x11);
-        let creation_complete = Rc::new(Cell::new(false));
-        let created_in_callback = creation_complete.clone();
-        let startup_in_callback = startup.clone();
-        let shared_in_callback = shared_app.clone();
-        let control_repaint_in_callback = control_repaint.clone();
-        let env_in_callback = env.clone();
-        let watch_in_callback = watch.clone();
-        let simulation_in_callback = simulation_armed.clone();
-        #[cfg(target_os = "macos")]
-        let nightly_in_callback = nightly_session.clone();
-        let notice_in_callback = unclean_notice_shown.clone();
-        let run = eframe::run_native(
-            os_window::name_for(os_window::identity()),
-            options,
-            Box::new(move |cc| {
-                soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
-                control_repaint_in_callback.replace(&cc.egui_ctx);
-                if let Some(render_state) = cc.wgpu_render_state.as_ref() {
-                    watch_in_callback.install(&render_state.device, cc.egui_ctx.clone());
+        // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
+        // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).
+        // Asked again for every window: the adapter that was lost may be gone.
+        #[cfg(target_os = "windows")]
+        let (options, renderer) = {
+            let mut options = options;
+            let renderer = graphics::prepare(&mut options);
+            (options, renderer)
+        };
+        #[cfg(target_os = "windows")]
+        let fallback_options = options.clone();
+        // Set when OpenGL could not start and DirectX 12 draws on Windows' software renderer instead.
+        #[cfg(target_os = "windows")]
+        let software_notice = Cell::new(false);
+        let created = Cell::new(false);
+        let create_window = |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
+            soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
+            control_repaint.replace(&cc.egui_ctx);
+            if let Some(render_state) = cc.wgpu_render_state.as_ref() {
+                watch.install(&render_state.device, cc.egui_ctx.clone());
+            }
+            if let Some(seconds) = simulated_losses.borrow_mut().next() {
+                if (0.0..=3600.0).contains(&seconds) {
+                    watch.simulate_after(std::time::Duration::from_secs_f64(seconds), cc.egui_ctx.clone());
+                } else {
+                    log::warn!("ignoring --simulate-device-loss={seconds}: use 0 to 3600 seconds");
                 }
-                if let Some(seconds) = simulate_device_loss {
-                    if !(0.0..=3600.0).contains(&seconds) {
-                        log::warn!("ignoring --simulate-device-loss={seconds}: use 0 to 3600 seconds");
-                    } else if simulation_in_callback.replace(false) {
-                        watch_in_callback.simulate_after(std::time::Duration::from_secs_f64(seconds), cc.egui_ctx.clone());
-                    }
+            }
+            if let Some(start) = startup.borrow_mut().take() {
+                let app = create_session(start);
+                *shared_app.borrow_mut() = Some(app);
+            }
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            let mut shared = shared_app.borrow_mut();
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            let Some(app) = shared.as_mut() else { return Err("the SoundCraft session was not created".into()) };
+            #[cfg(target_os = "windows")]
+            if software_notice.get() {
+                let _language = soundcraft_ui_egui::localization::enter(app.ui.language);
+                let notice = soundcraft_ui_egui::localization::text(
+                    "Windows is drawing SoundCraft on the CPU, which is slow and keeps the processor busy. Updating the graphics driver should fix this.",
+                );
+                app.ui.status = if app.ui.status.is_empty() { notice.to_owned() } else { format!("{} {notice}", app.ui.status) };
+            }
+            // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
+            #[cfg(target_os = "macos")]
+            let menu = match native_menu::NativeMenu::new(app, &cc.egui_ctx) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    log::warn!("system menu bar unavailable, using the in-window menu bar: {e}");
+                    None
                 }
-                if shared_in_callback.borrow().is_none() {
-                    let Some(start) = startup_in_callback.borrow_mut().take() else {
-                        return Err(Box::new(std::io::Error::other("the SoundCraft session startup state was already consumed")));
-                    };
-                    let player = if start.no_audio {
-                        None
-                    } else {
-                        Some(soundcraft_playback::Player::with_config(Arc::new(start.engine.session().clone()), &start.prefs.audio))
-                    };
-                    let mut app = SoundApp::new(start.engine, player, services());
-                    // Nightly is updated by ArtCraft Launcher only, never from inside the app.
-                    app.set_startup_update_check(!launch_profile::current().is_nightly());
-                    app.set_system_fonts(env_in_callback.system_fonts());
-                    app.autosave_dir = env_in_callback.config_dir.as_ref().map(|d| d.join("Autosave"));
-                    app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
-                    app.preset_dir = env_in_callback.config_dir.as_ref().map(|d| d.join("Presets"));
-                    app.extra.ui_scale = start.prefs.ui_scale;
-                    app.ui = start.prefs;
-                    // The Nightly window has no control server: no inherited port, no stable token file.
-                    if let Some(port) = start.control_port.filter(|_| !launch_profile::current().is_nightly()) {
-                        let rx = control_server::start(port, control_repaint_in_callback.clone());
-                        app = app.with_control(rx);
-                    }
-                    if previous_nightly_unclean || session_health_warning {
-                        app.ui.status = if previous_nightly_unclean {
-                            "The previous SoundCraft Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent.".to_owned()
-                        } else {
-                            "SoundCraft Nightly could not record session health in its private profile; abnormal-exit detection is unavailable."
-                                .to_owned()
-                        };
-                        notice_in_callback.store(previous_nightly_unclean, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    #[cfg(target_os = "macos")]
-                    {
-                        let shared = nightly_in_callback.clone();
-                        let shown = notice_in_callback.clone();
-                        app.services.at_exit = Some(Box::new(move || {
-                            nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed));
-                        }));
-                    }
-                    for f in &start.files {
-                        dialogs::open_path(&mut app, f);
-                    }
-                    if let Some(dir) = &start.recover_autosave {
-                        if let Some(index) = app.leftovers.iter().position(|left| &left.dir == dir) {
-                            let left = app.leftovers[index].clone();
-                            if app.recover(&left) {
-                                app.leftovers.retain(|other| other != &left);
-                            }
-                        } else {
-                            log::warn!("graphics-recovery autosave is not recoverable: {}", dir.display());
-                        }
-                    }
-                    *shared_in_callback.borrow_mut() = Some(app);
-                }
-
-                // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
+            };
+            #[cfg(target_os = "macos")]
+            {
+                app.native_menu_bar = menu.is_some();
+            }
+            created.set(true);
+            Ok(Box::new(App {
+                app: shared_app.clone(),
+                logger,
+                env: env.clone(),
+                gpu: watch.clone(),
                 #[cfg(target_os = "macos")]
-                let menu = {
-                    let shared = shared_in_callback.borrow();
-                    let Some(app) = shared.as_ref() else {
-                        return Err(Box::new(std::io::Error::other("the SoundCraft session app was not created")));
-                    };
-                    match native_menu::NativeMenu::new(app, &cc.egui_ctx) {
-                        Ok(menu) => {
-                            drop(shared);
-                            if let Some(app) = shared_in_callback.borrow_mut().as_mut() {
-                                app.native_menu_bar = true;
-                            }
-                            Some(menu)
-                        }
-                        Err(e) => {
-                            log::warn!("system menu bar unavailable, using the in-window menu bar: {e}");
-                            None
-                        }
-                    }
-                };
-                created_in_callback.set(true);
-                Ok(Box::new(App {
-                    app: shared_in_callback.clone(),
-                    logger,
-                    env: env_in_callback,
-                    gpu: watch_in_callback,
-                    #[cfg(target_os = "macos")]
-                    menu,
-                }))
-            }),
-        );
+                menu,
+            }))
+        };
+        let open_window = |options| eframe::run_native(os_window::name_for(os_window::identity()), options, Box::new(|cc| create_window(cc)));
+        let run = open_window(options);
+        // OpenGL failed before the window was created (for example, when only Windows' own OpenGL 1.1
+        // is there): open the window again on DirectX 12, which then draws on Windows' software
+        // renderer, and say so once.
+        #[cfg(target_os = "windows")]
+        let run = match run {
+            Err(eframe::Error::Wgpu(error)) if renderer == graphics::Renderer::Gl && !created.get() => {
+                log::warn!("Windows graphics: OpenGL could not start ({error}); falling back to DirectX 12 on the software renderer");
+                software_notice.set(true);
+                let mut options = fallback_options;
+                graphics::configure(&mut options, &graphics::Renderer::Dx12, eframe::wgpu::Dx12Compiler::from_env());
+                open_window(options)
+            }
+            run => run,
+        };
 
-        let creation_failed = run.is_err() && !creation_complete.get();
-        if watch.is_lost() {
-            match recovery.device_lost() {
-                gpu_recovery::Action::RetryInProcess => {
-                    log::warn!("recreating the window and graphics device in this process");
-                    continue;
-                }
-                gpu_recovery::Action::Relaunch => {
-                    break relaunch_recovery_process(
-                        &shared_app,
-                        &env,
-                        logger,
-                        &recovery_arguments,
-                        watch.autosave_dir().as_deref(),
-                        RECOVERY_RELAUNCH_FAILED,
-                    );
-                }
-                gpu_recovery::Action::GiveUp => {
-                    finish_after_recovery(&shared_app, &env, logger);
-                    break Err(graphics_terminal_error(&shared_app, RECOVERY_REPEATED_LOSS));
-                }
+        let (action, gave_up) = if watch.is_lost() {
+            (recovery.device_lost(opened.elapsed()), RECOVERY_REPEATED_LOSS)
+        } else if run.is_err() && !created.get() && recovery.is_retry() {
+            (recovery.restart_failed(), RECOVERY_RECREATE_FAILED)
+        } else {
+            break run;
+        };
+        match action {
+            gpu_recovery::Action::RetryInProcess => log::warn!("recreating the window and graphics device in this process"),
+            gpu_recovery::Action::Relaunch => break relaunch_recovery_process(&shared_app, &env, logger, &recovery_arguments),
+            gpu_recovery::Action::GiveUp => {
+                finish_after_recovery(&shared_app, &env, logger);
+                break Err(graphics_terminal_error(&shared_app, gave_up));
             }
         }
-        if creation_failed && recovery.is_retry() {
-            match recovery.restart_failed() {
-                gpu_recovery::Action::Relaunch => {
-                    break relaunch_recovery_process(
-                        &shared_app,
-                        &env,
-                        logger,
-                        &recovery_arguments,
-                        watch.autosave_dir().as_deref(),
-                        RECOVERY_RELAUNCH_FAILED,
-                    );
-                }
-                gpu_recovery::Action::GiveUp => {
-                    finish_after_recovery(&shared_app, &env, logger);
-                    break Err(graphics_terminal_error(&shared_app, RECOVERY_RECREATE_FAILED));
-                }
-                gpu_recovery::Action::RetryInProcess => break run,
-            }
-        }
-        break run;
     };
     // A controlled return, even for a handled start-up error. On macOS a window that was created
     // has already finished in its exit hook, so this is then a no-op.
+    control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     result
 }
@@ -788,8 +910,50 @@ fn sane_window_size([w, h]: [f32; 2]) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::{recovery_process_arguments, relaunch_arguments, set_title};
+    use soundcraft_ui_egui::SessionHandover;
     use std::ffi::OsString;
     use std::path::Path;
+
+    #[test]
+    fn linux_open_filters_show_uppercase_files_without_adding_formats() {
+        let extensions = ["scraft", "mid", "aaf", "wav", "mp3", "123"];
+        let patterns = super::linux_open_extensions(&extensions);
+        for ext in extensions {
+            assert!(patterns.iter().any(|p| p == ext));
+            assert!(patterns.contains(&ext.to_ascii_uppercase()));
+        }
+        assert_eq!(patterns.iter().filter(|p| *p == "123").count(), 1);
+        assert!(patterns.iter().all(|p| extensions.iter().any(|ext| p.eq_ignore_ascii_case(ext))));
+    }
+
+    /// Browse in File > Import offers what the command reads: only Audio… reads any audio file (#728).
+    #[test]
+    fn each_import_offers_the_files_it_reads() {
+        let imports: Vec<_> = soundcraft_engine::command_specs().iter().filter(|c| c.menu == ["File", "Import"]).map(|c| c.id).collect();
+        for (id, ext) in [
+            ("file.import_audio", "wav"),
+            ("file.import_aaf", "omf"),
+            ("file.import_midi", "mid"),
+            ("file.import_video", "mov"),
+            ("file.import_video", "mkv"),
+            ("file.import_session_data", "scraft"),
+            ("file.import_clip_groups", "scgrp"),
+        ] {
+            assert!(imports.contains(&id), "{id} is in the menu");
+            assert!(super::open_filter(id, &[]).1.contains(&ext), "{id} offers .{ext} files");
+        }
+        for id in imports {
+            assert_eq!(super::open_filter(id, &[]).1.contains(&"wav"), id == "file.import_audio", "{id}");
+        }
+        assert_eq!(super::open_filter("mix.load_plugin_preset", &["vstpreset"]).1, ["vstpreset"]);
+    }
+
+    /// Import and Export of a look are not menu commands, so the tests above and below don't reach them.
+    #[test]
+    fn a_look_is_picked_and_saved_as_a_theme_file() {
+        assert_eq!(super::open_filter("ui.theme.import", &[]).1, ["json"]);
+        assert_eq!(super::save_filter("ui.theme.export").map(|(_, extensions)| extensions), Some(&["json"][..]));
+    }
 
     #[test]
     fn relaunch_args_replace_internal_flags_without_touching_file_names() {
@@ -797,7 +961,7 @@ mod tests {
             .into_iter()
             .map(OsString::from)
             .collect::<Vec<_>>();
-        let out = relaunch_arguments(&args, Some(Path::new("new autosave")));
+        let out = relaunch_arguments(&args, &SessionHandover::Recover("new autosave".into()));
         let text = out.iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>();
         assert_eq!(text.iter().filter(|arg| arg.as_ref() == "--gpu-restarted").count(), 1);
         assert!(!text.iter().any(|arg| arg.as_ref() == "--simulate-device-loss"));
@@ -813,7 +977,7 @@ mod tests {
     #[test]
     fn a_nightly_relaunch_keeps_its_profile_header_first() {
         let args = ["--demo", "song.scraft"].into_iter().map(OsString::from).collect::<Vec<_>>();
-        let out = recovery_process_arguments(Some(Path::new("nightly profile")), &args, Some(Path::new("autosave dir")));
+        let out = recovery_process_arguments(Some(Path::new("nightly profile")), &args, &SessionHandover::Recover("autosave dir".into()));
         let text = out.iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>();
         assert_eq!(
             text[..5],
@@ -824,6 +988,19 @@ mod tests {
         let separator = text.iter().position(|arg| arg.as_ref() == "--");
         assert!(matches!((separator, internal), (Some(separator), Some(internal)) if internal > separator), "{text:?}");
         assert!(text.windows(2).any(|pair| pair == ["--gpu-recover", "autosave dir"]), "{text:?}");
+    }
+
+    /// The session open at the loss may not be the one the app was started with.
+    #[test]
+    fn a_relaunch_opens_the_saved_session_and_not_the_files_of_the_first_launch() {
+        let parse = |args: Vec<OsString>| crate::launch_args::parse(crate::launch_args::command_for_profile(false), args).unwrap();
+        let first = ["--no-audio", "started with.scraft"].map(OsString::from);
+        let child = relaunch_arguments(&first, &SessionHandover::Open("opened later.scraft".into()));
+        let args = parse(child.clone());
+        assert!(args.gpu_restarted && args.no_audio && args.gpu_recover.is_none());
+        assert_eq!(args.gpu_reopen.as_deref(), Some(Path::new("opened later.scraft")));
+        let args = parse(relaunch_arguments(&child, &SessionHandover::Nothing));
+        assert!(args.gpu_restarted && args.gpu_reopen.is_none(), "an earlier hand-over is not repeated");
     }
 
     #[test]
@@ -837,6 +1014,29 @@ mod tests {
         assert_eq!(titles("Song — SoundCraft"), 1);
         assert_eq!(titles("Song — SoundCraft"), 0);
         assert_eq!(titles("Song * — SoundCraft"), 1);
+    }
+
+    /// The save dialog keeps the extension of the name its command suggests: a filter for other files would replace it.
+    #[test]
+    fn each_save_dialog_offers_the_kind_of_file_its_command_writes() {
+        let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, super::Services::default());
+        for id in [
+            "session.save_as",
+            "session.save_copy",
+            "session.save_template",
+            "file.export_selected_tracks_as_session",
+            "file.export_sibelius",
+            "file.print_score",
+            "file.export_clip_groups",
+            "track.save_preset",
+        ] {
+            assert!(app.dialogs.open_for_command(&app.engine, id), "{id}");
+            let Some(soundcraft_ui_egui::dialogs::Dialog::PathPrompt { path, .. }) = &app.dialogs.open else {
+                panic!("{id}: {:?}", app.dialogs.open)
+            };
+            let suggested = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str);
+            assert_eq!(super::save_filter(id).map_or(&[][..], |(_, extensions)| extensions), suggested.as_slice(), "{id}");
+        }
     }
 }
 

@@ -9,8 +9,21 @@ use std::sync::OnceLock;
 pub fn fixture_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
+        // The test harness: scans read only this folder and `CLAP_PATH`, never the machine's
+        // installed plugins.
+        soundcraft_clap_host::set_system_folders(false);
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clap-host/tests/fixture/Cargo.toml");
-        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clap-fixture-target");
+        // Integration tests get a temp folder from Cargo; unit tests (another crate's) don't, so
+        // they use one beside their own binary (`target/<profile>/deps/..`), which `cargo clean`
+        // clears, rather than the system's temp folder.
+        let tmp = option_env!("CARGO_TARGET_TMPDIR").map_or_else(
+            || {
+                let exe = std::env::current_exe().expect("the test binary's path");
+                exe.parent().and_then(Path::parent).map_or_else(std::env::temp_dir, |profile| profile.join("tmp"))
+            },
+            PathBuf::from,
+        );
+        let target = tmp.join("clap-fixture-target");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let st = Command::new(cargo)
             .args(["build", "--quiet", "--manifest-path"])
@@ -29,7 +42,7 @@ pub fn fixture_dir() -> &'static Path {
             "libclap_fixture.so"
         };
         let built = target.join("debug").join(lib);
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("clap-fixture-install-{}", std::process::id()));
+        let dir = tmp.join(format!("clap-fixture-install-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         if cfg!(target_os = "macos") {
             // Install as a real macOS bundle to exercise bundle resolution.
@@ -40,7 +53,7 @@ pub fn fixture_dir() -> &'static Path {
             std::fs::create_dir_all(dir.join("vendor")).unwrap();
             std::fs::copy(&built, dir.join("vendor/Fixture.clap")).unwrap();
         }
-        assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 5);
+        assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 8);
         dir
     })
 }

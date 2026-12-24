@@ -34,9 +34,12 @@ pub(crate) struct LaunchArgs {
     /// Internal: autosave folder to recover after a graphics-device process restart
     #[arg(long, hide = true, value_name = "DIR")]
     pub(crate) gpu_recover: Option<PathBuf>,
-    /// Internal: simulate a graphics device loss after this many seconds
+    /// Internal: session file to open after a graphics-device process restart, instead of the files given
+    #[arg(long, hide = true, value_name = "FILE")]
+    pub(crate) gpu_reopen: Option<PathBuf>,
+    /// Internal: simulate a graphics device loss after this many seconds; given again, in the next window too
     #[arg(long, hide = true, value_name = "SECS")]
-    pub(crate) simulate_device_loss: Option<f64>,
+    pub(crate) simulate_device_loss: Vec<f64>,
     #[command(flatten)]
     control: ControlServerArgs,
     /// The port the control server starts on, from `control` ([`control_port`]).
@@ -151,12 +154,12 @@ mod tests {
         let a = parse_args(&["--gpu-restarted", "--gpu-recover", "autosave dir", "--simulate-device-loss", "0.5"]).unwrap();
         assert!(a.gpu_restarted);
         assert_eq!(a.gpu_recover, Some(PathBuf::from("autosave dir")));
-        assert_eq!(a.simulate_device_loss, Some(0.5));
+        assert_eq!(a.simulate_device_loss, [0.5]);
         let equals = parse_args(&["--gpu-recover=autosave dir", "--simulate-device-loss=0.5"]).unwrap();
         assert_eq!(equals.gpu_recover, Some(PathBuf::from("autosave dir")));
-        assert_eq!(equals.simulate_device_loss, Some(0.5));
+        assert_eq!(equals.simulate_device_loss, [0.5]);
         let help = command().render_help().to_string();
-        for hidden in ["--gpu-restarted", "--gpu-recover", "--simulate-device-loss"] {
+        for hidden in ["--gpu-restarted", "--gpu-recover", "--gpu-reopen", "--simulate-device-loss"] {
             assert!(!help.contains(hidden), "{hidden}: {help}");
         }
     }

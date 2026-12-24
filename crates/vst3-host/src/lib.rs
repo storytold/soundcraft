@@ -30,7 +30,15 @@
 //! closing it hides it until the link tears it down); on Linux and the BSDs it is embedded into
 //! an X11 window of ours (`kPlatformTypeX11EmbedWindowID`, through XWayland on Wayland desktops),
 //! and the frame is also the view's `Linux::IRunLoop`, whose descriptors and timers the handle's
-//! `idle` services.
+//! `idle` services. On macOS and Windows, when the view `canResize`, the window gets a resize
+//! handle: user resizes are constrained live by `checkSizeConstraint` (the window delegate's
+//! `windowWillResize:toSize:` / `WM_SIZING`) and applied with `onSize` once the window has its
+//! new size (`windowDidResize:` / `WM_SIZE`); the zoom button zooms to a constrained size. Window
+//! notifications caused by the host's own resizes (a plugin's `resizeView`, or snapping the
+//! window to a constrained size) are not negotiated again, and `resizeView` is accepted only
+//! from the attached view and refused (`kResultFalse`) while another one is in progress, so
+//! neither side can make resizes recurse. X11 windows keep the plugin's size. Content scaling
+//! (`IPlugViewContentScaleSupport`) is not hosted yet.
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
 //! main thread while the instance processes on the audio thread (VST3's own threading model:
 //! the controller and its views live on the UI thread). Parameter edits made in the editor
@@ -49,12 +57,18 @@ pub mod scan;
 #[allow(unsafe_code)]
 mod ffi;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod isolated;
+#[cfg(not(target_arch = "wasm32"))]
+mod load_error;
+#[cfg(not(target_arch = "wasm32"))]
 mod plugin;
+mod preset;
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use plugin::Vst3Plugin;
+pub use preset::{PRESET_HEAD, preset_dirs, preset_is_for, preset_state};
 
 use soundcraft_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
@@ -80,7 +94,7 @@ pub fn parse_id(id: &str) -> Option<[u8; 16]> {
 }
 
 /// One plugin found by a scan.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Vst3Descriptor {
     /// SoundCraft id: `vst3:<class_id>`.
     pub id: String,
@@ -116,10 +130,13 @@ pub enum Vst3Error {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, Vst3Descriptor, Vst3Error, ffi, registry};
+    use super::{Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState, Vst3Descriptor, Vst3Error, ffi, registry};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         registry::cached()
+    }
+    pub fn published_version() -> u64 {
+        registry::published_version()
     }
     pub fn scan() -> Vec<Vst3Descriptor> {
         registry::scan()
@@ -127,8 +144,50 @@ mod api {
     pub fn rescan() -> Vec<Vst3Descriptor> {
         registry::rescan()
     }
+    pub fn scan_new() -> Vec<Vst3Descriptor> {
+        registry::scan_new()
+    }
+    pub fn scan_reporting(all: bool) -> ScanRead {
+        registry::scan_reporting(all)
+    }
+    pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
+        registry::rescan_file(path)
+    }
+    pub fn set_search_dirs(dirs: Vec<PathBuf>) {
+        registry::set_search_dirs(dirs);
+    }
+    pub fn forget_unsearched() {
+        registry::forget_unsearched();
+    }
+    pub fn set_user_path_check(check: fn(&Path) -> bool) {
+        registry::set_user_path_check(check);
+    }
+    pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+        registry::search_dirs()
+    }
+    pub fn scan_failures() -> Vec<(PathBuf, String)> {
+        registry::scan_failures()
+    }
+    pub fn scan_in_background() -> ScanState {
+        registry::scan_in_background()
+    }
+    pub fn scan_running() -> bool {
+        registry::scan_running()
+    }
+    pub fn scans_in_process() -> bool {
+        !crate::isolated::enabled()
+    }
+    pub fn scan_progress() -> Option<(usize, usize)> {
+        registry::scan_progress()
+    }
+    pub fn is_scanned() -> bool {
+        registry::is_scanned()
+    }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
+    }
+    pub fn set_system_folders(on: bool) {
+        registry::set_system_folders(on);
     }
     pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
         registry::scan_paths(dirs)
@@ -142,17 +201,24 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn mono_to_stereo(id: &str) -> bool {
+        registry::mono_to_stereo(id)
+    }
     pub fn shutdown() {
+        crate::isolated::stop_helpers();
         ffi::exit_modules();
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, Vst3Descriptor, Vst3Error};
+    use super::{Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState, Vst3Descriptor, Vst3Error};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         Some(Vec::new())
+    }
+    pub fn published_version() -> u64 {
+        0
     }
     pub fn scan() -> Vec<Vst3Descriptor> {
         Vec::new()
@@ -160,9 +226,43 @@ mod api {
     pub fn rescan() -> Vec<Vst3Descriptor> {
         Vec::new()
     }
+    pub fn scan_new() -> Vec<Vst3Descriptor> {
+        Vec::new()
+    }
+    pub fn scan_reporting(_all: bool) -> ScanRead {
+        ScanRead::default()
+    }
+    pub fn rescan_file(_path: &Path) -> Result<usize, Vst3Error> {
+        Err(Vst3Error::Unsupported)
+    }
+    pub fn set_search_dirs(_dirs: Vec<PathBuf>) {}
+    pub fn forget_unsearched() {}
+    pub fn set_user_path_check(_check: fn(&Path) -> bool) {}
+    pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+        (Vec::new(), Vec::new())
+    }
+    pub fn scan_failures() -> Vec<(PathBuf, String)> {
+        Vec::new()
+    }
+    pub fn scan_in_background() -> ScanState {
+        ScanState::Ready(Vec::new())
+    }
+    pub fn scan_running() -> bool {
+        false
+    }
+    pub fn scans_in_process() -> bool {
+        false
+    }
+    pub fn scan_progress() -> Option<(usize, usize)> {
+        None
+    }
+    pub fn is_scanned() -> bool {
+        true
+    }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
     }
+    pub fn set_system_folders(_on: bool) {}
     pub fn scan_paths(_dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
         Vec::new()
     }
@@ -175,11 +275,14 @@ mod api {
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
         None
     }
+    pub fn mono_to_stereo(_id: &str) -> bool {
+        false
+    }
     pub fn shutdown() {}
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
-/// [`add_search_dir`]. Scanned on first call (loads each binary and reads its factory, but
+/// [`add_search_dir`] or [`set_search_dirs`]. Scanned on first call (loads each binary and reads its factory, but
 /// creates no plugin instances), then cached in memory.
 pub fn scan() -> Vec<Vst3Descriptor> {
     api::scan()
@@ -190,10 +293,118 @@ pub fn rescan() -> Vec<Vst3Descriptor> {
     api::rescan()
 }
 
-/// Adds a folder to the search path and merges its plugins into the cache. Returns how many
-/// plugins the folder holds.
+/// Scans for new and changed plugin files only: a file already read whose modified time hasn't changed is not read
+/// again. The first scan reads everything.
+pub fn scan_new() -> Vec<Vst3Descriptor> {
+    api::scan_new()
+}
+
+/// [`scan_new`], or with `all` [`rescan`], saying what it took in (how many files, and the plugins they hold) rather
+/// than listing the whole catalog.
+pub fn scan_reporting(all: bool) -> ScanRead {
+    api::scan_reporting(all)
+}
+
+/// What a scan took in: the plugin files it read or the helpers' cache answered for, how many plugins they hold and
+/// how many of them couldn't be loaded. A file kept from an earlier scan, unchanged, isn't counted (nor is a failure
+/// kept with it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanRead {
+    pub files: usize,
+    pub plugins: usize,
+    /// How many of those files couldn't be loaded.
+    pub failures: usize,
+}
+
+/// Reads one plugin file again, whatever its modified time, unless it changed while its code is loaded (then it isn't
+/// read, and the error says a restart is needed): how many plugins it holds, or why it failed.
+pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
+    api::rescan_file(path)
+}
+
+/// Sets the folders searched on top of the standard ones (those [`add_search_dir`] added stay). Nothing is scanned
+/// here: the next scan reads new folders, and drops the plugins found only in removed ones ([`forget_unsearched`] drops
+/// them at once).
+pub fn set_search_dirs(dirs: Vec<PathBuf>) {
+    api::set_search_dirs(dirs);
+}
+
+/// Drops the plugins (and failures) found in folders no longer searched, reading and loading nothing: a removed
+/// folder's plugins leave the list without a scan. Waits for a scan that is reading.
+pub fn forget_unsearched() {
+    api::forget_unsearched();
+}
+
+/// Sets the check a scan applies to the user's folders ([`set_search_dirs`]) and to each plugin file in them, on the
+/// thread that scans: one it refuses is neither walked nor loaded (what an earlier scan found there is kept as it
+/// was). The standard folders and [`add_search_dir`]'s are not checked. Set once; later calls change nothing.
+pub fn set_user_path_check(check: fn(&Path) -> bool) {
+    api::set_user_path_check(check);
+}
+
+/// The standard folders searched, and the added ones.
+pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    api::search_dirs()
+}
+
+/// The files the scans couldn't load, with the reason, sorted by path.
+pub fn scan_failures() -> Vec<(PathBuf, String)> {
+    api::scan_failures()
+}
+
+/// Where [`scan_in_background`] got to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScanState {
+    /// The scan is done: every plugin found.
+    Ready(Vec<Vst3Descriptor>),
+    /// Still scanning: `done` of `total` files so far (`total` is 0 until the files are listed).
+    Scanning { done: usize, total: usize },
+}
+
+/// For the UI thread: the plugins if the scan is done, otherwise how far it got, never waiting
+/// on a plugin. With helper processes ([`isolated::enable`]) the first call starts the scan on a
+/// background thread; without them it scans here, like [`scan`].
+pub fn scan_in_background() -> ScanState {
+    api::scan_in_background()
+}
+
+/// A scan is running, or started on the background thread and not finished. False again once
+/// the scan stored its list, and also when it ended without one, so a caller waiting for the
+/// list can stop waiting.
+pub fn scan_running() -> bool {
+    api::scan_running()
+}
+
+/// Scans load plugins in this process: [`isolated::enable`] was not called, so
+/// [`scan_in_background`] scans on the calling thread and returns only once every plugin has
+/// loaded. A UI should say so before it starts one, because its window stops drawing meanwhile.
+pub fn scans_in_process() -> bool {
+    api::scans_in_process()
+}
+
+/// How far a scan that is already running got, as `(done, total)`. `None` when none is running.
+/// Unlike [`scan_in_background`], this never starts a scan.
+pub fn scan_progress() -> Option<(usize, usize)> {
+    api::scan_progress()
+}
+
+/// Whether a scan has stored its list. Copies nothing and never starts a scan, unlike [`cached`].
+pub fn is_scanned() -> bool {
+    api::is_scanned()
+}
+
+/// Adds a folder to the search path and returns how many plugins the files read hold (a file that changed while its
+/// code is loaded isn't read again, and isn't counted). A cached scan takes the folder's plugins now; with none
+/// cached, every root is scanned now, this folder's files kept as just read.
 pub fn add_search_dir(dir: &Path) -> usize {
     api::add_search_dir(dir)
+}
+
+/// Whether scans read the machine's standard plugin folders (on by default). A test harness
+/// turns them off, so tests load only fixtures and the `..._PATH` folders, never the installed
+/// plugins; changing it forgets the cached scan.
+pub fn set_system_folders(on: bool) {
+    api::set_system_folders(on);
 }
 
 /// Scans the given folders without touching the cache.
@@ -206,11 +417,20 @@ pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     api::cached()
 }
 
+/// How many times the list of the last scan was replaced: a window that shows the catalog compares two of these to see
+/// that a scan, run from anywhere (a menu's background scan, a script's rescan), published again, whatever it found.
+pub fn published_version() -> u64 {
+    api::published_version()
+}
+
 /// Shuts plugin hosting down: runs the module exit of every loaded binary that has no live
 /// instance left, each on the thread that loaded it; later loads fail. Call it on the main
 /// thread once the plugin instances are gone, before the process exits. Without it the exits
 /// run from an exit handler, by which time some plugins have already torn down state they need
-/// (HALion Sonic crashes in its module exit after it has been used).
+/// (HALion Sonic crashes in its module exit after it has been used). It also stops the scan helper
+/// processes that are running and starts no more, so a plugin stuck while loading cannot outlive
+/// the app (the helpers' time limit runs only in the app that started them); the scans that were
+/// using them end with their files unread, which the next launch reads again.
 pub fn shutdown() {
     api::shutdown()
 }
@@ -251,6 +471,33 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
 }
 
+/// Whether a `vst3:<class id>` plugin turns a mono input into a stereo output. Learned with its
+/// [`plugin_info`]; false for one that can't be loaded.
+pub fn mono_to_stereo(id: &str) -> bool {
+    api::mono_to_stereo(id)
+}
+
+/// Whether this thread may ask a VST3 plugin to turn text into a value. The plugin's parser is
+/// main-thread only (`IEditController::getParamValueByString`), so elsewhere the answer is always "no value".
+pub fn param_text_on_this_thread() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ffi::on_main_thread()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        true
+    }
+}
+
+// Scans release the registry while walking folders and reading files. Keep other tests out of
+// the same registry until the scan and any restoration of its previous contents are complete.
+#[cfg(test)]
+fn registry_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,6 +524,8 @@ mod tests {
 
     #[test]
     fn garbage_files_are_errors_not_crashes() {
+        // The unknown ids below are looked up by a scan: of the test folders only.
+        set_system_folders(false);
         let d = std::env::temp_dir().join(format!("soundcraft-vst3-garbage-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let arch = if cfg!(target_os = "macos") {
@@ -302,6 +551,7 @@ mod tests {
             assert!(load_bundle(&d.join(f)).is_err(), "{f}");
         }
         assert!(scan_paths(std::slice::from_ref(&d)).is_empty());
+        let _guard = registry_test_guard();
         let missing = "vst3:00000000000000000000000000000000";
         assert!(create(missing).is_none());
         assert!(plugin_info(missing).is_none());
@@ -321,6 +571,9 @@ mod tests {
         let msg = load_bundle(&f).err().map(|e| e.to_string()).unwrap_or_default();
         let reason = msg.split_once("failed: ").map_or("", |(_, r)| r.trim());
         assert!(!reason.is_empty(), "no reason in: {msg}");
+        if cfg!(windows) {
+            assert!(msg.contains("is damaged"), "nothing on what is wrong: {msg}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
