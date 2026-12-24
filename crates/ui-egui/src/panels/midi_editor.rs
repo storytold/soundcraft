@@ -1498,6 +1498,14 @@ fn drop_erase_drag(app: &mut SoundApp) {
     }
 }
 
+/// [`drop_erase_drag`], if the clip's notes are no longer what they were in `before`.
+pub(crate) fn drop_erase_if_changed(app: &mut SoundApp, before: &Session) {
+    let Some(id) = app.midi.clip else { return };
+    if clip_notes(before, id) != clip_notes(app.engine.session(), id) {
+        drop_erase_drag(app);
+    }
+}
+
 /// Tell the user, on the status line and to screen readers, that an Erase drag was dropped.
 fn say_erase_dropped(app: &mut SoundApp) {
     let words = crate::localization::text("The notes changed during the drag; nothing was erased").to_string();
