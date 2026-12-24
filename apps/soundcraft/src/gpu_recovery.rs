@@ -12,6 +12,9 @@ use std::time::Duration;
 /// that keeps happening is more likely to be a driver or adapter state this process cannot leave.
 const IN_PROCESS_RESTARTS: u32 = 2;
 
+/// Further windows tried here when the session's unsaved work could not be kept for a new process.
+const RESTARTS_FOR_UNKEPT_WORK: u32 = 3;
+
 /// A window that ran this long had recovered: a loss after it is counted as the first again.
 const RECOVERED_AFTER: Duration = Duration::from_secs(180);
 
@@ -32,13 +35,14 @@ pub(crate) struct Recovery {
     losses: u32,
     runs: u32,
     relaunched: bool,
+    unkept: u32,
 }
 
 impl Recovery {
     /// `relaunched` is set in the child process after the process fallback, so that fallback is
     /// used at most once unless a window has recovered since.
     pub(crate) fn new(relaunched: bool) -> Self {
-        Self { losses: 0, runs: 0, relaunched }
+        Self { losses: 0, runs: 0, relaunched, unkept: 0 }
     }
 
     /// Start one window run and return the loss watch to install on its device.
@@ -59,6 +63,7 @@ impl Recovery {
         if ran_for >= RECOVERED_AFTER {
             self.losses = 0;
             self.relaunched = false;
+            self.unkept = 0;
         }
         self.losses = self.losses.saturating_add(1);
         if self.losses <= IN_PROCESS_RESTARTS {
@@ -73,6 +78,18 @@ impl Recovery {
     /// The window or graphics device could not be created on a recovery attempt.
     pub(crate) fn restart_failed(&self) -> Action {
         if self.relaunched { Action::GiveUp } else { Action::Relaunch }
+    }
+
+    /// Whether this process goes on only because it holds unsaved work that could not be kept.
+    pub(crate) fn is_keeping_work(&self) -> bool {
+        self.unkept > 0
+    }
+
+    /// This process should end, but only it holds the unsaved work: try a few more windows, so
+    /// the user can still save it.
+    pub(crate) fn work_not_kept(&mut self) -> Action {
+        self.unkept = self.unkept.saturating_add(1);
+        if self.unkept <= RESTARTS_FOR_UNKEPT_WORK { Action::RetryInProcess } else { Action::GiveUp }
     }
 }
 
@@ -215,6 +232,15 @@ mod tests {
         let mut child = Recovery::new(true);
         child.begin_run();
         assert!(child.is_retry(), "the relaunched process's first window is already a recovery attempt");
+    }
+
+    #[test]
+    fn unkept_work_gets_more_windows_here_but_not_forever() {
+        let mut recovery = Recovery::new(false);
+        assert_eq!(recovery.work_not_kept(), Action::RetryInProcess);
+        assert!((0..8).any(|_| recovery.work_not_kept() == Action::GiveUp));
+        recovery.device_lost(Duration::from_secs(3600));
+        assert_eq!(recovery.work_not_kept(), Action::RetryInProcess, "a window that recovered counts again");
     }
 
     #[test]

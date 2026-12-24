@@ -137,16 +137,46 @@ impl SoundApp {
     }
 
     /// Close this session for a replacement process, and say what that process opens: the unsaved
-    /// work, or the session file when nothing was unsaved or the work could not be kept.
-    pub fn hand_over_session(&mut self) -> crate::SessionHandover {
-        self.close_autosave();
-        if let Some(dir) = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::kept) {
-            crate::SessionHandover::Recover(dir)
-        } else if let Some(path) = &self.engine.path {
-            crate::SessionHandover::Open(path.into())
-        } else {
-            crate::SessionHandover::Nothing
+    /// work, or the session file when nothing was unsaved. `None` when the unsaved work could not
+    /// be kept where that process finds it: only this one holds it then, so the session stays open.
+    pub fn hand_over_session(&mut self) -> Option<crate::SessionHandover> {
+        let keep = self.finish_take_for_close();
+        if keep {
+            self.capture_plugin_states();
+            if !self.write_autosave() {
+                return None;
+            }
         }
+        self.release_autosave(keep);
+        if let Some(w) = &self.autosaver {
+            let _ = w.flush();
+        }
+        if !keep {
+            return Some(self.engine.path.as_ref().map_or(crate::SessionHandover::Nothing, |path| crate::SessionHandover::Open(path.into())));
+        }
+        let kept = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::kept);
+        let found = self.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
+        if let Some(dir) = kept.filter(|dir| found.iter().any(|left| &left.dir == dir)) {
+            return Some(crate::SessionHandover::Recover(dir));
+        }
+        // The next frame writes it to a new folder.
+        self.autosaved_rev = 0;
+        None
+    }
+
+    /// Copy the open session, unsaved changes included, into a new folder in `parent`, for a
+    /// process that must end although its autosave can't be written. Returns the session file.
+    pub fn save_unkept_session(&mut self, parent: &std::path::Path) -> Option<std::path::PathBuf> {
+        self.capture_plugin_states();
+        let root = soundcraft_engine::autosave::create_unique_folder(parent, "SoundCraft-unsaved")
+            .inspect_err(|e| log::error!("{}: {e}", parent.display()))
+            .ok()?;
+        let w = soundcraft_engine::autosave::Autosaver::new(root);
+        w.write(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone());
+        w.flush().inspect_err(|e| log::error!("the unsaved session could not be copied: {e}")).ok()?;
+        w.close(true);
+        w.flush().ok()?;
+        w.kept().map(|dir| dir.join("session.scraft"))
     }
 
     /// With no autosave folder nothing can keep the plan of a take waiting to be placed, and no
@@ -200,11 +230,7 @@ impl SoundApp {
     /// without it nothing knows where to place the take. (With no autosave folder nothing stays:
     /// Stop and a session switch drop that plan, [`Self::drop_plan_without_autosave`].)
     pub fn close_autosave(&mut self) {
-        let recording = self.engine.transport.recording;
-        if recording {
-            self.stop_play_unasked();
-        }
-        let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested));
+        let keep = self.finish_take_for_close();
         if keep {
             self.capture_plugin_states();
             self.write_autosave();
@@ -213,6 +239,16 @@ impl SoundApp {
         if let Some(w) = &self.autosaver {
             let _ = w.flush();
         }
+    }
+
+    /// Finish a take still recording before the session closes, and say whether the session's
+    /// autosave has to stay (see [`Self::close_autosave`]).
+    fn finish_take_for_close(&mut self) -> bool {
+        let recording = self.engine.transport.recording;
+        if recording {
+            self.stop_play_unasked();
+        }
+        self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested))
     }
 
     /// Run part of a frame. If it panics, the session is autosaved (once per change) and the app

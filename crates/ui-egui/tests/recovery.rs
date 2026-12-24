@@ -188,17 +188,50 @@ fn a_replacement_process_gets_the_unsaved_work_or_the_saved_session() {
     app.run("track.new", json!({"name": "Vocal"})).unwrap();
     app.run("session.save_as", json!({"path": file})).unwrap();
     assert_eq!(app.prepare_graphics_restart(), GraphicsRestartSave::NoChanges);
-    assert_eq!(app.hand_over_session(), SessionHandover::Open(app.engine.path.clone().unwrap().into()));
+    assert_eq!(app.hand_over_session(), Some(SessionHandover::Open(app.engine.path.clone().unwrap().into())));
 
     app.run("track.new", json!({"name": "Bass"})).unwrap();
     app.prepare_graphics_restart();
-    let SessionHandover::Recover(kept) = app.hand_over_session() else { panic!("unsaved work is recovered") };
+    let Some(SessionHandover::Recover(kept)) = app.hand_over_session() else { panic!("unsaved work is recovered") };
     let left = leftovers(&root);
     assert!(left.iter().any(|l| l.dir == kept), "the replacement process can recover it: {left:?}");
     drop(app);
     let mut next = launch(&root);
     assert!(next.recover(&left[0]));
     assert!(next.engine.session().track_by_name("Bass").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without an autosave of the newest changes a replacement process would open older work.
+#[test]
+fn unsaved_work_that_cannot_be_autosaved_is_not_handed_over() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-unkept");
+    let root = dir.join("Autosave");
+    let mut app = launch(&root);
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    app.run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+    app.run("track.new", json!({"name": "Bass"})).unwrap();
+    std::fs::write(&root, "a file where the folder goes").unwrap();
+    assert_eq!(app.prepare_graphics_restart(), GraphicsRestartSave::Failed);
+    assert_eq!(app.hand_over_session(), None);
+    assert!(app.engine.is_dirty() && app.engine.session().track_by_name("Bass").is_some(), "the session stays open");
+
+    let copy = app.save_unkept_session(&dir).expect("a copy elsewhere");
+    let mut next = launch(&dir.join("Other"));
+    next.run("session.open", json!({"path": copy})).unwrap();
+    assert!(next.engine.session().track_by_name("Bass").is_some());
+
+    // An older autosave doesn't stand in for the newest changes.
+    std::fs::remove_file(&root).unwrap();
+    assert_eq!(app.prepare_graphics_restart(), GraphicsRestartSave::Written);
+    let kept = std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path().join("session.scraft");
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::create_dir(&kept).unwrap();
+    app.run("track.new", json!({"name": "Keys"})).unwrap();
+    assert_eq!(app.hand_over_session(), None);
+    std::fs::remove_dir(&kept).unwrap();
+    assert!(matches!(app.hand_over_session(), Some(SessionHandover::Recover(_))), "it is once the autosave works again");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

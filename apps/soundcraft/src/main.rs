@@ -91,12 +91,10 @@ impl eframe::App for App {
                 if let Some(app) = self.app.borrow_mut().as_mut() {
                     let key = match app.prepare_graphics_restart() {
                         GraphicsRestartSave::Written => {
-                            "The graphics device was reset. Your changes were autosaved; SoundCraft is reopening its window."
+                            "The graphics device was reset, so SoundCraft reopened its window. Your changes were autosaved."
                         }
-                        GraphicsRestartSave::NoChanges => "The graphics device was reset. SoundCraft is reopening its window.",
-                        GraphicsRestartSave::Unavailable | GraphicsRestartSave::Failed => {
-                            "The graphics device was reset. SoundCraft is reopening its window, but the latest changes could not be autosaved."
-                        }
+                        GraphicsRestartSave::NoChanges => "The graphics device was reset, so SoundCraft reopened its window.",
+                        GraphicsRestartSave::Unavailable | GraphicsRestartSave::Failed => CHANGES_NOT_AUTOSAVED,
                     };
                     app.ui.status = app.ui.language.text(key).to_owned();
                 }
@@ -482,24 +480,27 @@ fn native_options(window_size: [f32; 2], maximized: bool, _forced_x11: bool) -> 
 
 /// The final process cleanup after recovery has decided not to open another window in this
 /// process. This is the normal `App::on_exit` cleanup, delayed because recovery closes are not exits.
-/// Returns what a replacement process opens: asked of the session itself, so it holds however many
-/// windows failed in between.
-fn finish_after_recovery(shared: &SharedApp, env: &Env, logger: Option<&'static logging::AppLogger>) -> SessionHandover {
-    let mut handover = SessionHandover::Nothing;
+/// The session was handed over before ([`SoundApp::hand_over_session`]) or can't be kept.
+fn finish_after_recovery(shared: &SharedApp, env: &Env, logger: Option<&'static logging::AppLogger>) {
     if let Some(app) = shared.borrow_mut().as_mut() {
-        handover = app.hand_over_session();
         save_prefs(env, &app.ui);
         if let Some(logger) = logger {
             logger.report_audio_thread();
         }
         app.set_player(None);
         soundcraft_engine::shutdown_plugin_hosts();
-        app.start_pending_update();
         app.services.run_exit_hook();
     }
     // Before a replacement process starts: on the same port it writes its own token to that file.
     control_server::remove_token();
-    handover
+}
+
+/// Start the helper of an update that waits for SoundCraft to close: only when no replacement
+/// process follows, which would be open while the helper installs.
+fn start_pending_update(shared: &SharedApp) {
+    if let Some(app) = shared.borrow_mut().as_mut() {
+        app.start_pending_update();
+    }
 }
 
 fn recovery_text(shared: &SharedApp, key: &str) -> String {
@@ -528,27 +529,65 @@ fn report_graphics_failure(message: &str) {
     }
 }
 
-const RECOVERY_RELAUNCH_FAILED: &str = "SoundCraft could not reopen its window after the graphics device was lost. Unsaved changes were autosaved when possible and will be offered for recovery the next time SoundCraft starts.";
-const RECOVERY_REPEATED_LOSS: &str = "SoundCraft's graphics device was lost repeatedly, so SoundCraft must close. Unsaved changes were autosaved when possible and will be offered for recovery the next time SoundCraft starts.";
-const RECOVERY_RECREATE_FAILED: &str = "SoundCraft could not recreate its graphics device, so SoundCraft must close. Unsaved changes were autosaved when possible and will be offered for recovery the next time SoundCraft starts.";
+const CHANGES_NOT_AUTOSAVED: &str =
+    "The graphics device was reset, so SoundCraft reopened its window. The latest changes could not be autosaved: save the session now.";
+const RECOVERY_RELAUNCH_FAILED: &str = "SoundCraft could not reopen its window after the graphics device was lost.";
+const RECOVERY_REPEATED_LOSS: &str = "SoundCraft's graphics device was lost repeatedly, so SoundCraft must close.";
+const RECOVERY_RECREATE_FAILED: &str = "SoundCraft could not recreate its graphics device, so SoundCraft must close.";
+
+/// What became of the session's unsaved work when no further window opens.
+enum UnsavedWork {
+    /// None, or it is in the autosave folder.
+    Kept,
+    /// Only copied to this session file.
+    Copied(std::path::PathBuf),
+    Lost,
+}
 
 /// The user-facing terminal graphics failure, translated when the session app is still there.
-fn graphics_terminal_error(shared: &SharedApp, key: &str) -> eframe::Error {
-    let message = recovery_text(shared, key);
+fn graphics_terminal_error(shared: &SharedApp, key: &str, work: &UnsavedWork) -> eframe::Error {
+    let after = match work {
+        UnsavedWork::Kept => {
+            recovery_text(shared, "Any unsaved changes were autosaved and will be offered for recovery the next time SoundCraft starts.")
+        }
+        UnsavedWork::Copied(file) => recovery_text(
+            shared,
+            "Your unsaved changes could not be autosaved, so SoundCraft saved a copy of the session here. Open it and save it somewhere else:\n{file}",
+        )
+        .replace("{file}", &file.display().to_string()),
+        UnsavedWork::Lost => recovery_text(shared, "Your latest unsaved changes could not be saved and are lost."),
+    };
+    let message = format!("{}\n\n{after}", recovery_text(shared, key));
     report_graphics_failure(&message);
     graphics_error(message)
 }
 
+/// Close the session for the end of this process; `None` when only this process holds its unsaved
+/// work. Asked of the session itself, so it holds however many windows failed in between.
+fn hand_over(shared: &SharedApp) -> Option<SessionHandover> {
+    shared.borrow_mut().as_mut().map_or(Some(SessionHandover::Nothing), SoundApp::hand_over_session)
+}
+
 /// Finish this process after its recovery decision: either a replacement process carries the
-/// session on, or this process reports why no further window opens.
-fn relaunch_recovery_process(shared: &SharedApp, env: &Env, logger: Option<&'static logging::AppLogger>, arguments: &[OsString]) -> eframe::Result {
-    let handover = finish_after_recovery(shared, env, logger);
+/// session on, or this process reports why no further window opens. `finish` ends this process's
+/// own records first, so the replacement can start its own.
+fn relaunch_recovery_process(
+    shared: &SharedApp,
+    env: &Env,
+    logger: Option<&'static logging::AppLogger>,
+    arguments: &[OsString],
+    handover: &SessionHandover,
+    finish: impl FnOnce(),
+) -> eframe::Result {
+    finish_after_recovery(shared, env, logger);
+    finish();
     log::warn!("starting a replacement process for the graphics-device recovery");
-    match relaunch_after_gpu_loss(arguments, &handover) {
+    match relaunch_after_gpu_loss(arguments, handover) {
         Ok(()) => Ok(()),
         Err(error) => {
             log::error!("graphics-recovery relaunch failed: {error}");
-            Err(graphics_terminal_error(shared, RECOVERY_RELAUNCH_FAILED))
+            start_pending_update(shared);
+            Err(graphics_terminal_error(shared, RECOVERY_RELAUNCH_FAILED, &UnsavedWork::Kept))
         }
     }
 }
@@ -789,6 +828,7 @@ fn main() -> eframe::Result {
         app
     };
 
+    let finish_nightly = || nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     let result = loop {
         let watch = recovery.begin_run();
         let opened = std::time::Instant::now();
@@ -886,19 +926,36 @@ fn main() -> eframe::Result {
         } else {
             break run;
         };
-        match action {
-            gpu_recovery::Action::RetryInProcess => log::warn!("recreating the window and graphics device in this process"),
-            gpu_recovery::Action::Relaunch => break relaunch_recovery_process(&shared_app, &env, logger, &recovery_arguments),
-            gpu_recovery::Action::GiveUp => {
-                finish_after_recovery(&shared_app, &env, logger);
-                break Err(graphics_terminal_error(&shared_app, gave_up));
+        // Asked before anything is shut down: work that can't be kept for later is only here.
+        let handover = if action == gpu_recovery::Action::RetryInProcess { None } else { hand_over(&shared_app) };
+        let action = if handover.is_some() || action == gpu_recovery::Action::RetryInProcess { action } else { recovery.work_not_kept() };
+        if action == gpu_recovery::Action::RetryInProcess && recovery.is_keeping_work() {
+            if let Some(app) = shared_app.borrow_mut().as_mut() {
+                app.ui.status = app.ui.language.text(CHANGES_NOT_AUTOSAVED).to_owned();
             }
+            // A driver that is still restarting, or a full disk, gets a moment.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        match (action, handover) {
+            (gpu_recovery::Action::Relaunch, Some(handover)) => {
+                break relaunch_recovery_process(&shared_app, &env, logger, &recovery_arguments, &handover, finish_nightly);
+            }
+            (gpu_recovery::Action::GiveUp, handover) => {
+                let work = match shared_app.borrow_mut().as_mut().filter(|_| handover.is_none()) {
+                    None => UnsavedWork::Kept,
+                    Some(app) => app.save_unkept_session(&std::env::temp_dir()).map_or(UnsavedWork::Lost, UnsavedWork::Copied),
+                };
+                finish_after_recovery(&shared_app, &env, logger);
+                start_pending_update(&shared_app);
+                break Err(graphics_terminal_error(&shared_app, gave_up, &work));
+            }
+            _ => log::warn!("recreating the window and graphics device in this process"),
         }
     };
     // A controlled return, even for a handled start-up error. On macOS a window that was created
     // has already finished in its exit hook, so this is then a no-op.
     control_server::remove_token();
-    nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
+    finish_nightly();
     result
 }
 
