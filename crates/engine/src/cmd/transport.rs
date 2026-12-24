@@ -187,12 +187,13 @@ mod tests {
     fn undo_and_redo_leave_the_unlinked_timeline_selection() {
         let mut e = crate::demo::demo_engine();
         e.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
-        let (edited, selected, marked) = (Range::new(1_000, 2_000), Range::new(5_000, 6_000), Range::new(480_000, 960_000));
+        let (edited, selected) = (Range::new(1_000, 2_000), Range::new(5_000, 6_000));
         e.execute("edit.select", &json!({"start": edited.start, "end": edited.end})).unwrap();
         e.execute("track.rename", &json!({"track": "Kick", "name": "Bass drum"})).unwrap();
         e.execute("edit.select", &json!({"start": selected.start, "end": selected.end})).unwrap();
-        e.execute("edit.select", &json!({"start": marked.start, "end": marked.end, "timeline": true})).unwrap();
-        for (id, selection) in [("edit.undo", edited), ("edit.redo", selected), ("edit.undo", edited)] {
+        for (id, selection, start) in [("edit.undo", edited, 480_000), ("edit.redo", selected, 500_000), ("edit.undo", edited, 520_000)] {
+            let marked = Range::new(start, 960_000);
+            e.execute("edit.select", &json!({"start": marked.start, "end": marked.end, "timeline": true})).unwrap();
             e.execute(id, &json!({})).unwrap();
             assert_eq!((crate::playback_range(e.session()), e.session().edit.selection), (marked, selection), "{id}");
         }
