@@ -414,6 +414,20 @@ mod tests {
     }
 
     #[test]
+    fn a_take_keeps_a_note_that_is_too_short_to_end_where_it_begins() {
+        // At 1000% duration one tick plays as ten. The note right before the take isn't deleted, so
+        // it runs a few ticks into the take.
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 1919, "length_ticks": 1})).unwrap();
+        e.session_mut().edit.values.insert(format!("rtp.{}.duration", t.0), 1000.0);
+        crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 48_000, 24_000, Sequence::default()));
+        let end = soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap(), 48_000 * 600);
+        assert!(end > 48_000 && end <= 48_000 + 9 * 25, "{end}");
+    }
+
+    #[test]
     fn a_take_leaves_a_note_alone_that_another_clip_already_ended() {
         let mut e = Engine::default();
         let t = armed(&mut e, "Keys", "none");

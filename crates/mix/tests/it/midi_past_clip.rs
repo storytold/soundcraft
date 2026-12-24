@@ -15,7 +15,10 @@ const BLOCK: usize = 512;
 /// `(samples since the start of the run, pitch, on)`.
 type Heard = Vec<(i64, u8, bool)>;
 
-/// An instrument that writes down the notes it gets.
+/// Stands for the modulation wheel where [`Heard`] has a pitch.
+const CTRL: u8 = 255;
+
+/// An instrument that writes down the notes it gets, and the modulation wheel.
 struct Log {
     inner: Box<dyn Plugin>,
     at: i64,
@@ -50,6 +53,11 @@ impl Plugin for Log {
     }
     fn note_off(&mut self, offset: usize, note: u8) {
         self.push(offset, note, false);
+    }
+    fn midi(&mut self, offset: usize, msg: [u8; 3]) {
+        if msg[..2] == [0xB0, 1] {
+            self.push(offset, CTRL, true);
+        }
     }
 }
 
@@ -323,4 +331,131 @@ fn a_pedal_pressed_as_a_ringing_note_ends_does_not_catch_it() {
     let whole = render_range(&s, Range::new(0, 7 * Q), BLOCK);
     assert!(peak(Q / 2) > 0.01, "the note sounds");
     assert!(whole[0][5 * Q as usize..].iter().all(|x| x.abs() < 1e-4), "and is over after its end");
+}
+
+/// `count` notes of one tick each on other pitches than 60, from tick 0, `at_once` at a time.
+fn crowd(count: usize, at_once: usize) -> Vec<(u8, i64, i64)> {
+    (0..count).map(|i| (61 + (i % 60) as u8, (i / at_once) as i64, 1)).collect()
+}
+
+#[test]
+fn the_note_that_starts_last_goes_on_in_a_crowded_block() {
+    // The first clip has the later note, before or after more events than are put in order at once.
+    // In the third block, so that playback has started by then.
+    let start = 2 * BLOCK as i64;
+    for first in [true, false] {
+        let mut notes = crowd(600, 30);
+        notes.insert(if first { 0 } else { notes.len() }, (60, 18, 1920));
+        let mut rig = Rig::new(&[(start, start + 500, &notes), (start, start + 500, &[(60, 3, 960)])]);
+        let heard: Heard = rig.play(0, 4 * Q).into_iter().filter(|h| h.1 == 60).collect();
+        assert_eq!(heard.iter().filter(|h| h.2).count(), 2, "{first}");
+        let base = rig.s.tempo.samples_to_ticks(start, rig.s.sample_rate);
+        let end = rig.s.tempo.tick_to_samples(base + 18 + 1920, rig.s.sample_rate);
+        assert_eq!(heard.last(), Some(&(end, 60, false)), "{first}");
+    }
+}
+
+#[test]
+fn the_note_that_starts_last_goes_on_in_a_crowd_on_one_sample() {
+    // At this tempo and sample rate two ticks fall on one sample. The later one starts last.
+    let start = 2 * BLOCK as i64;
+    let mut notes = crowd(600, 600);
+    notes.insert(0, (60, 2, 9600));
+    let mut rig = Rig::new(&[(start, start + 100, &notes), (start, start + 100, &[(60, 1, 4800)])]);
+    rig.s.tempo = soundcraft_time::TempoMap::new(999.0, 4, 4).unwrap();
+    rig.s.sample_rate = soundcraft_time::SampleRate::new(8000).unwrap();
+    let base = rig.s.tempo.samples_to_ticks(start, rig.s.sample_rate);
+    let at = |tick| rig.s.tempo.tick_to_samples(base + tick, rig.s.sample_rate);
+    let end = at(9602);
+    assert_eq!(at(1), at(2), "both start on one sample, where the 600 notes end");
+    assert_eq!(rig.play(0, end + 1000).last(), Some(&(end, 60, false)));
+}
+
+#[test]
+fn a_crowded_block_plays_like_short_ones() {
+    let left = crowd(600, 40);
+    let right: Vec<_> = (0..300_i64).map(|i| (60 + (i % 7) as u8, i % 13, 5 + i % 90)).collect();
+    let render = |block: usize| {
+        let mut rig = Rig::new(&[(0, 300, &left), (75, 250, &right)]);
+        let mut out = vec![vec![0.0; BLOCK]; 2];
+        let mut pos = 0;
+        while pos < 4096 {
+            rig.eng.render(&rig.s, pos, block, &mut out);
+            pos += block as i64;
+        }
+        let mut heard = std::mem::take(&mut *rig.heard.lock().unwrap());
+        // Across samples the instrument sorts by time itself.
+        heard.sort_by_key(|h| h.0);
+        heard
+    };
+    let short = render(1);
+    assert!(short.len() > 1000);
+    assert_eq!(render(BLOCK), short);
+}
+
+#[test]
+fn controllers_come_before_the_notes_of_their_sample_in_a_crowded_block() {
+    for at_once in [30, 600] {
+        let mut rig = Rig::new(&[(0, Q, &crowd(600, at_once))]);
+        let ctrls = (0..20).map(|tick| soundcraft_midi::CtrlEvent { channel: 0, tick, kind: soundcraft_midi::CtrlKind::Cc(1), value: 64 }).collect();
+        if let soundcraft_model::ClipContent::Midi { sequence } = &mut rig.clips()[0].content {
+            sequence.ctrls = ctrls;
+        }
+        let heard = rig.play(0, 1000);
+        assert_eq!(heard.iter().filter(|h| h.1 == CTRL).count(), 20);
+        for (i, h) in heard.iter().enumerate().filter(|(_, h)| h.1 == CTRL) {
+            assert!(!heard[..i].iter().any(|n| n.0 == h.0 && n.1 != CTRL && n.2), "{at_once}: a note was struck before the controller at {}", h.0);
+        }
+    }
+}
+
+#[test]
+fn a_clip_that_starts_between_ticks_keeps_its_first_note_in_a_crowded_block() {
+    // Its first tick is on a sample right before the clip, wherever the crowded block is divided.
+    let start = 2 * BLOCK as i64;
+    for second in (start + 1..start + 400).step_by(3) {
+        let mut rig = Rig::new(&[(start, start + 500, &crowd(800, 40)), (second, second + Q, &[(60, 0, 480)])]);
+        let alone = Rig::new(&[(second, second + Q, &[(60, 0, 480)])]).play(0, 2 * Q);
+        let heard: Heard = rig.play(0, 2 * Q).into_iter().filter(|h| h.1 == 60).collect();
+        assert_eq!(heard, alone, "clip at {second}");
+    }
+}
+
+#[test]
+fn notes_end_before_the_controllers_of_a_crowded_sample() {
+    let start = 2 * BLOCK as i64;
+    // 300 notes end where 300 start, and so do two that come last in the clip.
+    let mut notes: Vec<_> = (0..300).map(|i| (61 + (i % 60) as u8, 0, 960)).collect();
+    notes.extend((0..300).map(|i| (61 + (i % 60) as u8, 960, 480)));
+    notes.extend([(50, 0, 960), (51, 480, 480)]);
+    let mut rig = Rig::new(&[(start, start + 2 * Q, &notes)]);
+    if let soundcraft_model::ClipContent::Midi { sequence } = &mut rig.clips()[0].content {
+        sequence.ctrls = vec![soundcraft_midi::CtrlEvent { channel: 0, tick: 960, kind: soundcraft_midi::CtrlKind::Cc(1), value: 64 }];
+    }
+    let heard = rig.play(0, start + Q + 1000);
+    let ctrl = heard.iter().position(|h| h.1 == CTRL).unwrap();
+    let at = heard[ctrl].0;
+    for pitch in [50, 51, 61, 120] {
+        assert!(heard[..ctrl].contains(&(at, pitch, false)), "{pitch} ends before the controller");
+    }
+    let after: Heard = heard[ctrl + 1..].iter().filter(|h| h.0 == at).copied().collect();
+    assert_eq!(after.iter().filter(|h| h.2).count(), 300);
+    assert!(after.iter().all(|h| h.2), "only notes that start follow it");
+}
+
+#[test]
+fn a_note_that_is_taken_over_ends_before_the_controllers_of_a_crowded_sample() {
+    // A note rings on past its clip. The one that takes over from it starts last of 601 on one sample.
+    let start = 2 * BLOCK as i64;
+    let mut notes = crowd(600, 600);
+    notes.push((60, 0, 480));
+    let mut rig = Rig::new(&[(0, start - 100, &[(60, 0, 9600)]), (start, start + Q, &notes)]);
+    if let soundcraft_model::ClipContent::Midi { sequence } = &mut rig.clips()[1].content {
+        sequence.ctrls = vec![soundcraft_midi::CtrlEvent { channel: 0, tick: 0, kind: soundcraft_midi::CtrlKind::Cc(1), value: 64 }];
+    }
+    let heard = rig.play(0, 4 * BLOCK as i64);
+    let ctrl = heard.iter().position(|h| h.1 == CTRL).unwrap();
+    let ended = heard.iter().position(|h| h.1 == 60 && !h.2).unwrap();
+    assert!(ended < ctrl, "the old note ends before the controller: {ended}, {ctrl}");
+    assert_eq!(heard[ended].0, heard[ctrl].0);
 }
