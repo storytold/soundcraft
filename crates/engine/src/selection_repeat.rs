@@ -66,7 +66,7 @@ impl Budget {
             .metadata
             .checked_add(metadata.checked_mul(copies).ok_or_else(|| unsupported("metadata count overflow"))?)
             .filter(|n| *n <= MAX_METADATA)
-            .ok_or_else(|| unsupported("resulting metadata exceeds 65536 entries"))?;
+            .ok_or_else(|| unsupported("copied metadata exceeds 65536 entries"))?;
         Ok(())
     }
 }
@@ -108,16 +108,49 @@ fn metadata_parts(key: &str) -> Option<(&'static str, &str, &str)> {
     None
 }
 
+/// The families of per-clip metadata whose keys are `<family>.<clip>.<setting>`.
+const PREFIXED_FAMILIES: [&str; 2] = ["clip_fx", "elastic"];
+/// The families whose key is `<family>.<clip>`.
+const EXACT_FAMILIES: [&str; 4] = ["clip.bpm", "clip.len0", "clip.pitch", "clip_fx.bypass"];
+
+/// The keys of `edit.values` that belong to clip `id` (those `ClipMetadataKey` accepts), looked up by prefix, so the
+/// work depends on the clip's own entries and not on the size of the session's metadata.
+fn clip_value_keys(s: &Session, id: ClipId) -> Vec<(&String, f64)> {
+    let mut out = Vec::new();
+    for family in PREFIXED_FAMILIES {
+        let prefix = format!("{family}.{}.", id.0);
+        out.extend(s.edit.values.range(prefix.clone()..).take_while(|(key, _)| key.starts_with(&prefix)).map(|(key, value)| (key, *value)));
+    }
+    for family in EXACT_FAMILIES {
+        if let Some((key, value)) = s.edit.values.get_key_value(format!("{family}.{}", id.0).as_str()) {
+            out.push((key, *value));
+        }
+    }
+    out
+}
+
+/// The keys of `edit.flags` that belong to clip `id`, looked up the same way.
+fn clip_flag_keys(s: &Session, id: ClipId) -> Vec<&String> {
+    let mut out = Vec::new();
+    for family in PREFIXED_FAMILIES {
+        let prefix = format!("{family}.{}.", id.0);
+        out.extend(s.edit.flags.range(prefix.clone()..).take_while(|key| key.starts_with(&prefix)));
+    }
+    for family in EXACT_FAMILIES {
+        if let Some(key) = s.edit.flags.get(format!("{family}.{}", id.0).as_str()) {
+            out.push(key);
+        }
+    }
+    out
+}
+
 fn metadata_owner(key: &str) -> Option<u64> {
     // Reserve even a non-canonically spelled numeric owner when allocating IDs.
     metadata_parts(key)?.1.parse().ok()
 }
 
-fn clip_owns_metadata(key: &str, id: ClipId) -> bool {
-    ClipMetadataKey::parse(key).is_some_and(|metadata| metadata.owner == id.0)
-}
-
-fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize)> {
+/// The events and bytes of the clip itself, then the number of its metadata entries and their bytes.
+fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize, usize)> {
     let mut points = c.gain_env.len();
     let mut bytes = std::mem::size_of::<Clip>().checked_add(c.name.len()).ok_or_else(|| unsupported("clip size overflow"))?;
     // SysEx events count as events, and their payloads, which a copy duplicates, as bytes.
@@ -139,13 +172,12 @@ fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize)> {
         .checked_add(points.checked_mul(64).ok_or_else(|| unsupported("event size overflow"))?)
         .ok_or_else(|| unsupported("clip size overflow"))?;
     let mut metadata = 0;
-    for key in s.edit.values.keys().chain(s.edit.flags.iter()) {
-        if clip_owns_metadata(key, c.id) {
-            metadata += 1;
-            bytes = bytes.checked_add(key.len().saturating_add(128)).ok_or_else(|| unsupported("metadata size overflow"))?;
-        }
+    let mut metadata_bytes = 0usize;
+    for key in clip_value_keys(s, c.id).into_iter().map(|(key, _)| key).chain(clip_flag_keys(s, c.id)) {
+        metadata += 1;
+        metadata_bytes = metadata_bytes.checked_add(key.len().saturating_add(128)).ok_or_else(|| unsupported("metadata size overflow"))?;
     }
-    Ok((points, bytes, metadata))
+    Ok((points, bytes, metadata, metadata_bytes))
 }
 
 /// Event fields a copy can carry. Events past the clip's end are allowed: a trim that keeps the
@@ -219,10 +251,8 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
         }
         ClipContent::Video { .. } => return Err(unsupported("video repetition is not supported by this planner")),
     }
-    for (key, value) in &s.edit.values {
-        if clip_owns_metadata(key, c.id) && !value.is_finite() {
-            return Err(unsupported("clip metadata contains a nonfinite value"));
-        }
+    if clip_value_keys(s, c.id).iter().any(|(_, value)| !value.is_finite()) {
+        return Err(unsupported("clip metadata contains a nonfinite value"));
     }
     Ok(())
 }
@@ -234,7 +264,7 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     }
     // Per-clip effect, elastic and saved-performance settings describe the whole clip,
     // so a piece can't carry them.
-    if s.midi_originals.contains_key(&c.id.0) || s.edit.values.keys().chain(s.edit.flags.iter()).any(|key| clip_owns_metadata(key, c.id)) {
+    if s.midi_originals.contains_key(&c.id.0) || !clip_value_keys(s, c.id).is_empty() || !clip_flag_keys(s, c.id).is_empty() {
         return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be copied or split safely"));
     }
     Ok(())
@@ -591,7 +621,7 @@ fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
     }
     // Every clip view (waveform, blocks, notes, regions, clip gain, playlists) edits the active
     // playlist; an automation view would mean editing that lane alone, which this planner doesn't.
-    if soundcraft_model::AutoParam::parse(&track.view).is_some() {
+    if soundcraft_model::parse_auto_param(&track.view).is_some() {
         return Err(unsupported("tracks shown in an automation view are not supported"));
     }
     if s.edit.tool == soundcraft_model::Tool::Grabber && track.kind.is_midi() {
@@ -611,15 +641,15 @@ fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget)
         .checked_add(c.length)
         .filter(|end| c.start >= 0 && c.length > 0 && *end <= cmd::MAX_POSITION)
         .ok_or_else(|| unsupported("invalid destination clip timing"))?;
-    let (points, bytes, metadata) = clip_cost(s, c)?;
+    let (points, bytes, metadata, metadata_bytes) = clip_cost(s, c)?;
     let touched = if shuffle { end > destination.start && c.start < limit } else { c.range().overlaps(&destination) };
-    // The clip stays once; a touched one may be split into two pieces. Its metadata is already in
-    // the budget's starting count (a split piece carries none), so only the copies add metadata.
+    // The clip stays once; a touched one may be split into two pieces. The session already holds its
+    // metadata (a split piece carries none), so only the copies add entries and their bytes.
     let pieces = if touched { 2 } else { 1 };
     budget.charge(pieces, points.saturating_mul(pieces), bytes.saturating_mul(pieces), 0, 1)?;
     if let Some(piece) = c.range().intersect(&range) {
         check_fragment(s, c, piece)?;
-        budget.charge(1, points, bytes, metadata, count)?;
+        budget.charge(1, points, bytes.saturating_add(metadata_bytes), metadata, count)?;
     }
     if !touched {
         return Ok(());
@@ -791,7 +821,8 @@ struct CopiedClipMetadata {
 }
 
 impl CopiedClipMetadata {
-    fn collect(s: &Session, mappings: &[(ClipId, ClipId)], capacity_error: impl Fn() -> EngineError) -> Result<Self> {
+    /// Refuses with `capacity_error` when the copies need more than `room` entries.
+    fn collect(s: &Session, mappings: &[(ClipId, ClipId)], room: usize, capacity_error: impl Fn() -> EngineError) -> Result<Self> {
         let mut copies = BTreeMap::<u64, Vec<ClipId>>::new();
         for (old, new) in mappings {
             copies.entry(old.0).or_default().push(*new);
@@ -801,9 +832,8 @@ impl CopiedClipMetadata {
             return Ok(metadata);
         }
 
-        let remaining = MAX_METADATA.saturating_sub(clip_metadata_count(s));
         let check_capacity = |used: usize, additional: usize| {
-            if used.saturating_add(additional) > remaining {
+            if used.saturating_add(additional) > room {
                 return Err(capacity_error());
             }
             Ok(())
@@ -837,7 +867,8 @@ impl CopiedClipMetadata {
 
 /// Copy the settings of whole clips to IDs allocated by a track duplication.
 pub(crate) fn duplicate_whole_clip_metadata(s: &mut Session, mappings: &[(ClipId, ClipId)]) -> Result<()> {
-    CopiedClipMetadata::collect(s, mappings, duplicate_track_metadata_limit)?.install(s);
+    let room = MAX_METADATA.saturating_sub(clip_metadata_count(s));
+    CopiedClipMetadata::collect(s, mappings, room, duplicate_track_metadata_limit)?.install(s);
     Ok(())
 }
 
@@ -864,20 +895,13 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
     if targets.is_empty() {
         return Err(unsupported("no selected track is of a kind that holds clips"));
     }
-    if targets.len() > MAX_TRACKS || clip_metadata_count(s) > MAX_METADATA {
-        return Err(unsupported("target or metadata limit exceeded"));
+    if targets.len() > MAX_TRACKS {
+        return Err(unsupported("target limit exceeded"));
     }
     let Inventory { all_ids, first_id } = inventory(s)?;
-    let scans = targets
-        .iter()
-        .filter_map(|id| s.track(*id))
-        .map(|t| t.clips().len())
-        .try_fold(0usize, |a, n| a.checked_add(n))
-        .and_then(|n| n.checked_mul(s.edit.values.len().saturating_add(s.edit.flags.len())));
-    if scans.is_none_or(|n| n > 2_000_000) {
-        return Err(unsupported("clip metadata scan exceeds the work limit"));
-    }
-    let mut budget = Budget { metadata: s.edit.values.len() + s.edit.flags.len(), ..Budget::default() };
+    // Each clip's metadata is looked up by its prefix, so the scanning work is the clip's own entries. The budget
+    // bounds the clips and the entries the copies add, not what the session already holds.
+    let mut budget = Budget::default();
     let mut shuffle_limits = BTreeMap::new();
     // Cost the entire plan before cloning clip sequences, envelopes or metadata.
     for id in &targets {
@@ -894,9 +918,6 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
                 cost_lane(lane, span, limit, &mut budget)?;
             }
         }
-    }
-    if budget.clips.checked_mul(s.edit.values.len().saturating_add(s.edit.flags.len())).is_none_or(|n| n > 2_000_000) {
-        return Err(unsupported("resulting metadata scan exceeds the work limit"));
     }
     first_id
         .checked_add(u64::try_from(budget.clips).map_err(|_| unsupported("clip id count overflow"))?)
@@ -935,7 +956,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         };
         plan.tracks.push(TrackPlan { id, clips, automation });
     }
-    plan.metadata = CopiedClipMetadata::collect(s, &plan.mappings, || unsupported("resulting clip metadata exceeds 65536 entries"))?;
+    plan.metadata = CopiedClipMetadata::collect(s, &plan.mappings, MAX_METADATA, || unsupported("copied clip metadata exceeds 65536 entries"))?;
     plan.next_id = ids.next;
     plan.selection = match kind {
         Kind::Duplicate => destination,

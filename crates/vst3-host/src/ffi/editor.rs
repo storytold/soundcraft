@@ -1,10 +1,11 @@
+use super::host::ConnProxy;
 use super::instance::Instance;
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::run_loop;
 use super::sizer::{ViewSizer, rect_size};
 use super::{
     Arc, Class, ComPtr, ComWrapper, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex, Ordering, PoisonError,
-    STATE_MAGIC, c_void, ok, read_c16, sb, sv, window,
+    STATE_MAGIC, c_void, ok, param_text_fits, read_c16, sb, sv, window, write_c16,
 };
 
 // ---- editor (IPlugView) --------------------------------------------------------------------
@@ -132,6 +133,9 @@ pub(super) struct EditorInner {
     pub(super) view: Option<ComPtr<sb::IPlugView>>,
     pub(super) frame: Option<ComWrapper<PlugFrame>>,
     pub(super) window: Option<window::HostWindow>,
+    /// Queued `component ↔ controller` messages (`IConnectionPoint` proxies, drained per frame
+    /// on the main thread so a sender never runs its peer's `notify` on its own thread — #1358).
+    pub(super) conn: Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)>,
     /// The editor was closed while the view was inside a call negotiating a user resize: it is
     /// torn down once that call returns (by the next `idle`).
     pub(super) closing: bool,
@@ -372,11 +376,23 @@ impl EditorLink {
         }
     }
 
-    /// Main-thread housekeeping: tears the view down when the user closed its window.
+    /// Hides the editor's window while SoundCraft asks something, or shows it again. Main thread only.
+    pub fn set_aside(&self, aside: bool) {
+        let g = self.lock();
+        if !g.closing
+            && let Some(w) = &g.window
+        {
+            w.set_aside(aside);
+        }
+    }
+
+    /// Main-thread housekeeping: delivers queued `component ↔ controller` messages (#1358)
+    /// and tears the view down when the user closed its window.
     pub fn idle(&self) {
         if !window::on_main_thread() {
             return;
         }
+        self.deliver_conn();
         let mut g = self.lock();
         if g.closing || g.window.as_ref().is_some_and(|w| !w.is_visible()) {
             EditorLink::close_view(&mut g);
@@ -390,6 +406,31 @@ impl EditorLink {
                 f.dispatch();
             }
         }
+    }
+
+    /// Delivers queued `component ↔ controller` messages (#1358), on the main thread only:
+    /// `IConnectionPoint::notify` is a UI-thread call in the VST3 interface contract, offline
+    /// rendering included. SoundCraft's offline renders are driven on the main thread, where
+    /// this runs between blocks; called from any other thread the messages stay queued for the
+    /// next main-thread `idle` rather than breaking the plugin's thread contract.
+    pub fn deliver_conn(&self) {
+        if !window::on_main_thread() {
+            return;
+        }
+        let g = self.lock();
+        if let Some((to_ctrl, to_comp)) = &g.conn {
+            EditorLink::deliver_conn_pair(to_ctrl, to_comp);
+        }
+    }
+
+    /// One delivery round over a pair of connection proxies.
+    pub(super) fn deliver_conn_pair(to_ctrl: &ConnProxy, to_comp: &ConnProxy) {
+        to_ctrl.deliver();
+        to_comp.deliver();
+        // Delivering to the component can make it answer the controller immediately; carry
+        // that answer in the same idle rather than leaving it one frame (or, offline, the
+        // rest of the render) behind.
+        to_ctrl.deliver();
     }
 
     /// Normalized → plain through the controller (main thread).
@@ -413,6 +454,20 @@ impl EditorLink {
         v.is_finite().then(|| v.clamp(0.0, 1.0))
     }
 
+    /// The controller's current normalized value. Main thread only (`None` elsewhere, and once the
+    /// instance is gone).
+    pub fn normalized_value(&self, id: u32) -> Option<f64> {
+        if !window::on_main_thread() {
+            return None;
+        }
+        let g = self.lock();
+        let c = g.controller.as_ref()?;
+        // SAFETY: valid controller (the instance clears it under this lock before it terminates),
+        // main thread.
+        let v = unsafe { c.getParamNormalized(id) };
+        v.is_finite().then(|| v.clamp(0.0, 1.0))
+    }
+
     /// The plugin's own text for a normalized value (`getParamStringByValue`). Main thread only
     /// (`None` elsewhere, and once the instance is gone).
     pub fn value_text(&self, id: u32, n: f64) -> Option<String> {
@@ -427,6 +482,24 @@ impl EditorLink {
         ok(unsafe { c.getParamStringByValue(id, n.clamp(0.0, 1.0), &mut s) }).then(|| read_c16(&s)).filter(|t| !t.is_empty())
     }
 
+    /// Normalized value for the plugin's own text (`getParamValueByString`). Main thread only
+    /// (`None` elsewhere, once the instance is gone, or when `text` does not fit a `String128`).
+    pub fn value_from_text(&self, id: u32, text: &str) -> Option<f64> {
+        if !window::on_main_thread() || !param_text_fits(text) {
+            return None;
+        }
+        let g = self.lock();
+        let c = g.controller.as_ref()?;
+        let mut s: sv::String128 = [0; 128];
+        // `param_text_fits` already rejected a NUL and anything [`write_c16`] would truncate.
+        write_c16(text, &mut s);
+        let mut value = 0.0;
+        // SAFETY: valid controller (the instance clears it under this lock before it terminates),
+        // main thread; `s` holds all of `text` plus its terminating NUL, and `value` is writable.
+        let result = unsafe { c.getParamValueByString(id, s.as_mut_ptr(), &mut value) };
+        (ok(result) && value.is_finite()).then(|| value.clamp(0.0, 1.0))
+    }
+
     /// Shows a value change in the editor (`setParamNormalized`, main thread).
     pub fn set_normalized(&self, id: u32, n: f64) {
         if !window::on_main_thread() || !n.is_finite() {
@@ -437,6 +510,12 @@ impl EditorLink {
             // SAFETY: valid controller, main thread.
             unsafe { c.setParamNormalized(id, n.clamp(0.0, 1.0)) };
         }
+    }
+
+    /// Takes the connection proxies out so the instance can disconnect them: a `None` left
+    /// behind keeps a later `idle` from delivering to dead plugin objects.
+    pub(super) fn take_conn(&self) -> Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)> {
+        self.lock().conn.take()
     }
 
     /// Called by the instance before it terminates: closes the editor and cuts the handles off.

@@ -33,9 +33,16 @@ fn engine_with(tracks: &[(&str, &str)]) -> soundcraft_engine::Engine {
     e
 }
 
-/// The centre of the widget whose accessible name holds `label`.
+/// The centre of the widget whose accessible name starts with `label`. Not just holds it: on macOS
+/// the browser also lists the system's Audio Units, and "AUSampler, Apple" holds "Sampler, ".
 fn centre(h: &Harness<'_, SoundApp>, label: &str) -> Pos2 {
-    let b = h.get_by_label_contains(label).accesskit_node().bounding_box().unwrap_or_else(|| panic!("{label} has no bounds"));
+    centre_where(h, label, |l| l.starts_with(label))
+}
+
+/// The centre of the widget whose accessible name passes `pick` (`what` names it in a failure).
+fn centre_where(h: &Harness<'_, SoundApp>, what: &str, pick: impl Fn(&str) -> bool) -> Pos2 {
+    let node = h.get_by(|n| n.label().is_some_and(|l| pick(&l)));
+    let b = node.accesskit_node().bounding_box().unwrap_or_else(|| panic!("{what} has no bounds"));
     egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
 }
 
@@ -76,6 +83,7 @@ fn built_in(instrument: bool) -> &'static soundcraft_dsp::PluginInfo {
 
 #[test]
 fn a_plugin_dropped_on_insert_c_goes_into_insert_c() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
     let p = built_in(false);
     browse(&mut h, p.name);
@@ -90,6 +98,7 @@ fn a_plugin_dropped_on_insert_c_goes_into_insert_c() {
 
 #[test]
 fn a_plugin_dropped_on_a_filled_slot_says_which_plugin_it_replaced() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
     let effects: Vec<_> = soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument).collect();
     let (old, new) = (effects[0], effects[1]);
@@ -107,7 +116,84 @@ fn a_plugin_dropped_on_a_filled_slot_says_which_plugin_it_replaced() {
 }
 
 #[test]
+fn a_plugin_given_to_the_slot_that_holds_it_keeps_its_settings() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let p = built_in(false);
+    let param = p.params.first().expect("a built-in effect with a parameter");
+    let value = if param.default == param.max { param.min } else { param.max };
+    for dropped in [true, false] {
+        let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
+        let track = h.state().engine.session().tracks[0].id;
+        h.state_mut().run("mix.insert", json!({"track": track.0, "slot": 2, "plugin": p.id, "params": {param.id: value}})).unwrap();
+        browse(&mut h, p.name);
+        if dropped {
+            let (from, to) = (centre(&h, &format!("{}, ", p.name)), centre(&h, "Insert C for Voice"));
+            drag(&mut h, from, to);
+        } else {
+            h.state_mut().plugin_browser.open_for(soundcraft_ui_egui::plugin_browser::Target::Insert(track, 2));
+            h.run_steps(3);
+            for key in [egui::Key::ArrowDown, egui::Key::Enter] {
+                h.key_press(key);
+                h.run_steps(3);
+            }
+        }
+        let note = h.state().plugin_browser.note.clone();
+        let held = h.state().engine.session().tracks[0].mixer.inserts[2].clone().unwrap();
+        assert_eq!(held.params.get(param.id).copied(), Some(value), "dropped: {dropped} ({note})");
+        assert!(note.contains("already in insert C on Voice"), "dropped: {dropped}: {note}");
+    }
+}
+
+#[test]
+fn an_instrument_given_again_to_its_track_keeps_its_settings() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let p = built_in(true);
+    let param = p.params.first().expect("a built-in instrument with a parameter");
+    let value = if param.default == param.max { param.min } else { param.max };
+    for way in ["drop on its slot", "browser opened for its slot", "browser, track selected", "slot menu"] {
+        let mut h = harness(engine_with(&[("Keys", "instrument")]), MainWindow::Mix);
+        let track = h.state().engine.session().tracks[0].id;
+        h.state_mut().run("view.mix_section", json!({"section": "instruments"})).unwrap();
+        h.state_mut().run("mix.instrument", json!({"track": track.0, "plugin": p.id, "params": {param.id: value}})).unwrap();
+        h.state_mut().run("edit.select", json!({"tracks": [track.0]})).unwrap();
+        h.run_steps(3);
+        // (named by its plugin first)
+        let slot = centre_where(&h, "Instrument for Keys", |l| l.ends_with("Instrument for Keys"));
+        let revision = h.state().engine.revision;
+        if way == "slot menu" {
+            h.get_by_label_contains("Instrument for Keys").click_secondary();
+            h.run_steps(3);
+            h.event(Event::Text(p.name.to_string()));
+            h.run_steps(3);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(3);
+        } else {
+            browse(&mut h, p.name);
+            if way == "drop on its slot" {
+                let from = centre(&h, &format!("{}, ", p.name));
+                drag(&mut h, from, slot);
+            } else {
+                if way == "browser opened for its slot" {
+                    h.state_mut().plugin_browser.open_for(soundcraft_ui_egui::plugin_browser::Target::Instrument(track));
+                    h.run_steps(3);
+                }
+                for key in [egui::Key::ArrowDown, egui::Key::Enter] {
+                    h.key_press(key);
+                    h.run_steps(3);
+                }
+            }
+        }
+        let status = h.state().ui.status.clone();
+        let held = h.state().engine.session().tracks[0].instrument.clone().unwrap();
+        assert_eq!((held.plugin.as_str(), held.params.get(param.id).copied()), (p.id, Some(value)), "{way} ({status})");
+        assert!(status.contains("already the instrument on Keys"), "{way}: {status}");
+        assert_eq!(h.state().engine.revision, revision, "{way}: the document is untouched");
+    }
+}
+
+#[test]
 fn a_plugin_dropped_on_a_midi_track_is_refused_not_announced_as_inserted() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     // Notes comes last, so its header is below the floating Plugin Browser.
     let mut tracks: Vec<(&str, &str)> = ["Voice", "Bass", "Keys", "Pad", "Lead", "Choir"].map(|n| (n, "audio")).to_vec();
     tracks.push(("Notes", "midi"));
@@ -124,6 +210,7 @@ fn a_plugin_dropped_on_a_midi_track_is_refused_not_announced_as_inserted() {
 
 #[test]
 fn an_instrument_dropped_on_an_insert_says_where_it_goes_instead_of_failing_quietly() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
     let p = built_in(true);
     browse(&mut h, p.name);
@@ -141,7 +228,9 @@ fn an_instrument_dropped_on_an_instrument_slot_becomes_the_instrument() {
     h.run_steps(2);
     let p = soundcraft_dsp::plugins().iter().copied().rfind(|p| p.is_instrument).unwrap();
     browse(&mut h, p.name);
-    let (from, to) = (centre(&h, &format!("{}, ", p.name)), centre(&h, "Instrument for Keys"));
+    // A filled instrument slot is named by its plugin first: "<plugin>, Instrument for Keys".
+    let slot = "Instrument for Keys";
+    let (from, to) = (centre(&h, &format!("{}, ", p.name)), centre_where(&h, slot, |l| l.ends_with(slot)));
     drag(&mut h, from, to);
     let instrument = h.state().engine.session().tracks[0].instrument.clone().map(|i| i.plugin);
     assert_eq!(instrument, Some(p.id.to_string()));
@@ -282,40 +371,6 @@ fn a_plugin_dropped_on_a_mix_strip_name_goes_into_its_first_free_insert() {
     assert_eq!(inserts.get(1).cloned().flatten().map(|i| i.plugin), Some(p.id.to_string()), "the first free insert: {inserts:?} ({note})");
 }
 
-/// Builds the test CLAP plugins and adds their folder to the CLAP host's search, which scans it now. The build and
-/// copy happen once per test process: tests run in parallel, and a loaded library can't be copied over.
-fn install_clap_fixture() {
-    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    let dir = DIR.get_or_init(|| {
-        use std::path::Path;
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clap-host/tests/fixture/Cargo.toml");
-        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clap-fixture-target");
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let built = std::process::Command::new(cargo)
-            .args(["build", "--quiet", "--manifest-path"])
-            .arg(&manifest)
-            .arg("--target-dir")
-            .arg(&target)
-            .env_remove("RUSTFLAGS")
-            .status()
-            .unwrap();
-        assert!(built.success());
-        let lib = if cfg!(target_os = "macos") {
-            "libclap_fixture.dylib"
-        } else if cfg!(windows) {
-            "clap_fixture.dll"
-        } else {
-            "libclap_fixture.so"
-        };
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ui-clap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy(target.join("debug").join(lib), dir.join("Fixture.clap")).unwrap();
-        dir
-    });
-    assert!(soundcraft_clap_host::add_search_dir(dir) > 0);
-}
-
 /// A CLAP plugin hidden in an earlier run, and found by a scan only after the menu opened, stays out of the menu.
 #[test]
 fn a_hidden_plugin_found_by_a_scan_after_the_menu_opened_stays_hidden() {
@@ -328,7 +383,15 @@ fn a_hidden_plugin_found_by_a_scan_after_the_menu_opened_stays_hidden() {
     let mut h = harness(e, MainWindow::Mix);
     h.get_by_label("Insert A for Voice").click_secondary();
     h.run_steps(3);
-    install_clap_fixture();
+    // The installer builds and registers the fixture only once per process, so another test may have done it already.
+    // Add the folder again now, with the menu open, so a scan publishes whatever the order of the tests.
+    crate::track_preset_state::install_clap_fixture();
+    {
+        let _hosts = crate::plugin_manager::scanning_hosts();
+        let before = soundcraft_clap_host::published_version();
+        assert!(soundcraft_clap_host::add_search_dir(crate::common::fixture_dir()) > 0, "the fixture's plugins are found");
+        assert_ne!(soundcraft_clap_host::published_version(), before, "the scan after the menu opened published its list");
+    }
     h.get_by_label("CLAP").click();
     h.run_steps(3);
     h.get_by_label("SoundCraft tests").click();
@@ -371,7 +434,7 @@ fn the_search_highlight_stays_on_its_plugin_when_the_matches_reorder() {
 /// again, the favorite is back with its mark.
 #[test]
 fn a_format_switched_off_leaves_the_quick_menu_until_switched_on() {
-    install_clap_fixture();
+    crate::track_preset_state::install_clap_fixture();
     let gain = "clap:org.soundcraft.test.gain";
     let mut e = engine_with(&[("Voice", "audio")]);
     e.execute("plugins.set_favorite", &json!({"plugin": gain, "value": true})).unwrap();

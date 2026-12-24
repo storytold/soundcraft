@@ -123,6 +123,7 @@ fn reads(dir: &Path, name: &dyn Fn(&str) -> String) -> Vec<(&'static str, Value)
         ("file.import_clip_groups", json!({"path": p("group.scgrp")})),
         ("file.import_session_data", json!({"path": p("song.scraft")})),
         ("track.load_preset", json!({"path": p("bass.json"), "tracks": ["Bass"]})),
+        ("session.templates", json!({"folder": s(dir)})),
     ]
 }
 
@@ -142,6 +143,11 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
     refused(&mut srv, "mix.sampler_load", json!({"track": "Pads", "path": s(f.outside.join("secret.wav"))}), "outside the read root");
     // The open session is exactly as it was: nothing was imported or opened.
     assert_eq!(inspect(&mut srv), before);
+    // The IR Reverb's response is a file read like the others.
+    ok(&mut srv, "mix.insert", json!({"track": "Pads", "slot": 0, "plugin": "ir_reverb"}));
+    let with_reverb = inspect(&mut srv);
+    refused(&mut srv, "mix.impulse_load", json!({"track": "Pads", "slot": 0, "path": s(f.outside.join("secret.wav"))}), "outside the read root");
+    assert_eq!(inspect(&mut srv), with_reverb);
     // The same commands work on files inside the root.
     ok(&mut srv, "file.import_audio", json!({"path": s(f.read.join("tone.wav"))}));
     ok(&mut srv, "file.import_midi", json!({"path": s(f.read.join("keys.mid"))}));
@@ -149,6 +155,7 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
     ok(&mut srv, "file.import_session_data", json!({"path": s(f.read.join("song.scraft")), "tracks": ["Kick"]}));
     ok(&mut srv, "track.load_preset", json!({"path": s(f.read.join("bass.json")), "tracks": ["Bass"]}));
     ok(&mut srv, "mix.sampler_load", json!({"track": "Pads", "path": s(f.read.join("tone.wav"))}));
+    ok(&mut srv, "mix.impulse_load", json!({"track": "Pads", "slot": 0, "path": s(f.read.join("tone.wav"))}));
     // A missing movie inside the root is an ordinary error, not a refusal.
     let (failed, text) = run(&mut srv, "file.import_video", json!({"path": s(f.read.join("movie.mp4"))}));
     assert!(failed && !text.contains("read root"), "{text}");
@@ -211,8 +218,8 @@ fn named_import_audio_uses_existing_destinations_and_checks_read_roots() {
         (json!({"paths": paths, "new_tracks": false}), single_target),
         (json!({"paths": paths, "track": explicit, "new_tracks": true}), single_target),
         (json!({"paths": [s(&first), 7, s(&second)]}), "entry 2 in `paths` must be a string"),
-        (json!({"paths": s(&first)}), "import_audio: argument `paths` must be of type \"array\""),
-        (json!({"path": 7}), "import_audio: argument `path` must be of type \"string\""),
+        (json!({"paths": s(&first)}), r#"import_audio: argument `paths` must be of type ["array","null"]"#),
+        (json!({"path": 7}), r#"import_audio: argument `path` must be of type ["string","null"]"#),
         (json!({"path": s(&first), "paths": [s(&second)]}), "supply either `path` or `paths`, not both"),
     ] {
         let (failed, text) = call_tool(&mut srv, "import_audio", args);
@@ -306,6 +313,15 @@ fn every_writing_command_is_refused_outside_the_write_root_and_writes_nothing() 
     // A save puts the audio in `Audio Files/` beside it, inside the root as well.
     assert!(f.write.join("Audio Files").is_dir());
     assert_eq!(listing(&f.outside), outside_before, "outside is as it was");
+}
+
+/// A `..` detour into the write root needs no read access there.
+#[test]
+fn a_copy_is_saved_through_dot_dot_into_a_write_root_that_cannot_be_read() {
+    let f = fixture("copy-detour");
+    let mut srv = demo_server(Some(&f.read), Some(&f.write));
+    ok(&mut srv, "session.save_copy", json!({"path": format!("{}/../out/c.scraft", s(&f.read))}));
+    assert!(f.write.join("c.scraft").is_file());
 }
 
 #[test]
@@ -477,8 +493,8 @@ fn exports_refuse_hard_links_without_changing_either_name() {
 
     // Refusal is the safe alternative allowed by #1359: neither the outside inode nor its
     // in-root alias may be truncated, and no replacement or temporary file may be left behind.
-    refused(&mut srv, "file.export_midi", json!({"path": s(&midi)}), "hard-linked");
-    refused(&mut srv, "track.save_preset", json!({"path": s(&preset), "tracks": ["Kick"]}), "hard-linked");
+    refused(&mut srv, "file.export_midi", json!({"path": s(&midi), "replace": true}), "hard-linked");
+    refused(&mut srv, "track.save_preset", json!({"path": s(&preset), "tracks": ["Kick"], "replace": true}), "hard-linked");
     for path in [&midi, &preset, &f.outside.join("secret.mid"), &f.outside.join("secret.json")] {
         assert_eq!(std::fs::read(path).unwrap(), SECRET.as_bytes());
     }
