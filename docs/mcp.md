@@ -55,8 +55,8 @@ In the window an agent's files stay inside the agent folders: the folders saved 
 on), or `Documents/ArtCraft/Agents/SoundCraft` for one left empty. Every file a command reads or
 writes, what its queued input runs and a screenshot path go through the same checks as the
 automation roots [below](#confining-file-access), and nothing is written in SoundCraft's settings
-folder. An agent can't change the agent settings or patch UI state with `ui.set`, since UI paths
-can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
+folder. An agent can't change the agent settings or the person's keyboard shortcuts (nor by input it
+sends to their dialogs; it can't close the shortcuts dialog over changes the person made there either), or patch UI state with `ui.set`, since UI paths can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
 write folder is readable too: an agent may open files already in it even when they lie outside the
 read folder.
 
@@ -216,6 +216,11 @@ files it was given rather than guarding against other software on the computer.
 | `screenshot`, `ui_inspect`, `ui_set`, `menu_invoke`, `click`, `drag`, `key` | The open window only (plain `mcp` while SoundCraft lets agents in); the headless server has none. A screenshot without `path` comes back in the reply. |
 
 Resources: `soundcraft://session` (full session JSON), `soundcraft://commands`.
+
+`file.import_midi` (through `execute`) applies the file's tempo and meter changes to the session by
+default; pass `tempo_map: false` to keep the session's. Its result's `tempo_map_changed` says whether
+the session's tempo or meter map was replaced. The tempo and meter changes land at the file's own
+positions, counted from the start of the session, whatever `at` is; only the clips move to `at`.
 
 ## Conventions
 

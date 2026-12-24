@@ -41,8 +41,9 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "session.save_copy", "Save Session Copy In...", ["File"], None, "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.save_copy", "`path` required"))?.to_string();
-            refuse_replacing(e, "session.save_copy", &crate::io::session_file(&path), p)?;
-            let written = crate::io::save_session_copy(e, &path)?;
+            let file = crate::io::session_file(&path);
+            refuse_replacing(e, "session.save_copy", &file, p)?;
+            let written = crate::io::save_session_copy_to(e, file)?;
             Ok(json!({"path": path, "audio_files_written": written}))
         }),
         cmd!(noundo "session.save_template", "Save As Template...", ["File"], None, "{path, replace?: false}", always, |e, p| {
@@ -81,27 +82,36 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             import_audio
         ),
-        cmd!("file.import_midi", "MIDI...", ["File", "Import"], Some("Cmd+Alt+I"), "{path, at?}", always, |e, p| {
-            let path = str_param(p, "path").ok_or_else(|| bad("file.import_midi", "`path` required"))?.to_string();
-            let at = position_param(e, "file.import_midi", p, "at")?.unwrap_or(0);
-            let bytes = crate::io::read_file(&path)?;
-            let tracks = crate::io::import_midi_bytes(e, &bytes, at, bool_or(p, "tempo_map", true))?;
-            let sysex_packets: usize = tracks
-                .iter()
-                .filter_map(|id| e.session().track(*id))
-                .flat_map(|t| t.clips())
-                .map(|c| match &c.content {
-                    soundcraft_model::ClipContent::Midi { sequence } => sequence.sysex.len(),
-                    _ => 0,
-                })
-                .sum();
-            let mut result = json!({"tracks": tracks});
-            if sysex_packets > 0 {
-                result["sysex_packets"] = json!(sysex_packets);
-                result["warnings"] = json!(["SysEx packets are retained for session saves and MIDI export; SysEx playback is not supported."]);
+        cmd!(
+            "file.import_midi",
+            "MIDI...",
+            ["File", "Import"],
+            Some("Cmd+Alt+I"),
+            "{path, at?, tempo_map?: true (false keeps the session's tempo and meter map)} — the result's `tempo_map_changed` says whether the file's tempo or meter changes replaced the session's",
+            always,
+            |e, p| {
+                let path = str_param(p, "path").ok_or_else(|| bad("file.import_midi", "`path` required"))?.to_string();
+                let at = position_param(e, "file.import_midi", p, "at")?.unwrap_or(0);
+                let bytes = crate::io::read_file(&path)?;
+                let before = e.session().tempo.clone();
+                let tracks = crate::io::import_midi_bytes(e, &bytes, at, bool_or(p, "tempo_map", true))?;
+                let sysex_packets: usize = tracks
+                    .iter()
+                    .filter_map(|id| e.session().track(*id))
+                    .flat_map(|t| t.clips())
+                    .map(|c| match &c.content {
+                        soundcraft_model::ClipContent::Midi { sequence } => sequence.sysex.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                let mut result = json!({"tracks": tracks, "tempo_map_changed": e.session().tempo != before});
+                if sysex_packets > 0 {
+                    result["sysex_packets"] = json!(sysex_packets);
+                    result["warnings"] = json!(["SysEx packets are retained for session saves and MIDI export; SysEx playback is not supported."]);
+                }
+                Ok(result)
             }
-            Ok(result)
-        }),
+        ),
         cmd!(
             "file.import_video",
             "Video...",
@@ -112,14 +122,25 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| {
                 let path = str_param(p, "path").ok_or_else(|| bad("file.import_video", "`path` required"))?.to_string();
                 let at = position_param(e, "file.import_video", p, "at")?.unwrap_or(0).max(0);
-                let bytes = crate::io::read_file(&path)?;
-                crate::io::import_video_bytes(e, &path, bytes, at)
+                // When the app's import queue handed a movie over (`Engine::offer_movie`), this only places it. A
+                // direct call reads the file. The path is checked the same way either way.
+                crate::file_access::check_read(std::path::Path::new(&path)).map_err(crate::EngineError::Io)?;
+                match e.take_movie(std::path::Path::new(&path)) {
+                    crate::OfferedMovie::Ready(movie) => crate::io::place_movie(e, &path, *movie, at),
+                    // The queue runs this on the UI thread, where reading the file would hold the window up. It
+                    // reads the file again on its worker.
+                    crate::OfferedMovie::Stale => Err(crate::EngineError::Io(format!("{path}: the file changed while it was being imported"))),
+                    crate::OfferedMovie::None => {
+                        let bytes = crate::io::read_file(&path)?;
+                        crate::io::import_video_bytes(e, &path, bytes, at)
+                    }
+                }
             }
         ),
         cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target; a warning and failed_plugins: [{plugin, track}] when plugins put out invalid audio and the rest was rendered without them", always, bounce),
         cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo} → files; a warning and failed_plugins as file.bounce_mix gives them, each with the files it is missing from", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
-            let r = bounce_range(e, "file.bounce_stems", p)?;
+            let r = bounce_range(e, crate::io::BOUNCE_STEMS_ID, p)?;
             let opts = encode_options("file.bounce_stems", p, p.get("format"))?.with_dither(bool_or(p, "dither", true));
             let fold = fold_down_param(p, "file.bounce_stems")?;
             let (files, failed) = crate::io::bounce_stems_with(e, &dir, r, &opts, fold)?;
@@ -536,7 +557,7 @@ fn template_session(path: &str, rate: Option<SampleRate>) -> Result<Session> {
 fn configure_media(e: &mut Engine, params: &Value) -> Result<Value> {
     let settings: crate::managed::Settings = serde_json::from_value(params.clone()).map_err(|err| bad("media.configure", err.to_string()))?;
     settings.validate()?;
-    e.media_catalog = settings;
+    e.set_media_catalog(settings);
     Ok(json!(&e.media_catalog))
 }
 

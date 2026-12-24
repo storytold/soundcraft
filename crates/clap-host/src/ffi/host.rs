@@ -15,6 +15,8 @@ pub(crate) struct HostState {
     pub callback: AtomicBool,
     pub latency_changed: AtomicBool,
     pub params_rescan: AtomicBool,
+    /// Whether the plugin is active, and whose turn it is to say so.
+    pub activation: super::activation::Activation,
     /// `clap_host_state.mark_dirty`.
     pub dirty: AtomicBool,
     /// `clap_host_gui` requests, serviced by the editor's `idle` on the main thread.
@@ -41,6 +43,7 @@ impl Default for HostState {
             callback: AtomicBool::new(false),
             latency_changed: AtomicBool::new(false),
             params_rescan: AtomicBool::new(false),
+            activation: super::activation::Activation::default(),
             dirty: AtomicBool::new(false),
             gui_closed: AtomicBool::new(false),
             gui_destroyed: AtomicBool::new(false),
