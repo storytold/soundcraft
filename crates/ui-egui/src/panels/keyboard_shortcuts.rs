@@ -92,6 +92,7 @@ pub(crate) fn command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Op
 
 /// Puts what was changed in the dialog in force, and takes its answer: right after the dialogs ran.
 pub(crate) fn finish(app: &mut SoundApp) {
+    let (mut stale_rows, mac) = (false, keymap::on_mac(app));
     if let Some(dialog) = app.framework_dialogs.get_mut::<HostedShortcuts>()
         && dialog.take_outcomes().iter().any(|o| matches!(o, Outcome::Changed))
     {
@@ -100,10 +101,20 @@ pub(crate) fn finish(app: &mut SoundApp) {
             app.ui.status = text("An agent tried to change a keyboard shortcut. Only you can change them.").to_owned();
             return;
         }
+        keymap::sync(&app.ui.shortcuts);
+        let rows = fixed_texts(mac);
         app.ui.shortcuts.follow(dialog.keymap());
         keymap::sync(&app.ui.shortcuts);
+        // The rows of the commands that keep their keys are made when the dialog opens: one that lost a key to this edit
+        // (F8 of Edit Tool), or got it back, is opened again to show it.
+        stale_rows = fixed_texts(mac) != rows;
     }
-    let Some(answer) = app.framework_dialogs.take::<HostedShortcuts>() else { return };
+    let Some(answer) = app.framework_dialogs.take::<HostedShortcuts>() else {
+        if stale_rows {
+            open(app, mac);
+        }
+        return;
+    };
     if agent_closing_edits(app) {
         // Neither answer is the person's: the dialog stays, with the edits in force and what Cancel goes back to as they were.
         open(app, keymap::on_mac(app));
@@ -145,6 +156,11 @@ fn fixed(mac: bool) -> Vec<FixedRow> {
             (!keys.is_empty()).then(|| FixedRow::new(group, text(label), keys))
         })
         .collect()
+}
+
+/// What the fixed rows show: each one's label and keys, in the order they are listed.
+fn fixed_texts(mac: bool) -> Vec<(String, String)> {
+    fixed(mac).into_iter().map(|row| (row.label, row.keys)).collect()
 }
 
 /// Refuses keys that SoundCraft could not tell a press of, and any for a command that keeps its own.

@@ -702,12 +702,15 @@ fn a_key_of_a_command_with_several_is_taken_from_it_and_comes_back() {
 fn the_dialog_asks_before_it_takes_a_key_from_a_command_with_several() {
     let mut h = dialog(demo(), "window.shortcuts");
     for time in ["first", "second"] {
+        // The dialog opens again once a tool key is taken, to show the key gone from its row: on its full list.
+        search(&mut h, "window.shortcuts");
         edit(&mut h, "window.shortcuts");
         press(&mut h, Modifiers::NONE, Key::F8);
         assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default(), "the {time} time: nothing changed yet");
         click(&mut h, "Take It");
         assert_eq!(serde_json::to_value(&h.state().ui.shortcuts).unwrap(), json!({"window.shortcuts": ["F8"]}), "the {time} time");
         if time == "first" {
+            search(&mut h, "window.shortcuts");
             click(&mut h, &format!("Restore the default for {}", keymap::label_of("window.shortcuts")));
         }
     }
@@ -720,6 +723,42 @@ fn the_dialog_asks_before_it_takes_a_key_from_a_command_with_several() {
     press(&mut h, Modifiers::NONE, Key::F8);
     click(&mut h, "Take It");
     assert_eq!(serde_json::to_value(&h.state().ui.shortcuts).unwrap(), json!({"session.save": ["F8"]}));
+}
+
+/// The row of a command that keeps its keys shows the keys it has: one that another command took in the dialog is gone
+/// from it at once, and back when that command lets it go.
+#[test]
+fn a_fixed_row_follows_the_keys_taken_from_it_in_the_dialog() {
+    let mut h = dialog(demo(), "window.shortcuts");
+    let tool = keymap::label_of("edit.tool");
+    let fixed_keys = |h: &mut Harness<'_, SoundApp>| {
+        let ctx = h.ctx.clone();
+        let host = &mut h.state_mut().framework_dialogs;
+        let id = host.open_dialogs().iter().find(|d| d.key.as_deref() == Some("shortcuts")).unwrap().id;
+        host.set_json_field(&ctx, id, "area", json!("fixed")).unwrap();
+        host.set_json_field(&ctx, id, "search", json!("")).unwrap();
+        h.run_steps(3);
+        let rows: Vec<String> = h
+            .query_all_by_label_contains(&tool)
+            .filter_map(|n| egui_kittest::kittest::NodeT::accesskit_node(&n).label().map(|l| l.to_string()))
+            .collect();
+        let host = &mut h.state_mut().framework_dialogs;
+        host.set_json_field(&ctx, id, "area", json!("all")).unwrap();
+        h.run_steps(3);
+        let [row] = rows.as_slice() else { panic!("one row for {tool}: {rows:?}") };
+        row.clone()
+    };
+    assert!(fixed_keys(&mut h).contains("F8"), "Edit Tool has F8");
+    search(&mut h, "window.shortcuts");
+    edit(&mut h, "window.shortcuts");
+    press(&mut h, Modifiers::NONE, Key::F8);
+    click(&mut h, "Take It");
+    let row = fixed_keys(&mut h);
+    assert!(row.contains("F7") && !row.contains("F8"), "F8 is not Edit Tool's any more: {row}");
+    // Giving the other command its default back gives the key to the tool again.
+    search(&mut h, "window.shortcuts");
+    click(&mut h, &format!("Restore the default for {}", keymap::label_of("window.shortcuts")));
+    assert!(fixed_keys(&mut h).contains("F8"), "and is again once the other command lets it go");
 }
 
 /// Play, Stop and Play/Stop have Space by default. One of them given other keys, as well as Space or instead of it,
