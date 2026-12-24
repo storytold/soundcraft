@@ -17,6 +17,8 @@ pub struct ImportState {
     selected: Vec<bool>,
     filter: String,
     absolute: bool,
+    /// Bring in the composition's markers, when it has any.
+    markers: bool,
     offset: String,
     error: Option<String>,
     busy: Option<Receiver<Result<Value, String>>>,
@@ -35,6 +37,7 @@ impl Default for ImportState {
             selected: Vec::new(),
             filter: String::new(),
             absolute: true,
+            markers: true,
             offset: "0".into(),
             error: None,
             busy: None,
@@ -47,6 +50,7 @@ impl ImportState {
     pub fn set_path(&mut self, path: String) {
         self.media_dir = std::path::Path::new(&path).parent().map_or(String::new(), |p| p.display().to_string());
         self.path = path;
+        self.markers = true;
         self.composition.clear();
         self.compositions.clear();
         self.invalidate();
@@ -60,6 +64,7 @@ impl ImportState {
         }
         self.composition.clear();
         self.compositions.clear();
+        self.markers = true;
         self.invalidate();
     }
     /// Drops the current preview and any analysis still running, whose plan would belong to the
@@ -70,7 +75,7 @@ impl ImportState {
         self.error = None;
     }
     pub fn inspect(&self) -> Value {
-        json!({"open":self.open,"path":self.path,"media_dir":self.media_dir,"busy":self.busy.is_some(),"preview":self.preview,"selected":self.selected,"error":self.error,"report":self.report})
+        json!({"open":self.open,"path":self.path,"media_dir":self.media_dir,"busy":self.busy.is_some(),"preview":self.preview,"selected":self.selected,"markers":self.markers,"error":self.error,"report":self.report})
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn analyze(&mut self, ctx: &egui::Context, engine: &soundcraft_engine::Engine) {
@@ -150,7 +155,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if state.pending {
         state.pending = false;
         let indices: Vec<_> = state.selected.iter().enumerate().filter_map(|(i, on)| on.then_some(i)).collect();
-        let params = json!({"plan":state.preview.as_ref().and_then(|v|v.get("plan")),"media_dir":state.media_dir,"selected":indices,"media":"copy","mapping":if state.absolute{"absolute"}else{"relative"},"offset_samples":state.offset.parse::<i64>().ok()});
+        let params = json!({"plan":state.preview.as_ref().and_then(|v|v.get("plan")),"media_dir":state.media_dir,"selected":indices,"media":"copy","mapping":if state.absolute{"absolute"}else{"relative"},"offset_samples":state.offset.parse::<i64>().ok(),"markers":state.markers});
         match app.run("file.import_aaf", params) {
             Ok(v) => {
                 state.report = Some(v);
@@ -174,7 +179,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let edited=ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.path).desired_width((ui.available_width()-200.0).max(200.0))).labelled_by(label.id).changed();
                 if edited { state.path_edited(&before); }
                 if ui.add_enabled(state.busy.is_none(),egui::Button::new("Browse…")).clicked()
-                    && let Some(path)=app.services.pick_open.as_ref().and_then(|pick|pick("file.import_aaf",&["aaf"])) {
+                    && let Some(path)=app.services.pick_open.as_ref().and_then(|pick|pick("file.import_aaf",&["aaf","omf"])) {
                     match crate::dialogs::unicode(&path) { Ok(p)=>state.set_path(p.to_string()), Err(e)=>state.error=Some(e.to_string()) }
                 }
                 if ui.add_enabled(state.busy.is_none()&&!state.path.is_empty()&&!state.media_dir.is_empty(),egui::Button::new("Analyze AAF")).clicked() { state.analyze(ctx, &app.engine); }
@@ -206,7 +211,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label(RichText::new("Source Properties").strong());
                         if let Some(p)=&preview {
                             ui.label(format!("Name: {}",p["name"].as_str().unwrap_or("")));
-                            ui.label(crate::localization::text(if embedded {"AAF with embedded audio"} else if linked>0 {"Type: AAF • external MXF recordings"} else {"Type: AAF • external PCM WAV"}));
+                            ui.label(crate::localization::text(if embedded&&p["format"]=="omf" {"OMF with embedded audio"} else if embedded {"AAF with embedded audio"} else if linked>0 {"Type: AAF • external MXF recordings"} else {"Type: AAF • external PCM WAV"}));
                             ui.label(format!("Start: {}",p["start_timecode"].as_str().unwrap_or("")));
                             ui.label(format!("Frame rate: {} fps",p["frame_rate"].as_str().unwrap_or("")));
                             ui.label(format!("Sample rate: {} Hz",p["sample_rate"]));
@@ -240,7 +245,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                     ui.add_space(8.0);
                     ui.label(RichText::new("Initial import scope").strong());
-                    if embedded { ui.small(crate::localization::text("Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations.")); } else { ui.small("New tracks and editable clips. Clip gain, automation, parametric fades, video, plugins and routing are not transferred. Existing playlists are not replaced."); }
+                    if embedded { ui.small(crate::localization::text("Clip gain, gain lines, fades and markers are transferred. See the import warnings for effects and approximations.")); } else { ui.small("New tracks and editable clips. Clip gain, automation, parametric fades, video, plugins and routing are not transferred. Existing playlists are not replaced."); }
                 });
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
@@ -280,6 +285,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         });
                     });
                     ui.label(format!("{} tracks selected",state.selected.iter().filter(|x|**x).count()));
+                    if let Some(n)=preview.as_ref().and_then(|p|p["markers"].as_u64()).filter(|n|*n>0) {
+                        ui.checkbox(&mut state.markers,crate::localized_format!("Import markers ({n})",n=n));
+                    }
                 });
             });
             ui.separator();
@@ -306,6 +314,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     tracks = report["tracks"].as_array().map_or(0, Vec::len),
                     sources = report["sources"].as_u64().unwrap_or(0)
                 ));
+                if let Some(n) = report["markers"].as_u64().filter(|n| *n > 0) {
+                    ui.label(crate::localized_format!("Markers: {n}", n = n));
+                }
                 ui.label("Clips remain editable. Use Save Session to collect copied media.");
                 if ui.button("Go to first imported clip").clicked()
                     && let Some(at) = report["first_clip_sample"].as_i64()
@@ -353,7 +364,9 @@ fn composition_choices(error: &str) -> Vec<(String, String)> {
         .filter_map(|entry| {
             let (name, rest) = entry.split_once("\", \"")?;
             let id = rest.split('"').next()?;
-            (id.starts_with("urn:smpte:umid:") || (id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())))
+            // An AAF names its compositions by MobID; an OMF's are numbered by the engine (`omf-composition-1`).
+            let omf = id.strip_prefix("omf-composition-").is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+            (id.starts_with("urn:smpte:umid:") || (id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())) || omf)
                 .then(|| (name.to_string(), id.to_string()))
         })
         .collect()
@@ -370,6 +383,10 @@ mod tests {
             [("Reel 1".to_string(), "urn:smpte:umid:060a2b34.01".to_string()), ("Alt cut".to_string(), "urn:smpte:umid:060a2b34.02".to_string())]
         );
         assert!(composition_choices("Missing media: x.wav").is_empty());
+        // The ids the engine gives an OMF's compositions are offered too.
+        let omf = r#"io: interchange: Choose exactly one composition by MobID: [("Reel 1", "omf-composition-1"), ("Reel 2", "omf-composition-2"), ("Odd", "omf-composition-x")]"#;
+        let ids: Vec<String> = composition_choices(omf).into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids, ["omf-composition-1", "omf-composition-2"]);
     }
     #[test]
     fn a_new_file_discards_the_analysis_still_running_for_the_previous_one() {
@@ -432,6 +449,28 @@ mod tests {
         app.aaf_import.selected = vec![true; 3];
         frame(&mut app);
         assert_eq!(app.aaf_import.selected, [true, false, true]);
+    }
+    /// The window offers the markers only when the AAF has some, and imports them unless told not to.
+    #[test]
+    fn markers_are_offered_when_the_aaf_has_some() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.aaf_import.open = true;
+        app.aaf_import.preview = Some(json!({"plan": {"embedded_aaf": {}}, "markers": 0}));
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size([1400.0, 900.0])
+            // The window's text fields have no names yet (#2980).
+            .with_accessibility_check(false)
+            .build_ui_state(|ui, app: &mut SoundApp| show(app, ui.ctx()), app);
+        h.run_steps(3);
+        assert!(h.query_by_label("Import markers (0)").is_none());
+        h.state_mut().aaf_import.preview = Some(json!({"plan": {"embedded_aaf": {}}, "markers": 2}));
+        h.run_steps(3);
+        assert!(h.state().aaf_import.markers, "on unless told not to");
+        h.get_by_label("Import markers (2)").click();
+        h.run_steps(3);
+        assert!(!h.state().aaf_import.markers);
     }
     #[test]
     fn menu_opens_preview_but_programmatic_import_does_not_open_a_dialog() {

@@ -71,7 +71,7 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
                 let bytes = craft_audio::encode(&buf.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
                 // As a session's audio is saved, never over other audio: another group's can be here, from a session
                 // whose source has the same name and id.
-                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes)?;
+                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes, &|_| false)?;
                 slot.insert(format!("{audio_dir_name}/{name}"));
             }
             lane.push(c);
