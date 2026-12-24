@@ -328,6 +328,14 @@ impl LogicFolder {
     fn preview(&self) -> soundcraft_engine::Result<Value> {
         Engine::default().execute("file.preview_aaf", &json!({"path": self.dir.join("Scene.aaf"), "media_dir": self.dir}))
     }
+    /// Why the file is refused: what the preview says, which is the shared reader's reason, and the
+    /// reason of the reader that gets a turn after it and reads Logic Pro's exports.
+    fn refusals(&self) -> [String; 2] {
+        let options = AafOptions { composition: None, base_dir: &self.dir, default_name: "Scene" };
+        let mut media = soundcraft_engine::io::LocalMedia { media_dir: Some(std::fs::canonicalize(&self.dir).unwrap()) };
+        let file = std::fs::File::open(self.dir.join("Scene.aaf")).unwrap();
+        [self.preview().unwrap_err().to_string(), read_aaf(file, &options, &mut media).unwrap_err().to_string()]
+    }
 }
 impl Drop for LogicFolder {
     fn drop(&mut self) {
@@ -379,8 +387,9 @@ fn an_effect_other_than_gain_on_an_edit_is_still_refused() {
         found += 1;
     }
     assert!(found > 4, "the operation is named by its definition and by each edit: {found}");
-    let error = LogicFolder::with(bytes).preview().unwrap_err().to_string();
-    assert!(error.contains("Unsupported component in Door -L: OperationGroup"), "{error}");
+    let [shown, own] = LogicFolder::with(bytes).refusals();
+    assert!(shown.contains("in Door -L"), "{shown}");
+    assert!(own.contains("Unsupported component in Door -L: OperationGroup"), "{own}");
 }
 
 #[test]
