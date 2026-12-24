@@ -335,6 +335,17 @@ impl EngineArgs {
         {
             return Err(OutputError::HardLinkOfInput { output: "--save", input: "--in session", path: save.clone() });
         }
+        // A save stages `<name>.scraft.tmp` beside the file it writes, removing what has that name.
+        if let Some(staging) = self.save_path().map(|save| save.with_extension("scraft.tmp")) {
+            let named = [("script file", script), ("--in session", self.input.as_deref()), ("--bounce file", self.bounce.as_deref())];
+            for (file, path) in named {
+                if let Some(path) = path
+                    && same_file(path, &staging)
+                {
+                    return Err(OutputError::AtStagingName { file, path: path.to_path_buf() });
+                }
+            }
+        }
         // `--save x` writes the file `x` when there is one, which a bounce to `x` makes before the save.
         let bounced = |save: &&PathBuf| self.bounce.as_ref().is_some_and(|bounce| same_file(bounce, save));
         match [&save, &self.save].into_iter().flatten().find(bounced) {
@@ -434,6 +445,8 @@ pub(crate) enum OutputError {
     BounceReplacesInput(PathBuf),
     #[error("{output} {} is the script file, which it would replace: choose another file", .path.display())]
     ReplacesScript { output: &'static str, path: PathBuf },
+    #[error("the {file} {} has the name --save stages the session under, so the save would delete it: choose another file", .path.display())]
+    AtStagingName { file: &'static str, path: PathBuf },
     #[error("--bounce and --save both name {}, so the save would replace the bounce: choose another file for one of them", .0.display())]
     SameOutputs(PathBuf),
 }

@@ -104,6 +104,9 @@ link stays. An output that is another hard link to the input is refused (exit 2)
 would replace that name only and leave the input as it was: name the input itself. An existing file
 that is not an input is replaced without asking.
 
+`--save a.scraft` first writes `a.scraft.tmp` beside it, removing a leftover of that name. A script,
+`--in` session or `--bounce` output with that name is refused, with or without `--in-place`.
+
 ## Environment variables
 
 | Variable | Flag | Notes |

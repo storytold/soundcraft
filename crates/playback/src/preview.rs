@@ -254,7 +254,8 @@ impl PreviewOut {
         // The cut before the end: the end read after it is never behind it.
         let cut = ring.cut.load(Ordering::Acquire);
         let end = ring.write.load(Ordering::Acquire);
-        if before(read, cut) {
+        // (also where all that was written had been played: the last frame still sounds then)
+        if !before(cut, read) {
             read = cut;
             self.release();
         }
@@ -372,10 +373,19 @@ fn play(ring: &Arc<PreviewRing>, turn: u64, rate: u32, at: f64, open: impl FnOnc
         ring.set_length(turn, dec.info().frames as f64 / f64::from(from));
     }
     // Past the end there is nothing to hear: from the start then.
-    let past = dec.length_known() && at * f64::from(from) >= dec.info().frames as f64;
-    if at > 0.0 && !past {
-        let frame = dec.seek((at * f64::from(from)) as u64).map_err(|e| e.to_string())?;
-        ring.starts_at(turn, frame as f64 / f64::from(from));
+    let known = dec.length_known();
+    let mut further_in = at > 0.0 && !(known && at * f64::from(from) >= dec.info().frames as f64);
+    if further_in {
+        match dec.seek((at * f64::from(from)) as u64) {
+            Ok(frame) => ring.starts_at(turn, frame as f64 / f64::from(from)),
+            // The file doesn't say how long it is, so this may be past its end too.
+            Err(_) if !known => {
+                further_in = false;
+                dec.seek(0).map_err(|e| e.to_string())?;
+                ring.starts_at(turn, 0.0);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
     } else {
         ring.starts_at(turn, 0.0);
     }
@@ -391,8 +401,13 @@ fn play(ring: &Arc<PreviewRing>, turn: u64, rate: u32, at: f64, open: impl FnOnc
         }
         let rest = resampler.finish();
         heard |= rest.first().is_some_and(|s| !s.is_empty());
+        if !feed(ring, turn, rest) {
+            return Ok(());
+        }
+        // Nothing there: past the end of a file that didn't say how long it is.
+        let past = std::mem::take(&mut further_in) && !heard;
         // A file without audio, or with too little to make a sample of, would start over forever.
-        if !feed(ring, turn, rest) || !heard || !ring.starts_over(turn) {
+        if !past && (!heard || !ring.starts_over(turn)) {
             return Ok(());
         }
         dec.seek(0).map_err(|e| e.to_string())?;
@@ -460,6 +475,38 @@ mod tests {
         let mut session = vec![1.5f32; 64];
         out.mix(&ring, &mut session, 2);
         assert!(session.iter().all(|x| *x == 1.5), "untouched without a preview");
+    }
+
+    #[test]
+    fn a_preview_cut_off_where_all_of_it_was_played_fades_too() {
+        let (ring, mut out) = (PreviewRing::with_frames(1024), PreviewOut::default());
+        let turn = ring.begin(48_000, 0.0);
+        ring.push(turn, &level(100, 0.8), 0);
+        out.mix(&ring, &mut [0.0; 200], 2);
+        let next = ring.begin(48_000, 0.0);
+        ring.push(next, &level(500, 0.0), 0);
+        let mut buf = [0.0f32; 1000];
+        out.mix(&ring, &mut buf, 2);
+        assert!(buf[0] > 0.5 && buf.windows(3).all(|w| (w[2] - w[0]).abs() < 0.05), "a click: {}", buf[0]);
+    }
+
+    #[test]
+    fn past_the_end_of_a_file_that_does_not_say_how_long_it_is_it_starts_over() {
+        let audio = craft_audio::AudioBuffer { sample_rate: 8_000, channels: vec![vec![0.5; 8_000]] };
+        let mut flac = craft_audio::encode(&audio, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+        // The number of samples: the last 36 bits before the checksum. 0 is "not known".
+        flac[21] &= 0xf0;
+        flac[22..26].fill(0);
+        let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
+        out.mix(&ring, &mut [0.0; 2], 2);
+        start(&ring, 8_000, 30.0, move |_| {
+            let dec = craft_audio::Decoder::open(flac, None, &Default::default()).map_err(|e| e.to_string())?;
+            assert!(!dec.length_known());
+            Ok((dec, ChannelFormat::for_channels(1)))
+        })
+        .unwrap();
+        assert!(hear(&ring, &mut out, 4_000).iter().all(|x| *x > 0.1));
+        assert_eq!(ring.status().map(|s| s.position), Some(0.5));
     }
 
     #[test]
