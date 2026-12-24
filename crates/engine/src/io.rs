@@ -2434,6 +2434,25 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
         let name = Path::new(path).file_name().and_then(OsStr::to_str).filter(|n| !n.is_empty()).unwrap_or("Untitled");
         return deliver(name, bytes).map_err(EngineError::Io);
     }
+    let (path, metadata) = export_target(path)?;
+    replace_resolved(&path, metadata.as_ref(), bytes, false, std::io::Write::write_all)
+}
+
+/// Whether [`write_file`] could write to `path` now, for an export that writes other files first: refused here, it
+/// leaves none of them behind. Changes nothing.
+pub(crate) fn check_export_target(path: &str) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok(());
+    }
+    let (path, replaced) = export_target(path)?;
+    if replaced.is_some() {
+        Held::open(&path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+    }
+    Ok(())
+}
+
+/// The file [`write_file`] writes for `path`, with its links followed, and what is there now.
+fn export_target(path: &str) -> Result<(PathBuf, Option<std::fs::Metadata>)> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     // Follow existing symlinks, and refuse dangling links even without automation roots.
     let named = Path::new(path);
@@ -2459,7 +2478,7 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     if metadata.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(EngineError::Io(format!("{}: {}", path.display(), std::io::Error::from(std::io::ErrorKind::PermissionDenied))));
     }
-    replace_resolved(&path, metadata.as_ref(), bytes, false, std::io::Write::write_all)
+    Ok((path, metadata))
 }
 
 /// [`write_file`] for a small document that must never be left half written: the bytes go to a
@@ -3000,7 +3019,7 @@ fn decode_saving_copy(record: &[u8]) -> Option<(u64, u64, &[u8], &[u8])> {
 /// is left alone, as is one a save is still writing. Reading a file such a save may have written
 /// starts here.
 #[cfg(unix)]
-pub(crate) fn recover_interrupted_save(path: impl AsRef<Path>) -> Result<()> {
+pub fn recover_interrupted_save(path: impl AsRef<Path>) -> Result<()> {
     let named = path.as_ref();
     let file = followed_link(named)?;
     if std::fs::symlink_metadata(saving_backup(&file)).is_err() {
@@ -3025,7 +3044,7 @@ pub(crate) fn recover_interrupted_save(path: impl AsRef<Path>) -> Result<()> {
 
 /// No save on these systems writes a file in place, so there is nothing to put back.
 #[cfg(not(unix))]
-pub(crate) fn recover_interrupted_save(_path: impl AsRef<Path>) -> Result<()> {
+pub fn recover_interrupted_save(_path: impl AsRef<Path>) -> Result<()> {
     Ok(())
 }
 
@@ -4248,6 +4267,25 @@ mod export_replacement_tests {
             assert_ne!(bad(0xff), bad(0xfe));
         }
     }
+    /// An import reads the group an export was stopped over, not the cut file.
+    #[cfg(unix)]
+    #[test]
+    fn a_clip_group_cut_short_by_an_interrupted_export_imports_as_it_was() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("interrupted-clip-group");
+        let path = dir.join("drums.scgrp");
+        let mut e = crate::demo::demo_engine();
+        let clip = e.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id.0;
+        e.execute("file.export_clip_groups", &serde_json::json!({"path": path, "clips": [clip]})).unwrap();
+        let old = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        let m = std::fs::metadata(&path).unwrap();
+        std::fs::write(saving_backup(&path), encode_saving_copy(m.dev(), m.ino(), &old, b"{ a new group")).unwrap();
+        e.execute("file.import_clip_groups", &serde_json::json!({"path": path})).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), old, "the old group is whole again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The same on the disk: an interrupted save is put back when the file is opened by its other
     /// spelling. Skipped where the scratch folder's disk tells the two apart.
     #[cfg(unix)]

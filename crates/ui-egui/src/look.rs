@@ -461,6 +461,8 @@ fn export(app: &SoundApp, p: &Value) -> Result<Value, String> {
 
 fn import(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let path = path_param(p, "ui.theme.import")?;
+    // An export that stopped partway over an old theme left what that file held beside it.
+    soundcraft_engine::io::recover_interrupted_save(&path).map_err(|e| e.to_string())?;
     soundcraft_engine::file_access::check_read(&path)?;
     let file = std::fs::File::open(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
     let mut bytes = Vec::new();

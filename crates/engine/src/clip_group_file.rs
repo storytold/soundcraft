@@ -34,7 +34,7 @@ struct GroupFile {
 pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     let p = with_extension(path);
     // First, so a refused group file leaves nothing behind and is refused whatever else is wrong.
-    crate::file_access::check_write(&p).map_err(EngineError::Io)?;
+    crate::io::check_export_target(&p.to_string_lossy())?;
     let s = e.session();
     let mut lanes: Vec<(usize, Vec<Clip>)> = Vec::new();
     for id in ids {
@@ -140,6 +140,8 @@ fn plays(kind: TrackKind, lane: &[Clip]) -> bool {
 /// refused; otherwise it gets new tracks. Returns the ids of the placed clips.
 pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: Samples) -> Result<Vec<ClipId>> {
     let id = "file.import_clip_groups";
+    // An export that stopped partway over an old group left what that group held beside it.
+    crate::io::recover_interrupted_save(path)?;
     let text = crate::io::read_text(path)?;
     let mut file: GroupFile =
         serde_json::from_str(&text).map_err(|err| EngineError::BadParams(id.into(), format!("not a clip group file: {err}")))?;
@@ -287,6 +289,7 @@ mod tests {
         let export = json!({"path": path, "clips": [clip], "replace": true});
         assert!(e.execute("file.export_clip_groups", &export).is_err());
         assert_eq!(std::fs::read_to_string(&other_name).unwrap(), "the old group");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "a refused export leaves no audio behind");
         std::fs::remove_file(&other_name).unwrap();
         e.execute("file.export_clip_groups", &export).unwrap();
         assert_ne!(std::fs::read_to_string(&path).unwrap(), "the old group");
