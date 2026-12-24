@@ -404,7 +404,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         app.opening.job = Some(Job {
             id: "session.open".into(),
-            params: json!({"path": song}),
+            // A session with changes was asked about first, and what the question carries on with discards them.
+            params: if app.engine.is_dirty() { json!({"path": song, "replace": true}) } else { json!({"path": song}) },
             path: song.to_path_buf(),
             stamp: stamp(song),
             roots: None,
@@ -513,7 +514,7 @@ mod tests {
         // Don't Save opens what was read, without reading it again: its audio is gone from the disk by now.
         std::fs::remove_dir_all(saved.0.join("Audio Files")).unwrap();
         app.dialogs.open = None;
-        let opened = answer(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
+        let opened = answer(&mut app, "session.open", json!({"path": saved.song(), "replace": true})).unwrap();
         assert_eq!(opened["missing"], json!([]));
         assert!(app.engine.session().track_by_name("Kick").is_some());
     }
@@ -536,14 +537,14 @@ mod tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         let mut app = question(AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap());
         app.dialogs.open = None;
-        let _ = answer(&mut app, "session.open", json!({"path": saved.song()}));
+        let _ = answer(&mut app, "session.open", json!({"path": saved.song(), "replace": true}));
         settle(&mut app);
         assert!(app.engine.session().track_by_name("Mine").is_some(), "an answer let an agent out of its folders");
 
         let mut app = question(None);
         app.run("session.save", json!({"path": saved.song(), "replace": true})).unwrap();
         app.dialogs.open = None;
-        answer(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
+        answer(&mut app, "session.open", json!({"path": saved.song(), "replace": true})).unwrap();
         settle(&mut app);
         assert!(app.engine.session().track_by_name("Mine").is_some(), "the file from before the save was opened");
 
@@ -556,7 +557,7 @@ mod tests {
         std::fs::write(saved.song(), text.replace("\"Mine\"", "\"Theirs\"")).unwrap();
         step(&mut app);
         app.dialogs.open = None;
-        answer(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
+        answer(&mut app, "session.open", json!({"path": saved.song(), "replace": true})).unwrap();
         settle(&mut app);
         assert!(app.engine.session().track_by_name("Theirs").is_some(), "the file from before the other program's save was opened");
     }

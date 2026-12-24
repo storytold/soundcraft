@@ -3,6 +3,7 @@
 //! [`Engine::offer_session`] hands the result over for `session.open` (or `session.revert`) to
 //! put in place.
 
+use super::overviews::Overviews;
 use super::session::{SourceReader, install_session, load_session};
 use super::{Engine, EngineError, Path, PathBuf, Result, Session, file_key};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -72,13 +73,16 @@ pub struct OpenRequest {
 impl OpenRequest {
     pub fn new(e: &Engine, path: impl Into<PathBuf>) -> Self {
         // The rate is the session's, known once its file is read.
-        Self { path: path.into(), reader: SourceReader::new(e, 0) }
+        let path = path.into();
+        let mut reader = SourceReader::new(e, 0);
+        reader.overviews = Overviews::of_session(&path, e);
+        Self { path, reader }
     }
 
     /// Reads the session and its audio. Paths are checked against the automation roots of the
     /// thread this runs on ([`crate::file_access::confine`]).
     pub fn read(self, progress: &OpenProgress) -> Result<LoadedSession> {
-        load_session(self.reader, &self.path, &self.path, progress)
+        load_session(self.reader, &self.path, &self.path, None, progress)
     }
 }
 
