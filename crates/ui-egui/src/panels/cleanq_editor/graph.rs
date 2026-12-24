@@ -393,8 +393,6 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
         let notches = st.wheel_rest.trunc();
         st.wheel_rest -= notches;
         if moved != 0.0 {
-            // The wheel is the node's: the window under it does not scroll.
-            ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
             if st.wheel.is_some_and(|(s, _)| s != slot) {
                 st.wheel_run += 1;
                 end_gesture(app);
@@ -402,6 +400,10 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
             let qv = (b.q * Q_STEP.powf(f64::from(notches))).clamp(0.025, 40.0);
             params_merged(app, cx, &[(bp(slot, cq::F_Q), qv as f32)], &wheel_key(st, slot));
             st.wheel = Some((slot, ui.input(|i| i.time)));
+        }
+        // The wheel is the node's: the window under it does not scroll, nor in the passes that smooth a notch out.
+        if st.wheel.is_some_and(|(s, _)| s == slot) {
+            ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
         }
     }
     if resp.has_focus() {

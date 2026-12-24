@@ -78,6 +78,32 @@ fn cleanq_scrolls_to_its_lower_end() {
     assert!(graph(&h).bottom() <= SMALL.y, "the lower end is in view: {:?}", graph(&h));
 }
 
+/// The wheel over a band's node turns its Q and leaves the scrolled graph where it is, also in the passes after a notch.
+#[test]
+fn the_wheel_over_a_node_does_not_scroll_cleanq() {
+    let mut h = harness(SMALL, |app| {
+        let track = app.engine.session().tracks[0].id;
+        app.engine.execute("mix.insert", &json!({"track": track.0, "slot": 4, "plugin": "cleanq", "params": {"b01_on": 2.0}})).unwrap();
+        app.ui.plugin_windows = vec![(track, 4)];
+    });
+    let node = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Slider, "Band 1").rect().center();
+    let at = node(&h);
+    assert!(screen(SMALL).contains(at));
+    h.hover_at(at);
+    h.run_steps(1);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -1.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.run_steps(20);
+    let insert = h.state().engine.session().tracks[0].mixer.inserts[4].clone().unwrap();
+    assert!(insert.params.contains_key("b01_q"), "the notch turned the Q");
+    assert_eq!(node(&h), at, "the graph stays");
+}
+
 /// The Plugin Browser opens larger than a small screen: it shows inside it, and keeps its size for a larger one.
 #[test]
 fn a_floating_panel_larger_than_the_screen_shows_inside_it() {
