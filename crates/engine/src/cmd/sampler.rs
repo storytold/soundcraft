@@ -104,6 +104,10 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
             ins.params.insert(k, v);
         }
     }
+    if !keep {
+        // What the plugin it replaced still has to say about its state isn't the Sampler's.
+        e.replace_plugin_state(t, soundcraft_mix::INSTRUMENT_SLOT);
+    }
     super::track_more::remember_file_audio(e, src, own);
     Ok(json!({"track": t, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate}))
 }
@@ -591,7 +595,9 @@ mod tests {
         let mut e = Engine::default();
         let t = instrument_track(&mut e);
         let steps = e.undo_history().len();
+        let slot_generation = e.state_generation(t, soundcraft_mix::INSTRUMENT_SLOT);
         let r = crate::io::load_sampler_bytes(&mut e, t, "dropped.wav", &bytes).unwrap();
+        assert_ne!(e.state_generation(t, soundcraft_mix::INSTRUMENT_SLOT), slot_generation, "the slot is given another state");
         assert_eq!(r["name"], "dropped");
         assert_eq!(r["frames"], 24_000);
         assert_eq!(e.undo_label(), Some("Load Sampler Sample"));
@@ -599,6 +605,7 @@ mod tests {
         let src = e.session().sources.first().cloned().unwrap();
         assert!(src.unsaved, "written into Audio Files on the next save");
         assert!(e.undo());
+        assert_eq!(e.state_generation(t, soundcraft_mix::INSTRUMENT_SLOT), slot_generation, "Undo brings back the generation of its document");
         assert!(e.session().sources.is_empty());
         assert_eq!(e.session().track(t).unwrap().instrument.as_ref().map(|i| i.plugin.as_str()), Some("subtractive_synth"));
         assert!(crate::io::load_sampler_bytes(&mut e, t, "junk.wav", b"not audio").is_err());

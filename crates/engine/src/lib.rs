@@ -1128,6 +1128,13 @@ impl Engine {
         cmd::plugin_slots_moved(self, id, params)
     }
 
+    /// The plugin slots whose plugins command `id` would copy, replace or remove with `params`
+    /// without moving them, so a host can store their live state first: a copy is made from it, and
+    /// Undo brings a replaced or removed plugin back with it. Empty for any other command.
+    pub fn plugin_slots_taken(&self, id: &str, params: &serde_json::Value) -> Vec<(TrackId, usize)> {
+        cmd::plugin_slots_taken(self, id, params)
+    }
+
     /// The documents other than the live one that can still come back: those Undo and Redo hold
     /// (with those a gesture's step displaced, which cancelling it puts back), and the session as
     /// last saved, which reopening it brings back.
