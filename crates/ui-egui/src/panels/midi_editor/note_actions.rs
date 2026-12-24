@@ -6,7 +6,7 @@ use super::Roll;
 use super::properties;
 use super::range::{self, RangeAction};
 use crate::SoundApp;
-use crate::shortcuts::{Clip, mods_match, note_clipboard_chord};
+use crate::shortcuts::{Clip, mods_match, note_clipboard_chord, roll_keeps};
 use egui::Ui;
 use serde_json::{Value, json};
 use soundcraft_model::ClipId;
@@ -145,14 +145,14 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         let chord = |key| {
             i.events.iter().any(|e| {
                 matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers: m, .. }
-                    if *k == key && mods_match(egui::Modifiers::COMMAND, *m, mac))
+                    if *k == key && mods_match(egui::Modifiers::COMMAND, *m, mac) && roll_keeps(key, *m, windows, mac))
             })
         };
         let event = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
         let clipboard = |clip| {
             i.events.iter().any(|e| {
                 matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                    if note_clipboard_chord(*key, *modifiers, windows, mac) == Some(clip))
+                    if note_clipboard_chord(*key, *modifiers, windows, mac) == Some(clip) && roll_keeps(*key, *modifiers, windows, mac))
             })
         };
         (
@@ -164,13 +164,15 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             chord(egui::Key::H),
         )
     });
+    // A key somebody gave to a command is that command's, not the notes'.
+    let pressed = |i: &egui::InputState, key| i.key_pressed(key) && roll_keeps(key, i.modifiers, windows, mac);
     let (range_start, range_end, open_menu) = ui.input(|i| {
         let m = i.modifiers;
         let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
         (
-            plain && i.key_pressed(egui::Key::I),
-            plain && i.key_pressed(egui::Key::O),
-            (plain && i.key_pressed(egui::Key::Menu)) || (m.shift && !m.command && !m.alt && i.key_pressed(egui::Key::F10)),
+            plain && pressed(i, egui::Key::I),
+            plain && pressed(i, egui::Key::O),
+            (plain && pressed(i, egui::Key::Menu)) || (m.shift && !m.command && !m.alt && pressed(i, egui::Key::F10)),
         )
     });
     // I and O set the range's ends at the pointer.
@@ -207,10 +209,10 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         let alt = m.alt && !m.command && !m.shift;
         let plain = !m.alt && !m.command && !m.ctrl && !m.shift;
         (
-            alt && i.key_pressed(egui::Key::ArrowLeft),
-            alt && i.key_pressed(egui::Key::ArrowRight),
-            plain && i.key_pressed(egui::Key::Minus),
-            plain && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+            alt && pressed(i, egui::Key::ArrowLeft),
+            alt && pressed(i, egui::Key::ArrowRight),
+            plain && pressed(i, egui::Key::Minus),
+            plain && (pressed(i, egui::Key::Plus) || pressed(i, egui::Key::Equals)),
         )
     });
     let action = if shorter {

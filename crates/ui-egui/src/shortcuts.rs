@@ -372,7 +372,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let press = Press { key, physical, mods };
         // A shortcut the person set runs its command wherever the pointer is.
-        if root && !repeat && !focused && rebound_for(named, mods, mac).is_none() && roll_pointer_decides(app, press, mac, windows) {
+        if root && !repeat && !focused && roll_keeps(named, mods, windows, mac) && roll_pointer_decides(app, press, mac, windows) {
             app.presses_after_panels.push(press);
             continue;
         }
@@ -443,7 +443,7 @@ fn roll_pointer_decides(app: &SoundApp, Press { key, mods, .. }: Press, mac: boo
 /// Runs what a press stands for. Returns whether it stood for anything.
 fn dispatch(app: &mut SoundApp, Press { key, physical, mods }: Press, mac: bool, windows: bool) -> bool {
     // A shortcut the person set comes before the keys with a meaning of their own, the older clipboard chords among them.
-    if rebound(app, rebound_key(key, physical, mods, mac), mods, mac) {
+    if rebound(app, rebound_key(key, physical, mods, mac), mods, windows, mac) {
         return true;
     }
     if let Some(id) = legacy_clipboard_command(key, mods, windows) {
@@ -606,6 +606,18 @@ fn rebound_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
     crate::keymap::rebound_command(|m, k| k == key && mods_match(pressed(m, k, mac), mods, mac))
 }
 
+/// Whether the MIDI editor may act on this press itself: nobody gave it to a command, or only to the one the editor does
+/// for its notes with the same keys (Shift+Insert to Paste). A key given to another command is that command's alone.
+pub(crate) fn roll_keeps(key: Key, mods: Modifiers, windows: bool, mac: bool) -> bool {
+    let for_notes = match note_clipboard_chord(key, mods, windows, mac) {
+        Some(Clip::Cut) => Some("edit.cut"),
+        Some(Clip::Copy) => Some("edit.copy"),
+        Some(Clip::Paste) => Some("edit.paste"),
+        None => (mods.is_none() && matches!(key, Key::Delete | Key::Backspace)).then_some("edit.clear"),
+    };
+    rebound_for(key, mods, mac).is_none_or(|id| Some(id) == for_notes)
+}
+
 /// The key by which a shortcut the person set names this press: the one reported or, for a shifted character, the one it
 /// is typed with ([`shifted_symbol_base`]), or the bracket key whose place types + ([`bracket_typing_plus`]). The key
 /// reported when none of them was given to a command.
@@ -637,8 +649,18 @@ fn history_key(key: Key, mods: Modifiers, mac: bool) -> bool {
 }
 
 /// Run the command a shortcut the person set names for this press. Returns true when there is one.
-fn rebound(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
+fn rebound(app: &mut SoundApp, key: Key, mods: Modifiers, windows: bool, mac: bool) -> bool {
     let Some(id) = rebound_for(key, mods, mac) else { return false };
+    // Given to the very command the MIDI editor does for its notes, the key is the notes' while they are selected.
+    let deletes_notes = || {
+        matches!(key, Key::Delete | Key::Backspace)
+            && midi_editor_drawn(app)
+            && !app.midi.selected.is_empty()
+            && crate::panels::midi_editor::target_clip(app).is_some()
+    };
+    if roll_keeps(key, mods, windows, mac) && (notes_take_clipboard(app, key, mods, windows, mac) || deletes_notes()) {
+        return true;
+    }
     if !crate::menus::invoke_shortcut_dialog(app, id) {
         let _ = app.run(id, json!({}));
     }

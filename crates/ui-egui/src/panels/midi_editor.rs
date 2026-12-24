@@ -1762,16 +1762,20 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
 /// Keyboard: select all, move and delete notes.
 fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let Roll { sequence, roll, grid_ticks, .. } = *g;
+    // A key somebody gave to a command is that command's, not the notes'.
+    let (windows, mac) = (ui.ctx().os() == egui::os::OperatingSystem::Windows, ui.ctx().os() == egui::os::OperatingSystem::Mac);
+    let keeps = |key, mods| crate::shortcuts::roll_keeps(key, mods, windows, mac);
+    let pressed = |i: &egui::InputState, key| i.key_pressed(key) && keeps(key, i.modifiers);
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
     if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) && !note_drag_held(app, ui) {
         let (all, up, down, left, right, shift) = ui.input(|i| {
             let arrows = !i.modifiers.alt && !i.modifiers.command && !i.modifiers.ctrl;
             (
-                i.modifiers.command && i.key_pressed(egui::Key::A),
-                arrows && i.key_pressed(egui::Key::ArrowUp),
-                arrows && i.key_pressed(egui::Key::ArrowDown),
-                arrows && !i.modifiers.shift && i.key_pressed(egui::Key::ArrowLeft),
-                arrows && !i.modifiers.shift && i.key_pressed(egui::Key::ArrowRight),
+                i.modifiers.command && pressed(i, egui::Key::A),
+                arrows && pressed(i, egui::Key::ArrowUp),
+                arrows && pressed(i, egui::Key::ArrowDown),
+                arrows && !i.modifiers.shift && pressed(i, egui::Key::ArrowLeft),
+                arrows && !i.modifiers.shift && pressed(i, egui::Key::ArrowRight),
                 i.modifiers.shift,
             )
         });
@@ -1808,7 +1812,8 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         && ui.input(|i| {
             // Plain Delete or Backspace only: Shift+Delete is Windows' Cut chord (#1473).
             i.events.iter().any(|e| {
-                matches!(e, egui::Event::Key { key: egui::Key::Delete | egui::Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none())
+                matches!(e, egui::Event::Key { key: key @ (egui::Key::Delete | egui::Key::Backspace), pressed: true, modifiers, .. }
+                    if modifiers.is_none() && keeps(*key, *modifiers))
             })
         })
     {

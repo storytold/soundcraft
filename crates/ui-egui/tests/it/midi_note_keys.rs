@@ -472,3 +472,44 @@ fn a_changed_shortcut_runs_with_the_pointer_over_the_roll() {
         }
     }
 }
+
+/// Each key the roll acts on by itself, given to a command: the command runs, and the notes and their selection stay.
+#[test]
+fn a_key_given_to_a_command_leaves_the_notes_alone() {
+    let (none, cmd, alt) = (Modifiers::NONE, Modifiers::COMMAND, Modifiers::ALT);
+    for (keys, key, mods) in [
+        ("Cmd+V", Key::V, cmd),
+        ("Cmd+X", Key::X, cmd),
+        ("Cmd+D", Key::D, cmd),
+        ("Cmd+A", Key::A, cmd),
+        ("Up", Key::ArrowUp, none),
+        ("Alt+Left", Key::ArrowLeft, alt),
+        ("Plus", Key::Plus, none),
+        ("Delete", Key::Delete, none),
+    ] {
+        let mut h = harness();
+        let id = clip(&h).0.id.0;
+        h.state_mut().run("midi.notes_copy", json!({"clip": id, "indices": [0]})).unwrap();
+        h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": keys})).unwrap();
+        let at = roll(&h).center();
+        send(&mut h, Event::PointerMoved(at));
+        let (before, selected) = (notes(&clip(&h).0).to_vec(), h.state().midi.selected.clone());
+        press(&mut h, key, mods);
+        h.run_steps(2);
+        assert!(h.state().ui.show_shortcuts, "{keys} runs its command");
+        assert_eq!(notes(&clip(&h).0), before, "{keys} changed notes");
+        assert_eq!(h.state().midi.selected, selected, "{keys} changed which notes are selected");
+    }
+}
+
+/// Delete given to Clear, which it does for the notes anyway: the selected notes go, and the clip stays.
+#[test]
+fn delete_given_to_clear_still_deletes_the_notes() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "edit.clear", "shortcut": "Delete"})).unwrap();
+    let (before, clips) = clip(&h);
+    press(&mut h, Key::Delete, Modifiers::NONE);
+    let (after, clips_after) = clip(&h);
+    assert_eq!(clips_after, clips);
+    assert_eq!(notes(&after).len(), notes(&before).len() - 2);
+}
