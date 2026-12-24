@@ -1498,6 +1498,14 @@ fn drop_erase_drag(app: &mut SoundApp) {
     }
 }
 
+/// [`drop_erase_drag`], if the clip's notes are no longer what they were in `before`.
+pub(crate) fn drop_erase_if_changed(app: &mut SoundApp, before: &Session) {
+    let Some(id) = app.midi.clip else { return };
+    if clip_notes(before, id) != clip_notes(app.engine.session(), id) {
+        drop_erase_drag(app);
+    }
+}
+
 /// Tell the user, on the status line and to screen readers, that an Erase drag was dropped.
 fn say_erase_dropped(app: &mut SoundApp) {
     let words = crate::localization::text("The notes changed during the drag; nothing was erased").to_string();
@@ -1960,8 +1968,8 @@ fn velocity_drag_step(drag: &mut VelocityDrag, notes: &[soundcraft_midi::Note], 
 }
 
 impl MidiEditorState {
-    /// Follows the notes a `midi.notes_velocity` reply says changed places (a velocity edit
-    /// re-sorts notes that differ only in velocity), so the selection and the drag keep their notes.
+    /// Follows the notes a `midi.notes_velocity` reply says changed places (none, unless the notes
+    /// were stored out of order), so the selection and the drag keep their notes.
     pub(super) fn follow_moves(&mut self, reply: &serde_json::Value) {
         let Ok(mut moved) = serde_json::from_value::<Vec<[usize; 2]>>(reply["moved"].clone()) else { return };
         if moved.is_empty() {
@@ -1989,15 +1997,22 @@ fn drag_values(start: &[u8], delta: i64) -> Vec<i64> {
 }
 
 /// The note whose velocity stem is at `x`: within 8 points, the nearest, and a selected note over
-/// an unselected one at the same distance (a chord's stems sit on top of each other).
+/// an unselected one at the same distance (a chord's stems sit on top of each other). When the
+/// note found isn't selected, the last note with its start and pitch stands in for it: a synth
+/// plays that one, as the Step Sequencer shows it.
 fn velocity_stem_at(notes: &[soundcraft_midi::Note], selected: &[usize], x_of: impl Fn(i64) -> f32, x: f32) -> Option<usize> {
-    notes
+    let found = notes
         .iter()
         .enumerate()
         .map(|(i, n)| (i, (x_of(n.start) - x).abs()))
         .filter(|&(_, d)| d < 8.0)
         .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| selected.contains(&b.0).cmp(&selected.contains(&a.0))))
-        .map(|(i, _)| i)
+        .map(|(i, _)| i)?;
+    if selected.contains(&found) {
+        return Some(found);
+    }
+    let heard = notes.get(found)?;
+    notes.iter().rposition(|n| n.start == heard.start && n.pitch == heard.pitch).or(Some(found))
 }
 
 /// The notes a velocity drag on `grab`'s stem changes: the whole selection when `grab` is in it,
@@ -2167,6 +2182,23 @@ mod tests {
     }
 
     #[test]
+    fn pressing_the_shared_stem_of_two_stacked_notes_raises_the_one_a_synth_plays() {
+        let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
+        let note = |velocity| soundcraft_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start: 0, length: 240 };
+        let mut notes = vec![note(80), note(100)];
+        let mut selected = Vec::new();
+        let press = pos2(0.0, 90.0);
+        let mut drag = begin_velocity_drag(&mut selected, &notes, |t| t as f32, press, false);
+        assert_eq!(drag.targets, [1], "the press picks the last note of the stack, the one a synth plays");
+        assert_eq!(selected, [1]);
+        drag_to(&mut drag, &mut notes, vel, press.y - 60.0);
+        assert_eq!((notes[0].velocity, notes[1].velocity), (80, 127), "the raised note is the last one in the sequence");
+        // A chord's other pitches are not swept in: only the same start and pitch count.
+        let chord = [soundcraft_midi::Note { pitch: 64, ..note(90) }, note(80), note(100)];
+        assert_eq!(velocity_stem_at(&chord, &[], |t| t as f32, 0.0), Some(0), "the chord's first pitch stays the pick");
+    }
+
+    #[test]
     fn a_velocity_drag_back_to_its_press_point_changes_nothing() {
         // A lane where one point is one velocity step.
         let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
@@ -2271,7 +2303,7 @@ mod tests {
             let mut e = soundcraft_engine::Engine::default();
             let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
             let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
-            // The quieter of two notes in one place is dragged past the other, so they change places.
+            // The quieter of two notes in one place is dragged past the other; they keep their places.
             for v in [80, 100] {
                 e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
             }
@@ -2288,7 +2320,7 @@ mod tests {
             drag(&mut app, 30.0);
             app.run("track.new", json!({"name": "Other"})).unwrap();
             drag(&mut app, 20.0);
-            assert!(velocities(&app)[1] > 100, "the drag raises the quieter note past the other");
+            assert!(velocities(&app)[0] > 100, "the drag raises the quieter note past the other");
             cancel_velocity_drag(&mut app, cid);
             assert_eq!((velocities(&app), &app.midi.selected), (vec![80, 100], &vec![0]), "the note is back, and still selected (hold: {hold:?})");
             assert!(app.engine.session().track_by_name("Other").is_some(), "the other command's edit stays (hold: {hold:?})");
@@ -2296,12 +2328,13 @@ mod tests {
     }
 
     #[test]
-    fn the_selection_follows_a_note_a_velocity_edit_re_sorts() {
+    fn the_selection_stays_on_a_note_a_velocity_edit_raises_past_another() {
         use soundcraft_model::{ChannelFormat, TrackKind};
         let mut e = soundcraft_engine::Engine::default();
         let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
         let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
         // Two notes identical except for velocity; the quieter is selected and raised past the other.
+        // Velocity is no sort key, so both keep their places.
         for v in [80, 100] {
             e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
         }
