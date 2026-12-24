@@ -3263,7 +3263,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
 fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
     // The versions share most of their files, and each is looked up once.
     let mut paths = std::collections::HashSet::new();
-    for s in e.all_sessions() {
+    for s in std::iter::once(e.session()).chain(e.kept_docs()) {
         // An older version can be from before Save As, with its files beside the session it was then,
         // or from before the first save, when only a file with a full path is on disk.
         let open = std::ptr::eq(s, e.session());
@@ -3271,7 +3271,11 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
             match s.folder.as_deref() {
                 _ if open || Path::new(&src.path).is_absolute() => paths.insert(std::borrow::Cow::Borrowed(src.path.as_str())),
                 Some(folder) if folder == dir => paths.insert(std::borrow::Cow::Borrowed(src.path.as_str())),
-                Some(folder) => paths.insert(std::borrow::Cow::Owned(folder.join(&src.path).to_string_lossy().into_owned())),
+                Some(folder) => {
+                    // A relative folder is taken from the one this program runs in, not from `dir`.
+                    let folder = std::path::absolute(Path::new(".").join(folder)).unwrap_or_else(|_| folder.to_path_buf());
+                    paths.insert(std::borrow::Cow::Owned(folder.join(&src.path).to_string_lossy().into_owned()))
+                }
                 None => false,
             };
         }

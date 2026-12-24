@@ -911,13 +911,6 @@ impl Engine {
         self.undo.iter_mut().chain(&mut self.redo).chain(displaced).map(|entry| &mut entry.doc)
     }
 
-    /// Every version of the session there is: the open one, the one last saved, and those Undo and Redo can bring back.
-    pub(crate) fn all_sessions(&self) -> impl Iterator<Item = &Session> {
-        let displaced = self.merge_start.iter().flat_map(|m| m.redo.iter().chain(&m.evicted).chain(m.undo_before_zoom_cancel.iter().flatten()));
-        let past = self.undo.iter().chain(&self.redo).chain(displaced).map(|entry| &*entry.doc);
-        [&*self.doc, &*self.saved].into_iter().chain(past)
-    }
-
     /// Changes what media is online, in the session and in every version of it Undo, Redo and the
     /// saved state hold: a recording found after the fact is not an edit, and undoing one must not
     /// lose it again.

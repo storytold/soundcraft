@@ -111,6 +111,29 @@ fn a_take_and_a_long_import_keep_off_the_names_of_an_undone_and_of_the_saved_ses
     }
 }
 
+/// A session opened by a relative path, then saved by its full path: the version Undo brings back names
+/// the same folder the first way, and keeps its names there.
+#[cfg(unix)]
+#[test]
+fn a_missing_file_keeps_its_name_when_undo_has_the_folder_as_a_relative_path() {
+    let dir = Folder::new("missing-name-relative");
+    let up: PathBuf = std::env::current_dir().unwrap().components().skip(1).map(|_| "..").collect();
+    // Deeper than the folder the test runs in: from here, the relative path leads somewhere else.
+    let deep: PathBuf = up.components().map(|_| "deep").collect();
+    let path = dir.0.join(deep).join("Song.scraft");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    drop(with_a_missing_file(&path, "Vox"));
+    let relative = up.join(path.strip_prefix("/").unwrap());
+    let mut e = Engine::default();
+    e.execute("session.open", &json!({"path": relative})).unwrap();
+    let before = e.session_arc();
+    e.session_mut().sources.clear();
+    e.push_undo("Clear", before);
+    save(&mut e, &path);
+    let large = io::LargeImport::for_session(&e, None).unwrap();
+    assert!(large.named.contains("vox.wav"), "{:?}", large.named);
+}
+
 /// Files that go away while the session is open are written again by Save. Undo then goes back to the
 /// names they had, which must still hold their own audio.
 #[test]
