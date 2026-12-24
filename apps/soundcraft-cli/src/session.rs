@@ -1,9 +1,10 @@
-use super::args::{CmdSpec, EngineArgs, RunArgs, ScriptArgs};
+use super::args::{CmdSpec, EngineArgs, RunArgs, ScriptArgs, TimeArg};
 use super::error::{CliError, unicode};
 use super::output::print_json;
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, EngineError};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Runs one command. A command of the desktop window (`window.plugin`, say) says it needs the
 /// open window, which runs it, rather than that it is unknown.
@@ -39,9 +40,11 @@ fn warn_messages(e: &Engine, before: u64, err: &mut dyn Write) {
 }
 
 /// The outputs go to the engine as JSON text, so a non-Unicode one is refused before any command runs.
-fn load_engine(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliError> {
+fn load_engine(args: &EngineArgs, settings: Option<&Path>, err: &mut dyn Write) -> Result<Engine, CliError> {
     let mut e = load_session(args, err)?;
-    with_user_settings(&mut e);
+    if let Some(dir) = settings {
+        e.set_settings_dir(dir);
+    }
     Ok(e)
 }
 
@@ -50,14 +53,18 @@ fn load_engine(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliErro
 /// is read yet but the folders the user added, which the plugin hosts search from the first scan on: each command
 /// reads the marks under the roots in force for it.
 pub(crate) fn with_user_settings(e: &mut Engine) {
+    if let Some(dir) = settings_dir() {
+        e.set_settings_dir(&dir);
+    }
+}
+
+pub(crate) fn settings_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();
     let name = exe.as_deref().and_then(std::path::Path::file_stem).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     // The channel the binary was built for: a Nightly build is told by it even under a plain name (the Linux tar's
     // bin/soundcraft-cli), not only by a name that says so.
     let channel = option_env!("SOUNDCRAFT_BUILD_CHANNEL");
-    if let Some(dir) = user_settings_dir(|v| std::env::var_os(v), &name, channel, soundcraft_automation::profile::config_dir) {
-        e.set_settings_dir(&dir);
-    }
+    user_settings_dir(|v| std::env::var_os(v), &name, channel, soundcraft_automation::profile::config_dir)
 }
 
 /// Where this run keeps the user's plugin marks; `None` keeps them for this run only. A run without preferences
@@ -102,17 +109,11 @@ fn load_session(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliErr
 
 fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), CliError> {
     if let Some(path) = &args.bounce {
-        let mut p = json!({"path": unicode(path)?});
-        if let Some(s) = &args.start {
-            p["start"] = s.to_json();
-        }
+        // Without --start, from the session's start and not from the edit selection the commands left; without --end,
+        // to the session's end.
+        let mut p = json!({"path": unicode(path)?, "replace": args.replace, "start": args.start.as_ref().map_or(json!(0), TimeArg::to_json)});
         if let Some(s) = &args.end {
             p["end"] = s.to_json();
-        }
-        // No range given: bounce the whole session, not whatever edit selection the commands left.
-        if p.get("start").is_none() && p.get("end").is_none() {
-            p["start"] = json!(0);
-            p["end"] = json!(e.session().content_end().max(1));
         }
         let v = e.execute("file.bounce_mix", &p)?;
         outln!(out, "{v}");
@@ -127,8 +128,8 @@ fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), 
     Ok(())
 }
 
-pub(crate) fn run_cmds(args: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
-    let mut e = load_engine(&args.engine, err)?;
+pub(crate) fn run_cmds(args: &RunArgs, settings: Option<&Path>, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+    let mut e = load_engine(&args.engine, settings, err)?;
     for CmdSpec { id, params } in &args.cmd {
         let before = e.messages_total();
         let result = execute(&mut e, id, params);
@@ -141,11 +142,11 @@ pub(crate) fn run_cmds(args: &RunArgs, out: &mut dyn Write, err: &mut dyn Write)
     finish(&mut e, &args.engine, out)
 }
 
-pub(crate) fn script(args: &ScriptArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+pub(crate) fn script(args: &ScriptArgs, settings: Option<&Path>, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
     let path = &args.file;
     let text = std::fs::read_to_string(path).map_err(|source| CliError::File { path: path.clone(), source })?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let mut e = load_engine(&args.engine, err)?;
+    let mut e = load_engine(&args.engine, settings, err)?;
     let keep = args.keep_going;
     let mut failed = false;
     for (n, line) in text.lines().enumerate() {

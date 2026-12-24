@@ -56,6 +56,7 @@ const CACHE_VERSION: u32 = 2;
 struct Config {
     exe: PathBuf,
     cache: Option<PathBuf>,
+    confirm_first_load: bool,
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -63,11 +64,78 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 /// Scan in helper processes started from `exe` (the running app, which must call [`worker_main`]
 /// first thing in `main`), keeping results in `cache` when given. Only the first call counts.
 pub fn enable(exe: PathBuf, cache: Option<PathBuf>) {
-    let _ = CONFIG.set(Config { exe, cache });
+    let _ = CONFIG.set(Config { exe, cache, confirm_first_load: false });
+}
+
+/// Like [`enable`], but when the CLI persists discovery results, check each requested id
+/// in a fresh helper before its first instance. Catalog entries alone are for listing.
+pub fn enable_for_cli(exe: PathBuf, cache: Option<PathBuf>) {
+    let _ = CONFIG.set(Config { exe, confirm_first_load: cache.is_some(), cache });
 }
 
 pub(crate) fn enabled() -> bool {
     CONFIG.get().is_some()
+}
+
+/// Which helpers are running, and whether the app is quitting. A helper outlives the app that
+/// started it, and its [`TIMEOUT`] and kill run only in that app, so a quit stops them first.
+struct Gate {
+    stopping: AtomicBool,
+    live: AtomicUsize,
+}
+
+/// Held while a helper runs, so a quit can tell when the last one has gone.
+struct Live<'a>(&'a Gate);
+
+impl Gate {
+    const fn new() -> Self {
+        Self { stopping: AtomicBool::new(false), live: AtomicUsize::new(0) }
+    }
+
+    /// Counts a helper about to start, or `None` once a quit has begun. Counted before the flag is
+    /// read, so a helper is either refused or seen by [`Gate::stop`].
+    fn enter(&self) -> Option<Live<'_>> {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        let live = Live(self);
+        (!self.stopping.load(Ordering::SeqCst)).then_some(live)
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Refuses new helpers, then waits (at most `wait`) for the running ones to stop. True when none is left.
+    fn stop(&self, wait: Duration) -> bool {
+        self.stopping.store(true, Ordering::SeqCst);
+        let until = Instant::now() + wait;
+        while self.live.load(Ordering::SeqCst) > 0 {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+}
+
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+static GATE: Gate = Gate::new();
+
+/// How long a quit waits for the running helpers to be stopped (each gets 2 s).
+const QUIT_WAIT: Duration = Duration::from_secs(5);
+
+/// For the app's exit: stops every running helper and starts no more, so a plugin stuck while
+/// loading cannot outlive the app. The scans that were using them end with their files unread (not
+/// cached, so the next launch reads them again). Only the first quit counts; there is no way back.
+pub(crate) fn stop_helpers() {
+    if !GATE.stop(QUIT_WAIT) {
+        log::warn!("a VST3 scan helper was still running when the app quit");
+    }
 }
 
 /// Files handled so far in the current scan, and how many it has (for a progress display).
@@ -85,6 +153,14 @@ pub(crate) fn start_progress(total: usize) {
 
 pub(crate) fn step_progress() {
     DONE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Tests share these counters with every scan in this process. Hold this across a value the test
+/// stored and the read that checks it. A scan holds it for the whole pass that resets the counters.
+#[cfg(test)]
+pub(crate) fn hold_progress() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What scanning one file came to.
@@ -198,6 +274,9 @@ fn read_cache(path: &Path) -> HashMap<PathBuf, CacheEntry> {
 /// Written to a temporary file and renamed over the old one, so a crash mid-write can't leave a
 /// half file behind.
 fn write_cache(path: &Path, entries: Vec<CacheEntry>) {
+    // The entry's key holds the path, and `from_cache` puts it back: as JSON text, one path that is not
+    // valid Unicode would fail the whole file.
+    let entries = entries.into_iter().map(|e| CacheEntry { outcome: e.outcome.for_bundle(Path::new("")), ..e }).collect();
     let text = match serde_json::to_string(&CacheFile { version: CACHE_VERSION, entries }) {
         Ok(t) => t,
         Err(e) => return log::warn!("cannot save the VST3 scan cache: {e}"),
@@ -465,19 +544,48 @@ fn reaped(_pid: u32) -> bool {
     true
 }
 
+impl Outcome {
+    /// Only the bundle we found on disk determines what gets loaded. Neither the helper's
+    /// answer nor the cached descriptors may point the host at a different binary.
+    fn for_bundle(mut self, bundle: &Path) -> Self {
+        if let Self::Found(found) = &mut self {
+            for d in found {
+                bundle.clone_into(&mut d.path);
+            }
+        }
+        self
+    }
+}
+
 /// What the helper's marked line says.
 fn decode(answer: &str, status: Option<ExitStatus>, bundle: &Path) -> Outcome {
     match serde_json::from_str::<Outcome>(answer) {
-        Ok(Outcome::Found(mut found)) => {
-            for d in &mut found {
-                d.path = bundle.to_path_buf();
-            }
-            Outcome::Found(found)
-        }
         Ok(Outcome::NotStarted(_)) => Outcome::Crashed("unreadable answer".to_string()),
-        Ok(o) => o,
+        Ok(o) => o.for_bundle(bundle),
         Err(e) => Outcome::Crashed(format!("unreadable answer ({e}){}", status.map_or(String::new(), |s| format!(", {}", describe(s))))),
     }
+}
+
+/// Called outside the registry lock. A full or partial rescan may have replaced the catalog
+/// since discovery, so check the selected bundle directly without consulting the cache.
+pub(crate) fn confirm_first_load(desc: &mut Vst3Descriptor) -> Result<(), String> {
+    let Some(config) = CONFIG.get().filter(|c| c.confirm_first_load) else { return Ok(()) };
+    let answer = scan_in_helper(&config.exe, &desc.path);
+    confirm_descriptor(desc, answer)
+}
+
+fn confirm_descriptor(desc: &mut Vst3Descriptor, answer: Outcome) -> Result<(), String> {
+    let found = match answer {
+        Outcome::Found(found) => found,
+        Outcome::Failed(why) | Outcome::NotStarted(why) => return Err(why),
+        Outcome::Crashed(why) => return Err(format!("plugin scanner crashed ({why})")),
+        Outcome::TimedOut => return Err("plugin scanner timed out".into()),
+    };
+    *desc = found
+        .into_iter()
+        .find(|d| d.id == desc.id && d.path == desc.path)
+        .ok_or_else(|| format!("the plugin scanner did not confirm {}", desc.id))?;
+    Ok(())
 }
 
 /// Runs one helper on `bundle`.
@@ -499,6 +607,7 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
         // CREATE_NO_WINDOW: no console window flashing up per file.
         cmd.creation_flags(0x0800_0000);
     }
+    let Some(_live) = GATE.enter() else { return Outcome::NotStarted(format!("{NOT_STARTED} {QUITTING}")) };
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return Outcome::NotStarted(format!("{NOT_STARTED} {e}")),
@@ -523,6 +632,10 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
     let mut answer: Option<(String, Instant)> = None;
     let mut exited: Option<ExitStatus> = None;
     loop {
+        if GATE.is_stopping() {
+            stop(&mut child);
+            return Outcome::NotStarted(format!("{NOT_STARTED} {QUITTING}"));
+        }
         if answer.is_none()
             && let Ok(a) = rx.try_recv()
         {
@@ -592,6 +705,8 @@ pub(crate) enum CacheUse {
 
 /// What a scan's message begins with when the scanner couldn't start a helper for a file.
 const NOT_STARTED: &str = "cannot start the plugin scanner:";
+/// Why a helper was not started, or was stopped, once the app is quitting.
+const QUITTING: &str = "the app is quitting";
 
 /// Is `why`, a failure kept for a file, one of a helper that could not be started? That is not the plugin's doing,
 /// so a later scan reads the file again.
@@ -609,6 +724,10 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     if bundles.is_empty() {
         return Vec::new();
     }
+    // A test may have just stored a progress value in these same counters. Held across the worker
+    // threads below: they advance the counters, they do not take this lock.
+    #[cfg(test)]
+    let _hold = hold_progress();
     let started = Instant::now();
     start_progress(bundles.len());
     let cache = match (&config.cache, cache_use) {
@@ -628,6 +747,10 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     std::thread::scope(|s| {
         let work = || {
             while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                // Quitting: leave the rest unread rather than log each file as not started.
+                if GATE.is_stopping() {
+                    break;
+                }
                 let Some(bundle) = bundles.get(i) else { break };
                 let t = Instant::now();
                 let o = scan_in_helper(&config.exe, bundle);
@@ -739,7 +862,7 @@ fn from_cache(bundles: &[PathBuf], cache: &HashMap<PathBuf, CacheEntry>, stamps:
         match (cache.get(b), stamps.get(i).copied().flatten()) {
             (Some(e), Some(s)) if e.stamp == s => {
                 if let Some(slot) = outcomes.get_mut(i) {
-                    *slot = Some(e.outcome.clone());
+                    *slot = Some(e.outcome.clone().for_bundle(b));
                 }
             }
             _ => todo.push(i),
@@ -751,6 +874,71 @@ fn from_cache(bundles: &[PathBuf], cache: &HashMap<PathBuf, CacheEntry>, stamps:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn descriptor(id: &str, path: &Path) -> Vst3Descriptor {
+        Vst3Descriptor {
+            id: id.into(),
+            class_id: id.into(),
+            sdk_version: String::new(),
+            sub_categories: Vec::new(),
+            name: id.into(),
+            vendor: String::new(),
+            version: String::new(),
+            category: soundcraft_dsp::Category::Other,
+            is_instrument: false,
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// A quit refuses new helpers, waits for a running one to be gone, and gives up at its limit.
+    /// Uses its own gate: the process-wide one has no way back.
+    #[test]
+    fn a_quit_refuses_new_helpers_and_waits_for_the_running_ones() {
+        let gate = Gate::new();
+        let running = gate.enter().expect("a helper starts before the quit");
+        assert!(!gate.stop(Duration::ZERO), "a helper still running at the limit is reported");
+        assert!(gate.is_stopping());
+        assert!(gate.enter().is_none(), "no helper starts once the quit began");
+        assert_eq!(gate.live.load(Ordering::SeqCst), 1, "the refused one is not counted");
+        drop(running);
+        assert!(gate.stop(Duration::ZERO), "nothing is left to wait for");
+    }
+
+    #[test]
+    fn first_load_requires_the_requested_id_in_the_selected_bundle_and_uses_its_fresh_metadata() {
+        let bundle = Path::new("Selected.vst3");
+        let mut listed = descriptor("wanted", bundle);
+        let other = descriptor("wanted", Path::new("Other.vst3"));
+        let sibling = descriptor("another", bundle);
+        assert!(confirm_descriptor(&mut listed, Outcome::Found(vec![other, sibling.clone()])).is_err());
+        assert!(confirm_descriptor(&mut listed, Outcome::TimedOut).is_err());
+        let mut fresh = descriptor("wanted", bundle);
+        fresh.name = "Current".into();
+        assert!(confirm_descriptor(&mut listed, Outcome::Found(vec![sibling, fresh.clone()])).is_ok());
+        assert_eq!(listed, fresh);
+    }
+
+    #[test]
+    fn a_cache_hit_binds_every_descriptor_to_the_discovered_bundle() {
+        // A native bundle path must survive even if a JSON descriptor cannot spell it.
+        #[cfg(unix)]
+        let bundle = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"scanned/\xff/Bundle.vst3"))
+        };
+        #[cfg(not(unix))]
+        let bundle = PathBuf::from("scanned/Bundle.vst3");
+        let stamp = Stamp { size: 5, modified_ns: 7 };
+        let outcome = Outcome::Found(vec![descriptor("first", &bundle), descriptor("second", Path::new("elsewhere/Other.vst3"))]);
+        let entry = CacheEntry { path: NativePath(bundle.clone()), stamp, outcome };
+        let cache = HashMap::from([(bundle.clone(), entry)]);
+        let (hits, todo) = from_cache(std::slice::from_ref(&bundle), &cache, &[Some(stamp)]);
+        assert!(todo.is_empty());
+        let expected = vec![descriptor("first", &bundle), descriptor("second", &bundle)];
+        assert!(matches!(&hits[..], [Some(Outcome::Found(ds))] if ds == &expected), "{hits:?}");
+        let (hits, todo) = from_cache(&[bundle], &cache, &[Some(Stamp { size: 6, ..stamp })]);
+        assert!(matches!(&hits[..], [None]) && todo == [0]);
+    }
 
     /// A file the cache answers (unchanged since) is not read again; one it doesn't is.
     #[test]
@@ -902,19 +1090,25 @@ mod tests {
         0
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
-    fn a_path_that_is_not_unicode_survives_the_cache() {
-        use std::os::unix::ffi::OsStringExt;
-        let odd = PathBuf::from(std::ffi::OsString::from_vec(b"/plugins/\xff\xfe/Odd.vst3".to_vec()));
+    fn a_plugin_at_a_path_that_is_not_unicode_survives_the_cache() {
+        #[cfg(unix)]
+        let odd = PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(b"/plugins/\xff\xfe/Odd.vst3".to_vec()));
+        #[cfg(windows)]
+        let odd = PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0x43, 0x3a, 0x5c, 0xd800]));
+        let plain = PathBuf::from("Plain.vst3");
+        let stamp = Stamp { size: 1, modified_ns: 2 };
+        let entry = |p: &PathBuf| CacheEntry { path: NativePath(p.clone()), stamp, outcome: Outcome::Found(vec![descriptor("id", p)]) };
         let d = std::env::temp_dir().join(format!("soundcraft-vst3-oddpath-{}", std::process::id()));
         let file = d.join("scan.json");
-        write_cache(
-            &file,
-            vec![CacheEntry { path: NativePath(odd.clone()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::Found(Vec::new()) }],
-        );
-        let back = read_cache(&file);
-        assert!(back.contains_key(&odd), "cached paths: {:?}", back.keys().collect::<Vec<_>>());
+        write_cache(&file, vec![entry(&odd), entry(&plain)]);
+        let bundles = [odd, plain];
+        let (hits, todo) = from_cache(&bundles, &read_cache(&file), &[Some(stamp); 2]);
+        assert!(todo.is_empty(), "not cached: {todo:?}");
+        for (hit, bundle) in hits.iter().zip(&bundles) {
+            assert!(matches!(hit, Some(Outcome::Found(ds)) if ds == &[descriptor("id", bundle)]), "{hit:?}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -33,6 +33,24 @@ const BOLD: &[(&str, u32)] = &[
     ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", 0),
     ("/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf", 0),
 ];
+/// Japanese fallback (kana and Japanese Han forms), appended after every family so Japanese
+/// session, track, clip and marker names draw whatever the interface language. It is the
+/// Japanese-shaped Han face: for a Japanese interface it draws first (see `cjk_order`); for a
+/// Chinese interface the Han face draws first and this fills in kana. The Noto Sans CJK
+/// collection's face 0 is its Japanese face, and `NotoSansJP` ships as a single-face file.
+#[cfg(not(target_arch = "wasm32"))]
+const JAPANESE: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", 0),
+    ("/System/Library/Fonts/AquaKana.ttc", 0),
+    ("C:\\Windows\\Fonts\\YuGothM.ttc", 0),
+    ("C:\\Windows\\Fonts\\meiryo.ttc", 0),
+    ("C:\\Windows\\Fonts\\msgothic.ttc", 0),
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+    ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
+    ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 0),
+    ("/usr/share/fonts/opentype/noto/NotoSansJP-Regular.otf", 0),
+    ("/usr/share/fonts/truetype/noto/NotoSansJP-Regular.otf", 0),
+];
 /// Hangul fallback, appended after every family so Korean session, track and clip names draw
 /// whatever the interface language. The Noto Sans CJK collection's face 1 is its Korean face.
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,27 +65,52 @@ const HANGUL: &[(&str, u32)] = &[
     ("/usr/share/fonts/truetype/nanum/NanumGothic.ttf", 0),
     ("/usr/share/fonts/naver-nanum/NanumGothic.ttf", 0),
 ];
+/// Georgian fallback, appended after every family so Georgian session, track and clip names draw
+/// whatever the interface language. Noto Sans Georgian first, DejaVu Sans last: it draws
+/// Mkhedruli, the everyday letters, but not the Mtavruli capitals (U+1C90–U+1CBF). On Linux and
+/// FreeBSD these paths are used only after fontconfig finds no face with the capitals and its
+/// plain Georgian match fails (see `load_georgian`).
+#[cfg(not(target_arch = "wasm32"))]
+const GEORGIAN: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/SFGeorgian.ttf", 0),
+    ("/System/Library/Fonts/Supplemental/NotoSansGeorgian-Regular.otf", 0),
+    ("C:\\Windows\\Fonts\\sylfaen.ttf", 0),
+    ("/usr/share/fonts/truetype/noto/NotoSansGeorgian-Regular.ttf", 0),
+    ("/usr/share/fonts/noto/NotoSansGeorgian-Regular.ttf", 0),
+    ("/usr/share/fonts/google-noto/NotoSansGeorgian-Regular.ttf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+    ("/usr/share/fonts/TTF/DejaVuSans.ttf", 0),
+    ("/usr/share/fonts/dejavu/DejaVuSans.ttf", 0),
+    ("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", 0),
+];
 /// Han fallback (Simplified Chinese first), placed before [`HANGUL`] for every interface language
-/// except Korean, so a Chinese interface and Chinese session, track and clip names draw in Chinese
-/// shapes instead of boxes. On Linux the first resolvable CJK face is often Noto Sans CJK's Korean
-/// face, whose Han glyphs are Korean-styled; the first face with a glyph wins, so Han must come
-/// first. Face 2 of the Noto Sans CJK collection is its Simplified Chinese face (face 0 is
-/// Japanese, 1 Korean), and `Source Han Sans SC` / `Noto Sans CJK SC` ship as single-face files.
+/// except Korean, and after [`JAPANESE`] except for a Japanese interface, so a Chinese interface and
+/// Chinese session, track and clip names draw in Chinese shapes instead of boxes. On Linux the
+/// first resolvable CJK face is often Noto Sans CJK's Korean face, whose Han glyphs are
+/// Korean-styled; the first face with a glyph wins, so Han must come first. Face 2 of the Noto Sans
+/// CJK collection is its Simplified Chinese face (face 0 is Japanese, 1 Korean), and `Source Han
+/// Sans SC` / `Noto Sans CJK SC` ship as single-face files. The macOS collections list Traditional
+/// faces first and PingFang may be an on-demand asset, so the unambiguously Simplified Hiragino
+/// Sans GB leads and STHeiti is read at its Heiti SC face, index 1 (face 0 is Heiti TC).
 #[cfg(not(target_arch = "wasm32"))]
 const HAN: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
     ("/System/Library/Fonts/PingFang.ttc", 0),
+    ("/System/Library/Fonts/STHeiti Light.ttc", 1),
     ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
-    ("/System/Library/Fonts/STHeiti Light.ttc", 0),
     ("C:\\Windows\\Fonts\\msyh.ttc", 0),
     ("C:\\Windows\\Fonts\\msyh.ttf", 0),
+    ("C:\\Windows\\Fonts\\simsun.ttc", 0),
     ("C:\\Windows\\Fonts\\simhei.ttf", 0),
     ("/usr/share/fonts/opentype/source-han-cjk/SourceHanSansSC-Regular.otf", 0),
     ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
     ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
     ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 2),
     ("/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf", 0),
+    ("/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf", 0),
     ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
     ("/usr/share/fonts/wqy-microhei/wqy-microhei.ttc", 0),
+    ("/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", 0),
     ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
 ];
 /// Font files larger than this are skipped: egui keeps the whole file in memory.
@@ -85,10 +128,12 @@ const BUNDLED_HAN: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/
 /// Asks fontconfig for the desktop's font matching `pattern`. Only TrueType/OpenType results are
 /// used: egui cannot read Type 1 or bitmap fonts, which `fc-match` may return on minimal systems.
 /// With `lang`, the match must support that language (`fc-match` always returns its best match,
-/// which is a Latin face when no Korean font is installed).
+/// which is a Latin face when no font for the language is installed). With `covers`, the match
+/// must also have a glyph for that code point (`fc-match` ranks by coverage but still returns a
+/// face without it).
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn load_from_fontconfig(pattern: &str, lang: Option<&str>) -> Option<FontData> {
-    let output = std::process::Command::new("fc-match").args(["--format=%{file}\\n%{index}\\n%{lang}\\n", pattern]).output().ok()?;
+fn load_from_fontconfig(pattern: &str, lang: Option<&str>, covers: Option<u32>) -> Option<FontData> {
+    let output = std::process::Command::new("fc-match").args(["--format=%{file}\\n%{index}\\n%{lang}\\n%{charset}\\n", pattern]).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -97,8 +142,14 @@ fn load_from_fontconfig(pattern: &str, lang: Option<&str>) -> Option<FontData> {
     let path = lines.next()?.trim();
     // The upper 16 bits carry a variable font's named instance; the face index is the lower 16.
     let index = lines.next()?.trim().parse::<u32>().ok()? & 0xFFFF;
+    let langs = lines.next().unwrap_or_default();
     if let Some(lang) = lang
-        && !lines.next().unwrap_or_default().split('|').any(|l| l.trim() == lang)
+        && !langs.split('|').any(|l| l.trim() == lang)
+    {
+        return None;
+    }
+    if let Some(code_point) = covers
+        && !charset_covers(lines.next().unwrap_or_default(), code_point)
     {
         return None;
     }
@@ -115,13 +166,40 @@ fn load_from_fontconfig(pattern: &str, lang: Option<&str>) -> Option<FontData> {
     Some(font)
 }
 
+/// Whether fontconfig's `%{charset}` listing (space-separated hexadecimal code points and
+/// `first-last` ranges) holds `code_point`. Only the fontconfig platforms call it; `test` keeps it
+/// available to the unit test everywhere.
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+fn charset_covers(charset: &str, code_point: u32) -> bool {
+    charset.split_whitespace().any(|item| {
+        let (first, last) = item.split_once('-').unwrap_or((item, item));
+        match (u32::from_str_radix(first, 16), u32::from_str_radix(last, 16)) {
+            (Ok(first), Ok(last)) => (first..=last).contains(&code_point),
+            _ => false,
+        }
+    })
+}
+
+/// The Georgian fallback. On Linux and FreeBSD fontconfig is first asked for a face that draws the
+/// Mtavruli capitals (U+1C90), which DejaVu Sans lacks and `fc-match "sans-serif:lang=ka"` may
+/// still pick over an installed Noto Sans Georgian; when none is found the plain Georgian match
+/// and the candidate list apply, so a system with only DejaVu Sans keeps drawing Mkhedruli.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_georgian(system_fonts: bool) -> Option<FontData> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if system_fonts && let Some(font) = load_from_fontconfig("sans-serif:lang=ka:charset=1c90", Some("ka"), Some(0x1C90)) {
+        return Some(font);
+    }
+    load(GEORGIAN, "sans-serif:lang=ka", Some("ka"), system_fonts)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn load(cands: &[(&str, u32)], pattern: &str, lang: Option<&str>, system_fonts: bool) -> Option<FontData> {
     if !system_fonts {
         return None;
     }
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    if let Some(font) = load_from_fontconfig(pattern, lang) {
+    if let Some(font) = load_from_fontconfig(pattern, lang, None) {
         return Some(font);
     }
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
@@ -154,16 +232,27 @@ fn add_fallback(fonts: &mut FontDefinitions, name: &'static str, font: FontData)
     }
 }
 
-/// Should a Chinese-shaped Han face claim the Han glyphs before the Korean face? The first face
-/// with a glyph wins, so a Chinese interface must come first (on Linux fontconfig often resolves
-/// Noto Sans CJK's Korean face, whose Han glyphs are Korean-styled). Every interface language
-/// except Korean orders Han first; Korean reverses the two, so Hangul and Hanja draw from the
-/// Korean face. A future `zh-Hant` (Traditional Chinese) or `ja` (Japanese) is expected to keep
-/// Han first as well; only a language-suitable Han face would change (the [`HAN`] list is
-/// Simplified-first today).
+/// The order of the three CJK fallbacks, by interface language. The first face with a glyph wins,
+/// so the language decides which face claims shared Han ideographs, and which face claims them
+/// over the Korean face (on Linux fontconfig often resolves Noto Sans CJK's Korean face, whose Han
+/// glyphs are Korean-styled).
+///
+/// - Korean (`ko`) draws Han and Hangul from the Korean face: Hangul first, then Japanese, then Han.
+/// - Japanese (`ja`) draws shared ideographs in Japanese shapes: Japanese first, then Han, then Hangul.
+/// - Chinese (`zh-*`, Simplified and Traditional alike) draws shared ideographs in the Han face's
+///   shapes: Han first, then Japanese, then Hangul. The Japanese face still answers characters the
+///   Han face lacks (kana).
+/// - Every other language keeps `main`'s order, the Han face first for shared ideographs (as a
+///   Chinese interface gets): Han, then Japanese, then Hangul. The `HAN` face answers the
+///   Simplified-only characters (页, 选…).
 #[cfg(not(target_arch = "wasm32"))]
-fn han_before_hangul(language: &str) -> bool {
-    language.split(['-', '_']).next() != Some("ko")
+fn cjk_order(language: &str) -> [&'static str; 3] {
+    match language.split(['-', '_']).next() {
+        Some("zh") => ["system-han", "system-japanese", "system-hangul"],
+        Some("ko") => ["system-hangul", "system-japanese", "system-han"],
+        Some("ja") => ["system-japanese", "system-han", "system-hangul"],
+        _ => ["system-han", "system-japanese", "system-hangul"],
+    }
 }
 
 /// The font set: egui's bundled defaults, the operating system's faces where present and when
@@ -189,18 +278,18 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
             bold_family.insert(0, "system-regular".into());
         }
         fonts.families.insert(FontFamily::Name("bold".into()), bold_family);
-        // The first face with a glyph wins, so the interface language decides whether a Han or a
-        // Korean face claims the Han glyphs a Chinese interface draws (see `han_before_hangul`).
+        // The first face with a glyph wins, so the interface language decides which CJK face
+        // claims the Han glyphs a Chinese or Japanese interface draws (see `cjk_order`).
         let language = crate::localization::current_language().id();
-        let hangul = load(HANGUL, "sans-serif:lang=ko", Some("ko"), system_fonts);
-        let han = load(HAN, "sans-serif:lang=zh-cn", Some("zh-cn"), system_fonts);
-        let ordered = if han_before_hangul(language) {
-            [("system-han", han), ("system-hangul", hangul)]
-        } else {
-            [("system-hangul", hangul), ("system-han", han)]
-        };
-        for (name, font) in ordered {
-            if let Some(font) = font {
+        let mut candidates = vec![
+            ("system-japanese", JAPANESE, "sans-serif:lang=ja", Some("ja")),
+            ("system-han", HAN, "sans-serif:lang=zh-cn", Some("zh-cn")),
+            ("system-hangul", HANGUL, "sans-serif:lang=ko", Some("ko")),
+        ];
+        for name in cjk_order(language) {
+            let Some(pos) = candidates.iter().position(|(n, ..)| *n == name) else { continue };
+            let (_, cands, pattern, lang) = candidates.swap_remove(pos);
+            if let Some(font) = load(cands, pattern, lang, system_fonts) {
                 add_fallback(&mut fonts, name, font);
             }
         }
@@ -212,6 +301,10 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
         let _ = system_fonts;
         fonts.families.insert(FontFamily::Name("bold".into()), base);
         add_fallback(&mut fonts, "web-han", bundled_han());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(g) = load_georgian(system_fonts) {
+        add_fallback(&mut fonts, "system-georgian", g);
     }
     fonts
 }
@@ -241,6 +334,26 @@ mod tests {
         }
         // Face 0 of the Noto Sans CJK collection is Japanese; the Korean face is 1.
         assert!(HANGUL.iter().filter(|(p, _)| p.ends_with("NotoSansCJK-Regular.ttc")).all(|(_, i)| *i == 1));
+    }
+
+    #[test]
+    fn han_candidates_cover_every_desktop_platform() {
+        for prefix in ["/System/Library/Fonts/", "C:\\Windows\\Fonts\\", "/usr/share/fonts/"] {
+            assert!(HAN.iter().any(|(p, _)| p.starts_with(prefix)), "no Han candidate under {prefix}");
+        }
+        // Face 0 of the Noto Sans CJK collection is Japanese; the Simplified-Chinese face is 2.
+        assert!(HAN.iter().filter(|(p, _)| p.ends_with("NotoSansCJK-Regular.ttc")).all(|(_, i)| *i == 2));
+    }
+
+    /// The macOS collections list Traditional faces first and PingFang may be an on-demand asset,
+    /// so the unambiguously Simplified Hiragino Sans GB must lead and STHeiti must be read at its
+    /// Heiti SC face, index 1 (face 0 is Heiti TC).
+    #[test]
+    fn han_candidates_pick_simplified_chinese_faces_on_macos() {
+        let index = |suffix: &str| HAN.iter().position(|(p, _)| p.ends_with(suffix)).unwrap();
+        let hiragino = index("Hiragino Sans GB.ttc");
+        assert!(hiragino < index("PingFang.ttc") && hiragino < index("STHeiti Light.ttc"));
+        assert!(HAN.iter().filter(|(p, _)| p.ends_with("STHeiti Light.ttc")).all(|(_, i)| *i == 1));
     }
 
     /// Every literal glyph the UI fixtures paint is covered by the bundled faces in every family,
@@ -308,18 +421,61 @@ mod tests {
         }
     }
 
-    /// The interface language orders the two CJK fallbacks: a Chinese interface draws Han glyphs
-    /// from the Han face first, Korean draws them from the Korean face.
+    #[test]
+    fn japanese_candidates_cover_every_desktop_platform() {
+        for prefix in ["/System/Library/Fonts/", "C:\\Windows\\Fonts\\", "/usr/share/fonts/"] {
+            assert!(JAPANESE.iter().any(|(p, _)| p.starts_with(prefix)), "no Japanese candidate under {prefix}");
+        }
+        // Face 0 of the Noto Sans CJK collection is its Japanese face.
+        assert!(JAPANESE.iter().filter(|(p, _)| p.ends_with("NotoSansCJK-Regular.ttc")).all(|(_, i)| *i == 0));
+    }
+
+    /// The interface language orders the three CJK fallbacks: a Chinese interface draws Han glyphs
+    /// from the Han face first, Japanese from the Japanese face first, Korean from the Korean face
+    /// before both, and every other language keeps `main`'s order (Han before Japanese).
     #[test]
     fn cjk_fallback_order_follows_the_interface_language() {
-        assert!(han_before_hangul("zh-Hans"));
-        assert!(han_before_hangul("en"));
-        // A future Traditional Chinese or Japanese catalog keeps Han first; only the Han face
-        // itself would become Traditional Chinese or Japanese.
-        assert!(han_before_hangul("zh-Hant"));
-        assert!(han_before_hangul("ja"));
-        assert!(!han_before_hangul("ko"));
-        assert!(!han_before_hangul("ko-kr"));
+        // Chinese: Han shapes for shared ideographs, Japanese for what the Han face lacks (kana),
+        // Hangul last.
+        assert_eq!(cjk_order("zh-Hans"), ["system-han", "system-japanese", "system-hangul"]);
+        assert_eq!(cjk_order("zh-Hant"), ["system-han", "system-japanese", "system-hangul"]);
+        // Every other language keeps main's order: Han shapes for shared ideographs, Japanese
+        // for what the Han face lacks (kana), Hangul last. main has no Japanese face in the
+        // list, so Han was first there; this keeps that.
+        assert_eq!(cjk_order("en"), ["system-han", "system-japanese", "system-hangul"]);
+        assert_eq!(cjk_order("pt-BR"), ["system-han", "system-japanese", "system-hangul"]);
+        // Japanese draws shared ideographs in Japanese shapes first.
+        assert_eq!(cjk_order("ja"), ["system-japanese", "system-han", "system-hangul"]);
+        assert_eq!(cjk_order("ja-jp"), ["system-japanese", "system-han", "system-hangul"]);
+        // Korean draws both Hangul and Han from the Korean face first.
+        assert_eq!(cjk_order("ko"), ["system-hangul", "system-japanese", "system-han"]);
+        assert_eq!(cjk_order("ko-kr"), ["system-hangul", "system-japanese", "system-han"]);
+    }
+
+    /// Under each interface language every family that resolved a CJK face puts it in the order
+    /// `cjk_order` names, so the language's own face claims the glyphs first.
+    #[test]
+    fn each_interface_language_orders_its_cjk_faces_in_every_family() {
+        use crate::localization::Language;
+        for language in Language::ALL {
+            let _guard = crate::localization::enter(language);
+            let defs = definitions(true);
+            let order = cjk_order(language.id());
+            let mut compared = 0;
+            for (family, family_fonts) in &defs.families {
+                let positions: Vec<Option<usize>> = order.iter().map(|name| family_fonts.iter().position(|font| font == name)).collect();
+                let present: Vec<usize> = positions.iter().flatten().copied().collect();
+                if present.len() >= 2 {
+                    let mut sorted = present.clone();
+                    sorted.sort_unstable();
+                    assert_eq!(present, sorted, "{family:?} under {language:?} does not follow {order:?}: {family_fonts:?}");
+                    compared += 1;
+                }
+            }
+            if compared == 0 {
+                eprintln!("skipping: less than two CJK faces resolved under {language:?}");
+            }
+        }
     }
 
     /// Chinese names draw in every family, not as boxes; skipped when the system has no Han font.
@@ -400,6 +556,37 @@ mod tests {
                 eprintln!("skipping: cannot read {path}: {err}");
                 None
             }
+        }
+    }
+
+    /// fontconfig's charset listing decides whether a face has the Mtavruli capitals.
+    #[test]
+    fn charset_listing_tells_whether_mtavruli_is_covered() {
+        let noto = "20 2d a0 301-302 10a0-10c5 10d0-10ff 1c90-1cba 1cbd-1cbf 2010";
+        let dejavu = "20-7e a0-377 10a0-10c5 10d0-10fc 1d00-1dbf";
+        assert!(charset_covers(noto, 0x1C90));
+        assert!(charset_covers("1c90", 0x1C90));
+        assert!(!charset_covers(dejavu, 0x1C90));
+        assert!(!charset_covers("", 0x1C90));
+        assert!(!charset_covers("zz-1cbf 1c91-", 0x1C90));
+    }
+
+    /// Georgian names draw in every family, not as boxes; skipped when the system has no Georgian font.
+    #[test]
+    fn every_family_draws_georgian_with_a_system_georgian_font() {
+        let defs = definitions(true);
+        if !defs.font_data.contains_key("system-georgian") {
+            eprintln!("skipping: no Georgian system font");
+            return;
+        }
+        let families: Vec<FontFamily> = defs.families.keys().cloned().collect();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(defs);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        for family in families {
+            let font = egui::FontId::new(13.0, family.clone());
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "ქართული სესია")), "{family:?} has no Georgian");
         }
     }
 }

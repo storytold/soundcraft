@@ -92,11 +92,21 @@ impl Default for OpsState {
     }
 }
 
+/// `s` cut to `max` chars, with an ellipsis when it was longer; cutting by chars never splits a multibyte one.
+fn clip(mut s: String, max: usize) -> String {
+    let len = s.len();
+    soundcraft_model::truncate_chars(&mut s, max);
+    if s.len() < len {
+        s.push('…');
+    }
+    s
+}
+
 fn result_line(ui: &mut egui::Ui, r: &Result<Value, String>) {
     match r {
         Ok(v) => {
             let s = v.to_string();
-            ui.label(egui::RichText::new(if s.len() > 160 { format!("{}…", &s[..160]) } else { s }).small().color(Tokens::current().counter_text));
+            ui.label(egui::RichText::new(clip(s, 160)).small().color(Tokens::current().counter_text));
         }
         Err(e) => {
             ui.label(egui::RichText::new(e).small().color(Tokens::current().rec));
@@ -278,7 +288,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(crate::localization::text("Identify Beat: selection is"));
+                ui.label(crate::localization::text("Identify Beat: selection (or up to the cursor) is"));
                 ui.add(egui::DragValue::new(&mut app.ops.identify_bars).range(1..=64))
                     .accessible_name(crate::localization::text("Identify beat bars"));
                 ui.label(crate::localization::text("bar(s)"));
@@ -289,7 +299,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             });
             if !app.ops.beat_result.is_empty() {
                 let s = app.ops.beat_result.clone();
-                ui.label(egui::RichText::new(if s.len() > 300 { format!("{}…", &s[..300]) } else { s }).small());
+                ui.label(egui::RichText::new(clip(s, 300)).small());
             }
         });
     app.ui.show_beat_detective = open;
@@ -340,6 +350,9 @@ fn tempo_ops(app: &mut SoundApp, ctx: &egui::Context) {
             ))
             .small(),
         );
+            if app.ops.tempo_curve == "scale" && app.engine.session().edit.selection.is_empty() {
+                ui.label(egui::RichText::new(crate::localization::text("Nothing is selected: changes every tempo of the session.")).small());
+            }
             if ui.button(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
                 let (id, p) = tempo_ops_apply(&app.ops.tempo_curve, app.ops.tempo_start, app.ops.tempo_end);
                 let r = app.run(id, p);
@@ -562,6 +575,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clip_does_not_split_a_multibyte_char() {
+        // 'é' is 2 bytes, so byte 160 (and 300) falls inside one; slicing there used to panic.
+        let s = format!("a{}", "é".repeat(400));
+        for max in [160, 300] {
+            let cut = clip(s.clone(), max);
+            assert!(cut.len() < s.len() && cut.ends_with('…'), "{cut}");
+            assert!(s.starts_with(cut.trim_end_matches('…')));
+        }
+        assert_eq!(clip("short".to_string(), 160), "short");
+        assert_eq!(clip("é".repeat(160), 160), "é".repeat(160));
+    }
+
+    #[test]
     fn stretch_uses_start_over_end_and_scale_uses_end_over_start() {
         let (id, p) = tempo_ops_apply("stretch", 120.0, 60.0);
         assert_eq!(id, "event.tempo_stretch");
@@ -576,6 +602,31 @@ mod tests {
         let (id, p) = tempo_ops_apply("linear", 100.0, 140.0);
         assert_eq!(id, "event.tempo_linear");
         assert_eq!(p["end_bpm"], 140.0);
+    }
+
+    /// Scale works on the edit selection, as the window says. Without one it changes the whole session, and the window
+    /// says that too.
+    #[test]
+    fn scale_changes_the_selection_and_the_window_says_when_it_changes_everything() {
+        use egui_kittest::kittest::Queryable;
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_ui_state(|ui, app: &mut SoundApp| tempo_ops(app, ui.ctx()), app);
+        h.state_mut().ui.show_tempo_ops = true;
+        let everything = "Nothing is selected: changes every tempo of the session.";
+        for (curve, selection, said) in [("linear", 0..0, false), ("scale", 0..0, true), ("scale", 48_000..96_000, false)] {
+            let app = h.state_mut();
+            app.ops = OpsState { tempo_curve: curve.into(), tempo_start: 120.0, tempo_end: 60.0, ..OpsState::default() };
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::new(selection.start, selection.end);
+            h.run_steps(2);
+            assert_eq!(h.query_by_label(everything).is_some(), said, "{curve}, {selection:?}");
+        }
+        h.get_by_label("Apply").click();
+        h.run_steps(2);
+        let s = h.state().engine.session();
+        let bpm = |at: i64| s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(at, s.sample_rate));
+        assert_eq!([bpm(0), bpm(48_000), bpm(480_000)], [120.0, 60.0, 120.0]);
     }
 
     /// One control moved: only its property is submitted, so the command cannot overwrite the
