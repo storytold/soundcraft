@@ -20,6 +20,11 @@ const RELEASE_RESERVE: usize = 128;
 /// Notes and other MIDI can use them; releases still get their own reserve.
 const NOTE_HEADROOM: usize = 128;
 
+/// The scanned parameter list is bounded by the host; keep the original MIDI event budget.
+fn offline_event_capacity(params: usize) -> usize {
+    EVENT_CAP.saturating_add(params)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum NoteMode {
     None,
@@ -35,7 +40,8 @@ pub struct ClapPlugin {
     /// CLAP id of each `info.params` entry (same order).
     ids: Vec<u32>,
     values: Vec<f32>,
-    /// Pending events, kept sorted by time (stable for equal times). Never grows past `EVENT_CAP`.
+    /// Pending events, kept sorted by time (stable for equal times). Fixed capacity during
+    /// processing; offline instances reserve all listed parameters before preparation.
     queue: Vec<Event>,
     inputs: PortBuffers,
     outputs: PortBuffers,
@@ -306,6 +312,15 @@ impl Plugin for ClapPlugin {
     }
 
     fn set_offline(&mut self, offline: bool) {
+        // A short offline render cannot defer part of its initial parameter map to another
+        // block: there may be no next block. Before prepare, reserve enough for every listed
+        // parameter plus the original event budget, including notes and pending releases.
+        // Match the native event list capacity so no accepted target is dropped by conversion.
+        if offline {
+            let cap = offline_event_capacity(self.ids.len());
+            self.queue.reserve_exact(cap.saturating_sub(self.queue.len()));
+            self.inst.reserve_input_events(self.queue.capacity());
+        }
         // `clap.render`: plugins without it render the same way either way.
         self.inst.set_render_mode(offline);
     }
@@ -597,6 +612,26 @@ mod tests {
             for id in deferred {
                 assert_eq!(queue_param(&mut queue, id, 0.125), ParamAdmission::Accepted);
             }
+        }
+    }
+
+    #[test]
+    fn offline_initial_targets_fit_before_the_first_block_with_note_headroom() {
+        for count in [769, 896, 4096] {
+            let mut queue = Vec::with_capacity(offline_event_capacity(count));
+            for key in 0..RELEASE_RESERVE as u8 {
+                assert!(push_event(&mut queue, release_event(NoteMode::Clap, 0, key).unwrap(), true));
+            }
+            for id in 0..count as u32 {
+                assert_eq!(queue_param(&mut queue, id, 0.125), ParamAdmission::Accepted);
+            }
+            for key in 0..NOTE_HEADROOM as u8 {
+                assert!(push_event(&mut queue, Event::NoteOn { time: 0, key, velocity: 1.0 }, false));
+            }
+            for key in 0..RELEASE_RESERVE as u8 {
+                assert!(push_event(&mut queue, release_event(NoteMode::Clap, 0, key).unwrap(), true));
+            }
+            assert_eq!(queue.iter().filter(|e| matches!(e, Event::Param { .. })).count(), count);
         }
     }
 
