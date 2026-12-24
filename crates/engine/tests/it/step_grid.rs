@@ -363,3 +363,50 @@ fn quantizing_a_double_hit_keeps_the_velocity_of_the_step() {
     e.execute("event.quantize", &json!({"clips": [clip], "grid": "1/16"})).unwrap();
     assert_eq!(shown(&mut e), 110, "the hard hit is still the one the step shows and plays");
 }
+
+/// The MIDI Editor's own note commands, used elsewhere in the clip, keep a step as it was set too.
+#[test]
+fn the_midi_editors_commands_elsewhere_keep_the_velocity_of_a_step() {
+    let range = json!({"start_ticks": 1000, "end_ticks": 1500});
+    let edits = [
+        ("midi.notes_paste", json!({"at_ticks": 3000})),
+        ("midi.notes_duplicate", json!({"indices": [2]})),
+        ("midi.notes_split", json!({"indices": [2], "grid_ticks": 60})),
+        ("midi.notes_join", json!({"indices": [3, 4]})),
+        ("midi.notes_set", json!({"indices": [2], "velocity": 30})),
+        ("midi.range_insert", json!({"at_ticks": 1000, "length_ticks": 240})),
+        ("midi.range_delete", range.clone()),
+        ("midi.range_cut", range),
+    ];
+    let mut shown = Vec::new();
+    for (command, mut params) in edits {
+        let (mut e, clip) = fixture();
+        for (velocity, start) in [(76, 480), (100, 480), (90, 1200), (90, 2160), (90, 2300)] {
+            let p = json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": 200, "velocity": velocity});
+            e.execute("midi.note_add", &p).unwrap();
+        }
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 40})).unwrap();
+        e.execute("midi.notes_copy", &json!({"clip": clip, "indices": [2]})).unwrap();
+        params["clip"] = json!(clip);
+        e.execute(command, &params).unwrap();
+        let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+        shown.push((command, g["rows"][0]["steps"][0]["velocity"].clone()));
+    }
+    assert!(shown.iter().all(|(_, velocity)| *velocity == 40), "the step was set to 40: {shown:?}");
+}
+
+/// A step set to 40 over a note of 100, and a soft second hit after it: Quantize must not bring back the 100 nobody heard.
+#[test]
+fn quantizing_a_double_hit_leaves_a_hidden_note_hidden() {
+    let (mut e, clip) = fixture();
+    for (start, velocity) in [(2 * SIXTEENTH + 5, 100), (2 * SIXTEENTH + 5, 90), (2 * SIXTEENTH + 25, 25)] {
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": 15, "velocity": velocity})).unwrap();
+    }
+    e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 40})).unwrap();
+    e.execute("event.quantize", &json!({"clips": [clip], "grid": "1/16"})).unwrap();
+    let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+    assert_eq!(g["rows"][0]["steps"], json!([{"step": 2, "velocity": 40}]));
+    let file = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(&e, None).unwrap()).unwrap();
+    let written: Vec<u8> = file.tracks.iter().flat_map(|t| &t.sequence.notes).map(|n| n.velocity).collect();
+    assert_eq!(written, [40]);
+}
