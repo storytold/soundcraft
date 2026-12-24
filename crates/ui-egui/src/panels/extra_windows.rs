@@ -20,6 +20,8 @@ pub struct ExtraState {
     pub auto_update_config: bool,
     pub ui_scale: f32,
     pub tooltips: bool,
+    /// Window › UI Customization's own state.
+    pub look: super::look_window::LookWindowState,
     last_auto_update: f64,
     applied: Option<(f32, bool)>,
 }
@@ -33,6 +35,7 @@ impl Default for ExtraState {
             auto_update_config: false,
             ui_scale: 1.0,
             tooltips: true,
+            look: super::look_window::LookWindowState::default(),
             last_auto_update: 0.0,
             applied: None,
         }
@@ -47,7 +50,7 @@ impl ExtraState {
 }
 
 /// UI commands handled here (`window.renderer`, `window.loudness`, `meters.loudness`,
-/// `meters.loudness_reset`, `window.ui_customization`, `window.config_auto_update`).
+/// `meters.loudness_reset`, `window.config_auto_update`); `window.ui_customization` is `look_window`'s.
 pub fn run(app: &mut SoundApp, id: &str, p: &Value) -> Option<Value> {
     let flag = |v: &mut bool| {
         *v = p.get("value").and_then(Value::as_bool).unwrap_or(!*v);
@@ -61,7 +64,6 @@ pub fn run(app: &mut SoundApp, id: &str, p: &Value) -> Option<Value> {
             reset_loudness(app);
             loudness_json(app.player.is_some().then(Loudness::default))
         }
-        "window.ui_customization" => flag(&mut app.extra.show_ui_customization),
         "window.config_auto_update" => flag(&mut app.extra.auto_update_config),
         _ => return None,
     })
@@ -71,7 +73,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     auto_update(app, ctx);
     renderer(app, ctx);
     loudness(app, ctx);
-    ui_customization(app, ctx);
+    super::look_window::show(app, ctx);
     apply_customization(app, ctx);
 }
 
@@ -265,79 +267,6 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
         let _ = app.run("meters.loudness_reset", json!({}));
     }
     app.extra.show_loudness = open;
-}
-
-/// Appearance window: interface scale, reduce visual effects, theme, language, auto-update configuration and Reset.
-fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
-    let mut open = app.extra.show_ui_customization;
-    if !open {
-        return;
-    }
-    let language = app.ui.language;
-    egui::Window::new(egui::RichText::new(crate::localization::text("Appearance")).font(bold(13.0)))
-        .id(egui::Id::unique("Appearance"))
-        .open(&mut open)
-        .default_size(vec2(320.0, 210.0))
-        .resizable(false)
-        .show(ctx, |ui| {
-            // Each control carries its own visible label, which is also its accessible name. A
-            // label in a neighbouring grid cell is only painted text: a screen reader (and the
-            // kittest accessibility check) would see an unnamed slider, checkbox or combo box.
-            ui.add(
-                egui::Slider::new(&mut app.extra.ui_scale, 0.75..=1.5)
-                    .step_by(0.05)
-                    .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
-                    .text(crate::localization::text("Interface scale")),
-            );
-            let mut chosen_effects = None;
-            egui::ComboBox::from_label(crate::localization::text("Reduce visual effects"))
-                .selected_text(crate::localization::text(app.ui.reduce_visual_effects.label()))
-                .show_ui(ui, |ui| {
-                    for mode in crate::preferences::ReduceVisualEffects::ALL {
-                        if ui.selectable_label(app.ui.reduce_visual_effects == mode, crate::localization::text(mode.label())).clicked() {
-                            chosen_effects = Some(mode);
-                        }
-                    }
-                });
-            if let Some(mode) = chosen_effects {
-                let _ = app.run("ui.reduce_visual_effects", json!({"mode": mode.id()}));
-            }
-            let mut selected_language = None;
-            egui::ComboBox::from_label(crate::localization::text("Language"))
-                .selected_text(crate::localization::text(language.native_name()))
-                .show_ui(ui, |ui| {
-                    for choice in crate::localization::Language::ALL {
-                        if ui.selectable_label(language == choice, crate::localization::text(choice.native_name())).clicked() {
-                            selected_language = Some(choice);
-                        }
-                    }
-                });
-            if let Some(choice) = selected_language {
-                let _ = app.run("ui.language", json!({"language": choice.id()}));
-            }
-            let mut chosen = None;
-            egui::ComboBox::from_label(crate::localization::text("Theme")).selected_text(crate::localization::text(app.ui.theme.label())).show_ui(
-                ui,
-                |ui| {
-                    for mode in crate::theme::ThemeMode::ALL {
-                        if ui.selectable_label(app.ui.theme == mode, crate::localization::text(mode.label())).clicked() {
-                            chosen = Some(mode);
-                        }
-                    }
-                },
-            );
-            if let Some(mode) = chosen {
-                let _ = app.run("ui.theme", json!({"mode": mode.id()}));
-            }
-            crate::widgets::checkbox(ui, &mut app.extra.auto_update_config, crate::localization::text("Auto-update configuration"));
-            ui.add_space(4.0);
-            if ui.button(crate::localization::text("Reset")).clicked() {
-                app.extra.ui_scale = 1.0;
-                let _ = app.run("ui.reduce_visual_effects", json!({"mode": "never"}));
-                let _ = app.run("ui.theme", json!({"mode": crate::theme::ThemeMode::default().id()}));
-            }
-        });
-    app.extra.show_ui_customization = open;
 }
 
 #[cfg(test)]

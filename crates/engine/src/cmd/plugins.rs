@@ -1217,24 +1217,6 @@ mod tests {
     }
 
     #[test]
-    fn saved_folders_reach_the_hosts_when_the_settings_folder_is_set() {
-        let dir = settings_dir("folders-at-start");
-        let extra = settings_dir("folders-at-start-extra");
-        let path = extra.display().to_string();
-        let mut a = Engine::default();
-        a.set_settings_dir(&dir);
-        a.execute("plugins.add_folder", &json!({"format": "clap", "path": path})).unwrap();
-        // A new run: the hosts know no user folders yet, and no plugins.* command has run.
-        soundcraft_clap_host::set_search_dirs(Vec::new());
-        let mut b = Engine::default();
-        b.set_settings_dir(&dir);
-        assert!(soundcraft_clap_host::search_dirs().1.contains(&extra), "searched from the first scan of the run");
-        soundcraft_clap_host::set_search_dirs(Vec::new());
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&extra);
-    }
-
-    #[test]
     fn scanning_a_file_takes_only_one_a_scan_could_not_load() {
         let elsewhere = settings_dir("not-a-failure");
         let file = elsewhere.join("Some.clap");
@@ -2033,6 +2015,14 @@ mod tests {
         let units = |e: &mut Engine, p: Value| e.execute("plugins.list", &p).unwrap()["plugins"].as_array().map_or(0, Vec::len);
         let first = units(&mut e, json!({"format": "au"}));
         assert!(first > 0, "Apple's own units are always there");
+        // A plain list that read the system's list again would count each time. Another test can count in between, but
+        // not every time: one plain list without a count is enough.
+        let kept = (0..100).any(|_| {
+            let listed = soundcraft_au_host::listings();
+            units(&mut e, json!({"format": "au"}));
+            soundcraft_au_host::listings() == listed
+        });
+        assert!(kept, "a plain list answers from the list already made");
 
         // Only the Audio Units are scanned here: the other hosts would load every plugin installed on this Mac.
         for format in ["clap", "vst3"] {

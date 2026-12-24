@@ -98,13 +98,15 @@ impl AuPlugin {
         Ok(link)
     }
 
-    /// Re-reads every parameter value from the unit (after a state load).
+    /// Re-reads every parameter value from the unit (after a state load). One it doesn't report
+    /// now is no longer known: `prepare` would send the one from before the load over the state.
     fn refresh_values(&mut self) {
         for (((slot, k), p), &id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
-            if let Some(v) = self.inst.get_param(id) {
+            let read = self.inst.get_param(id);
+            if let Some(v) = read {
                 *slot = p.clamp(v);
-                *k = true;
             }
+            *k = read.is_some();
         }
     }
 
@@ -477,5 +479,10 @@ mod tests {
         assert_eq!(sent(&p), [0], "only the parameter the unit reports");
         assert!(p.set_param("4242", 700.0));
         assert_eq!(sent(&p), [0, 4242], "a value the session set is sent again");
+        let state = p.save_state().expect("the unit saves its state");
+        assert!(p.load_state(&state));
+        assert_eq!(p.param("4242"), None, "the unit doesn't report it after the load");
+        p.prepare(48_000.0, 512, 2);
+        assert_eq!(sent(&p), [0], "the value from before a state load is not sent over the state");
     }
 }
