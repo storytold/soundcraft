@@ -3,7 +3,7 @@ use super::bundle::save_session_bundle;
 use super::import::add_source;
 use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos};
 use super::{
-    Arc, Engine, EngineError, NewFiles, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text,
+    Arc, Engine, EngineError, NewFile, NewFiles, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text,
     stored_path, write_session,
 };
 
@@ -153,15 +153,24 @@ fn write_again_after_undo(e: &mut Engine, saved: &Session, file: &Path, gone: &s
 /// `given` under names of audio whose files were gone, and the next save would take them for that
 /// audio's: the session, and those Undo and Redo bring back, have to have it written again. Only those
 /// names count: while a drive is away nothing is written, and its files come back with it.
+/// [`still_write_again`] keeps the marks when the command that saved is undone.
 fn write_again_where_taken(e: &mut Engine, file: &Path, given: &NewFiles) {
     let Some(dir) = file.parent().filter(|_| !given.is_empty()) else { return };
     // The same file can have another name on a disk that ignores case, or how an accent is stored.
-    let on_disk: std::collections::HashMap<_, _> = given.iter().map(|(path, audio)| (super::file_key(&dir.join(path)), audio)).collect();
+    // Where a link leads is only looked up in folders the automation roots let be read. The disk can
+    // be away by now, so names that differ in case count as one without asking it: at worst, audio
+    // that has a file of its own is written once more.
+    let on_disk = |path: &str| Some(dir.join(path)).filter(|p| crate::file_access::check_read(p).is_ok()).map(|p| super::file_key(&p));
+    let found: Vec<_> = given.iter().map(|(path, new)| (path.to_lowercase(), on_disk(path), new)).collect();
     let again = |s: &Session| -> Vec<_> {
         let taken = |src: &&Source| {
             let Some((audio, path)) = s.pool.get(src.id).zip(saved_here(src, dir)) else { return false };
-            let new = given.get(&path).or_else(|| on_disk.get(&super::file_key(&dir.join(&path))).copied());
-            new.is_some_and(|new| !Arc::ptr_eq(new, audio))
+            let own = |new: &NewFile| Arc::ptr_eq(&new.audio, audio) || new.sources.contains(&src.id);
+            if let Some(new) = given.get(&path) {
+                return !own(new);
+            }
+            let (lower, key) = (path.to_lowercase(), on_disk(&path));
+            found.iter().any(|(name, at, new)| (*name == lower || (key.is_some() && *at == key)) && !own(new))
         };
         s.sources.iter().filter(taken).map(|src| src.id).collect()
     };
@@ -173,6 +182,16 @@ fn write_again_where_taken(e: &mut Engine, file: &Path, given: &NewFiles) {
         let s = e.session_mut();
         s.sources.iter_mut().filter(|src| ids.contains(&src.id)).for_each(|src| src.unsaved = true);
     }
+}
+
+/// `before`, the document from before a command that failed and left `now`, with the audio marked that
+/// `now` has to write again: the failed save gave its file to other audio, and that file is still there.
+pub(crate) fn still_write_again(mut before: Arc<Session>, now: &Session) -> Arc<Session> {
+    let again: std::collections::HashSet<_> = now.sources.iter().filter(|src| src.unsaved).map(|src| (src.id, src.path.as_str())).collect();
+    let marked = |src: &&Source| !src.unsaved && again.contains(&(src.id, src.path.as_str()));
+    let ids: Vec<_> = before.sources.iter().filter(marked).map(|src| src.id).collect();
+    mark_unsaved(&mut before, &ids);
+    before
 }
 
 /// Have the audio of the sources `ids` of `doc` written by its next save.
@@ -726,8 +745,8 @@ mod save_tests {
         assert_eq!(level(&reopen(&path)), 0.25, "opened again");
     }
 
-    /// The session's drive is away for a Save, which writes nothing. Once it is back, the long audio
-    /// played from it is still there, and the next save works.
+    /// The session's drive is away for a Save, which writes nothing. Once it is back, the clip's file is
+    /// there as before, and the next save works.
     #[test]
     fn a_save_works_again_once_the_sessions_drive_is_back() {
         let dir = Scratch::new("drive-away");
@@ -866,6 +885,107 @@ mod save_tests {
             assert_eq!(level(&e), 0.25, "before saving ({tag})");
             assert_eq!(level(&reopen(&path)), 0.25, "opened again ({tag})");
         }
+    }
+
+    /// Three clips named "Vox" saved in `Song`, the first one deleted and the folder then moved away: the
+    /// next save gives the names of the last two one down.
+    fn moved_away(dir: &Scratch, names: [&str; 3]) -> (Engine, String) {
+        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        let mut ids = Vec::new();
+        for (name, level) in names.into_iter().zip([0.25, 0.5, 0.75]) {
+            let s = e.session_mut();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 4_800]] };
+            let src = add_source(s, name, audio, None, FileFormat::Wav);
+            let id = s.new_clip_id();
+            crate::edit::place_clip(s, t, Clip::audio(id, name, src, 0, 0, 4_800));
+            ids.push((t.0, src.0));
+        }
+        save_session(&mut e, &path).unwrap();
+        e.execute("track.delete", &json!({"tracks": [ids[0].0]})).unwrap();
+        e.execute("clip.clear", &json!({"sources": [ids[0].1], "with_clips": true})).unwrap();
+        save_session(&mut e, &path).unwrap();
+        std::fs::rename(dir.0.join("Song"), dir.0.join("Moved")).unwrap();
+        (e, path)
+    }
+
+    fn levels_at(path: &str) -> Vec<f32> {
+        let s = reopen(path);
+        let clips = s.session().tracks.iter().flat_map(|t| t.clips());
+        clips.map(|c| s.session().pool.get(c.source().unwrap()).unwrap().buffer.channels[0][0]).collect()
+    }
+
+    /// A command that fails puts the document back, and the marks of the failed save have to outlast that.
+    #[test]
+    fn the_save_command_repeated_after_it_failed_keeps_each_clips_audio() {
+        for command in ["session.save", "session.save_as"] {
+            let dir = Scratch::new(&format!("failed-{command}"));
+            let (mut e, path) = moved_away(&dir, ["Vox"; 3]);
+            let params = json!({"path": path, "overwrite": true});
+            // A folder in the way of the session file: the audio is written, the session isn't.
+            std::fs::create_dir_all(&path).unwrap();
+            assert!(e.execute(command, &params).is_err());
+            std::fs::remove_dir(&path).unwrap();
+            e.execute(command, &params).unwrap();
+            assert_eq!(levels_at(&path), [0.5, 0.75], "{command}");
+            while e.undo() {}
+            e.execute(command, &params).unwrap();
+            assert_eq!(levels_at(&path), [0.25, 0.5, 0.75], "{command} after Undo");
+        }
+    }
+
+    /// The disk goes away in the middle of a file, which stays there under another clip's name.
+    #[test]
+    fn a_file_left_by_a_disk_that_went_away_is_not_taken_for_a_clips_audio() {
+        for streamed in [false, true] {
+            let dir = Scratch::new(&format!("disk-goes-{streamed}"));
+            let (mut e, path) = moved_away(&dir, ["Vox"; 3]);
+            if streamed {
+                // The clip written first plays from disk.
+                let _threshold = StreamThreshold::set(1);
+                let audio = stream_file(&dir.0.join("Moved/Audio Files/Vox_01.wav"), 48_000).unwrap().unwrap();
+                let id = e.session().sources[0].id;
+                e.session_mut().pool.insert(id, audio);
+            }
+            let gone = crate::io::DiskGoes::after(0);
+            assert!(e.execute("session.save", &json!({})).is_err());
+            drop(gone);
+            assert!(dir.0.join("Song/Audio Files/Vox.wav").is_file(), "the file that was left");
+            while e.undo() {}
+            save_session(&mut e, &path).unwrap();
+            assert_eq!(levels_at(&path), [0.25, 0.5, 0.75], "streamed: {streamed}");
+        }
+    }
+
+    /// With the disk away, nothing tells that `vox.wav` and `Vox.wav` are one file on it.
+    #[test]
+    fn names_that_differ_in_case_count_as_one_file_after_a_failed_save() {
+        let dir = Scratch::new("case-away");
+        let (mut e, path) = moved_away(&dir, ["vox", "Vox", "Lead"]);
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(save_session(&mut e, &path).is_err());
+        while e.undo() {}
+        let unsaved: Vec<_> = e.session().sources.iter().map(|src| src.unsaved).collect();
+        assert_eq!(unsaved, [true, false, false], "the audio of vox.wav is written again, the others have their files");
+    }
+
+    /// Where a link in the session's folder leads isn't looked up where automation may not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_looks_up_no_link_the_read_root_hides() {
+        let dir = Scratch::new("hidden-link");
+        let (mut e, path) = moved_away(&dir, ["Old", "Vox", "Lead"]);
+        std::fs::create_dir_all(&path).unwrap();
+        let media = dir.0.join("Song/Audio Files");
+        std::fs::create_dir_all(&media).unwrap();
+        std::os::unix::fs::symlink(media.join("Vox.wav"), media.join("Old.wav")).unwrap();
+        let other = dir.0.join("Other");
+        std::fs::create_dir_all(&other).unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[&other], &[&dir.0]).unwrap();
+        assert!(crate::file_access::confine(roots.as_ref(), || save_session(&mut e, &path)).is_err());
+        while e.undo() {}
+        assert!(!e.session().sources[0].unsaved, "where Old.wav leads isn't told");
     }
 
     fn long_takes(dir: &Scratch, tracks: usize, frames: usize) -> String {
