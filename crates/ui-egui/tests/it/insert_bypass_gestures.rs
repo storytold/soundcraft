@@ -241,6 +241,27 @@ fn a_new_press_in_the_pass_of_a_release_starts_afresh() {
 }
 
 #[test]
+fn a_drag_whose_last_move_comes_with_its_release_and_the_next_press_is_one_undo_step() {
+    let mut h = harness(&[0, 1, 2, 3], &[], &[]);
+    let before = states(&h, 0);
+    let steps = undo_steps(&h);
+    let [a, b, d] = ["A", "B", "D"].map(|l| at(&h, &format!("Insert {l} for One")));
+    press(&mut h, a, CMD);
+    h.run_steps(1);
+    queue(&mut h, Event::PointerMoved(b));
+    h.run_steps(1);
+    release(&mut h, d, CMD);
+    press(&mut h, d, Modifiers::NONE);
+    h.run_steps(1);
+    release(&mut h, d, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(states(&h, 0)[..4], [Some(true); 4]);
+    assert_eq!(undo_steps(&h), steps + 1);
+    h.state_mut().engine.undo();
+    assert_eq!(states(&h, 0), before);
+}
+
+#[test]
 fn two_flip_drags_in_a_row_are_two_undo_steps() {
     let mut h = harness(&[0, 1, 2], &[], &[0]);
     let original = states(&h, 0);
@@ -391,4 +412,36 @@ fn slots_scrolled_out_of_view_during_a_drag_are_not_reached() {
     release(&mut h, c, Modifiers::NONE);
     h.run_steps(1);
     assert_eq!(states(&h, 0)[1..3], [Some(false), Some(false)], "B and C were out of view when the pointer passed their old places");
+}
+
+/// An instrument in Insert F also shows in the Instrument section, above the Inserts rows, when
+/// every view is on: a drag from Insert A up across that copy reaches F too.
+#[test]
+fn a_drag_across_the_instrument_sections_copy_of_an_insert_reaches_it() {
+    let mut h = harness(&[0], &[], &[]);
+    let one = h.state().engine.session().tracks[0].id;
+    let mut insert = soundcraft_model::Insert::new("sampler");
+    for p in soundcraft_dsp::plugin_info("sampler").map_or(&[][..], |i| i.params) {
+        insert.params.insert(p.id.to_string(), p.default);
+    }
+    // As a session loaded from a file can hold one: `mix.insert` refuses an instrument for an insert.
+    h.state_mut().engine.session_mut().track_mut(one).unwrap().mixer.inserts[5] = Some(insert);
+    h.state_mut().run("view.mix_section", json!({"section": "all"})).unwrap();
+    h.run_steps(4);
+    let bypassed = |h: &Harness<SoundApp>, slot: usize| h.state().engine.session().tracks[0].mixer.inserts[slot].as_ref().map(|i| i.bypass);
+    // The Instrument section's copy is the higher one, above Insert A.
+    let top = h.query_all_by_label("Insert F for One").map(|n| n.rect()).min_by(|a, b| a.min.y.total_cmp(&b.min.y)).unwrap();
+    let a = at(&h, "Insert A for One");
+    assert!(top.max.y < a.y, "the Instrument section's copy is above Insert A: {top:?}, {a:?}");
+    let to = egui::pos2(a.x, top.center().y);
+    assert!(top.contains(to), "straight up from Insert A crosses that copy");
+    press(&mut h, a, CMD);
+    h.run_steps(1);
+    queue(&mut h, Event::PointerMoved(to));
+    h.run_steps(1);
+    release(&mut h, to, CMD);
+    queue(&mut h, Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(3);
+    assert_eq!(bypassed(&h, 0), Some(true), "the pressed slot is bypassed");
+    assert_eq!(bypassed(&h, 5), Some(true), "and the drag set F alike through its other copy");
 }
