@@ -219,7 +219,8 @@ Resources: `soundcraft://session` (full session JSON), `soundcraft://commands`.
 
 `file.import_midi` (through `execute`) applies the file's tempo and meter changes to the session by
 default; pass `tempo_map: false` to keep the session's. Its result's `tempo_map_changed` says whether
-the session's tempo or meter map was replaced.
+the session's tempo or meter map was replaced. The tempo and meter changes land at the file's own
+positions, counted from the start of the session, whatever `at` is; only the clips move to `at`.
 
 ## Conventions
 
