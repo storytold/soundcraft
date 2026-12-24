@@ -45,9 +45,13 @@ fn saved_here(src: &Source, dir: &Path) -> Option<String> {
     parts.filter(|_| path.is_relative()).map(|parts| parts.join("/"))
 }
 
-/// The sessions Undo and Redo can bring back that are in the folder of the session file `file`.
+/// The sessions Undo and Redo can bring back that are in the folder of the session file `file`. A
+/// folder that differs from it in spelling is only looked up where the automation roots let it be
+/// read: resolving a link there could otherwise reach another computer.
 fn past_sessions_beside<'a>(e: &'a mut Engine, file: &'a Path) -> impl Iterator<Item = &'a mut Arc<Session>> {
-    e.past_sessions().filter(|doc| doc.folder.as_deref().zip(file.parent()).is_some_and(|(a, b)| super::same_path(a, b)))
+    e.past_sessions().filter(|doc| {
+        doc.folder.as_deref().zip(file.parent()).is_some_and(|(a, b)| a == b || (crate::file_access::check_read(a).is_ok() && super::same_path(a, b)))
+    })
 }
 
 /// The audio files, by their path from the session's folder, that Undo and Redo can bring back to the
