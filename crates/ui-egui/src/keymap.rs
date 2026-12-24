@@ -140,6 +140,16 @@ pub fn fixed_keys(id: &str) -> String {
     crate::localized_format!("The keys of {command} are fixed: one shortcut cannot say which of its choices to run.", command = label_of(id))
 }
 
+/// Whether `chord` cannot be pressed on this system (`mac` or not), and is not the default `id` has: Ctrl in a shortcut is
+/// the Mac's Control key.
+fn unpressable(id: &str, chord: &str, mac: bool) -> bool {
+    crate::shortcuts::shortcut_label(chord, mac).is_empty() && !default_of(id).is_some_and(|d| same_chord(d, chord))
+}
+
+fn cannot_press(chord: &str) -> String {
+    format!("`{chord}` cannot be pressed here: Ctrl in a shortcut is the Mac's Control key. Write Cmd for the Ctrl key")
+}
+
 fn not_a_chord(text: &str) -> String {
     format!("`{text}` is not a shortcut: write it like Cmd+Shift+X")
 }
@@ -239,15 +249,33 @@ impl Rebinds {
         Ok(())
     }
 
-    /// Whether every change here is one [`Rebinds::set`] would make: no key for a command that keeps its own, and only
-    /// strings that are chords. A change of a command this build does not know is kept, as in a saved state.
-    pub fn check(&self) -> Result<(), String> {
-        for (id, chords) in self.0.iter().filter(|(id, _)| known(id).is_some()) {
+    /// Make every change here one [`Rebinds::set`] would make, or say why not: no key for a command that keeps its own,
+    /// only strings that are chords, written as `ui.shortcut` writes them on this system (`mac`) and none that cannot be
+    /// pressed on it, and no chord given to two commands, other than as their shared default (Play and Stop). A change of
+    /// a command this build does not know is kept as it is, as in a saved state.
+    pub fn check(&mut self, mac: bool) -> Result<(), String> {
+        for (id, chords) in self.0.iter_mut().filter(|(id, _)| known(id).is_some()) {
             if !takes_keys(id) {
                 return Err(fixed_keys(id));
             }
-            if let Some(chord) = chords.iter().find(|c| parse(c).is_none()) {
-                return Err(not_a_chord(chord));
+            for chord in chords.iter_mut() {
+                let (mods, key) = parse(chord).ok_or_else(|| not_a_chord(chord))?;
+                *chord = chord_text(written(mods, key, mac), key);
+                if unpressable(id, chord, mac) {
+                    return Err(cannot_press(chord));
+                }
+            }
+        }
+        let shares = |id: &str, chord: &str| default_of(id).is_some_and(|d| same_chord(d, chord));
+        let mut owners: Vec<(&str, &str)> = Vec::new();
+        for (id, chords) in self.0.iter().filter(|(id, _)| known(id).is_some()) {
+            for chord in chords {
+                if let Some((other, _)) =
+                    owners.iter().find(|(other, c)| *other != id.as_str() && same_chord(c, chord) && !(shares(id, chord) && shares(other, chord)))
+                {
+                    return Err(format!("`{chord}` cannot be the shortcut of both `{other}` and `{id}`"));
+                }
+                owners.push((id.as_str(), chord.as_str()));
             }
         }
         Ok(())
@@ -268,6 +296,10 @@ impl Rebinds {
         let default = |id: &str| default_of(id).is_some_and(|d| same_chord(d, chord));
         let shared = default(id);
         self.0.retain(|other, chords| {
+            // A command this build does not know keeps its change, whatever keys it names.
+            if known(other).is_none() {
+                return true;
+            }
             if !(shared && default(other)) {
                 chords.retain(|c| !same_chord(c, chord));
             }
@@ -541,10 +573,9 @@ pub fn command(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde
     let chord = chord.map(|c| parse(c).map_or_else(|| c.to_owned(), |(mods, key)| chord_text(written(mods, key, mac), key)));
     let chord = chord.as_deref();
     if let Some(c) = chord
-        && crate::shortcuts::shortcut_label(c, mac).is_empty()
-        && !default_of(id).is_some_and(|d| same_chord(d, c))
+        && unpressable(id, c, mac)
     {
-        return Err(format!("`{c}` cannot be pressed here: Ctrl in a shortcut is the Mac's Control key. Write Cmd for the Ctrl key"));
+        return Err(cannot_press(c));
     }
     let replaced = change(app, |r| {
         let holder = chord.and_then(|c| r.holder_of(c, id));
@@ -793,5 +824,57 @@ mod tests {
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json, serde_json::json!({"session.save": ["Cmd+Alt+F9"]}));
         assert_eq!(serde_json::from_value::<Rebinds>(json).unwrap(), r);
+    }
+
+    #[test]
+    fn a_command_this_build_does_not_know_keeps_its_change_when_another_takes_its_keys() {
+        let mut r = Rebinds::default();
+        r.0.insert("a.later_command".into(), vec!["Cmd+Alt+F9".into()]);
+        r.set("window.shortcuts", Some("Cmd+Alt+F9")).unwrap();
+        assert_eq!(r.0["a.later_command"], ["Cmd+Alt+F9"]);
+        r.reset(Some("window.shortcuts"));
+        assert_eq!(r.0["a.later_command"], ["Cmd+Alt+F9"]);
+    }
+
+    #[test]
+    fn two_commands_cannot_be_given_the_same_keys_at_once() {
+        let two = |a: &str, b: &str| {
+            Rebinds(BTreeMap::from([("session.save".to_owned(), vec![a.to_owned()]), ("window.shortcuts".to_owned(), vec![b.to_owned()])]))
+        };
+        let refused = two("F9", "F9").check(false).unwrap_err();
+        assert!(refused.contains("session.save") && refused.contains("window.shortcuts"), "{refused}");
+        // The same keys written another way are the same keys.
+        assert!(two("Cmd+Alt+K", "cmd+alt+k").check(false).is_err());
+        assert!(two("F9", "F8").check(false).is_ok());
+        // The keys a command has by default beside a chord are not given to it: another command that took them has them.
+        let save = default_of("session.save").unwrap();
+        assert!(two("F9", save).check(false).is_ok());
+        let mut taken = two(save, "F9");
+        taken.0.insert("session.save_as".into(), vec![save.into()]);
+        assert!(taken.check(false).is_err());
+        // Commands that share their default (Play and Stop) keep sharing it.
+        let space = default_of("transport.play").unwrap();
+        assert_eq!(default_of("transport.stop"), Some(space));
+        let mut shared = Rebinds(BTreeMap::from([("transport.play".to_owned(), vec![space.to_owned(), "F9".to_owned()])]));
+        shared.0.insert("transport.stop".into(), vec![space.into()]);
+        assert!(shared.check(false).is_ok());
+        // One this build does not know takes no keys, so it conflicts with none.
+        let mut later = two("F9", "F8");
+        later.0.insert("a.later_command".into(), vec!["F9".into()]);
+        assert!(later.check(false).is_ok());
+    }
+
+    #[test]
+    fn a_set_state_is_written_and_refused_as_the_shortcut_command_does() {
+        // Off macOS Ctrl with an arrow is how the registry writes Cmd with it, and Ctrl is not a key there otherwise.
+        let up = default_of("track.height_up").unwrap();
+        let mut r = Rebinds(BTreeMap::from([("window.shortcuts".to_owned(), vec!["Cmd+Up".to_owned()])]));
+        r.check(false).unwrap();
+        assert_eq!(r.0["window.shortcuts"], [up]);
+        let mut ctrl = Rebinds(BTreeMap::from([("window.shortcuts".to_owned(), vec!["Ctrl+K".to_owned()])]));
+        assert!(ctrl.check(false).is_err());
+        assert!(ctrl.check(true).is_ok());
+        let mut default = Rebinds(BTreeMap::from([("track.height_up".to_owned(), vec![up.to_owned()])]));
+        assert!(default.check(false).is_ok(), "the default a command has with Ctrl can be given back");
     }
 }

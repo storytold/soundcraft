@@ -313,6 +313,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let named = rebound_key(key, physical, mods, mac);
         let history = note_grid && history_key(named, mods, mac);
+        // A note grid has no text of its own either: after a key it moved by, the keys given to play, stop or record are
+        // still those commands'.
+        let history = history || note_grid && !text && transport_key(named, mods, mac, text);
         let chord = passes_focus(key, mods);
         let passes = chord && chords && !covered(app, ctx) || transport && transport_key(named, mods, mac, text) || history;
         // Space aside, a key given to play, stop or record counts here even without Cmd, Ctrl or Alt: it could be text.

@@ -745,7 +745,9 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                 key(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
                 icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
                 // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-                let resp = resp.on_hover_text(&*tip("Record (F12 or Cmd+Space)", "transport.record", mac));
+                // F12 is no shortcut of the command, so `tip` cannot tell when it was given to another one.
+                let record = if given_away("F12") { "Record (Cmd+Space)" } else { "Record (F12 or Cmd+Space)" };
+                let resp = resp.on_hover_text(&*tip(record, "transport.record", mac));
                 if let Some(why) = app.record_hint() {
                     // Below the whole group, so the hint covers none of its buttons.
                     let below = Rect::from_min_max(r.min, pos2(r.max.x, g.max.y));

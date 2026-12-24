@@ -661,7 +661,8 @@ fn a_command_that_needs_a_choice_is_refused_and_keeps_its_keys() {
 #[test]
 fn a_command_that_needs_a_value_is_refused() {
     let mut app = demo();
-    for id in ["view.zoom_by", "mix.send_level", "window.plugin"] {
+    // Also those whose registry text writes a required parameter as a bare name, or as a choice of two.
+    for id in ["view.zoom_by", "mix.send_level", "window.plugin", "track.rename", "session.comments", "event.tempo", "markers.delete"] {
         let refused = app.run("ui.shortcut", json!({"command": id, "shortcut": "Cmd+Alt+K"})).unwrap_err();
         assert!(refused.contains("needs a value"), "{id}: {refused}");
     }
@@ -867,6 +868,53 @@ fn a_key_an_agent_sends_to_the_dialog_changes_no_shortcut() {
     edit(&mut h, "window.shortcuts");
     press(&mut h, CMD_ALT, Key::K);
     assert_eq!(h.state().ui.shortcuts.shortcut_of("window.shortcuts").as_deref(), Some("Cmd+Alt+K"));
+}
+
+/// What the person changed in the dialog is theirs to accept or cancel: an agent's Escape (Cancel) or its command that
+/// closes the window leaves the dialog and the edits as they are, while one over no edits closes it.
+#[test]
+fn an_agent_cannot_answer_the_dialog_over_the_persons_edits() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut h = dialog(demo().with_control(rx), "window.shortcuts");
+    edit(&mut h, "window.shortcuts");
+    press(&mut h, CMD_ALT, Key::K);
+    let edited = h.state().ui.shortcuts.clone();
+    assert_ne!(edited, keymap::Rebinds::default());
+
+    let roots = AutomationRoots::none();
+    let refused = soundcraft_engine::file_access::confine(Some(&roots), || h.state_mut().run("window.shortcuts", json!({})));
+    assert!(refused.is_err(), "the agent's command did not close it");
+    assert!(h.state().ui.show_shortcuts);
+
+    let (reply, answered) = std::sync::mpsc::channel();
+    let scope = std::sync::Arc::new(AgentScope { roots, folders: json!({}) });
+    tx.send(ControlRequest::for_agent("ui.key".into(), json!({"key": "escape"}), reply, scope)).unwrap();
+    for _ in 0..20 {
+        let (ctx, mut raw) = (h.ctx.clone(), std::mem::take(h.input_mut()));
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        *h.input_mut() = raw;
+        h.step();
+    }
+    assert_eq!(answered.try_recv().expect("the key was sent")["ok"], true);
+    assert!(h.state().ui.show_shortcuts, "Escape from an agent did not close it");
+    assert_eq!(h.state().ui.shortcuts, edited, "and did not undo the person's edit");
+
+    // The person's Cancel still goes back to the shortcuts the dialog opened with.
+    click(&mut h, "Cancel");
+    assert!(!h.state().ui.show_shortcuts);
+    assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default());
+
+    // With nothing changed there is nothing to answer, and an agent may close it.
+    h.state_mut().run("window.shortcuts", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().ui.show_shortcuts);
+    let closed = soundcraft_engine::file_access::confine(Some(&roots_of_none()), || h.state_mut().run("window.shortcuts", json!({})));
+    assert!(closed.is_ok());
+    assert!(!h.state().ui.show_shortcuts);
+}
+
+fn roots_of_none() -> std::sync::Arc<AutomationRoots> {
+    AutomationRoots::none()
 }
 
 /// A control outside the dialogs that has the focus leaves the chords to the session (#2975): also the ones the person

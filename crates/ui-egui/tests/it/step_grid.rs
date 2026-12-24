@@ -200,6 +200,22 @@ fn a_key_given_to_undo_works_from_a_focused_cell() {
     assert!(focused_label(&h).is_some(), "the cell keeps the focus");
 }
 
+/// A key given to play still plays when it comes in the same pass as an arrow the grid moves by: the grid has no text
+/// the key could be.
+#[test]
+fn a_key_given_to_play_works_after_an_arrow_in_the_same_pass() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "transport.toggle", "shortcut": "P"})).unwrap();
+    // Both presses reach the app in one pass, as when they come faster than the frames.
+    for key in [Key::ArrowRight, Key::P] {
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    }
+    h.step();
+    h.run_steps(2);
+    assert!(h.state().is_playing(), "P plays");
+    assert!(notes(&h).is_empty(), "and sets no step");
+}
+
 /// With Shift held the system reports the character, `?` for the key a shortcut names `/`. Undo and Play given such keys
 /// work from the grid like any others.
 #[test]

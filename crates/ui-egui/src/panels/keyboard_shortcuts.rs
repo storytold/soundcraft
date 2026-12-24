@@ -69,6 +69,27 @@ fn by_agent() -> bool {
     soundcraft_engine::file_access::current().is_some_and(|roots| !roots.is_local())
 }
 
+/// Whether an agent is closing the dialog over edits the person made there and has not answered: its OK would make them
+/// permanent and its Cancel would undo them, and only the person says which.
+pub(crate) fn agent_closing_edits(app: &SoundApp) -> bool {
+    by_agent() && app.ui.shortcut_edit.as_ref().is_some_and(|before| *before != app.ui.shortcuts)
+}
+
+/// `window.shortcuts`: opens or closes the dialog (`{value}` sets it, no `value` flips it). Closing it answers the person's
+/// edits there (Cancel puts the old shortcuts back), which is not for an agent to do. `None` for any other command.
+pub(crate) fn command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Option<Result<serde_json::Value, String>> {
+    if id != "window.shortcuts" {
+        return None;
+    }
+    let was = app.ui.show_shortcuts;
+    app.ui.show_shortcuts = p.get("value").and_then(serde_json::Value::as_bool).unwrap_or(!was);
+    if !app.ui.show_shortcuts && agent_closing_edits(app) {
+        app.ui.show_shortcuts = true;
+        return Some(Err("closing Keyboard Shortcuts accepts or cancels the person's changes there; only the person can".into()));
+    }
+    Some(Ok(serde_json::json!({"value": app.ui.show_shortcuts})))
+}
+
 /// Puts what was changed in the dialog in force, and takes its answer: right after the dialogs ran.
 pub(crate) fn finish(app: &mut SoundApp) {
     if let Some(dialog) = app.framework_dialogs.get_mut::<HostedShortcuts>()
@@ -83,6 +104,13 @@ pub(crate) fn finish(app: &mut SoundApp) {
         keymap::sync(&app.ui.shortcuts);
     }
     let Some(answer) = app.framework_dialogs.take::<HostedShortcuts>() else { return };
+    if agent_closing_edits(app) {
+        // Neither answer is the person's: the dialog stays, with the edits in force and what Cancel goes back to as they were.
+        open(app, keymap::on_mac(app));
+        app.ui.show_shortcuts = true;
+        app.ui.status = text("An agent tried to close Keyboard Shortcuts over your changes. Only you can accept or cancel them.").to_owned();
+        return;
+    }
     let before = app.ui.shortcut_edit.take();
     match (answer, before) {
         (DialogResult::Ok(answer), _) => app.ui.shortcuts.follow(&answer.keymap),
