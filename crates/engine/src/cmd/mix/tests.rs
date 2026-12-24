@@ -3378,25 +3378,39 @@ fn to_all_enabled_with_every_parameter_switched_off_is_refused() {
     }
 }
 
+/// Whether one Undo takes back a whole automation pass during which `command` ran on `target`, whose answer goes to `check`.
+fn pass_stays_one_step(e: &mut Engine, command: &str, target: TrackId, check: fn(Result<Value>)) -> bool {
+    let send = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let before = lane_of(e, send, "send_a_level");
+    let write = |e: &mut Engine, at: i64| {
+        let point = json!({"track": send.0, "param": "send_a_level", "at": at, "value": -20.0});
+        e.execute_merged("automation.set_point", &point, "pass").unwrap();
+    };
+    write(e, 1000);
+    check(e.execute(command, &json!({"tracks": [target.0], "start": 1000, "end": 2000})));
+    write(e, 2000);
+    e.undo() && lane_of(e, send, "send_a_level") == before
+}
+
 /// Trim or Glide that finds only switched-off lanes changes nothing, so the pass that is written meanwhile stays one step.
 #[test]
 fn a_refused_trim_or_glide_keeps_a_send_pass_one_undo_step() {
     for command in ["edit.automation_trim_to_all", "edit.automation_glide_to_all"] {
         let mut e = Engine::default();
         let target = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-        let send = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         e.execute("automation.set_point", &json!({"track": target.0, "param": "volume", "at": 1000, "value": -10.0})).unwrap();
         e.execute("automation.enable", &json!({"param": "volume", "value": false})).unwrap();
-        let before = lane_of(&e, send, "send_a_level");
-        let write = |e: &mut Engine, at: i64| {
-            let point = json!({"track": send.0, "param": "send_a_level", "at": at, "value": -20.0});
-            e.execute_merged("automation.set_point", &point, "pass").unwrap();
-        };
-        write(&mut e, 1000);
-        assert!(e.execute(command, &json!({"tracks": [target.0], "start": 1000, "end": 2000})).is_err());
-        write(&mut e, 2000);
-        assert!(e.undo());
-        assert_eq!(lane_of(&e, send, "send_a_level"), before, "{command}");
+        assert!(pass_stays_one_step(&mut e, command, target, |answer| assert!(answer.is_err())), "{command}");
+    }
+}
+
+/// So does one that finds no lane at all, which is no error.
+#[test]
+fn a_trim_or_glide_without_a_lane_keeps_a_send_pass_one_undo_step() {
+    for command in ["trim_to_all", "glide_to_all", "trim_to_current", "glide_to_current"].map(|c| format!("edit.automation_{c}")) {
+        let mut e = Engine::default();
+        let target = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        assert!(pass_stays_one_step(&mut e, &command, target, |answer| assert_eq!(answer.unwrap()["lanes"], 0)), "{command}");
     }
 }
 

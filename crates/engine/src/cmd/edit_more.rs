@@ -8,7 +8,7 @@ use super::more_util::{clip_db, render_stretched, replace_clip, set_clip_env, ta
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, TransportRequest, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationKind, AutomationLane, Clip, ClipContent, ClipId, EditMode, Playlist, Session};
+use soundcraft_model::{AutoParam, AutomationKind, AutomationLane, Clip, ClipContent, ClipId, EditMode, Playlist, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -953,7 +953,6 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
     let tracks = tracks_required(e, id, p)?;
     let r = nonempty_range(e, p, id)?;
     let enabled = super::mix::enabled_kinds(e.session());
-    // The lanes are found before `session_mut`: it ends the undo step of a running automation pass, also when nothing is changed.
     let mut plan = Vec::with_capacity(tracks.len());
     let mut skipped = false;
     for t in &tracks {
@@ -972,33 +971,39 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
     if plan.is_empty() && (skipped || (!pan_only && enabled.is_empty())) {
         return Err(bad(id, super::mix::ALL_SWITCHED_OFF));
     }
-    let s = e.session_mut();
-    let mut lanes = 0;
-    for (t, params) in plan {
-        let Some(tr) = s.track_mut(t) else { continue };
-        for param in params {
-            trim_lane(tr, &param, r, glide);
-            lanes += 1;
-        }
-    }
-    Ok(json!({"lanes": lanes}))
+    Ok(trim_lanes(e, plan, r, glide))
 }
 
 /// [`trim_glide`] for the one parameter each track shows, as Write to Current picks it.
 fn trim_glide_shown(e: &mut Engine, p: &Value, glide: bool, id: &str) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let r = nonempty_range(e, p, id)?;
-    let s = e.session_mut();
-    let mut lanes = 0;
-    for t in &tracks {
-        let Some(tr) = s.track_mut(*t) else { continue };
+    let mut plan = Vec::with_capacity(tracks.len());
+    for t in tracks {
+        let Some(tr) = e.session().track(t) else { continue };
         let shown = AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume);
         if trim_params(tr, false).contains(&shown) {
-            trim_lane(tr, &shown, r, glide);
-            lanes += 1;
+            plan.push((t, vec![shown]));
         }
     }
-    Ok(json!({"lanes": lanes}))
+    Ok(trim_lanes(e, plan, r, glide))
+}
+
+/// [`trim_lane`] for the lanes found on each track. With none, `session_mut` isn't called: it makes an undo step and ends the
+/// one of a running automation pass, also when nothing is changed.
+fn trim_lanes(e: &mut Engine, plan: Vec<(TrackId, Vec<AutoParam>)>, r: Range, glide: bool) -> Value {
+    let mut lanes = 0;
+    if !plan.is_empty() {
+        let s = e.session_mut();
+        for (t, params) in plan {
+            let Some(tr) = s.track_mut(t) else { continue };
+            for param in params {
+                trim_lane(tr, &param, r, glide);
+                lanes += 1;
+            }
+        }
+    }
+    json!({"lanes": lanes})
 }
 
 fn has_marker_clipboard(e: &Engine) -> std::result::Result<(), String> {
