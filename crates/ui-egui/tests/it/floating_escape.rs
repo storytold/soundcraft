@@ -151,6 +151,7 @@ fn every_tool_window_closes_before_the_one_behind_it() {
         ("window.import_aaf", "Import Session Data — AAF"),
         ("window.loudness", "Loudness"),
         ("window.midi_ops", "MIDI Operations"),
+        ("window.midi_track_offsets", "MIDI Track Offsets"),
         ("window.renderer", "Renderer"),
         ("window.rtp", "MIDI Real-Time Properties"),
         ("window.score", "Score Editor"),

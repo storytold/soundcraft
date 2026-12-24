@@ -557,7 +557,7 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
     if app.ops.offset_drag.is_some_and(|(track, _)| rows.iter().all(|(id, ..)| *id != track)) {
         app.ops.forget_offset_drag();
     }
-    egui::Window::new(crate::localization::text("MIDI Track Offsets"))
+    let shown = egui::Window::new(crate::localization::text("MIDI Track Offsets"))
         .id(egui::Id::unique("MIDI Track Offsets"))
         .open(&mut open)
         .default_size(vec2(400.0, 260.0))
@@ -594,6 +594,7 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
                 });
             });
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_midi_offsets = open;
 }
 
