@@ -1364,15 +1364,20 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
     })
 }
 
-/// Whether the main mix of `s` plays anything at all over `r`. Renders it up to the first sound.
-fn plays_sound(s: &Session, r: Range) -> bool {
+/// Whether the main mix of `s` plays anything at all over `r`. Renders it up to the first sound. A part that can't be
+/// read plays as silence, so silence with a failed read is an error, which names `stem`.
+fn plays_sound(s: &Session, r: Range, stem: &str) -> Result<bool> {
+    let before = soundcraft_mix::read_failures_by_source(s);
     let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
     while let Some((block, n)) = render.next_block(s) {
         if block.iter().any(|c| c.iter().take(n).any(|v| *v != 0.0)) {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    if soundcraft_mix::read_failures_since(s, render.rendered(), &before) > 0 {
+        return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
+    }
+    Ok(false)
 }
 
 /// How the system identifies the file at `path`: the same whichever of the file's names is asked for, and `None` when
@@ -1443,7 +1448,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
-        if muted && !plays_sound(&solo, r) {
+        if muted && !plays_sound(&solo, r, &name)? {
             continue;
         }
         let name = format!("{} - {}", sanitize_name(&s.name), sanitize_name(&name));
