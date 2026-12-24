@@ -23,7 +23,7 @@ impl HostWindow {
 
     pub fn set_aside(&self, _aside: bool) {}
 
-    pub fn is_visible(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         false
     }
     pub fn close(self) {}
