@@ -68,6 +68,7 @@ use std::sync::Arc;
 
 mod automation;
 mod clips;
+mod freeze;
 mod instances;
 mod lfe;
 mod live_midi;
@@ -86,9 +87,10 @@ mod strip;
 mod threads;
 
 use automation::{Level, apply_gain, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_gain, transport_at, volume_level, with_level};
+pub use freeze::{FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, same_freeze, set_frozen_source};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
-    is_third_party, made_outside, param_text_on_this_thread,
+    is_third_party, made_outside, param_text_on_this_thread, start_instance,
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
@@ -408,6 +410,7 @@ impl MixEngine {
             s.live.clear();
             s.align.clear();
             s.align_pre.clear();
+            (s.running, s.joins_frozen) = (false, false);
             s.out_extra.clear();
             s.lfe.reset();
             for fx in s.clip_fx.values_mut() {
@@ -611,6 +614,8 @@ impl MixEngine {
                 strip.chase = true;
             }
             sync_sample(strip, want, s);
+            strip.frozen = freeze::frozen_audio(s, t, ch);
+            strip.frozen_feeds = if strip.frozen.is_some() { freeze::feeds(s, t.id) } else { Vec::new() };
         }
         // Instances nobody claimed (the session changed again before they arrived).
         let leftovers: Vec<(TrackId, usize)> = cx.adopt.keys().copied().collect();
@@ -682,6 +687,7 @@ impl MixEngine {
         stream::next_render_round();
         let blk = Block { pos, frames, any_solo: any_solo(s) };
         let armed_input = self.armed_input(pos, frames);
+        self.pick_frozen(s, blk.any_solo);
         self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
@@ -731,7 +737,20 @@ impl MixEngine {
         self.strips.values().any(|s| s.live.auditioning())
     }
 
-    /// A track that renders nothing in this block (inactive, removed, or without a working
+    /// Decides which strips play their frozen audio in this block.
+    fn pick_frozen(&mut self, s: &Session, any_solo: bool) {
+        for t in &s.tracks {
+            let Some(st) = self.strips.get_mut(&t.id) else { continue };
+            let frozen = freeze::plays_frozen(s, t, st, self.monitor_only, any_solo);
+            if frozen && !st.plays_frozen {
+                st.joins_frozen = st.running;
+                st.rest_plugins();
+            }
+            st.plays_frozen = frozen;
+        }
+    }
+
+    /// A track that renders nothing in this block (inactive, removed, frozen, or without a working
     /// instrument) would never see its auditions' releases: forget what they hold, or the engine
     /// would go on rendering for them and the instrument would keep the note for when it plays
     /// again.
@@ -741,7 +760,7 @@ impl MixEngine {
                 continue;
             }
             let instrument = st.instrument.as_mut().filter(|i| !i.failed);
-            if instrument.is_some() && s.track(*id).is_some_and(|t| is_live(t) && !is_aux(t)) {
+            if instrument.is_some() && !st.plays_frozen && s.track(*id).is_some_and(|t| is_live(t) && !is_aux(t)) {
                 continue;
             }
             let reset = match instrument {
@@ -849,11 +868,15 @@ impl MixEngine {
         for (i, st) in work.iter_mut() {
             let Some(t) = s.tracks.get(*i) else { continue };
             let ch = st.buf.len();
+            let sends_pre = t.mixer.sends.iter().flatten().any(|x| x.pre_fader);
             st.align.set(lmax_t.saturating_sub(st.latency), ch);
+            if sends_pre {
+                st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
+            }
+            strip::refill_alignment(s, t, st, pos);
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
-            if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
-                st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
+            if sends_pre {
                 st.align_pre.process(&mut st.pre, frames);
                 st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
             }
@@ -890,10 +913,12 @@ impl MixEngine {
             if self.lfe_lowpass_hz > 0.0 {
                 st.lfe.prepare(t.mixer.sends.len(), self.max_block);
             }
+            st.bus_latency = self.track_latency;
             let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
+            strip::refill_alignment(s, t, &mut st, pos);
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
             st.out_extra.set(0, ch);
@@ -975,6 +1000,26 @@ impl MixEngine {
     /// slowest aux return when an aux returns onto this bus.
     fn bus_latency(&self, bus: BusId) -> usize {
         self.track_latency + if self.aux_fed.contains(&bus) { self.aux_latency } else { 0 }
+    }
+
+    /// How late what `track` plays before its fader is: its own latency, after that of the bus an aux
+    /// reads.
+    fn pre_fader_latency(&self, s: &Session, track: TrackId) -> usize {
+        if !s.edit.delay_compensation {
+            return 0;
+        }
+        let own = self.strips.get(&track).map_or(0, |st| st.latency);
+        own + if s.track(track).is_some_and(is_aux) { self.track_latency } else { 0 }
+    }
+
+    /// Copy what `track` played before its fader in the last block into `out`.
+    fn copy_pre_fader(&self, track: TrackId, frames: usize, out: &mut [Vec<f32>]) {
+        for (c, o) in out.iter_mut().enumerate() {
+            let src = self.strips.get(&track).and_then(|st| st.pre.get(c)).map_or(&[][..], Vec::as_slice);
+            for (i, x) in o.iter_mut().take(frames).enumerate() {
+                *x = src.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+            }
+        }
     }
 
     /// Copy one rendered block of `bus` into `out`. A missing bus stays silent.

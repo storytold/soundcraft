@@ -7,6 +7,8 @@ mod bus_aux_interval;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod fidelity;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod freeze;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod hosted_plugin_automation;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod master_insert_latency;

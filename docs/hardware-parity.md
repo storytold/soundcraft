@@ -66,13 +66,14 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | Disk streaming of long sources | ✅ | ❌ | Whole files decoded into the `SourcePool` |
 | Track count (Ultimate: 2,048 voices) | ✅ | unmeasured | No benchmark exists; add `cargo xtask bench` |
 | Real-time audio thread discipline | ✅ | ✅ | No blocking/allocation in steady state, audio-thread-aware logger |
-| Freeze / commit to save CPU | ✅ | 🟡 | `track.commit` renders; `track.freeze` only sets a flag (no CPU saved) |
+| Freeze / commit to save CPU | ✅ | ✅ | `track.freeze` plays a track from a render of its clips, instrument and inserts, whose plugins then rest; `track.commit` renders to a new track |
 | GPU-accelerated UI | — | ✅ (wgpu/glow via eframe) | llvmpipe X11 issue #107 |
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | minor | Freeze: a frozen track plays from a render and its plugins rest (#1272) |
 | 2026-12-11 | minor | MIDI input devices can be switched off with `setup.midi_input_devices` as in Setup › Playback Engine (#1753) |
 | 2026-12-08 | minor | Latency reporting: the Playback Engine, `ui.audio_device` and `setup.playback_engine` show the input and output latency cpal reports; record offset compensation remains |
 | 2026-11-25 | minor | Choosing the playback and input device verified on macOS; the Playback Engine shows a choice made by command; buffer sizes 16–2048 verified on Core Audio; a size the driver does not take is reported with its range (#1757) |

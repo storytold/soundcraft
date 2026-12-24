@@ -1636,7 +1636,12 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     let (linked, skipped) = match slot {
         PluginSlot::Insert(i) => {
             let mut edits = if changed { vec![(t, pi.id.to_string(), v)] } else { Vec::new() };
-            let linked = link_plugin_controls(e.session_mut(), t, i, &plugin, &[(pi.id.to_string(), v)], None, &mut edits);
+            // A value the plugin reported by itself must not reach the group, where it would unfreeze tracks.
+            let linked = if e.keeps_freeze_of(t, i) && e.session().tracks.iter().any(|t| t.frozen) {
+                (Vec::new(), 0)
+            } else {
+                link_plugin_controls(e.session_mut(), t, i, &plugin, &[(pi.id.to_string(), v)], None, &mut edits)
+            };
             for (id, k, v) in edits {
                 e.stage_insert_edit(id, i, k, v);
             }

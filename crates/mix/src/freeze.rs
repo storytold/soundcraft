@@ -1,0 +1,380 @@
+//! Frozen tracks: a track's clips, instrument and inserts rendered once ([`FreezeRender`]) and
+//! played back in their place, so its plugins stop using the processor. The fader, pan, mute and
+//! sends stay live: the render is taken before them.
+//!
+//! The render starts at sample 0 of the timeline and is a source of the session. The model keeps
+//! only [`Track::frozen`]; which source it is sits in the session's named values
+//! ([`frozen_source`]).
+
+use super::clips::Key;
+use super::offline::{RangeRender, Tap};
+use super::strip::{PluginSlot, Strip, strip_channels};
+use super::{AutoParam, BusId, MAX_RENDER_SAMPLES, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, main_channels, reads_bus};
+use soundcraft_model::{AutomationLane, Clip, SourceId};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+/// Block size of a freeze render.
+const BLOCK: usize = 1024;
+/// A freeze goes on after the track's last clip until this much of it was quiet, so a reverb's or a
+/// delay's tail is kept.
+const QUIET_SECS: f64 = 3.0;
+/// Below this (-120 dBFS) a tail counts as quiet.
+const QUIET: f32 = 1e-6;
+/// Below this (-180 dBFS) the end of a render is left out.
+const SILENT: f32 = 1e-9;
+/// What still sounds this long after the session's last clip (a signal generator, say) goes on for
+/// good: the render stops there.
+const MAX_TAIL_SECS: f64 = 30.0;
+
+fn source_key(track: TrackId) -> Option<Key> {
+    Key::new(format_args!("freeze.{}.source", track.0))
+}
+
+/// The source `track` was rendered into, while it is frozen.
+pub fn frozen_source(s: &Session, track: &Track) -> Option<SourceId> {
+    let value = track.frozen.then(|| source_key(track.id)).flatten().and_then(|k| s.edit.values.get(k.as_str()).copied())?;
+    (value.is_finite() && value >= 0.0).then_some(SourceId(value as u64))
+}
+
+/// Whether `track` is frozen and its render can play. One whose file is missing plays live.
+pub fn has_render(s: &Session, track: &Track) -> bool {
+    frozen_source(s, track).is_some_and(|id| s.pool.get(id).is_some())
+}
+
+/// Freezes `track` onto `source`, or unfreezes it (`None`). Returns the source it was frozen onto.
+pub fn set_frozen_source(s: &mut Session, track: TrackId, source: Option<SourceId>) -> Option<SourceId> {
+    let key = source_key(track)?;
+    let old = s.track(track).and_then(|t| frozen_source(s, t));
+    s.track_mut(track)?.frozen = source.is_some();
+    match source {
+        Some(id) => s.edit.values.insert(key.as_str().to_string(), id.0 as f64),
+        None => s.edit.values.remove(key.as_str()),
+    };
+    old
+}
+
+/// Whether tracks like this one can be frozen: a MIDI track makes sound only with an instrument, a
+/// VCA and a video track make none, and a master fader has the whole mix to play.
+pub fn can_freeze(t: &Track) -> bool {
+    match t.kind {
+        TrackKind::Audio | TrackKind::Instrument | TrackKind::Aux | TrackKind::Folder => true,
+        TrackKind::Midi => t.instrument.is_some(),
+        _ => false,
+    }
+}
+
+/// The audio a strip of `ch` channels plays for `t` while it is frozen, when the session has it.
+pub(crate) fn frozen_audio(s: &Session, t: &Track, ch: usize) -> Option<Arc<SourceAudio>> {
+    let audio = s.pool.get(frozen_source(s, t)?)?;
+    (audio.buffer.channels.len() == ch).then(|| Arc::clone(audio))
+}
+
+/// Mixes the frozen audio of the block at `pos` into the strip's (zeroed) buffer.
+pub(crate) fn play(audio: &SourceAudio, pos: Samples, frames: usize, buf: &mut [Vec<f32>]) {
+    let streamed = crate::stream::render_streamed(
+        audio,
+        |at| {
+            for (ch, dst) in buf.iter_mut().enumerate() {
+                for (i, x) in dst.iter_mut().take(frames).enumerate() {
+                    *x = at(ch, pos.saturating_add(i as i64));
+                }
+            }
+        },
+        pos.max(0),
+    );
+    if streamed {
+        return;
+    }
+    let ahead = usize::try_from(pos.min(0).unsigned_abs()).unwrap_or(usize::MAX).min(frames);
+    let from = usize::try_from(pos.max(0)).unwrap_or(usize::MAX);
+    for (dst, src) in buf.iter_mut().zip(&audio.buffer.channels) {
+        let src = src.get(from..).unwrap_or_default();
+        for (d, x) in dst.iter_mut().take(frames).skip(ahead).zip(src) {
+            *d = *x;
+        }
+    }
+}
+
+/// The tracks `track` sounds through and from: itself, what feeds the bus an aux or folder reads
+/// (and what feeds those), and the VCAs of the feeders.
+fn heard_through(s: &Session, track: TrackId) -> Vec<&Track> {
+    let mut busses: Vec<BusId> = Vec::new();
+    let mut found: Vec<&Track> = s.track(track).into_iter().collect();
+    let mut next = 0;
+    while let Some(&t) = found.get(next) {
+        next += 1;
+        let Route::Bus(bus) = t.mixer.input else { continue };
+        if !reads_bus(t) || busses.contains(&bus) {
+            continue;
+        }
+        busses.push(bus);
+        for f in s.tracks.iter().filter(|f| !f.inactive) {
+            let feeds = f.mixer.output == Route::Bus(bus) || f.mixer.sends.iter().flatten().any(|x| x.target == Route::Bus(bus));
+            if feeds && !found.iter().any(|x| x.id == f.id) {
+                found.push(f);
+            }
+        }
+    }
+    let vcas = found.iter().skip(1).filter_map(|t| t.mixer.vca).collect::<Vec<_>>();
+    found.extend(s.tracks.iter().filter(|t| t.kind == TrackKind::Vca && vcas.contains(&t.id.0)));
+    found
+}
+
+fn plugin_lanes(t: &Track) -> impl Iterator<Item = &AutomationLane> {
+    // The lane of slot `u8::MAX` is the fader's trim, not a plugin's.
+    t.automation.iter().filter(|l| matches!(l.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX))
+}
+
+/// Whether a freeze of `track` made in `a` still sounds right in `b`: nothing that was rendered
+/// into it changed (clips, instrument, inserts and their automation, tempo, and for an aux or a
+/// folder everything that feeds it). The fader, pan, mute, sends and names may differ.
+pub fn same_freeze(a: &Session, b: &Session, track: TrackId) -> bool {
+    let (ta, tb) = (heard_through(a, track), heard_through(b, track));
+    let rates = a.sample_rate == b.sample_rate && a.tempo == b.tempo && a.edit.delay_compensation == b.edit.delay_compensation;
+    if ta.is_empty() || !rates || ta.len() != tb.len() {
+        return false;
+    }
+    // Only a feeder's sound passes through busses and VCAs, and what it sends to an LFE channel
+    // through the session's low-pass.
+    if ta.len() > 1 && (heard_busses(a, &ta) != heard_busses(b, &tb) || super::lfe_lowpass_hz(a) != super::lfe_lowpass_hz(b)) {
+        return false;
+    }
+    // By id: moving a track up or down changes no sound.
+    ta.iter().all(|x| tb.iter().find(|y| y.id == x.id).is_some_and(|y| same_sound(a, x, b, y) && (x.id == track || same_mix(x, y))))
+}
+
+/// The busses the aux and folder tracks among `tracks` read, each with its format.
+fn heard_busses(s: &Session, tracks: &[&Track]) -> Vec<(BusId, Option<soundcraft_model::ChannelFormat>)> {
+    let read = tracks.iter().filter(|t| reads_bus(t)).filter_map(|t| match t.mixer.input {
+        Route::Bus(id) => Some((id, s.busses.iter().find(|b| b.id == id).map(|b| b.format))),
+        _ => None,
+    });
+    let mut busses: Vec<_> = read.collect();
+    busses.sort_by_key(|(id, _)| *id);
+    busses
+}
+
+fn same_sound(a: &Session, x: &Track, b: &Session, y: &Track) -> bool {
+    let (mx, my) = (&x.mixer, &y.mixer);
+    x.kind == y.kind
+        && x.format == y.format
+        && x.instrument == y.instrument
+        && mx.inserts == my.inserts
+        && mx.trim_db == my.trim_db
+        && mx.phase_invert == my.phase_invert
+        && (!reads_bus(x) || mx.input == my.input)
+        && plugin_lanes(x).eq(plugin_lanes(y))
+        && (plugin_lanes(x).next().is_none() || mx.automation_mode.reads() == my.automation_mode.reads())
+        && x.clips().len() == y.clips().len()
+        && x.clips().iter().zip(y.clips()).all(|(c, d)| same_clip(c, d))
+        && settings(a, x) == settings(b, y)
+}
+
+/// The Clip Effects of a track's clips and its real-time properties: what the session keeps by name.
+fn settings<'a>(s: &'a Session, t: &Track) -> Vec<(&'a str, f64)> {
+    let named = s.edit.values.iter().map(|(k, v)| (k.as_str(), *v)).chain(s.edit.flags.iter().map(|k| (k.as_str(), 1.0)));
+    let mut kept: Vec<_> = named.filter(|(k, _)| ["rtp.", "midi.offset.", "clip_fx."].iter().any(|p| k.starts_with(p))).collect();
+    if kept.is_empty() {
+        return kept;
+    }
+    let ids: HashSet<u64> = t.clips().iter().map(|c| c.id.0).chain([t.id.0]).collect();
+    kept.retain(|(k, _)| k.split('.').filter_map(|p| p.parse().ok()).any(|id: u64| ids.contains(&id)));
+    kept
+}
+
+/// The same clip but for its name, colour and other things that make no sound.
+fn same_clip(c: &Clip, d: &Clip) -> bool {
+    c.id == d.id
+        && c.start == d.start
+        && c.length == d.length
+        && c.muted == d.muted
+        && c.gain_db == d.gain_db
+        && c.stretch == d.stretch
+        && c.fade_in == d.fade_in
+        && c.fade_out == d.fade_out
+        && c.gain_env == d.gain_env
+        && c.content == d.content
+}
+
+/// The faders and routing of a track that feeds a frozen one.
+fn same_mix(x: &Track, y: &Track) -> bool {
+    let (mx, my) = (&x.mixer, &y.mixer);
+    mx.volume_db == my.volume_db
+        && mx.pan == my.pan
+        && mx.mute == my.mute
+        && mx.surround == my.surround
+        && mx.vca == my.vca
+        && mx.output == my.output
+        && mx.sends == my.sends
+        && mx.automation_mode == my.automation_mode
+        && x.automation == y.automation
+        && x.inactive == y.inactive
+}
+
+/// Why a track could not be frozen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreezeError {
+    /// Nothing on it to play.
+    Empty,
+    /// It is longer than one render can hold ([`MAX_RENDER_SAMPLES`]).
+    TooLong,
+}
+
+/// Renders one track for freezing, some blocks at a time ([`FreezeRender::step`]). Only the track
+/// and, for an aux or a folder, the tracks that feed it are rendered.
+pub struct FreezeRender {
+    session: Session,
+    track: TrackId,
+    render: RangeRender,
+    out: Vec<Vec<f32>>,
+    /// The last clip or plugin automation of what is rendered: nothing ends the render before it.
+    end: usize,
+    quiet: usize,
+    /// Longest render, and what it holds when it is the memory limit that ends it.
+    cap: usize,
+    limit: usize,
+    /// Samples up to and including the last one heard.
+    heard: usize,
+    /// The read failures there already were.
+    unread: Vec<(SourceId, u64)>,
+}
+
+impl FreezeRender {
+    pub fn new(s: &Session, track: TrackId) -> Result<FreezeRender, FreezeError> {
+        let mut session = s.clone();
+        let through: Vec<TrackId> = heard_through(s, track).iter().map(|t| t.id).collect();
+        for t in &mut session.tracks {
+            t.mixer.solo = false;
+            t.mixer.record_arm = false;
+            t.mixer.input_monitor = false;
+            if t.id == track {
+                t.frozen = false;
+                t.inactive = false;
+                // The strip keeps what it plays before the fader only for a pre-fader send.
+                t.mixer.sends = vec![Some(soundcraft_model::SendSlot { pre_fader: true, ..soundcraft_model::SendSlot::new(Route::None) })];
+                t.mixer.output = Route::None;
+            } else if !through.contains(&t.id) {
+                t.inactive = true;
+            }
+        }
+        let target = session.track(track).ok_or(FreezeError::Empty)?;
+        let ch = strip_channels(target, main_channels(&session));
+        let last = |t: &Track| {
+            let points = plugin_lanes(t).flat_map(|l| l.points.iter().map(|p| p.at)).max().unwrap_or(0);
+            // A track of notes plays later than its clips by its MIDI Track Offset.
+            let late = super::midi::midi_offset(&session, t).max(0);
+            t.clips().iter().map(Clip::end).max().unwrap_or(0).saturating_add(late).max(points)
+        };
+        let end = through.iter().filter_map(|id| session.track(*id)).map(last).max().unwrap_or(0);
+        if end <= 0 {
+            return Err(FreezeError::Empty);
+        }
+        let frames = |n: Samples| usize::try_from(n.max(0)).unwrap_or(usize::MAX);
+        let limit = MAX_RENDER_SAMPLES / ch.max(1);
+        if frames(end) >= limit {
+            return Err(FreezeError::TooLong);
+        }
+        let tail = s.sample_rate.samples(MAX_TAIL_SECS);
+        let cap = frames(end.max(s.content_end()).saturating_add(tail));
+        let range = Range::new(0, i64::try_from(cap.min(limit)).unwrap_or(i64::MAX));
+        let render = RangeRender::tapped(&session, Tap::PreFader(track), range, BLOCK);
+        Ok(FreezeRender {
+            track,
+            render,
+            out: vec![Vec::new(); ch],
+            end: frames(end),
+            quiet: frames(s.sample_rate.samples(QUIET_SECS)),
+            cap,
+            limit,
+            heard: 0,
+            unread: crate::read_failures_by_source(&session),
+            session,
+        })
+    }
+
+    pub fn track(&self) -> TrackId {
+        self.track
+    }
+
+    /// How far the render is through the track, 0 to 1. The tail after it is not counted.
+    pub fn progress(&self) -> f32 {
+        let done = self.out.first().map_or(0, Vec::len);
+        (done as f32 / self.end.max(1) as f32).min(1.0)
+    }
+
+    /// Whether some of the audio read so far could not be read from its file, and so was silent.
+    pub fn read_failed(&self) -> bool {
+        crate::read_failures_since(&self.session, self.render.rendered(), &self.unread) > 0
+    }
+
+    /// A plugin this render plays without: one that isn't installed or doesn't load, or that broke
+    /// partway. Its track and its id.
+    pub fn plugin_left_out(&self) -> Option<(TrackId, &str)> {
+        let heard = |t: &&Track| !t.inactive && (t.id == self.track || !t.mixer.mute);
+        self.session.tracks.iter().filter(heard).find_map(|t| {
+            let strip = self.render.eng.strips.get(&t.id)?;
+            let inserts = t.mixer.inserts.iter().zip(&strip.plugins).filter_map(|(i, slot)| Some((i.as_ref()?, slot)));
+            let out = |(i, slot): &(&soundcraft_model::Insert, &Option<PluginSlot>)| i.active && !i.bypass && slot.as_ref().is_none_or(|p| p.failed);
+            let instrument = t.instrument.as_ref().map(|i| (i, &strip.instrument));
+            instrument.into_iter().chain(inserts).find(out).map(|(i, _)| (t.id, i.plugin.as_str()))
+        })
+    }
+
+    /// Renders blocks while `more` says so. The track's audio from sample 0 once it is done.
+    pub fn step(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Vec<Vec<f32>>>, FreezeError> {
+        loop {
+            let Some((chunk, n)) = self.render.next_block(&self.session) else {
+                // Still sounding where the memory limit is, short of the place a sound that never
+                // ends is cut: part of the track would be missing.
+                return if self.limit < self.cap && self.heard + self.quiet > self.limit {
+                    Err(FreezeError::TooLong)
+                } else {
+                    Ok(Some(self.finish()))
+                };
+            };
+            let at = self.out.first().map_or(0, Vec::len);
+            for (o, c) in self.out.iter_mut().zip(chunk) {
+                let c = c.get(..n).unwrap_or_default();
+                if let Some(i) = c.iter().rposition(|x| x.abs() > QUIET) {
+                    self.heard = self.heard.max(at + i + 1);
+                }
+                o.extend_from_slice(c);
+            }
+            if at + n >= self.heard.max(self.end).saturating_add(self.quiet) {
+                return Ok(Some(self.finish()));
+            }
+            if !more() {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Vec<Vec<f32>> {
+        let mut out = std::mem::take(&mut self.out);
+        // (what is under the quiet level is kept: a reverb the track is sent to adds it up)
+        let last = out.iter().filter_map(|c| c.iter().rposition(|x| x.abs() > SILENT)).max().unwrap_or(0);
+        out.iter_mut().for_each(|c| {
+            c.truncate(last + 1);
+            c.shrink_to_fit();
+        });
+        out
+    }
+}
+
+/// The tracks that feed an aux or folder, which a freeze of it holds the sound of.
+pub fn feeds(s: &Session, track: TrackId) -> Vec<TrackId> {
+    heard_through(s, track).iter().skip(1).map(|t| t.id).collect()
+}
+
+/// Whether a strip plays its frozen audio in this block. A track that hears its input, and an aux
+/// while a solo or a feeder's live input may change what reaches it, play live; so does everything
+/// while the transport is stopped, when only live input is heard.
+pub(crate) fn plays_frozen(s: &Session, t: &Track, strip: &Strip, stopped: bool, any_solo: bool) -> bool {
+    let hears_input = |t: &Track| t.mixer.record_arm || t.mixer.input_monitor;
+    strip.frozen.is_some()
+        && !stopped
+        && !hears_input(t)
+        && !(reads_bus(t) && any_solo)
+        && !strip.frozen_feeds.iter().any(|id| s.track(*id).is_some_and(hears_input))
+}

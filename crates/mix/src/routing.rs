@@ -17,6 +17,10 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
         t.kind.hash(&mut h);
         t.format.hash(&mut h);
         t.inactive.hash(&mut h);
+        // Whether it is frozen, and onto which decoded audio.
+        let frozen = crate::frozen_source(s, t);
+        frozen.hash(&mut h);
+        frozen.and_then(|id| s.pool.get(id)).map(|a| Arc::as_ptr(a) as usize).hash(&mut h);
         t.mixer.inserts.len().hash(&mut h);
         t.mixer.input.hash(&mut h);
         t.mixer.output.hash(&mut h);

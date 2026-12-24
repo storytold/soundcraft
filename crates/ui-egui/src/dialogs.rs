@@ -1231,6 +1231,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
     audiosuite_window(app, ctx);
     crate::bounce::show(app, ctx);
+    crate::freeze::show(app, ctx);
     crate::import::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {

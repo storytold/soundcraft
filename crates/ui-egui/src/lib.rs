@@ -26,6 +26,7 @@ pub mod docking;
 pub mod edit_window;
 pub mod fonts;
 pub mod framework;
+mod freeze;
 pub mod icons;
 pub mod import;
 pub mod localization;
@@ -831,6 +832,8 @@ pub struct SoundApp {
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
+    /// The Freeze in progress, rendered a slice per frame, and what it was asked for.
+    pub(crate) freeze: Option<(soundcraft_engine::freeze::FreezeJob, serde_json::Value)>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
     #[cfg(any(unix, windows))]

@@ -15,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Store Plugin State",
         menu: &[],
         shortcut: None,
-        params: "{track, slot: index from 0 | letter from \"a\" | \"instrument\", state: base64 | null, generation?: n, params?: {id: number}} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and neither it nor `params` is stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. `params` keys are parameter ids as strings (a numeric hosted id is written as its decimal text); unknown ids and non-finite values are errors, values are clamped and rounded like mix.insert_params. Unlike mix.insert_params, a key is only the exact id and a value only a number, never a name or text: this is the app's capture path, which has both; names and text go through mix.insert_params. The state is not undoable and not journaled (states can be large). `params`, when a value changes, is stored in that same edit as one undo step and is not journaled.",
+        params: "{track, slot: index from 0 | letter from \"a\" | \"instrument\", state: base64 | null, generation?: n, edited?: bool = true, params?: {id: number}} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and neither it nor `params` is stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. `edited: false` (with `generation`) says nobody changed the plugin since its state was last read, so it only wrote the same settings differently: a frozen track stays frozen. `params` keys are parameter ids as strings (a numeric hosted id is written as its decimal text); unknown ids and non-finite values are errors, values are clamped and rounded like mix.insert_params. Unlike mix.insert_params, a key is only the exact id and a value only a number, never a name or text: this is the app's capture path, which has both; names and text go through mix.insert_params. The state is not undoable and not journaled (states can be large). `params`, when a value changes, is stored in that same edit as one undo step and is not journaled.",
         enabled: has_tracks,
         run: insert_state,
         journal: false,
@@ -128,11 +128,26 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         let params_changed = writes.iter().any(|(k, v)| stored.params.get(k).copied() != Some(*v));
         (state_matches(stored, state.as_deref()) && !params_changed, params_changed)
     };
+    let edited = p.get("edited").and_then(Value::as_bool).unwrap_or(true);
+    let same_sound = echo.is_some_and(|generation| {
+        let stored = stored_insert(e, t, slot).cloned();
+        e.same_plugin_state(key, generation, stored.as_ref(), state.as_deref(), edited)
+    }) && !(edited && params_changed);
     if unchanged {
         if echo.is_none() {
             e.replace_plugin_state(key.0, key.1);
         }
         return Ok(json!({"bytes": n, "stored": true}));
+    }
+    if same_sound {
+        e.keep_freeze_of(key.0, key.1);
+    } else if echo.is_some() && !params_changed {
+        // It may also only have written the same settings differently: that can't be told apart.
+        let id = stored_insert(e, t, slot).map(|i| i.plugin.clone()).unwrap_or_default();
+        let was = stored_insert(e, t, slot).and_then(|i| i.state_bytes()).unwrap_or_default();
+        let differ = was.iter().zip(state.iter().flatten()).filter(|(a, b)| a != b).count();
+        log::debug!("{id} may have changed: its state went from {} to {n} bytes, {differ} of them different", was.len());
+        e.maybe_changed(super::clap::plugin_info(&id).map_or(id, |i| i.name.to_string()));
     }
     let undo = params_changed.then(|| e.session_arc());
     {
@@ -151,16 +166,21 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         // undo keeps the captured state and only restores the parameters. A merge already holds
         // an earlier snapshot; patch that one, because execute_merged would drop a newly pushed
         // entry and leave the pre-capture bytes on the retained snapshot.
-        let apply_state = |s: &mut soundcraft_model::Session| {
-            if let Some(ins) = insert_mut(s, t, slot) {
+        // A render made with the old bytes is no longer right there either.
+        let apply_state = |doc: &mut std::sync::Arc<soundcraft_model::Session>| {
+            let was = std::sync::Arc::clone(doc);
+            if let Some(ins) = insert_mut(std::sync::Arc::make_mut(doc), t, slot) {
                 match &state {
                     Some(bytes) => ins.set_state_bytes(bytes),
                     None => ins.state = None,
                 }
             }
+            if !same_sound {
+                crate::freeze::settle(Some(&was), doc);
+            }
         };
         if !e.update_merge_snapshot(apply_state) {
-            apply_state(std::sync::Arc::make_mut(&mut before));
+            apply_state(&mut before);
             e.push_undo("Set Plugin Parameters", before);
         }
     }

@@ -381,16 +381,21 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
     let m = &track.mixer;
     if h >= 76.0 {
-        if matches!(track.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Aux) {
+        if soundcraft_mix::can_freeze(track) {
             let r = at(17.0 + inset, 57.0, 13.0, 17.0);
             let resp = ui.interact(r, ui.scope_id().with(("freeze", id.0)), Sense::click());
-            raised_key(ui.painter(), r, if track.frozen { t.slot_bypassed } else { t.slot_face }, resp.hovered());
+            let name = crate::localized_format!("{} for {}", crate::localization::text("Freeze"), track.name);
+            let frozen = soundcraft_mix::has_render(app.engine.session(), track);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), frozen, &name));
+            // Lit like the selected tools in the toolbar.
+            let (faces, ink) = if frozen { ([shade(t.accent, 0.10), shade(t.accent, -0.12)], Color32::WHITE) } else { (t.slot_face, t.text) };
+            raised_key(ui.painter(), r, faces, resp.hovered());
             for a in [0.0f32, 60.0, 120.0] {
                 let d = vec2(a.to_radians().sin(), a.to_radians().cos()) * 3.5;
-                ui.painter().line_segment([r.center() - d, r.center() + d], Stroke::new(1.5, t.text));
+                ui.painter().line_segment([r.center() - d, r.center() + d], Stroke::new(1.5, ink));
             }
-            if resp.on_hover_text(crate::localization::text(if track.frozen { "Unfreeze" } else { "Freeze" })).clicked() {
-                let _ = app.run("track.freeze", json!({"tracks": [id.0]}));
+            if resp.on_hover_text(crate::localization::text(if frozen { "Unfreeze" } else { "Freeze" })).clicked() {
+                crate::freeze::start(app, json!({"tracks": [id.0]}));
             }
         }
         if !matches!(track.kind, TrackKind::Master | TrackKind::Vca | TrackKind::Folder) {

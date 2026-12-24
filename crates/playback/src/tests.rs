@@ -3740,3 +3740,21 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
     let second = pass(&mut st, 0).unwrap();
     assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
 }
+
+/// Some synths take a second or more for their first block. An instrument plays nothing while the
+/// transport is stopped, so without this the first block came in the middle of playback.
+#[test]
+fn a_synth_that_is_slow_to_start_has_started_before_the_audio_thread_gets_it() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.menu_isolation_b"));
+    let began = std::time::Instant::now();
+    let mut live = side.prepare(&s, &StateGenerations::new()).pop().expect("the test plugin loads").plugin;
+    let making = began.elapsed();
+    let began = std::time::Instant::now();
+    gain_of(live.as_mut());
+    assert!(began.elapsed() * 2 < making, "the first block took {:?}, making it {making:?}", began.elapsed());
+}

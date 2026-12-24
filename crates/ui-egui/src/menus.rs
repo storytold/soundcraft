@@ -878,6 +878,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
         return;
     }
+    if id == "track.freeze" {
+        crate::freeze::start(app, json!({}));
+        return;
+    }
     if id == "view.zoom_toggle" {
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         crate::edit_window::zoom_toggle_to_track_area(app);
@@ -898,6 +902,10 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     // with the reason, and never reaches the save question, which would stop the take.
     if app.engine.blocked_while_recording(id) {
         return false;
+    }
+    if id == "track.freeze" {
+        crate::freeze::start(app, json!({}));
+        return true;
     }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return true;

@@ -1,5 +1,6 @@
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::pan::itu_stereo_fold;
+use super::strip::strip_channels;
 use super::{AutoParam, BusId, ChannelFormat, MixEngine, Range, Route, Samples, Session, TrackId, main_channels};
 
 /// Ceiling on one in-memory offline render (samples summed over channels): 2^29 f32 = 2 GiB, about
@@ -45,6 +46,15 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
 /// How many times [`RangeRender`] renders its first block again while a plugin's latency changes.
 const FIRST_BLOCK_TRIES: usize = 4;
 
+/// What a [`RangeRender`] takes from the mix.
+#[derive(Clone, Copy)]
+pub(crate) enum Tap {
+    Main,
+    Bus(BusId),
+    /// What a track plays before its fader. The track needs a pre-fader send.
+    PreFader(TrackId),
+}
+
 /// How long hosted instruments run on silence before a render, in seconds. An Ample Sound guitar
 /// needs about 0.13 s before it plays at full level (#2958).
 const INSTRUMENT_WARM_UP_SECONDS: f64 = 0.25;
@@ -56,8 +66,8 @@ const INSTRUMENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(
 
 /// [`render_range`] or [`render_bus`] of any length, a block at a time.
 pub struct RangeRender {
-    eng: MixEngine,
-    bus: Option<BusId>,
+    pub(crate) eng: MixEngine,
+    tap: Tap,
     tmp: Vec<Vec<f32>>,
     start: Samples,
     done: usize,
@@ -74,12 +84,20 @@ impl RangeRender {
 
     /// Renders the main mix over `range`, or `bus` when one is named.
     pub fn new(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Self {
-        let nch = source_channels(s, bus);
+        Self::tapped(s, bus.map_or(Tap::Main, Tap::Bus), range, block)
+    }
+
+    pub(crate) fn tapped(s: &Session, tap: Tap, range: Range, block: usize) -> Self {
+        let nch = match tap {
+            Tap::Main => source_channels(s, None),
+            Tap::Bus(bus) => source_channels(s, Some(bus)),
+            Tap::PreFader(t) => s.track(t).map_or(0, |t| strip_channels(t, main_channels(s))),
+        };
         let mut eng = MixEngine::new(s.sample_rate.as_f64() as f32, block);
         eng.set_offline(true);
         let tmp = vec![vec![0.0f32; eng.max_block()]; nch];
         let len = if nch == 0 { 0 } else { usize::try_from(range.len().max(0)).unwrap_or(0) };
-        RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0 }
+        RangeRender { eng, tap, tmp, start: range.start, done: 0, total: len, latency: 0 }
     }
 
     /// The engine, for tests that hand it fake hosted plugins.
@@ -89,12 +107,16 @@ impl RangeRender {
     }
 
     fn render(&mut self, s: &Session, pos: Samples, n: usize) {
-        match self.bus {
-            Some(id) => {
+        match self.tap {
+            Tap::Bus(id) => {
                 self.eng.render(s, pos, n, &mut []);
                 self.eng.copy_bus(id, n, &mut self.tmp);
             }
-            None => self.eng.render(s, pos, n, &mut self.tmp),
+            Tap::PreFader(t) => {
+                self.eng.render(s, pos, n, &mut []);
+                self.eng.copy_pre_fader(t, n, &mut self.tmp);
+            }
+            Tap::Main => self.eng.render(s, pos, n, &mut self.tmp),
         }
     }
 
@@ -134,9 +156,10 @@ impl RangeRender {
         }
         if self.done == 0 {
             // The first block tells the mix's latency: render that much more and drop the head.
-            self.latency = match self.bus {
-                Some(b) => self.eng.bus_latency(b),
-                None => self.eng.latency,
+            self.latency = match self.tap {
+                Tap::Bus(b) => self.eng.bus_latency(b),
+                Tap::PreFader(t) => self.eng.pre_fader_latency(s, t),
+                Tap::Main => self.eng.latency,
             };
             self.total = self.total.saturating_add(self.latency);
         }

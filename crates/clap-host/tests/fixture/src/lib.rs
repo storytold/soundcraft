@@ -122,6 +122,8 @@ struct Fx {
     plugin: clap_plugin,
     host: *const clap_host,
     synth: bool,
+    /// Starting to process takes 300 ms.
+    slow_start: bool,
     /// The input port is mono (the output stays stereo).
     mono_in: bool,
     /// `(ports per direction, channels per port)` for the wide fixtures.
@@ -198,6 +200,9 @@ unsafe extern "C" fn deactivate(p: *const clap_plugin) {
 unsafe extern "C" fn start_processing(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
     assert!(f.active, "start_processing while inactive");
+    if f.slow_start {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
     f.processing = true;
     true
 }
@@ -738,6 +743,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         gui_thread: None,
         gui_visible: false,
         gui_edit_pending: false,
+        slow_start: id == c"org.soundcraft.test.menu_isolation_b",
         offline: false,
     });
     let raw = Box::into_raw(b);

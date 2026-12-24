@@ -624,11 +624,9 @@ pub fn read_failures_since(s: &soundcraft_model::Session, range: soundcraft_time
 fn sources_in(s: &soundcraft_model::Session, range: Option<soundcraft_time::Range>) -> std::collections::BTreeSet<soundcraft_model::SourceId> {
     s.tracks
         .iter()
-        .flat_map(|t| t.clips())
-        .filter(|c| range.is_none_or(|r| c.range().overlaps(&r)))
-        .filter_map(|c| match c.content {
-            soundcraft_model::ClipContent::Audio { source, .. } => Some(source),
-            _ => None,
+        .flat_map(|t| {
+            let clips = t.clips().iter().filter(|c| range.is_none_or(|r| c.range().overlaps(&r)));
+            clips.filter_map(soundcraft_model::Clip::source).chain(crate::frozen_source(s, t))
         })
         .collect()
 }
@@ -696,6 +694,13 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
         let mut near: Vec<(usize, bool, Arc<StreamedAudio>, u64)> = Vec::new();
         for (n, &pos) in positions.iter().enumerate() {
             for t in &s.tracks {
+                // A frozen track plays its render from the start of the timeline, and none of its clips.
+                if let Some(st) = crate::frozen_source(s, t).and_then(|id| s.pool.get(id)).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) {
+                    near.push((n, false, st, pos.max(0) as u64));
+                    if !t.mixer.record_arm && !t.mixer.input_monitor {
+                        continue;
+                    }
+                }
                 for c in t.clips() {
                     let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
                     if pos >= c.end() || c.start > pos.saturating_add((AHEAD * STREAM_BLOCK as u64) as i64) {

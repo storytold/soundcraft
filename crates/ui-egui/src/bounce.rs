@@ -41,9 +41,13 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.bounce = None;
 }
 
-/// Refuses to replace the session while a bounce holds its own copy: two large sessions could run
+/// Refuses to replace the session while a bounce or a freeze holds its own copy: two large sessions could run
 /// out of memory. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
+    if app.freeze.is_some() {
+        app.ui.status = crate::localization::text("Finish or cancel the freeze first").into();
+        return true;
+    }
     if app.bounce.is_some() {
         app.ui.status = crate::localization::text("Finish or cancel the bounce first").into();
     }
@@ -52,14 +56,14 @@ pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
 
 /// Whether to render another block in this call: for 30 ms.
 #[cfg(not(target_arch = "wasm32"))]
-fn slice() -> impl FnMut() -> bool {
+pub(crate) fn slice() -> impl FnMut() -> bool {
     let until = std::time::Instant::now() + std::time::Duration::from_millis(30);
     move || std::time::Instant::now() < until
 }
 
 /// The browser has no `Instant` (it panics there), so a call renders 32 blocks.
 #[cfg(target_arch = "wasm32")]
-fn slice() -> impl FnMut() -> bool {
+pub(crate) fn slice() -> impl FnMut() -> bool {
     let mut blocks = 32;
     move || {
         blocks -= 1;
