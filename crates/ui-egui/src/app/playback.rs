@@ -119,15 +119,19 @@ impl SoundApp {
         // Stopped before the takes are placed: a long take then plays from its file, which the
         // engine opens only once the transport no longer runs.
         self.engine.transport.playing = false;
-        if self.engine.transport.recording {
-            self.finish_recording();
+        // An automation pass ends here, not on the next frame: a Play queued after this Stop
+        // starts a new pass instead of carrying this one on. It ends before the take is placed, so
+        // the take is the newest step and one Undo removes it. The record pass stops taking in
+        // first, so what is heard or played while the automation pass ends is not in the take.
+        let recording = self.engine.transport.recording;
+        let midi_pass = if recording { self.end_capture() } else { None };
+        self.write_automation();
+        if recording {
+            self.finish_recording(midi_pass);
         }
         self.sim = None;
         self.play_loop = None;
         self.engine.transport.recording = false;
-        // An automation pass ends here, not on the next frame: a Play queued after this Stop
-        // starts a new pass instead of carrying this one on.
-        self.write_automation();
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
@@ -357,25 +361,10 @@ impl SoundApp {
         Ok(dir)
     }
 
-    /// Ends recording, clears the punch state and places the recorded takes
-    /// (from the recorder or the take plan when the recorder is already gone).
-    fn finish_recording(&mut self) {
-        self.end_record_pass(false);
-    }
-
-    /// Ends the record pass where the transport is now, as a locate ends it: the audio takes of a
-    /// pass in a line are trimmed there too, so nothing the input took in after that point is kept.
-    fn finish_recording_at_locate(&mut self) {
-        self.end_record_pass(true);
-    }
-
-    /// [`Self::finish_recording`], with the audio takes cut at the pass's end when `cut`.
-    fn end_record_pass(&mut self, cut: bool) {
-        self.engine.transport.recording = false;
-        // A selection made during the pass (a drag in the track area) stays after Stop.
-        if self.record_selection.take().is_some_and(|at_start| at_start != self.engine.session().edit.selection) {
-            self.selection_cued = true;
-        }
+    /// Ends what the record pass takes in, MIDI and audio, without placing the takes: what is
+    /// played or heard from now on is not part of them. No input device is open when the pass
+    /// was MIDI only. Returns the MIDI pass for [`Self::finish_recording`] to wait for.
+    fn end_capture(&mut self) -> Option<u64> {
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
             match midi_pass {
@@ -383,12 +372,35 @@ impl SoundApp {
                 None => p.set_recording(false),
             }
         }
+        if let Some(r) = &self.recorder {
+            r.stop_capture();
+        }
+        midi_pass
+    }
+
+    /// Ends recording, clears the punch state and places the recorded takes (from the recorder
+    /// or the take plan when the recorder is already gone). The caller has ended the capture
+    /// ([`Self::end_capture`], which returned `midi_pass`).
+    fn finish_recording(&mut self, midi_pass: Option<u64>) {
+        self.end_record_pass(midi_pass, false);
+    }
+
+    /// Ends the record pass where the transport is now, as a locate ends it: the audio takes of a
+    /// pass in a line are trimmed there too, so nothing the input took in after that point is kept.
+    fn finish_recording_at_locate(&mut self, midi_pass: Option<u64>) {
+        self.end_record_pass(midi_pass, true);
+    }
+
+    /// [`Self::finish_recording`], with the audio takes cut at the pass's end when `cut`.
+    fn end_record_pass(&mut self, midi_pass: Option<u64>, cut: bool) {
         // A locate ends the pass at the press. The player runs on while the takes are finished
         // below, so where it is now is the end, not where it is after that.
         let pressed_at = cut.then(|| super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position));
-        // The audio input stops taking in first: waiting for the MIDI below would otherwise add
-        // what the input hears meanwhile to the audio takes. No input device is open when the
-        // pass was MIDI only.
+        self.engine.transport.recording = false;
+        // A selection made during the pass (a drag in the track area) stays after Stop.
+        if self.record_selection.take().is_some_and(|at_start| at_start != self.engine.session().edit.selection) {
+            self.selection_cued = true;
+        }
         // The audio thread writes down what was played up to the stop; the clips wait for that.
         let plan = self.take_plan.take();
         self.punch = None;
@@ -999,7 +1011,8 @@ impl SoundApp {
             self.engine.end_merge();
         }
         if ended.is_some() {
-            self.finish_recording_at_locate();
+            let midi_pass = self.end_capture();
+            self.finish_recording_at_locate(midi_pass);
         }
         // The selection the locate moved is the transport's, not one made during the pass.
         self.selection_cued = false;
@@ -1052,9 +1065,11 @@ impl SoundApp {
             p.stop();
         }
         self.engine.transport.playing = false;
-        // An automation pass ends here too, before the position moves on to `at`.
+        // An automation pass ends here too, before the position moves on to `at`. The record pass
+        // stops taking in first, as on Stop.
+        let midi_pass = self.end_capture();
         self.write_automation();
-        self.finish_recording_at_locate();
+        self.finish_recording_at_locate(midi_pass);
         self.locate(at);
         self.selection_cued = cue_after;
         self.stop_play();
@@ -1229,7 +1244,8 @@ impl SoundApp {
                         // running, like QuickPunch. `finish_recording` places the take
                         // without touching playback.
                         if self.is_playing() {
-                            self.finish_recording();
+                            let midi_pass = self.end_capture();
+                            self.finish_recording(midi_pass);
                         } else {
                             self.stop_play();
                         }
@@ -2194,6 +2210,58 @@ mod tests {
         }
     }
 
+    /// Stop, or a Return to Zero, ends a take recorded while a fader was ridden: one Undo removes
+    /// the take and leaves the ride whole, the next one removes the ride.
+    #[test]
+    fn one_undo_after_stop_removes_the_take_recorded_during_a_ride() {
+        use soundcraft_model::AutoParam;
+        for (mode, end) in ["touch", "latch", "write"].into_iter().flat_map(|m| [(m, "transport.stop"), (m, "transport.rtz")]) {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+            let (vox, ride) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+            app.run("automation.set_point", json!({"track": ride.0, "param": "volume", "at": 0, "value": -3.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [ride.0], "mode": mode})).unwrap();
+            let take = std::env::temp_dir().join(format!("soundcraft-undo-after-stop-{mode}-{}.wav", std::process::id()));
+            let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 48_000]] };
+            std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+            app.record_start = 0;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track: vox, path: take.clone(), channels: 1 }],
+            });
+            let clips = |app: &SoundApp| app.engine.session().track(vox).unwrap().clips().len();
+            let lane = |app: &SoundApp| app.engine.session().track(ride).unwrap().lane(&AutoParam::Volume).map(|l| l.points.clone());
+            let before = lane(&app);
+            app.start_play(0, None, None);
+            app.engine.transport.recording = true;
+            app.pointer_down = true;
+            app.gesture = Some(crate::Gesture::Fader { track: ride, start_db: 0.0 });
+            for frame in 0..10 {
+                app.handle_transport(0.1);
+                let db = -10.0 + frame as f32;
+                app.engine.execute_merged("mix.volume", &json!({"track": ride.0, "db": db}), &format!("fader:{}", ride.0)).unwrap();
+                app.write_automation();
+            }
+            app.run(end, json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.write_automation();
+            let _ = std::fs::remove_file(&take);
+            let ridden = lane(&app);
+            assert_eq!(clips(&app), 1, "{mode}, {end}: Stop places the take");
+            assert_ne!(ridden, before, "{mode}, {end}: the ride is written");
+            let steps = app.engine.undo_history();
+            app.engine.undo();
+            assert_eq!(clips(&app), 0, "{mode}, {end}: one Undo removes the take; the steps were {steps:?}");
+            assert_eq!(lane(&app), ridden, "{mode}, {end}: and leaves the ride whole");
+            app.engine.undo();
+            assert_eq!(lane(&app), before, "{mode}, {end}: the next one removes the ride");
+        }
+    }
+
     /// Punching out (Record pressed again mid-take) ends the take and leaves the transport
     /// running, like QuickPunch: the punch clears, the take is placed inside the punch range,
     /// and playback continues from where it was.
@@ -2256,7 +2324,7 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: clip.clone(), channels: 1 }],
         });
         app.engine.transport.recording = true;
-        app.finish_recording();
+        app.finish_recording(None);
         assert_eq!(app.engine.session().track(track).unwrap().clips().len(), 1, "the earlier take is placed");
         // Loop 3 s..4 s after 2 s of pre-roll, with the track armed and no input open.
         app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
@@ -2310,7 +2378,7 @@ mod tests {
             });
             app.engine.transport.recording = true;
             app.engine.transport.position = stopped_at;
-            app.finish_recording();
+            app.finish_recording(None);
             assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "no clip is placed");
             assert_eq!(app.engine.undo_label().map(str::to_string), undo_before, "nothing to undo");
             app.ui.status.clone()
