@@ -139,9 +139,11 @@ mod cf {
 
 /// A libloading error with the system's reason. libloading's own text is only "dlopen failed"
 /// (or "dlsym failed", "LoadLibraryExW failed"); the reason (`dlerror`, the Windows error) is its
-/// source.
+/// source. On Windows, what that means comes first.
 fn with_reason(e: &libloading::Error) -> String {
     match std::error::Error::source(e) {
+        // (a loaded library without the plugin's entry isn't a plugin: its reason needs no advice)
+        Some(why) if matches!(e, libloading::Error::LoadLibraryExW { .. }) => crate::load_error::explained(format!("{e}: {why}")),
         Some(why) => format!("{e}: {why}"),
         None => e.to_string(),
     }
@@ -306,6 +308,11 @@ fn register_exit_hook() {
 }
 
 impl Bundle {
+    /// Whether `path` is loaded (and so kept loaded for the rest of the process).
+    pub fn is_loaded(path: &Path) -> bool {
+        loaded().lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(p, _)| p == path)
+    }
+
     /// Loads (once per path, then cached for the life of the process) a `.vst3`.
     pub fn load(path: &Path) -> Result<Arc<Bundle>, Vst3Error> {
         let mut cache = loaded().lock().unwrap_or_else(PoisonError::into_inner);
@@ -332,7 +339,7 @@ impl Bundle {
 
     fn open(path: &Path, entered_on: EntryThread) -> Result<Bundle, Vst3Error> {
         let err = |m: String| Vst3Error::Load(path.display().to_string(), m);
-        let exe = scan::bundle_binary(path).ok_or_else(|| err("no loadable binary".into()))?;
+        let exe = scan::bundle_binary(path).ok_or_else(|| err(crate::load_error::no_binary(path)))?;
         let (lib, exit) = open_library(path, &exe).map_err(err)?;
         // The module entry ran: balance it before giving up on the module.
         let fail = |m: String| {
@@ -460,8 +467,8 @@ impl Bundle {
             processing: false,
             max_frames: 0,
             process_mode: sv::ProcessModes_::kRealtime as i32,
-            in_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP)),
-            out_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP)),
+            in_params: ComWrapper::new(ParamChanges::new(0, 0)),
+            out_params: ComWrapper::new(ParamChanges::new(PARAM_QUEUE_CAP, 1)),
             in_events: ComWrapper::new(EventList::new(EVENT_CAP)),
             out_events: ComWrapper::new(EventList::new(EVENT_CAP)),
             // SAFETY: `ProcessContext` is plain data (numbers and small structs); all-zero is valid.
