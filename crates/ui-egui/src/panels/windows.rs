@@ -612,11 +612,19 @@ fn chosen_system<'a>(systems: &'a [AudioSystem], cfg: &AudioConfig, output: bool
     soundcraft_playback::devices::effective_system(systems, cfg, forced.as_deref(), output)
 }
 
-/// The draft after the devices were listed again: one that still was the saved choice as the
-/// old list read it (`old`) becomes that choice as the new list reads it (`new`); an edited one
-/// is kept.
-fn refreshed_draft(draft: AudioConfig, old: &AudioConfig, new: AudioConfig) -> AudioConfig {
-    if draft == *old { new } else { draft }
+/// The draft after the devices were listed again. What nobody edited is still the saved choice as
+/// the old list read it (`old`), and becomes that choice as the new list reads it (`new`): a name
+/// there can be an id now, or the other way round, and must not read as a chosen device. What was
+/// edited is kept.
+fn refreshed_draft(mut draft: AudioConfig, old: &AudioConfig, new: AudioConfig) -> AudioConfig {
+    for (draft, old, new) in
+        [(&mut draft.system, &old.system, new.system), (&mut draft.output, &old.output, new.output), (&mut draft.input, &old.input, new.input)]
+    {
+        if draft == old {
+            *draft = new;
+        }
+    }
+    draft
 }
 
 /// What "Default" opens on `sys` when that is none of the devices it lists: PipeWire follows the
@@ -962,8 +970,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     });
     if refresh {
         let systems = audio_systems(ctx, true);
-        // A device that was plugged in since has an id now: a draft nobody edited follows the
-        // saved choice to it, so it does not read as an unapplied change to a missing device.
+        // A device that was plugged in since has an id now: where nobody edited the draft it
+        // follows the saved choice to it, so it does not read as an unapplied change.
         draft = refreshed_draft(draft, &baseline, app.ui.audio.with_ids(&systems));
     }
     if apply {
@@ -1512,9 +1520,14 @@ mod playback_engine_tests {
         let (old, new) = (saved.with_ids(&unplugged), saved.with_ids(&plugged));
         assert_eq!((old.output.as_deref(), new.output.as_deref()), (Some("Scarlett 2i2"), Some("alsa:hw:CARD=USB,DEV=0")));
         assert_eq!(refreshed_draft(old.clone(), &old, new.clone()), new, "untouched: it is the saved choice again");
-        // An edit is kept.
-        let edited = AudioConfig { buffer_size: Some(256), ..old.clone() };
-        assert_eq!(refreshed_draft(edited.clone(), &old, new), edited);
+        // An edit is kept, and so is a device that was chosen. A device nobody chose is the saved
+        // one after it too, plugged in or unplugged: `--audio-host` would be saved with a chosen one.
+        for (before, after) in [(&old, &new), (&new, &old)] {
+            let edited = refreshed_draft(AudioConfig { buffer_size: Some(256), ..before.clone() }, before, after.clone());
+            assert_eq!(edited, AudioConfig { buffer_size: Some(256), ..after.clone() });
+            let chosen = AudioConfig { output: Some("alsa:pipewire".into()), ..before.clone() };
+            assert_eq!(refreshed_draft(chosen.clone(), before, after.clone()), chosen);
+        }
     }
 
     /// Preferences from before devices had ids hold a name. The draft starts from the id, so
