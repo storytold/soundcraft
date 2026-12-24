@@ -3600,7 +3600,6 @@ fn render_clips_full_span(s: &Session, track: TrackId, range: Range) -> Vec<Vec<
     let t = s.track(track).unwrap();
     let len = range.len() as usize;
     let mut out = vec![vec![0.0f32; len]; t.channels().max(1)];
-    let mut scratch = Vec::new();
     for c in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&range)) {
         let params = crate::clips::clip_fx_params(s, c.id.0).unwrap();
         let mut fx = crate::clips::ClipFx::new(48_000.0, out.len());
@@ -3608,7 +3607,7 @@ fn render_clips_full_span(s: &Session, track: TrackId, range: Range) -> Vec<Vec<
         for done in (0..len).step_by(4096) {
             let n = (len - done).min(4096);
             let mut block = vec![vec![0.0f32; n]; out.len()];
-            fx.render(s, c, range.start + done as i64, n, &mut block, &mut scratch);
+            fx.render(s, c, range.start + done as i64, n, &mut block);
             for (o, b) in out.iter_mut().zip(&block) {
                 o[done..done + n].iter_mut().zip(b).for_each(|(x, y)| *x += y);
             }
@@ -3744,6 +3743,30 @@ fn changing_the_lookahead_while_a_clip_plays_keeps_it_in_place() {
         let off = got[0].iter().zip(&want[0]).position(|(a, b)| (a - b).abs() > 1e-5);
         assert_eq!(off, None, "block {b}, {ms} ms");
     }
+}
+
+/// Turning Lookahead down doesn't let the EQ carry the audio it has read ahead into what plays before it.
+#[test]
+fn turning_the_lookahead_down_keeps_later_audio_out_of_the_eq() {
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.edit.click = false;
+    // One click, soon after the first block.
+    let click = (0..48_000).map(|i| if i == 980 { 1.0 } else { 0.0 }).collect();
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![click] })));
+    if let ClipContent::Audio { source, .. } = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0].content {
+        *source = SourceId(903);
+    }
+    let clip = s.track(t).unwrap().clips()[0].id.0;
+    s.edit.values.insert(format!("clip_fx.{clip}.eq.hpf_on"), 1.0);
+    s.edit.values.insert(format!("clip_fx.{clip}.comp.threshold"), 0.0);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut got = vec![vec![0.0f32; 512]; 2];
+    for (b, ms) in [10.0, 0.0].into_iter().enumerate() {
+        s.edit.values.insert(format!("clip_fx.{clip}.comp.lookahead"), ms);
+        eng.render(&s, b as i64 * 512, 512, &mut got);
+    }
+    let first = got[0].iter().position(|x| x.abs() > 1e-6);
+    assert_eq!(first, Some(980 - 512), "nothing before the click");
 }
 
 #[test]

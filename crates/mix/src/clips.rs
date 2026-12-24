@@ -17,6 +17,9 @@ pub(crate) struct ClipFx {
 /// compressor's Lookahead.
 const MAX_LOOKAHEAD_SECONDS: f64 = 0.010;
 
+/// How much of the audio before a block the EQ hears again when it has heard past that block, in seconds.
+const EQ_SETTLE_SECONDS: f64 = 0.040;
+
 /// Clip-effect parameters of a clip, or None when it has none or they are bypassed.
 pub(crate) fn clip_fx_params(s: &Session, clip: u64) -> Option<impl Iterator<Item = (&str, f32)> + Clone> {
     if s.edit.values.is_empty() || Key::new(format_args!("clip_fx.bypass.{clip}")).is_none_or(|k| s.edit.flag(k.as_str())) {
@@ -146,27 +149,43 @@ impl ClipFx {
     /// Put the `frames` of `clip` from `pos` into `buf` (replacing what it holds), through the
     /// effects. The clip is read ahead by the compressor's lookahead, so it is heard where it
     /// lies on the timeline, from its first sample to its last.
-    pub(crate) fn render(&mut self, s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>], scratch: &mut [f32]) {
+    pub(crate) fn render(&mut self, s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>]) {
         let ahead = pos.saturating_add(self.lookahead());
         // At a start, after a jump and when Lookahead was changed the modules haven't heard all that
         // comes before `ahead` yet.
         let mut at = self.fed.filter(|fed| (pos..=ahead).contains(fed)).unwrap_or(pos);
+        // With a shorter Lookahead than before they have heard more. The EQ would carry that later audio into what
+        // comes earlier, so it starts over a little before `pos`. The compressor keeps its gain reduction.
+        let max = s.sample_rate.samples(MAX_LOOKAHEAD_SECONDS).saturating_add(1);
+        if let Some(eq) = &mut self.eq
+            && self.fed.is_some_and(|fed| fed > ahead && fed.saturating_sub(ahead) <= max)
+        {
+            eq.reset();
+            at = pos.saturating_sub(s.sample_rate.samples(EQ_SETTLE_SECONDS));
+        }
         while at < ahead {
-            let n = buf.first().map_or(0, Vec::len).min(usize::try_from(ahead - at).unwrap_or(0));
+            let until = if at < pos { pos } else { ahead };
+            let n = buf.first().map_or(0, Vec::len).min(usize::try_from(until - at).unwrap_or(0));
             if n == 0 {
                 break;
             }
-            self.feed(s, clip, at, n, buf, scratch);
+            if at < pos {
+                render_silenced(s, clip, at, n, buf, false);
+                if let Some(eq) = &mut self.eq {
+                    eq.process(buf, n);
+                }
+            } else {
+                self.feed(s, clip, at, n, buf, false);
+            }
             at = at.saturating_add(n as i64);
         }
-        self.feed(s, clip, ahead, frames, buf, scratch);
+        // Only a clip that plays takes one of the read-ahead slots of the playing ones, and only one a block.
+        let playing = clip.range().overlaps(&Range { start: pos, end: pos.saturating_add(frames as i64) });
+        self.feed(s, clip, ahead, frames, buf, playing);
         self.fed = Some(ahead.saturating_add(frames as i64));
     }
-    fn feed(&mut self, s: &Session, clip: &Clip, at: Samples, frames: usize, buf: &mut [Vec<f32>], scratch: &mut [f32]) {
-        for c in buf.iter_mut() {
-            c.iter_mut().take(frames).for_each(|x| *x = 0.0);
-        }
-        render_clip(s, clip, at, frames, buf, scratch);
+    fn feed(&mut self, s: &Session, clip: &Clip, at: Samples, frames: usize, buf: &mut [Vec<f32>], hint: bool) {
+        render_silenced(s, clip, at, frames, buf, hint);
         self.process(buf, frames);
     }
     pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
@@ -186,6 +205,19 @@ impl ClipFx {
 }
 
 pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>], _scratch: &mut [f32]) {
+    render_clip_hinted(s, clip, pos, frames, buf, true);
+}
+
+/// [`render_clip_hinted`] into the first `frames` of `buf`, in place of what they hold.
+fn render_silenced(s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>], hint: bool) {
+    for c in buf.iter_mut() {
+        c.iter_mut().take(frames).for_each(|x| *x = 0.0);
+    }
+    render_clip_hinted(s, clip, pos, frames, buf, hint);
+}
+
+/// [`render_clip`], asking for read-ahead of a clip that plays from disk only with `hint`.
+fn render_clip_hinted(s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>], hint: bool) {
     let ClipContent::Audio { source, offset } = clip.content else { return };
     let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
     let Some(isect) = clip.range().intersect(&block) else { return };
@@ -206,7 +238,7 @@ pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize,
                 span.mix(dst, |x| at(ch % nsrc, x));
             }
         },
-        first,
+        hint.then_some(first),
     );
     if streamed {
         return;

@@ -1031,9 +1031,9 @@ pub(crate) fn hint_upcoming(s: &soundcraft_model::Session, clip: &soundcraft_mod
     }
 }
 
-/// Plays `audio` from its stream when it has one, and asks for read-ahead from `first` in the
+/// Plays `audio` from its stream when it has one, and asks for read-ahead from `first`, if given, in the
 /// hint round of the mixer block being rendered ([`StreamedAudio::hint`]).
-pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), first: i64) -> bool {
+pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), first: Option<i64>) -> bool {
     if !is_stub(audio) {
         return false;
     }
@@ -1058,7 +1058,9 @@ pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn Fn
     let Some(st) = streams.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), audio) && w.strong_count() > 0).map(|(_, s)| s) else {
         return false;
     };
-    st.hint(u64::try_from(first).unwrap_or(0), true);
+    if let Some(first) = first {
+        st.hint(u64::try_from(first).unwrap_or(0), true);
+    }
     let mut r = st.reader(true);
     each(&mut |ch, x| r.at(ch, x));
     true

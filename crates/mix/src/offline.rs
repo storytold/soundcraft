@@ -272,7 +272,7 @@ fn render_selected_clips(s: &Session, track: TrackId, range: Range, only: Option
                 let mut done = grid;
                 while done < len {
                     let n = (len - done).min(CLIP_FX_BLOCK);
-                    fx.render(s, c, range.start.saturating_add(done as i64), n, &mut block, &mut scratch);
+                    fx.render(s, c, range.start.saturating_add(done as i64), n, &mut block);
                     let mut peak = 0.0f32;
                     for (o, b) in out.iter_mut().zip(block.iter()) {
                         if let Some(dst) = o.get_mut(done..done + n) {

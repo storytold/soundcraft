@@ -70,7 +70,7 @@ pub fn open_streamed_until(_: &Path, _: u32, _: u64, _: &dyn Fn() -> bool) -> Re
     Ok(None)
 }
 
-pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), _: i64) -> bool {
+pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), _: Option<i64>) -> bool {
     false
 }
 
