@@ -64,6 +64,7 @@ fn exporting_over_a_file_takes_the_replace_button() {
         ("file.print_score", "Take"),
         ("file.export_clip_groups", "Take.scgrp"),
         ("track.save_preset", "Take"),
+        ("file.export_selected_tracks_as_session", "Take.scraft"),
     ] {
         for (typed, written) in [("Take", written), ("Take.out", "Take.out")] {
             let file = dir.join(written);

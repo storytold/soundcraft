@@ -55,8 +55,8 @@ In the window an agent's files stay inside the agent folders: the folders saved 
 on), or `Documents/ArtCraft/Agents/SoundCraft` for one left empty. Every file a command reads or
 writes, what its queued input runs and a screenshot path go through the same checks as the
 automation roots [below](#confining-file-access), and nothing is written in SoundCraft's settings
-folder. An agent can't change the agent settings or patch UI state with `ui.set`, since UI paths
-can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
+folder. An agent can't change the agent settings or the person's keyboard shortcuts (nor by input it
+sends to their dialogs; it can't close the shortcuts dialog over changes the person made there either), or patch UI state with `ui.set`, since UI paths can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
 write folder is readable too: an agent may open files already in it even when they lie outside the
 read folder.
 
@@ -217,12 +217,18 @@ files it was given rather than guarding against other software on the computer.
 
 Resources: `soundcraft://session` (full session JSON), `soundcraft://commands`.
 
+`file.import_midi` (through `execute`) applies the file's tempo and meter changes to the session by
+default; pass `tempo_map: false` to keep the session's. Its result's `tempo_map_changed` says whether
+the session's tempo or meter map was replaced. The tempo and meter changes land at the file's own
+positions, counted from the start of the session, whatever `at` is; only the clips move to `at`.
+
 ## Conventions
 
 - Programmatic calls never open dialogs; empty params act on the current selection.
 - Positions: samples, `{"seconds": x}`, or `"bars_beats:5|1|000"`-style strings.
 - Tracks by name or id; clips by id.
 - Use `mix.plugin_params` through `execute` to discover parameter ids and metadata for an insert or instrument, including hosted plugins without an editor.
+- Use `mix.plugin_presets` to find the preset files of the VST3 or Audio Unit plugin in a slot, and `mix.load_plugin_preset` to load one. Both read only inside the read roots: to use the presets installed on the computer, give each of their folders as one more `--automation-read-root` (on macOS `~/Library/Audio/Presets` for your own and `/Library/Audio/Presets` for shared ones); the list says which folders it skipped. CLAP presets aren't supported yet.
 - `mix.insert`, `mix.insert_param`, `mix.insert_params`, `mix.instrument` and `mix.instrument_param` accept a parameter value as a number or as text. A number is the stored value (`value` in `mix.plugin_params`). Text is read in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. `"29"` for 29 ms on a plugin that stores 0.028), or a built-in's display (e.g. `"-3 dB"`, `"1.2 kHz"`). Text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works).
 - A parameter key on those commands, and on `automation.set_point`, `automation.write_range`, `automation.clear`, `automation.write_to_current` and `edit.paste_to_current_automation`, may be an id, a number, or a name (case-insensitive; ids win), at most 200 characters. In a `params` object a numeric id is a string key, e.g. `"1575"`; JSON keys are strings. The session stores the id. An automation slot that is empty, or holds a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept). `automation.clear` also removes a lane left behind by a replaced plugin when the key is its exact stored id.
 - Every command is undoable through `edit.undo` unless it is a query or a view setting.

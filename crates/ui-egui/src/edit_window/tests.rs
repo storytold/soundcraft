@@ -4209,6 +4209,59 @@ fn dragging_a_held_name_moves_its_marker_only_with_the_flag_in_view() {
     }
 }
 
+/// #1685: dragging a tempo change on its ruler moves it as one undo step, Escape cancels the drag,
+/// the first tempo stays put, and Alt-click removes a change.
+#[test]
+fn dragging_a_tempo_change_on_its_ruler_moves_it() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["tempo".into()];
+    engine.execute("event.tempo", &json!({"at": 96_000, "bpm": 90.0})).unwrap();
+    let mut h = harness_with(engine);
+    let starts = |h: &Harness<SoundApp>| {
+        let s = h.state().engine.session_arc();
+        s.tempo.tempos().iter().map(|e| s.tempo.tick_to_samples(e.tick, s.sample_rate)).collect::<Vec<_>>()
+    };
+    let s = h.state().engine.session_arc();
+    let y = timeline(&h).min.y - 11.5;
+    let x = x_of(&s, timeline(&h), 96_000) + 3.0;
+    let before = starts(&h);
+
+    // The first tempo, and empty ruler: nothing moves.
+    let first = x_of(&s, timeline(&h), 0) + 3.0;
+    drag(&mut h, pos2(first, y), pos2(first + 60.0, y));
+    drag(&mut h, pos2(x + 100.0, y), pos2(x + 200.0, y));
+    assert_eq!(starts(&h), before, "a drag that grabs no movable change moves none");
+
+    start_drag(&mut h, pos2(x, y));
+    h.hover_at(pos2(x + 120.0, y));
+    h.step();
+    h.key_press(egui::Key::Escape);
+    h.drop_at(pos2(x + 120.0, y));
+    h.step();
+    assert_eq!(starts(&h), before, "Escape leaves the change where it was");
+
+    // A script puts another tempo there while it is held: that one stays.
+    start_drag(&mut h, pos2(x, y));
+    h.hover_at(pos2(x + 120.0, y));
+    h.step();
+    h.state_mut().run("event.tempo", json!({"at": 96_000, "bpm": 70.0})).unwrap();
+    h.step();
+    h.drop_at(pos2(x + 120.0, y));
+    h.step();
+    assert_eq!(starts(&h), before, "a tempo set meanwhile is not the one held");
+
+    drag(&mut h, pos2(x, y), pos2(x + 120.0, y));
+    let moved = starts(&h);
+    assert_eq!(moved.len(), before.len());
+    assert!(moved[1] > before[1], "the change follows the drag to the right: {moved:?}");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(starts(&h), before, "one undo puts it back");
+
+    h.step();
+    click_with(&mut h, pos2(x, y), egui::Modifiers::ALT);
+    assert_eq!(starts(&h), before[..1], "Alt-click removes the change");
+}
+
 /// A press between two close markers drags the one nearest the pointer, not the first one in reach.
 #[test]
 fn dragging_between_close_markers_moves_the_nearest() {
@@ -8045,4 +8098,34 @@ fn middle_pan_focus_round_trip_cancels_before_later_motion() {
     h.step();
     assert!(h.state().edit_layout.middle_pan.is_none());
     assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
+}
+
+/// Undo while a tempo change is held ends the drag: letting go moves neither it nor one Undo brought back to its place.
+#[test]
+fn undo_while_a_tempo_change_is_held_ends_the_drag() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["tempo".into()];
+    engine.execute("event.tempo", &json!({"at": 96_000, "bpm": 150.0})).unwrap();
+    engine.execute("event.tempo", &json!({"at": 288_000, "bpm": 90.0})).unwrap();
+    let tempos = |e: &soundcraft_engine::Engine| e.session().tempo.tempos().to_vec();
+    let at = |e: &soundcraft_engine::Engine, i: usize| e.session().tempo.tick_to_samples(tempos(e)[i].tick, e.session().sample_rate);
+    let near = at(&engine, 1);
+    let before = tempos(&engine);
+    engine.execute("event.tempo_remove", &json!({"at": near})).unwrap();
+    let far = at(&engine, 1);
+    engine.execute("event.tempo_move", &json!({"from": far, "to": near})).unwrap();
+    let mut h = harness_with(engine);
+    let s = h.state().engine.session_arc();
+    let (x, y) = (x_of(&s, timeline(&h), near) + 3.0, timeline(&h).min.y - 11.5);
+    start_drag(&mut h, pos2(x, y));
+    h.hover_at(pos2(x + 60.0, y));
+    h.step();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.step();
+    assert_eq!(tempos(&h.state().engine), before);
+    h.drop_at(pos2(x + 80.0, y));
+    h.step();
+    assert_eq!(tempos(&h.state().engine), before, "the drag is over");
+    assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
 }
