@@ -76,6 +76,22 @@ fn a_key_with_a_meaning_of_its_own_can_be_given_to_a_command() {
     assert!(!h.state().is_playing(), "and does not play");
 }
 
+/// While the Clip List has the Keyboard Focus a letter is the list's, also one that was given to a command.
+#[test]
+fn a_letter_given_to_a_command_types_into_the_list_that_has_the_keyboard_focus() {
+    let mut app = demo();
+    app.ui.show_clip_list = true;
+    app.run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "K"})).unwrap();
+    app.run("options.keyboard_focus", json!({"focus": "clips"})).unwrap();
+    let mut h = harness(app);
+    press(&mut h, Modifiers::NONE, Key::K);
+    assert!(!h.state().ui.show_shortcuts, "K is typed into the list");
+    h.state_mut().run("options.keyboard_focus", json!({"focus": "none"})).unwrap();
+    h.run_steps(3);
+    press(&mut h, Modifiers::NONE, Key::K);
+    assert!(h.state().ui.show_shortcuts, "and runs its command once the list lets go");
+}
+
 #[test]
 fn a_cleared_shortcut_runs_nothing() {
     let mut app = demo();
@@ -810,7 +826,11 @@ fn the_row_of_a_command_with_several_keys_follows_the_one_taken_from_it() {
     h.get_all_by_role_and_label(Role::Button, "Undo").last().unwrap().click();
     h.run_steps(4);
     assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default());
-    assert!(h.query_by_label(&all).is_some(), "it has F8 again");
+    assert!(h.query_by_label(&all).is_some() && h.query_by_label(&left).is_none(), "it has F8 again");
+    // With the row in sight, Redo takes F8 from it once more.
+    h.get_all_by_role_and_label(Role::Button, "Redo").last().unwrap().click();
+    h.run_steps(4);
+    assert!(h.query_by_label(&left).is_some() && h.query_by_label(&all).is_none(), "the row is \"{left}\" at once");
 }
 
 /// A key taken from a command that keeps its keys leaves the dialog as it is: its search, and each step of its undo.
