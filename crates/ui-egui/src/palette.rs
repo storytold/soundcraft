@@ -32,12 +32,20 @@ struct Command {
 const NEEDS_SLOT: [&str; 2] = ["ui.plugin_slot", "ui.plugin_thumbnail"];
 
 /// The engine commands, then the UI commands; an id listed twice keeps its first row. Commands whose
-/// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`) and those in [`NEEDS_SLOT`] are left out.
+/// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`, or a menu item not available yet) and those in
+/// [`NEEDS_SLOT`] are left out.
 fn commands() -> Vec<Command> {
     let mut seen: std::collections::HashSet<&str> = crate::menus::NOT_IMPLEMENTED.iter().map(|(id, _)| *id).chain(NEEDS_SLOT).collect();
     let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), shortcut: c.shortcut });
     let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, shortcut)| Command { id, label, path: path.split(" > ").collect(), shortcut });
-    engine.chain(ui).filter(|c| seen.insert(c.id)).collect()
+    engine
+        .chain(ui)
+        .filter(|c| {
+            let item = format!("{} > {}", c.path.join(" > "), c.label);
+            !crate::menus::NOT_AVAILABLE_YET.iter().any(|(path, _)| *path == item)
+        })
+        .filter(|c| seen.insert(c.id))
+        .collect()
 }
 
 /// Every command as the runtime's app catalog, so the palette shows each one's chord and runs it when picked. The
@@ -129,5 +137,6 @@ mod tests {
         for (id, _) in crate::menus::NOT_IMPLEMENTED {
             assert!(!listed.contains(id), "Search offers {id}");
         }
+        assert!(!listed.contains(&"setup.disk_allocation"), "Search offers Disk Allocation, which has no window");
     }
 }
