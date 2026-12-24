@@ -21,6 +21,15 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"removed": s.tempo.remove_tempo(tick)}))
         }),
         cmd!(
+            "event.tempo_move",
+            "Move Tempo Change",
+            [],
+            None,
+            "{from: position of a tempo change after the first, to: position on the current timeline; it lands on the bar and beat that are there now}",
+            always,
+            tempo_move
+        ),
+        cmd!(
             noundo "event.tap_tempo",
             "Tap Tempo",
             [],
@@ -145,6 +154,34 @@ fn tempo(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// A tap this long after the previous one (or earlier than it) starts a new series.
 pub const TAP_RESET_MS: f64 = 2_000.0;
+/// Moves the tempo change at `from` to the bar and beat now at `to`, keeping its tempo. The first
+/// one stays put, and one dropped on another is refused rather than replacing it.
+fn tempo_move(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "event.tempo_move";
+    let from = position_param(e, id, p, "from")?.ok_or_else(|| bad(id, "`from` is required"))?;
+    let to = position_param(e, id, p, "to")?.ok_or_else(|| bad(id, "`to` is required"))?;
+    let s = e.session();
+    let sr = s.sample_rate;
+    let events = s.tempo.tempos();
+    let Some(event) = events.iter().find(|x| s.tempo.tick_to_samples(x.tick, sr) == from).copied() else {
+        return Err(bad(id, "there is no tempo change at `from`"));
+    };
+    if event.tick == 0 {
+        return Err(bad(id, "the first tempo stays at the start of the session"));
+    }
+    let tick = s.tempo.samples_to_ticks(to, sr).max(0);
+    if tick == event.tick {
+        return Ok(json!({"at": from, "bpm": event.bpm}));
+    }
+    if events.iter().any(|x| x.tick == tick) {
+        return Err(bad(id, "another tempo change is already there"));
+    }
+    let tempo = &mut e.session_mut().tempo;
+    tempo.remove_tempo(event.tick);
+    tempo.set_tempo(tick, event.bpm).map_err(|err| bad(id, err.to_string()))?;
+    Ok(json!({"at": tempo.tick_to_samples(tick, sr), "bpm": event.bpm}))
+}
+
 /// The tempo comes from the intervals between at most this many recent taps.
 pub const TAP_WINDOW: usize = 8;
 
@@ -919,6 +956,47 @@ mod tests {
         let s = e.session();
         let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
         assert!((s.tempo.tempo_at_tick(tick) - 133.5).abs() < 1e-9);
+    }
+
+    /// A moved tempo change lands on the bar it was dropped on, whichever way it goes, and never
+    /// takes the place of another one (issue #1685).
+    #[test]
+    fn a_moved_tempo_change_lands_on_the_bar_it_was_dropped_on() {
+        let mut e = demo_engine();
+        let sr = e.session().sample_rate;
+        let first = e.session().tempo.first_bar();
+        let bar = |e: &crate::Engine, n: i64| e.session().tempo.bar_start_tick(first + n);
+        let at = |e: &crate::Engine, n: i64| e.session().tempo.tick_to_samples(bar(e, n), sr);
+        for (n, bpm) in [(4, 90.0), (8, 150.0)] {
+            let at = at(&e, n);
+            e.execute("event.tempo", &json!({"bpm": bpm, "at": at})).unwrap();
+        }
+        let ticks = |e: &crate::Engine| e.session().tempo.tempos().iter().map(|x| (x.tick, x.bpm)).collect::<Vec<_>>();
+        let before = ticks(&e);
+
+        // Later, past the other change; then earlier.
+        for (from, to) in [(4, 10), (10, 2)] {
+            let (a, b) = (at(&e, from), at(&e, to));
+            let r = e.execute("event.tempo_move", &json!({"from": a, "to": b})).unwrap();
+            assert!(ticks(&e).contains(&(bar(&e, to), 90.0)), "bar {from} to {to}: {:?}", ticks(&e));
+            assert_eq!(ticks(&e).len(), before.len());
+            assert_eq!(r["at"], at(&e, to));
+        }
+        e.execute("edit.undo", &json!({})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(ticks(&e), before, "each move is one undo step");
+
+        for (from, to) in [(4, 8), (0, 3), (5, 6)] {
+            let (a, b) = (at(&e, from), at(&e, to));
+            assert!(e.execute("event.tempo_move", &json!({"from": a, "to": b})).is_err(), "bar {from} to {to}");
+        }
+        assert_eq!(ticks(&e), before, "a refused move changes nothing");
+
+        let (a, was) = (at(&e, 4), e.session_arc());
+        for to in [a, a + 1] {
+            e.execute("event.tempo_move", &json!({"from": a, "to": to})).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&was, &e.session_arc()), "a move to the same tick leaves no undo step");
+        }
     }
 
     /// Changing the initial meter keeps a later meter change at its bar (issue #250).

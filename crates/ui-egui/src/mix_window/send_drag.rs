@@ -56,7 +56,7 @@ fn picked_up(app: &SoundApp, slot: SendDrag) -> String {
 /// happened; `run` has put it on the status line, translated.
 pub(crate) fn drop_send(app: &mut SoundApp, from: SendDrag, to: SendDrag, copy: bool) -> Result<(), String> {
     let params = json!({"track": from.track.0, "slot": from.slot, "to_track": to.track.0, "to_slot": to.slot, "copy": copy});
-    app.run("mix.send_transfer", params)?;
+    app.run_quietly("mix.send_transfer", params)?;
     let track = app.engine.session().track(to.track).map(|t| t.name.clone()).unwrap_or_default();
     let place = crate::localized_format!("{track} · Send {letter}", track = track, letter = letter(to.slot));
     app.ui.status = if copy {

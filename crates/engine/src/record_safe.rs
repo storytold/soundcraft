@@ -12,11 +12,6 @@ fn key(t: TrackId) -> String {
     format!("{FLAG}{}", t.0)
 }
 
-/// Whether the session flag `flag` protects a track.
-pub(crate) fn is_flag(flag: &str) -> bool {
-    flag.starts_with(FLAG)
-}
-
 /// Whether `t` is in Record Safe.
 pub fn is_on(s: &Session, t: TrackId) -> bool {
     s.edit.flag(&key(t))

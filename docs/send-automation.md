@@ -1,6 +1,6 @@
 # Send pan and mute automation
 
-Last reviewed: 2026-10-14. Last updated: 2026-12-22.
+Last reviewed: 2026-10-14. Last updated: 2026-12-23.
 
 Bus sends read supported `SendPan` and `SendMute` automation during mixing. Pan automation
 covers mono sources sent to ordinary stereo buses. Mute automation gates ordinary bus routes
@@ -45,6 +45,13 @@ clock for these send readers. This preserves the existing mixed-routing policy a
 claim complete graph delay compensation. Empty bus inputs use zero upstream age. When delay
 compensation is off, a known path still accounts for its actual processor delay.
 
+No reader goes back past the position the transport was last moved to. Sound from before a seek
+or a loop's jump that a processor still holds takes the values at the new position. While the
+transport is stopped, the sound is the live input, and the lanes are read at the playhead.
+
+Fader and send levels written during playback are stored by the same clock (`StripMeter::late`),
+so a move comes back with the sound it was applied to.
+
 ## Routing compatibility
 
 Without a qualifying pan lane, routing uses the current static matrix. Mono sends retain their
@@ -56,7 +63,8 @@ sends, track mute and the existing solo/VCA suppression still take precedence. P
 tap the signal before the track's mute, so those do not silence them: only the send's own mute
 and its lane do. Pre-fader sends use the existing
 pre-fader buffer, and post-fader sends use the existing processed buffer. The automation of the
-send level is read at every sample too, by the render position, like the automation of the track's volume.
+send level is read at every sample too, like the automation of the track's volume, and shares the
+clock of the send's pan and mute.
 
 Mute gating preserves the ordinary matrix for mono folds, stereo and supported surround widths.
 Ambisonic routes and non-bus sends keep their existing handling. Main outputs, master processing,
@@ -90,3 +98,4 @@ This contribution is limited to these send readers and bus-routing branches.
 - 2026-12-22: The automation of the send level is read at every sample.
 - 2026-10-14: Document supported bus-send automation, fallback, stereo compatibility and callback-work limits.
 - 2026-10-14: Account for the actual delayed send tap and known upstream bus ages; retain mixed-age timing limits.
+- 2026-12-23: Send level reads at the time of the sound it is applied to, as the send's pan and mute do. Readers stop at the last jump.

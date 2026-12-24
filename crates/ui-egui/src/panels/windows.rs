@@ -565,6 +565,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     crate::docking::validate(&st.docking).and_then(|()| crate::docking::validate_mix(&st.mix_docking))?;
     st.configurations = app.ui.configurations.clone();
     st.theme = app.ui.theme;
+    st.custom_look = app.ui.custom_look.clone();
     // Language is a global preference like the theme: recalling a configuration keeps the current one.
     st.language = app.ui.language;
     st.show_preferences = app.ui.show_preferences;
@@ -581,6 +582,11 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.color_palette_held = app.ui.color_palette_held;
     st.color_palette_target = app.ui.color_palette_target;
     st.color_palette_item = app.ui.color_palette_item;
+    // The person's shortcuts are a preference like the theme, and an open Keyboard Shortcuts dialog stays open with
+    // what Cancel goes back to.
+    st.shortcuts = app.ui.shortcuts.clone();
+    st.shortcut_edit = app.ui.shortcut_edit.clone();
+    st.show_shortcuts = app.ui.show_shortcuts;
     #[cfg(any(unix, windows))]
     {
         st.media_catalog = app.ui.media_catalog.clone();
@@ -593,10 +599,16 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
 }
 
 /// The audio systems as last enumerated (enumerating probes devices: done when the window opens
-/// and on Refresh, not every frame).
-fn audio_systems(ctx: &egui::Context, refresh: bool) -> Arc<Vec<AudioSystem>> {
+/// and on Refresh, not every frame). While the output device has not answered (`blocked`) the audio
+/// system may be stuck, and enumerating asks it on the UI thread: the list as last enumerated, else
+/// none, until the device has answered.
+fn audio_systems(ctx: &egui::Context, refresh: bool, blocked: bool) -> Arc<Vec<AudioSystem>> {
     let id = egui::Id::unique("audio_systems");
-    if !refresh && let Some(s) = ctx.data(|d| d.get_temp::<Arc<Vec<AudioSystem>>>(id)) {
+    let cached = ctx.data(|d| d.get_temp::<Arc<Vec<AudioSystem>>>(id));
+    if blocked {
+        return cached.unwrap_or_default();
+    }
+    if !refresh && let Some(s) = cached {
         return s;
     }
     let s = Arc::new(soundcraft_playback::devices::audio_systems());
@@ -777,7 +789,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     };
     let mut refresh = false;
     let mut apply = false;
-    let systems = audio_systems(ctx, false);
+    let waiting = app.player().is_some_and(soundcraft_playback::Player::output_pending);
+    let systems = audio_systems(ctx, false, waiting);
     win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
         let t = Tokens::current();
         egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
@@ -822,7 +835,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button(crate::localization::text("Refresh devices")).clicked() {
+            if ui.add_enabled(!waiting, egui::Button::new(crate::localization::text("Refresh devices"))).clicked() {
                 refresh = true;
             }
             let changed = draft != app.ui.audio;
@@ -848,7 +861,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
             ui.label(crate::localization::text("Output"));
             ui.label(app.player().map_or(crate::localization::text("none").to_string(), |p| {
-                if p.silent {
+                if p.output_pending() {
+                    crate::localization::text("device not answering yet (silent clock)").to_string()
+                } else if p.silent {
                     crate::localization::text("no device (silent clock)").to_string()
                 } else {
                     // On the device default, the size it runs at: on Core Audio not always the size
@@ -907,7 +922,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         midi_inputs(app, ui);
     });
     if refresh {
-        audio_systems(ctx, true);
+        audio_systems(ctx, true, waiting);
     }
     if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
         app.ui.status = e;
@@ -943,7 +958,9 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
     serde_json::to_value(load).map_err(|e| e.to_string())
 }
 
-/// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
+/// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices (`systems` is
+/// null while the output device has not answered yet: the audio system may be stuck, so it is not
+/// asked to list them);
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
 /// the choice and reopens the devices. Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
@@ -975,7 +992,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     }
     let device = app.player().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
+        json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "pending": pl.output_pending()})
     });
     let input = app.recorder.as_ref().map(|r| json!({"name": r.device_name, "id": r.device_id}));
     let mut out = json!({
@@ -988,7 +1005,10 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         "latency": latency_json(app),
     });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
-        out["systems"] = json!(soundcraft_playback::devices::audio_systems());
+        // Not while the output device has not answered: the audio system may be stuck, and
+        // listing asks it on the UI thread. `systems` is null until the device has answered.
+        let pending = app.player().is_some_and(soundcraft_playback::Player::output_pending);
+        out["systems"] = if pending { Value::Null } else { json!(soundcraft_playback::devices::audio_systems()) };
     }
     Ok(out)
 }
@@ -1078,7 +1098,9 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// (true when the output is open in Device default mode, with no fixed size chosen), a
 /// `buffer_note` when that is not the chosen size (`input_buffer_note` for the open input), its
 /// sample rate, the reported output and input `latency`, and delay compensation. `applied` is
-/// true only when an audio device is open.
+/// true only when an audio device is open. `pending` is true while the output device has not
+/// answered yet (as in `ui.audio_device`): `applied: false` then is not final, the device is taken
+/// up when it answers.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -1111,6 +1133,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     };
     Ok(json!({
         "applied": applied,
+        "pending": app.player.as_ref().is_some_and(soundcraft_playback::Player::output_pending),
         "device": device,
         // Which one is open when two have that name, or when the default replaced the chosen one.
         "device_id": app.player.as_ref().map(|player| &player.device_id),
@@ -1211,25 +1234,7 @@ fn lfe_lowpass_row(app: &mut SoundApp, ui: &mut egui::Ui, main: soundcraft_model
 
 /// Setup › Keyboard Shortcuts.
 pub fn shortcuts_window(app: &mut SoundApp, ctx: &egui::Context) {
-    let mut open = app.ui.show_shortcuts;
-    let mac = ctx.os().is_mac();
-    win(ctx, &mut open, "Keyboard Shortcuts", vec2(520.0, 480.0), |ui| {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("sc").num_columns(3).striped(true).show(ui, |ui| {
-                let engine = soundcraft_engine::command_specs().iter().map(|c| (c.shortcut, c.label, c.menu.join(" › ")));
-                let windows = crate::menus::UI_COMMANDS.iter().map(|c| (c.3, c.1, c.2.replace(" > ", " › ")));
-                for (shortcut, label, menu) in engine.chain(windows) {
-                    let Some(shortcut) = shortcut else { continue };
-                    ui.label(egui::RichText::new(crate::shortcuts::display_shortcut(shortcut, mac)).font(mono(11.0)));
-                    ui.label(crate::localization::text(label));
-                    let menu = menu.split(" › ").map(crate::localization::text).collect::<Vec<_>>().join(" › ");
-                    ui.label(egui::RichText::new(menu).small());
-                    ui.end_row();
-                }
-            });
-        });
-    });
-    app.ui.show_shortcuts = open;
+    super::keyboard_shortcuts::show(app, ctx);
 }
 
 /// Clip Effects: per-clip EQ, dynamics and gain (stored as `clip_fx.<clip>.*` values).
