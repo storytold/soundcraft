@@ -292,6 +292,10 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
         let whole = ((len0 * ratio).round() as Samples).max(1);
         let same_speed = (ratio - c.stretch).abs() <= 1e-9;
         clip.length = if same_speed { c.length } else { whole };
+        if !same_speed {
+            let by = ratio / speed(&c);
+            crate::edit::move_marks(&mut clip, |at| soundcraft_time::to_samples(at as f64 * by));
+        }
         out.push(json!({"clip": cid, "source_bpm": src_bpm, "bpm": now, "stretch": ratio}));
         if let Some(out) = out.last_mut().filter(|_| clip.length < whole) {
             out["shortened"] = json!(true);
@@ -318,16 +322,22 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         c.clip.fade_in.len = c.clip.fade_in.len.min(c.clip.length);
         c.clip.fade_out.len = c.clip.fade_out.len.min(c.clip.length);
+        c.clip.sync_point = c.clip.sync_point.clamp(0, c.clip.length);
         s.edit.values.insert(format!("clip.conformed_len.{}", c.clip.id.0), c.clip.length as f64);
     }
     put_conformed(s, clips);
     Ok(json!({"clips": out}))
 }
 
+/// The stretch the mixer plays a clip at.
+pub(super) fn speed(c: &Clip) -> f64 {
+    if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 }
+}
+
 /// How long a clip is at the speed of its file. The length that the first conform recorded is exact, however often the
 /// clip was conformed since, but only counts while nothing has cut or trimmed the clip.
 fn unstretched_len(s: &Session, c: &Clip) -> f64 {
-    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+    let stretch = speed(c);
     let value = |key: &str| s.edit.values.get(&format!("clip.{key}.{}", c.id.0)).copied();
     // Sessions saved before `conformed_len` was recorded have only `len0`.
     let whole = |len0: &f64| value("conformed_len").unwrap_or_else(|| (len0 * stretch).round()) == c.length as f64;
@@ -839,6 +849,30 @@ mod tests {
         e.execute("event.tempo", &json!({"bpm": 100.0})).unwrap();
         e.execute("clip.conform_to_tempo", &json!({"clips": clips})).unwrap();
         assert_eq!(spans(&e, t)[0], (0, 96_000));
+    }
+
+    /// Clip gain and the sync point are set on a place in the sound, and stay there.
+    #[test]
+    fn clip_gain_and_the_sync_point_stay_on_the_sound() {
+        let (mut e, t, id) = steady(96_000);
+        let line = vec![(0, 0.0), (48_000, 0.0), (48_001, -60.0), (96_000, -60.0)];
+        let c = e.session_mut().find_clip_mut(id).unwrap();
+        (c.gain_env, c.sync_point) = (line.clone(), 48_000);
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+        for (bpm, half) in [(240.0, 24_000), (60.0, 96_000), (120.0, 48_000)] {
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+            let c = e.session().find_clip(id).unwrap().1;
+            assert_eq!((c.length, c.sync_point), (half * 2, half), "at {bpm}");
+            assert!(c.env_db_at(half - half / 10) > -1.0 && c.env_db_at(half + half / 10) < -59.0, "at {bpm}: {:?}", c.gain_env);
+            assert_eq!(c.gain_env.len(), line.len(), "at {bpm}: no point is lost");
+        }
+        // And in what is heard: the second half is the quiet one.
+        e.execute("event.tempo", &json!({"bpm": 240.0})).unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+        let heard = |r| soundcraft_mix::render_clips(e.session(), t, r).iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(heard(Range::new(1_000, 20_000)) > 0.1);
+        assert!(heard(Range::new(28_000, 47_000)) < 0.01);
     }
 
     /// Three pieces of a clip that was conformed first; the first one still has the clip's own id.

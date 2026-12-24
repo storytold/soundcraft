@@ -38,16 +38,20 @@ fn at_rate(at: Samples, from: u32, to: u32) -> Samples {
     Samples::try_from(there).unwrap_or(MAX_POSITION).min(MAX_POSITION) * at.signum()
 }
 
-/// [`at_rate`] for the points of a curve, `at` being the time of one. Two that fall on one sample at a lower rate, as the
-/// two of a step can, stay a sample apart. A denser curve loses points, so that none is further than that from its place.
+/// [`at_rate`] for the points of a curve, `at` being the time of one, as [`move_curve`] does.
 pub(crate) fn curve_at_rate<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut Samples, from: u32, to: u32) {
-    if from == to {
-        return;
+    if from != to {
+        move_curve(points, at, |at| at_rate(at, from, to));
     }
+}
+
+/// Moves each point of a curve to its `place`, `at` being the time of one. Two that fall on one sample, as the two of a
+/// step can, stay a sample apart. A denser curve loses points, so that none is further than that from its place.
+pub(crate) fn move_curve<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut Samples, place: impl Fn(Samples) -> Samples) {
     // Whether the last point so far is a sample after its place.
     let mut late = false;
     for mut point in std::mem::take(points) {
-        let place = at_rate(*at(&mut point), from, to);
+        let place = place(*at(&mut point));
         let taken = |points: &mut Vec<T>| points.last_mut().is_some_and(|last| *at(last) >= place);
         if late && taken(points) {
             points.pop();
@@ -56,6 +60,13 @@ pub(crate) fn curve_at_rate<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut 
         *at(&mut point) = place.saturating_add(Samples::from(late)).min(MAX_POSITION);
         points.push(point);
     }
+}
+
+/// Moves what is set on a place in the sound of a clip, its clip gain points and sync point, to its new `place`: for a
+/// clip that was stretched and has its new length.
+pub(crate) fn move_marks(c: &mut Clip, place: impl Fn(Samples) -> Samples) {
+    move_curve(&mut c.gain_env, |(at, _)| at, &place);
+    c.sync_point = place(c.sync_point).clamp(0, c.length);
 }
 
 /// Drops the clips of one playlist or lane, at `from` Hz, that [`clip_at_rate`] could not give a place at `to` Hz: one
