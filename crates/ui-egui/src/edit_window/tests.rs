@@ -8055,6 +8055,38 @@ fn hidden_edit_cancels_middle_pan_before_reentry() {
     assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
 }
 
+/// The Edit window ends its drags itself: it would land this one on the way back, wherever the pointer is by then.
+#[test]
+fn a_drag_let_go_over_the_mix_window_does_not_land_in_the_edit_window() {
+    let mut drags = vec!["a selection", "a zoom", "a new MIDI clip", "a breakpoint", "a pencil stroke"];
+    drags.extend(["a clip's start", "a clip's end", "a clip", "a fade", "a clip's gain"]);
+    let to_mix_and_back = |what: &str, let_go: bool| {
+        let (mut h, from, to) = drag_for(what);
+        hold_drag(&mut h, from, from.lerp(to, 0.5));
+        assert!(h.state().gesture.is_some(), "{what} is held");
+        h.state_mut().ui.window = crate::MainWindow::Mix;
+        h.step();
+        let held = h.state().engine.session_arc();
+        if let_go {
+            h.drop_at(to);
+        }
+        h.hover_at(to);
+        h.step();
+        h.state_mut().ui.window = crate::MainWindow::Edit;
+        h.run_steps(2);
+        h.drop_at(to);
+        h.run_steps(2);
+        (held, h.state().engine.session_arc())
+    };
+    drags.retain(|what| {
+        let (held, after) = to_mix_and_back(what, true);
+        after != held
+    });
+    assert_eq!(drags, [""; 0], "these landed");
+    let (_, after) = to_mix_and_back("a clip", false);
+    assert_eq!(after.tracks, dragged("a clip", straight, false).tracks, "still held, it goes on");
+}
+
 #[test]
 fn middle_pan_stops_at_release_before_later_motion() {
     let mut h = harness(20);
