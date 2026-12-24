@@ -1793,8 +1793,10 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
         draw_key_text(&painter, g, pitch, Color32::BLACK);
     }
     if resp.has_focus() {
-        // The ring is drawn outside its rect: here on the key's edge, off the writing.
-        crate::widgets::focus_ring(&painter, chosen.shrink(2.0));
+        // The ring is drawn outside its rect: here on the key's edge, off the writing, so also a point above the top key.
+        // The panel's border covers the first point of the keys on the left.
+        let painter = ui.painter().with_clip_rect(g.keys.with_min_y(g.keys.min.y - 1.0));
+        crate::widgets::focus_ring(&painter, Rect::from_min_max(chosen.min + vec2(4.0, 2.0), chosen.max - vec2(2.0, 2.0)));
     }
 }
 

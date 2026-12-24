@@ -86,6 +86,14 @@ fn a_key_named_from_its_menu_shows_the_name_on_the_key_and_on_its_step_row() {
     h.state_mut().run("midi.editor_view", json!({"view": "step_grid"})).unwrap();
     h.run_steps(3);
     assert!(h.query_by_label(&format!("Shaker ({note}), step 1")).is_some(), "the Step Sequencer's row");
+    let long = "Shaker with both hands, near the edge";
+    h.state_mut().run("midi.key_names", json!({"track": "Drums", "names": {key.to_string(): long}})).unwrap();
+    h.run_steps(2);
+    let row = h.get_by_label(&format!("{long} ({note}), step 1")).rect().center().y;
+    let uncut = |t: &egui::epaint::TextShape| t.galley.text().ends_with(&format!("({note})")) && !t.galley.elided;
+    let note_there =
+        h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if uncut(t) && t.visual_bounding_rect().y_range().contains(row)));
+    assert!(note_there, "a long name leaves its note whole");
     h.state_mut().run("midi.editor_view", json!({"view": "piano_roll"})).unwrap();
     h.run_steps(3);
 
@@ -115,4 +123,14 @@ fn the_keyboard_names_the_chosen_key_and_keeps_its_place() {
     let (name, _, focused) = keys(&h);
     assert!(name.starts_with(&format!("Piano keys, {note}:")), "cleared: {name}");
     assert!(focused, "and again");
+    for _ in 0..6 {
+        press(&mut h, Modifiers::SHIFT, Key::ArrowUp);
+    }
+    let (column, ink) = (keys(&h).1, soundcraft_ui_egui::theme::Tokens::current().text);
+    let mut rings = h.output().shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Rect(r) if r.stroke.color == ink && column.contains_rect(r.rect) => Some((s.clip_rect, r.visual_bounding_rect())),
+        _ => None,
+    });
+    let (clip, ring) = rings.next().expect("a ring on the chosen key");
+    assert!(clip.contains_rect(ring) && ring.min.x > column.min.x, "whole on the top key, off the panel's border");
 }

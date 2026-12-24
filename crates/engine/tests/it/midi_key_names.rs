@@ -17,13 +17,13 @@ fn run(e: &mut Engine, params: Value) -> Value {
 #[test]
 fn a_track_keeps_the_names_of_its_keys_through_undo_and_a_save() {
     let mut e = two_tracks();
-    let named = json!({"36": "Boom", "38": "Crack snare"});
-    assert_eq!(run(&mut e, json!({"track": "Drums", "names": {"36": " Boom\n", "38": "Crack\u{2028}snare", "40": " "}})), named, "on one line");
+    let named = json!({"36": "Boom", "38": "Crack snare top"});
+    assert_eq!(run(&mut e, json!({"track": "Drums", "names": {"36": " Boom\n", "38": "Crack\u{2028}snare\ttop", "40": " "}})), named, "on one line");
     assert_eq!(run(&mut e, json!({"track": "Bass"})), json!({}), "another track");
     let steps = e.undo_history().len();
     assert_eq!(run(&mut e, json!({"track": "Drums", "names": {"36": "Boom"}})), named);
     assert_eq!(e.undo_history().len(), steps, "the same name again is no undo step");
-    assert_eq!(run(&mut e, json!({"track": "Drums", "names": {"36": null}})), json!({"38": "Crack snare"}));
+    assert_eq!(run(&mut e, json!({"track": "Drums", "names": {"36": null}})), json!({"38": "Crack snare top"}));
     e.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(run(&mut e, json!({"track": "Drums"})), named, "undone");
 

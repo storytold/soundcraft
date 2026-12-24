@@ -31,10 +31,15 @@ const LANE_SPACE: f32 = LANE_HEIGHT + 4.0;
 /// low floor tom, closed and open hi-hat, low tom, crash cymbal), so a new pattern is ready to click.
 const DEFAULT_ROWS: [u8; 8] = [36, 38, 39, 41, 42, 45, 46, 49];
 
-/// The row label: the name the track gives the key, or the General MIDI percussion name, with the note name; or the note
-/// name alone. General MIDI names come from `soundcraft_midi`, as in the event list, and are not translated.
+/// The name the track gives the key, or the General MIDI percussion name. Those come from `soundcraft_midi`, as in the
+/// event list, and are not translated.
+fn drum_name(names: &BTreeMap<u8, String>, pitch: u8) -> Option<&str> {
+    names.get(&pitch).map(String::as_str).or_else(|| soundcraft_midi::gm_drum_name(pitch))
+}
+
+/// The row label: the key's name, if it has one, with the note name.
 fn row_name(names: &BTreeMap<u8, String>, pitch: u8) -> String {
-    super::midi_editor::key_label(names.get(&pitch).map(String::as_str).or_else(|| soundcraft_midi::gm_drum_name(pitch)), pitch)
+    super::midi_editor::key_label(drum_name(names, pitch), pitch)
 }
 
 /// Where the keyboard cursor is, kept between frames.
@@ -214,9 +219,11 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
             for (r, &pitch) in rows.iter().enumerate() {
                 let y = area.min.y + MARGIN + (CELL + GAP) * r as f32;
                 let name = row_name(names, pitch);
-                let shown = crate::widgets::elided(ui.painter(), &name, regular(12.0), t.text, NAME_WIDTH - 8.0);
-                let at = Align2::RIGHT_CENTER.anchor_size(pos2(area.min.x + MARGIN + NAME_WIDTH - 8.0, y + CELL / 2.0), shown.size());
-                ui.painter().galley(at.min, shown, t.text);
+                // A long name is cut, not its note.
+                let (own, right) = (drum_name(names, pitch).unwrap_or_default(), pos2(area.min.x + MARGIN + NAME_WIDTH - 8.0, y + CELL / 2.0));
+                let note = ui.painter().text(right, Align2::RIGHT_CENTER, name.strip_prefix(own).unwrap_or(&name), regular(12.0), t.text);
+                let own = crate::widgets::elided(ui.painter(), own, regular(12.0), t.text, note.min.x - area.min.x - MARGIN);
+                ui.painter().galley(Align2::RIGHT_CENTER.anchor_size(note.left_center(), own.size()).min, own, t.text);
                 for i in 0..count {
                     let step = first_step + i;
                     let rect = Rect::from_min_size(pos2(area.min.x + x_of(i), y), vec2(CELL, CELL));
