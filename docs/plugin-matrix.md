@@ -35,6 +35,8 @@ It builds an optimized `soundcraft-cli` and `soundcraft` first unless `--cli` an
 - **Without a sound device** the plugins still play in real time, on a clock of SoundCraft's own; whether they keep up with
   a device is skipped. Without a screen, or without the app, both steps in it are skipped. The line above the table
   says which of these it was.
+- **On macOS a crashed plugin can leave the system's own crash window on the screen**, one for each crash. The check
+  goes on past it.
 - **Plugin folders you added in SoundCraft aren't searched**, since your settings aren't read: name them
   in `CLAP_PATH` or `VST3_PATH`. A relative folder there is made absolute first, so on Linux and macOS
   one can't be used from a folder whose path has a `:` in it: name it from the root.

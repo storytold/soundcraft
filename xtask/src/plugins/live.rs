@@ -316,6 +316,7 @@ mod tests {
         assert_eq!(played(&health(false, 400, 90), ""), "late: 90 of 400 blocks");
         assert_eq!(played(&health(false, 40, 1), ""), "yes", "one hiccup in long blocks");
         assert_eq!(played(&health(false, 40, 2), ""), "late: 2 of 40 blocks");
+        assert_eq!(played(&health(false, 164, 351), ""), "late: 164 of 164 blocks", "never more than there were");
         assert_eq!(played(&health(true, 0, 0), ""), "yes, without a device");
         let broken = "Us on Audio 1 put out invalid audio, so it is bypassed until playback stops or starts again.";
         assert!(played(&health(true, 0, 0), broken).starts_with(FAILED));
