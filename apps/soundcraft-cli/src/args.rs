@@ -363,14 +363,30 @@ fn other_hard_link(input: &Path, output: &Path) -> bool {
 }
 
 /// Whether two canonical paths are one name in one folder. The folders are compared by identity,
-/// since a bind mount gives one folder two canonical paths. Equal paths need no such comparison, which
-/// opens the folders and so fails in one that can't be read.
+/// since a bind mount gives one folder two canonical paths. Equal paths need no such comparison.
 fn same_name(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
     let (Some(a_folder), Some(b_folder)) = (a.parent(), b.parent()) else { return false };
-    a.file_name() == b.file_name() && same_file::is_same_file(a_folder, b_folder).unwrap_or(false)
+    a.file_name() == b.file_name() && same_folder(a_folder, b_folder)
+}
+
+/// Whether two folders are one, by device and inode: reading their metadata needs no permission to
+/// read the folders, which opening them does.
+#[cfg(unix)]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (a.metadata(), b.metadata()) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Whether two folders are one, by the identity the platform gives them.
+#[cfg(not(unix))]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
 }
 
 /// Unix can give one name back in the case it was typed, on a volume that ignores case: only a
