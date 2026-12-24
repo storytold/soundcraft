@@ -193,6 +193,10 @@ impl Plugin for Compressor {
         self.lookahead
     }
 
+    fn latency_params(&self) -> &'static [&'static str] {
+        &["lookahead"]
+    }
+
     fn gain_reduction_db(&self) -> f32 {
         self.gr_meter
     }

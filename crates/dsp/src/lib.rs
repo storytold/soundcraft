@@ -272,6 +272,10 @@ pub enum ParamAdmission {
 /// Contract: `process` never allocates or panics. It processes `min(frames, io[c].len())` frames
 /// of at most the channel count given to `prepare`; extra channels are left untouched.
 /// Instruments replace the buffer contents with their output.
+///
+/// The mixer runs a built-in plugin in several short `process` calls where its automation moves,
+/// after one `set_transport` and one set of note events for the whole block: a built-in
+/// instrument keeps the events past `frames` for the calls after it.
 pub trait Plugin: Send {
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
@@ -292,6 +296,16 @@ pub trait Plugin: Send {
         if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
     }
     fn param(&self, id: &str) -> Option<f32>;
+    /// Whether the plugin takes values inside a block ([`Plugin::admit_param_at`]). The mixer runs a
+    /// built-in plugin in short calls instead, and gives any other one value a block.
+    fn takes_points(&self) -> bool {
+        false
+    }
+    /// Sets a parameter from sample `offset` of the next block on, like [`Plugin::admit_param`]. Offsets
+    /// don't go back between two `process` calls.
+    fn admit_param_at(&mut self, _offset: usize, id: &str, value: f32) -> ParamAdmission {
+        self.admit_param(id, value)
+    }
     /// The plugin's own text for a parameter value (SoundCraft units); `None` means format it
     /// with [`ParamInfo::format`]. Call it on the main thread, as the plugin formats expect:
     /// the CLAP host answers `None` on any other thread.
@@ -310,6 +324,11 @@ pub trait Plugin: Send {
     /// Processing latency in samples (for delay compensation).
     fn latency(&self) -> usize {
         0
+    }
+    /// The parameters that change [`Plugin::latency`]. Under automation the mixer moves them only
+    /// between blocks, where delay compensation can follow.
+    fn latency_params(&self) -> &'static [&'static str] {
+        &[]
     }
     /// Main-thread time between blocks, for hosted plugins: runs the callbacks the plugin asked
     /// for, restarts it when it asked to, reads its latency again (some plugins only know it
@@ -538,6 +557,24 @@ pub fn midi_to_hz(note: f64) -> f64 {
 #[cfg(test)]
 mod trait_default_tests {
     use super::*;
+
+    /// One left out would slip out of delay compensation inside a block.
+    #[test]
+    fn built_ins_name_every_parameter_that_changes_their_latency() {
+        for info in plugins() {
+            for param in info.params {
+                let mut p = create(info.id).unwrap();
+                p.prepare(48_000.0, 512, 2);
+                let mut latency = |v| {
+                    p.set_param(param.id, v);
+                    p.process(&mut vec![vec![0.0; 512]; 2], 512);
+                    p.latency()
+                };
+                let changes = latency(param.min) != latency(param.max);
+                assert_eq!(changes, p.latency_params().contains(&param.id), "{} {}", info.id, param.id);
+            }
+        }
+    }
 
     #[test]
     fn built_ins_have_no_state_or_editor() {
