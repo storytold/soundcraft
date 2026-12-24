@@ -72,6 +72,7 @@ fn a_key_named_from_its_menu_shows_the_name_on_the_key_and_on_its_step_row() {
         }
     };
     menu(&mut h);
+    assert!(h.state().engine.journal.iter().all(|(id, _)| id != "midi.audition"), "a right-click doesn't play the key");
     h.get_by_label(&format!("Name {note}…")).click();
     h.run_steps(3);
     type_name(&mut h, &note, "Shaker");
