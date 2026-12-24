@@ -515,6 +515,9 @@ mod tests {
             } else {
                 h.get_by_value("Audio Track").click();
                 h.run_steps(2);
+                // Where the list is shorter than its rows, a click on a row that is cut off misses.
+                h.get_by_role_and_label(Role::Button, kind.label()).scroll_to_me();
+                h.run_steps(4);
                 h.get_by_role_and_label(Role::Button, kind.label()).click();
                 h.run_steps(2);
             }
