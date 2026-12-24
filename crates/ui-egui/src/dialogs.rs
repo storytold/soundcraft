@@ -1558,7 +1558,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     // Discarding here is the whole point: carry `replace: true` so `session.open` doesn't refuse it (#2027).
                     let discard = || {
                         let mut params = then.1.clone();
-                        if let Value::Object(map) = &mut params {
+                        if let (true, Value::Object(map)) = (then.0 == "session.open", &mut params) {
                             map.insert("replace".into(), json!(true));
                         }
                         (then.0.clone(), params)
