@@ -176,11 +176,7 @@ impl SoundApp {
             (was_playing && s.edit.insertion_follows_playback, s.edit.scrolling == "after_playback")
         };
         if follow_insertion {
-            let pos = self.engine.transport.position;
-            let edit = &mut self.engine.session_mut().edit;
-            edit.selection = Range::point(pos);
-            // Also while the two aren't linked: Play goes on from there.
-            edit.timeline_selection = edit.selection;
+            self.engine.follow_playback(self.engine.transport.position);
         }
         if after_playback {
             // After Playback never scrolls while playing, so bring the stopped
@@ -484,6 +480,9 @@ impl SoundApp {
         let (midi_range, midi_kind) =
             super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, plan.punch.map(|p| p.end), !ids.is_empty(), midi_confirmed, midi_kind);
+        if !ids.is_empty() || midi_clips > 0 {
+            self.engine.note_pass();
+        }
         self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
             if ids.is_empty() && loop_audio {
                 // Every position after the pre-roll is inside the loop.
@@ -989,6 +988,7 @@ impl SoundApp {
         for t in written {
             let _ = self.engine.execute_merged("mix.automation_mode", &serde_json::json!({"track": t.0, "mode": "latch"}), PASS);
         }
+        self.engine.note_pass();
         self.touched.clear();
         self.touched_sends.clear();
         self.write_pass = crate::WritePass::default();
@@ -1754,6 +1754,59 @@ mod tests {
             edit.loop_record = loop_record;
             app.begin_recording(Vec::new());
             assert_eq!((app.record_start, app.punch, app.sim), (48_000, punch, Some(played)), "{timeline:?}, loop record: {loop_record}");
+        }
+    }
+
+    /// With the selections unlinked and Insertion Follows Playback on, Stop moves the timeline selection too. Undo of a take
+    /// goes back to the range it was recorded over, so Record covers that again. A range marked since the take stays.
+    #[test]
+    fn undo_of_an_unlinked_take_goes_back_to_the_range_that_was_recorded() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        // Each second of playback is 48 000 samples.
+        let (range, other) = (Range::new(96_000, 384_000), Range::new(480_000, 960_000));
+        let go = |app: &mut SoundApp, step: &str| {
+            let mark = |r: Range| ("edit.select", json!({"start": r.start, "end": r.end, "timeline": true}));
+            let (id, params) = match step {
+                "range" => mark(range),
+                "other range" => mark(other),
+                "rename" => ("track.rename", json!({"track": "Keys", "name": "Piano"})),
+                "play" => ("transport.play", json!({})),
+                "stop" => ("transport.stop", json!({})),
+                "undo" => ("edit.undo", json!({})),
+                _ => ("transport.record", json!({})),
+            };
+            app.run(id, params).unwrap();
+            app.handle_transport(0.0);
+            if step == "take" {
+                app.midi_take.push(RecordedMidi { at: app.position() + 1_000, port: 0, status: 0x90, data1: 60, data2: 100 });
+            }
+            app.handle_transport(1.0);
+        };
+        for (steps, back) in [
+            (&["take", "stop", "undo"][..], range),
+            (&["take", "stop", "play", "stop", "undo"], range),
+            (&["take", "stop", "rename", "play", "stop", "undo", "undo"], range),
+            (&["take", "stop", "take", "stop", "undo"], Range::point(144_000)),
+            (&["take", "stop", "take", "stop", "undo", "undo"], range),
+            // Record pressed again ends the take, and playback goes on.
+            (&["take", "record", "stop", "undo"], range),
+            (&["take", "stop", "other range", "undo"], other),
+            (&["take", "stop", "other range", "play", "stop", "undo"], Range::point(528_000)),
+            // Nothing was played in this pass, so the step undone is the edit before it.
+            (&["rename", "record", "stop", "undo"], Range::point(144_000)),
+        ] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+            app.run("mix.record_arm", json!({"value": true})).unwrap();
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+            app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+            go(&mut app, "range");
+            for step in steps {
+                go(&mut app, step);
+            }
+            go(&mut app, "record");
+            assert_eq!((app.record_start, app.punch), (back.start, (!back.is_empty()).then_some(back)), "{steps:?}");
         }
     }
 

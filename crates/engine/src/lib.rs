@@ -33,7 +33,7 @@ mod undo_options;
 
 use serde_json::{Value, json};
 use soundcraft_model::{Clip, Session, Track, TrackHeight, TrackId, ZoomState};
-use soundcraft_time::Samples;
+use soundcraft_time::{Range, Samples};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -489,6 +489,8 @@ struct HistoryEntry {
     /// Tracks whose height edit separates this snapshot from its neighbor.
     /// A cancelled fit can make the heights equal without removing the edit.
     height_boundaries: Vec<TrackId>,
+    /// Of a take or an automation pass: the timeline selection as playback left it (see [`Engine::note_pass`]).
+    played_to: Option<Range>,
 }
 
 /// Per plugin slot (track, insert index or `soundcraft_mix::INSTRUMENT_SLOT`), the generation of
@@ -1281,12 +1283,12 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         let (before, after) = self.keep_options(&cur, &h.before, &h.after);
-        self.keep_timeline_selection(&cur);
+        let played_to = self.keep_timeline_selection(&cur, h.played_to);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
+        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries, played_to });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -1304,12 +1306,12 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         let (after, before) = self.keep_options(&cur, &h.after, &h.before);
-        self.keep_timeline_selection(&cur);
+        let played_to = self.keep_timeline_selection(&cur, h.played_to);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
+        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries, played_to });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -1365,12 +1367,38 @@ impl Engine {
         (want, current)
     }
 
-    /// Unlinked, no edit moves the timeline selection, which Play and Record go by: Undo and Redo leave it as it is now.
-    fn keep_timeline_selection(&mut self, from: &Session) {
+    /// Unlinked, no edit moves the timeline selection, which Play and Record go by: Undo and Redo leave it as it is now. Only
+    /// a take or an automation pass takes it along, while it is still as playback left it (`played_to`). Return what that is
+    /// for the way back.
+    fn keep_timeline_selection(&mut self, from: &Session, played_to: Option<Range>) -> Option<Range> {
         let (now, then) = (from.edit.timeline_selection, &self.doc.edit);
+        if played_to == Some(now) {
+            return Some(then.timeline_selection);
+        }
         if !then.link_timeline_edit && then.timeline_selection != now {
             Arc::make_mut(&mut self.doc).edit.timeline_selection = now;
         }
+        None
+    }
+
+    /// The newest undo step is a take or an automation pass. Its Undo goes back to the range it covered, although Stop moves
+    /// the timeline selection ([`Engine::follow_playback`]). A place marked since the step began stays.
+    pub fn note_pass(&mut self) {
+        let covered = self.doc.edit.timeline_selection;
+        if let Some(step) = self.undo.last_mut().filter(|step| step.doc.edit.timeline_selection == covered) {
+            step.played_to = Some(covered);
+        }
+    }
+
+    /// Insertion Follows Playback: the insertion point goes where playback stopped, and the timeline selection with it, also
+    /// while the two aren't linked, as Play goes on from there.
+    pub fn follow_playback(&mut self, at: Samples) {
+        let (from, to) = (self.doc.edit.timeline_selection, Range::point(at));
+        if let Some(left) = self.undo.iter_mut().rev().find_map(|step| step.played_to.as_mut()).filter(|left| **left == from) {
+            *left = to;
+        }
+        let edit = &mut self.session_mut().edit;
+        (edit.selection, edit.timeline_selection) = (to, to);
     }
 
     /// Undo and Redo revert edits, not the view: the horizontal zoom, the scroll, Zoom Toggle (with
@@ -1458,7 +1486,15 @@ impl Engine {
         // The clips that the edit took out leave no Clip Effects behind. Undo has them in `before`.
         clip_effects::forget_gone(&before, &mut self.doc);
         let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, before: from, after: to, height_boundaries: Vec::new() });
+        self.undo.push(HistoryEntry {
+            label: label.to_string(),
+            doc: before,
+            gens,
+            before: from,
+            after: to,
+            height_boundaries: Vec::new(),
+            played_to: None,
+        });
         let excess = self.undo.len().saturating_sub(self.history_limit);
         if let Some(key) = self.merge_capture.take() {
             // A gesture's first step: keep what it displaces, for a cancel to put back.

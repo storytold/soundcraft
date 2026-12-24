@@ -199,6 +199,22 @@ mod tests {
         }
     }
 
+    /// Stop moved the unlinked timeline selection after a take. Undo takes that back with the take, and Redo does it again.
+    #[test]
+    fn undo_and_redo_of_a_take_go_between_its_range_and_where_stop_went() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
+        let (range, stopped) = (Range::new(48_000, 96_000), Range::point(72_000));
+        e.execute("edit.select", &json!({"start": range.start, "end": range.end, "timeline": true})).unwrap();
+        e.execute("track.rename", &json!({"track": "Kick", "name": "A step for the take"})).unwrap();
+        e.note_pass();
+        e.follow_playback(stopped.start);
+        for (id, played) in [("edit.undo", range), ("edit.redo", stopped), ("edit.undo", range)] {
+            e.execute(id, &json!({})).unwrap();
+            assert_eq!(crate::playback_range(e.session()), played, "{id}");
+        }
+    }
+
     #[test]
     fn unlinked_counters_and_steps_go_on_inside_the_timeline_selection() {
         let mut e = Engine::default();

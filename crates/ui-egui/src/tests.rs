@@ -3360,6 +3360,39 @@ fn a_looped_latch_pass_touched_in_two_rounds_is_one_undo_step() {
     assert_eq!(app.engine.undo_history().len(), undo + 1, "the pass and its touches are one undo step");
 }
 
+/// With the selections unlinked and Insertion Follows Playback on, Undo of an automation pass goes back to the range it went
+/// over, so Play plays that again. After an edit, or a locate since the pass, it leaves where playback stopped.
+#[test]
+fn undo_of_an_unlinked_pass_goes_back_to_the_range_that_was_played() {
+    for (step, goes_back) in [("a ride", true), ("a ride, then a locate", false), ("an edit before", false)] {
+        let (mut app, kick, sec) = kick_ride("touch");
+        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+        let range = soundcraft_time::Range::new(2 * sec, 6 * sec);
+        app.run("edit.select", json!({"start": range.start, "end": range.end, "timeline": true})).unwrap();
+        app.run("track.rename", json!({"track": "Snare", "name": "Rim"})).unwrap();
+        let steps = app.engine.undo_history().len();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 20);
+        if step != "an edit before" {
+            grab_fader(&mut app, kick, -30.0);
+            play_frames(&mut app, 2);
+            let_go(&mut app);
+            play_frames(&mut app, 10);
+        }
+        if step == "a ride, then a locate" {
+            app.run("transport.locate", json!({"at": 8 * sec})).unwrap();
+            play_frames(&mut app, 2);
+        }
+        let stopped = soundcraft_time::Range::point(stop_pass(&mut app));
+        assert_eq!(app.engine.undo_history().len(), steps + usize::from(step != "an edit before"), "{step}");
+        let played = |app: &SoundApp| soundcraft_engine::playback_range(app.engine.session());
+        assert_eq!(played(&app), stopped, "{step}");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(played(&app), if goes_back { range } else { stopped }, "{step}");
+    }
+}
+
 /// Letting go in Touch and stopping before the next write still ends the lane at the stop point
 /// and steps back to the old curve just after it.
 #[test]
