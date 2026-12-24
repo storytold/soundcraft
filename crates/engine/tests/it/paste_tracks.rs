@@ -118,3 +118,39 @@ fn repeat_to_fill_checks_only_the_clips_it_places() {
     assert!(got.is_err(), "a MIDI clip inside the range onto an audio track must be refused, got {got:?}");
     assert_eq!(r.e.session().tracks, before.tracks);
 }
+
+/// The pause between two copied clips is part of what was copied: pasted over other material, it is silent there too. What
+/// lies before the first pasted clip and after the last one stays, and so does a locked clip.
+#[test]
+fn a_paste_clears_the_gaps_between_its_clips() {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let b = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("B"));
+    for (t, start, len) in [(a, 1_000, 1_000), (a, 4_000, 1_000), (b, 0, 100_000)] {
+        let id = s.new_clip_id();
+        ops::place_clip(&mut s, t, Clip::audio(id, "c", SourceId(1), 0, start, len));
+    }
+    let mut e = Engine::new(s);
+    let spans = |e: &Engine| e.session().track(b).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>();
+    let whole = spans(&e);
+    e.execute("edit.copy", &json!({"tracks": [a.0], "start": 0, "end": 6_000})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": [b.0], "at": 10_000})).unwrap();
+    assert_eq!(spans(&e), [(0, 11_000), (11_000, 12_000), (14_000, 15_000), (15_000, 100_000)]);
+    assert!(e.undo());
+    assert_eq!(spans(&e), whole);
+
+    // Two repeats: the pause between them is silent as well.
+    e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [b.0], "start": 10_000, "end": 22_000})).unwrap();
+    assert_eq!(spans(&e), [(0, 11_000), (11_000, 12_000), (14_000, 15_000), (17_000, 18_000), (20_000, 21_000), (21_000, 100_000)]);
+    assert!(e.undo());
+
+    // The range ends in the pause of the second repeat: silent up to there.
+    e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [b.0], "start": 10_000, "end": 19_000})).unwrap();
+    assert_eq!(spans(&e), [(0, 11_000), (11_000, 12_000), (14_000, 15_000), (17_000, 18_000), (19_000, 100_000)]);
+    assert!(e.undo());
+
+    let id = e.session().track(b).unwrap().clips()[0].id;
+    e.execute("clip.time_lock", &json!({"clips": [id.0]})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": [b.0], "at": 10_000})).unwrap();
+    assert!(spans(&e).contains(&whole[0]), "{:?}", spans(&e));
+}
