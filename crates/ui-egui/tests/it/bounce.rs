@@ -682,8 +682,18 @@ fn space_stops_playback_while_the_mix_is_being_written() {
     let app = h.state_mut();
     assert!(app.is_playing());
     soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
-    enter_publication(app);
-    h.key_press(egui::Key::Space);
+    let mut frames = 0;
+    while !h.state().bounce.as_ref().is_some_and(|job| job.is_publishing()) {
+        assert!(h.state().bounce.is_some(), "{}", h.state().ui.status);
+        h.step();
+        frames += 1;
+        assert!(frames < MAX_FRAMES);
+    }
+    // Only the UI pass takes the key: `logic` polls the worker, and could end the publication first.
+    let space = egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let ctx = h.ctx.clone();
+    ctx.run_ui(egui::RawInput { events: vec![space], ..Default::default() }, |ui| h.state_mut().ui(ui)).textures_delta.clear();
+    assert!(h.state().bounce.as_ref().is_some_and(|job| job.is_publishing()));
     h.run_steps(2);
     assert!(!h.state().is_playing(), "Space did not stop playback: {}", h.state().ui.status);
     finish_bounce(&mut h);
