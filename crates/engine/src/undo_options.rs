@@ -4,8 +4,10 @@
 use soundcraft_model::{AutomationKind, EditState};
 use soundcraft_time::Samples;
 
-/// The flags of the `options.*` toggles in `cmd/setup_more.rs`, and of `automation.enable`.
-const FLAGS: [&str; 17] = [
+/// Flags for the `options.*` toggles in `cmd/setup_more.rs`, the Groups list filters and `automation.enable`.
+const FLAGS: [&str; 19] = [
+    "groups_display_edit",
+    "groups_display_mix",
     "options.destructive_punch",
     "options.transport_online",
     "options.dynamic_transport",
@@ -44,7 +46,7 @@ fn fold_change<T: Clone + PartialEq>(start: &mut T, end: &mut T, before: &T, aft
 
 macro_rules! options {
     ($($field:ident: $ty:ty),* $(,)?) => {
-        /// The settings the `options.*` commands and `automation.enable` change.
+        /// The settings for Options, the Groups list and enabled automation parameters.
         #[derive(Debug, Clone, PartialEq)]
         pub(crate) struct Options {
             $($field: $ty,)*
