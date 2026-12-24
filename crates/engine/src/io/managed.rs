@@ -6,7 +6,7 @@
 //! unverified MXF lookup searches them. Saved digests can use the last scan.
 
 mod verified;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,6 +30,11 @@ pub struct Settings {
     pub preferred: Option<PathBuf>,
     /// The folder recordings are made in, instead of the session's own.
     pub record_to: Option<PathBuf>,
+    /// Where the drive of each folder was mounted when it was last seen, for the folders on a
+    /// drive mounted in a folder ([`super::mount_of`]). An unplugged drive can leave that mount point
+    /// behind as an ordinary folder on the system disk, which this tells from the Media Folder.
+    /// SoundCraft fills it in: `media.configure` ignores what it is given here.
+    pub mounts: BTreeMap<PathBuf, PathBuf>,
 }
 
 fn error(e: impl std::fmt::Display) -> EngineError {
@@ -66,7 +71,57 @@ impl Settings {
         if !self.enabled || !self.folders.iter().any(|f| f == folder) {
             return Err(error(format!("{}: not one of the Media Folders in use", folder.display())));
         }
-        super::check_folder(folder)
+        super::check_folder(folder)?;
+        if let Some(folder) = self.away_at(folder) {
+            return Err(error(format!(
+                "the Media Folder isn't connected: {}. Its drive is away and left a folder with the same name on this computer. Connect the drive. If it still isn't found, move that folder somewhere else and connect the drive again. Or, to use the folder that is there now, remove it from the Media Folders and add it again",
+                folder.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether Media Folder `folder` was on a drive that isn't mounted now, whatever is at its
+    /// path. A folder never seen on one is taken as it is, unless it is inside one whose drive is
+    /// away: then it is part of what that drive left behind.
+    pub(crate) fn drive_away(&self, folder: &Path) -> bool {
+        self.away_at(folder).is_some()
+    }
+
+    /// The Media Folder whose drive is away, `folder` or the innermost one around it that was seen on
+    /// a drive, by its name or by where a link leads. That one is removed and added again to use what is there now.
+    fn away_at(&self, folder: &Path) -> Option<&PathBuf> {
+        let here = super::resolved(folder);
+        let around =
+            self.mounts.iter().map(|(f, mount)| (f, super::resolved(f), mount)).filter(|(f, at, _)| folder.starts_with(f) || here.starts_with(at));
+        let (at, _, mount) = around.max_by_key(|(f, at, _)| (at.components().count(), *f == folder))?;
+        if super::mount_of(mount).as_ref() == Some(mount) {
+            return None;
+        }
+        // Another drive can be mounted inside the folder that was left behind.
+        let other = at != folder && super::mount_of(folder).is_some_and(|m| m.starts_with(mount));
+        (!other).then_some(at)
+    }
+
+    /// Remember the drive Media Folder `folder` is on, for [`Settings::drive_away`]. While that
+    /// drive is away, what is remembered stays.
+    pub fn remember_drive(&mut self, folder: &Path) {
+        if !self.drive_away(folder)
+            && let Some(mount) = super::mount_of(folder)
+        {
+            self.mounts.insert(folder.to_owned(), mount);
+        }
+    }
+
+    /// These settings, checked, to use instead of `old`. The drives of the folders in both stay
+    /// remembered; a folder that is new is taken as it is now.
+    pub fn replacing(mut self, old: &Settings) -> Result<Settings> {
+        self.validate()?;
+        self.mounts = old.mounts.iter().filter(|(f, _)| self.folders.contains(f)).map(|(f, m)| (f.clone(), m.clone())).collect();
+        for folder in self.folders.clone() {
+            self.remember_drive(&folder);
+        }
+        Ok(self)
     }
 
     /// Whether `path` is inside a Media Folder that is in use.
@@ -97,9 +152,31 @@ impl Settings {
     }
 
     /// [`Settings::holds`] for a path that is already real (links followed): it isn't checked
-    /// again as text, where a mapped drive's real path names its share.
+    /// again as text, where a mapped drive's real path names its share. What is in the folder a
+    /// drive that is away left behind isn't in the Media Folder, nor in one around it.
     fn holds_resolved(&self, resolved: &Path) -> bool {
-        self.enabled && self.folders.iter().any(|f| super::canonical_path(f).is_ok_and(|f| resolved.starts_with(f)))
+        self.enabled && self.around(resolved).is_some_and(|f| !self.drive_away(f))
+    }
+
+    /// The innermost Media Folder around `resolved`, a real path.
+    fn around(&self, resolved: &Path) -> Option<&PathBuf> {
+        self.folders
+            .iter()
+            .filter_map(|f| super::canonical_path(f).ok().filter(|real| resolved.starts_with(real)).map(|real| (real, f)))
+            .max_by_key(|(real, _)| real.components().count())
+            .map(|(_, f)| f)
+    }
+
+    /// Whether `path` is in the folder left at a Media Folder's path by its drive, which is away.
+    pub(crate) fn left_behind(&self, path: &Path) -> bool {
+        self.enabled
+            && !self.mounts.is_empty()
+            && super::canonical_path(path).ok().and_then(|path| self.around(&path)).is_some_and(|f| self.drive_away(f))
+    }
+
+    /// The Media Folder the catalog lists the file at `path` under: the innermost one around it.
+    fn folder_of(&self, path: &Path) -> Option<&PathBuf> {
+        self.folders.iter().filter(|f| path.starts_with(f)).max_by_key(|f| f.components().count())
     }
 }
 
@@ -238,12 +315,14 @@ impl Finder {
     /// A rejected AAF hint survives in the session path, even outside the catalog.
     /// It can veto a substitution, never supply playback outside the Media Folders.
     /// A hint refused by the host path resolver is absent. Never open its raw text.
+    /// What a drive that is away left at the saved path isn't the recording, so it vetoes nothing.
     pub(crate) fn find_saved(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>, saved: Option<&Path>) -> Result<(PathBuf, [u8; 32])> {
         let (path, digest) = self.find(identity, expected)?;
         if expected.is_none()
             && let MediaIdentity::Mxf { file_package_umid, .. } = identity
             && let Some(saved) = saved
             && path != saved
+            && !self.settings.left_behind(saved)
         {
             file_access::check_read(saved).map_err(error)?;
             if saved.try_exists().map_err(error)? {
@@ -358,7 +437,10 @@ impl Finder {
         let candidates = catalog.lookup(key(identity)).map_err(error)?.candidates;
         // A folder removed since the last search is out of it at once.
         let listed = |root: &Path| self.settings.folders.iter().any(|f| f.components().eq(root.components()));
-        let candidates: Vec<_> = candidates.into_iter().filter(|c| listed(&c.root) && c.media.kind == MediaKind::Audio).collect();
+        // What a drive that is away left at its path was searched too, but isn't the Media Folder's.
+        // A copy last seen on the drive itself is offline, and stays known.
+        let left_behind = |c: &Candidate| c.availability != Availability::Offline && self.settings.drive_away(&c.root);
+        let candidates: Vec<_> = candidates.into_iter().filter(|c| listed(&c.root) && c.media.kind == MediaKind::Audio && !left_behind(c)).collect();
         if unverified && let Some(copy) = candidates.iter().find(|c| matches!(c.availability, Availability::Stale | Availability::Unavailable(_))) {
             return Err(error(format!("conflict: {} could not be verified. Scan the Media Folders again", copy.path.display())));
         }
@@ -632,8 +714,14 @@ impl Refresh {
 
     fn scan(self, mut cancelled: impl FnMut() -> bool) -> Result<Refreshed> {
         let (mut catalog, _) = open_catalog(self.index.as_deref())?;
+        // Every Media Folder is given, also one whose drive is away: the catalog forgets the others.
         let report = catalog.scan(&self.settings.folders, ScanMode::Incremental, &mut cancelled).map_err(error)?;
-        let files = catalog.inventory().map_err(error)?;
+        let mut files = catalog.inventory().map_err(error)?;
+        let mut offline = report.offline_roots;
+        // These were searched as they are now: what was found is what the drive left behind.
+        let away: Vec<_> = self.settings.folders.iter().filter(|f| self.settings.drive_away(f) && !offline.contains(f)).cloned().collect();
+        files.retain(|(_, path, _)| !self.settings.folder_of(path).is_some_and(|f| away.contains(f)));
+        offline.extend(away);
         let files = files.into_iter().map(|(_, path, m)| MediaFile { path, audio: m.kind == MediaKind::Audio, codec: m.codec }).collect();
         let mut finder = Finder { settings: self.settings, index: self.index, catalog: Some(Ok(catalog)), scanned: true, import_root: None };
         let mut found = Vec::new();
@@ -679,7 +767,7 @@ impl Refresh {
         Ok(Refreshed {
             files,
             rejected: report.rejected.into_iter().map(|(p, why)| format!("{}: {why}", p.display())).collect(),
-            offline: report.offline_roots,
+            offline,
             rate: self.rate,
             found,
         })
