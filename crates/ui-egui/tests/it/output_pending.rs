@@ -39,6 +39,14 @@ fn the_app_says_the_device_has_not_answered_and_takes_it_up_when_it_does() {
     assert!(frames_until(&mut app, |app| app.ui.status.contains("has not answered yet")), "status: {}", app.ui.status);
     let r = app.run("ui.audio_device", json!({})).unwrap();
     assert_eq!((&r["device"]["silent"], &r["device"]["pending"]), (&json!(true), &json!(true)), "{r}");
+    // The audio system is not asked to list its devices while it has not answered.
+    let r = app.run("ui.audio_device", json!({"list": true})).unwrap();
+    assert!(r["systems"].is_null(), "{r}");
+    // The setup commands tell the silent clock of an outstanding answer from a final one.
+    for command in ["setup.playback_engine", "setup.hardware"] {
+        let r = app.run(command, json!({})).unwrap();
+        assert_eq!((&r["applied"], &r["pending"]), (&json!(false), &json!(true)), "{command}: {r}");
+    }
 
     answer.send(true).unwrap();
     assert!(frames_until(&mut app, |app| app.player().is_some_and(|p| !p.silent)), "the device that answered is not in use");
@@ -47,6 +55,8 @@ fn the_app_says_the_device_has_not_answered_and_takes_it_up_when_it_does() {
     let device = &r["device"];
     assert_eq!((&device["name"], &device["id"]), (&json!("Late device"), &json!("late")), "{r}");
     assert_eq!((&device["silent"], &device["pending"]), (&json!(false), &json!(false)), "{r}");
+    let r = app.run("setup.playback_engine", json!({})).unwrap();
+    assert_eq!((&r["applied"], &r["pending"]), (&json!(true), &json!(false)), "{r}");
 }
 
 #[test]
@@ -57,6 +67,8 @@ fn a_device_that_answers_that_it_cannot_open_leaves_the_silent_clock_and_says_so
     assert!(frames_until(&mut app, |app| app.ui.status.contains("cannot be opened")), "status: {}", app.ui.status);
     let player = app.player().unwrap();
     assert!(player.silent && !player.output_pending());
+    let r = app.run("setup.playback_engine", json!({})).unwrap();
+    assert_eq!((&r["applied"], &r["pending"]), (&json!(false), &json!(false)), "{r}");
 }
 
 #[test]

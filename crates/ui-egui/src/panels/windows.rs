@@ -594,10 +594,16 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
 }
 
 /// The audio systems as last enumerated (enumerating probes devices: done when the window opens
-/// and on Refresh, not every frame).
-fn audio_systems(ctx: &egui::Context, refresh: bool) -> Arc<Vec<AudioSystem>> {
+/// and on Refresh, not every frame). While the output device has not answered (`blocked`) the audio
+/// system may be stuck, and enumerating asks it on the UI thread: the list as last enumerated, else
+/// none, until the device has answered.
+fn audio_systems(ctx: &egui::Context, refresh: bool, blocked: bool) -> Arc<Vec<AudioSystem>> {
     let id = egui::Id::unique("audio_systems");
-    if !refresh && let Some(s) = ctx.data(|d| d.get_temp::<Arc<Vec<AudioSystem>>>(id)) {
+    let cached = ctx.data(|d| d.get_temp::<Arc<Vec<AudioSystem>>>(id));
+    if blocked {
+        return cached.unwrap_or_default();
+    }
+    if !refresh && let Some(s) = cached {
         return s;
     }
     let s = Arc::new(soundcraft_playback::devices::audio_systems());
@@ -778,7 +784,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     };
     let mut refresh = false;
     let mut apply = false;
-    let systems = audio_systems(ctx, false);
+    let waiting = app.player().is_some_and(soundcraft_playback::Player::output_pending);
+    let systems = audio_systems(ctx, false, waiting);
     win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
         let t = Tokens::current();
         egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
@@ -823,7 +830,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button(crate::localization::text("Refresh devices")).clicked() {
+            if ui.add_enabled(!waiting, egui::Button::new(crate::localization::text("Refresh devices"))).clicked() {
                 refresh = true;
             }
             let changed = draft != app.ui.audio;
@@ -910,7 +917,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         midi_inputs(app, ui);
     });
     if refresh {
-        audio_systems(ctx, true);
+        audio_systems(ctx, true, waiting);
     }
     if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
         app.ui.status = e;
@@ -946,7 +953,9 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
     serde_json::to_value(load).map_err(|e| e.to_string())
 }
 
-/// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
+/// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices (`systems` is
+/// null while the output device has not answered yet: the audio system may be stuck, so it is not
+/// asked to list them);
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
 /// the choice and reopens the devices. Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
@@ -991,7 +1000,10 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         "latency": latency_json(app),
     });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
-        out["systems"] = json!(soundcraft_playback::devices::audio_systems());
+        // Not while the output device has not answered: the audio system may be stuck, and
+        // listing asks it on the UI thread. `systems` is null until the device has answered.
+        let pending = app.player().is_some_and(soundcraft_playback::Player::output_pending);
+        out["systems"] = if pending { Value::Null } else { json!(soundcraft_playback::devices::audio_systems()) };
     }
     Ok(out)
 }
@@ -1081,7 +1093,9 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// (true when the output is open in Device default mode, with no fixed size chosen), a
 /// `buffer_note` when that is not the chosen size (`input_buffer_note` for the open input), its
 /// sample rate, the reported output and input `latency`, and delay compensation. `applied` is
-/// true only when an audio device is open.
+/// true only when an audio device is open. `pending` is true while the output device has not
+/// answered yet (as in `ui.audio_device`): `applied: false` then is not final, the device is taken
+/// up when it answers.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -1114,6 +1128,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     };
     Ok(json!({
         "applied": applied,
+        "pending": app.player.as_ref().is_some_and(soundcraft_playback::Player::output_pending),
         "device": device,
         // Which one is open when two have that name, or when the default replaced the chosen one.
         "device_id": app.player.as_ref().map(|player| &player.device_id),
