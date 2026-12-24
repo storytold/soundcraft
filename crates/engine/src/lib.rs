@@ -1466,16 +1466,15 @@ impl Engine {
     }
 
     /// Undo and Redo went from `cur`, with its `gens`, to the document as it is now. A plugin that
-    /// `cur` didn't have, or had at another width, is made again from what the document stores: that
-    /// is all its instance holds, whatever the one before it was set to.
+    /// `cur` didn't have is made again from what the document stores: that is all its instance holds,
+    /// whatever the one before it was set to. One made again only for another width goes on from the
+    /// settings of the one before it.
     fn forget_dropped_plugins(&mut self, cur: &Session, gens: &StateGenerations) {
-        let format = |s: &Session, track| s.track(track).map(|t| t.format);
         for (&(track, slot, generation), known) in &mut self.known_states {
             let now = self.state_gens.get(&(track, slot)).copied().unwrap_or(0);
             let Some(plugin) = freeze::plugin(&self.doc, track, slot).filter(|_| now == generation) else { continue };
             let kept = gens.get(&(track, slot)).copied().unwrap_or(0) == generation
-                && freeze::plugin(cur, track, slot).is_some_and(|p| p.plugin == plugin.plugin)
-                && format(cur, track) == format(&self.doc, track);
+                && freeze::plugin(cur, track, slot).is_some_and(|p| p.plugin == plugin.plugin);
             if !kept {
                 let (params, state) = plugin_settings(plugin);
                 *known = KnownStates::from([(params, std::collections::HashSet::from([state]))]);

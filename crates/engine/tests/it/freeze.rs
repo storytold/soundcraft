@@ -277,6 +277,16 @@ fn a_freeze_from_before_an_edit_in_the_plugin_does_not_stay() {
     assert!(e.undo());
     assert!(!keys(&e).frozen);
 
+    // Nor at another width: the instance made again for it goes on from the settings of now.
+    let mut e = demo_engine();
+    read(&mut e, "one", false);
+    freeze(&mut e, &name);
+    let format = if keys(&e).format == soundcraft_model::ChannelFormat::Mono { "stereo" } else { "mono" };
+    e.execute("track.change_width", &json!({"tracks": [name.as_str()], "format": format})).unwrap();
+    read(&mut e, "two", true);
+    assert!(e.undo());
+    assert!(!keys(&e).frozen);
+
     // Set back by hand to what the session holds after an undo, then a redo to the other freeze.
     let mut e = demo_engine();
     read(&mut e, "one", false);
