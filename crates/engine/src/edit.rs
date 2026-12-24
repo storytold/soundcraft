@@ -1367,16 +1367,24 @@ fn move_clips_with(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tra
     // Every span is left before any is written, so a move that overlaps its old place keeps its curve.
     let mut left: Vec<TrackId> = curves.iter().map(|(t, ..)| *t).collect();
     left.dedup();
-    // What the other track can't take stays on this one; on its own track a clip keeps every curve.
+    // What the other track can't take stays on this one, whole; on its own track a clip keeps every curve.
+    // Only a lane with a point inside a span that leaves counts as left out: the others had nothing to carry.
+    let mut stays: HashSet<(TrackId, AutoParam)> = HashSet::new();
     let mut left_out = LeftOut::new();
     for t in left {
         let to = lands(dest, t);
         let stay = if to != t { refused_lanes(s, (t, to)) } else { HashSet::new() };
-        flatten_spans(s, t, curves.iter().filter(|(c, ..)| *c == t).map(|(_, start, end, _)| (*start, *end)).collect(), &HashSet::new(), &stay);
-        left_out.extend(stay.into_iter().map(|param| (t, param)));
+        let spans: Vec<(Samples, Samples)> = curves.iter().filter(|(c, ..)| *c == t).map(|(_, start, end, _)| (*start, *end)).collect();
+        if let Some(track) = s.track(t) {
+            let carried = track.automation.iter().filter(|l| stay.contains(&l.param));
+            let carried = carried.filter(|l| l.points.iter().any(|p| spans.iter().any(|(a, b)| p.at >= *a && p.at < *b)));
+            left_out.extend(carried.map(|l| (t, l.param.clone())));
+        }
+        flatten_spans(s, t, spans, &HashSet::new(), &stay);
+        stays.extend(stay.into_iter().map(|param| (t, param)));
     }
     for (t, start, end, lanes) in &curves {
-        for (param, curve) in lanes.iter().filter(|(param, _)| !left_out.contains(&(*t, param.clone()))) {
+        for (param, curve) in lanes.iter().filter(|(param, _)| !stays.contains(&(*t, param.clone()))) {
             write_curve_unlocked(s, lands(dest, *t), param, start.saturating_add(delta), end.saturating_sub(*start), curve, &HashSet::new());
         }
     }

@@ -170,6 +170,22 @@ fn a_paste_leaves_out_automation_of_a_parameter_the_plugin_there_does_not_automa
     assert_eq!(r, json!({"pasted": 1, "skipped_lanes": 1}));
 }
 
+/// A lane with breakpoints only away from the clip has nothing of the clip's to leave out, in a move or a paste.
+#[test]
+fn a_lane_with_no_breakpoint_under_the_clip_is_not_reported_as_left_out() {
+    let (mut e, [from, to], _) = a_clip_with_plugin_automation_beside_the_fixture();
+    let s = e.session_mut();
+    let later = s.new_clip_id();
+    s.track_mut(from).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(later, "dc", SourceId(77), 0, 2000, 1000));
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 2000, "end": 3000})).unwrap();
+    let r = e.execute("edit.paste", &json!({"tracks": [to.0], "at": 5000})).unwrap();
+    assert_eq!(r, json!({"pasted": 1, "skipped_lanes": 0}));
+    let r = e.execute("edit.move_clips", &json!({"clips": [later.0], "track": to.0, "by": 0})).unwrap();
+    assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(0)));
+    // What the plugin can't take stays on the track the clip left.
+    assert_eq!(mode_and_gain_points(&e, from, 0)[0], Some(1));
+}
+
 /// The fixture's own instrument automates all it has, so the gain stands in for one here.
 #[test]
 fn a_paste_leaves_out_automation_of_a_parameter_the_instrument_there_does_not_automate() {

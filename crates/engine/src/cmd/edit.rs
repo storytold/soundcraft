@@ -450,7 +450,12 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         if follow && let Some(lanes) = from.get(i) {
             for l in lanes.iter().filter(|l| !l.points.is_empty()) {
                 if s.track(*t).is_some_and(|tr| super::not_automatable(tr, &l.param).is_some()) {
-                    skipped_lanes += 1;
+                    // A curve covers every lane with any breakpoint; only a lane with a breakpoint
+                    // inside the copied range had automation to leave out.
+                    let inside = cb.automation.get(i).is_some_and(|a| a.iter().any(|m| m.param == l.param && !m.points.is_empty()));
+                    if !curve || inside {
+                        skipped_lanes += 1;
+                    }
                     continue;
                 }
                 if !curve {
