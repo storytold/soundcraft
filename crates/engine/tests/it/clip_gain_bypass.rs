@@ -112,6 +112,25 @@ fn pieces_copies_and_files_keep_the_bypass() {
 }
 
 #[test]
+fn a_clip_with_clip_effects_too_repeats_whole_with_both_and_in_no_piece() {
+    let (mut e, track, clip) = quiet();
+    bypass(&mut e, clip);
+    e.execute("clip.effects_set", &json!({"clips": [clip], "params": {"gain": -6.0}})).unwrap();
+    let before = e.session().clone();
+    let part = json!({"tracks": [track], "start": 12_000, "end": 60_000, "count": 2});
+    assert!(e.execute("edit.repeat", &part).is_err(), "Clip Effects belong to the whole clip");
+    assert_eq!(*e.session(), before, "the refused repeat changes nothing");
+
+    e.execute("edit.repeat", &json!({"tracks": [track], "start": 0, "end": 48_000, "count": 2})).unwrap();
+    let s = e.session();
+    assert_eq!(s.all_clips().count(), 3);
+    for c in s.all_clips() {
+        assert!(clip_gain_bypassed(s, c.id), "the clip at {} lost the bypass", c.start);
+        assert_eq!(s.edit.values.get(&format!("clip_fx.{}.gain", c.id.0)), Some(&-6.0), "the clip at {} lost its Clip Effects", c.start);
+    }
+}
+
+#[test]
 fn processing_a_clip_renders_what_is_heard_and_keeps_the_bypassed_gain() {
     for (command, params) in [
         ("clip.effects_render", json!({})),
