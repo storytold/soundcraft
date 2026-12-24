@@ -2033,6 +2033,51 @@ fn foreign_mxf_hint_recovers_by_package_on_open_and_refresh() {
     }
 }
 
+/// The file in the chosen folder is the recording, but not as long as the AAF says, so it can't be
+/// used. Another copy from the Media Folders with other audio doesn't quietly take its place.
+#[cfg(any(unix, windows))]
+#[test]
+fn an_unusable_mxf_in_the_chosen_folder_is_still_checked_against_the_media_folders() {
+    let (f, mut e, args) = direct_mxf();
+    let direct = f.dir.join("Media/Dialogue.A1.mxf");
+    let catalog = std::path::absolute(f.dir.join("Catalog")).unwrap();
+    std::fs::create_dir(&catalog).unwrap();
+    std::fs::rename(f.dir.join("Media/other.mxf"), catalog.join("other.mxf")).unwrap();
+    e.execute("media.configure", &json!({"enabled":true,"folders":[catalog]})).unwrap();
+    std::fs::write(&direct, recordings_with_frames(&f, 1_000)(0, 1)).unwrap();
+    let import = |e: &mut Engine| {
+        let preview = e.execute("file.preview_aaf", &args).unwrap();
+        let plan = json!({"plan":preview["plan"],"media_dir":args["media_dir"],"selected":[0]});
+        e.execute("file.import_aaf", &plan).unwrap()["offline"].to_string()
+    };
+    let offline = import(&mut e);
+    assert!(offline.contains("conflict"), "{offline}");
+    assert!(e.session().pool.is_empty());
+    e.execute("edit.undo", &json!({})).unwrap();
+    // A copy cut off partway through its audio still names the recording, so it counts as a conflict too.
+    let whole = recordings(&f)(0, 1);
+    std::fs::write(&direct, &whole[..whole.len() * 3 / 4]).unwrap();
+    let offline = import(&mut e);
+    assert!(offline.contains("conflict"), "{offline}");
+    assert!(e.session().pool.is_empty());
+    e.execute("edit.undo", &json!({})).unwrap();
+    // Another recording, a damaged file or none at all in the chosen folder doesn't rule out the copy.
+    for bytes in [Some(recordings(&f)(1, 1)), Some(b"not an MXF".to_vec()), None] {
+        match bytes {
+            Some(bytes) => std::fs::write(&direct, bytes).unwrap(),
+            None => std::fs::remove_file(&direct).unwrap(),
+        }
+        assert_eq!(import(&mut e), "[]");
+        assert!(!e.session().pool.is_empty());
+        e.execute("edit.undo", &json!({})).unwrap();
+    }
+    // Something there that can't be opened could be the recording: no copy takes its place.
+    std::fs::create_dir(&direct).unwrap();
+    let offline = import(&mut e);
+    assert_ne!(offline, "[]");
+    assert!(e.session().pool.is_empty());
+}
+
 /// Writes `doc` as an OMF with the shared writer (the one OMF export uses) and returns its path.
 fn write_omf(f: &DocAaf, doc: &craft_aaf::model::Document) -> PathBuf {
     let identity =
