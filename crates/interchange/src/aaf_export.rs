@@ -406,7 +406,7 @@ impl<'a> Builder<'a> {
 
     fn track(&mut self, track: &'a Track, out: &mut Vec<CTrack>) {
         if track.playlists.iter().enumerate().any(|(i, p)| i != track.active_playlist && !p.clips.is_empty()) {
-            self.notes.add("Only the active playlist was exported", &track.name);
+            self.missing.add("Only the active playlist was exported", &track.name);
         }
         let mut clips: Vec<&Clip> = track.playlists.get(track.active_playlist).map(|p| p.clips.iter().collect()).unwrap_or_default();
         clips.sort_by_key(|c| (c.start, c.id.0));
@@ -504,7 +504,7 @@ impl<'a> Builder<'a> {
             .chain(session.room_tone.map(|tone| tone.source))
             .collect();
         for source in session.sources.iter().filter(|s| !used.contains(&s.id)) {
-            self.notes.add("Recordings that are on no track were left out", &source.name);
+            self.missing.add("Recordings that are on no track were left out", &source.name);
         }
     }
 

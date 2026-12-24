@@ -1066,3 +1066,18 @@ fn a_tempo_change_is_named() {
     assert!(notes(&reply).contains("tempo map"), "{reply}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Audio that is only on another playlist or in the Clip List is why nothing came out, so the refusal says so.
+#[test]
+fn a_song_whose_audio_is_out_of_reach_says_where_it_is() {
+    let dir = scratch("out-of-reach");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    let refusal = |e: &mut Engine| e.execute("file.export_aaf", &json!({"path": dir.join("a.aaf"), "audio": "embedded"})).unwrap_err().to_string();
+    e.execute("track.playlist_new", &json!({"track": "Voice"})).unwrap();
+    let hidden = refusal(&mut e);
+    assert!(hidden.contains("active playlist") && hidden.contains("Voice"), "{hidden}");
+    e.session_mut().tracks[0].playlists.iter_mut().for_each(|p| p.clips.clear());
+    let unused = refusal(&mut e);
+    assert!(unused.contains("on no track"), "{unused}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
