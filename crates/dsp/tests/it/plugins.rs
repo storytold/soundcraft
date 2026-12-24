@@ -338,6 +338,35 @@ fn reverb_has_tail_and_decays() {
     }
 }
 
+/// What `id` plays of a tone while `param` moves from 0 to its top in one go, at a block size.
+fn moved_at_once(id: &str, param: &str, block: usize) -> Vec<f32> {
+    let mut p = create(id).unwrap();
+    p.prepare(SR, block, 1);
+    p.set_param("mix", 100.0);
+    p.set_param(param, 0.0);
+    p.reset();
+    let tone = sine(220.0, 0.5, 48_000);
+    let mut out = Vec::new();
+    for (i, x) in tone.chunks(block).enumerate() {
+        if i * block == 24_576 {
+            p.set_param(param, 100.0);
+        }
+        let mut io = vec![x.to_vec()];
+        p.process(&mut io, x.len());
+        out.extend_from_slice(&io[0]);
+    }
+    out
+}
+
+#[test]
+fn a_reverb_size_that_moves_sounds_the_same_at_every_block_size() {
+    for id in ["room_reverb", "plate_reverb"] {
+        let (short, long) = (moved_at_once(id, "size", 64), moved_at_once(id, "size", 1024));
+        let apart = short.iter().zip(&long).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(apart < 1e-3 * peak(&short), "{id}: {apart} apart");
+    }
+}
+
 #[test]
 fn delay_repeats_at_time() {
     let mut p = prepared("mod_delay");

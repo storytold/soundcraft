@@ -297,13 +297,15 @@ impl Plugin for Reverb {
         let mod_depth = ms_to_samples(self.cfg.mod_ms, sr);
         let lfo_inc = self.cfg.mod_hz / sr;
         let damp = self.damp;
-        if self.size.settling() {
-            self.size.advance(frames);
-            self.update_gains();
-        }
-        let size = self.size.value();
-        let base: [f32; LINES] = self.cfg.delays_ms.map(|ms| ms_to_samples(ms * size, sr));
+        let delays = |size: f32| self.cfg.delays_ms.map(|ms| ms_to_samples(ms * size, sr));
+        let mut base: [f32; LINES] = delays(self.size.value());
         for n in 0..frames {
+            // Once per sample, not per block: the delays would jump, and by another amount at
+            // every block size.
+            if self.size.settling() {
+                base = delays(self.size.next());
+                self.update_gains();
+            }
             let (xl, xr) = input_pair(io, ch, n);
             let pre = ms_to_samples(self.pre_ms.next(), sr);
             let mut ins = [xl, xr];
