@@ -106,7 +106,7 @@ fn entries() -> Vec<HelpEntry> {
         .map(|c| {
             HelpEntry::new(CommandRef::new(c.id), text(c.label).to_owned())
                 .with_english(c.label)
-                .with_path(c.path.iter().map(|p| text(p).to_owned()))
+                .with_path(c.path.iter().map(|p| text(soundcraft_engine::feature_names::display_label(p)).to_owned()))
                 .with_words(c.path.join(" "))
                 .with_ids([c.id])
         })
@@ -160,5 +160,19 @@ mod tests {
             assert!(!listed.contains(id), "Search offers {id}");
         }
         assert!(!listed.contains(&"setup.disk_allocation"), "Search offers Disk Allocation, which has no window");
+    }
+
+    /// A retired menu name stays searchable, but the row's visible path uses our display name.
+    #[test]
+    fn retired_menu_names_are_search_aliases_not_displayed_paths() {
+        let entries = entries();
+        let search = entries.iter().find(|entry| entry.command().id == "window.search").unwrap();
+        let path: Vec<&str> = search.path().iter().map(|label| label.as_str()).collect();
+        assert!(!path.iter().any(|part| part.to_lowercase().contains("pro tools")), "{path:?}");
+        assert!(search.words().is_some_and(|words| words.contains("Pro Tools Search")), "{:?}", search.words());
+        for entry in entries {
+            let path: Vec<&str> = entry.path().iter().map(|label| label.as_str()).collect();
+            assert!(!path.iter().any(|part| part.to_lowercase().contains("pro tools")), "{}: {path:?}", entry.command().id);
+        }
     }
 }

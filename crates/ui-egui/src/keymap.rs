@@ -520,13 +520,18 @@ fn catalog(mac: bool) -> Vec<CommandDef> {
     commands()
         .filter(|(id, _, _, default)| (default.is_some() || takes_keys(id)) && seen.insert(*id))
         .map(|(id, label, menu, default)| {
+            let display = soundcraft_engine::feature_names::display_label;
+            let legacy: Vec<&str> = menu.split(" > ").filter(|part| display(part) != *part).collect();
             let name = text(label);
             let mut def = CommandDef::new(id, name, Scope::app());
             if !menu.is_empty() {
-                def = def.with_path(menu.split(" > ").map(text).chain([name]).map(str::to_owned).collect());
+                def = def.with_path(menu.split(" > ").map(display).map(text).chain([name]).map(str::to_owned).collect());
             }
             if name != label {
                 def = def.with_alias(label);
+            }
+            for part in legacy {
+                def = def.with_alias(part);
             }
             let keys = default.map(keys_in).unwrap_or_default();
             keys.into_iter().filter_map(|k| shared_binding(k, mac)).fold(def, CommandDef::with_default)
@@ -610,6 +615,19 @@ mod tests {
         for s in ["Cmd+Shift+X", "Cmd+Ctrl+I", "Cmd+Alt+B", "Shift+R", "Cmd+=", "Cmd+,", "F7", "Space", "Cmd+]", "Alt+/"] {
             let (m, k) = chord(s);
             assert_eq!(chord_text(m, k), s);
+        }
+    }
+
+    /// A retired menu name stays searchable, but the shortcut editor's visible path uses our display name.
+    #[test]
+    fn retired_menu_names_are_shortcut_aliases_not_displayed_paths() {
+        let catalog = catalog(false);
+        let search = catalog.iter().find(|def| def.command.id == "window.search").unwrap();
+        assert!(search.aliases.iter().any(|alias| alias == "Pro Tools Search"), "{:?}", search.aliases);
+        for def in catalog {
+            for part in def.paths.iter().flatten() {
+                assert!(!part.to_lowercase().contains("pro tools"), "{}: {part}", def.command.id);
+            }
         }
     }
 
