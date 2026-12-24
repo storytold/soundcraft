@@ -681,10 +681,10 @@ fn ruler_id(label: &str) -> &'static str {
         "Timecode" => "timecode",
         "Feet+Frames" => "feet_frames",
         "Samples" => "samples",
-        "Tempo Ruler" => "tempo",
+        "Tempo" | "Tempo Ruler" => "tempo",
         "Meter" => "meter",
         "Markers" => "markers",
-        "Key Signature Ruler" => "key",
+        "Key Signature" | "Key Signature Ruler" => "key",
         "Chord Symbols" => "chords",
         _ => "",
     }

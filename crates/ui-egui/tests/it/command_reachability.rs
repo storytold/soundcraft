@@ -131,6 +131,12 @@ fn every_ruler_can_be_shown_and_hidden_from_the_view_menu() {
         }
     }
     assert!(left.is_empty(), "no menu item for {left:?}");
+    // The submenu's own path switches its ruler too, for scripts that already use it.
+    for path in ["View > Rulers > Tempo", "View > Rulers > Key Signature"] {
+        app.engine.session_mut().edit.rulers.clear();
+        menus::invoke_menu(&mut app, "view.ruler", path);
+        assert_eq!(app.engine.session().edit.rulers.len(), 1, "{path}");
+    }
 }
 
 #[test]
