@@ -60,6 +60,14 @@ fn the_app_says_the_device_has_not_answered_and_takes_it_up_when_it_does() {
 }
 
 #[test]
+fn the_waiting_notice_follows_what_the_status_line_held_before_the_first_frame() {
+    let (mut app, _answer) = app_waiting_for_its_output();
+    app.ui.status = "The previous SoundCraft Nightly session did not finish normally.".into();
+    assert!(frames_until(&mut app, |app| app.ui.status.contains("has not answered yet")), "status: {}", app.ui.status);
+    assert!(app.ui.status.starts_with("The previous SoundCraft Nightly session did not finish normally. Audio output:"), "status: {}", app.ui.status);
+}
+
+#[test]
 fn a_device_that_answers_that_it_cannot_open_leaves_the_silent_clock_and_says_so() {
     let (mut app, answer) = app_waiting_for_its_output();
     assert!(frames_until(&mut app, |app| app.ui.status.contains("has not answered yet")));

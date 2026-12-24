@@ -166,7 +166,12 @@ impl SoundApp {
         }
         if !self.output_wait_said {
             self.output_wait_said = true;
-            self.ui.say(crate::localization::text("Audio output: the device has not answered yet. There is no sound until it does.").into());
+            // The status line may hold a notice from before the first frame (the previous session's
+            // unclean exit, a file that failed to open on the command line): it stays, and this
+            // notice follows it.
+            let notice = crate::localization::text("Audio output: the device has not answered yet. There is no sound until it does.");
+            let said = if self.ui.status.is_empty() { notice.to_owned() } else { format!("{} {notice}", self.ui.status) };
+            self.ui.say(said);
         }
         if self.engine.transport.recording {
             return;
