@@ -1,7 +1,7 @@
 use super::bundle::save_session_bundle;
 #[cfg(test)]
 use super::import::add_source;
-use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos};
+use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos_saved_to};
 use super::{
     Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
     write_session,
@@ -209,7 +209,7 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path, ori
             Err(err) => missing.push(err),
         }
     }
-    missing.extend(relink_videos(&mut s, links, origin));
+    missing.extend(relink_videos_saved_to(&mut s, links, origin));
     s.folder = Some(dir);
     e.replace_session(s);
     // Save writes back to `e.path`, which is text: a session at a name that isn't valid Unicode
@@ -1856,7 +1856,7 @@ mod save_tests {
 
 #[cfg(test)]
 mod open_tests {
-    use super::super::{AudioBuffer, ChannelFormat, Clip, EncodeOptions, Engine, FileFormat, SourceId, TrackKind};
+    use super::super::{AudioBuffer, ChannelFormat, Clip, EncodeOptions, Engine, FileFormat, SourceId, TrackKind, relink_videos};
     use super::*;
     use serde_json::json;
 
@@ -2004,7 +2004,7 @@ mod open_tests {
                 offline: None,
             });
         }
-        let missing = relink_videos(&mut s, &session, None);
+        let missing = relink_videos(&mut s, &session);
         let got: Vec<(String, Option<String>)> = s.videos.iter().map(|v| (v.path.clone(), v.offline.clone())).collect();
         let at = |f: &str| dir.join(f).to_string_lossy().into_owned();
         assert_eq!(got[0], (stored_path("Movies/here.mov", &session).unwrap().to_string_lossy().into_owned(), None));

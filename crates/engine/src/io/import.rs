@@ -882,9 +882,14 @@ pub fn load_sampler_bytes(e: &mut Engine, track: TrackId, name: &str, bytes: &[u
 /// Resolve each movie referenced by the session file `session` ([`stored_path`]): keep the
 /// resolved path when its file exists, else look for a file of the same name next to the session
 /// (moved projects) and relink. A movie whose stored path is refused, or resolves to a file that
-/// is not there, and has no such copy is marked offline. A full path can also be followed from
-/// `origin`, the session file it is saved to. Returns the movies still missing.
-pub fn relink_videos(s: &mut Session, session: &Path, origin: Option<&Path>) -> Vec<String> {
+/// is not there, and has no such copy is marked offline. Returns the movies still missing.
+pub fn relink_videos(s: &mut Session, session: &Path) -> Vec<String> {
+    relink_videos_saved_to(s, session, None)
+}
+
+/// [`relink_videos`], where a full path can also be followed from `origin`, the session file the
+/// session is saved to ([`followed_from`](super::session::followed_from)).
+pub(crate) fn relink_videos_saved_to(s: &mut Session, session: &Path, origin: Option<&Path>) -> Vec<String> {
     let session_dir = session.parent().unwrap_or(Path::new(""));
     let mut missing = Vec::new();
     for v in &mut s.videos {

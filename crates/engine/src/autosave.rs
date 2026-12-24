@@ -209,15 +209,19 @@ fn report(failure: &Mutex<Option<String>>, e: String) {
 }
 
 /// The session file the relative media paths of a snapshot are taken from (`None`: the snapshot
-/// holds none), with the length and hash of the snapshot it was written for. The snapshot and the
-/// origin are replaced one after the other, and a crash between them leaves one beside the other's
-/// generation: the folder keeps the anchor of the snapshot before the newest too, and recovery
-/// takes the one that matches the snapshot it finds.
+/// holds none) and the one it was saved to, with the length and hash of the snapshot it was written
+/// for. The snapshot and the origin are replaced one after the other, and a crash between them
+/// leaves one beside the other's generation: the folder keeps the anchor of the snapshot before the
+/// newest too, and recovery takes the one that matches the snapshot it finds.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Anchor {
     len: u64,
     hash: u64,
     from: Option<String>,
+    /// The session file it was saved to, empty for none. Missing from anchors written before it
+    /// was kept.
+    #[serde(default)]
+    saved_to: Option<String>,
 }
 
 /// The length and FNV-1a hash of bytes given in pieces: what tells one snapshot from another.
@@ -254,25 +258,62 @@ impl Stamp {
         }
     }
 
-    fn anchor(self, from: Option<String>) -> Anchor {
-        Anchor { len: self.len, hash: self.hash, from }
+    fn anchor(self, from: Option<String>, saved_to: &str) -> Anchor {
+        Anchor { len: self.len, hash: self.hash, from, saved_to: Some(saved_to.to_owned()) }
     }
 }
 
-/// The session file the relative paths of the snapshot in `dir` are taken from: the one its
-/// [`Anchor`] names, or none for a snapshot holding none (or one whose anchor is missing or
-/// unreadable, so its paths are never taken from another snapshot's folder). A folder written
-/// before anchors had a file of their own names the session it came from.
-fn snapshot_links(dir: &Path, origin: Option<&str>) -> Option<PathBuf> {
+/// The session files of the snapshot in `dir`, as its [`Anchor`] names them: the one its relative
+/// paths are taken from (none for a snapshot holding none, or one whose anchor is missing or
+/// unreadable, so its paths are never taken from another snapshot's folder), and the one it was
+/// saved to (`origin` where no anchor says). A folder written before anchors had a file of their
+/// own names the session it came from.
+fn snapshot_links(dir: &Path, origin: Option<&str>) -> (Option<PathBuf>, Option<PathBuf>) {
+    let origin = origin.map(PathBuf::from);
     let anchors = match std::fs::read_to_string(dir.join(LINKS)) {
         Ok(anchors) => anchors,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return origin.map(PathBuf::from),
-        Err(_) => return None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (origin.clone(), origin),
+        Err(_) => return (None, origin),
     };
-    let stamp = Stamp::of_file(&dir.join(SESSION))?;
-    let anchors: Vec<Anchor> = serde_json::from_str(&anchors).ok()?;
-    let anchor = anchors.into_iter().find(|a| (a.len, a.hash) == (stamp.len, stamp.hash))?;
-    anchor.from.map(PathBuf::from)
+    let anchor = Stamp::of_file(&dir.join(SESSION)).and_then(|stamp| {
+        let anchors: Vec<Anchor> = serde_json::from_str(&anchors).ok()?;
+        anchors.into_iter().find(|a| (a.len, a.hash) == (stamp.len, stamp.hash))
+    });
+    let Some(anchor) = anchor else { return (None, origin) };
+    let saved_to = anchor.saved_to.map_or(origin, |to| Some(PathBuf::from(to)).filter(|to| !to.as_os_str().is_empty()));
+    (anchor.from.map(PathBuf::from), saved_to)
+}
+
+/// With no session file, a recovery's folder is all the next autosave has to follow a network share
+/// from. When a full path in `s` opens from `saved_to` and not from `links` (Undo past a Save As to
+/// a share), the folder of `saved_to` becomes the session's, and what is relative to `links` is made
+/// full. Nothing changes unless every path that opens from `links` would still open.
+fn follow_from_saved_to(s: &mut Session, links: &Path, saved_to: &Path) {
+    let Some(folder) = saved_to.parent() else { return };
+    let (mut full, mut needed) = (Vec::new(), false);
+    for path in s.sources.iter().map(|src| &src.path).chain(s.videos.iter().map(|v| &v.path)) {
+        let here = crate::io::stored_path(path, links);
+        let whole = match &here {
+            _ if Path::new(path).is_absolute() => path.clone(),
+            Ok(found) => match found.to_str() {
+                Some(found) => found.to_owned(),
+                None => return,
+            },
+            // Left relative, it would name a file in the other folder.
+            Err(_) => return,
+        };
+        let there = crate::io::stored_path(&whole, saved_to).is_ok();
+        if here.is_ok() && !there {
+            return;
+        }
+        needed |= here.is_err() && there;
+        full.push(whole);
+    }
+    if needed {
+        let paths = s.sources.iter_mut().map(|src| &mut src.path).chain(s.videos.iter_mut().map(|v| &mut v.path));
+        paths.zip(full).for_each(|(path, whole)| *path = whole);
+        s.folder = Some(folder.to_path_buf());
+    }
 }
 
 /// The path to store for an audio file that stays where it is: its full path `file` when that
@@ -415,7 +456,7 @@ impl Autosave {
         // crash from here on leaves a snapshot with an anchor either way.
         let mut stamp = Stamp::new();
         stamp.add(text.as_bytes());
-        let anchor = stamp.anchor(links.and_then(|l| l.into_os_string().into_string().ok()));
+        let anchor = stamp.anchor(links.and_then(|l| l.into_os_string().into_string().ok()), origin.unwrap_or_default());
         // (A snapshot of the same bytes as the one before it is that snapshot under the new anchor.)
         let anchors: Vec<_> = self.anchor.iter().filter(|a| (a.len, a.hash) != (anchor.len, anchor.hash)).chain([&anchor]).collect();
         let anchors = serde_json::to_string(&anchors).map_err(|err| EngineError::Io(err.to_string()))?;
@@ -546,11 +587,10 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     }
     let session = left.dir.join(SESSION);
     // The snapshot's own anchor, not the origin: a crash between replacing the two can leave the
-    // origin of a later write beside this snapshot.
-    let links = snapshot_links(&left.dir, left.origin.as_deref());
-    // Even one saved since the autosave: its share is still one the user saves to.
-    let saved_to = left.origin.as_deref().map(Path::new);
-    let mut missing = open_session_linked(&mut r, &session, links.as_deref().unwrap_or(&session), saved_to)?;
+    // origin of a later write beside this snapshot. A session file saved since the autosave still
+    // counts for its share: the user saves to it.
+    let (links, saved_to) = snapshot_links(&left.dir, left.origin.as_deref());
+    let mut missing = open_session_linked(&mut r, &session, links.as_deref().unwrap_or(&session), saved_to.as_deref())?;
     let mut s = r.session().clone();
     let mut keep_plan = None;
     let unfinished = unfinished_takes(e, left, links.as_deref().unwrap_or(&session), &s, &mut missing, &mut keep_plan);
@@ -575,6 +615,11 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     // saving takes them from there, not from the autosave's folder.
     if let Some(home) = linked_from {
         s.folder = Some(home.to_path_buf());
+    }
+    if origin.is_none()
+        && let (Some(links), Some(saved_to)) = (&links, &saved_to)
+    {
+        follow_from_saved_to(&mut s, links, saved_to);
     }
     e.replace_session(Session::default());
     *e.session_mut() = s;
@@ -1171,6 +1216,36 @@ mod tests {
         let refused = missing.iter().any(|m| m.contains("another computer"));
         let there = crate::io::stored_path(r"\\localhost\soundcraft-no-share\movie.mov", Path::new(saved_to));
         assert_eq!(refused, there.is_err(), "{missing:?}");
+
+        // The session file can't be checked, so the recovery has none: another crash before it is
+        // saved must still follow the share.
+        assert_eq!(r.path, None);
+        let mut a = Autosave::create(&dir.0.join("Again"), "Song").unwrap();
+        a.write(r.session(), None, None).unwrap();
+        drop(a);
+        let mut again = Engine::default();
+        let missing = recover(&mut again, &leftovers(&dir.0.join("Again"))[0]).unwrap();
+        assert_eq!(missing.len(), 2, "{missing:?}");
+        assert_eq!(missing.iter().any(|m| m.contains("another computer")), there.is_err(), "{missing:?}");
+    }
+
+    /// A write stopped between replacing the origin and the snapshot leaves the later origin beside
+    /// the earlier snapshot, which is still recovered by the session files it was written for.
+    #[test]
+    fn an_interrupted_write_keeps_the_snapshots_session_files() {
+        let dir = Gone(folder("autosave-interrupted-session-files"));
+        let file = |name: &str| dir.0.join(name).join("Song.scraft").to_string_lossy().into_owned();
+        let (first, later) = (file("First"), file("Later"));
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), Some(&first), None).unwrap();
+        let snapshot = std::fs::read(a.dir.join(SESSION)).unwrap();
+        e.session_mut().comments = "an edit".into();
+        a.write(e.session(), Some(&later), None).unwrap();
+        std::fs::write(a.dir.join(SESSION), &snapshot).unwrap();
+        let (links, saved_to) = snapshot_links(&a.dir, Some(&later));
+        assert_eq!((links, saved_to), (Some(PathBuf::from(&first)), Some(PathBuf::from(&first))));
     }
 
     /// The folder saved in before can lie inside the new one. The recovered session, saved again,
