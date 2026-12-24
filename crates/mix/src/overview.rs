@@ -149,7 +149,7 @@ fn read(file: File, source: &SourceIdentity) -> Result<Overview, PeakFileError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{STREAM_BLOCK, StreamedAudio, open_streamed, open_streamed_audio, open_streamed_kept, streamed};
+    use crate::{STREAM_BLOCK, Scan, StreamedAudio, open_streamed, open_streamed_audio, open_streamed_kept, streamed};
     use craft_audio::{AudioBuffer, BitDepth, ByteSource, DecodeOptions, Decoder, EncodeFormat, EncodeOptions};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -210,7 +210,7 @@ mod tests {
     }
 
     fn open(path: &Path, saved: &PathBuf) -> Arc<StreamedAudio> {
-        streamed(&open_streamed_kept(path, 48_000, 0, saved).unwrap().unwrap()).unwrap()
+        streamed(&open_streamed_kept(path, 48_000, 0, &|| false, saved).unwrap().unwrap()).unwrap()
     }
 
     fn built(path: &Path) -> Arc<StreamedAudio> {
@@ -263,7 +263,7 @@ mod tests {
             let source: Arc<dyn ByteSource + Send + Sync> = Arc::new(Counted(Arc::clone(&file), Arc::clone(&count)));
             let dec = Decoder::open(Arc::clone(&source), Some("wav"), &DecodeOptions::default()).unwrap();
             let keep = Keep { audio: &file, store: &saved };
-            open_streamed_audio(&path, 48_000, 0, source, Some("wav".into()), dec, Some(keep)).unwrap().unwrap();
+            open_streamed_audio(&path, 48_000, 0, source, Some("wav".into()), dec, Scan { stop: &|| false, keep: Some(keep) }).unwrap().unwrap();
             count.load(Ordering::Relaxed)
         };
         let audio = (FRAMES * 2 * 3) as u64;
@@ -309,7 +309,7 @@ mod tests {
         let (path, saved) = (dir.0.join("take.wav"), dir.0.join("take.peaks"));
         write_take(&path, 1, EncodeFormat::Wav, BitDepth::Int16);
         open(&path, &saved);
-        let st = streamed(&open_streamed_kept(&path, 48_000, 0, &Overtaken(&saved, &path)).unwrap().unwrap()).unwrap();
+        let st = streamed(&open_streamed_kept(&path, 48_000, 0, &|| false, &Overtaken(&saved, &path)).unwrap().unwrap()).unwrap();
         assert!(!st.overview_loaded());
     }
 

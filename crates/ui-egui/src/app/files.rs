@@ -147,7 +147,7 @@ impl SoundApp {
 
     /// Done with the open session. Unsaved changes stay in its autosave folder for the next
     /// launch, unless the user quit with SoundCraft's Quit; a take still recording is finished
-    /// and always stays. The plan of a take Stop couldn't read always stays too, Quit or not:
+    /// and always stays, and so does work a save still at it would have kept. The plan of a take Stop couldn't read always stays too, Quit or not:
     /// without it nothing knows where to place the take. (With no autosave folder nothing stays:
     /// Stop and a session switch drop that plan, [`Self::drop_plan_without_autosave`].)
     pub fn close_autosave(&mut self) {
@@ -155,7 +155,7 @@ impl SoundApp {
         if recording {
             self.stop_play_unasked();
         }
-        let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested));
+        let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || self.saves.busy() || !self.quit_requested));
         if keep {
             self.capture_plugin_states();
             self.write_autosave();
@@ -188,6 +188,9 @@ impl SoundApp {
     pub fn recover(&mut self, left: &soundcraft_engine::autosave::Leftover) {
         if self.engine.transport.recording {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
+            return;
+        }
+        if crate::save::refuses_session_switch(self) {
             return;
         }
         let Ok((keep_current_take, take_note)) = self.preserve_unplaced_take() else { return };

@@ -11,6 +11,9 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if app.engine.transport.recording {
         app.stop_play_unasked();
     }
+    if crate::save::wait_for(app, id, params) {
+        return true;
+    }
     if !app.engine.is_dirty() {
         return false;
     }

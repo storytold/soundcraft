@@ -616,6 +616,9 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// Audio a save wrote off the UI thread, open to play, waiting for that save (see `offer_saved`).
+    #[cfg(not(target_arch = "wasm32"))]
+    saved_audio: Vec<io::SavedAudio>,
     /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
     movie: Option<MovieOffer>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
@@ -817,6 +820,8 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            saved_audio: Vec::new(),
             movie: None,
             live_plugins: None,
             temporary_plugins: true,
@@ -898,6 +903,19 @@ impl Engine {
     #[cfg(any(unix, windows))]
     pub(crate) fn take_refresh(&mut self) -> Option<managed::Refreshed> {
         self.refreshed.take()
+    }
+
+    /// Hands over the files [`io::SaveAhead::run`] wrote and opened off the UI thread: the save
+    /// that follows plays them without reading them again. Without this it reads them itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn offer_saved(&mut self, ahead: &io::SaveAhead) {
+        self.saved_audio.append(&mut ahead.take_opened());
+    }
+
+    /// Drops audio offered for a save that didn't use it (it failed or was cancelled).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn drop_offered_saves(&mut self) {
+        self.saved_audio.clear();
     }
 
     /// Drops what was offered for imports that never ran (the command failed or was not sent).
@@ -1001,7 +1019,6 @@ impl Engine {
     /// Changes what media is online, in the session and in every version of it Undo, Redo and the
     /// saved state hold: a recording found after the fact is not an edit, and undoing one must not
     /// lose it again.
-    #[cfg(any(unix, windows))]
     pub(crate) fn update_media(&mut self, waiting: impl Fn(&Session) -> bool, mut change: impl FnMut(&mut Session)) {
         let mut update = |doc: &mut Arc<Session>| {
             if !waiting(doc) {
@@ -1107,6 +1124,11 @@ impl Engine {
         let dirty = !same_document(&self.saved, &self.doc);
         self.dirty_at.set((self.revision, dirty));
         dirty
+    }
+    /// Whether the document changed since `before`, by [`Engine::is_dirty`]'s measure: selecting,
+    /// locating and zooming don't count.
+    pub fn edited_since(&self, before: &Arc<Session>) -> bool {
+        !Arc::ptr_eq(before, &self.doc) && !same_document(before, &self.doc)
     }
     /// Call after writing something other than this whole session to `file`. If that is the file
     /// this session was opened from or saved to, only a save brings the rest back.
@@ -1604,7 +1626,7 @@ impl Engine {
                 // Commands must not leave half-applied edits behind.
                 self.state_gens = gens;
                 if !Arc::ptr_eq(&before, &self.doc) {
-                    self.doc = before;
+                    self.doc = io::still_write_again(before, &self.doc);
                     self.revision = self.revision.wrapping_add(1);
                     self.dirty = dirty;
                 }

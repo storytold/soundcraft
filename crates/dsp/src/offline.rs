@@ -494,7 +494,12 @@ impl StreamResampler {
             StreamKernel::Bank(b) => {
                 let p = usize::try_from(n.saturating_mul(b.step) % b.phases).unwrap_or(0);
                 let w = b.weights.get(p * b.taps..(p + 1) * b.taps).unwrap_or_default();
-                w.iter().enumerate().fold(0.0f32, |a, (k, wk)| a + self.at(c, lo + k as i64) * wk)
+                // Inside the input held: a plain dot product, as [`Polyphase::run`] does.
+                let held = u64::try_from(lo).ok().and_then(|lo| usize::try_from(lo.checked_sub(self.base)?).ok());
+                match held.and_then(|i| self.buf.get(c)?.get(i..i.checked_add(w.len())?)) {
+                    Some(xs) => xs.iter().zip(w).fold(0.0f32, |a, (v, k)| a + v * k),
+                    None => w.iter().enumerate().fold(0.0f32, |a, (k, wk)| a + self.at(c, lo + k as i64) * wk),
+                }
             }
             StreamKernel::Table { table, ratio } => {
                 let t = n as f64 / ratio;
