@@ -1496,6 +1496,20 @@ fn a_stems_bounce_runs_over_frames_and_answers_after_the_last_file() {
     assert_eq!(later_reply.try_recv().unwrap()["ok"], true);
 }
 
+/// Without a track there is nothing to write: the request is refused, not answered with no files, and leaves no folder.
+#[test]
+fn a_stems_bounce_of_an_empty_session_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let stems = dir.path().join("Stems");
+    let mut a = app();
+    a.engine = soundcraft_engine::Engine::default();
+    let params = json!({"command": soundcraft_engine::io::BOUNCE_STEMS_ID, "params": {"dir": stems}});
+    let (req, reply) = ControlRequest::new("engine.execute", params);
+    run_request(&mut a, &egui::Context::default(), &req);
+    assert_eq!(reply.try_recv().expect("one reply")["ok"], false);
+    assert!(a.bounce.is_none() && a.stems.is_none() && !stems.exists());
+}
+
 /// Stopping a stems bounce answers its request, keeps the stems already written, and forgets a close it held back.
 #[test]
 fn a_stopped_stems_bounce_answers_and_keeps_its_finished_files() {

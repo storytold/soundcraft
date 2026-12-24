@@ -848,10 +848,14 @@ fn bounce_bit_depth(name: &str, p: &Value) -> Result<craft_audio::BitDepth> {
 /// The stems `file.bounce_stems` writes for `p`, none of them rendered yet.
 pub fn stems_job(e: &Engine, p: &Value) -> Result<crate::io::StemBounce> {
     let id = crate::io::BOUNCE_STEMS_ID;
+    // The window starts a stems bounce here, past the check the command makes.
+    has_tracks(e).map_err(|why| EngineError::Disabled(id.into(), why))?;
     let dir = str_param(p, "dir").ok_or_else(|| bad(id, "`dir` required"))?;
     let r = bounce_range(e, id, p)?;
     let opts = encode_options(id, p, p.get("format"))?.with_dither(bool_or(p, "dither", true));
-    crate::io::StemBounce::new(e, dir, r, &opts, fold_down_param(p, id)?)
+    let fold = fold_down_param(p, id)?;
+    // It renders a block to measure the plugins, and one of them can panic.
+    crate::io::caught(id, || crate::io::StemBounce::new(e, dir, r, &opts, fold))
 }
 
 /// The bounce `file.bounce_mix` runs for `p`, not rendered yet.

@@ -1678,7 +1678,7 @@ fn bounce_layout(s: &Session, bus: Option<BusId>, fold_stereo: bool) -> (Channel
 
 /// Runs `f`, with a panic in it as the error [`Engine::execute`] makes of one: a host steps a bounce outside that, and one
 /// left half-rendered must not go on to write its file.
-fn caught<T>(id: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn caught<T>(id: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| Err(EngineError::Internal(id.into(), crate::panic_message(&*p))))
 }
 
