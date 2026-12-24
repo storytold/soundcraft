@@ -324,7 +324,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
     let stop_at = to.or(focused).or(current).unwrap_or(0);
     let (mut chosen, mut opened, mut dragged) = (None, None, None);
     let mut seen = 0..0;
-    if ui.input(|i| !i.pointer.primary_down()) {
+    if ui.input(|i| !i.pointer.primary_down()) || crate::edit_window::file_drop::touch_cancelled(ui.ctx()) {
         app.workspace.swiping = None;
     }
     egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show_viewport(ui, |ui, view| {

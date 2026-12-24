@@ -413,14 +413,17 @@ fn lane(h: &Harness<'_, SoundApp>) -> egui::Pos2 {
     egui::pos2(tl[2] - 60.0, f32::midpoint(r[1], r[3]))
 }
 
+/// Every clip's track and place.
+fn clips_of(h: &Harness<'_, SoundApp>) -> Vec<(u64, i64)> {
+    let tracks = &h.state().engine.session().tracks;
+    tracks.iter().flat_map(|t| t.clips().iter().map(|c| (t.id.0, c.start))).collect()
+}
+
 /// The clips of every track after "Bass.wav" was dragged onto a lane and let go there, with what `then` gives for that
 /// spot in the same input as the release.
 fn clips_after(then: impl Fn(egui::Pos2) -> Option<egui::Event>) -> Vec<(u64, i64)> {
     let (mut h, _dir) = workspace(1);
-    let clips = |h: &Harness<'_, SoundApp>| {
-        let tracks = &h.state().engine.session().tracks;
-        tracks.iter().flat_map(|t| t.clips().iter().map(|c| (t.id.0, c.start))).collect::<Vec<_>>()
-    };
+    let clips = clips_of;
     let lane = lane(&h);
     let before = clips(&h);
     drag_row(&mut h, "Bass.wav", lane);
@@ -440,6 +443,7 @@ fn clips_after(then: impl Fn(egui::Pos2) -> Option<egui::Event>) -> Vec<(u64, i6
 fn a_dragged_file_lands_where_it_was_let_go() {
     use egui::{Event, PointerButton::Primary};
     let there = clips_after(|_| None);
+    assert_ne!(there, clips_of(&workspace(1).0), "it landed");
     assert_eq!(clips_after(|p| Some(Event::PointerMoved(p - vec2(200.0, 0.0)))), there, "the mouse moved on");
     let again = |p| Event::PointerButton { pos: p - vec2(200.0, 0.0), button: Primary, pressed: true, modifiers: Modifiers::NONE };
     assert_eq!(clips_after(|p| Some(again(p))), there, "the button is down again");
@@ -469,7 +473,7 @@ fn a_swipe_over_the_files_scrolls_them() {
     let clips = |h: &Harness<'_, SoundApp>| h.state().engine.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
     let lane = lane(&h);
     let before = clips(&h);
-    let mut swipe = |h: &mut Harness<'_, SoundApp>, way: egui::Vec2| {
+    let swipe = |h: &mut Harness<'_, SoundApp>, way: egui::Vec2| {
         touch(h, egui::TouchPhase::Start, at);
         for part in [0.3, 0.6, 1.0] {
             touch(h, egui::TouchPhase::Move, at + way * part);
@@ -486,4 +490,18 @@ fn a_swipe_over_the_files_scrolls_them() {
     swipe(&mut h, vec2(0.0, 60.0));
     assert_eq!(swipe(&mut h, lane - at), Some(at.y), "the list stays where it is");
     until(&mut h, |h| clips(h) > before);
+    // The system takes the touch away: the file isn't dragged any more, and the next tap lets go of nothing.
+    let before = clips(&h);
+    touch(&mut h, egui::TouchPhase::Start, at);
+    touch(&mut h, egui::TouchPhase::Move, lane);
+    h.event(egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase: egui::TouchPhase::Cancel, pos: lane, force: None });
+    h.event(egui::Event::PointerGone);
+    h.run_steps(2);
+    touch(&mut h, egui::TouchPhase::Start, lane);
+    touch(&mut h, egui::TouchPhase::End, lane);
+    for _ in 0..30 {
+        h.run_steps(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(clips(&h), before);
 }

@@ -128,8 +128,18 @@ pub(crate) fn cancel_on_escape(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
+/// Whether the system took a touch away, for a gesture of its own. egui still counts the button as down then, and the
+/// next tap would let go of what was dragged.
+pub(crate) fn touch_cancelled(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. })))
+}
+
 /// Releases the file dragged from one of the app's own lists once the button is up.
 fn release_dragged(app: &mut SoundApp, ctx: &egui::Context, flip: bool) {
+    if touch_cancelled(ctx) {
+        app.file_drops.dragged = None;
+        return;
+    }
     // Where it was let go: in the same input the pointer may have moved on, gone (a finger) or been pressed again.
     let released = super::drag::released_at(ctx);
     if released.is_none() && ctx.input(|i| i.pointer.primary_down()) {
