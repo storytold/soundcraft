@@ -103,6 +103,69 @@ impl Smoother {
     }
 }
 
+/// How long [`Switch`] takes from one way of playing to another.
+const SWITCH_MS: f32 = 10.0;
+
+/// A setting that picks one of several ways to play, faded when it changes while the sound plays.
+/// A change during a fade waits for its end.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Switch {
+    /// The way being left, and the one that plays. The same outside a fade.
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    /// How far the fade has come, 0 to 1.
+    pub(crate) level: f32,
+    step: f32,
+    fresh: bool,
+}
+
+impl Switch {
+    pub(crate) fn new() -> Self {
+        Self { from: 0, to: 0, level: 1.0, step: 1.0, fresh: true }
+    }
+
+    pub(crate) fn prepare(&mut self, sr: f32) {
+        self.step = 1.0 / ms_to_samples(SWITCH_MS, sr).max(1.0);
+    }
+
+    /// Nothing plays yet: the next setting counts at once.
+    pub(crate) fn reset(&mut self) {
+        self.fresh = true;
+    }
+
+    /// Follows the setting for the next sample. True when a fade begins.
+    #[inline]
+    pub(crate) fn follow(&mut self, wanted: usize) -> bool {
+        if std::mem::take(&mut self.fresh) {
+            (self.from, self.to, self.level) = (wanted, wanted, 1.0);
+        }
+        let begins = self.from == self.to && wanted != self.to;
+        if begins {
+            self.to = wanted;
+            self.level = 0.0;
+        }
+        if self.from != self.to {
+            self.level += self.step;
+            if self.level >= 1.0 {
+                self.level = 1.0;
+                self.from = self.to;
+            }
+        }
+        begins
+    }
+
+    #[inline]
+    pub(crate) fn fading(&self) -> bool {
+        self.from != self.to
+    }
+
+    /// The sound of a fade between `from` and `to`.
+    #[inline]
+    pub(crate) fn mix(&self, from: f32, to: f32) -> f32 {
+        from + (to - from) * self.level
+    }
+}
+
 /// Power-of-two circular delay line with fractional reads.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DelayLine {

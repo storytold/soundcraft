@@ -1050,3 +1050,52 @@ fn freq_shifter_parameter_changes_do_not_click() {
         }
     }
 }
+
+/// Switching how a plugin plays while a tone runs through it gives no jump: the sound never moves much
+/// faster than it does with either setting left alone.
+#[test]
+fn switches_do_not_click() {
+    let tone = sine(100.0, 0.5, 24_000);
+    let steepest = |x: &[f32]| x.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+    let play = |id: &str, set: &[(&str, f32)], switch: Option<(&str, f32)>, at: usize| {
+        let mut p = create(id).unwrap();
+        p.prepare(SR, 64, 2);
+        for (param, value) in set {
+            p.set_param(param, *value);
+        }
+        p.reset();
+        let mut out = Vec::new();
+        for (i, block) in tone.chunks(64).enumerate() {
+            if let Some((param, value)) = switch.filter(|_| i == at) {
+                p.set_param(param, value);
+            }
+            let mut io = vec![block.to_vec(); 2];
+            p.process(&mut io, block.len());
+            // Chorus spread moves only the second channel.
+            out.extend_from_slice(&io[1]);
+        }
+        out
+    };
+    let cases: [(&str, &[(&str, f32)], &str, [f32; 2]); 8] = [
+        ("phaser", &[("mix", 100.0)], "stages", [0.0, 4.0]),
+        ("ring_mod", &[("frequency", 30.0)], "effect", [0.0, 1.0]),
+        ("ring_mod", &[("frequency", 200.0)], "effect", [0.0, 2.0]),
+        ("ring_mod", &[("frequency", 200.0)], "effect", [2.0, 3.0]),
+        ("rectifier", &[], "mode", [0.0, 1.0]),
+        ("saturator", &[], "tone", [1000.0, 20_000.0]),
+        ("chorus", &[("mix", 100.0), ("rate", 5.0), ("depth", 100.0)], "spread", [0.0, 100.0]),
+        ("de_esser", &[("freq", 2000.0)], "listen", [0.0, 1.0]),
+    ];
+    for (id, set, param, ends) in cases {
+        for [before, after] in [ends, [ends[1], ends[0]]] {
+            let alone = |value: f32| steepest(&play(id, &[set, &[(param, value)]].concat(), None, 0)[4_800..]);
+            let limit = 1.5 * alone(before).max(alone(after));
+            // The switch comes at several points of the tone's cycle.
+            for at in 200..208 {
+                let out = play(id, &[set, &[(param, before)]].concat(), Some((param, after)), at);
+                let step = steepest(&out[4_800..]);
+                assert!(step <= limit, "{id}: {param} from {before} to {after} steps by {step}, {limit} is smooth");
+            }
+        }
+    }
+}
