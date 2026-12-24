@@ -7,7 +7,9 @@ use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::Category;
 use soundcraft_midi::CtrlKind;
-use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, Track, TrackId, TrackKind};
+use soundcraft_model::{
+    AutoParam, AutomationLane, AutomationMode, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, Track, TrackId, TrackKind,
+};
 use soundcraft_time::Samples;
 
 /// Trim automation lives in a lane addressed past the last insert slot, so the mixer ignores it
@@ -719,7 +721,18 @@ fn trim_write(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"db": db}))
 }
 
-/// Add an offset curve (dB) to a track's volume automation (creating it from the fader level).
+/// Whether playback follows the track's volume automation. In Off and Write it plays the fader.
+fn reads_volume(t: &Track) -> bool {
+    !matches!(t.mixer.automation_mode, AutomationMode::Off | AutomationMode::Write)
+}
+
+/// Whether `offset` can be added to the track's volume with nothing changing in what is heard: a fader that plays can't
+/// follow one that moves.
+fn can_take(tr: &Track, offset: &AutomationLane) -> bool {
+    reads_volume(tr) || offset.points.windows(2).all(|p| p[0].value == p[1].value)
+}
+
+/// Add an offset curve (dB) to a track's volume automation (creating it from the fader level). See [`can_take`].
 fn add_to_volume(tr: &mut Track, offset: &AutomationLane, offset_default: f32) {
     let fader = tr.mixer.volume_db;
     let vol = tr.lane(&AutoParam::Volume).filter(|l| !l.points.is_empty()).cloned();
@@ -727,8 +740,12 @@ fn add_to_volume(tr: &mut Track, offset: &AutomationLane, offset_default: f32) {
     if let Some(v) = &vol {
         times.extend(v.points.iter().map(|p| p.at));
     }
+    if times.is_empty() || !reads_volume(tr) {
+        // The fader is what plays.
+        let start = offset.points.first().map_or(offset_default, |p| p.value);
+        tr.mixer.volume_db = (fader + start).clamp(-144.0, 12.0);
+    }
     if times.is_empty() {
-        tr.mixer.volume_db = (fader + offset_default).clamp(-144.0, 12.0);
         return;
     }
     times.sort_unstable();
@@ -743,7 +760,15 @@ fn add_to_volume(tr: &mut Track, offset: &AutomationLane, offset_default: f32) {
 }
 
 fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "track.coalesce_trim", p)?;
+    let id = "track.coalesce_trim";
+    let tracks = tracks_required(e, id, p)?;
+    let stuck = |t: &Track| t.lane(&trim_param()).is_some_and(|trim| !can_take(t, trim));
+    if let Some(t) = tracks.iter().filter_map(|t| e.session().track(*t)).find(|t| stuck(t)) {
+        return Err(bad(
+            id,
+            format!("the volume automation of `{}` is not playing, so it cannot take in the trim: set the track to Read first", t.name),
+        ));
+    }
     let s = e.session_mut();
     let mut n = 0;
     for t in &tracks {
@@ -790,20 +815,42 @@ fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
     if vcas.is_empty() {
         return Err(bad(id, "select an active VCA master"));
     }
+    // What moves the members: the automation where it plays, else nothing but the fader.
+    let playing = |vca: &Track| vca.lane(&AutoParam::Volume).filter(|l| reads_volume(vca) && !l.points.is_empty()).cloned();
+    // A VCA Master on another one isn't moved by it.
+    let member_of = |t: &Track, v: TrackId| t.mixer.vca == Some(v.0) && t.kind != TrackKind::Vca;
+    let s = e.session();
+    for vca in vcas.iter().filter_map(|v| s.track(*v)) {
+        if let Some(lane) = playing(vca)
+            && let Some(t) = s.tracks.iter().find(|t| member_of(t, vca.id) && !can_take(t, &lane))
+        {
+            return Err(bad(
+                id,
+                format!("the volume automation of `{}` is not playing, so it cannot take in `{}`'s: set the track to Read first", t.name, vca.name),
+            ));
+        }
+    }
     let s = e.session_mut();
     let mut out = Vec::new();
     for v in vcas {
         let Some(vca) = s.track(v).cloned() else { continue };
-        let lane = vca.lane(&AutoParam::Volume).cloned().unwrap_or_else(|| AutomationLane::new(AutoParam::Volume));
+        let playing = playing(&vca);
+        let plays = playing.is_some();
+        let lane = playing.unwrap_or_else(|| AutomationLane::new(AutoParam::Volume));
         let level = vca.mixer.volume_db;
-        let members: Vec<TrackId> = s.tracks.iter().filter(|t| t.mixer.vca == Some(v.0)).map(|t| t.id).collect();
+        let members: Vec<TrackId> = s.tracks.iter().filter(|t| member_of(t, v)).map(|t| t.id).collect();
         for m in &members {
             if let Some(tr) = s.track_mut(*m) {
                 add_to_volume(tr, &lane, level);
             }
         }
         if let Some(tr) = s.track_mut(v) {
-            tr.automation.retain(|l| l.param != AutoParam::Volume);
+            if plays {
+                tr.automation.retain(|l| l.param != AutoParam::Volume);
+            } else if let Some(kept) = tr.automation.iter_mut().find(|l| l.param == AutoParam::Volume) {
+                // Automation that is off stays. The members have the fader's level now, so it goes without it.
+                kept.points.iter_mut().for_each(|p| p.value = (p.value - level).clamp(-144.0, 12.0));
+            }
             tr.mixer.volume_db = 0.0;
         }
         out.push(json!({"vca": v, "members": members}));
