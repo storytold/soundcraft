@@ -186,7 +186,7 @@ fn group_dialog_attributes_are_reached_by_tab() {
 }
 
 fn preset_announcements(h: &Harness<'_, SoundApp>, text: &str) -> usize {
-    h.query_all_by_label(text).filter(|node| node.accesskit_node().data().live() == Some(egui::accesskit::Live::Polite)).count()
+    h.query_all_by_label_contains(text).filter(|node| node.accesskit_node().data().live() == Some(egui::accesskit::Live::Polite)).count()
 }
 
 /// #2230: the group dialog saves its Attributes boxes as a preset in the user's preset folder,
@@ -249,7 +249,13 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     h.run_steps(3);
     h.query_all_by_label("newer").last().expect("the newer preset is listed").click();
     h.run_steps(3);
-    assert_eq!(preset_announcements(&h, LOAD_FAILURE), 1, "the failure is announced once");
+    let announcing = |text: &str| -> Vec<_> {
+        let nodes = h.query_all_by_label_contains(text).map(|node| node.accesskit_node());
+        nodes.filter(|node| node.data().live().is_some()).map(|node| node.id()).collect()
+    };
+    let failure = announcing(LOAD_FAILURE);
+    assert_eq!(failure.len(), 1, "the failure is announced once");
+    assert_eq!(announcing("preset version 2 is newer than this SoundCraft reads"), failure, "and its reason, in the same message");
 
     // Change the boxes, then pick the preset: it puts them back.
     h.get_by_role_and_label(Role::CheckBox, "Main pan").click();

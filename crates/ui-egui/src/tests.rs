@@ -935,6 +935,48 @@ fn exporting_tracks_as_a_session_takes_an_edit_the_editor_had_not_yet_handed_ove
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Save Copy, Bounce Mix and Bounce Stems run on a detached copy, which takes an edit still
+/// waiting in a plugin's editor first, like any other save: the copy holds it, not an older
+/// queued value.
+#[test]
+fn a_detached_export_takes_an_edit_the_editor_had_not_yet_handed_over() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-export-detached-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for id in ["session.save_copy", "file.bounce_mix", soundcraft_engine::io::BOUNCE_STEMS_ID, "bounce dialog"] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+        app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+        push_queued_param(&mut app, keys, "cutoff", 440.0);
+        let reports = Rc::new(RefCell::new(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, "cutoff".to_string(), 660.0)]));
+        let (latest, polls, captures) = (Rc::new(Cell::new(1u8)), Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
+        app.editor_poll_fixture = Some(poll_fixture(&reports, &latest, &polls, &captures));
+        app.editor_poll_due = false;
+        let params = match id {
+            "session.save_copy" => json!({"path": dir.join("Copy.scraft")}),
+            "file.bounce_mix" => json!({"path": dir.join("Mix.wav"), "start": 0, "end": 32}),
+            "bounce dialog" => json!({"path": dir.join("Dialog.wav"), "start": 0, "end": 32}),
+            _ => json!({"dir": dir.join("Stems"), "start": 0, "end": 32}),
+        };
+        if id == "bounce dialog" {
+            crate::bounce::start(&mut app, &params);
+            assert!(app.bounce.is_some());
+        } else {
+            app.run(id, params).unwrap();
+        }
+        assert_eq!(polls.get(), 1, "{id} polled the editors before the copy was made");
+        if id == "session.save_copy" {
+            let mut copy = soundcraft_engine::Engine::default();
+            soundcraft_engine::io::open_session(&mut copy, dir.join("Copy.scraft")).unwrap();
+            let cutoff = soundcraft_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).unwrap();
+            let stored = copy.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
+            assert_eq!(stored, Some(660.0f32.clamp(cutoff.min, cutoff.max)));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A hosted instrument whose `save_state` returns `None` (VST3 `getState` refused) still
 /// stores the parameters the session holds. The stored state blob is left as it was.
 #[test]

@@ -315,6 +315,15 @@ fn every_writing_command_is_refused_outside_the_write_root_and_writes_nothing() 
     assert_eq!(listing(&f.outside), outside_before, "outside is as it was");
 }
 
+/// A `..` detour into the write root needs no read access there.
+#[test]
+fn a_copy_is_saved_through_dot_dot_into_a_write_root_that_cannot_be_read() {
+    let f = fixture("copy-detour");
+    let mut srv = demo_server(Some(&f.read), Some(&f.write));
+    ok(&mut srv, "session.save_copy", json!({"path": format!("{}/../out/c.scraft", s(&f.read))}));
+    assert!(f.write.join("c.scraft").is_file());
+}
+
 #[test]
 fn saving_over_an_existing_file_outside_does_not_report_that_it_exists() {
     let f = fixture("exists");

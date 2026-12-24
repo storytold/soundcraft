@@ -944,11 +944,17 @@ pub fn load_sampler_bytes(e: &mut Engine, track: TrackId, name: &str, bytes: &[u
 /// (moved projects) and relink. A movie whose stored path is refused, or resolves to a file that
 /// is not there, and has no such copy is marked offline. Returns the movies still missing.
 pub fn relink_videos(s: &mut Session, session: &Path) -> Vec<String> {
+    relink_videos_saved_to(s, session, None)
+}
+
+/// [`relink_videos`], where a full path can also be followed from `origin`, the session file the
+/// session is saved to ([`followed_from`](super::session::followed_from)).
+pub(crate) fn relink_videos_saved_to(s: &mut Session, session: &Path, origin: Option<&Path>) -> Vec<String> {
     let session_dir = session.parent().unwrap_or(Path::new(""));
     let mut missing = Vec::new();
     for v in &mut s.videos {
         v.offline = None;
-        let p = stored_path(&v.path, session);
+        let p = stored_path(&v.path, super::session::followed_from(&v.path, session, origin));
         // The UI opens `path` as it is: keep the checked path, not one relative to the working
         // directory.
         if let Ok(found) = &p
