@@ -39,6 +39,8 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     let mut lanes: Vec<(usize, Vec<Clip>)> = Vec::new();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
+        // The group would come in without this clip.
+        crate::io::refuse_missing_clip(s, "file.export_clip_groups", c)?;
         let ti = s.tracks.iter().position(|x| x.id == t).unwrap_or(0);
         match lanes.iter_mut().find(|(i, _)| *i == ti) {
             Some((_, v)) => v.push(c.clone()),
@@ -71,7 +73,7 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
                 let bytes = craft_audio::encode(&buf.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
                 // As a session's audio is saved, never over other audio: another group's can be here, from a session
                 // whose source has the same name and id.
-                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes)?;
+                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes, &|_| false)?;
                 slot.insert(format!("{audio_dir_name}/{name}"));
             }
             lane.push(c);
@@ -176,12 +178,17 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
         .collect();
     let map: BTreeMap<u64, SourceId> = file_of.into_iter().filter_map(|(old, n)| Some((old, *sources.get(n)?))).collect();
     let below: Vec<_> = s.tracks.iter().skip_while(|t| Some(t.id) != first).map(|t| (t.id, t.kind)).collect();
-    let mut below = below.into_iter();
+    // The first track a later lane may take. A lane that finds no track below gets a new one and
+    // leaves this where it was, so the next lane still searches the same free tracks.
+    let mut next = 0;
     let mut placed = Vec::new();
     let group_id = s.alloc();
     for lane in file.lanes {
-        let target = match below.find(|(_, kind)| plays(*kind, &lane)) {
-            Some((t, _)) => t,
+        let target = match below.iter().enumerate().skip(next).find(|(_, (_, kind))| plays(*kind, &lane)) {
+            Some((i, (t, _))) => {
+                next = i + 1;
+                *t
+            }
             None => {
                 let channels = lane
                     .iter()
@@ -316,6 +323,24 @@ mod tests {
         assert_eq!(names, ["Kick", "Between", "Snare"]);
         let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": "Kick"})).unwrap();
         assert_eq!(tracks_of(&e, &r), ["Kick", "Snare"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3409: a lane that finds no track below gets a new one, and the lanes after it still take
+    /// the free tracks that can play them.
+    #[test]
+    fn a_lane_with_no_track_below_leaves_the_free_tracks_to_the_next_lanes() {
+        let mut e = crate::demo::demo_engine();
+        let (dir, path) = group_of(&mut e, "unmatched", &["Kick", "Snare", "Keys"]);
+        // Lanes audio, MIDI, audio: the export orders them by track, so swap the last two.
+        let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file["lanes"].as_array_mut().unwrap().swap(1, 2);
+        std::fs::write(&path, file.to_string()).unwrap();
+        // With no instrument or MIDI track left, the MIDI lane finds nothing below.
+        e.execute("track.delete", &json!({"tracks": ["Keys", "Lead"]})).unwrap();
+        assert!(e.session().tracks.iter().all(|t| !t.kind.is_midi()), "no track can play the MIDI lane");
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": "Kick"})).unwrap();
+        assert_eq!(tracks_of(&e, &r), ["Kick", "Clip Group", "Snare"], "the last audio lane takes the next free audio track");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
