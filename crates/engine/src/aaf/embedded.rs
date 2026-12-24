@@ -18,6 +18,7 @@ use soundcraft_model::{
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate, TimeFormat};
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::Arc,
 };
 
@@ -362,9 +363,15 @@ fn uses_embedded(preview: &Media, c: &Composition) -> bool {
     c.tracks.iter().filter(|t| t.kind == CKind::Sound).flat_map(|t| &t.items).any(|i| matches!(i, CItem::Clip(cl) if clip(preview, cl, 0, &mut seen)))
 }
 
-fn session(c: &Composition, warnings: &mut Vec<String>) -> Result<Session> {
+/// The composition's name or, when it has none, the file's, as the external reader does.
+fn song_name(c: &Composition, path: &str) -> String {
+    let stem = || Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned());
+    if c.name.trim().is_empty() { stem().unwrap_or_default() } else { c.name.clone() }
+}
+
+fn session(c: &Composition, path: &str, warnings: &mut Vec<String>) -> Result<Session> {
     let sr = SampleRate::new(c.sample_rate).map_err(|e| bad(e.to_string()))?;
-    let mut s = Session::new(&c.name, sr);
+    let mut s = Session::new(song_name(c, path), sr);
     // With no picture or timecode slot the reader takes a sound slot's edit rate, the sample rate,
     // as the composition's. That is no frame clock: keep the session's default one, as the external
     // reader does for a composition without timecode.
@@ -418,7 +425,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
         }
         return Ok(Analysis::External(c.aaf_mob_id.as_deref().and_then(mob_urn_from_hex)));
     }
-    let s = session(c, &mut opened.warnings)?;
+    let s = session(c, path, &mut opened.warnings)?;
     opened.token["composition"] = json!(c.aaf_mob_id);
     // The sources this composition's sound edits use, as the external preview counts them.
     let mut used = HashSet::new();
@@ -560,7 +567,7 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     let mut builder = Builder {
         reader: &opened.preview,
         session: {
-            let mut s = session(c, &mut opened.warnings)?;
+            let mut s = session(c, path, &mut opened.warnings)?;
             if with_markers {
                 s.markers = markers(c);
             }

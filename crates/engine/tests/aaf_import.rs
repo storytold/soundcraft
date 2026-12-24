@@ -2578,3 +2578,22 @@ fn a_two_frame_marker_at_50_fps_is_a_selection_and_long_text_is_noted() {
         assert!(said["warnings"].as_array().unwrap().iter().any(|w| w == notice), "{said}");
     }
 }
+
+/// A track gets no name that another track of the same file has, and a song without a name takes the file's.
+#[test]
+fn an_aaf_whose_track_names_repeat_and_whose_song_has_none_imports() {
+    use craft_aaf::model::{CTrack, Document};
+    use craft_aaf::time::FrameRate;
+    for embedded in [true, false] {
+        let f = DocAaf::new();
+        let mut c = sound_composition("", FrameRate::FPS_25, vec![cut(0, 0, 10)]);
+        c.tracks = ["Kick", "Kick", "Kick 1"].map(|name| CTrack { name: name.into(), ..c.tracks[0].clone() }).into();
+        f.write(&Document { compositions: vec![c], sources: vec![f.source("Kick.wav", 48000, embedded)], ..Default::default() });
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2]})).unwrap();
+        let names: Vec<&str> = e.session().tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Kick", "Kick 2", "Kick 1"], "embedded: {embedded}");
+        assert_eq!(e.session().name, "Doc", "embedded: {embedded}");
+    }
+}

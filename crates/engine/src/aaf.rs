@@ -149,10 +149,16 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         target.sources.push(src);
     }
     let mut track_ids = Vec::new();
+    // The names in the session and in the file: a number must not make a name that another of its tracks has.
+    let mut taken: HashSet<String> = target.tracks.iter().chain(&incoming.tracks).map(|t| t.name.clone()).collect();
     for mut track in incoming.tracks {
         track.id = TrackId(target.alloc());
-        track.name = target.unique_track_name(&track.name);
-        let name = track.name.clone();
+        let mut name = target.unique_track_name(&track.name);
+        if name != track.name && taken.contains(&name) {
+            name = (1u64..).map(|i| format!("{} {i}", track.name)).find(|n| !taken.contains(n)).unwrap_or(name);
+        }
+        taken.insert(name.clone());
+        track.name.clone_from(&name);
         for playlist in &mut track.playlists {
             playlist.name = name.clone();
             for clip in &mut playlist.clips {
