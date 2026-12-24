@@ -490,6 +490,8 @@ const MAX_OFFERED_IMPORTS: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RecordedTake {
     number: u64,
+    /// The clip recording placed.
+    clip: ClipId,
     /// The source of an audio take. It stays in the session when its clip is split, consolidated or
     /// cleared, and once it is gone there is nothing left to save. Notes have none: editing gives
     /// them to other clips.
@@ -1021,7 +1023,7 @@ impl Engine {
     pub(crate) fn note_recorded(&mut self, clips: &[ClipId]) {
         for id in clips {
             let Some(clip) = self.doc.all_clips().find(|c| c.id == *id) else { continue };
-            let take = RecordedTake { number: self.next_take, source: clip.source() };
+            let take = RecordedTake { number: self.next_take, clip: *id, source: clip.source() };
             self.next_take = self.next_take.wrapping_add(1);
             Arc::make_mut(&mut self.takes).push(take);
         }
@@ -1031,7 +1033,21 @@ impl Engine {
     /// without saving loses it.
     pub fn has_unsaved_recording(&self) -> bool {
         let there = |take: &RecordedTake| take.source.is_none_or(|id| self.doc.sources.iter().any(|src| src.id == id));
-        self.takes.iter().any(|take| !self.saved_takes.contains(take) && there(take))
+        // A save while the take was cleared didn't write it, and Undo can bring it back since.
+        let back = |take: &RecordedTake| match take.source {
+            Some(id) => !self.saved.sources.iter().any(|src| src.id == id),
+            // Its notes are in the file all the same when an edit undone since gave them to another clip there.
+            None => {
+                let has = |s: &Session, id: ClipId| s.all_clips().any(|c| c.id == id);
+                let elsewhere = |c: &Clip| {
+                    matches!(c.content, soundcraft_model::ClipContent::Midi { .. })
+                        && !has(&self.doc, c.id)
+                        && !self.saved_takes.iter().any(|take| take.clip == c.id)
+                };
+                has(&self.doc, take.clip) && !has(&self.saved, take.clip) && !self.saved.all_clips().any(elsewhere)
+            }
+        };
+        self.takes.iter().any(|take| there(take) && (!self.saved_takes.contains(take) || back(take)))
     }
 
     pub fn mark_clean(&mut self) {

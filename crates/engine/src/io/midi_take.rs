@@ -393,7 +393,31 @@ mod tests {
             }
             assert!(e.session().find_clip(take).is_none() && !e.session().track(keys).unwrap().clips().is_empty());
             assert!(e.has_unsaved_recording(), "split: {split}");
+            e.mark_clean();
+            assert!(!e.has_unsaved_recording(), "split: {split}");
+            e.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(e.has_unsaved_recording(), split, "only what was cleared isn't in the file");
         }
+    }
+
+    #[test]
+    fn a_midi_take_that_undo_brings_back_after_a_save_without_it_is_unsaved() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
+        let take = add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false).clips[0];
+        e.execute("edit.select", &json!({"clips": [take.0]})).unwrap();
+        e.execute("edit.clear", &json!({})).unwrap();
+        e.mark_clean();
+        assert!(!e.has_unsaved_recording());
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().find_clip(take).is_some() && e.has_unsaved_recording());
+        // The other playlists are in the session, and in the file, as well.
+        e.execute("track.playlist_new", &json!({"track": keys.0})).unwrap();
+        assert!(e.session().find_clip(take).is_none() && e.has_unsaved_recording());
+        e.mark_clean();
+        e.execute("track.playlist_select", &json!({"track": keys.0, "index": 0})).unwrap();
+        assert!(e.session().find_clip(take).is_some() && !e.has_unsaved_recording());
     }
 
     #[test]

@@ -690,6 +690,16 @@ mod record_tests {
         e.execute("mix.mute", &json!({"tracks": [vox.0]})).unwrap();
         assert!(e.is_dirty() && !e.has_unsaved_recording(), "a later change leaves the saved take alone");
 
+        // Saved without the take, which Undo then brings back.
+        let sources: Vec<u64> = e.session().sources.iter().map(|s| s.id.0).collect();
+        e.execute("clip.clear", &json!({"sources": sources, "with_clips": true})).unwrap();
+        save_session(&mut e, &session).unwrap();
+        assert!(!e.has_unsaved_recording());
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.has_unsaved_recording(), "the file was saved without it");
+        save_session(&mut e, &session).unwrap();
+        assert!(!e.has_unsaved_recording());
+
         // Undo takes back the ids too, and the next take gets them again.
         while !e.session().sources.is_empty() {
             assert!(e.undo());
