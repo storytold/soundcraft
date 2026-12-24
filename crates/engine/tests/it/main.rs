@@ -1,8 +1,10 @@
 //! Integration tests, built as one test binary: each file is a module.
 
 mod armed_input_monitoring;
+mod automation_follows_slip;
 mod bounce;
 mod clap_e2e;
+mod cleanq_solo;
 mod commit_multichannel;
 mod consolidate_selection;
 mod crossfade_handles;
@@ -11,6 +13,7 @@ mod edit_modes;
 mod fader_merge_full_history;
 mod float_source_preservation;
 mod folder_moves;
+mod groups_menu;
 mod heal_safety;
 mod hostile_files;
 mod hostile_params;
@@ -21,10 +24,12 @@ mod merge_to_stereo;
 mod midi_offset;
 mod midi_settings_of_copies;
 mod min_secs_with_timecode_counter;
+mod missing_audio_names;
 mod mix_required_params;
 mod muted_clip_audio;
 mod new_track_rows;
 mod paste_tracks;
+mod plugin_presets;
 mod processing_keeps_crossfades;
 mod random_edits;
 mod recording;
