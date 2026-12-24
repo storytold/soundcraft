@@ -14,6 +14,12 @@ checked arithmetic; overflowing ranges or requests beyond the renderer’s sampl
 an error. A command committing several tracks rolls back all of them if any selected track
 fails.
 
+One kind of track gets another format. An instrument plays in stereo on a mono Instrument track,
+too, so the new track is stereo. The one panner of the old track becomes the two of the new one,
+which put the channels where the mixer put them before: left and right with the panner in the
+middle, and both on a side with the panner there. Its curve becomes two, each with a corner where
+the old one crosses the middle. A mono MIDI track with an instrument sounds in mono and stays mono.
+
 The new track takes the old one's place in the mix. The clip holds the sound behind the inserts,
 so the input trim, the polarity and the inserts with their automation are used up. Everything
 from the fader on goes to the new track with its automation: volume, trim lane, pan, mute, solo,
@@ -58,6 +64,7 @@ Implementation: `crates/engine/src/io/render.rs::commit_track` and
 
 | Date | Change |
 |---|---|
+| 2026-12-24 | A mono Instrument track gets a stereo track, with both channels of its instrument. |
 | 2026-12-24 | The new track takes over all settings from the fader on, with their automation, and joins the groups of the old one; a VCA Master and the trim lane are no longer rendered into the clip. Points move only where the clip itself is late. |
 | 2026-10-13 | Refresh against current main; document source-supported format checks, existing renderer limits and regression fixtures. |
 | 2026-10-12 | Preserve exact committed formats and reject incomplete or unsupported-width renders; add channel-signal, routing, persistence/export and rollback coverage. |

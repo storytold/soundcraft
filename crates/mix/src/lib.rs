@@ -106,8 +106,8 @@ pub use offline::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use overview::{BuiltOverview, Keep, OverviewStore};
-pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
+pub use pan::{itu_stereo_fold, mono_instrument_pan};
 use routing::{processing_order, solo_muted_tracks, structure_fingerprint};
 pub use routing::{reads_bus, solo_mutes};
 pub use stream::playback_reading;
