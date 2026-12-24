@@ -91,7 +91,8 @@ impl ImportState {
             params["composition"] = json!(self.composition);
         }
         let roots = soundcraft_engine::file_access::current();
-        let mut reader = soundcraft_engine::Engine::default();
+        // With the session, whose sample rate the plan goes by when something is in it.
+        let mut reader = soundcraft_engine::Engine::new(engine.session().clone());
         #[cfg(any(unix, windows))]
         {
             reader.set_media_catalog(engine.media_catalog.clone());
@@ -241,7 +242,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.radio_value(&mut state.absolute,false,"Relative to session start");
                         ui.horizontal(|ui|{let label=ui.label("Offset (samples)");ui.add(egui::TextEdit::singleline(&mut state.offset).desired_width(110.0)).labelled_by(label.id);});
                         ui.small(format!("Destination: {} Hz • {} fps",app.engine.session().sample_rate.hz(),app.engine.session().frame_rate.label()));
-                        ui.small("An empty destination adopts the source rate and timecode. No sample-rate conversion.");
+                        ui.small("An empty destination adopts the source rate and timecode. Files at another rate are converted.");
                     });
                     ui.add_space(8.0);
                     ui.label(RichText::new("Initial import scope").strong());
@@ -480,5 +481,88 @@ mod tests {
         crate::menus::invoke_menu(&mut app, "file.import_aaf", "File > Import > Session Data...");
         assert!(app.aaf_import.open);
         assert!(app.engine.session().tracks.is_empty());
+    }
+
+    /// A 48 kHz session with a track in it takes a song whose files are mostly at 44.1 kHz.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_song_analyzed_in_the_window_goes_by_the_sample_rate_of_the_session() {
+        use craft_aaf::model::{CClip, CItem, CKind, CTrack, Composition, Document, Source};
+        use craft_aaf::time::{FrameRate, Tick};
+        use egui_kittest::kittest::Queryable;
+        use soundcraft_model::{ChannelFormat, Session, TrackKind};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut sources, mut tracks) = (Vec::new(), Vec::new());
+        for (i, rate) in [44_100u32, 44_100, 48_000].into_iter().enumerate() {
+            let path = dir.path().join(format!("Take {i}.wav"));
+            let audio = craft_audio::AudioBuffer { sample_rate: rate, channels: vec![vec![0.25; rate as usize]] };
+            std::fs::write(&path, craft_audio::encode(&audio, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+            sources.push(Source {
+                key: format!("item:{i}"),
+                name: format!("Take {i}"),
+                kind: CKind::Sound,
+                path: Some(path.display().to_string()),
+                channel: None,
+                channels: 1,
+                file_channels: 1,
+                width: 0,
+                height: 0,
+                frame_rate: FrameRate::FPS_25,
+                sample_rate: rate,
+                bits: 24,
+                length: Tick::from_units(1, 1),
+                offset: Tick::ZERO,
+                start_tc: None,
+                tc_rate: FrameRate::FPS_25,
+                markers: Vec::new(),
+                embedded: None,
+                nested: None,
+            });
+            let clip = CClip { len: Tick::from_units(10, 25), source: i, start: Tick::ZERO, gain: None, name: String::new() };
+            let number = i as u32 + 1;
+            tracks.push(CTrack { kind: CKind::Sound, name: format!("A{number}"), number, channels: 1, items: vec![CItem::Clip(clip)] });
+        }
+        let song = Composition {
+            name: "Song".into(),
+            aaf_mob_id: None,
+            rate: FrameRate::FPS_25,
+            sample_rate: 48_000,
+            width: 1920,
+            height: 1080,
+            start_tc: 0,
+            drop: false,
+            tracks,
+            markers: Vec::new(),
+        };
+        let identity = craft_aaf::Identity { company: "Craft", product: "soundcraft tests", version: "1", platform: "test", product_id: [1; 16] };
+        let options = craft_aaf::aaf::WriteOptions { identity, small_sectors: false };
+        let doc = Document { compositions: vec![song], sources, ..Default::default() };
+        let file = dir.path().join("Song.aaf");
+        std::fs::write(&file, craft_aaf::aaf::write(&doc, &options, &mut craft_aaf::Report::default()).unwrap()).unwrap();
+
+        let mut session = Session::new("Mix", soundcraft_time::SampleRate::HZ_48000);
+        session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Guide"));
+        let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, crate::Services::default());
+        command(&mut app, &json!({"path": file, "media_dir": dir.path()})).unwrap();
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1400.0, 900.0))
+            .build_ui_state(|ui, app: &mut SoundApp| show(app, ui.ctx()), app);
+        h.run_steps(2);
+        h.get_by_label("Analyze AAF").click();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            h.run_steps(1);
+            if h.state().aaf_import.preview.is_some() || h.state().aaf_import.error.is_some() || std::time::Instant::now() > until {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(h.state().aaf_import.preview.as_ref().map(|p| p["sample_rate"].clone()), Some(json!(48_000)), "{:?}", h.state().aaf_import.error);
+        h.run_steps(1);
+        h.get_by_label("Import").click();
+        h.run_steps(3);
+        let app = h.state();
+        assert_eq!((app.aaf_import.error.as_deref(), app.engine.session().tracks.len()), (None, 4));
     }
 }

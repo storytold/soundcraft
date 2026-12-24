@@ -17,7 +17,7 @@ use soundcraft_model::{
 };
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate, TimeFormat};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -218,6 +218,14 @@ fn approximations<'a>(media: &Media, tracks: impl IntoIterator<Item = &'a CTrack
     }
     if lines > 0 {
         warnings.push(format!("Clip gain lines inside a nested clip that has its own gain line are bypassed ({lines} occurrences)"));
+    }
+}
+
+/// Notes each of these sources whose audio is converted to the composition's rate `sr`.
+fn conversions(doc: &Document, used: impl IntoIterator<Item = usize>, sr: u32, warnings: &mut Vec<String>) {
+    let used: BTreeSet<usize> = used.into_iter().collect();
+    for s in used.into_iter().filter_map(|i| doc.sources.get(i)).filter(|s| s.sample_rate != sr) {
+        warnings.push(format!("Converted to the song's sample rate: {} is {} Hz, the song {sr} Hz", s.name, s.sample_rate));
     }
 }
 
@@ -423,6 +431,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
     // The sources this composition's sound edits use, as the external preview counts them.
     let mut used = HashSet::new();
     let mut refused = Vec::new();
+    let mut imported = Vec::new();
     let mut lines = LineNotes::default();
     let tracks: Vec<_> = c
         .tracks
@@ -438,6 +447,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
             let name = track_name(t);
             match check_track(&opened.preview, s.sample_rate.hz(), t) {
                 Ok(checked) => {
+                    imported.extend(checked.edits.iter().map(|e| e.leaf.index));
                     lines.add(&checked);
                     json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":true})
                 }
@@ -452,7 +462,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
     unnamed(c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
     opened.warnings.extend(refused);
     // With no rate tag and sound slots clocked at the picture rate, the reader assumes 48 kHz for
-    // the composition. Audio all at one other rate then has every track refused for its rate.
+    // the composition. Audio all at one other rate is then all converted.
     let mut rates = used.iter().map(|&i| doc.sources[i].sample_rate);
     if let Some(rate) = rates.next()
         && rate != c.sample_rate
@@ -463,6 +473,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
             c.sample_rate
         ));
     }
+    conversions(doc, imported, c.sample_rate, &mut opened.warnings);
     approximations(&opened.preview, c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
     lines.warn(&mut opened.warnings);
     omissions(c, true, &mut opened.warnings);
@@ -584,12 +595,15 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
             builder.limited
         ));
     }
+    let rate = c.sample_rate;
+    conversions(opened.preview.document(), builder.sources.keys().copied(), rate, &mut opened.warnings);
     // All selected edits and the aggregate pool size are checked; no audio has been read yet.
     let Builder { session, sources, handles, .. } = builder;
     let Opened { preview, stamp, .. } = opened;
     let read_audio: super::Decode = Box::new(move |incoming: &mut Session| {
         for (index, id) in sources {
-            let buffer = decode(&preview, index)?;
+            let buffer = crate::io::at_rate(decode(&preview, index)?, rate, crate::io::MAX_IMPORT_SAMPLES)
+                .map_err(|e| bad(e.message("an embedded recording is too long to convert")))?;
             incoming.pool.insert(id, Arc::new(SourceAudio::new(buffer)));
         }
         // A save in place during the reads changes the open file's size or modification time;
@@ -609,7 +623,7 @@ struct Edit<'a> {
     len: i64,
     fade_in: Fade,
     fade_out: Fade,
-    /// Sample frames in the edit's source.
+    /// Sample frames in the edit's source, at the session's rate.
     frames: i64,
 }
 
@@ -700,9 +714,17 @@ fn source_window(reader: &Media, sr: u32, leaf: &mut Leaf, len: &mut i64, exact_
     let s = &reader.document().sources[leaf.index];
     let pcm = reader.pcm(leaf.index).ok_or_else(|| bad(reader.no_pcm(leaf.index)))?;
     let frames = i64::try_from(pcm.frames).map_err(|_| bad("source length overflow"))?;
-    if s.sample_rate != sr {
-        return Err(bad(format!("{} is {} Hz, not the composition's {sr} Hz", s.name, s.sample_rate)));
-    }
+    // Audio at another rate is converted to the composition's: from here on its length is the
+    // converted one.
+    let frames = if s.sample_rate == sr {
+        frames
+    } else {
+        let channels = u16::try_from(s.channels).map_err(|_| bad("unsupported channels"))?;
+        if SampleRate::new(s.sample_rate).is_err() || !crate::io::fits_whole(pcm.frames, channels, s.sample_rate, sr) {
+            return Err(bad(format!("{} is {} Hz and can't be converted to the composition's {sr} Hz", s.name, s.sample_rate)));
+        }
+        Rational(frames, i64::from(s.sample_rate)).samples(sr).map_err(|e| bad(e.to_string()))?
+    };
     let mut end = leaf.first.checked_add(*len).ok_or_else(|| bad("edit length overflow"))?;
     // The offset and the two timeline edges are rounded to samples separately. At a frame rate
     // whose frames are not whole samples (29.97 fps at 48 kHz) the window can then end a sample
@@ -787,7 +809,7 @@ impl Builder<'_> {
             path: String::new(),
             channels,
             frames,
-            sample_rate: s.sample_rate,
+            sample_rate: self.session.sample_rate.hz(),
             format: FileFormat::Wav,
             media_identity: None,
             original_media_identity: None,
