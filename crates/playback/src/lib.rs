@@ -685,6 +685,12 @@ impl Player {
         self.side().editor_set_param((track, slot), id, value)
     }
 
+    /// [`Player::editor_set_param`] for a value Undo or Redo brought back: what the plugin moves with
+    /// it doesn't count as an edit, unless its window is open.
+    pub fn editor_restore_param(&self, track: TrackId, slot: usize, id: &str, value: f32) {
+        self.side().editor_restore_param((track, slot), id, value);
+    }
+
     /// Tells the player that a value of the plugin in this slot was just set in SoundCraft's own panel,
     /// so the others it moves count as edits. [`Player::editor_set_param`] does this by itself.
     pub fn value_set(&self, track: TrackId, slot: usize) {

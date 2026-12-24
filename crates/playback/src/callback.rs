@@ -1575,6 +1575,12 @@ impl Side {
         shows
     }
 
+    pub(crate) fn editor_restore_param(&mut self, key: (TrackId, usize), id: &str, value: f32) {
+        if let Some(e) = self.editors.get_mut(&key) {
+            e.set_param(id, value);
+        }
+    }
+
     /// A value of the plugin at `key` was set from here: what it reports in the next moment moved with it.
     pub(crate) fn value_set(&mut self, key: (TrackId, usize)) {
         if self.editors.contains_key(&key) {

@@ -1173,6 +1173,8 @@ fn a_value_set_from_here_can_move_others_of_a_closed_editor() {
     let mut side = Side::new(48_000.0, channel().1);
     let k = (TrackId(1), 0);
     side.add_editor(k, Box::new(Reports(false)));
+    side.editor_restore_param(k, "3", 1.0);
+    assert!(side.editor_edits().is_empty(), "not what moves with a value Undo brought back");
     side.editor_set_param(k, "3", 1.0);
     assert_eq!(side.editor_edits(), vec![(k.0, k.1, "7".to_string(), 0.5)]);
     side.editor_set_param(k, "3", 1.0);

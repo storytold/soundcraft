@@ -330,7 +330,7 @@ impl SoundApp {
     pub(crate) fn store_editor_changes(&mut self, edits: Vec<soundcraft_playback::EditorEdit>, states: soundcraft_playback::PluginStates) {
         let now = self.clock_now();
         let session = self.engine.session();
-        self.linked_echoes.prune(now, |(t, slot, param)| insert_value(session, *t, *slot, param));
+        self.linked_echoes.prune(now, |(t, slot, param)| stored_value(session, *t, *slot, param));
         for (t, slot, param, value) in edits {
             // A plugin can report NaN or infinity. JSON has no such number, so the value would be
             // sent as null: an insert command fails, and a queued instrument value would fail on
@@ -344,11 +344,20 @@ impl SoundApp {
                 continue;
             }
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
+                // What Undo or Redo just gave it, reported back (rounded, maybe), is no edit: stored
+                // as one it would be a new undo step and take Redo away.
+                let key = (t, slot, param);
+                let held = stored_value(self.engine.session(), t, slot, &key.2);
+                if self.linked_echoes.is_echo(&key, value) && held.is_some_and(|h| same_value(h, value)) {
+                    // A move still waiting to be stored was turned back to this.
+                    self.editor_instrument_params.retain(|e| e.track != t || e.param != key.2);
+                    continue;
+                }
                 // The instrument's state carries its edits. A value the session holds as well (set
                 // by command) follows the editor when the state is stored, or it would undo the edit
                 // on top of the state when the session is opened again. A command that changes the
                 // stored value after the queue owns the parameter instead.
-                self.queue_editor_instrument_param(t, param, value);
+                self.queue_editor_instrument_param(t, key.2, value);
                 continue;
             }
             // A member's editor reporting a value a linked edit just gave it is that link's echo.
@@ -360,7 +369,7 @@ impl SoundApp {
                 // apart. Show the editor the held value again, so the plugin never keeps one the
                 // session dropped. An editor that can't be shown a value (CLAP) keeps what it
                 // reported, so take that as the edit: plugin and session must agree.
-                match insert_value(self.engine.session(), t, slot, param).filter(|h| !same_value(*h, value)) {
+                match stored_value(self.engine.session(), t, slot, param).filter(|h| !same_value(*h, value)) {
                     None => continue,
                     Some(held) if self.correct_editor(t, slot, param, held) => continue,
                     Some(_) => {}
@@ -368,7 +377,7 @@ impl SoundApp {
             }
             // A report of exactly the value the session holds changes nothing; linking it would
             // only bounce it between members' editors.
-            if insert_value(self.engine.session(), t, slot, param) == Some(value) {
+            if stored_value(self.engine.session(), t, slot, param) == Some(value) {
                 continue;
             }
             let key = format!("param:{}:{slot}:{param}", t.0);
@@ -448,7 +457,16 @@ impl SoundApp {
         for (track, slot, param, held) in restored {
             // A report of a value linked before this is the user's again (see [`LinkEchoes`]).
             self.linked_echoes.0.remove(&(track, slot, param.clone()));
-            self.show_linked_value(track, slot, &param, held);
+            self.linked_echoes.record((track, slot, param.clone()), held, self.clock_now());
+            #[cfg(test)]
+            if let Some(log) = self.editor_corrections.as_mut() {
+                log.push((track, slot, param, held));
+                continue;
+            }
+            // What else the plugin moves with it is no edit: that would be a new step, and end Redo.
+            if let Some(p) = &self.player {
+                p.editor_restore_param(track, slot, &param, held);
+            }
         }
     }
 
@@ -475,9 +493,12 @@ fn same_value(a: f32, b: f32) -> bool {
     (a - b).abs() <= 1e-4 * (1.0 + a.abs())
 }
 
-/// The value of `param` in insert `slot` of track `t`, as the session holds it.
-fn insert_value(s: &soundcraft_model::Session, t: TrackId, slot: usize, param: &str) -> Option<f32> {
-    s.track(t)?.mixer.inserts.get(slot)?.as_ref()?.params.get(param).copied()
+/// The value of `param` in `slot` (an insert index or [`soundcraft_mix::INSTRUMENT_SLOT`]) of track
+/// `t`, as the session holds it.
+fn stored_value(s: &soundcraft_model::Session, t: TrackId, slot: usize, param: &str) -> Option<f32> {
+    let t = s.track(t)?;
+    let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { &t.instrument } else { t.mixer.inserts.get(slot)? };
+    ins.as_ref()?.params.get(param).copied()
 }
 
 type EchoKey = (TrackId, usize, String);
@@ -728,6 +749,31 @@ mod tests {
             app.editor_corrections = Some(Vec::new());
             app.run(command, json!({})).unwrap();
             assert_eq!(app.editor_corrections.as_deref(), Some(&[(track, slot, param.to_string(), back)][..]), "{command}: only {param}");
+        }
+    }
+
+    /// An instrument whose editor reports back the value Undo gave it (rounded, maybe) made no edit:
+    /// stored as one, it would be a new undo step and take Redo away. A later move of the knob is an edit.
+    #[test]
+    fn an_instrument_reporting_what_undo_gave_it_keeps_redo() {
+        for (reported, with_state) in [(40.0, false), (40.000_01, false), (40.0, true), (40.000_01, true)] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"name": "Keys", "kind": "instrument", "instrument": "subtractive_synth"})).unwrap();
+            for cutoff in [40.0, 60.0] {
+                app.run("mix.instrument_param", json!({"track": "Keys", "param": "cutoff", "value": cutoff})).unwrap();
+            }
+            let (track, slot) = (app.engine.session().tracks[0].id, soundcraft_mix::INSTRUMENT_SLOT);
+            app.editor_corrections = Some(Vec::new());
+            app.run("edit.undo", json!({})).unwrap();
+            let report = |app: &mut crate::SoundApp, value: f32| {
+                let states = if with_state { vec![(track, slot, value.to_le_bytes().to_vec())] } else { Vec::new() };
+                app.store_editor_changes(vec![(track, slot, "cutoff".to_string(), value)], states);
+                app.persist_queued_instrument_params(&[track]);
+                app.engine.session().tracks[0].instrument.as_ref().unwrap().params["cutoff"]
+            };
+            assert_eq!(report(&mut app, reported), 40.0);
+            assert!(app.engine.redo_label().is_some(), "{reported} reported, state {with_state}: Redo is still there");
+            assert_eq!(report(&mut app, 50.0), 50.0, "the user's own move is stored");
         }
     }
 
