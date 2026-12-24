@@ -1,16 +1,18 @@
 //! Clip Effects: a clip's own equalizer, compressor and gain. The session keeps them beside the clip, by its id: the
 //! settings as `clip_fx.<clip>.<setting>` in `EditState::values`, and the flag `clip_fx.bypass.<clip>` while they are
 //! bypassed. A piece or a copy of a clip has an id of its own, so whatever makes one gives it these as well.
+//! The Step Sequencer's swing of a clip is kept beside it in the same way, as `midi.step_swing.<clip>`, and goes along.
 
 use soundcraft_model::{ClipId, Session};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// The Clip Effects of one clip.
+/// The Clip Effects of one clip, and its step swing.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClipEffects {
     settings: Vec<(String, f64)>,
     bypassed: bool,
+    step_swing: Option<f64>,
 }
 
 impl ClipEffects {
@@ -19,7 +21,7 @@ impl ClipEffects {
         let prefix = prefix(clip);
         let settings =
             s.edit.values.range(prefix.clone()..).map_while(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value))).collect();
-        ClipEffects { settings, bypassed: s.edit.flag(&bypass(clip)) }
+        ClipEffects { settings, bypassed: s.edit.flag(&bypass(clip)), step_swing: s.edit.values.get(&step_swing_key(clip)).copied() }
     }
 
     /// Gives them to `clip`, a new one.
@@ -28,6 +30,9 @@ impl ClipEffects {
         s.edit.values.extend(self.settings.iter().map(|(setting, value)| (format!("{prefix}{setting}"), *value)));
         if self.bypassed {
             s.edit.set_flag(&bypass(clip), true);
+        }
+        if let Some(swing) = self.step_swing {
+            s.edit.values.insert(step_swing_key(clip), swing);
         }
     }
 }
@@ -40,8 +45,17 @@ fn bypass(clip: ClipId) -> String {
     format!("clip_fx.bypass.{}", clip.0)
 }
 
+const STEP_SWING: &str = "midi.step_swing.";
+
+pub(crate) fn step_swing_key(clip: ClipId) -> String {
+    format!("{STEP_SWING}{}", clip.0)
+}
+
 /// The clip whose Clip Effects the key of a value, or a flag, belongs to.
 fn owner(key: &str) -> Option<ClipId> {
+    if let Some(id) = key.strip_prefix(STEP_SWING) {
+        return id.parse().ok().map(ClipId);
+    }
     let key = key.strip_prefix("clip_fx.")?;
     let id = key.strip_prefix("bypass.").or_else(|| Some(key.split_once('.')?.0))?;
     id.parse().ok().map(ClipId)

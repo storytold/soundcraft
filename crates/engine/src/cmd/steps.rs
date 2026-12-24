@@ -1,11 +1,13 @@
-//! Step grid on a MIDI clip: set or clear one step of one pitch, fill or randomize rows, and read the grid back.
+//! Step grid on a MIDI clip: set or clear one step of one pitch, fill or randomize rows, swing the off-beat steps, and
+//! read the grid back.
 //! Turning a step on adds a note at its start, one step long. A note belongs to the step whose start is nearest.
-use super::midi::{note_map, seq_mut, seq_ref};
+use super::midi::{note_map, pressure_follows, seq_mut, seq_ref};
 use super::{CommandSpec, always, bad, clip_id};
+use crate::clip_effects::step_swing_key;
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_midi::{MAX_EVENTS, Note, XorShift};
+use soundcraft_midi::{CtrlKind, MAX_EVENTS, Note, XorShift};
 use soundcraft_model::ClipId;
 use soundcraft_time::TICKS_PER_QUARTER;
 use std::collections::{BTreeMap, HashMap};
@@ -39,7 +41,16 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             step_randomize
         ),
-        cmd!(query "midi.step_grid", "Read Steps", [], None, "{clip, grid?: as midi.step_set} → {clip, grid, steps: total step count, origin_ticks: where step 0 starts, counted from the clip start (negative: before it), bar_step: steps from the start of its bar to step 0, rows: [{pitch, steps: [{step, velocity}]}]} (only steps that hold a note, so the size follows the note count)", always, step_grid),
+        cmd!(
+            "midi.step_swing",
+            "Step Swing",
+            [],
+            None,
+            "{clip, amount: 0..100} → {swing, moved, note_map}; delays every second sixteenth, counted from the start of the bar the clip begins in, at 100 by a third of a sixteenth (as `swing` in event.quantize); moves the notes that start on those sixteenths or where the present swing puts them, and steps set later land there too; notes placed elsewhere by hand stay",
+            always,
+            step_swing
+        ),
+        cmd!(query "midi.step_grid", "Read Steps", [], None, "{clip, grid?: as midi.step_set} → {clip, grid, swing: 0..100, steps: total step count, origin_ticks: where step 0 starts, counted from the clip start (negative: before it), bar_step: steps from the start of its bar to step 0, rows: [{pitch, steps: [{step, velocity}]}]} (only steps that hold a note, so the size follows the note count)", always, step_grid),
     ]
 }
 
@@ -55,9 +66,45 @@ struct Layout {
     bar_step: i64,
     /// The clip's length.
     span: i64,
+    /// The clip's swing in percent.
+    percent: i64,
+    /// Ticks a step on an off-beat sixteenth starts late: `percent` of the most, or 0 in a grid too fine for it.
+    swing: i64,
+}
+
+/// The swing delays every second one of these.
+const SIXTEENTH: i64 = TICKS_PER_QUARTER / 4;
+/// The delay at 100 % swing, as in `event.quantize`.
+const MAX_SWING: i64 = SIXTEENTH / 3;
+/// The shortest step the grid can swing: a shorter one would be delayed out of its own step.
+const SHORTEST_SWUNG: i64 = SIXTEENTH / 2;
+
+/// `tick` counts from the start of a bar.
+fn off_beat(tick: i64) -> bool {
+    tick.rem_euclid(2 * SIXTEENTH) == SIXTEENTH
+}
+
+fn swing_ticks(percent: i64) -> i64 {
+    (percent * MAX_SWING + 50) / 100
 }
 
 impl Layout {
+    /// The step whose start is nearest to `tick`, the earlier of two that are equally near, also outside the clip. A note
+    /// where the swing puts an off-beat is that step's, also in a grid so fine that the next step's start is nearer.
+    fn nearest(&self, tick: i64) -> i64 {
+        let at = tick.saturating_sub(self.origin);
+        let late = if off_beat(at.saturating_add(self.bar_step * self.len).saturating_sub(self.swing)) { self.swing } else { 0 };
+        (at - late).saturating_add((self.len - 1) / 2).div_euclid(self.len)
+    }
+
+    /// Where a note of `step` starts when off-beats are `swing` ticks late. The first step's is not before the clip, and
+    /// a step whose swung note would no longer be in the clip stays straight.
+    fn start_at(&self, step: i64, swing: i64) -> i64 {
+        let line = self.origin + step * self.len;
+        let late = if off_beat((self.bar_step + step) * self.len) && line + swing < self.span { swing } else { 0 };
+        if step == 0 { (line + late).max(0) } else { line + late }
+    }
+
     /// The step a note that starts at `tick` belongs to: the one whose start is nearest, the earlier of two that are equally
     /// near. So a pattern whose hits lie one step apart keeps one hit per step, wherever its clip starts. The first and the last
     /// step also take what lies before and after them in the clip, so every note that sounds is in the grid. None for a
@@ -66,14 +113,14 @@ impl Layout {
         if !(0..self.span).contains(&tick) {
             return None;
         }
-        let at = tick - self.origin;
-        Some((at + (self.len - 1) / 2).div_euclid(self.len).clamp(0, self.steps - 1))
+        Some(self.nearest(tick).clamp(0, self.steps - 1))
     }
 
-    /// Where the note of a step starts and how long it is: the step itself, without the part before the clip.
+    /// Where the note of a step starts and how long it is: the step itself, without the part before the clip. A swung step
+    /// still ends where the next one would start without swing.
     fn note_at(&self, step: i64) -> (i64, i64) {
-        let from = self.origin + step * self.len;
-        (from.max(0), self.len + from.min(0))
+        let start = self.start_at(step, self.swing);
+        (start, self.origin + (step + 1) * self.len - start)
     }
 }
 
@@ -222,7 +269,9 @@ fn layout(e: &Engine, cmd: &str, p: &Value, id: ClipId) -> Result<Layout> {
     if steps <= 0 || first < len / 2 {
         return Err(bad(cmd, "the clip is too short for a step of this grid"));
     }
-    Ok(Layout { label: format!("1/{denom}"), len, steps, origin, bar_step, span })
+    let percent = s.edit.values.get(&step_swing_key(id)).map_or(0, |v| (*v as i64).clamp(0, 100));
+    let swing = if len >= SHORTEST_SWUNG { swing_ticks(percent) } else { 0 };
+    Ok(Layout { label: format!("1/{denom}"), len, steps, origin, bar_step, span, percent, swing })
 }
 
 fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -324,6 +373,62 @@ fn step_randomize(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"seed": seed, "added": c.added, "removed": c.removed, "updated": c.updated, "notes": total, "note_map": note_map}))
 }
 
+fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.step_swing";
+    let id = clip_id(p, CMD)?;
+    let percent = int_param(CMD, p, "amount", 0..=100)?.ok_or_else(|| bad(CMD, "`amount` must be 0..100"))?;
+    // The sixteenths, whatever grid the steps were set with.
+    let l = layout(e, CMD, &json!({}), id)?;
+    let new = swing_ticks(percent);
+    let (mut before, mut after, mut ends) = (Vec::new(), Vec::new(), BTreeMap::new());
+    let (c, _, note_map) = edit_notes(e, CMD, id, |notes| {
+        before = notes.iter().map(|(_, n)| *n).collect();
+        let mut counts = Counts::default();
+        for (_, n) in notes.iter_mut().filter(|(_, n)| (0..l.span).contains(&n.start)) {
+            let step = l.nearest(n.start);
+            let start = l.start_at(step, new);
+            if n.start == start || (n.start != l.start_at(step, 0) && n.start != l.start_at(step, l.swing)) {
+                continue;
+            }
+            // A note that ends on the grid keeps its end, so it does not run into the next step; any other keeps its length.
+            let end = n.start.saturating_add(n.length);
+            if end.saturating_sub(l.origin).rem_euclid(SHORTEST_SWUNG) == 0 && end > start {
+                n.length = end - start;
+            }
+            n.start = start;
+            ends.insert((n.channel, n.pitch, start), start.saturating_add(n.length));
+            counts.updated += 1;
+        }
+        // With the lengths they had: a start that moves while the end stays is no trim here.
+        after = before.iter().zip(notes.iter()).map(|(old, (_, new))| Note { start: new.start, ..*old }).collect();
+        counts
+    })?;
+    if c.updated > 0 {
+        let ctrls = &mut seq_mut(e, id, CMD)?.ctrls;
+        let ticks: Vec<i64> = ctrls.iter().map(|c| c.tick).collect();
+        pressure_follows(ctrls, &before, &after, false);
+        // Where the note's end stayed, what would go past it stops there, still on the note unless it is the release.
+        for (c, was) in ctrls.iter_mut().zip(ticks).filter(|(c, was)| c.tick > *was) {
+            let CtrlKind::PolyPressure(key) = c.kind else { continue };
+            let note = ends.range((c.channel, key, i64::MIN)..=(c.channel, key, c.tick)).next_back();
+            if let Some((_, end)) = note {
+                c.tick = c.tick.min(end - i64::from(c.value != 0)).max(was);
+            }
+        }
+        ctrls.sort_by_key(|c| c.tick);
+    }
+    let key = step_swing_key(id);
+    let kept = (percent > 0).then_some(percent as f64);
+    if e.session().edit.values.get(&key).copied() != kept {
+        let values = &mut e.session_mut().edit.values;
+        match kept {
+            Some(v) => values.insert(key, v),
+            None => values.remove(&key),
+        };
+    }
+    Ok(json!({"swing": percent, "moved": c.updated, "note_map": note_map}))
+}
+
 fn step_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.step_grid";
     let id = clip_id(p, CMD)?;
@@ -345,5 +450,5 @@ fn step_grid(e: &mut Engine, p: &Value) -> Result<Value> {
         .into_iter()
         .map(|(pitch, steps)| json!({"pitch": pitch, "steps": steps.into_iter().map(|(step, (_, velocity))| json!({"step": step, "velocity": velocity})).collect::<Vec<_>>()}))
         .collect();
-    Ok(json!({"clip": id, "grid": l.label, "steps": l.steps, "origin_ticks": l.origin, "bar_step": l.bar_step, "rows": rows}))
+    Ok(json!({"clip": id, "grid": l.label, "swing": l.percent, "steps": l.steps, "origin_ticks": l.origin, "bar_step": l.bar_step, "rows": rows}))
 }

@@ -65,6 +65,8 @@ struct Grid {
     clip: u64,
     revision: u64,
     steps: i64,
+    /// In percent.
+    swing: i64,
     /// Where step 0 starts in ticks from the clip start: the steps follow the song's bars, not the clip (negative: before it).
     origin: i64,
     /// How far into a beat step 0 is, in steps.
@@ -107,6 +109,7 @@ fn read_grid(app: &mut SoundApp, clip: u64) -> Result<Grid, String> {
         clip,
         revision: app.engine.revision,
         steps: number("steps"),
+        swing: number("swing"),
         origin: number("origin_ticks"),
         beat_step: number("bar_step").rem_euclid(BEAT),
         on,
@@ -180,7 +183,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     let before = page;
     ui.horizontal_wrapped(|ui| {
         // Before the page buttons, so Tab goes from those straight into the grid.
-        tools::show(app, ui, clip.0, cursor.pitch, rows);
+        tools::show(app, ui, clip.0, cursor.pitch, rows, g.swing);
         let previous = ui.add_enabled(page > 0, egui::Button::new(crate::localization::text("Previous steps")));
         if previous.clicked() {
             page -= 1;

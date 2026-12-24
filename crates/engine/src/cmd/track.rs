@@ -1091,7 +1091,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         } else {
             for p in &mut nt.playlists {
                 for c in &mut p.clips {
-                    c.id = s.new_clip_id();
+                    c.id = crate::clip_effects::id_for_copy(s, c.id);
                 }
             }
         }

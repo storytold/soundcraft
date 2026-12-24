@@ -79,7 +79,7 @@ fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
             return Some(format!("{family}.{{id}}.{suffix}"));
         }
     }
-    for family in ["clip.bpm", "clip.len0", "clip.conformed_len", "clip.pitch", "clip_fx.bypass"] {
+    for family in EXACT_FAMILIES {
         if key == format!("{family}.{}", id.0) {
             return Some(format!("{family}.{{id}}"));
         }
@@ -90,7 +90,7 @@ fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
 /// The families of per-clip metadata whose keys are `<family>.<clip>.<setting>`.
 const PREFIXED_FAMILIES: [&str; 2] = ["clip_fx", "elastic"];
 /// The families whose key is `<family>.<clip>`.
-const EXACT_FAMILIES: [&str; 5] = ["clip.bpm", "clip.len0", "clip.conformed_len", "clip.pitch", "clip_fx.bypass"];
+const EXACT_FAMILIES: [&str; 6] = ["clip.bpm", "clip.len0", "clip.conformed_len", "clip.pitch", "clip_fx.bypass", "midi.step_swing"];
 
 /// The templates of the keys that hold the lengths Conform to Tempo recorded for a whole clip.
 const CONFORMED_LENGTHS: [&str; 2] = ["clip.len0.", "clip.conformed_len."];
@@ -127,7 +127,7 @@ fn clip_flag_keys(s: &Session, id: ClipId) -> Vec<&String> {
 }
 
 fn metadata_owner(key: &str) -> Option<u64> {
-    for prefix in ["clip_fx.bypass.", "clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip.pitch."] {
+    for prefix in ["clip_fx.bypass.", "clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip.pitch.", "midi.step_swing."] {
         if let Some(rest) = key.strip_prefix(prefix) {
             return rest.parse().ok();
         }
@@ -257,9 +257,9 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     }
     // Per-clip effect and elastic settings describe the whole clip, so a piece can't carry them. The
     // tempo of its audio is the same for every piece, and the lengths that Conform to Tempo recorded
-    // only count for a clip that is still that long.
-    let conform = ["clip.bpm.", "clip.len0.", "clip.conformed_len."];
-    let whole_only = |key: &String| !conform.iter().any(|c| key.starts_with(c));
+    // only count for a clip that is still that long. The swing of its steps counts from the bar.
+    let of_pieces = ["clip.bpm.", "clip.len0.", "clip.conformed_len.", "midi.step_swing."];
+    let whole_only = |key: &String| !of_pieces.iter().any(|c| key.starts_with(c));
     let keys = clip_value_keys(s, c.id).into_iter().map(|(key, _)| key).chain(clip_flag_keys(s, c.id));
     if keys.into_iter().any(whole_only) {
         return Err(unsupported("a piece of a clip with clip effects cannot be copied or split safely"));
