@@ -759,6 +759,7 @@ mod tests {
         insert(&mut app, 0, "au:no.such.plugin");
         assert_eq!(app.editor_report((track, 0)).0, "pending", "the player hasn't taken the new insert yet");
         insert(&mut app, 0, "compressor");
+        assert_eq!(app.editor_report((track, 0)).0, "none", "the player still holds the replaced plugin's editor");
         let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
         player.set_editor(track, 0, Box::new(Editor(open[0].clone())));
         app.player = Some(player);

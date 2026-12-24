@@ -235,8 +235,13 @@ impl SoundApp {
     pub(crate) fn editor_report(&self, at: Slot) -> (&'static str, Option<String>) {
         let Some(p) = &self.player else { return ("unavailable", Some("there is no audio engine to run the plugin".into())) };
         let hosted = slot_plugin(self, at).is_some_and(|plugin| soundcraft_mix::is_third_party(&plugin));
-        if hosted && self.pending_editors.contains(&at) {
-            return ("pending", Some("the audio engine is still taking the last change; ask again in a moment".into()));
+        if self.pending_editors.contains(&at) {
+            // Until then the player may still hold the replaced plugin's editor.
+            return if hosted {
+                ("pending", Some("the audio engine is still taking the last change; ask again in a moment".into()))
+            } else {
+                ("none", Some("the plugin has no editor of its own".into()))
+            };
         }
         if p.editor_open(at.0, at.1) {
             return ("open", None);
