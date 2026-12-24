@@ -14,6 +14,8 @@ impl SoundApp {
         self.midi = midi_editor::MidiEditorState::default();
         self.stopped_volume_overrides.clear();
         self.volume_trim.clear();
+        self.trim_entries.clear();
+        self.reset_trim_pass();
         // The Output window shows a track of the old session: a track of the new one can have
         // the same id.
         self.ui.output_window = None;

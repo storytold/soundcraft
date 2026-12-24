@@ -218,7 +218,7 @@ fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range
 /// As in the mix, an inactive VCA master counts for nothing.
 fn fader_opens(s: &Session, t: &Track, range: Range) -> bool {
     let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
-    ever_opens(&[volume_level(t), trim_level(t), vca.map_or(Level::Fixed(0.0), volume_level)], range)
+    ever_opens(&[crate::automation::track_volume_level(s, t), trim_level(t), vca.map_or(Level::Fixed(0.0), volume_level)], range)
 }
 
 /// Implicit solo: an aux is not muted when a soloed track feeds its input bus.

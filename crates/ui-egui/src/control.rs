@@ -457,6 +457,7 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
         // synthetic release is also wrong (it may click/drop), so cancel before the next input
         // pass. Drop app-owned drag previews now, before drive_drag can commit one on !any_down.
         app.cancel_synthetic_pointer = true;
+        app.cancel_trim_audition();
         app.pointer_down = false;
         app.gesture = None;
     }

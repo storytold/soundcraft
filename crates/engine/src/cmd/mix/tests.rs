@@ -3313,3 +3313,30 @@ fn trim_points_offset_a_ride_and_coalescing_preserves_audio() {
     e.execute("automation.clear", &json!({"track":t.0,"param":"volume_trim","start":0,"end":8193})).unwrap();
     assert_eq!(before, rendered(e.session()));
 }
+
+#[test]
+fn automation_off_ignores_trim_in_the_rendered_mix() {
+    let (mut e, id) = tone_session(&[(0, -10.0)]);
+    e.execute("mix.automation_mode", &json!({"track":id.0,"mode":"off"})).unwrap();
+    let dry = rendered(e.session());
+    e.execute("automation.set_point", &json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    assert!(rms_db(&dry, &rendered(e.session())).abs() < 0.01);
+}
+
+#[test]
+fn write_trim_renders_the_original_ride_and_exits_in_one_edit() {
+    let (mut e, id) = tone_session(&[(0, -10.0), (4096, -6.0), (8192, -9.0)]);
+    let base = rendered(e.session());
+    e.execute("mix.automation_mode", &json!({"track":id.0,"mode":"write"})).unwrap();
+    e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":true})).unwrap();
+    e.execute("automation.set_point", &json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    assert_eq!(crate::inspect::track(&e, id).unwrap()["volume_trim_enabled"], true);
+    assert_eq!(crate::inspect::session(&e, false)["trim_coalesce"], "exit");
+    let ride = rendered(e.session());
+    assert!((rms_db(&base, &ride) - 3.0).abs() < 0.01);
+    e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":false})).unwrap();
+    assert!(e.session().track(id).unwrap().lane(&crate::cmd::trim_param()).is_none());
+    assert!(e.undo());
+    assert_eq!(crate::inspect::track(&e, id).unwrap()["volume_trim_enabled"], true);
+    assert_eq!(rendered(e.session()), ride);
+}

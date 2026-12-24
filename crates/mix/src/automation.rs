@@ -116,12 +116,24 @@ pub(crate) fn volume_level(t: &Track) -> Level<'_> {
     Level::Fixed(t.mixer.volume_db)
 }
 
+/// In Write Trim only the offset is replaced. Offline rendering must read the
+/// underlying ride just like the player, including when the session opens in Write.
+pub(crate) fn track_volume_level<'a>(s: &Session, t: &'a Track) -> Level<'a> {
+    if t.mixer.automation_mode == soundcraft_model::AutomationMode::Write
+        && soundcraft_model::volume_trim_enabled(s, t)
+        && let Some(lane) = t.lane(&AutoParam::Volume).filter(|l| !l.points.is_empty())
+    {
+        return Level::Lane(lane, t.mixer.volume_db);
+    }
+    volume_level(t)
+}
+
 /// A track's trim automation: an offset on top of its volume.
 pub(crate) fn trim_level(t: &Track) -> Level<'_> {
     t.automation
         .iter()
         .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
-        .filter(|l| !l.points.is_empty())
+        .filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty())
         .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0))
 }
 

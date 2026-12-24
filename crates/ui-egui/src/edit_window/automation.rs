@@ -1,5 +1,5 @@
 use super::layout::{sample_at, x_of};
-use super::{Align2, AutoParam, Color32, Pos2, Rect, Samples, Session, Shape, Stroke, Tokens, Track, TrackKind, pos2, regular};
+use super::{Align2, AutoParam, Pos2, Rect, Samples, Session, Shape, Stroke, Tokens, Track, TrackKind, pos2, regular};
 use soundcraft_model::TrackPlugins;
 
 pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect, writing_trim: bool) {
@@ -25,15 +25,9 @@ pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Trac
     };
     let line: Vec<Pos2> = pts.iter().map(|(x, y)| pos2(*x, *y)).collect();
     let trim_param = crate::app::volume_trim_param();
-    let gold = Color32::from_rgb(235, 179, 45);
+    let offset_ink = t.cleanq.warn;
     let overlay = track.lane(&trim_param).filter(|l| *p == AutoParam::Volume && !l.points.is_empty());
-    let ink = if *p == trim_param {
-        gold
-    } else if overlay.is_some() {
-        Color32::BLACK
-    } else {
-        t.automation_line
-    };
+    let ink = if *p == trim_param { offset_ink } else { t.automation_line };
     if let Some(trim) = overlay {
         // Sample both curves at the same times. Bound drawing work by the visible width.
         let width = lane.width().ceil().clamp(1.0, 8192.0) as usize;
@@ -47,15 +41,15 @@ pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Trac
             offsets.push(pos2(x, yv(delta)));
             result.push(pos2(x, yv(base + delta)));
         }
-        painter.add(Shape::line(result, Stroke::new(1.5, Color32::from_rgb(56, 146, 235))));
-        painter.add(Shape::line(offsets, Stroke::new(1.5, if writing_trim { Color32::RED } else { gold })));
+        painter.add(Shape::line(result, Stroke::new(1.5, t.cleanq.accent)));
+        painter.add(Shape::line(offsets, Stroke::new(1.5, if writing_trim { t.cleanq.danger } else { offset_ink })));
     }
     painter.add(Shape::line(line, Stroke::new(1.5, ink)));
     if let Some(l) = lanes {
         for pt in &l.points {
             let x = x_of(s, tl, pt.at);
             if x > lane.min.x - 4.0 && x < lane.max.x + 4.0 {
-                painter.circle(pos2(x, yv(pt.value)), 3.0, Color32::from_rgb(40, 40, 40), Stroke::new(1.5, ink));
+                painter.circle(pos2(x, yv(pt.value)), 3.0, t.playlist_lane, Stroke::new(1.5, ink));
             }
         }
     }

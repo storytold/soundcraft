@@ -1563,6 +1563,9 @@ fn reroute_deleted_bus(s: &mut Session, bus: soundcraft_model::BusId, replacemen
 fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.delete", p)?;
     let s = e.session_mut();
+    for id in &tracks {
+        s.edit.set_flag(&format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, id.0), false);
+    }
     let removed_busses: Vec<_> = tracks
         .iter()
         .filter_map(|folder| {

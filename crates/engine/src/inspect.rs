@@ -55,6 +55,7 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
         "id": t.id, "name": t.name, "kind": t.kind.id(), "format": t.format.label(),
         "volume_db": t.mixer.volume_db, "pan": t.mixer.pan, "surround": t.mixer.surround, "mute": t.mixer.mute, "solo": t.mixer.solo,
         "record_arm": t.mixer.record_arm, "input": t.mixer.input, "output": t.mixer.output,
+        "volume_trim_enabled": soundcraft_model::volume_trim_enabled(e.session(),t),
         "automation_mode": t.mixer.automation_mode.label(), "inserts": inserts, "sends": sends,
         "clips": t.clips().iter().map(|c| clip_json(e, c)).collect::<Vec<_>>(),
         "playlist": t.playlist().map(|p| p.name.clone()), "playlists": t.playlists.len(),
@@ -75,6 +76,7 @@ pub fn session(e: &Engine, full: bool) -> Value {
     json!({
         "name": s.name, "path": e.path, "dirty": e.is_dirty(), "sample_rate": s.sample_rate.hz(), "bit_depth": s.bit_depth,
         "frame_rate": s.frame_rate.label(), "tempo": s.tempo.tempos(), "meter": s.tempo.meters(), "main_format": s.main_format().label(),
+        "trim_coalesce": crate::cmd::trim_policy_name(s),
         "length_samples": s.content_end(), "comments": s.comments,
         "tracks": s.tracks.iter().map(|t| track_json(e, t, full)).collect::<Vec<_>>(),
         "busses": s.busses.iter().map(|b| json!({"id": b.id, "name": b.name, "format": b.format.label()})).collect::<Vec<_>>(),

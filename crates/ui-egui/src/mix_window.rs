@@ -1080,12 +1080,13 @@ pub(crate) fn trim_outline(app: &SoundApp, ui: &Ui, rect: Rect, track: &Track) {
             return;
         }
     }
-    ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.5, Tokens::DARK.meter_yellow), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.5, Tokens::current().cleanq.warn), egui::StrokeKind::Inside);
 }
 
 pub(crate) fn trim_label(mode: soundcraft_model::AutomationMode, compact: bool) -> String {
     use soundcraft_model::AutomationMode as Mode;
     let name = match mode {
+        Mode::Trim => return crate::localization::text(mode.label()).into(),
         Mode::Touch if compact => "T",
         Mode::Latch if compact => "L",
         Mode::TouchLatch => "T/L",
@@ -1152,10 +1153,20 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             t.auto_write
         };
         let trim = app.volume_trim_active(track);
-        let full_label = if trim { trim_label(mode, false) } else { crate::localized_format!("auto {}", crate::localization::text(mode.label())) };
+        let separate = !trim && track.lane(&crate::app::volume_trim_param()).is_some_and(|l| !l.points.is_empty());
+        let full_label = if trim {
+            trim_label(mode, false)
+        } else if separate {
+            crate::localized_format!("{} · separate volume trim", crate::localization::text(mode.label()))
+        } else {
+            crate::localized_format!("auto {}", crate::localization::text(mode.label()))
+        };
         let compact;
         let label: &str = if trim {
             compact = trim_label(mode, narrow);
+            &compact
+        } else if separate {
+            compact = format!("{} Δ", crate::localization::text(mode.label()));
             &compact
         } else if mode == soundcraft_model::AutomationMode::TouchLatch {
             if narrow { "t/l" } else { crate::localization::text(mode.label()) }
@@ -1405,6 +1416,15 @@ fn fader_overrides_automation(grabbed: bool, mode: soundcraft_model::AutomationM
     grabbed || matches!(mode, soundcraft_model::AutomationMode::Latch | soundcraft_model::AutomationMode::TouchLatch) && latched
 }
 
+/// With manual folding the ordinary fader still targets the audible level.
+/// Its command edits the base; the separate offset is applied once in the mixer.
+fn separate_offset(track: &Track, at: i64) -> f32 {
+    if !track.mixer.automation_mode.reads() {
+        return 0.0;
+    }
+    track.lane(&crate::app::volume_trim_param()).map_or(0.0, |lane| lane.value_at(at, 0.0))
+}
+
 /// Both Mix displays follow playback while running and the edit insertion while stopped.
 pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId) -> f32 {
     if let Some(db) = app.trim_display_db(track) {
@@ -1415,16 +1435,48 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
         app.position(),
         fader_overrides_automation(fader_is_grabbed(app, id), track.mixer.automation_mode, app.touched.contains(&id))
             || !app.is_playing() && app.stopped_volume_overrides.contains(&id),
-    )
+    ) + separate_offset(track, app.position())
 }
 
 pub(crate) fn trim_hint() -> &'static str {
-    crate::localization::text("Drag to adjust the volume offset. Numeric entry and resets are unavailable in Trim.")
+    crate::localization::text("Enter a volume offset in dB or Alt-click to reset to zero.")
 }
 
-pub(crate) fn trim_readout(ui: &mut Ui, r: Rect, db: f32) {
-    let text = egui::RichText::new(format!("Δ {}", db_text(db))).font(regular(9.0)).color(Tokens::current().counter_text);
-    ui.put(r, egui::Label::new(text)).on_hover_text(trim_hint());
+pub(crate) fn trim_readout(app: &mut SoundApp, track: &Track, ui: &mut Ui, r: Rect, db: f32) {
+    let id = track.id;
+    let (response, entered) = editable_readout(
+        ui,
+        r,
+        ui.scope_id().with(("trim-value", id.0)),
+        Readout {
+            name: &crate::localized_format!("{} volume trim", track.name),
+            display: &format!("Δ {}", db_text(db)),
+            edit_initial: &format!("{db:.1}"),
+            parse: parse_db,
+            reset: 0.0,
+        },
+    );
+    if let Some(resp) = response {
+        resp.widget_info(|| {
+            let mut info =
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), crate::localized_format!("{} edit trim offset", track.name));
+            info.current_text_value = Some(format!("{db:+.1} dB"));
+            info
+        });
+        if resp.has_focus() {
+            ui.painter().rect_stroke(r, 1.0, egui::Stroke::new(1.5, Tokens::current().counter_text), egui::StrokeKind::Inside);
+        }
+        resp.on_hover_text(trim_hint());
+    }
+    if let Some(value) = entered {
+        use soundcraft_model::AutomationMode as M;
+        app.adjust_volume_trim(id, value);
+        if matches!(track.mixer.automation_mode, M::Read | M::Trim)
+            || (app.is_playing() && matches!(track.mixer.automation_mode, M::Touch | M::TouchLatch | M::Latch))
+        {
+            app.trim_entries.insert(id);
+        }
+    }
 }
 
 /// Sample the displayed level before grabbing the fader switches it to its stored value.
@@ -1443,7 +1495,9 @@ pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
         return;
     }
     let Some(track) = app.engine.session().track(id) else { return };
-    let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
+    let offset = separate_offset(track, app.position());
+    let db = (db - offset).clamp(-144.0, 12.0);
+    let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) - offset };
     let params = json!({"track": id.0, "db": db, "group_from_db": from});
     if app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok() && !app.is_playing() {
         app.stopped_volume_overrides.insert(id);
@@ -1468,7 +1522,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     inset(ui.painter(), vr, t.counter_bg);
     let display_db = mixer_display_volume_db(app, track, id);
     if app.volume_trim_active(track) {
-        trim_readout(ui, vr, display_db);
+        trim_readout(app, track, ui, vr, display_db);
     } else {
         let display = db_text(display_db);
         let edit_initial = format!("{display_db:.1}");
@@ -1946,6 +2000,34 @@ mod tests {
         assert_eq!(levels(&app), [0.0, 9.0], "the stored level already is 0 dB, so the group stays");
         super::commit_volume(&mut app, lead, 0.0);
         assert_eq!(levels(&app), [0.0, 9.0]);
+    }
+
+    #[test]
+    fn trim_readout_accepts_a_keyboard_offset_without_editing_volume() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
+        app.set_volume_trim(id, true);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(200.0, 100.0)).build_ui_state(
+            move |ui, app: &mut crate::SoundApp| {
+                let s = app.engine.session_arc();
+                let track = s.track(id).unwrap();
+                super::trim_readout(app, track, ui, Rect::from_min_size(pos2(10.0, 10.0), vec2(60.0, 18.0)), app.trim_display_db(track).unwrap());
+            },
+            app,
+        );
+        h.run_steps(3);
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(h.query_by_label("Vocal volume trim").is_some());
+        h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+        h.event(Event::Text("-2.5".into()));
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        let param = crate::app::volume_trim_param();
+        assert_eq!(h.state().trim_playback_session().track(id).unwrap().lane(&param).unwrap().value_at(0, 0.0), -2.5);
+        assert!(h.state().engine.session().track(id).unwrap().lane(&param).is_none());
     }
 
     /// The actual Mix-strip slider rides the separate trim offset, not its stored level.

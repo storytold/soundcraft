@@ -449,6 +449,10 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
         if resp.clicked() && !alt && !resp.double_clicked() {
             active = true;
             started = true;
+            // Keyboard activation opens the field. The same Enter must not submit it.
+            if resp.has_focus() {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            }
             ui.data_mut(|d| {
                 d.insert_temp(text_id, edit_initial.to_string());
                 d.insert_temp(typed_id, false);

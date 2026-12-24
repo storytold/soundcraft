@@ -47,7 +47,7 @@ mod surround;
 mod tab;
 pub(crate) mod track;
 pub(crate) mod track_more;
-pub use track_more::trim_param;
+pub use track_more::{trim_param, trim_policy_name};
 mod track_paths;
 mod transport;
 mod video;

@@ -20,6 +20,24 @@ const PRESET_FORMAT: &str = "soundcraft-track-preset";
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
+            "mix.volume_trim",
+            "Enable Volume Trim",
+            [],
+            None,
+            "{tracks?, enabled: bool} — use the volume offset fader; exiting folds the lane under the exit policy",
+            has_selection,
+            volume_trim
+        ),
+        cmd!(
+            "mix.trim_coalesce",
+            "Trim Coalescing Policy",
+            [],
+            None,
+            "{policy: exit|pass|manual} — when this session folds volume trim into the ride",
+            super::always,
+            trim_policy
+        ),
+        cmd!(
             "track.object",
             "Object / Bed",
             [],
@@ -741,18 +759,69 @@ fn add_to_volume(tr: &mut Track, offset: &AutomationLane, offset_default: f32) {
     }
 }
 
+pub fn trim_policy_name(s: &Session) -> &'static str {
+    if s.edit.flag("mix.trim_coalesce=pass") {
+        "pass"
+    } else if s.edit.flag("mix.trim_coalesce=manual") {
+        "manual"
+    } else {
+        "exit"
+    }
+}
+
+fn trim_policy(e: &mut Engine, p: &Value) -> Result<Value> {
+    let Some(policy @ ("pass" | "manual" | "exit")) = str_param(p, "policy") else {
+        return Err(bad("mix.trim_coalesce", "expected exit, pass or manual"));
+    };
+    super::more_util::set_text(&mut e.session_mut().edit, "mix.trim_coalesce", Some(policy));
+    Ok(json!({"policy":policy}))
+}
+
+fn volume_trim(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "mix.volume_trim";
+    let tracks = tracks_required(e, cmd, p)?;
+    let enabled = p.get("enabled").and_then(Value::as_bool).ok_or_else(|| bad(cmd, "enabled must be boolean"))?;
+    if enabled && tracks.iter().any(|id| !e.session().track(*id).is_some_and(soundcraft_model::supports_volume_trim)) {
+        return Err(bad(cmd, "volume trim requires an audio, aux or instrument track"));
+    }
+    let fold = !enabled && trim_policy_name(e.session()) == "exit";
+    let s = e.session_mut();
+    for id in tracks {
+        let key = format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, id.0);
+        if fold
+            && s.track(id).is_some_and(|t| soundcraft_model::volume_trim_enabled(s, t))
+            && let Some(t) = s.track_mut(id)
+        {
+            fold_trim(t);
+        }
+        s.edit.set_flag(&key, enabled);
+        if let Some(t) = s.track_mut(id)
+            && t.mixer.automation_mode == soundcraft_model::AutomationMode::Trim
+        {
+            t.mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+        }
+    }
+    Ok(json!({"enabled":enabled}))
+}
+
+fn fold_trim(tr: &mut Track) -> bool {
+    let Some(trim) = tr.lane(&trim_param()).cloned() else { return false };
+    if !trim.points.is_empty() {
+        add_to_volume(tr, &trim, 0.0);
+    }
+    tr.automation.retain(|l| l.param != trim_param());
+    !trim.points.is_empty()
+}
+
 fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.coalesce_trim", p)?;
     let s = e.session_mut();
     let mut n = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
-        let Some(trim) = tr.lane(&trim_param()).cloned() else { continue };
-        if !trim.points.is_empty() {
-            add_to_volume(tr, &trim, 0.0);
+        if fold_trim(tr) {
             n += 1;
         }
-        tr.automation.retain(|l| l.param != trim_param());
     }
     Ok(json!({"tracks": n}))
 }

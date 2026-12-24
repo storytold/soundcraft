@@ -755,7 +755,7 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, frames: usize) {
             strip.muted = true;
         }
     }
-    let volume = volume_level(t);
+    let volume = crate::automation::track_volume_level(s, t);
     let ramp = fader_ramp(&mut strip.fader_db, [volume, vca_level], strip.clock, frames);
     let levels =
         if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level, ramp] };

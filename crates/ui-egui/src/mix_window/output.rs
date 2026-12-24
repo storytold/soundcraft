@@ -123,7 +123,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), egui::Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
                 if trimming {
-                    super::trim_readout(ui, rr, display_db);
+                    super::trim_readout(app, &track, ui, rr, display_db);
                 } else {
                     let (_, typed) = editable_readout(
                         ui,

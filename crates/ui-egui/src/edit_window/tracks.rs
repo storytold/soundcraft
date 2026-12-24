@@ -756,12 +756,8 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
     if has_trim {
         ui.separator();
         for (label, cmd) in [("Coalesce Trim Automation", "track.coalesce_trim"), ("Clear Trim Automation", "track.clear_trim_automation")] {
-            if ui.button(crate::localization::text(label)).clicked() && app.run(cmd, json!({"tracks": selection})).is_ok() {
-                for &tid in &selection {
-                    if let Some(db) = app.volume_trim.get_mut(&TrackId(tid)) {
-                        *db = 0.0;
-                    }
-                }
+            if ui.button(crate::localization::text(label)).clicked() {
+                let _ = app.run(cmd, json!({"tracks":selection}));
             }
         }
     }

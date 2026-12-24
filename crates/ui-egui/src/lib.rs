@@ -667,7 +667,8 @@ pub struct SoundApp {
     /// Tracks armed for relative rides, with the held offset in dB.
     pub(crate) volume_trim: HashMap<TrackId, f32>,
     trim_dirty: bool,
-    pub(crate) trim_coalesce: preferences::TrimCoalesce,
+    /// Numeric entries wait for a write tick even when no pointer is held.
+    pub(crate) trim_entries: HashSet<TrackId>,
     pub edit_layout: edit_window::EditLayout,
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,

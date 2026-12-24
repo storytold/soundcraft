@@ -999,7 +999,7 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     crate::widgets::inset(ui.painter(), well, t.counter_bg);
     let trimming = app.volume_trim_active(track);
     if trimming {
-        crate::mix_window::trim_readout(ui, well, db);
+        crate::mix_window::trim_readout(app, track, ui, well, db);
     } else {
         let readout_id = ui.scope_id().with(("io-vol", id.0));
         let (_, typed) = crate::mix_window::editable_readout(
