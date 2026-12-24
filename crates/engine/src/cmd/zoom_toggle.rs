@@ -1,5 +1,7 @@
 //! Zoom Toggle: zoom in on the edit selection, then back out to the view before. Cancel Zoom Toggle turns it off
-//! and keeps the current view, saving the fitted heights in the document.
+//! and keeps the current view. The heights it fits tracks to are view state ([`crate::ZoomFit`]); each track
+//! keeps its own height in the document.
+use super::view::{MAX_SPP, MIN_SPP};
 use super::{CommandSpec, always, f64_or};
 use soundcraft_model::{TrackHeight, ZoomToggle};
 use soundcraft_time::MAX_POSITION;
@@ -43,7 +45,7 @@ fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
         fit.shown = std::mem::take(&mut fit.before);
         fit.round.clear();
         let s = e.session_mut();
-        s.edit.zoom.samples_per_px = back.samples_per_px.clamp(0.25, 1_000_000.0);
+        s.edit.zoom.samples_per_px = back.samples_per_px.clamp(MIN_SPP, MAX_SPP);
         s.edit.zoom.scroll = back.scroll.clamp(0, MAX_POSITION);
         // A toggle set on the document directly (sessions open with it off) may list heights to go back to.
         for t in &mut s.tracks {
@@ -64,7 +66,7 @@ fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
     let (r, z) = (s.edit.selection, &mut s.edit.zoom);
     s.edit.zoom_toggle = Some(ZoomToggle { samples_per_px: z.samples_per_px, scroll: z.scroll, heights: Vec::new() });
     if !r.is_empty() {
-        z.samples_per_px = (r.len() as f64 / f64_or(p, "width_px", 1200.0).max(100.0)).clamp(0.25, 1_000_000.0);
+        z.samples_per_px = (r.len() as f64 / f64_or(p, "width_px", 1200.0).max(100.0)).clamp(MIN_SPP, MAX_SPP);
         z.scroll = r.start;
     }
     Ok(json!({"on": true}))

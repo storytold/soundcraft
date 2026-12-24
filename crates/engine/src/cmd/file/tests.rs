@@ -696,7 +696,7 @@ fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_di
     let flac = tone_flac(&dir, "long.flac");
     let rate = 48_000;
     let whole = crate::io::decode_import(&flac, rate).unwrap();
-    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() };
     let _limit = crate::io::ImportLimit::set(whole.frames() * 2 / 4);
     // Refused as before when there is nowhere to convert it to.
     assert!(crate::io::decode_import(&flac, rate).is_err());
@@ -729,7 +729,7 @@ fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_di
 fn a_short_compressed_import_stays_in_memory() {
     let dir = fresh_dir("import-short");
     let flac = tone_flac(&dir, "short.flac");
-    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() };
     let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
     assert!(!large.dir.exists());
     assert!(soundcraft_mix::streamed(&d.audio).is_none());
@@ -776,7 +776,7 @@ fn unknown_length_flac(dir: &std::path::Path, name: &str) -> String {
 }
 
 fn large_in(dir: &std::path::Path) -> crate::io::LargeImport {
-    crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() }
+    crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() }
 }
 
 fn same_samples(a: &AudioBuffer, b: &AudioBuffer) -> bool {
@@ -896,6 +896,35 @@ fn saving_a_long_import_elsewhere_copies_its_file_without_decoding_it_whole() {
     assert!(copy.path().starts_with(song.join("Audio Files")), "{}", copy.path().display());
     assert!(same_samples(&soundcraft_mix::whole(audio).unwrap().buffer, &held.audio.buffer), "the copy holds the imported audio");
     drop((_threshold, _limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A long import, converted into the session's folder or copied there by Save, doesn't take the name
+/// of a file the session is missing: the missing file's clips would play the import.
+#[test]
+fn a_long_import_gets_another_name_than_a_missing_file() {
+    let dir = fresh_dir("import-missing-name");
+    let flac = tone_flac(&dir, "long.flac");
+    let path = dir.join("Song/Song.scraft").to_string_lossy().into_owned();
+    let mut e = Engine::default();
+    let short = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
+    crate::io::add_source(e.session_mut(), "long", short, None, soundcraft_model::FileFormat::Wav);
+    crate::io::save_session(&mut e, &path).unwrap();
+    let missing = dir.join("Song/Audio Files/long.wav");
+    std::fs::remove_file(&missing).unwrap();
+
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let elsewhere = crate::io::LargeImport::for_session(&Engine::default(), Some(&dir.join("unsaved"))).unwrap();
+    for large in [None, Some(elsewhere)] {
+        let mut e = Engine::default();
+        assert_eq!(crate::io::open_session(&mut e, &path).unwrap().len(), 1);
+        let large = large.or_else(|| crate::io::LargeImport::for_session(&e, None));
+        e.offer_import(crate::io::decode_import_into(&flac, 48_000, large.as_ref()).unwrap());
+        e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+        crate::io::save_session_copy(&e, &path).unwrap();
+        assert!(!missing.exists());
+    }
+    drop(_limit);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1448,6 +1477,64 @@ fn a_template_carries_no_midi_performances_or_selected_clips() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A session of some of the tracks brings all the audio those tracks can play, and no more.
+#[test]
+fn selected_tracks_as_new_session_leaves_out_the_audio_of_other_tracks() {
+    let mut e = crate::demo::demo_engine();
+    let id = |e: &Engine, name: &str| e.session().track_by_name(name).unwrap().id;
+    let (kick, keys) = (id(&e, "Kick"), id(&e, "Keys"));
+    let kick_file = e.session().track(kick).unwrap().clips()[0].source().unwrap();
+    // Kick's clips are only on the playlist that isn't shown, and Keys plays another file.
+    let sample = e.session().sources.iter().map(|s| s.id).find(|s| *s != kick_file).unwrap();
+    e.execute("track.playlist_new", &json!({"track": kick.0})).unwrap();
+    assert!(e.session().track(kick).unwrap().clips().is_empty());
+    e.session_mut().track_mut(keys).unwrap().instrument.as_mut().unwrap().sample = Some(sample);
+    e.session_mut().room_tone = Some(soundcraft_model::RoomTone { source: sample, offset: 0, length: 100, gain_db: 0.0 });
+    let all = e.session().sources.len();
+    for (tracks, used, tone) in [(vec![kick], vec![kick_file], false), (vec![kick, keys], vec![kick_file, sample], true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Part.scraft");
+        e.execute("file.export_selected_tracks_as_session", &json!({"path": path, "tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()}))
+            .unwrap();
+        let mut part = Engine::default();
+        assert!(crate::io::open_session(&mut part, &path).unwrap().is_empty(), "no audio is missing");
+        let mut ids: Vec<_> = part.session().sources.iter().map(|s| s.id).collect();
+        ids.sort();
+        let mut used = used;
+        used.sort();
+        assert_eq!(ids, used);
+        assert_eq!(files_in(&dir.path().join("Audio Files")), used.len());
+        assert_eq!(part.session().room_tone.is_some(), tone, "the room tone goes with its file");
+    }
+    assert_eq!(e.session().sources.len(), all, "the open session keeps every file");
+}
+
+/// Its clips can still be put back as they were: a warped one unwarped, a quantized one restored.
+#[test]
+fn selected_tracks_as_new_session_keeps_what_their_clips_go_back_to() {
+    let mut e = crate::demo::demo_engine();
+    let id = |e: &Engine, name: &str| e.session().track_by_name(name).unwrap().id;
+    let (pad, keys, bass) = (id(&e, "Pad"), id(&e, "Keys"), id(&e, "Bass"));
+    let first = |e: &Engine, t| e.session().track(t).unwrap().clips()[0].clone();
+    let before = first(&e, pad);
+    e.execute("track.elastic", &json!({"track": pad.0, "algorithm": "polyphonic"})).unwrap();
+    e.execute("clip.elastic_properties", &json!({"clips": [before.id.0], "ratio": 1.5})).unwrap();
+    let notes = first(&e, keys).id;
+    let soundcraft_model::ClipContent::Midi { sequence } = first(&e, keys).content else { panic!() };
+    for clip in [notes, first(&e, bass).id] {
+        e.session_mut().midi_originals.insert(clip.0, sequence.clone());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Part.scraft");
+    e.execute("file.export_selected_tracks_as_session", &json!({"path": path, "tracks": [pad.0, keys.0]})).unwrap();
+    let mut part = Engine::default();
+    crate::io::open_session(&mut part, &path).unwrap();
+    assert_eq!(part.session().midi_originals.keys().copied().collect::<Vec<_>>(), [notes.0]);
+    part.execute("clip.remove_warp", &json!({"clips": [before.id.0]})).unwrap();
+    let back = first(&part, pad);
+    assert_eq!((back.source(), back.length), (before.source(), before.length));
+}
+
 /// Copying a file too long for memory into a Media Folder is refused with a message that offers
 /// the session import instead, and leaves nothing in the folder.
 #[test]
@@ -1464,6 +1551,74 @@ fn a_file_too_long_to_hold_in_memory_is_refused_up_front_for_a_media_folder_copy
     assert_eq!(files_in(&media), 0);
     drop(_limit);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Replacing the open session's own file with some of its tracks leaves the open session unsaved.
+#[test]
+fn an_export_over_the_open_session_leaves_it_with_unsaved_changes() {
+    let mut e = crate::demo::demo_engine();
+    let kick = e.session().track_by_name("Kick").unwrap().id;
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("Song.scraft");
+    e.execute("session.save_as", &json!({"path": own})).unwrap();
+    let export = |e: &mut Engine, params: serde_json::Value| e.execute("file.export_selected_tracks_as_session", &params);
+    let err = export(&mut e, json!({"path": own, "tracks": [kick.0]})).unwrap_err().to_string();
+    assert!(err.contains("already exists"), "{err}");
+    export(&mut e, json!({"path": dir.path().join("Part.scraft"), "tracks": [kick.0]})).unwrap();
+    assert!(!e.is_dirty(), "a file of its own changes nothing here");
+    export(&mut e, json!({"path": own, "tracks": [kick.0], "replace": true})).unwrap();
+    assert!(e.is_dirty(), "its file lacks the other tracks now");
+    e.execute("session.save", &json!({})).unwrap();
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &own).unwrap().is_empty());
+    assert_eq!(back.session().tracks.len(), e.session().tracks.len());
+}
+
+/// So does a template saved over it, which holds no clips or audio at all.
+#[test]
+fn a_template_over_the_open_session_leaves_it_with_unsaved_changes() {
+    let mut e = crate::demo::demo_engine();
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("Song.scraft");
+    e.execute("session.save_as", &json!({"path": own})).unwrap();
+    e.execute("session.save_template", &json!({"path": dir.path().join("Start.scraft")})).unwrap();
+    assert!(!e.is_dirty(), "a file of its own changes nothing here");
+    e.execute("session.save_template", &json!({"path": own, "replace": true})).unwrap();
+    assert!(e.is_dirty(), "its file has no clips now");
+    e.execute("session.save", &json!({})).unwrap();
+    assert!(!e.is_dirty(), "a save writes the whole session again");
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &own).unwrap().is_empty());
+    assert_eq!(back.session().all_clips().count(), e.session().all_clips().count());
+}
+
+/// Every other export, and a track preset, that is given the open session's own file does the same.
+#[test]
+fn a_midi_text_score_clip_or_preset_file_over_the_open_session_leaves_it_with_unsaved_changes() {
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+    e.execute("edit.select", &json!({"tracks": ["Kick"], "clips": [clip.0]})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("Song.scraft");
+    e.execute("session.save_as", &json!({"path": own})).unwrap();
+    for id in [
+        "file.export_midi",
+        "file.export_session_text",
+        "file.export_sibelius",
+        "file.send_to_sibelius",
+        "file.print_score",
+        "file.export_clip_groups",
+        "track.save_preset",
+    ] {
+        e.execute(id, &json!({"path": dir.path().join(format!("{id}.out"))})).unwrap();
+        assert!(!e.is_dirty(), "{id}: a file of its own changes nothing here");
+        e.execute(id, &json!({"path": own, "replace": true})).unwrap();
+        assert!(e.is_dirty(), "{id}: its file is not the session now");
+        e.execute("session.save", &json!({})).unwrap();
+        assert!(!e.is_dirty(), "{id}: a save writes the whole session again");
+        let mut back = Engine::default();
+        assert!(crate::io::open_session(&mut back, &own).unwrap().is_empty(), "{id}");
+    }
 }
 
 #[test]

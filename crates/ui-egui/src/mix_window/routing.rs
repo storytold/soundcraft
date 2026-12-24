@@ -73,7 +73,8 @@ pub(crate) fn midi_input_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             Route::Hardware(h) => h,
             _ => "none".to_string(),
         };
-        let _ = app.run("track.input", json!({"track": id.0, "input": input}));
+        // A bus may have the name of this device and channel; this menu has no bus rows.
+        let _ = app.run("track.input", json!({"track": id.0, "input": input, "hardware": true}));
     }
 }
 
@@ -184,6 +185,8 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     let (used_paths, used_busses) = used_by_others(app.engine.session(), id, input);
     let row = |ui: &mut Ui, highlighted: bool, label: &str, used: bool| path_row(ui, label, used, |ui, text| styled_menu_row(ui, highlighted, text));
     if search.typing() {
+        // The fixed rows come first. A bus may have the name of a hardware input, so those rows say which they are.
+        let fixed_rows = fixed.iter().filter(|(l, _)| search.matches(l)).count();
         let fixed = fixed.iter().map(|(label, value)| (label, value, used_paths.contains(value)));
         let visible: Vec<(&String, &String, bool)> =
             fixed.chain(busses.iter().map(|b| (b, b, used_busses.contains(b)))).filter(|(l, ..)| search.matches(l)).collect();
@@ -199,8 +202,9 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
             Some((l, _, used)) => row(ui, highlighted, l, *used),
             None => tracks.get(i - visible.len()).is_some_and(|(_, name)| row(ui, highlighted, &format!("{track_label}: {name}"), false)),
         });
-        if let Some((_, value, _)) = picked.and_then(|i| visible.get(i)) {
-            assign_route(app, ui, id, input, value);
+        if let Some((i, (_, value, _))) = picked.and_then(|i| Some((i, visible.get(i)?))) {
+            let hardware = input && i < fixed_rows && value.as_str() != "none";
+            assign_route(app, ui, id, input, value, hardware);
             ui.close();
         } else if let Some((destination, _)) = picked.and_then(|i| tracks.get(i.checked_sub(visible.len())?)) {
             assign_to_track(app, ui, id, *destination);
@@ -225,6 +229,8 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
             picked = Some(value);
         }
     }
+    // Only a fixed row can be picked so far: an input one other than "no input" is a hardware input.
+    let hardware = input && picked.is_some_and(|v| v.as_str() != "none");
     ui.separator();
     let bus_label = crate::localization::text("Bus");
     let mut bus_rows = |ui: &mut Ui| {
@@ -245,7 +251,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         });
     }
     if let Some(value) = picked {
-        assign_route(app, ui, id, input, value);
+        assign_route(app, ui, id, input, value, hardware);
         ui.close();
         return;
     }
@@ -258,7 +264,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         while busses.contains(&format!("Bus {n}")) || app.engine.session().track_by_name(&format!("Bus {n}")).is_some() {
             n += 1;
         }
-        assign_route(app, ui, id, input, &format!("Bus {n}"));
+        assign_route(app, ui, id, input, &format!("Bus {n}"), false);
         ui.close();
     }
     ui.separator();
@@ -294,23 +300,24 @@ fn route_reach(m: egui::Modifiers) -> (Reach, bool) {
 /// Sets the clicked track's input or output to `value`, or that of more tracks by the keys held
 /// ([`route_reach`]), as one command and so one undo step. After reaching for more tracks the
 /// status line says how many were set, which inputs they got when counting up or that this pick
-/// has none to count, and how many were left out.
-fn assign_route(app: &mut SoundApp, ui: &Ui, id: TrackId, input: bool, value: &str) {
+/// has none to count, and how many were left out. `hardware` says the pick is a hardware input: a bus
+/// may have the name of one.
+fn assign_route(app: &mut SoundApp, ui: &Ui, id: TrackId, input: bool, value: &str, hardware: bool) {
     let (key, cmd) = if input { ("input", "track.input") } else { ("output", "track.output") };
     let (reach, count_up) = route_reach(ui.input(|i| i.modifiers));
     let session = app.engine.session();
     // Only a hardware input has a next one: a bus or "none" goes to every track alike.
     let asked = count_up;
-    let count_up = asked && is_hardware_input(session, input, value);
-    let reached = route_targets(session, id, reach, input, value, count_up);
+    let count_up = asked && hardware;
+    let reached = route_targets(session, id, reach, Pick::of(input, value, hardware), value, count_up);
     if reach == Reach::One {
-        if let Err(e) = app.run(cmd, json!({"track": id.0, key: value})) {
+        if let Err(e) = app.run(cmd, json!({"track": id.0, key: value, "hardware": hardware})) {
             app.ui.status = crate::localization::error_text(&e);
         }
         return;
     }
     let ids: Vec<u64> = reached.tracks.iter().map(|t| t.0).collect();
-    let mut params = json!({"tracks": ids, key: value});
+    let mut params = json!({"tracks": ids, key: value, "hardware": hardware});
     if count_up {
         params["cascade"] = json!(true);
     }
@@ -349,12 +356,28 @@ fn assign_to_track(app: &mut SoundApp, ui: &Ui, id: TrackId, destination: TrackI
 /// already feeds, and itself.
 fn track_targets(s: &Session, clicked: TrackId, reach: Reach, destination: TrackId) -> Reached {
     let looped = s.tracks.iter().map(|t| t.id).filter(|t| soundcraft_engine::cmd::route_to_track_refusal(s, *t, destination).is_some());
-    targets(s, clicked, reach, false, "", false, &looped.collect())
+    targets(s, clicked, reach, Pick::Output, false, &looped.collect())
 }
 
-/// Whether `value` picks a hardware input: a bus may have a name like "In 3" too.
-fn is_hardware_input(s: &Session, input: bool, value: &str) -> bool {
-    input && value.starts_with("In ") && s.bus_by_name(value).is_none()
+/// What was picked in a route menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    HardwareInput,
+    BusInput,
+    NoInput,
+    Output,
+}
+
+impl Pick {
+    /// The pick of `value`; `hardware` as in [`assign_route`].
+    fn of(input: bool, value: &str, hardware: bool) -> Self {
+        match (input, hardware) {
+            (false, _) => Self::Output,
+            (true, true) => Self::HardwareInput,
+            (true, false) if value.eq_ignore_ascii_case("none") => Self::NoInput,
+            (true, false) => Self::BusInput,
+        }
+    }
 }
 
 /// The inputs the first and last of `tracks` have, when there are two or more.
@@ -392,15 +415,15 @@ struct Reached {
 /// - a bus skips the tracks it would feed back into, directly or through other tracks;
 /// - inputs counting up go on from the clicked track to the audio tracks below it; those above keep theirs,
 ///   and so do those out of view, so that the next track in view gets the next input.
-fn route_targets(s: &Session, clicked: TrackId, reach: Reach, input: bool, value: &str, count_up: bool) -> Reached {
-    let looped = s.bus_by_name(value).map(|b| tracks_in_loop(s, b.id, input)).unwrap_or_default();
-    targets(s, clicked, reach, input, value, count_up, &looped)
+fn route_targets(s: &Session, clicked: TrackId, reach: Reach, pick: Pick, value: &str, count_up: bool) -> Reached {
+    let bus = s.bus_by_name(value).filter(|_| pick != Pick::HardwareInput);
+    let looped = bus.map(|b| tracks_in_loop(s, b.id, pick != Pick::Output)).unwrap_or_default();
+    targets(s, clicked, reach, pick, count_up, &looped)
 }
 
 /// [`route_targets`], given the tracks the pick would feed back into.
-fn targets(s: &Session, clicked: TrackId, reach: Reach, input: bool, value: &str, count_up: bool, looped: &HashSet<TrackId>) -> Reached {
-    let hardware = is_hardware_input(s, input, value);
-    let from_bus = input && !hardware && !value.eq_ignore_ascii_case("none");
+fn targets(s: &Session, clicked: TrackId, reach: Reach, pick: Pick, count_up: bool, looped: &HashSet<TrackId>) -> Reached {
+    let input = pick != Pick::Output;
     let mut reached = Reached { tracks: vec![clicked], ..Reached::default() };
     if reach == Reach::One {
         return reached;
@@ -414,8 +437,8 @@ fn targets(s: &Session, clicked: TrackId, reach: Reach, input: bool, value: &str
             continue;
         }
         let takes = match t.kind {
-            TrackKind::Audio => !from_bus,
-            TrackKind::Aux => !hardware,
+            TrackKind::Audio => pick != Pick::BusInput,
+            TrackKind::Aux => pick != Pick::HardwareInput,
             TrackKind::Instrument | TrackKind::Folder => !input,
             TrackKind::Midi => !input && t.instrument.is_some(),
             TrackKind::Master | TrackKind::Vca | TrackKind::Video => false,
@@ -574,7 +597,8 @@ mod route_target_tests {
     fn reached(app: &SoundApp, clicked: &str, reach: Reach, input: bool, value: &str, count_up: bool) -> (Vec<String>, Reached) {
         let s = app.engine.session();
         let id = s.track_by_name(clicked).unwrap().id;
-        let reached = route_targets(s, id, reach, input, value, count_up);
+        let hardware = input && value.starts_with("In ") && s.bus_by_name(value).is_none();
+        let reached = route_targets(s, id, reach, Pick::of(input, value, hardware), value, count_up);
         (reached.tracks.iter().map(|t| s.track(*t).unwrap().name.clone()).collect(), reached)
     }
 
@@ -596,12 +620,29 @@ mod route_target_tests {
         assert_eq!(all(&app, "Echo", true, "Other"), ["Echo", "Verb"], "an audio track doesn't play a bus, so it keeps its input");
         assert_eq!(all(&app, "Gtr", true, "none"), ["Gtr", "Vox", "Verb", "Bass", "Echo"]);
         assert_eq!(all(&app, "Gtr", false, "main"), ["Gtr", "Vox", "Verb", "Keys", "Bass", "Echo"]);
-        // A bus that is named like a hardware input is still a bus.
+        // A bus may be named like a hardware input: the menu's row says which one was picked.
         set(&mut app, "Vox", "output", "Send");
         let bus = app.engine.session().bus_by_name("Send").unwrap().id;
         app.engine.session_mut().busses.iter_mut().find(|b| b.id == bus).unwrap().name = "In 3".into();
-        assert!(!is_hardware_input(app.engine.session(), true, "In 3"));
         assert_eq!(all(&app, "Echo", true, "In 3"), ["Echo", "Verb"]);
+        let id = |app: &SoundApp, name: &str| app.engine.session().track_by_name(name).unwrap().id;
+        let (gtr, echo) = (id(&app, "Gtr"), id(&app, "Echo"));
+        let pick = |app: &mut SoundApp, clicked: TrackId, modifiers: Modifiers, hardware: bool| {
+            let raw = egui::RawInput { events: vec![egui::Event::ModifiersChanged(modifiers)], ..Default::default() };
+            let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
+            ctx.run_ui(raw, |ui| assign_route(app, ui, clicked, true, "In 3", hardware)).textures_delta.clear();
+        };
+        let input = |app: &SoundApp, name: &str| app.engine.session().track_by_name(name).unwrap().mixer.input.clone();
+        let hardware = |name: &str| Route::Hardware(name.to_string());
+        pick(&mut app, gtr, Modifiers::ALT, true);
+        assert_eq!(["Vox", "Gtr", "Bass"].map(|t| input(&app, t)), ["In 3"; 3].map(hardware));
+        assert_eq!(input(&app, "Verb"), Route::Bus(bus), "an aux keeps its bus");
+        pick(&mut app, gtr, Modifiers::ALT | Modifiers::COMMAND, true);
+        assert_eq!(["Gtr", "Bass"].map(|t| input(&app, t)), ["In 3", "In 4"].map(hardware), "it counts up past the bus of that name");
+        pick(&mut app, echo, Modifiers::ALT, false);
+        assert_eq!(input(&app, "Echo"), Route::Bus(bus));
+        assert_eq!(input(&app, "Gtr"), hardware("In 3"), "an audio track doesn't play a bus");
     }
 
     #[test]
