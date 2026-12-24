@@ -1078,6 +1078,18 @@ fn filler_only_preview_does_not_ask_to_relink_missing_files() {
     assert!(!err.is_empty() && !err.contains("Missing media"), "{err}");
 }
 
+/// The item with this gain, if it is a clip.
+fn with_gain(item: craft_aaf::model::CItem, gain: craft_aaf::model::Gain) -> craft_aaf::model::CItem {
+    use craft_aaf::model::{CClip, CItem};
+    match item {
+        CItem::Clip(c) => CItem::Clip(CClip { gain: Some(gain), ..c }),
+        other => other,
+    }
+}
+/// A source that plays the document's first nested composition.
+fn nested(f: &DocAaf) -> craft_aaf::model::Source {
+    craft_aaf::model::Source { embedded: None, nested: Some(0), ..f.source("Nested", 96000, true) }
+}
 /// One edit of `frames` (at 25 fps) from `source`, starting `start` samples into it.
 fn cut(source: usize, start: i64, frames: i64) -> craft_aaf::model::CItem {
     use craft_aaf::time::Tick;
@@ -1292,18 +1304,19 @@ fn a_clip_whose_two_transitions_overlap_is_refused() {
     assert_eq!(tracks, 0, "nothing is imported");
 }
 
-/// The preview and the import say a transition becomes an equal-power fade, or varying gain is
-/// bypassed, only for tracks that have one: hard cuts with static gain get neither notice.
+/// The preview and the import say a transition becomes an equal-power fade, or a second gain line on
+/// one edit is bypassed, only for tracks that have one.
 #[test]
-fn approximation_notices_appear_only_for_the_transitions_and_varying_gain_a_file_has() {
+fn approximation_notices_appear_only_for_the_transitions_and_gain_lines_a_file_has() {
     use craft_aaf::model::{CItem, CTransition, Gain};
     use craft_aaf::time::{FrameRate, Tick};
+    let ramp = || Gain::Varying { linear: true, points: vec![(Tick::ZERO, 0.5), (Tick::from_units(10, 25), 1.0)] };
     let notices = |items: Vec<CItem>| {
         let f = DocAaf::new();
         let doc = craft_aaf::model::Document {
             compositions: vec![sound_composition("Notices", FrameRate::FPS_25, items)],
-            sources: vec![f.source("Embedded", 96000, true)],
-            ..Default::default()
+            sources: vec![f.source("Embedded", 96000, true), nested(&f)],
+            nested: vec![sound_composition("Inner", FrameRate::FPS_25, vec![with_gain(cut(0, 0, 10), ramp())])],
         };
         f.write(&doc);
         let mut e = Engine::default();
@@ -1314,23 +1327,24 @@ fn approximation_notices_appear_only_for_the_transitions_and_varying_gain_a_file
         let has = |w: &[String], text: &str| w.iter().any(|w| w.contains(text));
         let report = strings(&imported["warnings"]);
         let found = |text: &str| (has(&preview, text), has(&report, text));
-        (found("equal-power"), found("Varying clip gain"))
+        (found("equal-power"), found("gain lines inside a nested clip"))
     };
-    let with_gain = |item: CItem, gain: Gain| match item {
-        CItem::Clip(c) => CItem::Clip(craft_aaf::model::CClip { gain: Some(gain), ..c }),
-        other => other,
-    };
-    let fade = CItem::Transition(CTransition { len: Tick::from_units(4, 25), cut: Tick::from_units(2, 25), effect: "constant_power".into() });
-    let ramp = Gain::Varying { linear: true, points: vec![(Tick::ZERO, 0.5), (Tick::from_units(10, 25), 1.0)] };
+    let fade = |effect: &str| CItem::Transition(CTransition { len: Tick::from_units(4, 25), cut: Tick::from_units(2, 25), effect: effect.into() });
 
     let plain = notices(vec![with_gain(cut(0, 0, 10), Gain::Constant(0.5)), CItem::Filler(Tick::from_units(5, 25)), cut(0, 19200, 10)]);
     assert_eq!(plain, ((false, false), (false, false)), "hard cuts, a gap and static gain need no notice");
 
-    let faded = notices(vec![cut(0, 0, 10), fade, cut(0, 19200, 10)]);
+    let faded = notices(vec![cut(0, 0, 10), fade("constant_power"), cut(0, 19200, 10)]);
     assert_eq!(faded, ((true, true), (false, false)));
+    let straight = notices(vec![cut(0, 0, 10), fade("linear"), cut(0, 19200, 10)]);
+    assert_eq!(straight, ((false, false), (false, false)), "a named curve is kept");
 
-    let ramped = notices(vec![with_gain(cut(0, 0, 10), ramp)]);
-    assert_eq!(ramped, ((false, false), (true, true)));
+    let ramped = notices(vec![with_gain(cut(0, 0, 10), ramp())]);
+    assert_eq!(ramped, ((false, false), (false, false)), "a gain line is kept");
+    let inside = notices(vec![with_gain(cut(1, 0, 10), Gain::Constant(0.5))]);
+    assert_eq!(inside, ((false, false), (false, false)), "a static gain on a nested gain line is kept");
+    let twice = notices(vec![with_gain(cut(1, 0, 10), ramp())]);
+    assert_eq!(twice, ((false, false), (true, true)), "one line of two is not");
 }
 
 /// A file that shares nested compositions among many clips previews promptly: the reader shares a
@@ -1523,26 +1537,20 @@ fn an_embedded_import_into_a_session_at_another_rate_is_refused() {
 
 /// Constant clip gain comes in as the clip's gain: zero mutes the clip, an ordinary gain keeps its
 /// level, and a gain past the editor's range is limited to that range and reported. The reader gives
-/// a clip whose static gain is combined with a gain envelope only the envelope; such a clip, direct
-/// or inside a nested composition, comes in without either, and the notice says so. A static gain
-/// outside the nested composition is kept.
+/// a clip whose static gain is combined with a gain envelope only the envelope, which comes in as the
+/// clip's gain line, direct or inside a nested composition, with a static gain outside that on top.
 #[test]
-fn constant_clip_gain_stays_in_the_editor_range_and_a_combined_envelope_is_reported_whole() {
-    use craft_aaf::model::{CClip, CItem, Composition, Gain};
+fn clip_gain_stays_in_the_editor_range_and_a_gain_line_keeps_the_static_gain_combined_with_it() {
+    use craft_aaf::model::{CItem, Composition, Gain};
     use craft_aaf::time::{FrameRate, Tick};
-    let with_gain = |item: CItem, gain: Gain| match item {
-        CItem::Clip(c) => CItem::Clip(CClip { gain: Some(gain), ..c }),
-        other => other,
-    };
-    // Each clip's (muted, gain in dB), and the preview's and the import's warnings.
-    let import = |items: Vec<CItem>, nested: Vec<Composition>| {
+    // Each clip's (muted, gain in dB), what the first plays at its start and end, and the
+    // preview's and the import's warnings.
+    let import = |items: Vec<CItem>, inside: Vec<Composition>| {
         let f = DocAaf::new();
-        let mut inner = f.source("Nested", 96000, true);
-        (inner.embedded, inner.nested) = (None, Some(0));
         let doc = craft_aaf::model::Document {
             compositions: vec![sound_composition("Gain", FrameRate::FPS_25, items)],
-            sources: vec![f.source("Embedded", 96000, true), inner],
-            nested,
+            sources: vec![f.source("Embedded", 96000, true), nested(&f)],
+            nested: inside,
         };
         f.write(&doc);
         let mut e = Engine::default();
@@ -1550,12 +1558,15 @@ fn constant_clip_gain_stays_in_the_editor_range_and_a_combined_envelope_is_repor
         let imported = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
         let strings = |v: &Value| v.as_array().unwrap().iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>();
         let clips: Vec<_> = e.session().tracks[0].clips().iter().map(|c| (c.muted, c.gain_db)).collect();
-        (clips, strings(&p["warnings"]), strings(&imported["warnings"]))
+        let first = &e.session().tracks[0].clips()[0];
+        let ends = [0, first.length].map(|at| first.gain_db + first.env_db_at(at));
+        (clips, ends, strings(&p["warnings"]), strings(&imported["warnings"]))
     };
     let has = |w: &[String], text: &str| w.iter().any(|w| w.contains(text));
     let half_db = (20.0 * 0.5f64.log10()) as f32;
+    let plays = |ends: [f32; 2], halvings: [f32; 2]| ends.iter().zip(halvings).all(|(db, n)| (db - n * half_db).abs() < 0.01);
 
-    let (clips, preview, report) = import(
+    let (clips, _, _, report) = import(
         vec![
             with_gain(cut(0, 0, 10), Gain::Constant(0.0)),
             with_gain(cut(0, 19200, 10), Gain::Constant(0.5)),
@@ -1567,29 +1578,32 @@ fn constant_clip_gain_stays_in_the_editor_range_and_a_combined_envelope_is_repor
     assert!(!clips[1].0 && (clips[1].1 - half_db).abs() < 1e-3, "{clips:?}");
     assert!(!clips[2].0 && clips[2].1 > clips[1].1 && clips[2].1 <= 36.0, "{clips:?}");
     assert!(has(&report, "outside the editor's range"), "{report:?}");
-    assert!(!has(&preview, "Varying clip gain") && !has(&report, "Varying clip gain"));
 
     // -6 dB combined into a ramp: only the ramp is in the file's model.
-    let combined = Gain::Varying { linear: true, points: vec![(Tick::ZERO, 0.25), (Tick::from_units(10, 25), 0.5)] };
-    let whole = "any static clip gain combined with it";
-    let (clips, preview, report) = import(vec![with_gain(cut(0, 0, 10), combined.clone())], Vec::new());
-    assert_eq!(clips, [(false, 0.0)], "no static gain is inferred from the envelope");
-    assert!(has(&preview, whole) && has(&report, whole), "{preview:?} {report:?}");
-    assert!(!has(&report, "outside the editor's range"), "{report:?}");
+    let combined = || Gain::Varying { linear: true, points: vec![(Tick::ZERO, 0.25), (Tick::from_units(10, 25), 0.5)] };
+    let (_, ends, preview, report) = import(vec![with_gain(cut(0, 0, 10), combined())], Vec::new());
+    assert!(plays(ends, [2.0, 1.0]), "{ends:?}");
+    assert!(!has(&preview, "gain") && !has(&report, "gain"), "nothing to note: {preview:?} {report:?}");
 
-    let inner = sound_composition("Inner", FrameRate::FPS_25, vec![with_gain(cut(0, 0, 10), combined)]);
-    let (clips, preview, report) = import(vec![with_gain(cut(1, 0, 10), Gain::Constant(0.5))], vec![inner]);
-    assert!(clips.len() == 1 && !clips[0].0 && (clips[0].1 - half_db).abs() < 1e-3, "the outer static gain is kept: {clips:?}");
-    assert!(has(&preview, whole) && has(&report, whole), "{preview:?} {report:?}");
+    // The same ramp in a nested clip, entered halfway, under an outer static gain.
+    let inner = || vec![sound_composition("Inner", FrameRate::FPS_25, vec![with_gain(cut(0, 0, 10), combined())])];
+    let (_, ends, _, _) = import(vec![with_gain(cut(1, 9600, 5), Gain::Constant(0.5))], inner());
+    let middle = (0.375f32.log2()).abs();
+    assert!(plays(ends, [1.0 + middle, 2.0]), "the outer gain and the part of the line it plays: {ends:?}");
+
+    // Of two lines the outer one is kept, and the file is said to have had two.
+    let (_, ends, preview, report) = import(vec![with_gain(cut(1, 0, 10), combined())], inner());
+    assert!(plays(ends, [2.0, 1.0]), "{ends:?}");
+    assert!(has(&preview, "are bypassed (1 occurrences)") && has(&report, "are bypassed (1 occurrences)"), "{preview:?} {report:?}");
 }
 
 /// A sound slot with no name gets the name the external reader gives the same slot, in the preview
 /// and the session, and both say so; a named slot keeps its name. The composition's markers and
 /// picture tracks, which neither import brings in, are noted only when the composition has them.
 #[test]
-fn unnamed_sound_slots_are_named_as_the_external_reader_names_them_and_dropped_markers_and_picture_are_noted() {
-    use craft_aaf::model::{CKind, CMarker, CTrack, Document};
-    use craft_aaf::time::{FrameRate, Tick};
+fn unnamed_sound_slots_are_named_as_the_external_reader_names_them_and_dropped_picture_is_noted() {
+    use craft_aaf::model::{CKind, CTrack, Document};
+    use craft_aaf::time::FrameRate;
     // The preview's track names, the new session tracks' names, and the preview's and import's warnings.
     let run = |embedded: bool, extras: bool| {
         let f = DocAaf::new();
@@ -1602,9 +1616,6 @@ fn unnamed_sound_slots_are_named_as_the_external_reader_names_them_and_dropped_m
             let mut picture = f.source("Picture", 48000, true);
             picture.kind = CKind::Picture;
             sources.push(picture);
-            let marker =
-                |at: i64| CMarker { start: Tick::from_units(at, 25), duration: Tick::ZERO, name: "Fix".into(), comment: String::new(), color: None };
-            c.markers = vec![marker(2), marker(6)];
         }
         f.write(&Document { compositions: vec![c], sources, ..Default::default() });
         let mut e = Engine::default();
@@ -1627,14 +1638,13 @@ fn unnamed_sound_slots_are_named_as_the_external_reader_names_them_and_dropped_m
     let assigned = format!("assigned {}", listed[1]);
     assert!(has(&preview, &assigned) && has(&report, &assigned), "{preview:?} {report:?}");
     for w in [&preview, &report] {
-        assert!(!has(w, "markers") && !has(w, "Picture tracks"), "nothing to note without them: {w:?}");
+        assert!(!has(w, "Picture tracks"), "nothing to note without them: {w:?}");
     }
 
     let (listed, created, preview, report) = run(true, true);
     assert_eq!(listed.len(), 2, "only sound tracks are listed: {listed:?}");
     assert_eq!(created, listed);
     for w in [&preview, &report] {
-        assert!(has(w, "markers are not imported (2 occurrences)"), "{w:?}");
         assert!(has(w, "Picture tracks are not imported (1 occurrences)"), "{w:?}");
     }
 }
@@ -2033,6 +2043,99 @@ fn foreign_mxf_hint_recovers_by_package_on_open_and_refresh() {
     }
 }
 
+/// A recording last seen on another system can't be found by its path here. The session can still be
+/// saved to another folder, and keeps that path for the computer it came from.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_session_with_a_foreign_mxf_hint_is_saved_to_another_folder() {
+    let (f, mut e, args) = direct_mxf();
+    let preview = e.execute("file.preview_aaf", &args).unwrap();
+    let import = json!({"plan":preview["plan"],"media_dir":args["media_dir"],"selected":[0]});
+    e.execute("file.import_aaf", &import).unwrap();
+    let hints: &[&str] = if cfg!(windows) {
+        &["/Volumes/Reel/09:15/take.mxf", "/Volumes/Reel/take.mxf"]
+    } else {
+        &[r"C:\Recordings\take.mxf", r"\\192.0.2.1\reel\take.mxf"]
+    };
+    for (i, hint) in hints.iter().enumerate() {
+        e.session_mut().sources[0].path = (*hint).into();
+        e.execute("session.save", &json!({"path": f.dir.join(format!("first{i}.scraft"))})).unwrap();
+        let moved = json!({"path": f.dir.join(format!("elsewhere{i}/second.scraft"))});
+        e.execute("session.save", &moved).unwrap_or_else(|err| panic!("{hint}: {err}"));
+        let mut reader = Engine::default();
+        reader.execute("session.open", &moved).unwrap();
+        assert_eq!(reader.session().sources[0].path, *hint);
+        assert_eq!(reader.session().tracks[0].clips().len(), e.session().tracks[0].clips().len());
+    }
+    // A path from the old session's folder still leads to the same file.
+    e.execute("session.save", &json!({"path": f.dir.join("third.scraft")})).unwrap();
+    e.session_mut().sources[0].path = "Media/take.mxf".into();
+    e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/third.scraft")})).unwrap();
+    let kept = std::path::absolute(f.dir.join("Media").join("take.mxf")).unwrap();
+    assert_eq!(std::path::Path::new(&e.session().sources[0].path), kept);
+    // From the top of the old session's drive: saving on another drive must not move it there.
+    #[cfg(windows)]
+    {
+        e.execute("session.save", &json!({"path": f.dir.join("fourth.scraft")})).unwrap();
+        e.session_mut().sources[0].path = r"\Media\take.mxf".into();
+        e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/fourth.scraft")})).unwrap();
+        let kept = std::path::absolute(&f.dir).unwrap().join(r"\Media\take.mxf");
+        assert_eq!(std::path::Path::new(&e.session().sources[0].path), kept);
+    }
+    // One that names no file from the old folder could name one from the new folder.
+    e.execute("session.save", &json!({"path": f.dir.join("fifth.scraft")})).unwrap();
+    let climbs = "../".repeat(f.dir.components().count() + 1) + "take.mxf";
+    e.session_mut().sources[0].path = climbs;
+    let deeper = f.dir.join("elsewhere0/a/b/c/fifth.scraft");
+    assert!(e.execute("session.save", &json!({"path": deeper})).is_err());
+    assert!(!deeper.exists());
+}
+
+/// The file in the chosen folder is the recording, but not as long as the AAF says, so it can't be
+/// used. Another copy from the Media Folders with other audio doesn't quietly take its place.
+#[cfg(any(unix, windows))]
+#[test]
+fn an_unusable_mxf_in_the_chosen_folder_is_still_checked_against_the_media_folders() {
+    let (f, mut e, args) = direct_mxf();
+    let direct = f.dir.join("Media/Dialogue.A1.mxf");
+    let catalog = std::path::absolute(f.dir.join("Catalog")).unwrap();
+    std::fs::create_dir(&catalog).unwrap();
+    std::fs::rename(f.dir.join("Media/other.mxf"), catalog.join("other.mxf")).unwrap();
+    e.execute("media.configure", &json!({"enabled":true,"folders":[catalog]})).unwrap();
+    std::fs::write(&direct, recordings_with_frames(&f, 1_000)(0, 1)).unwrap();
+    let import = |e: &mut Engine| {
+        let preview = e.execute("file.preview_aaf", &args).unwrap();
+        let plan = json!({"plan":preview["plan"],"media_dir":args["media_dir"],"selected":[0]});
+        e.execute("file.import_aaf", &plan).unwrap()["offline"].to_string()
+    };
+    let offline = import(&mut e);
+    assert!(offline.contains("conflict"), "{offline}");
+    assert!(e.session().pool.is_empty());
+    e.execute("edit.undo", &json!({})).unwrap();
+    // A copy cut off partway through its audio still names the recording, so it counts as a conflict too.
+    let whole = recordings(&f)(0, 1);
+    std::fs::write(&direct, &whole[..whole.len() * 3 / 4]).unwrap();
+    let offline = import(&mut e);
+    assert!(offline.contains("conflict"), "{offline}");
+    assert!(e.session().pool.is_empty());
+    e.execute("edit.undo", &json!({})).unwrap();
+    // Another recording, a damaged file or none at all in the chosen folder doesn't rule out the copy.
+    for bytes in [Some(recordings(&f)(1, 1)), Some(b"not an MXF".to_vec()), None] {
+        match bytes {
+            Some(bytes) => std::fs::write(&direct, bytes).unwrap(),
+            None => std::fs::remove_file(&direct).unwrap(),
+        }
+        assert_eq!(import(&mut e), "[]");
+        assert!(!e.session().pool.is_empty());
+        e.execute("edit.undo", &json!({})).unwrap();
+    }
+    // Something there that can't be opened could be the recording: no copy takes its place.
+    std::fs::create_dir(&direct).unwrap();
+    let offline = import(&mut e);
+    assert_ne!(offline, "[]");
+    assert!(e.session().pool.is_empty());
+}
+
 /// Writes `doc` as an OMF with the shared writer (the one OMF export uses) and returns its path.
 fn write_omf(f: &DocAaf, doc: &craft_aaf::model::Document) -> PathBuf {
     let identity =
@@ -2366,4 +2469,112 @@ fn damaged_aaf_files_are_read_as_plans_or_errors_never_panics() {
     }
     assert!(panics.is_empty(), "{} of {} damaged files panicked:\n{}", panics.len(), cases.len(), panics.join("\n"));
     assert!(read > 0, "some damaged copies still read, so the sweep reaches past the file's header");
+}
+
+/// An AAF with audio inside, as an editor sends it: fades of both curves, a drawn gain line and two
+/// markers arrive in the session, moved with the clips.
+#[test]
+fn an_embedded_aaf_brings_its_fades_gain_lines_and_markers() {
+    use craft_aaf::model::{CItem, CMarker, CTransition, Document, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    use soundcraft_model::{FadeShape, MarkerKind};
+    let f = DocAaf::new();
+    let fade = |frames: i64, effect: &str| {
+        CItem::Transition(CTransition { len: Tick::from_units(frames, 25), cut: Tick::from_units(frames / 2, 25), effect: effect.into() })
+    };
+    let line = Gain::Varying { linear: true, points: vec![(Tick::ZERO, 1.0), (Tick::from_units(25, 25), 0.1), (Tick::from_units(50, 25), 1.0)] };
+    let mut c = sound_composition(
+        "Turnover",
+        FrameRate::FPS_25,
+        vec![with_gain(cut(0, 0, 50), line), fade(4, "linear"), cut(0, 9600, 50), fade(6, "constant_power"), cut(0, 19200, 50)],
+    );
+    let marker = |at: i64, frames: i64, name: &str, comment: &str, color: Option<&str>| CMarker {
+        start: Tick::from_units(at, 25),
+        duration: Tick::from_units(frames, 25),
+        name: name.into(),
+        comment: comment.into(),
+        color: color.map(Into::into),
+    };
+    let note = "long note ".repeat(40);
+    c.markers = vec![marker(10, 1, "Door slam", "too loud", Some("Red")), marker(30, 20, "Fix this line", "", None), marker(60, 0, &note, "", None)];
+    f.write(&Document { compositions: vec![c], sources: vec![f.source("Embedded", 192_000, true)], ..Default::default() });
+
+    let mut e = existing();
+    e.execute("markers.add", &json!({"name": "Mine", "at": 5})).unwrap();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert_eq!(p["markers"], 3);
+    let colors = |report: &Value| report["warnings"].as_array().unwrap().iter().any(|w| w == "Marker colors are not imported (1 occurrences)");
+    assert!(colors(&p), "{p}");
+    let import = |e: &mut Engine, markers: Value| {
+        e.execute(
+            "file.import_aaf",
+            &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0], "mapping": "relative", "offset_samples": 1000, "markers": markers}),
+        )
+    };
+    assert!(import(&mut e, json!("yes")).is_err(), "`markers` is true or false");
+    let report = import(&mut e, json!(true)).unwrap();
+    assert_eq!(report["markers"], 3);
+    assert!(colors(&report), "{report}");
+
+    let clips = e.session().tracks.last().unwrap().clips();
+    let fades: Vec<_> = clips.iter().map(|c| ((c.fade_in.len > 0, c.fade_in.shape), (c.fade_out.len > 0, c.fade_out.shape))).collect();
+    let (none, straight, power) = ((false, FadeShape::EqualPower), (true, FadeShape::Linear), (true, FadeShape::EqualPower));
+    assert_eq!(fades, [(none, straight), (straight, power), (power, none)]);
+    let first = &clips[0];
+    // Halfway down a straight line from 1 to 0.1 the amplitude is 0.55.
+    for (at, amplitude) in [(0, 1.0f32), (24_000, 0.55), (48_000, 0.1), (72_000, 0.55), (96_000, 1.0)] {
+        let db = first.gain_db + first.env_db_at(at);
+        assert!((db - 20.0 * amplitude.log10()).abs() < 0.3, "{db} dB at {at}");
+    }
+
+    let markers: Vec<_> = e.session().markers.iter().map(|m| (m.name.as_str(), m.kind, m.start, m.end, m.comments.as_str())).collect();
+    assert_eq!(
+        markers,
+        [
+            ("Mine", MarkerKind::Marker, 5, 5, ""),
+            ("Door slam", MarkerKind::Marker, 20_200, 20_200, "too loud"),
+            ("Fix this line", MarkerKind::Selection, 58_600, 97_000, ""),
+            (&note[..256], MarkerKind::Marker, 116_200, 116_200, note.as_str()),
+        ]
+    );
+    let mut numbers: Vec<_> = e.session().markers.iter().map(|m| m.number).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    assert_eq!(numbers.len(), 4, "each has its own number");
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(e.session().markers.len(), 1, "the import is one undo step");
+
+    let without = import(&mut e, json!(false)).unwrap();
+    assert_eq!(without["markers"], 0);
+    assert!(!colors(&without), "nothing is lost of markers that weren't wanted: {without}");
+    assert_eq!(e.session().markers.len(), 1, "left out when asked");
+}
+
+/// At 50 fps two frames are shorter than one at film rate, and still a range. Text past the session's
+/// limits is said to be shortened.
+#[test]
+fn a_two_frame_marker_at_50_fps_is_a_selection_and_long_text_is_noted() {
+    use craft_aaf::model::{CMarker, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    use soundcraft_model::{MAX_COMMENT_CHARS, MarkerKind};
+    let f = DocAaf::new();
+    let mut c = sound_composition("Fast", FrameRate::new(50, 1), vec![cut(0, 0, 50)]);
+    let marker = |at: i64, frames: i64, comment: String| CMarker {
+        start: Tick::from_units(at, 50),
+        duration: Tick::from_units(frames, 50),
+        name: "M".into(),
+        comment,
+        color: None,
+    };
+    c.markers = vec![marker(10, 1, String::new()), marker(20, 2, "x".repeat(MAX_COMMENT_CHARS + 1))];
+    f.write(&Document { compositions: vec![c], sources: vec![f.source("Embedded", 192_000, true)], ..Default::default() });
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let report = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    let markers: Vec<_> = e.session().markers.iter().map(|m| (m.kind, m.start, m.end)).collect();
+    assert_eq!(markers, [(MarkerKind::Marker, 9_600, 9_600), (MarkerKind::Selection, 19_200, 21_120)]);
+    let notice = "Marker names or comments longer than the session allows were shortened (1 occurrences)";
+    for said in [&p, &report] {
+        assert!(said["warnings"].as_array().unwrap().iter().any(|w| w == notice), "{said}");
+    }
 }

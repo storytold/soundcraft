@@ -24,11 +24,14 @@ pub mod credits;
 pub mod dialogs;
 pub mod docking;
 pub mod edit_window;
+mod export;
 pub mod fonts;
 pub mod framework;
 pub mod icons;
 pub mod import;
+pub mod keymap;
 pub mod localization;
+pub mod look;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
 pub mod menus;
@@ -108,6 +111,11 @@ pub fn build_version() -> &'static str {
 pub struct UiState {
     /// File › Open Recent, newest first (see `recent`).
     pub recent_sessions: Vec<String>,
+    /// The shortcuts the person changed, by command id (see `keymap`).
+    pub shortcuts: keymap::Rebinds,
+    /// While the Keyboard Shortcuts dialog is open: what Cancel there goes back to. Not saved.
+    #[serde(skip)]
+    pub shortcut_edit: Option<keymap::Rebinds>,
     pub docking: docking::Workspace,
     #[serde(default = "docking::mix_default")]
     pub mix_docking: docking::Workspace,
@@ -224,6 +232,7 @@ pub struct UiState {
     pub show_time_ops: bool,
     pub show_midi_ops: bool,
     pub show_rtp: bool,
+    pub show_midi_offsets: bool,
     pub show_score: bool,
     pub show_search: bool,
     /// Window › Video, Window › Video Universe, timecode burn-in in the Video window.
@@ -241,6 +250,8 @@ pub struct UiState {
     pub language: localization::Language,
     /// Appearance (`ui.theme`): dark by default, light or follow the system on request.
     pub theme: theme::ThemeMode,
+    /// The user's own colours over SoundCraft's theme (`ui.theme.color`, Window › UI Customization).
+    pub custom_look: look::CustomLook,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
     pub window_size: [f32; 2],
@@ -270,6 +281,8 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             recent_sessions: Vec::new(),
+            shortcuts: keymap::Rebinds::default(),
+            shortcut_edit: None,
             docking: docking::edit_default(),
             mix_docking: docking::mix_default(),
             docking_version: docking::LAYOUT_VERSION,
@@ -338,6 +351,7 @@ impl Default for UiState {
             show_time_ops: false,
             show_midi_ops: false,
             show_rtp: false,
+            show_midi_offsets: false,
             show_score: false,
             show_search: false,
             show_video: false,
@@ -350,6 +364,7 @@ impl Default for UiState {
             configurations: Vec::new(),
             language: localization::Language::default(),
             theme: theme::ThemeMode::Dark,
+            custom_look: look::CustomLook::default(),
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,
@@ -589,6 +604,13 @@ pub struct SoundApp {
     /// start at when loop recording.
     punch: Option<Range>,
     recorder_failed: bool,
+    /// The status line has said that the open player's output device has not answered yet.
+    output_wait_said: bool,
+    /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
+    presses_after_panels: Vec<shortcuts::Press>,
+    /// No frame has looked for the output device's answer yet: the status line may hold notices
+    /// from before the first frame.
+    before_first_frame: bool,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
@@ -770,8 +792,11 @@ pub struct SoundApp {
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.
     system_fonts: bool,
-    /// The palette last applied to the context (light?), so visuals are set only on a change.
-    theme_applied: Option<bool>,
+    /// The palette last applied to the context (light?, and the custom look's generation), so visuals are set only
+    /// on a change.
+    theme_applied: Option<(bool, u64)>,
+    /// The custom look this app last put in force; see [`SoundApp::sync_look`].
+    look_applied: look::CustomLook,
     /// The OS theme Follow System uses, as `before_input` read it, and the frame (`cumulative_frame_nr`) it is for. None
     /// when that hook ran in Dark or Light, which read no OS theme.
     frame_os_theme: Option<(u64, Option<egui::Theme>)>,
@@ -788,8 +813,13 @@ pub struct SoundApp {
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
     pub quit_requested: bool,
+    pub(crate) bounce_close_pending: bool,
+    /// The held close was answered in Save Changes (Don't Save): it quits without asking again.
+    pub(crate) bounce_close_decided: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
+    /// Where playback started, was moved to or came round to: an automation pass writes nothing before it.
+    write_start: Samples,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).
     touched: std::collections::HashSet<TrackId>,
     /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is
@@ -810,6 +840,8 @@ pub struct SoundApp {
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
+    /// Reports drained by a detached export, still owed to the next ordinary editor poll.
+    export_edits: Vec<export::PendingEdit>,
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
@@ -844,6 +876,10 @@ pub struct SoundApp {
     /// and colour assertions in one test can never straddle another test's palette change.
     #[cfg(test)]
     _palette_lock: theme::TestPaletteGuard,
+    #[cfg(test)]
+    captured_states_for_test: Option<soundcraft_playback::PluginStates>,
+    #[cfg(test)]
+    captured_generation_for_test: Option<(TrackId, usize, u64)>,
     /// Test-only count of synthetic batches acknowledged by a pass that received their events.
     #[cfg(test)]
     synthetic_applied_batches: u32,
