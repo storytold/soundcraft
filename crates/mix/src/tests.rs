@@ -3905,6 +3905,41 @@ fn a_cut_made_while_a_clip_with_lookahead_plays_leaves_the_sound_alone() {
     }
 }
 
+/// A clip cut where its effects have read it already: its EQ rings out as at any cut, and Undo leaves no hole.
+#[test]
+fn a_cut_within_the_lookahead_and_its_undo_leave_no_step() {
+    let (mut whole, t) = session_with_dc(0.5, 48_000);
+    whole.edit.click = false;
+    let sine = (0..48_000).map(|i| 0.25 * (i as f32 * 0.008).sin()).collect();
+    whole.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![sine] })));
+    let id = whole.track(t).unwrap().clips()[0].id;
+    let mut cut = whole.clone();
+    let right = cut.new_clip_id();
+    for s in [&mut whole, &mut cut] {
+        for clip in [id.0, right.0] {
+            for (key, value) in [("eq.hpf_on", 1.0), ("comp.threshold", 0.0), ("comp.lookahead", 10.0)] {
+                s.edit.values.insert(format!("clip_fx.{clip}.{key}"), value);
+            }
+        }
+    }
+    let at = 10 * 1024 + 100;
+    let clips = &mut cut.track_mut(t).unwrap().playlist_mut().unwrap().clips;
+    clips[0].length = at;
+    clips.push(Clip::audio(right, "right", SourceId(900), at, at, 48_000 - at));
+    for undone in [false, true] {
+        let mut eng = MixEngine::new(48_000.0, 1024);
+        let mut heard = Vec::new();
+        for b in 0..20 {
+            let s = if b < 10 || undone && b > 10 { &whole } else { &cut };
+            let mut out = vec![vec![0.0f32; 1024]; 2];
+            eng.render(s, b * 1024, 1024, &mut out);
+            heard.extend_from_slice(&out[0]);
+        }
+        let step = heard[5_000..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(step < 0.01, "undone {undone}: a step of {step} in a tone that moves by 0.002 per sample");
+    }
+}
+
 #[test]
 fn consolidate_many_tiny_effect_clips_stays_fast() {
     // Thousands of one-sample clips with effects across a long selection: each one is processed
