@@ -661,6 +661,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             let id = p
                 .get("id")
                 .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
@@ -677,7 +678,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                     }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
-                None => err(format!("menu item `{path}` is not implemented yet")),
+                None => err(crate::menus::unavailable("", path).unwrap_or_else(|| format!("menu item `{path}` is not implemented yet"))),
             }
         }
         "ui.set" => match app.run("ui.set", p.clone()) {
