@@ -7,7 +7,8 @@ cover the rest. This doc tracks both. Our plugins have our own names and are wri
 scratch (clean-room rule): Avid plugin names are not used here, only categories.
 
 **Built-in plugins and AudioSuite: breadth ~40 %, ready ~35 %** (80–120 h).
-**Third-party hosting: breadth ~70 %, ready ~45 %** (40–60 h). Both estimated.
+**Third-party hosting: breadth ~70 %, ready ~45 %** (40–60 h). Both estimated. How installed plugins
+are tried by hand: [plugin-matrix.md](plugin-matrix.md).
 
 ## Built-in processors (measured from `crates/dsp/src/plugins`)
 
