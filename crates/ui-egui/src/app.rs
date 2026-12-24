@@ -50,6 +50,7 @@ impl SoundApp {
             punch: None,
             recorder_failed: false,
             output_wait_said: false,
+            before_first_frame: true,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),

@@ -595,6 +595,9 @@ pub struct SoundApp {
     recorder_failed: bool,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
+    /// No frame has looked for the output device's answer yet: the status line may hold notices
+    /// from before the first frame.
+    before_first_frame: bool,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
