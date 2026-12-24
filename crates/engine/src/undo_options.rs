@@ -5,8 +5,10 @@ use soundcraft_model::{EditState, Session, TrackId};
 use soundcraft_time::Samples;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The flags of the `options.*` toggles in `cmd/setup_more.rs`.
-const FLAGS: [&str; 10] = [
+/// The flags of the `options.*` toggles in `cmd/setup_more.rs`, and which groups the Groups list shows.
+const FLAGS: [&str; 12] = [
+    "groups_display_edit",
+    "groups_display_mix",
     "options.destructive_punch",
     "options.transport_online",
     "options.dynamic_transport",

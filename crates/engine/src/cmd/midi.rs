@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use soundcraft_midi::{Note, Sequence};
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
 use soundcraft_time::TICKS_PER_QUARTER;
+use std::collections::BTreeSet;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -46,6 +47,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "{clip, indices: [n], ticks?: 0, semitones?: 0} — 960 ticks per quarter note",
             always,
             notes_move
+        ),
+        cmd!("midi.notes_split", "Split Notes at Ticks", [], None, "{clip, indices: [n], at_ticks? | grid_ticks?}", always, notes_split),
+        cmd!(
+            "midi.notes_join",
+            "Join Notes",
+            [],
+            None,
+            "{clip, indices: [n]} (touching or overlapping, same pitch and channel; the first note's velocity is kept)",
+            always,
+            notes_join
         ),
         cmd!(
             "midi.notes_velocity",
@@ -377,7 +388,7 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     let length = i64_or(p, "length_ticks", grid_ticks(s, base.saturating_add(start))).max(1);
     let velocity = i64_or(p, "velocity", 100);
     let added = note_add(e, &json!({"clip": id.0, "pitch": pitch, "start_ticks": start, "length_ticks": length, "velocity": velocity}))?;
-    let mut reply = json!({"index": added["index"], "notes": added["notes"], "pitch": pitch, "name": scientific_note_name(pitch), "start_ticks": start, "length_ticks": length});
+    let mut reply = json!({"index": added["index"], "notes": added["notes"], "pitch": pitch, "name": scientific_note_name(pitch), "start_ticks": start, "length_ticks": length, "note_map": added["note_map"]});
     if at_insertion {
         let playing = plays_on(e);
         let s = e.session_mut();
@@ -494,10 +505,11 @@ fn note_add(e: &mut Engine, p: &Value) -> Result<Value> {
         length: i64_or(p, "length_ticks", TICKS_PER_QUARTER / 2).max(1),
     };
     let seq = seq_mut(e, id, "midi.note_add")?;
+    let added = seq.notes.len();
     seq.notes.push(n);
-    seq.sort();
-    let index = seq.notes.iter().position(|x| *x == n).unwrap_or(0);
-    Ok(json!({"index": index, "notes": seq.notes.len()}))
+    let new_of = sort_tracked(seq);
+    let index = new_of.get(added).copied().unwrap_or(0);
+    Ok(json!({"index": index, "notes": seq.notes.len(), "note_map": [note_map(id, new_of.iter().take(added).copied().map(Some))]}))
 }
 
 fn note_edit(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -518,8 +530,8 @@ fn note_edit(e: &mut Engine, p: &Value) -> Result<Value> {
         n.velocity = v.clamp(1, 127) as u8;
     }
     let edited = *n;
-    seq.sort();
-    Ok(json!({"note": edited, "index": seq.notes.iter().position(|x| *x == edited)}))
+    let new_of = sort_tracked(seq);
+    Ok(json!({"note": edited, "index": new_of.get(idx), "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
 }
 
 fn indices(p: &Value) -> Vec<usize> {
@@ -537,7 +549,16 @@ fn note_delete(e: &mut Engine, p: &Value) -> Result<Value> {
         i += 1;
         keep
     });
-    Ok(json!({"deleted": before - seq.notes.len()}))
+    // The notes kept stay in order: each one moves down by the deleted notes before it.
+    let mut kept = 0;
+    let new_of = (0..before).map(|i| {
+        (!idx.contains(&i)).then(|| {
+            kept += 1;
+            kept - 1
+        })
+    });
+    let map = note_map(id, new_of);
+    Ok(json!({"deleted": before - seq.notes.len(), "note_map": [map]}))
 }
 
 fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -558,19 +579,146 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
             n.pitch = i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8;
         }
     }
-    let moved: Vec<Note> = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| *n).collect();
-    seq.sort();
+    let new_of = sort_tracked(seq);
     // Where the moved notes ended up after sorting, so the editor can keep them selected.
-    let mut taken = vec![false; seq.notes.len()];
-    let mut indices = Vec::with_capacity(moved.len());
-    for m in &moved {
-        if let Some(j) = seq.notes.iter().enumerate().position(|(j, n)| !taken[j] && n == m) {
-            taken[j] = true;
-            indices.push(j);
+    let mut indices: Vec<usize> = (0..new_of.len()).filter(|i| idx.contains(i)).filter_map(|i| new_of.get(i).copied()).collect();
+    indices.sort_unstable();
+    Ok(json!({"moved": idx.len(), "indices": indices, "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
+}
+
+fn seq_mut_copy(e: &Engine, id: ClipId, cmd: &str) -> Result<Sequence> {
+    match e.session().find_clip(id).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => Ok(sequence.clone()),
+        Some(_) => Err(bad(cmd, "not a MIDI clip")),
+        None => Err(bad(cmd, "no such clip")),
+    }
+}
+
+/// Make the clip `kept` plus `new`, sorted, and say where `new` ended up. Matching by value would
+/// pick the wrong one of two equal notes.
+fn replace_notes(seq: &mut Sequence, kept: Vec<Note>, new: Vec<Note>) -> Vec<usize> {
+    let mut notes: Vec<(Note, bool)> = kept.into_iter().map(|n| (n, false)).chain(new.into_iter().map(|n| (n, true))).collect();
+    notes.sort_by_key(|(n, _)| (n.start, n.pitch, n.channel, n.length, n.velocity));
+    let indices = notes.iter().enumerate().filter(|(_, n)| n.1).map(|(i, _)| i).collect();
+    seq.notes = notes.into_iter().map(|n| n.0).collect();
+    seq.sort();
+    indices
+}
+
+/// Most pieces one split may make, so a fine grid on a very long note cannot exhaust memory.
+const MAX_SPLIT_PIECES: usize = 10_000;
+
+/// The note numbers in `indices`. A missing list or an entry that is not one is refused, never read as "none".
+fn note_set(p: &Value, cmd: &str) -> Result<BTreeSet<usize>> {
+    p.get("indices")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect())
+        .ok_or_else(|| bad(cmd, "`indices` must be a list of note numbers"))
+}
+fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.notes_split";
+    let id = clip_id(p, CMD)?;
+    let idx = note_set(p, CMD)?;
+    // A value that is there but not a number must not read as left out.
+    let number = |key: &str| match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_i64().map(Some).ok_or_else(|| bad(CMD, format!("`{key}` must be a whole number"))),
+    };
+    let at = number("at_ticks")?;
+    let grid = number("grid_ticks")?;
+    if at.is_some() == grid.is_some() {
+        return Err(bad(CMD, "give one of `at_ticks` or `grid_ticks`"));
+    }
+    if grid.is_some_and(|g| g <= 0) {
+        return Err(bad(CMD, "`grid_ticks` must be positive"));
+    }
+    // A copy to work on: a call that changes nothing must not add an undo step or drop the redo history.
+    let mut seq = seq_mut_copy(e, id, CMD)?;
+    let mut kept = Vec::new();
+    let mut pieces = Vec::new();
+    // The pieces cuts made: a note no cut crosses is not one.
+    let mut made = 0;
+    let mut split = 0;
+    for (i, n) in seq.notes.iter().enumerate() {
+        if !idx.contains(&i) {
+            kept.push(*n);
+            continue;
+        }
+        // In `i128`: a note near the last tick can end past the largest `i64`.
+        let end = i128::from(n.start) + i128::from(n.length);
+        let mut from = n.start;
+        // The next cut strictly after `from`: the given tick, or the next grid line.
+        while let Some(cut) = match grid {
+            Some(g) => from.div_euclid(g).checked_add(1).and_then(|line| line.checked_mul(g)),
+            None => at.filter(|t| *t > from),
+        }
+        .filter(|cut| i128::from(*cut) < end)
+        {
+            if made >= MAX_SPLIT_PIECES {
+                return Err(bad(CMD, "too many pieces: use a coarser grid or fewer notes"));
+            }
+            made += 1;
+            pieces.push(Note { start: from, length: cut.saturating_sub(from), ..*n });
+            from = cut;
+        }
+        if from != n.start {
+            split += 1;
+            if made >= MAX_SPLIT_PIECES {
+                return Err(bad(CMD, "too many pieces: use a coarser grid or fewer notes"));
+            }
+            made += 1;
+        }
+        // What the cuts left of its length.
+        pieces.push(Note { start: from, length: n.length.saturating_sub(from.saturating_sub(n.start)), ..*n });
+    }
+    let indices = if split > 0 {
+        let indices = replace_notes(&mut seq, kept, pieces);
+        *seq_mut(e, id, CMD)? = seq;
+        indices
+    } else {
+        idx.into_iter().filter(|i| *i < seq.notes.len()).collect()
+    };
+    Ok(json!({"split": split, "indices": indices}))
+}
+
+fn notes_join(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.notes_join";
+    let id = clip_id(p, CMD)?;
+    let idx = note_set(p, CMD)?;
+    // A copy to work on: a call that changes nothing must not add an undo step or drop the redo history.
+    let mut seq = seq_mut_copy(e, id, CMD)?;
+    let mut kept = Vec::new();
+    let mut chosen = Vec::new();
+    for (i, n) in seq.notes.iter().enumerate() {
+        if idx.contains(&i) { chosen.push(*n) } else { kept.push(*n) }
+    }
+    let before = chosen.len();
+    chosen.sort_by_key(|n| (n.channel, n.pitch, n.start));
+    // In `i128`: a note near the last tick can end past the largest `i64`.
+    let end_of = |n: &Note| i128::from(n.start) + i128::from(n.length);
+    let mut joined: Vec<Note> = Vec::with_capacity(before);
+    for n in chosen {
+        let end = end_of(&n);
+        match joined.last_mut() {
+            // The earliest note gives the velocity, the one that ends last the release velocity.
+            Some(last) if last.channel == n.channel && last.pitch == n.pitch && i128::from(n.start) <= end_of(last) => {
+                if end > end_of(last) {
+                    last.length = i64::try_from(end - i128::from(last.start)).map_err(|_| bad(CMD, "the joined note would be too long"))?;
+                    last.release_velocity = n.release_velocity;
+                }
+            }
+            _ => joined.push(n),
         }
     }
-    indices.sort_unstable();
-    Ok(json!({"moved": idx.len(), "indices": indices}))
+    let removed = before - joined.len();
+    let indices = if removed > 0 {
+        let indices = replace_notes(&mut seq, kept, joined);
+        *seq_mut(e, id, CMD)? = seq;
+        indices
+    } else {
+        idx.into_iter().filter(|i| *i < seq.notes.len()).collect()
+    };
+    Ok(json!({"joined": removed, "indices": indices}))
 }
 
 /// Set or shift the velocity of the notes at `indices` only: exactly one of a `set` value, an
@@ -578,7 +726,8 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
 /// malformed, repeated or out-of-range index, a value that is not a whole number, or more than
 /// one of `set`, `add` and `values` is refused and changes nothing. Returns `indices`, where each
 /// edited note sits after the re-sort, in the order the request named them, and `moved`,
-/// `[old, new]` for every note (edited or not) whose index changed.
+/// `[old, new]` for every note (edited or not) whose index changed. The notes are put in order by
+/// start and pitch with a stable sort, so notes that start together on one pitch keep their order.
 fn notes_velocity(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.notes_velocity";
     let id = clip_id(p, CMD)?;
@@ -631,22 +780,42 @@ fn notes_velocity(e: &mut Engine, p: &Value) -> Result<Value> {
         n.velocity = v.clamp(1, 127) as u8;
         edited.push(i);
     }
-    let new_of = sort_tracked(seq);
+    // Velocity and the tie-breakers channel and length stay out of the key: notes that start together
+    // on one pitch keep their stored order, whatever it is, so the last one (the one a synth plays,
+    // and the step shows) is still the last after the edit, as in `midi.step_set`.
+    let new_of = sort_notes_by(seq, |a| (a.start, a.pitch));
     let after: Vec<usize> = edited.iter().filter_map(|&i| new_of.get(i).copied()).collect();
     let moved: Vec<[usize; 2]> = new_of.iter().enumerate().filter(|(old, new)| old != *new).map(|(old, &new)| [old, new]).collect();
-    Ok(json!({"changed": after.len(), "indices": after, "moved": moved}))
+    Ok(json!({"changed": after.len(), "indices": after, "moved": moved, "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
+}
+
+/// Where a command put each of a clip's notes: `new_of[old index]` is the note's index after the
+/// command, `null` for a note it deleted. Commands that change notes answer a list of these as
+/// `note_map`, so a client holding note indices (the MIDI Editor's selection) can follow the
+/// notes themselves rather than guess them back from their values.
+pub(super) fn note_map(id: ClipId, new_of: impl IntoIterator<Item = Option<usize>>) -> Value {
+    json!({"clip": id.0, "new_of": new_of.into_iter().collect::<Vec<_>>()})
 }
 
 /// [`Sequence::sort`], returning the new index of every note by its old index. The notes are
 /// put in order here with the same stable sort and key, so notes the key ties (identical except
 /// for release velocity) keep their order and each one's new place is known; `Sequence::sort` then
 /// finds the notes already in order and sorts only the controllers and SysEx.
-fn sort_tracked(seq: &mut Sequence) -> Vec<usize> {
+pub(super) fn sort_tracked(seq: &mut Sequence) -> Vec<usize> {
+    let new_of = sort_notes_by(seq, |a| (a.start, a.pitch, a.channel, a.length, a.velocity));
+    seq.sort();
+    new_of
+}
+
+/// Puts the notes in order by `key` with a stable sort, so notes it ties keep their places, and
+/// returns the new index of every note by its old index. An edit that leaves every note where it
+/// starts uses a key without velocity: of two notes that start together on one pitch, the next edit
+/// then finds the same one again. [`Sequence::sort`] would let them trade places.
+pub(super) fn sort_notes_by<K: Ord>(seq: &mut Sequence, key: impl Fn(&Note) -> K) -> Vec<usize> {
     let mut order: Vec<usize> = (0..seq.notes.len()).collect();
-    order.sort_by_key(|&i| seq.notes.get(i).map(|a| (a.start, a.pitch, a.channel, a.length, a.velocity)));
+    order.sort_by_key(|&i| seq.notes.get(i).map(&key));
     let sorted: Vec<Note> = order.iter().filter_map(|&i| seq.notes.get(i).copied()).collect();
     seq.notes = sorted;
-    seq.sort();
     let mut new_of = vec![0; order.len()];
     for (new, &old) in order.iter().enumerate() {
         if let Some(slot) = new_of.get_mut(old) {
@@ -742,6 +911,19 @@ mod tests {
         e.execute("edit.undo", &json!({})).unwrap();
         assert!(e.session().edit.selection.start < before.start);
         assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// Like the other note commands, a fret write says where the notes that were there went.
+    #[test]
+    fn a_fret_write_maps_each_note_to_its_new_index() {
+        let mut e = Engine::default();
+        let clip = guitar_clip(&mut e);
+        for (fret, start) in [(3, 480), (5, 960)] {
+            e.execute("midi.fret_write", &json!({"clip": clip, "string": 2, "fret": fret, "start_ticks": start, "length_ticks": 240})).unwrap();
+        }
+        let first = e.execute("midi.fret_write", &json!({"clip": clip, "string": 2, "fret": 0, "start_ticks": 0, "length_ticks": 240})).unwrap();
+        assert_eq!(first["index"], 0);
+        assert_eq!(first["note_map"], json!([{"clip": clip, "new_of": [1, 2]}]), "both notes moved one place on");
     }
 
     #[test]
@@ -1023,22 +1205,37 @@ mod tests {
         let mut e = Engine::default();
         let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
         let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
-        // Two notes identical except for velocity: they sort by it.
+        // Two notes identical except for velocity: velocity is not a sort key, so they keep their places.
         for v in [80, 100] {
             e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
         }
         let vel_at = |e: &mut Engine, i: u64| e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"][i as usize]["velocity"].as_i64();
-        // Raising the first past the second swaps them; the reply follows the edited note.
+        // Raising the first past the second leaves both where they were; the reply follows the edited note.
         let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0], "set": 110})).unwrap();
-        let at = r["indices"][0].as_u64().unwrap();
-        assert_eq!(vel_at(&mut e, at), Some(110), "the reported index holds the edited note");
-        assert!(r["moved"].as_array().is_some_and(|m| m.len() == 2), "both notes changed places: {r}");
-        // Setting a note to its twin's velocity: the reply names the edited note, not the twin.
-        assert_eq!(at, 1);
-        let twin = vel_at(&mut e, 0);
-        let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [1], "set": twin})).unwrap();
-        assert_eq!(r["indices"][0].as_u64(), Some(1), "a tie keeps the edited note where it was, and the reply says so");
-        assert!(r["moved"].as_array().is_some_and(Vec::is_empty));
+        assert_eq!(r["indices"][0].as_u64(), Some(0), "the edited note keeps its place: {r}");
+        assert_eq!(vel_at(&mut e, 0), Some(110), "the reported index holds the edited note");
+        assert_eq!(vel_at(&mut e, 1), Some(100), "the other note is untouched");
+        assert!(r["moved"].as_array().is_some_and(Vec::is_empty), "no note changed places: {r}");
+        // Lowering it below the other note again keeps it in place, so the next edit finds it again.
+        let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0], "set": 76})).unwrap();
+        assert_eq!(r["indices"][0].as_u64(), Some(0), "{r}");
+        assert_eq!(vel_at(&mut e, 0), Some(76));
+        assert_eq!(vel_at(&mut e, 1), Some(100));
+    }
+
+    #[test]
+    fn notes_velocity_keeps_the_stored_order_of_notes_that_start_together() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        // A session from outside can store tied notes out of channel/length order.
+        let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
+        seq.notes = [120, 480, 240].map(|length| Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length }).to_vec();
+        let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [2], "set": 90})).unwrap();
+        assert_eq!(r["indices"][0].as_u64(), Some(2), "the edited note keeps its place: {r}");
+        assert!(r["moved"].as_array().is_some_and(Vec::is_empty), "no note changed places: {r}");
+        let lengths: Vec<i64> = seq_ref(&e, ClipId(clip), "test").unwrap().notes.iter().map(|n| n.length).collect();
+        assert_eq!(lengths, [120, 480, 240], "the stored order is kept");
     }
 
     #[test]
@@ -1098,6 +1295,108 @@ mod tests {
         assert_eq!(r["indices"], json!([1]));
         let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
         assert_eq!(notes["notes"][1]["start"], 720);
+    }
+
+    fn clip_with(notes: &[(u8, i64, i64)]) -> (Engine, u64) {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for (pitch, start, length) in notes {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": length})).unwrap();
+        }
+        (e, clip)
+    }
+
+    fn spans(e: &mut Engine, clip: u64) -> Vec<(u8, i64, i64)> {
+        seq_mut(e, ClipId(clip), "test").unwrap().notes.iter().map(|n| (n.pitch, n.start, n.start + n.length)).collect()
+    }
+
+    #[test]
+    fn split_pieces_cover_the_note_and_join_puts_it_back() {
+        let (mut e, clip) = clip_with(&[(60, 100, 900), (64, 0, 2000)]);
+        let before = spans(&mut e, clip);
+        // Index 0 is the note at tick 0 (64), index 1 the one at 100 (60).
+        let r = e.execute("midi.notes_split", &json!({"clip": clip, "indices": [1], "grid_ticks": 480})).unwrap();
+        let pieces: Vec<_> = spans(&mut e, clip).into_iter().filter(|n| n.0 == 60).collect();
+        assert_eq!(pieces, [(60, 100, 480), (60, 480, 960), (60, 960, 1000)]);
+        assert!(spans(&mut e, clip).contains(&before[0]), "an unlisted note is left alone");
+        e.execute("midi.notes_join", &json!({"clip": clip, "indices": r["indices"]})).unwrap();
+        assert_eq!(spans(&mut e, clip), before);
+    }
+
+    #[test]
+    fn split_at_a_tick_cuts_only_notes_that_cross_it_in_one_undo_step() {
+        let (mut e, clip) = clip_with(&[(60, 0, 480), (62, 480, 480), (64, 0, 960)]);
+        let before = spans(&mut e, clip);
+        let r = e.execute("midi.notes_split", &json!({"clip": clip, "indices": [0, 1, 2], "at_ticks": 480})).unwrap();
+        assert_eq!(r["split"], 1, "notes that only touch the tick stay whole");
+        assert_eq!(spans(&mut e, clip).len(), before.len() + 1);
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(spans(&mut e, clip), before);
+    }
+
+    #[test]
+    fn join_leaves_gaps_and_other_pitches_alone() {
+        let (mut e, clip) = clip_with(&[(60, 0, 480), (60, 240, 480), (60, 960, 480), (62, 720, 240)]);
+        let r = e.execute("midi.notes_join", &json!({"clip": clip, "indices": [0, 1, 2, 3]})).unwrap();
+        assert_eq!(r["joined"], 1);
+        assert_eq!(spans(&mut e, clip), [(60, 0, 720), (62, 720, 960), (60, 960, 1440)]);
+    }
+
+    #[test]
+    fn split_and_join_refuse_malformed_indices() {
+        let (mut e, clip) = clip_with(&[(60, 0, 480), (60, 480, 480)]);
+        let before = spans(&mut e, clip);
+        for indices in [json!(null), json!(0), json!("0"), json!([0, "1"]), json!([0, -1])] {
+            for (cmd, mut p) in [("midi.notes_split", json!({"at_ticks": 240})), ("midi.notes_join", json!({}))] {
+                p["clip"] = json!(clip);
+                p["indices"] = indices.clone();
+                assert!(e.execute(cmd, &p).is_err(), "{cmd} {p}");
+            }
+        }
+        assert_eq!(spans(&mut e, clip), before);
+    }
+
+    #[test]
+    fn split_and_join_keep_the_length_of_a_note_that_ends_past_the_last_tick() {
+        let (mut e, clip) = clip_with(&[(60, i64::MAX - 100, 480)]);
+        let lengths = |e: &mut Engine| -> Vec<i64> {
+            let r = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+            r["notes"].as_array().unwrap().iter().map(|n| n["length"].as_i64().unwrap()).collect()
+        };
+        e.execute("midi.notes_split", &json!({"clip": clip, "indices": [0], "at_ticks": i64::MAX - 50})).unwrap();
+        assert_eq!(lengths(&mut e), [50, 430]);
+        e.execute("midi.notes_join", &json!({"clip": clip, "indices": [0, 1]})).unwrap();
+        assert_eq!(lengths(&mut e), [480]);
+        // The last tick is inside the note too.
+        e.execute("midi.notes_split", &json!({"clip": clip, "indices": [0], "at_ticks": i64::MAX})).unwrap();
+        assert_eq!(lengths(&mut e), [100, 380]);
+        // A joined length that no note can hold is refused, and nothing changes.
+        let (mut e, clip) = clip_with(&[(60, 0, i64::MAX)]);
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 10, "length_ticks": i64::MAX})).unwrap();
+        assert!(e.execute("midi.notes_join", &json!({"clip": clip, "indices": [0, 1]})).is_err());
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn splitting_one_note_leaves_an_uncut_one_at_the_last_tick_whole() {
+        let (mut e, clip) = clip_with(&[(60, 0, 480), (62, i64::MAX, 480)]);
+        e.execute("midi.notes_split", &json!({"clip": clip, "indices": [0, 1], "at_ticks": 240})).unwrap();
+        let lengths: Vec<_> = seq_mut(&mut e, ClipId(clip), "test").unwrap().notes.iter().map(|n| (n.pitch, n.length)).collect();
+        assert_eq!(lengths, [(60, 240), (60, 240), (62, 480)]);
+    }
+
+    #[test]
+    fn split_refuses_bad_or_runaway_requests_without_changing_notes() {
+        let (mut e, clip) = clip_with(&[(60, 0, i64::MAX)]);
+        let before = spans(&mut e, clip);
+        for p in [json!({}), json!({"at_ticks": 1, "grid_ticks": 1}), json!({"grid_ticks": 0}), json!({"grid_ticks": 1})] {
+            let mut p = p;
+            p["clip"] = json!(clip);
+            p["indices"] = json!([0]);
+            assert!(e.execute("midi.notes_split", &p).is_err(), "{p}");
+        }
+        assert_eq!(spans(&mut e, clip), before);
     }
 
     #[test]
@@ -1180,5 +1479,40 @@ mod tests {
         let mut e = Engine::default();
         let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         assert!(e.execute("midi.new_clip", &json!({"track": t.0})).is_err());
+    }
+
+    #[test]
+    fn a_split_or_join_that_changes_nothing_keeps_the_redo_history() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0})).unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 64, "start_ticks": 960})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        e.execute("midi.notes_split", &json!({"clip": clip, "indices": [0], "at_ticks": 5000})).unwrap();
+        e.execute("midi.notes_join", &json!({"clip": clip, "indices": [0]})).unwrap();
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn the_piece_limit_counts_the_last_piece() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        let length = MAX_SPLIT_PIECES + 1;
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": length})).unwrap();
+        assert!(e.execute("midi.notes_split", &json!({"clip": clip, "indices": [0], "grid_ticks": 1})).is_err());
+    }
+
+    #[test]
+    fn notes_no_cut_crosses_do_not_count_as_pieces() {
+        let (mut e, clip) = clip_with(&[(60, 0, 100)]);
+        let count = MAX_SPLIT_PIECES + 1;
+        let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
+        seq.notes = vec![seq.notes[0]; count];
+        let indices: Vec<_> = (0..count).collect();
+        let r = e.execute("midi.notes_split", &json!({"clip": clip, "indices": indices, "at_ticks": 500})).unwrap();
+        assert_eq!(r["split"], 0);
     }
 }
