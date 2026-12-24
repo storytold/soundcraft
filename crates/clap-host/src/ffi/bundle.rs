@@ -47,9 +47,11 @@ fn loaded() -> &'static Mutex<HashMap<PathBuf, Arc<Bundle>>> {
 
 /// A libloading error with the system's reason. libloading's own text is only "dlopen failed"
 /// (or "dlsym failed", "LoadLibraryExW failed"); the reason (`dlerror`, the Windows error) is its
-/// source.
+/// source. On Windows, what that means comes first.
 fn with_reason(e: &libloading::Error) -> String {
     match std::error::Error::source(e) {
+        // (a loaded library without the plugin's entry isn't a plugin: its reason needs no advice)
+        Some(why) if matches!(e, libloading::Error::LoadLibraryExW { .. }) => crate::load_error::explained(format!("{e}: {why}")),
         Some(why) => format!("{e}: {why}"),
         None => e.to_string(),
     }
