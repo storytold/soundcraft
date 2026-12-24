@@ -109,8 +109,14 @@ fn same_content(a: &Clip, b: &Clip) -> bool {
 }
 
 fn same_material(a: &Clip, b: &Clip) -> bool {
-    // Copies of a loop that an import brought to another tempo or sample rate can differ by a sample.
-    if a.loop_id.is_some() && a.loop_id == b.loop_id { a.length.abs_diff(b.length) <= 1 } else { a.length == b.length && same_content(a, b) }
+    let same_loop = a.loop_id.is_some() && a.loop_id == b.loop_id;
+    match a.length.abs_diff(b.length) {
+        0 => same_loop || same_content(a, b),
+        // Copies that an import brought to another tempo or sample rate can differ by a sample. So can the halves of a
+        // split copy, but those don't hold the same.
+        1 => same_loop && same_content(a, b),
+        _ => false,
+    }
 }
 
 /// Whether `short` is the last iteration of `full`'s loop, cut short at its end. It shares the loop,
@@ -468,6 +474,23 @@ mod tests {
         crate::edit::separate_at(e.session_mut(), t, 30);
         assert!(e.execute("clip.unloop", &json!({"clip": ids[0].0})).is_err());
         assert_eq!(spans(&e, t), vec![(0, 30), (30, 70), (100, 100)]);
+    }
+
+    /// The halves of a copy split in the middle can differ by a sample too, but they aren't copies of each other.
+    #[test]
+    fn unloop_keeps_the_halves_of_a_copy_split_in_the_middle() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
+        let id = s.new_clip_id();
+        let mut seq = soundcraft_midi::Sequence::default();
+        seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 240 });
+        crate::edit::place_clip(&mut s, t, Clip::midi(id, "m", 0, 101, seq));
+        let mut e = Engine::new(s);
+        e.execute("clip.loop", &json!({"clip": id.0, "count": 3})).unwrap();
+        crate::edit::separate_at(e.session_mut(), t, 252);
+        let all: Vec<u64> = e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect();
+        e.execute("clip.unloop", &json!({"clips": all})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 101), (202, 50), (252, 51)]);
     }
 
     #[test]
