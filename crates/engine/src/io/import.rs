@@ -656,6 +656,17 @@ impl DecodedImport {
         taken.map(Some).ok_or_else(|| EngineError::Io("its copy in the Media Folder was already used: import the file again".into()))
     }
 
+    /// Whether it plays the original file, until a save copies that into the session.
+    pub fn plays_original(&self) -> bool {
+        self.in_place.is_some()
+    }
+
+    /// Whether it holds audio in memory that is long enough to play from disk ([`decode_import_into`]
+    /// converts such a file).
+    pub fn long_in_memory(&self) -> bool {
+        soundcraft_mix::streamed(&self.audio).is_none() && !super::in_memory::is_short(&self.audio)
+    }
+
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
         soundcraft_mix::source_frames(&self.audio)
@@ -675,6 +686,8 @@ pub struct LargeImport {
     /// Set (from any thread) to stop a conversion: it stops within a block, removes the part
     /// written and fails as cancelled.
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// The files the session names in that folder, on disk or missing: none of them is a name for the new file.
+    pub named: std::collections::HashSet<String>,
 }
 
 impl LargeImport {
@@ -686,7 +699,8 @@ impl LargeImport {
             Some(d) => (d.to_path_buf(), false),
             None => (unsaved_dir?.to_path_buf(), true),
         };
-        Some(LargeImport { dir: dir.join("Audio Files"), owner_only, cancel: Arc::default() })
+        let named = super::named_files(e.session(), &dir);
+        Some(LargeImport { dir: dir.join("Audio Files"), owner_only, cancel: Arc::default(), named })
     }
 }
 
@@ -776,18 +790,21 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
     WHOLE_READS.with(|n| n.set(n.get() + 1));
     let bytes = read_file(path)?;
     match (decode_in_memory(name, &bytes, rate), large) {
-        (Ok((info, audio)), _) => Ok(DecodedImport {
-            key,
-            rate,
-            metadata: metadata(&info, rate),
-            audio,
-            link: None,
-            #[cfg(any(unix, windows))]
-            copy: None,
-            converted: None,
-            in_place: None,
-            held,
-        }),
+        (Ok((info, audio)), _) => {
+            super::in_memory::note(&audio, &info, rate);
+            Ok(DecodedImport {
+                key,
+                rate,
+                metadata: metadata(&info, rate),
+                audio,
+                link: None,
+                #[cfg(any(unix, windows))]
+                copy: None,
+                converted: None,
+                in_place: None,
+                held,
+            })
+        }
         // It turned out longer than its header said: convert it after all.
         (Err(Decoded::TooLarge(_)), Some(large)) => {
             drop(bytes);
@@ -922,7 +939,9 @@ pub(super) fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat,
 }
 
 fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
-    decode_in_memory(name, bytes, rate).map_err(EngineError::from)
+    let (info, audio) = decode_in_memory(name, bytes, rate)?;
+    super::in_memory::note(&audio, &info, rate);
+    Ok((info, audio))
 }
 
 fn decode_in_memory(name: &str, bytes: &[u8], rate: u32) -> std::result::Result<(craft_audio::AudioInfo, Arc<SourceAudio>), Decoded> {
@@ -1159,7 +1178,7 @@ fn decode_streaming(
                     continue;
                 }
                 // Too long to hold: write what is held so far, and the rest after it.
-                let mut s = WavSink::create(large, name, from, rate, width, &|_| false)?;
+                let mut s = WavSink::create(large, name, from, rate, width, &|file| large.named.contains(&super::fold_case(file)))?;
                 let so_far = std::mem::take(&mut held);
                 let r = s.push_chunked(&so_far, &large.cancel);
                 drop(so_far);
@@ -1185,7 +1204,9 @@ fn decode_streaming(
         if buf.frames() == 0 {
             return Err(io("no audio".into()));
         }
-        return Ok((info, Arc::new(SourceAudio::new(buf)), None));
+        let audio = Arc::new(SourceAudio::new(buf));
+        super::in_memory::note(&audio, &info, rate);
+        return Ok((info, audio, None));
     };
     let out = s.path.clone();
     // A cancel is checked up to the end: while the last of the file is written, and through the
@@ -1265,7 +1286,10 @@ pub(crate) fn place_decoded(
         if let Some(src) = e.session_mut().sources.last_mut() {
             src.reference.digest = Some(original.digest);
         }
-        if let Some(why) = original.warning {
+        // One read while the session was saved for the first time started without a folder to copy into.
+        let saved_since =
+            || format!("{name} plays from the original file until the session is saved again: it was still being read during the last save");
+        if let Some(why) = original.warning.or_else(|| e.path.is_some().then(saved_since)) {
             r["warning"] = json!(why);
             e.message(why);
         }
@@ -1342,8 +1366,10 @@ fn place_import(
 /// checks as `mix.sampler_load`; not journaled, since the bytes can be large.
 pub fn load_sampler_bytes(e: &mut Engine, track: TrackId, name: &str, bytes: &[u8]) -> Result<Value> {
     let before = e.session_arc();
+    // The step keeps the generations the document had: loading the sample moves its slot's.
+    let gens = Arc::clone(&e.state_gens);
     let r = crate::cmd::sampler::attach(e, track, name, bytes, None, Vec::new())?;
-    e.push_undo("Load Sampler Sample", before);
+    e.push_history("Load Sampler Sample", before, gens);
     Ok(r)
 }
 
@@ -1422,7 +1448,7 @@ mod tests {
     #[test]
     fn a_cancel_stops_a_spill_between_chunks() {
         let dir = std::env::temp_dir().join(format!("sc-spill-cancel-{}", std::process::id()));
-        let large = LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Arc::default() };
+        let large = LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Arc::default(), named: Default::default() };
         let mut sink = WavSink::create(&large, "held.flac", 48_000, 48_000, 1, &|_| false).unwrap();
         let held = vec![vec![0.0f32; 10_000]];
         assert!(sink.push_chunked(&held, &large.cancel).is_ok());

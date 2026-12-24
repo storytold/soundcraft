@@ -254,22 +254,50 @@ impl Finder {
         Ok((path, digest))
     }
 
+    /// The file at `path`, when it holds the MXF recording `identity` names. `None` when it isn't
+    /// that recording: there is no path, nothing is there, it isn't an MXF or it holds another
+    /// recording. An error when the path may not be read, or a file there can't be, so the caller
+    /// can't tell whether it is the recording.
+    fn open_recording(&self, identity: &MediaIdentity, path: &Path) -> Result<Option<super::RegularFile>> {
+        let MediaIdentity::Mxf { file_package_umid, .. } = identity else { return Ok(None) };
+        // An AAF hint the host refused to look up is empty.
+        if path.as_os_str().is_empty() {
+            return Ok(None);
+        }
+        let file = match self.open_candidate(path) {
+            Ok(file) => file,
+            // Gone, or a link to nothing, by the time it was opened. A path that may not be read
+            // isn't looked up again: its refusal stands.
+            Err(_) if file_access::check_read(path).is_ok() && matches!(path.try_exists(), Ok(false)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        match mxf::open(&file) {
+            Ok(mxf) => Ok(mxf.op_atom_track_by_package(file_package_umid, TrackKind::Sound).map(|_| file)),
+            Err(mxf::Error::Io(err)) => Err(error(format!("{}: {err}", path.display()))),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// A verified copy of the recording in the Media Folders, for when the file at `path` could not
+    /// be loaded. If that file is the same recording, the copy must hold the same bytes. If it
+    /// can't even be read, there is no telling, so no copy is taken.
+    pub(crate) fn find_instead_of(&mut self, identity: &MediaIdentity, path: &Path) -> Result<(PathBuf, [u8; 32])> {
+        if let Some(file) = self.open_recording(identity, path)? {
+            self.check_copies(identity, path, || file_digest(file))?;
+        }
+        self.find(identity, None)
+    }
+
     /// Where the recording is now: at `path`, or in the Media Folders. No audio is decoded.
     pub(crate) fn peek(&mut self, identity: &MediaIdentity, path: &Path) -> Result<PathBuf> {
-        let there = self.open_candidate(path).and_then(|file| {
-            let MediaIdentity::Mxf { file_package_umid, .. } = identity else { return Err(error("not an MXF recording")) };
-            let mxf = mxf::open(&file).map_err(error)?;
-            mxf.op_atom_track_by_package(file_package_umid, TrackKind::Sound).ok_or_else(|| error("wrong MXF package"))?;
-            Ok(file)
-        });
-        match there {
-            Ok(file) => {
+        match self.open_recording(identity, path)? {
+            Some(file) => {
                 // Only hash the hint when there are catalog entries to compare.
                 self.check_copies(identity, path, || file_digest(file))?;
                 Ok(path.to_owned())
             }
-            _ if self.enabled() => self.find(identity, None).map(|(path, _)| path),
-            _ => Err(error(format!("{}: not found", path.display()))),
+            None if self.enabled() => self.find(identity, None).map(|(path, _)| path),
+            None => Err(error(format!("{}: not found", path.display()))),
         }
     }
 
@@ -431,6 +459,7 @@ fn load_open(
     let bytes = Arc::new(verified);
     let threshold = super::session::stream_min_samples();
     let other = "this is a different recording from the one the session used";
+    let mut decoded = None;
     let (audio, metadata) = match identity {
         Some(MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. }) => {
             let file = mxf::open(&bytes).map_err(|e| fail(&e))?;
@@ -467,13 +496,13 @@ fn load_open(
         Some(MediaIdentity::BroadcastWave(_)) | None => {
             let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
             let mut dec = craft_audio::Decoder::open(bytes.clone(), ext.as_deref(), &Default::default()).map_err(|e| fail(&e))?;
-            let info = dec.info();
+            let info = dec.info().clone();
             if let Some(MediaIdentity::BroadcastWave(id)) = identity
                 && info.bwf.as_ref().and_then(|b| b.umid.as_deref()) != Some(id)
             {
                 return Err(fail(&other));
             }
-            let metadata = super::import::metadata(info, rate);
+            let metadata = super::import::metadata(&info, rate);
             let samples = info.frames.saturating_mul(u64::from(info.channels));
             if !whole
                 && info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS
@@ -499,6 +528,7 @@ fn load_open(
                     out.extend(samples);
                 }
             }
+            decoded = Some(info);
             (audio, metadata)
         }
     };
@@ -506,7 +536,11 @@ fn load_open(
     if audio.frames() == 0 {
         return Err(fail(&"no audio"));
     }
-    Ok(Loaded { audio: Arc::new(SourceAudio::new(audio)), digest, metadata })
+    let audio = Arc::new(SourceAudio::new(audio));
+    if let Some(info) = decoded {
+        super::in_memory::note(&audio, &info, rate);
+    }
+    Ok(Loaded { audio, digest, metadata })
 }
 
 /// [`load`] for a source of a session at `rate`: the recording must be as long and wide as the
@@ -707,6 +741,22 @@ mod tests {
         let finder = Finder::for_import(&Engine::default(), dir.path());
         assert!(finder.open_candidate(&path).is_ok());
         assert!(finder.check_opened(&path, other.as_file()).is_err());
+    }
+
+    #[test]
+    fn a_path_that_may_not_be_read_is_not_taken_for_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (inside, outside) = (dir.path().join("inside"), dir.path().join("outside"));
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let roots = file_access::AutomationRoots::new(&[&inside], &[]).unwrap();
+        let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
+        let finder = Finder::new(&Engine::default());
+        file_access::confine(roots.as_ref(), || {
+            assert!(finder.open_recording(&identity, &outside.join("take.mxf")).is_err());
+            assert!(finder.open_recording(&identity, &inside.join("take.mxf")).unwrap().is_none());
+            assert!(finder.open_recording(&identity, Path::new("")).unwrap().is_none());
+        });
     }
 
     #[test]
