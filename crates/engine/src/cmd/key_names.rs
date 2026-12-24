@@ -30,7 +30,7 @@ fn of_track(track: TrackId) -> String {
 /// `name` as a key keeps it, also when a session file has another: one line, not too long to draw. `None` if nothing is left.
 fn tidy(name: &str) -> Option<String> {
     let text = name.trim_matches(|c: char| c.is_whitespace() || c.is_control()).chars();
-    let name: String = text.filter(|c| !c.is_control()).take(LONGEST).collect();
+    let name: String = text.map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).take(LONGEST).collect();
     Some(name.trim_end().to_owned()).filter(|name| !name.is_empty())
 }
 
