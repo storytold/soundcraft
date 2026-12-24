@@ -473,6 +473,12 @@ pub(crate) fn canonical_path(path: impl AsRef<Path>) -> Result<PathBuf> {
     std::fs::canonicalize(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
 }
 
+/// Whether the folder `path` resolves. Only for the parent of a destination that passed
+/// `check_write`: it asks for no read access, which a write root doesn't grant.
+pub(crate) fn folder_resolves(path: &Path) -> bool {
+    path.canonicalize().is_ok()
+}
+
 /// The size and last change of the regular file at `path`, inside the automation read root when
 /// there is one; `None` when nothing is there. A caller can check a file's size before reading it.
 pub(crate) fn file_stamp(path: impl AsRef<Path>) -> Result<Option<(u64, std::time::SystemTime)>> {

@@ -188,8 +188,7 @@ pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<usize> {
     // Traversal under a missing folder may acquire a different meaning when the writer creates
     // it; refuse ambiguous paths before creating any directories. An existing alias is resolved
     // normally by the destination comparison.
-    if file.components().any(|c| matches!(c, std::path::Component::ParentDir))
-        && file.parent().is_some_and(|parent| super::canonical_path(parent).is_err())
+    if file.components().any(|c| matches!(c, std::path::Component::ParentDir)) && file.parent().is_some_and(|parent| !super::folder_resolves(parent))
     {
         return Err(bad("choose a destination without parent traversal through a missing folder"));
     }
