@@ -198,7 +198,15 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({}))
         }),
-        cmd!("mix.send_level", "Send Level", [], None, "{track?, slot, db?, pan?, mute?, pre_fader?}", has_selection, send_level),
+        cmd!(
+            "mix.send_level",
+            "Send Level",
+            [],
+            None,
+            "{track?, slot, db?, pan?, mute?, pre_fader?, group_levels?: [{track, db: the level a linked send moves from}]}",
+            has_selection,
+            send_level
+        ),
         cmd!(
             "mix.new_bus",
             "New Bus",
@@ -483,18 +491,18 @@ fn group_origin(p: &Value, count: usize, absolute: bool) -> Result<Option<f32>> 
 
 // A member that plays its automation can stand at a different level from its stored fader too: a move that is
 // going to be written starts from the level that plays.
-fn group_levels(e: &Engine, p: &Value) -> Result<Vec<(TrackId, f32)>> {
+fn group_levels(e: &Engine, p: &Value, cmd: &str) -> Result<Vec<(TrackId, f32)>> {
     let list = match p.get("group_levels") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(list)) => list,
-        Some(_) => return Err(bad("mix.volume", "`group_levels` must be an array of {track, db}")),
+        Some(_) => return Err(bad(cmd, "`group_levels` must be an array of {track, db}")),
     };
     let mut levels = Vec::with_capacity(list.len());
     for level in list {
-        let track = super::track_param(e, "mix.volume", level, "track")?;
+        let track = super::track_param(e, cmd, level, "track")?;
         let db = level.get("db").and_then(Value::as_f64).filter(|v| (-144.0..=12.0).contains(v));
         let (Some(track), Some(db)) = (track, db) else {
-            return Err(bad("mix.volume", "`group_levels` takes {track, db}, with `db` in -144..12"));
+            return Err(bad(cmd, "`group_levels` takes {track, db}, with `db` in -144..12"));
         };
         levels.push((track, db as f32));
     }
@@ -508,7 +516,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
     if abs.is_none() && delta.is_none() {
         return Err(bad("mix.volume", "`db` or `delta_db` required"));
     }
-    let levels = group_levels(e, p)?;
+    let levels = group_levels(e, p, "mix.volume")?;
     let from = group_origin(p, tracks.len(), abs.is_some())?;
     let s = e.session_mut();
     // The fader stops at -144 and +12 dB. The reply says when a value was held there: +15 dB used
@@ -2088,6 +2096,7 @@ pub fn send_level_target(e: &Engine, p: &Value) -> Result<(TrackId, usize)> {
 
 fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = send_level_target(e, p)?;
+    let levels = group_levels(e, p, "mix.send_level")?;
     let s = e.session_mut();
     let sl = s
         .track_mut(t)
@@ -2112,6 +2121,12 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     // Linked send level and pan move the siblings' sends in the same slot by the same amount, as
     // linked faders do; linked send mute takes the same state. Empty sibling slots stay empty.
     let (dl, dp) = (out.level_db - old_level, out.pan - old_pan);
+    let linked = group_members(s, t, Some(slot));
+    for (id, db) in levels.into_iter().filter(|(id, _)| linked.contains(id)) {
+        if let Some(Some(x)) = s.track_mut(id).and_then(|tr| tr.mixer.sends.get_mut(slot)) {
+            x.level_db = db;
+        }
+    }
     if dl != 0.0 {
         set_siblings(s, t, &slot_attribute("send", slot, "level"), |tr| {
             if let Some(Some(x)) = tr.mixer.sends.get_mut(slot) {

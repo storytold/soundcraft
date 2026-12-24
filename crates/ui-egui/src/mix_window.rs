@@ -29,6 +29,8 @@ pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{input_name, route_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
+#[cfg(test)]
+pub(crate) use sends::move_send_fader;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
 pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, insert_slot, instrument_slot, shown_name};
@@ -1345,14 +1347,15 @@ fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool)
 
 fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
     let Some(crate::Gesture::Fader { track, .. }) = app.gesture else { return false };
-    track == id || app.is_playing() && ridden_members(app, track).any(|t| t.id == id)
+    track == id || app.is_playing() && ridden_members(app, track, None).any(|t| t.id == id)
 }
 
-/// The tracks in `lead`'s mix group whose faders are written along when its fader is ridden.
-fn ridden_members(app: &SoundApp, lead: TrackId) -> impl Iterator<Item = &Track> {
+/// The tracks in `lead`'s mix group whose faders (or, with `send`, whose sends in that slot) are written along when its
+/// own is ridden.
+fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
     use soundcraft_model::AutomationMode as M;
     let s = app.engine.session();
-    soundcraft_engine::cmd::group_members(s, lead, None)
+    soundcraft_engine::cmd::group_members(s, lead, send)
         .into_iter()
         .filter_map(|id| s.track(id))
         .filter(|t| matches!(t.mixer.automation_mode, M::Touch | M::Latch | M::TouchLatch))
@@ -1378,7 +1381,7 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
 /// its group whose automation is written along move from the level they play too.
 pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
     let levels: Vec<_> = if app.is_playing() {
-        ridden_members(app, id).map(|t| json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})).collect()
+        ridden_members(app, id, None).map(|t| json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})).collect()
     } else {
         Vec::new()
     };

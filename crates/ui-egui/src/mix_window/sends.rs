@@ -118,9 +118,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 // Ctrl (Command on a Mac) gives fine control, as on a fader, and so does Shift.
                 let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl));
                 let db = dragged_send_db(s.level_db, dy, fine);
-                app.gesture = Some(crate::Gesture::SendFader { track: id, slot });
-                let _ =
-                    app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
+                move_send_fader(app, id, slot, db);
             }
             let fine_drag = if mac { "⌘-drag" } else { "Ctrl-drag" };
             let mute_key = if mac { "Cmd" } else { "Ctrl" };
@@ -319,12 +317,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 // Distinct from the strip's "Send A level for <track>" icon and from the slot's "Send level", so a
                 // label query while the window is open still picks one node.
                 if let Some(db) = fader(ui, fr, send.level_db, ui.scope_id().with("send_fader"), "Send level fader") {
-                    app.gesture = Some(crate::Gesture::SendFader { track: id, slot });
-                    let _ = app.engine.execute_merged(
-                        "mix.send_level",
-                        &json!({"track": id.0, "slot": slot, "db": db}),
-                        &format!("send:{}:{slot}", id.0),
-                    );
+                    move_send_fader(app, id, slot, db);
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
@@ -350,6 +343,28 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         app.ui.send_window = None;
     }
+}
+
+/// Moves a send held with the mouse. Grabbed while playing, the linked sends whose automation is written along move from
+/// the level they play, as grouped faders do: their stored level can be far from their curve.
+pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: f32) {
+    let held = matches!(app.gesture, Some(crate::Gesture::SendFader { track, slot: s }) if track == id && s == slot);
+    let position = app.position();
+    let levels: Vec<_> = if app.is_playing() && !held {
+        super::ridden_members(app, id, Some(slot))
+            .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
+            .filter_map(|t| {
+                let stored = t.mixer.sends.get(slot)?.as_ref()?.level_db;
+                let lane = t.lane(&soundcraft_model::AutoParam::SendLevel(slot.try_into().ok()?)).filter(|l| !l.points.is_empty())?;
+                Some(json!({"track": t.id.0, "db": lane.value_at(position, stored).clamp(-144.0, 12.0)}))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let params = json!({"track": id.0, "slot": slot, "db": db, "group_levels": levels});
+    let _ = app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0));
+    app.gesture = Some(crate::Gesture::SendFader { track: id, slot });
 }
 
 /// Secondary controls live behind the amount readout, separate from the bus selector like Logic.

@@ -4214,6 +4214,41 @@ fn a_linked_send_ride_is_written_for_every_member() {
     assert!(app.engine.session().track(snare).unwrap().lane(&soundcraft_model::AutoParam::Volume).is_none_or(|l| l.points.len() < 2));
 }
 
+/// A linked send whose curve plays another level than the one stored rides from its curve, so grabbing one send doesn't
+/// make the others jump.
+#[test]
+fn a_linked_send_rides_from_the_level_its_curve_plays() {
+    let send = soundcraft_model::AutoParam::SendLevel(5);
+    for mode in ["touch", "latch"] {
+        let (mut app, kick, sec) = kick_ride("touch");
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+        for t in [kick, snare] {
+            app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 0.0})).unwrap();
+        }
+        app.run("mix.automation_mode", json!({"tracks": [snare.0], "mode": mode})).unwrap();
+        app.run("automation.set_point", json!({"track": snare.0, "param": "send_f_level", "at": 0, "value": -30.0})).unwrap();
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_f_level"]})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40);
+        // Grabbed twice: the second ride goes on from where the first one left a send in Latch.
+        for (dbs, plays) in [([-1.0, -2.0], -32.0), ([-3.0, -4.0], if mode == "latch" { -34.0 } else { -32.0 })] {
+            app.pointer_down = true;
+            for db in dbs {
+                crate::mix_window::move_send_fader(&mut app, kick, 5, db);
+                play_frames(&mut app, 10);
+            }
+            let ridden = app.engine.transport.position - sec / 10;
+            let_go(&mut app);
+            let level = app.engine.session().track(snare).unwrap().lane(&send).unwrap().value_at(ridden, 0.0);
+            assert!((level - plays).abs() < 0.5, "{mode}: the linked send plays {level}, not {plays}");
+            play_frames(&mut app, 40);
+        }
+        stop_pass(&mut app);
+    }
+}
+
 /// A VCA master ridden with its group, and a member in Write, keep the balance as well.
 #[test]
 fn a_group_ride_with_a_vca_master_and_a_member_in_write_keeps_the_balance() {
