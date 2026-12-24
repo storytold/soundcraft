@@ -250,8 +250,10 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     run(app, g, cid, action);
 }
 
-/// The roll's right-click menu. A right-click on a note outside the selection selects it first.
+/// The roll's right-click menu. A right-click on a note outside the selection selects it first. Opened from the
+/// keyboard, its first enabled item takes the focus.
 pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid: ClipId) {
+    let focus_first = egui::Popup::default_response_id(resp).with("focus_first");
     if resp.secondary_clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
@@ -261,6 +263,8 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
             app.midi.selected = vec![i];
         }
         app.midi.menu_at = Some(p);
+        // A menu the pointer opens takes no focus, whatever an earlier one left pending.
+        resp.ctx.data_mut(|d| d.remove::<bool>(focus_first));
     }
     let Some(at) = app.midi.menu_at else { return };
     let selected = !app.midi.selected.is_empty();
@@ -270,8 +274,9 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
     let mut popup = egui::Popup::context_menu(resp);
     if std::mem::take(&mut app.midi.open_menu) {
         popup = popup.open_memory(Some(egui::SetOpenCommand::Bool(true)));
+        resp.ctx.data_mut(|d| d.insert_temp(focus_first, true));
     }
-    popup.at_position(at).show(|ui| {
+    let shown = popup.at_position(at).show(|ui| {
         let mut item = |ui: &mut Ui, enabled: bool, label: &str, key: &str, action: Action| {
             let mut button = egui::Button::new(label);
             if !key.is_empty() {
@@ -323,6 +328,10 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
         });
         item(ui, selected, crate::localization::text("Note Properties"), "", Action::Properties);
     });
+    match shown {
+        Some(shown) => crate::widgets::focus_first_item(&shown.response, focus_first),
+        None => resp.ctx.data_mut(|d| d.remove::<bool>(focus_first)),
+    }
     if let Some(action) = chosen {
         run(app, g, cid, action);
     }

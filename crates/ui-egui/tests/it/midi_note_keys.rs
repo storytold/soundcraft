@@ -208,6 +208,32 @@ fn shift_f10_opens_the_note_menu_from_the_keyboard() {
     h.get_by_label_contains("Duplicate");
 }
 
+/// Opened by either key, the menu has the keyboard on its first enabled item, and gives it back when it closes.
+#[test]
+fn the_keyboards_note_menu_focuses_its_first_enabled_item() {
+    for (key, modifiers) in [(Key::F10, Modifiers::SHIFT), (Key::Menu, Modifiers::NONE)] {
+        let mut h = harness();
+        let before = notes(&clip(&h).0).len();
+        press(&mut h, key, modifiers);
+        h.run_steps(3);
+        assert!(h.get_by_label_contains("Cut").is_focused(), "{key:?}");
+        press(&mut h, Key::Enter, Modifiers::NONE);
+        h.run_steps(3);
+        assert_eq!(notes(&clip(&h).0).len(), before - 2, "{key:?}: Enter chooses Cut");
+        assert!(h.state().dialogs.open.is_none(), "{key:?}: Enter reached the add-marker shortcut");
+
+        // With nothing selected Cut to Delete are off, and Paste Here is the first left on.
+        press(&mut h, key, modifiers);
+        h.run_steps(3);
+        assert!(h.get_by_label_contains("Paste Here").is_focused(), "{key:?}");
+        press(&mut h, Key::Escape, Modifiers::NONE);
+        h.run_steps(3);
+        h.state_mut().midi.selected = vec![0];
+        press(&mut h, Key::Delete, Modifiers::NONE);
+        assert_eq!(notes(&clip(&h).0).len(), before - 3, "{key:?}: the note keys are back after Escape");
+    }
+}
+
 /// The piano roll, as the editor last drew it.
 fn roll(h: &Harness<'_, SoundApp>) -> egui::Rect {
     h.ctx.data(|d| d.get_temp(egui::Id::unique("soundcraft-midi-roll"))).unwrap()
