@@ -209,6 +209,23 @@ impl SoundApp {
         result
     }
 
+    /// Stores the live state of the plugins the command `id` copies, replaces, removes or makes again: a copy is made
+    /// from the stored state, and Undo brings a plugin back with it. Refuses a width change whose plugins' state can't
+    /// be stored, as those made for the new width would go back to older settings.
+    fn store_taken_plugin_states(&mut self, id: &str, params: &Value) -> Result<(), String> {
+        let slots = self.engine.plugin_slots_taken(id, params);
+        let rewidens = matches!(id, "track.change_width" | "setup.main_format");
+        let before = if rewidens { self.plugin_states_in(&slots) } else { Default::default() };
+        let unstored = self.capture_plugin_states_of(&slots);
+        if rewidens && !unstored.is_empty() {
+            let why = "couldn't store the plugins' current settings, so the width wasn't changed";
+            self.ui.status = crate::localization::text(why).to_string();
+            return Err(why.to_string());
+        }
+        self.keep_replaced_states(before);
+        Ok(())
+    }
+
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         self.add_timeline_width(id, &mut params);
@@ -239,19 +256,7 @@ impl SoundApp {
             self.apply_editor_edits();
             self.capture_plugin_states();
         } else {
-            // A copy is made from the stored state, and Undo brings a replaced or removed plugin
-            // back with it.
-            let slots = self.engine.plugin_slots_taken(id, &params);
-            let rewidens = matches!(id, "track.change_width" | "setup.main_format");
-            let before = if rewidens { self.plugin_states_in(&slots) } else { Default::default() };
-            let unstored = self.capture_plugin_states_of(&slots);
-            if rewidens && !unstored.is_empty() {
-                // The plugins made for the new width would go back to older settings.
-                let why = "couldn't store the plugins' current settings, so the width wasn't changed";
-                self.ui.status = crate::localization::text(why).to_string();
-                return Err(why.to_string());
-            }
-            self.keep_replaced_states(before);
+            self.store_taken_plugin_states(id, &params)?;
         }
         let mut params = params;
         if id == "view.zoom_toggle" {
