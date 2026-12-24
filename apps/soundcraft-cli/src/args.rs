@@ -358,7 +358,15 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Whether `output`, which is the same file as `input`, is another hard link to it: writing renames
 /// a new file over `output`, so `input` would keep its old contents. Symbolic links are followed.
 fn other_hard_link(input: &Path, output: &Path) -> bool {
-    matches!((input.canonicalize(), output.canonicalize()), (Ok(input), Ok(output)) if input != output && has_other_names(&output))
+    let (Ok(input), Ok(output)) = (input.canonicalize(), output.canonicalize()) else { return false };
+    !same_name(&input, &output) && has_other_names(&output)
+}
+
+/// Whether two canonical paths are one name in one folder. The folders are compared by identity,
+/// since a bind mount gives one folder two canonical paths.
+fn same_name(a: &Path, b: &Path) -> bool {
+    let (Some(a_folder), Some(b_folder)) = (a.parent(), b.parent()) else { return false };
+    a.file_name() == b.file_name() && same_file::is_same_file(a_folder, b_folder).unwrap_or(false)
 }
 
 /// Unix can give one name back in the case it was typed, on a volume that ignores case: only a

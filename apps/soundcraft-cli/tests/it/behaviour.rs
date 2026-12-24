@@ -575,6 +575,13 @@ fn an_in_place_output_that_is_another_hard_link_to_the_input_is_refused() {
             "--save hard.scraft is another hard link to the --in session",
         );
     }
+    // The input's file name in another folder is another name too.
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    std::fs::hard_link(dir.join("s.scraft"), dir.join("sub/s.scraft")).unwrap();
+    assert_usage_error(
+        &invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "sub/s.scraft", "--in-place"]),
+        "--save sub/s.scraft is another hard link to the --in session",
+    );
     assert_eq!(std::fs::read(dir.join("in.wav")).unwrap(), wav);
     assert_eq!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
     // The input's own name is still replaced, though the file has a second one.
