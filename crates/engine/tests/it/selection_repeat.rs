@@ -776,6 +776,37 @@ fn slip_overwriting_the_start_of_a_clip_with_clip_effects_keeps_its_settings() {
 }
 
 #[test]
+fn many_pieces_with_clip_effects_do_not_hit_the_work_limit() {
+    for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
+        let mut s = Session::default();
+        let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let source = io::add_source(&mut s, "fx", AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 1000]] }, None, FileFormat::Wav);
+        // 700 pieces with five settings each: 700 clips x 3,500 entries is past the old product limit of 2,000,000.
+        let mut ids = Vec::new();
+        for i in 0..700 {
+            let id = s.new_clip_id();
+            ids.push(id);
+            s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "piece", source, 0, i * 20, 10));
+            for setting in ["gain", "eq.a", "eq.b", "comp.a", "comp.b"] {
+                s.edit.values.insert(format!("clip_fx.{}.{setting}", id.0), -3.0);
+            }
+        }
+        s.edit.selected_tracks = vec![track];
+        s.edit.selection = Range::new(0, 10);
+        s.edit.edit_mode = EditMode::Slip;
+        let mut e = Engine::new(s);
+        let before = e.session().clone();
+        e.execute(command, &json!({"count": 1})).unwrap();
+        let copy = e.session().track(track).unwrap().clips().iter().find(|c| c.start == 10 && !ids.contains(&c.id)).unwrap().id;
+        for setting in ["gain", "eq.a", "eq.b", "comp.a", "comp.b"] {
+            assert_eq!(e.session().edit.values.get(&format!("clip_fx.{}.{setting}", copy.0)), Some(&-3.0), "{command}: {setting}");
+        }
+        assert!(e.undo());
+        assert_eq!(e.session(), &before);
+    }
+}
+
+#[test]
 fn planned_ids_reserve_nonclip_inventory_without_mutating_rejected_plans() {
     for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
         let (mut e, _, _, _) = fixture(false, false);
