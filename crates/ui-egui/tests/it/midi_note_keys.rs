@@ -5,6 +5,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
 use soundcraft_model::{Clip, ClipContent, ClipId};
+use soundcraft_ui_egui::dialogs::Dialog;
 use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The Keys track's MIDI clip in the editor with its first two notes selected.
@@ -140,6 +141,49 @@ fn alt_right_lengthens_and_plus_nudges_the_selected_notes_only() {
 }
 
 #[test]
+fn alt_shift_arrows_move_a_notes_start_and_keep_its_end() {
+    let mut h = harness();
+    let end = |c: &Clip, i: usize| notes(c)[i].start + notes(c)[i].length;
+    let (before, _) = clip(&h);
+    press(&mut h, Key::ArrowRight, Modifiers::ALT | Modifiers::SHIFT);
+    let (later, _) = clip(&h);
+    let first = h.state().midi.selected[0];
+    assert!(notes(&later)[first].start > notes(&before)[0].start);
+    assert_eq!(end(&later, first), end(&before, 0));
+    press(&mut h, Key::ArrowLeft, Modifiers::ALT | Modifiers::SHIFT);
+    let (back, _) = clip(&h);
+    assert_eq!(notes(&back), notes(&before));
+}
+
+/// Preferences and a dialog that does not float leave no widget with the keyboard, yet the notes are behind them.
+#[test]
+fn note_keys_edit_nothing_behind_a_dialog() {
+    for preferences in [true, false] {
+        let mut h = harness();
+        let before = notes(&clip(&h).0).to_vec();
+        if preferences {
+            h.state_mut().ui.show_preferences = true;
+        } else {
+            let id = h.state().engine.session().tracks[0].id;
+            h.state_mut().dialogs.open = Some(Dialog::RenameTrack { id, name: "Kick".into() });
+        }
+        h.run_steps(3);
+        h.ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
+        h.step();
+        for (key, modifiers) in [
+            (Key::ArrowRight, Modifiers::ALT | Modifiers::SHIFT),
+            (Key::ArrowRight, Modifiers::ALT),
+            (Key::Equals, Modifiers::NONE),
+            (Key::D, Modifiers::COMMAND),
+            (Key::Delete, Modifiers::NONE),
+        ] {
+            press(&mut h, key, modifiers);
+            assert_eq!(notes(&clip(&h).0), before, "Preferences: {preferences}, {key:?} with {modifiers:?}");
+        }
+    }
+}
+
+#[test]
 fn right_clicking_the_roll_opens_the_note_menu() {
     let mut h = harness();
     // A point inside the piano roll.
@@ -162,6 +206,32 @@ fn shift_f10_opens_the_note_menu_from_the_keyboard() {
     h.step();
     h.step();
     h.get_by_label_contains("Duplicate");
+}
+
+/// Opened by either key, the menu has the keyboard on its first enabled item, and gives it back when it closes.
+#[test]
+fn the_keyboards_note_menu_focuses_its_first_enabled_item() {
+    for (key, modifiers) in [(Key::F10, Modifiers::SHIFT), (Key::Menu, Modifiers::NONE)] {
+        let mut h = harness();
+        let before = notes(&clip(&h).0).len();
+        press(&mut h, key, modifiers);
+        h.run_steps(3);
+        assert!(h.get_by_label_contains("Cut").is_focused(), "{key:?}");
+        press(&mut h, Key::Enter, Modifiers::NONE);
+        h.run_steps(3);
+        assert_eq!(notes(&clip(&h).0).len(), before - 2, "{key:?}: Enter chooses Cut");
+        assert!(h.state().dialogs.open.is_none(), "{key:?}: Enter reached the add-marker shortcut");
+
+        // With nothing selected Cut to Delete are off, and Paste Here is the first left on.
+        press(&mut h, key, modifiers);
+        h.run_steps(3);
+        assert!(h.get_by_label_contains("Paste Here").is_focused(), "{key:?}");
+        press(&mut h, Key::Escape, Modifiers::NONE);
+        h.run_steps(3);
+        h.state_mut().midi.selected = vec![0];
+        press(&mut h, Key::Delete, Modifiers::NONE);
+        assert_eq!(notes(&clip(&h).0).len(), before - 3, "{key:?}: the note keys are back after Escape");
+    }
 }
 
 /// The piano roll, as the editor last drew it.
