@@ -244,12 +244,6 @@ impl SoundApp {
         if audio_tracks {
             self.ensure_input();
         }
-        // A take is placed where the transport starts, so the input is armed right before that and
-        // not before the files are read.
-        if !self.is_playing() {
-            let pass = self.pass_from_stop();
-            self.cue_disk(pass.from, pass.looped);
-        }
         let takes = if audio_tracks {
             // An audio track is record-enabled: its audio has to be recordable. A pass that would
             // quietly record only the MIDI tracks is refused, with the reason.
@@ -262,6 +256,7 @@ impl SoundApp {
             }
         } else if midi_ready {
             // MIDI alone makes a pass.
+            self.read_for_recording();
             Vec::new()
         } else {
             self.ui.status =
@@ -269,6 +264,15 @@ impl SoundApp {
             return;
         };
         self.begin_recording(takes);
+    }
+
+    /// Read what plays where a record pass from stop starts. A take is placed where the transport
+    /// starts, so the input is armed right after this and not before; a pass that is refused reads nothing.
+    fn read_for_recording(&mut self) {
+        if !self.is_playing() {
+            let pass = self.pass_from_stop();
+            self.cue_disk(pass.from, pass.looped);
+        }
     }
 
     /// Start the record pass that captures `takes` (none for a MIDI-only pass): punch in at the
@@ -365,6 +369,8 @@ impl SoundApp {
             part: soundcraft_engine::io::take_part,
             header: soundcraft_engine::io::take_header,
         };
+        self.read_for_recording();
+        let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
         r.arm(plan, files)?;
         Ok(takes)
     }
@@ -1599,6 +1605,14 @@ mod tests {
             app.run("edit.select", json!({"tracks": [armed], "start": 96_000, "end": 96_000 + selected})).unwrap();
             app.run("options.loop_record", json!({"value": loops})).unwrap();
             app.run("options.pre_post_roll", json!({"value": pre_roll})).unwrap();
+            // (opening the file read it too)
+            reads.store(0, std::sync::atomic::Ordering::Relaxed);
+            // A press that is refused doesn't wait for the disk.
+            let recorder = app.recorder.take();
+            app.start_recording();
+            assert!(!app.engine.transport.recording);
+            assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0, "nothing is read for a refused pass");
+            app.recorder = recorder;
             app.start_recording();
             assert!(app.engine.transport.recording, "{}", app.ui.status);
             assert!(reads.load(std::sync::atomic::Ordering::Relaxed) > 0, "the files are read before playback starts");
