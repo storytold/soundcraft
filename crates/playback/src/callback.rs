@@ -1534,6 +1534,9 @@ pub(crate) struct Side {
     pub(crate) frozen: HashSet<TrackId>,
     /// The tracks that play a MIDI input: its controllers and program changes reach the plugins.
     plays_input: HashSet<TrackId>,
+    /// The tracks that no longer do in the session last sent. Until the audio thread has that one it
+    /// can still play them the input (see [`Side::take_settled`]).
+    leaving_input: HashSet<TrackId>,
     /// What plugins on frozen tracks held just before they were first touched, and right after their
     /// window opened.
     untouched: PluginStates,
@@ -1566,6 +1569,7 @@ impl Side {
             settled: HashMap::new(),
             frozen: HashSet::new(),
             plays_input: HashSet::new(),
+            leaving_input: HashSet::new(),
             untouched: Vec::new(),
             garbage,
             #[cfg(test)]
@@ -1764,16 +1768,30 @@ impl Side {
     /// editor that is closed changes them no more. The plugins of every other track may still change:
     /// another freeze can hold their sound, or come back with Undo.
     pub(crate) fn forget_touched(&mut self, tracks: &[TrackId], unread: &[(TrackId, usize)]) {
-        self.touched.retain(|k| {
-            !tracks.contains(&k.0) || unread.contains(k) || self.plays_input.contains(&k.0) || self.editors.get(k).is_some_and(|e| e.is_open())
-        });
+        self.note_adopted();
+        let mut touched = std::mem::take(&mut self.touched);
+        touched.retain(|k| !tracks.contains(&k.0) || unread.contains(k) || self.hears_input(k.0) || self.editors.get(k).is_some_and(|e| e.is_open()));
+        self.touched = touched;
+    }
+
+    /// Whether the audio thread can still play a MIDI input through this track.
+    fn hears_input(&self, track: TrackId) -> bool {
+        self.plays_input.contains(&track) || self.leaving_input.contains(&track)
+    }
+
+    /// Once the audio thread has every session it was sent, no track is left that only the one before played an input.
+    fn note_adopted(&mut self) {
+        if !self.leaving_input.is_empty() && self.publications.iter().all(|p| p.try_lock().is_ok_and(|p| p.session.is_none())) {
+            self.leaving_input.clear();
+        }
     }
 
     /// The touched plugins a freeze holds the sound of that nobody can change any more: the editor
-    /// was closed, or the track no longer plays its MIDI input. Not every plugin says that its
+    /// was closed, or the track no longer plays its MIDI input, also on the audio thread. Not every plugin says that its
     /// state changed, so theirs is read then. Each is given until it was read, a few times at most.
     pub(crate) fn take_settled(&mut self) -> Vec<(TrackId, usize)> {
-        let can_change = |k: &(TrackId, usize)| self.plays_input.contains(&k.0) || self.editors.get(k).is_some_and(|e| e.is_open());
+        self.note_adopted();
+        let can_change = |k: &(TrackId, usize)| self.hears_input(k.0) || self.editors.get(k).is_some_and(|e| e.is_open());
         let left = |k: &(TrackId, usize)| self.settled.get(k).copied().unwrap_or(SETTLED_READS);
         let due: Vec<_> = self.touched.iter().filter(|k| self.frozen.contains(&k.0) && left(k) > 0 && !can_change(k)).copied().collect();
         for k in &due {
@@ -2027,6 +2045,8 @@ impl Side {
     /// The session just sent has these frozen tracks, and these that play a MIDI input.
     fn note_frozen(&mut self, frozen: HashSet<TrackId>, plays_input: HashSet<TrackId>) {
         self.frozen = frozen;
+        self.leaving_input.extend(self.plays_input.iter().copied());
+        self.leaving_input.retain(|t| !plays_input.contains(t));
         self.plays_input = plays_input;
         self.touch_from_input();
     }

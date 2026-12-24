@@ -3962,6 +3962,41 @@ fn a_synth_that_is_slow_to_start_has_started_before_the_audio_thread_gets_it() {
     assert_eq!(starts(), Some(1), "its first block for the audio thread doesn't start it again");
 }
 
+/// Until the audio thread has the disarmed track it can still play it the MIDI input, which may change
+/// its plugins: what they hold is read after that, and a freeze made meanwhile doesn't forget them.
+#[test]
+fn a_disarmed_frozen_track_is_read_once_the_audio_thread_has_it() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (tx, rx) = channel();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    track.frozen = true;
+    track.mixer.record_arm = true;
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+        audition: Default::default(),
+    });
+    let mut audio = AudioState::new(rx, shared, Arc::new(Session::default()), 48_000.0, channel().0);
+    let mut out = vec![0.0f32; 2 * 512];
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    audio.fill(&mut out, 2);
+    assert!(side.take_settled().is_empty(), "armed");
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.take_settled().is_empty(), "the audio thread still has the armed one");
+    side.forget_touched(&[t], &[]);
+    audio.fill(&mut out, 2);
+    assert_eq!(side.take_settled(), [(t, 0)]);
+}
+
 /// Arming a frozen track lets MIDI input change its plugins as soon as the audio thread has the
 /// session, so what they held is read before it can: from a session sent on its own, from one that
 /// takes the place of a waiting one, and from a plugin that comes with it.
