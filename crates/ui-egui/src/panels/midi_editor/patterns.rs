@@ -628,6 +628,17 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, editor: Rect) {
     }
 }
 
+/// A pattern command that names no clip is about the one the editor has open. The engine doesn't know which that is
+/// while the selection reaches several, as after Select All.
+pub(crate) fn name_open_clip(app: &SoundApp, id: &str, params: &mut serde_json::Value) {
+    if !matches!(id, "midi.pattern_previous" | "midi.pattern_next" | "midi.pattern_new" | "midi.pattern_duplicate") {
+        return;
+    }
+    if let (Some(clip), Some(p)) = (super::target_clip(app), params.as_object_mut()) {
+        p.entry("clip").or_insert_with(|| json!(clip));
+    }
+}
+
 /// After a `midi.pattern_*` command, from the editor, a key or an agent: say what happened, on the
 /// status line and to screen readers, and scroll the timeline to the pattern if it is out of view.
 pub(crate) fn report(app: &mut SoundApp, id: &str, v: &Value) {

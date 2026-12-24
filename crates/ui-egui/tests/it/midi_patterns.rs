@@ -240,6 +240,19 @@ fn alt_up_and_down_switch_in_every_view_and_leave_the_grid_cursor() {
     }
 }
 
+/// Select All reaches every pattern, and the editor stays on the one it has open (#3293).
+#[test]
+fn after_select_all_alt_down_goes_on_from_the_open_pattern() {
+    for view in VIEWS {
+        let (mut h, ids) = harness(view);
+        press_with(&mut h, Key::ArrowDown, Modifiers::ALT);
+        h.state_mut().run("edit.select_all", json!({})).unwrap();
+        h.run_steps(3);
+        press_with(&mut h, Key::ArrowDown, Modifiers::ALT);
+        assert_eq!(edited(&h), Some(ids[2]), "{view}");
+    }
+}
+
 #[test]
 fn alt_down_is_left_alone_while_typing_and_with_the_editor_closed() {
     let (mut h, ids) = harness("piano_roll");

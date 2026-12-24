@@ -104,6 +104,7 @@ mod plugin_window_reuse;
 mod pro_tools_keys;
 mod rebind_shortcuts;
 mod record_hint;
+mod refusals_heard;
 mod rename_dialog;
 mod rtp_window;
 mod sampler_window;
