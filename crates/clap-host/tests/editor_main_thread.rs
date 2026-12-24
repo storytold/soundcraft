@@ -77,6 +77,9 @@ fn main() {
     assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)]);
     assert!((ed.param("7").unwrap_or(-1.0) - 0.25).abs() < 1e-6, "the live value follows the edit");
     assert!(ed.idle().is_empty(), "drained");
+    // The fixture asks to be shown from inside its own `show`, and edits the gain each time it is shown.
+    block(&mut p);
+    assert!(ed.idle().is_empty(), "shown once, not again at every idle");
     ed.close();
     assert!(!ed.is_open());
     // Through the Plugin trait as well.

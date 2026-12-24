@@ -596,6 +596,8 @@ unsafe extern "C" fn gui_suggest_title(p: *const clap_plugin, title: *const c_ch
 unsafe extern "C" fn gui_show(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
     assert!(f.gui_created, "show without create");
+    // A real plugin may start its editor's thread here, and lose the first one to a second call.
+    assert!(!f.gui_visible, "shown while it's already on screen");
     f.gui_visible = true;
     f.gui_edit_pending = true;
     // Exercise the host GUI extension.
@@ -603,6 +605,7 @@ unsafe extern "C" fn gui_show(p: *const clap_plugin) -> bool {
     let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
     let hg = unsafe { hg.as_ref() }.expect("host gui extension");
     assert!(unsafe { (hg.request_resize.unwrap())(f.host, 300, 200) });
+    assert!(unsafe { (hg.request_show.unwrap())(f.host) });
     true
 }
 
