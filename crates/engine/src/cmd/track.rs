@@ -1319,7 +1319,7 @@ fn flag(
 }
 
 /// A routing folder owns its summing bus; never reuse a user bus with the same name.
-fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
+pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
     for suffix in 1..=s.busses.len().saturating_add(2) {
         let candidate = if suffix == 1 { base.to_string() } else { format!("{base} {suffix}") };
         if !s.busses.iter().any(|bus| bus.name == candidate && Some(bus.id) != own) {

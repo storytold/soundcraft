@@ -162,6 +162,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             if resp.clicked() {
                 crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |s, t| !in_closed_folder(s, t));
             }
+            resp.context_menu(|ui| crate::batch_rename::context_menu(app, ui, TrackId(id), resp.id));
             track_reorder::begin(app, &resp, TrackId(id), view);
         }
         rows

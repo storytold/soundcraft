@@ -713,6 +713,12 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         let name = app.engine.session().find_clip(c).map(|(_, x)| x.name.clone()).unwrap_or_default();
         app.dialogs.open_rename_clip(c, &name);
     }
+    crate::batch_rename::clip_menu_item(
+        app,
+        ui,
+        None,
+        |e| if in_selection { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { vec![c] },
+    );
     // Delete runs Clear, its shortcut, for a range selection. Selected clips it removes by id, while Clear clears
     // their span, which can take other material.
     let delete_as_shortcut = in_selection && app.engine.session().edit.selected_clips.is_empty();

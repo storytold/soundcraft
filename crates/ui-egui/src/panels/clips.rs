@@ -174,6 +174,12 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
                     app.dialogs.open_auto_rename(&app.engine, clips);
                     ui.close();
                 }
+                if !whole {
+                    let one = ClipId(id);
+                    crate::batch_rename::clip_menu_item(app, ui, Some(resp.id), |e| {
+                        if selected { e.session().edit.selected_clips.clone() } else { vec![one] }
+                    });
+                }
                 if ui.button(crate::localization::text("Clear…")).clicked() {
                     let (clips, sources) = if whole { (vec![], vec![SourceId(id)]) } else { (vec![ClipId(id)], vec![]) };
                     app.dialogs.open_clear(&app.engine, clips, sources);

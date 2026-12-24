@@ -10,6 +10,7 @@ mod appearance;
 mod audio_device;
 mod audio_load;
 mod auto_rename;
+mod batch_rename_clips;
 mod beat_analysis;
 mod bounce;
 mod bounce_dialog;
