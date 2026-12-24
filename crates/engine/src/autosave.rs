@@ -1104,6 +1104,10 @@ mod tests {
     #[test]
     fn a_session_undone_to_a_folder_full_paths_are_refused_for_keeps_its_audio() {
         let dir = Gone(folder("autosave-undone-refused"));
+        // Windows 10 has no folders of that name, newer Windows does.
+        if cfg!(windows) && std::fs::create_dir_all(dir.0.join("CON/Audio Files")).is_err() {
+            return;
+        }
         let mut e = Engine::default();
         record(&mut e, 0.5);
         crate::io::save_session(&mut e, &dir.0.join("CON/Song.scraft").to_string_lossy()).unwrap();
