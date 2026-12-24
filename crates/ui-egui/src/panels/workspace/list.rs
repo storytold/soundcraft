@@ -109,8 +109,9 @@ fn date(time: std::time::SystemTime) -> Option<String> {
 /// `sort`. Files that don't say come last, whichever way it goes. `entries` are in the order of
 /// their names.
 fn sorted(entries: &[Entry], find: &str, sort: Column, descending: bool, known: &dyn Fn(&Path) -> Option<SortKey>) -> Vec<usize> {
-    let find = find.trim().to_lowercase();
-    let found = entries.iter().enumerate().filter(|(_, (_, name, _))| find.is_empty() || name.to_lowercase().contains(&find));
+    // A Mac stores "ü" as "u" and a mark, which a keyboard types as one letter.
+    let find = craft_i18n::matcher::Matcher::new(&craft_i18n::Folder::new("en"), find);
+    let found = entries.iter().enumerate().filter(|(_, (_, name, _))| find.is_empty() || find.score(name).is_some());
     let (mut folders, mut files): (Vec<_>, Vec<_>) = found.map(|(i, (path, _, is_dir))| (i, path, *is_dir)).partition(|(.., is_dir)| *is_dir);
     if sort == Column::Name {
         if descending {
@@ -166,10 +167,16 @@ fn order(app: &mut SoundApp, entries: &Arc<Vec<Entry>>, ctx: &egui::Context) -> 
     let settled = w.order.at.is_none_or(|at| at.elapsed() >= w.order.stands);
     if !same || (news && settled) {
         let began = Instant::now();
-        let rows = w.details.with(|known| sorted(entries, &w.search, sort, descending, &|path| sort.key(&known.get(path)?.0)));
+        let rows = w.details.with(|known, stamps| {
+            let key = |path: &Path| match known.get(path) {
+                Some((d, _)) => sort.key(d),
+                None => sort.key(&Details { stamp: *stamps.get(path)?, ..Details::default() }),
+            };
+            sorted(entries, &w.search, sort, descending, &key)
+        });
         if sort != Column::Name && !same {
-            // Everything has to be known to sort by it.
-            w.details.want_all(entries.iter().filter(|e| !e.2).map(|e| e.0.as_path()));
+            // Everything has to be known to sort by it. The date is, without opening the file.
+            w.details.want_all(entries.iter().filter(|e| !e.2).map(|e| e.0.as_path()), sort == Column::Date);
         }
         w.order = Order {
             of: Some((Arc::clone(entries), w.search.clone(), sort, descending)),
@@ -313,10 +320,16 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
         let top = ui.max_rect().min;
         seen = (view.min.y / row_height).max(0.0) as usize..((view.max.y / row_height).ceil().max(0.0) as usize).min(order.len());
         if order.is_empty() {
-            ui.label(match &listing.trouble {
+            let message = match &listing.trouble {
                 Some(why) => crate::localized_format!("This folder can't be read: {reason}", reason = why),
                 None if app.workspace.search.trim().is_empty() => text("This folder has no audio, MIDI or session files.").to_owned(),
                 None => text("No file here has that in its name.").to_owned(),
+            };
+            let said = ui.label(&message);
+            ui.ctx().accesskit_node_builder(said.id, |node| {
+                node.set_role(egui::accesskit::Role::Status);
+                node.set_label(message);
+                node.set_live(egui::accesskit::Live::Polite);
             });
         }
         // The Tab stop is drawn wherever it is, so that it keeps the keyboard when the list is scrolled.
@@ -458,6 +471,14 @@ mod tests {
         assert_eq!(names("", Column::Length, false), "Drums Loops Bass.wav c.wav a.wav d.mid");
         assert_eq!(names("", Column::Length, true), "Drums Loops a.wav c.wav Bass.wav d.mid");
         assert_eq!(names(" BASS", Column::Length, false), "Bass.wav");
+    }
+
+    #[test]
+    fn the_search_finds_an_accent_however_it_is_stored() {
+        let entries: Vec<Entry> = ["Tu\u{308}r.wav", "T\u{fc}r.wav", "Tor.wav"].map(|n| (n.into(), n.to_owned(), false)).to_vec();
+        for find in ["t\u{fc}r", "Tu\u{308}r"] {
+            assert_eq!(sorted(&entries, find, Column::Name, false, &|_| None), [0, 1]);
+        }
     }
 
     #[test]

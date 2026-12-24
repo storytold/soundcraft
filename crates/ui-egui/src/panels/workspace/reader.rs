@@ -45,6 +45,9 @@ struct State<T> {
     jobs: VecDeque<PathBuf>,
     /// The files to read after them, unless they are known.
     rest: VecDeque<PathBuf>,
+    /// The files to ask for their stamps only, before anything is read, unless those are known.
+    dated: VecDeque<PathBuf>,
+    stamps: HashMap<PathBuf, Option<Stamp>>,
     /// What was read, and in which listing of the folder it was last looked at.
     known: HashMap<PathBuf, (T, u64)>,
     listing: u64,
@@ -73,7 +76,16 @@ struct Shared<T> {
 
 impl<T> Default for Shared<T> {
     fn default() -> Self {
-        let state = State { jobs: VecDeque::new(), rest: VecDeque::new(), known: HashMap::new(), listing: 0, version: 0, running: false };
+        let state = State {
+            jobs: VecDeque::new(),
+            rest: VecDeque::new(),
+            dated: VecDeque::new(),
+            stamps: HashMap::new(),
+            known: HashMap::new(),
+            listing: 0,
+            version: 0,
+            running: false,
+        };
         Shared { state: Mutex::new(state), left: AtomicBool::new(false) }
     }
 }
@@ -135,23 +147,25 @@ impl<T: FromFile> Reader<T> {
         self.shared.state().known.get(path).map(|(d, _)| d.clone())
     }
 
-    /// Runs `f` with everything known.
-    pub fn with<R>(&self, f: impl for<'a> FnOnce(&'a HashMap<PathBuf, (T, u64)>) -> R) -> R {
-        f(&self.shared.state().known)
+    /// Runs `f` with everything known, and the stamps asked for alone.
+    pub fn with<R>(&self, f: impl for<'a> FnOnce(&'a HashMap<PathBuf, (T, u64)>, &'a HashMap<PathBuf, Option<Stamp>>) -> R) -> R {
+        let s = self.shared.state();
+        f(&s.known, &s.stamps)
     }
 
-    /// Asks for `rest`, each once, after the files on screen. In a long folder that is much to go
-    /// through, so not for every frame.
-    pub fn want_all<'a>(&self, rest: impl Iterator<Item = &'a Path>) {
+    /// Asks for `rest`, each once: all there is to know, after the files on screen, or only their
+    /// `stamps`, before those. In a long folder that is much to go through, so not for every frame.
+    pub fn want_all<'a>(&self, rest: impl Iterator<Item = &'a Path>, stamps: bool) {
         let mut s = self.shared.state();
-        s.rest = rest.filter(|p| !s.known.contains_key(*p)).map(Path::to_owned).collect();
+        let rest = rest.filter(|p| !s.known.contains_key(*p)).map(Path::to_owned).collect();
+        (s.dated, s.rest) = if stamps { (rest, VecDeque::new()) } else { (VecDeque::new(), rest) };
     }
 
     /// Asks for `seen`, the files on screen, which are looked at again with each listing of the folder.
     pub fn want<'a>(&self, seen: impl Iterator<Item = &'a Path>, ctx: &egui::Context) {
         let mut s = self.shared.state();
         s.jobs = seen.filter(|p| s.known.get(*p).is_none_or(|(_, at)| *at != s.listing)).map(Path::to_owned).collect();
-        if (s.jobs.is_empty() && s.rest.is_empty()) || s.running || Arc::strong_count(&self.threads) > THREADS {
+        if (s.jobs.is_empty() && s.rest.is_empty() && s.dated.is_empty()) || s.running || Arc::strong_count(&self.threads) > THREADS {
             return;
         }
         let (shared, ctx, threads) = (Arc::clone(&self.shared), ctx.clone(), Arc::clone(&self.threads));
@@ -167,7 +181,23 @@ impl<T: FromFile> Reader<T> {
 
 fn work<T: FromFile>(shared: &Arc<Shared<T>>, ctx: &egui::Context) {
     let mut shown = Instant::now();
+    let mut show = || {
+        if shown.elapsed() >= SHOW_EVERY {
+            shown = Instant::now();
+            ctx.request_repaint();
+        }
+    };
     loop {
+        let dated = if shared.left.load(Ordering::Relaxed) { None } else { shared.state().dated.pop_front() };
+        if let Some(path) = dated {
+            let stamp = Stamp::of(&path);
+            let mut s = shared.state();
+            s.stamps.insert(path, stamp);
+            s.version += 1;
+            drop(s);
+            show();
+            continue;
+        }
         let (path, before, listing) = {
             let mut s = shared.state();
             let job = if shared.left.load(Ordering::Relaxed) { None } else { s.jobs.pop_front().or_else(|| s.unknown()) };
@@ -190,10 +220,7 @@ fn work<T: FromFile>(shared: &Arc<Shared<T>>, ctx: &egui::Context) {
         s.known.insert(path, (found, listing));
         s.version += u64::from(news);
         drop(s);
-        if shown.elapsed() >= SHOW_EVERY {
-            shown = Instant::now();
-            ctx.request_repaint();
-        }
+        show();
     }
 }
 
@@ -261,6 +288,20 @@ mod tests {
         assert!(Details::read(&path, Some(here), || true).length.is_some());
         let away = Details::read(&path, Some(Stamp { online: true, ..here }), || true);
         assert!(away.online() && away.length.is_none() && away.trouble.is_none());
+    }
+
+    #[test]
+    fn the_dates_come_without_reading_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Take.wav");
+        std::fs::write(&path, wav(1, 1)).unwrap();
+        let (mut reader, ctx) = (Reader::<Details>::default(), egui::Context::default());
+        reader.show("a");
+        reader.want_all(std::iter::once(path.as_path()), true);
+        reader.want(std::iter::empty(), &ctx);
+        until("the thread never ended", || !reader.shared.state().running);
+        assert_eq!(reader.with(|_, stamps| stamps.get(&path).copied()), Some(Stamp::of(&path)));
+        assert_eq!(reader.get(&path), None);
     }
 
     #[test]
