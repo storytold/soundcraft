@@ -396,8 +396,11 @@ fn in_a_folder() -> Mix {
 fn a_curve_of_a_folder_acts_where_it_is_drawn_also_with_a_return_in_it_that_gets_nothing() {
     let mut m = in_a_folder();
     m.session.track_mut(m.vox).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
-    for by_send in [false, true] {
+    for (by_send, input) in [(false, true), (true, true), (false, false), (true, false)] {
         let mut prompt = m.session.clone();
+        if !input {
+            prompt.track_mut(m.aux).unwrap().mixer.input = Route::None;
+        }
         if by_send {
             let mixer = &mut prompt.track_mut(m.aux).unwrap().mixer;
             let mut send = SendSlot::new(std::mem::replace(&mut mixer.output, Route::Main));
@@ -408,7 +411,7 @@ fn a_curve_of_a_folder_acts_where_it_is_drawn_also_with_a_return_in_it_that_gets
         late.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(LATE));
         let [want, got] = [&prompt, &late].map(|s| render_range(s, Range::new(0, LEN as i64), BLOCK));
         assert!(want[0][JUMP] > want[0][JUMP - 1] + 0.05, "the jump is heard");
-        assert_eq!(differs(&want, &got), None, "the return plays into the folder by a send: {by_send}");
+        assert_eq!(differs(&want, &got), None, "the return plays into the folder by a send: {by_send}, it has an input: {input}");
     }
 }
 
