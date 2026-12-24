@@ -197,7 +197,7 @@ fn open_dialog(name: &str, extensions: &[&str]) -> rfd::FileDialog {
 fn open_filter<'a>(purpose: &str, exts: &'a [&'a str]) -> (&'static str, &'a [&'a str]) {
     match purpose {
         "session.open" | "session.new" | "file.import_session_data" => ("SoundCraft Session", &["scraft"]),
-        "file.import_aaf" => ("AAF session data", &["aaf"]),
+        "file.import_aaf" => ("Session data (AAF, OMF)", &["aaf", "omf"]),
         "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
         "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
         "file.import_clip_groups" => ("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION]),
@@ -651,6 +651,7 @@ mod tests {
         let imports: Vec<_> = soundcraft_engine::command_specs().iter().filter(|c| c.menu == ["File", "Import"]).map(|c| c.id).collect();
         for (id, ext) in [
             ("file.import_audio", "wav"),
+            ("file.import_aaf", "omf"),
             ("file.import_midi", "mid"),
             ("file.import_video", "mov"),
             ("file.import_video", "mkv"),
