@@ -326,8 +326,8 @@ fn an_echo_that_comes_after_a_long_gap_is_in_the_render() {
     let clip = s.new_clip_id();
     let tr = s.track_mut(t).unwrap();
     tr.playlist_mut().unwrap().clips.push(Clip::audio(clip, "hit", hit, 0, LEN, 24_000));
-    for i in 0..2 {
-        tr.mixer.inserts[i] = insert("mod_delay", &[("time", 2000.0), ("feedback", 0.0), ("mix", 100.0)]);
+    for slot in tr.mixer.inserts.iter_mut().take(2) {
+        *slot = insert("mod_delay", &[("time", 2000.0), ("feedback", 0.0), ("mix", 100.0)]);
     }
     let range = Range::new(0, 6 * LEN);
     let live = loudest(&render_range(&s, range, 1024));
