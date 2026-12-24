@@ -3,7 +3,7 @@ use super::{CommandSpec, always, bad, position_param, str_param};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{BitDepthSetting, EditState};
+use soundcraft_model::BitDepthSetting;
 use soundcraft_time::FrameRate;
 
 macro_rules! toggle {
@@ -15,6 +15,22 @@ macro_rules! toggle {
         })
     };
 }
+
+/// What the `flags` and `values` keys of settings that `setup.reset_edit_state` resets start with. A
+/// key not listed is kept: losing content has no undo, a setting left as it was can be changed.
+const EDIT_SETTINGS: &[&str] = &[
+    "edit.",
+    "edit_view.",
+    "view.",
+    "expanded_send.",
+    "options.",
+    "waveform.",
+    "click.",
+    "midi.filter.",
+    "midi.input_quantize",
+    "midi.editor_",
+    "midi_editor.reference.",
+];
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -75,10 +91,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "setup.preferences", "Preferences...", ["Setup"], None, "{}", always, |e, _| Ok(json!({"edit": e.session().edit.clone()}))),
         cmd!(noundo "setup.reset_edit_state", "Reset Edit Settings", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
-            let keep = (s.edit.selection, s.edit.selected_tracks.clone());
-            s.edit = EditState::default();
-            s.edit.selection = keep.0;
-            s.edit.selected_tracks = keep.1;
+            // `flags` and `values` also hold the session's content: clip effects, track offsets, the
+            // song start, what "no input" means, a group suspension and the groups it will bring back.
+            // Only the settings in them are reset.
+            let setting = |key: &str| EDIT_SETTINGS.iter().any(|p| key.starts_with(p));
+            let old = std::mem::take(&mut s.edit);
+            s.edit.selection = old.selection;
+            s.edit.selected_tracks = old.selected_tracks;
+            s.edit.flags.extend(old.flags.into_iter().filter(|key| !setting(key)));
+            s.edit.values.extend(old.values.into_iter().filter(|(key, _)| !setting(key)));
             Ok(json!({}))
         }),
     ]
