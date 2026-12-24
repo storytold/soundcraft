@@ -64,12 +64,18 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         }
         Ok(Some(done)) => {
             succeeded = true;
-            crate::localized_format!(
+            let bounced = crate::localized_format!(
                 "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)",
                 job.path().file_name().unwrap_or_default().to_string_lossy(),
                 done.peak_db,
                 done.lufs
-            )
+            );
+            let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
+            match failed_plugins(&failed) {
+                // First, so a narrow window doesn't cut it off.
+                Some(failed) => format!("{failed} {bounced}"),
+                None => bounced,
+            }
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
@@ -133,6 +139,36 @@ pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result
         return Some(Err(app.ui.status.clone()));
     }
     None
+}
+
+/// The status line about plugins (each with its track) that dropped out of a bounce or a Commit.
+fn failed_plugins(failed: &[(&str, &str)]) -> Option<String> {
+    match failed {
+        [] => None,
+        [(name, track)] => Some(crate::localized_format!(
+            "{name} on {track} put out invalid audio, so the rest was rendered without it.",
+            name = name,
+            track = track
+        )),
+        many => {
+            let names: Vec<String> =
+                many.iter().map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect();
+            Some(crate::localized_format!(
+                "{count} plugins put out invalid audio, so the rest was rendered without them: {names}.",
+                count = many.len(),
+                names = names.join(", ")
+            ))
+        }
+    }
+}
+
+/// Puts the plugins that a command's `reply` says dropped out of what it rendered on the status line.
+pub(crate) fn explain_failed_plugins(app: &mut SoundApp, reply: &Value) {
+    let named = reply["failed_plugins"].as_array().into_iter().flatten();
+    let failed: Vec<(&str, &str)> = named.filter_map(|f| Some((f["plugin"].as_str()?, f["track"].as_str()?))).collect();
+    if let Some(status) = failed_plugins(&failed) {
+        app.ui.say(status);
+    }
 }
 
 /// Refuses to replace the session while a bounce holds its own copy: two large sessions could run
