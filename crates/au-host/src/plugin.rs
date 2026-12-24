@@ -364,6 +364,10 @@ impl PluginEditor for AuEditor {
         self.link.is_open()
     }
 
+    fn set_aside(&mut self, aside: bool) {
+        self.link.set_aside(aside);
+    }
+
     fn idle(&mut self) -> Vec<(String, f32)> {
         self.link.idle();
         let mut out = Vec::new();
