@@ -1,0 +1,813 @@
+//! Window › UI Customization (also Setup › Appearance): the sections of the look in a sidebar, and for the one
+//! selected a live preview with its controls under it. Every change goes through a command (`ui.theme.*`, and the
+//! appearance commands General already had), so the control channel can do whatever the window does.
+
+use crate::SoundApp;
+use crate::localization::text;
+use crate::look::{LookSection, SECTIONS, hex, token_color};
+use crate::theme::{Tokens, bold, mono, regular};
+use craft_theme::{ColorToken, Mode};
+use craft_ui::runtime::access::{Politeness, announce};
+use egui::{Align2, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+/// What the window keeps between frames: the section on show, colours being typed and the last refusal.
+#[derive(Debug, Clone, Default)]
+pub struct LookWindowState {
+    section: usize,
+    /// Hex text typed into a colour's field and not yet applied, by the mode it was typed for and token path, so a
+    /// draft applies to the mode whose field took it even after the mode on show changes.
+    drafts: BTreeMap<(DraftMode, &'static str), String>,
+    /// The last colour or file the look refused, and why.
+    error: Option<String>,
+}
+
+/// The mode a draft was typed for (`Mode` is not ordered).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DraftMode {
+    Dark,
+    Light,
+}
+
+impl DraftMode {
+    fn of(mode: Mode) -> Self {
+        if mode == Mode::Light { Self::Light } else { Self::Dark }
+    }
+
+    fn mode(self) -> Mode {
+        if self == Self::Light { Mode::Light } else { Mode::Dark }
+    }
+}
+
+/// `window.ui_customization {value, section}`: opens, closes or toggles the window, and with `section` (an id of
+/// `look::SECTIONS`) shows that section.
+pub(crate) fn command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let section = match crate::look::optional_str(p, "section")? {
+        None => None,
+        Some(id) => Some(SECTIONS.iter().position(|s| s.id == id).ok_or_else(|| {
+            let ids: Vec<&str> = SECTIONS.iter().map(|s| s.id).collect();
+            format!("unknown section `{id}` ({})", ids.join(", "))
+        })?),
+    };
+    let value = match p.get("value") {
+        None => None,
+        Some(serde_json::Value::Bool(b)) => Some(*b),
+        Some(other) => return Err(format!("`value` must be true or false, not {other}")),
+    };
+    let open = &mut app.extra.show_ui_customization;
+    *open = value.unwrap_or(section.is_some() || !*open);
+    if let Some(i) = section {
+        app.extra.look.section = i;
+        app.extra.look.error = None;
+    }
+    let shown = SECTIONS[app.extra.look.section.min(SECTIONS.len() - 1)].id;
+    Ok(json!({"value": app.extra.show_ui_customization, "section": shown}))
+}
+
+pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    let mut open = app.extra.show_ui_customization;
+    if !open {
+        return;
+    }
+    egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
+        .id(egui::Id::unique("Appearance"))
+        .open(&mut open)
+        .default_size(vec2(700.0, 540.0))
+        .min_size(vec2(520.0, 380.0))
+        .resizable(true)
+        .show(ctx, |ui| body(app, ui));
+    app.extra.show_ui_customization = open;
+}
+
+fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
+    let section = app.extra.look.section.min(SECTIONS.len() - 1);
+    // The sidebar, the footer and the colour rows are the way back from a look that is hard to read, so they keep
+    // SoundCraft's own colours; the preview, General's settings and the rest of the app show the look.
+    let own = crate::theme::builtin_visuals(crate::look::showing());
+    let own_panel = egui::Frame::side_top_panel(ui.style()).fill(own.panel_fill);
+    egui::Panel::bottom("look_footer").frame(own_panel).show(ui, |ui| {
+        *ui.visuals_mut() = own.clone();
+        footer(app, ui, &SECTIONS[section]);
+    });
+    egui::Panel::left("look_sections").resizable(false).exact_size(150.0).frame(own_panel).show(ui, |ui| {
+        *ui.visuals_mut() = own;
+        sidebar(app, ui, section);
+    });
+    egui::CentralPanel::default().show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| section_body(app, ui, &SECTIONS[section]));
+    });
+}
+
+fn sidebar(app: &mut SoundApp, ui: &mut egui::Ui, current: usize) {
+    // The selected entry sits on the accent, where the ordinary text colour is hard to read.
+    ui.visuals_mut().selection.stroke.color = crate::theme::builtin_tokens(crate::look::showing()).on_selection;
+    ui.add_space(4.0);
+    ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+        for (i, s) in SECTIONS.iter().enumerate() {
+            if ui.selectable_label(i == current, text(s.label)).clicked() {
+                app.extra.look.section = i;
+                app.extra.look.error = None;
+            }
+        }
+    });
+}
+
+fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
+    ui.add_space(4.0);
+    // Here rather than under the colours, where it could be scrolled out of sight.
+    if let Some(e) = &app.extra.look.error {
+        ui.add(egui::Label::new(crate::localized_format!("Not applied: {}", e)).wrap());
+    }
+    // A reset clears the mode on show and leaves the other mode's colours, as the note above the colours says.
+    let mode = crate::look::showing();
+    let reset_tip = if mode == Mode::Light {
+        "Clears the Light look's colors. Dark keeps its own colors."
+    } else {
+        "Clears the Dark look's colors. Light keeps its own colors."
+    };
+    ui.horizontal(|ui| {
+        let import =
+            file_button(ui, "Import…", app.services.pick_open.is_some(), "No file chooser here: import a look with the ui.theme.import command");
+        if import.clicked()
+            && commit_drafts(app, ui.ctx())
+            && let Some(pick) = &app.services.pick_open
+            && let Some(path) = pick("ui.theme.import", &["json"])
+        {
+            let result = app.run("ui.theme.import", json!({"path": path.display().to_string()}));
+            report(app, ui.ctx(), result, "Look imported");
+        }
+        let export =
+            file_button(ui, "Export…", app.services.pick_save.is_some(), "No file chooser here: export the look with the ui.theme.export command");
+        if export.clicked()
+            && commit_drafts(app, ui.ctx())
+            && let Some(pick) = &app.services.pick_save
+            && let Some(path) = pick("ui.theme.export", std::path::Path::new("SoundCraft look.json"))
+        {
+            let result = app.run("ui.theme.export", json!({"path": path.display().to_string()}));
+            report(app, ui.ctx(), result, "Look exported");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(text("Reset all")).on_hover_text(text(reset_tip)).clicked() && commit_drafts(app, ui.ctx()) {
+                let result = app.run("ui.theme.reset", json!({"mode": crate::look::mode_id(mode)}));
+                reset_general_settings(app);
+                report(app, ui.ctx(), result, "Every section reset");
+            }
+            if ui.button(text("Reset section")).on_hover_text(text(reset_tip)).clicked() && commit_drafts(app, ui.ctx()) {
+                let result = app.run("ui.theme.reset", json!({"section": section.id, "mode": crate::look::mode_id(mode)}));
+                if section.id == "general" {
+                    reset_general_settings(app);
+                }
+                let done = crate::localized_format!("{} reset", text(section.label));
+                report(app, ui.ctx(), result, &done);
+            }
+        });
+    });
+    ui.add_space(2.0);
+}
+
+/// A footer button that opens a file chooser: off, and saying `why_not`, where the app has none (the web build).
+fn file_button(ui: &mut egui::Ui, label: &'static str, can_pick: bool, why_not: &'static str) -> egui::Response {
+    ui.add_enabled(can_pick, egui::Button::new(text(label))).on_disabled_hover_text(text(why_not))
+}
+
+/// Apply every colour typed but not yet entered, before a footer action reads or replaces the look: the footer is
+/// drawn before the fields, so a field that loses focus to a footer click would otherwise apply after the action.
+/// False when one is refused; the action then does not run, and the refusal shows.
+fn commit_drafts(app: &mut SoundApp, ctx: &egui::Context) -> bool {
+    commit_drafts_where(app, ctx, |_| true)
+}
+
+/// Apply the drafts whose mode `which` picks, each to the mode it was typed for; the others stay drafts.
+fn commit_drafts_where(app: &mut SoundApp, ctx: &egui::Context, which: impl Fn(DraftMode) -> bool) -> bool {
+    let (picked, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut app.extra.look.drafts).into_iter().partition(|((m, _), _)| which(*m));
+    app.extra.look.drafts = kept;
+    // The first refusal is the one kept on show: a later draft that applies clears the error, and must not hide why
+    // the batch, and the footer action waiting on it, stopped.
+    let mut refusal = None;
+    for ((draft_mode, path), draft) in picked {
+        let Some(token) = ColorToken::from_path(path) else { continue };
+        let mode = draft_mode.mode();
+        if hex(crate::look::effective(&app.ui.custom_look, mode, token)) != draft.trim()
+            && !set(app, ctx, mode, token, Some(draft))
+            && refusal.is_none()
+        {
+            refusal = app.extra.look.error.clone();
+        }
+    }
+    let ok = refusal.is_none();
+    if refusal.is_some() {
+        app.extra.look.error = refusal;
+    }
+    ok
+}
+
+/// General's settings back to their defaults, as the window's Reset did before it had sections, except Theme: it picks
+/// the look on show, so changing it would turn the next press of Reset on the other mode's colours.
+fn reset_general_settings(app: &mut SoundApp) {
+    let _ = app.run("ui.interface_scale", json!({"scale": 1.0}));
+    let _ = app.run("ui.reduce_visual_effects", json!({"mode": "never"}));
+}
+
+/// Announce a change the user did not make in a focused field, or keep the refusal to show it.
+fn report(app: &mut SoundApp, ctx: &egui::Context, result: Result<serde_json::Value, String>, done: &str) {
+    app.extra.look.drafts.clear();
+    match result {
+        Ok(_) => {
+            app.extra.look.error = None;
+            announce(ctx, text(done), Politeness::Polite);
+        }
+        Err(e) => {
+            announce(ctx, e.clone(), Politeness::Assertive);
+            app.extra.look.error = Some(e);
+        }
+    }
+}
+
+fn section_body(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
+    let t = Tokens::current();
+    ui.label(RichText::new(text(section.label)).font(bold(15.0)).color(t.text));
+    ui.add_space(4.0);
+    preview(ui, section, &t);
+    ui.add_space(6.0);
+    if section.id == "general" {
+        general_settings(app, ui);
+        ui.separator();
+    }
+    let mode = crate::look::showing();
+    // A field typed into for the other mode lost its row when the mode changed: apply it to that mode, as leaving the
+    // field would have.
+    let _ = commit_drafts_where(app, ui.ctx(), |m| m != DraftMode::of(mode));
+    let note =
+        if mode == Mode::Light { "Editing the Light look. Dark keeps its own colors." } else { "Editing the Dark look. Light keeps its own colors." };
+    let own = crate::theme::builtin_tokens(mode);
+    egui::Frame::new().fill(own.panel_bg).inner_margin(6.0).show(ui, |ui| {
+        *ui.visuals_mut() = crate::theme::builtin_visuals(mode);
+        ui.set_min_width(ui.available_width());
+        ui.label(RichText::new(text(note)).font(regular(11.0)).color(own.text_dim));
+        ui.add_space(2.0);
+        // Read before the grid, whose own width follows its rows.
+        let right = ui.max_rect().right();
+        egui::Grid::new(("look_colors", section.id)).num_columns(4).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
+            for &(token, label) in section.colors {
+                color_row(app, ui, &t, mode, token, label, right);
+            }
+        });
+    });
+}
+
+/// One colour: its label, a swatch that opens a picker, the hex field (the keyboard's way in) and, when the user has
+/// changed it, the word Custom and a Reset. Warnings under it wrap at `right`. Its words use SoundCraft's own colours,
+/// so no look can hide them.
+fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, token: ColorToken, label: &'static str, right: f32) {
+    let Some(current) = token_color(t, token) else { return };
+    let own = crate::theme::builtin_tokens(mode);
+    let name = text(label);
+    ui.label(RichText::new(name).color(own.text));
+    let mut picked = current;
+    // Explicit ids: egui's automatic ones count the widgets before them, so a warning that comes or goes under an
+    // earlier colour would close this one's open picker and drop the keyboard focus.
+    let row = egui::Id::unique(("look_color", token.path()));
+    // No additive colors: a look is saved as `#rrggbbaa`, which can't hold one, so the color would vanish.
+    let alpha = if crate::look::can_be_translucent(token) { egui::color_picker::Alpha::OnlyBlend } else { egui::color_picker::Alpha::Opaque };
+    let swatch = ui.scope_builder(egui::UiBuilder::new().scope_id(row.with("swatch")), |ui| color_swatch(ui, &mut picked, alpha)).inner;
+    let swatch_name = crate::localized_format!("{} color", name);
+    let _ = swatch.ctx.accesskit_node_builder(swatch.id, |node| node.set_label(swatch_name.as_str()));
+    // Only a change the user made: showing a translucent colour can round-trip it through the picker's own colour
+    // model a little differently, and that must not make it custom.
+    if swatch.changed() && picked != current {
+        set(app, ui.ctx(), mode, token, Some(hex(picked)));
+    }
+    let key = (DraftMode::of(mode), token.path());
+    let mut typed = app.extra.look.drafts.get(&key).cloned().unwrap_or_else(|| hex(current));
+    let field = egui::TextEdit::singleline(&mut typed)
+        .id(row.with("hex"))
+        .desired_width(96.0)
+        .min_size(vec2(96.0, 0.0))
+        .clip_text(false)
+        .font(mono(12.0))
+        .hint_text("#rrggbb");
+    let field = crate::widgets::named_text_field(ui.add(field), &crate::localized_format!("{}, hex color", name));
+    if field.changed() {
+        app.extra.look.drafts.insert(key, typed);
+    }
+    if field.lost_focus() {
+        let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if let Some(draft) = app.extra.look.drafts.remove(&key)
+            && !cancelled
+            && draft.trim() != hex(current)
+        {
+            set(app, ui.ctx(), mode, token, Some(draft));
+        }
+    }
+    ui.horizontal(|ui| {
+        if app.ui.custom_look.color(mode, token).is_some() {
+            ui.label(RichText::new(text("Custom")).font(regular(11.0)).color(own.text_dim));
+            let reset = ui.scope_builder(egui::UiBuilder::new().scope_id(row.with("reset")), |ui| ui.button(text("Reset"))).inner;
+            let reset = reset.on_hover_text(text("Go back to SoundCraft's color"));
+            // Every changed row has a Reset, so each one's name says which color it is for, after the word it shows.
+            let reset_name = format!("{}, {swatch_name}", text("Reset"));
+            reset.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), reset_name.as_str()));
+            if reset.clicked() {
+                set(app, ui.ctx(), mode, token, None);
+                announce(ui.ctx(), crate::localized_format!("{} reset", name), Politeness::Polite);
+            }
+        }
+    });
+    ui.end_row();
+    // A pair the look makes hard to read is said in words under the colour; the colour is still applied.
+    let warnings = crate::theme::look_warnings(mode);
+    for (other, w) in crate::look::warnings_for(token, &warnings) {
+        ui.label("");
+        let (ratio, minimum) = (format!("{:.1}", w.ratio), format!("{:.1}", w.minimum));
+        let words = crate::localized_format!("Low contrast with {}: {} to 1, needs {} to 1", text(crate::look::label_of(other)), ratio, minimum);
+        // Drawn across the columns to the right, and only its height given to the grid: as an ordinary cell it would
+        // widen the swatch column, and the window with it.
+        let at = ui.cursor().min;
+        let room = Rect::from_min_max(at, pos2(right.max(at.x), f32::INFINITY));
+        let mut line = ui
+            .new_child(egui::UiBuilder::new().id_salt((token.path(), other.path())).max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
+        egui::Frame::new().fill(own.panel_bg).stroke(egui::Stroke::new(1.0, own.border)).inner_margin(vec2(6.0, 2.0)).show(&mut line, |ui| {
+            ui.label(RichText::new(words).font(regular(11.0)).color(own.text));
+        });
+        ui.allocate_space(vec2(0.0, line.min_rect().height()));
+        ui.end_row();
+    }
+}
+
+/// egui's colour button, with a picker that stays where it opened. egui's own hangs from its button, and a warning that
+/// comes or goes above moves the button: the picker would slide under the pointer that is dragging in it, and pick
+/// another colour.
+fn color_swatch(ui: &mut egui::Ui, color: &mut egui::Color32, alpha: egui::color_picker::Alpha) -> egui::Response {
+    let (rect, mut swatch) = ui.allocate_exact_size(ui.spacing().interact_size, Sense::click());
+    let popup = swatch.id.with("picker");
+    let open = egui::Popup::is_id_open(ui.ctx(), popup);
+    swatch.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), "Color");
+        info.current_text_value = Some(hex(*color));
+        info
+    });
+    if ui.is_rect_visible(rect) {
+        let visuals = if open { ui.visuals().widgets.open } else { *ui.style().interact(&swatch) };
+        let rect = rect.expand(visuals.expansion);
+        if color.is_opaque() {
+            ui.painter().rect_filled(rect, visuals.corner_radius, *color);
+        } else {
+            egui::color_picker::show_color_at(ui.painter(), *color, rect.shrink(1.0));
+        }
+        ui.painter().rect_stroke(rect, visuals.corner_radius, Stroke::new(1.0, visuals.bg_fill), StrokeKind::Inside);
+    }
+    let opened_at = popup.with("opened_at");
+    let anchor = if open { ui.data(|d| d.get_temp::<Rect>(opened_at)) } else { None }.unwrap_or(rect);
+    ui.data_mut(|d| d.insert_temp(opened_at, anchor));
+    let shown = egui::Popup::menu(&swatch).id(popup).anchor(anchor).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.spacing_mut().slider_width = 275.0;
+        egui::color_picker::color_picker_color32(ui, color, alpha)
+    });
+    if shown.is_some_and(|s| s.inner) {
+        swatch.mark_changed();
+    }
+    swatch
+}
+
+/// Set or clear one colour through `ui.theme.color`; false when it is refused (the refusal is announced and shown).
+fn set(app: &mut SoundApp, ctx: &egui::Context, mode: Mode, token: ColorToken, color: Option<String>) -> bool {
+    let mode = if mode == Mode::Light { "light" } else { "dark" };
+    match app.run("ui.theme.color", json!({"token": token.path(), "mode": mode, "color": color})) {
+        Ok(_) => {
+            app.extra.look.error = None;
+            true
+        }
+        Err(e) => {
+            announce(ctx, e.clone(), Politeness::Assertive);
+            app.extra.look.error = Some(e);
+            false
+        }
+    }
+}
+
+/// The settings the window had before it had sections: interface scale, reduce visual effects, language, theme and
+/// auto-update configuration. Each control carries its own visible label, which is also its accessible name.
+fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
+    let language = app.ui.language;
+    let mut scale = app.extra.ui_scale;
+    let slider = ui.add(
+        egui::Slider::new(&mut scale, 0.75..=1.5).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)).text(text("Interface scale")),
+    );
+    if slider.changed() {
+        let _ = app.run("ui.interface_scale", json!({"scale": scale}));
+    }
+    let mut chosen_effects = None;
+    egui::ComboBox::from_label(text("Reduce visual effects")).selected_text(text(app.ui.reduce_visual_effects.label())).show_ui(ui, |ui| {
+        for mode in crate::preferences::ReduceVisualEffects::ALL {
+            if ui.selectable_label(app.ui.reduce_visual_effects == mode, text(mode.label())).clicked() {
+                chosen_effects = Some(mode);
+            }
+        }
+    });
+    if let Some(mode) = chosen_effects {
+        let _ = app.run("ui.reduce_visual_effects", json!({"mode": mode.id()}));
+    }
+    let mut selected_language = None;
+    egui::ComboBox::from_label(text("Language")).selected_text(text(language.native_name())).show_ui(ui, |ui| {
+        for choice in crate::localization::Language::ALL {
+            if ui.selectable_label(language == choice, text(choice.native_name())).clicked() {
+                selected_language = Some(choice);
+            }
+        }
+    });
+    if let Some(choice) = selected_language {
+        let _ = app.run("ui.language", json!({"language": choice.id()}));
+    }
+    let mut chosen = None;
+    egui::ComboBox::from_label(text("Theme")).selected_text(text(app.ui.theme.label())).show_ui(ui, |ui| {
+        for mode in crate::theme::ThemeMode::ALL {
+            if ui.selectable_label(app.ui.theme == mode, text(mode.label())).clicked() {
+                chosen = Some(mode);
+            }
+        }
+    });
+    if let Some(mode) = chosen {
+        let _ = app.run("ui.theme", json!({"mode": mode.id()}));
+    }
+    crate::widgets::checkbox(ui, &mut app.extra.auto_update_config, text("Auto-update configuration"));
+}
+
+/// A small picture of the section's area in the colours in force, so a change shows as it is made.
+fn preview(ui: &mut egui::Ui, section: &LookSection, t: &Tokens) {
+    let width = ui.available_width().clamp(200.0, 520.0);
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 132.0), Sense::hover());
+    let name = crate::localized_format!("Preview of {}", text(section.label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name.as_str()));
+    let p = ui.painter_at(r);
+    p.rect_filled(r, CornerRadius::same(4), t.window_bg);
+    p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    match section.id {
+        "edit" => preview_edit(&p, r.shrink(8.0), t),
+        _ => preview_general(&p, r.shrink(8.0), t),
+    }
+}
+
+fn preview_general(p: &egui::Painter, r: Rect, t: &Tokens) {
+    let bar = Rect::from_min_size(r.min, vec2(r.width(), 22.0));
+    p.rect_filled(bar, CornerRadius::same(3), t.toolbar_bg);
+    let pill = Rect::from_min_size(pos2(bar.min.x + 6.0, bar.min.y + 4.0), vec2(44.0, 14.0));
+    p.rect_filled(pill, CornerRadius::same(3), t.accent);
+    p.text(pill.center(), Align2::CENTER_CENTER, text("Accent"), regular(9.0), t.mode_on_text);
+    let panel = Rect::from_min_max(pos2(r.min.x, bar.max.y + 6.0), r.max);
+    p.rect_filled(panel, CornerRadius::same(3), t.panel_bg);
+    p.rect_stroke(panel, CornerRadius::same(3), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    p.text(pos2(panel.min.x + 10.0, panel.min.y + 14.0), Align2::LEFT_CENTER, text("Text"), regular(12.0), t.text);
+    p.text(pos2(panel.min.x + 10.0, panel.min.y + 32.0), Align2::LEFT_CENTER, text("Dim text"), regular(11.0), t.text_dim);
+    let card = Rect::from_min_max(pos2(panel.center().x, panel.min.y + 8.0), pos2(panel.max.x - 8.0, panel.max.y - 8.0));
+    p.rect_filled(card, CornerRadius::same(3), t.panel_bg2);
+    p.rect_stroke(card, CornerRadius::same(3), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    p.text(card.center(), Align2::CENTER_CENTER, text("Raised panel"), regular(11.0), t.text);
+}
+
+/// The Tracks list, where Selected rows shows, beside the track headers and lanes, which have selected colours of
+/// their own (`theme::track_backgrounds`).
+fn preview_edit(p: &egui::Painter, r: Rect, t: &Tokens) {
+    let track = |i: usize| crate::localized_format!("Track {}", i + 1);
+    let list = Rect::from_min_size(r.min, vec2(74.0, r.height()));
+    p.rect_filled(list, 0.0, t.panel_bg);
+    for i in 0..3 {
+        let row = Rect::from_min_size(pos2(list.min.x, list.min.y + 18.0 * i as f32), vec2(list.width(), 18.0));
+        if i == 1 {
+            p.rect_filled(row, 0.0, t.row_selected);
+        }
+        p.text(pos2(row.min.x + 6.0, row.center().y), Align2::LEFT_CENTER, track(i), regular(10.0), t.text);
+    }
+    let r = Rect::from_min_max(pos2(list.max.x + 6.0, r.min.y), r.max);
+    let header_w = 84.0;
+    let rows = 3;
+    let row_h = r.height() / rows as f32;
+    for i in 0..rows {
+        let row = Rect::from_min_size(pos2(r.min.x, r.min.y + row_h * i as f32), vec2(r.width(), row_h));
+        let selected = i == 1;
+        let header = Rect::from_min_size(row.min, vec2(header_w, row_h - 1.0));
+        let lane = Rect::from_min_max(pos2(header.max.x + 1.0, row.min.y), pos2(row.max.x, row.max.y - 1.0));
+        p.rect_filled(header, 0.0, if selected { t.header_selected } else { t.panel_bg2 });
+        p.rect_filled(lane, 0.0, if selected { t.playlist_alt } else { t.playlist_bg });
+        p.text(pos2(header.min.x + 6.0, header.center().y), Align2::LEFT_CENTER, track(i), regular(10.0), t.text);
+        p.line_segment([pos2(r.min.x, row.max.y - 0.5), pos2(r.max.x, row.max.y - 0.5)], Stroke::new(1.0, t.border));
+    }
+    let lanes = Rect::from_min_max(pos2(r.min.x + header_w + 1.0, r.min.y), r.max);
+    let mut x = lanes.min.x + 24.0;
+    while x < lanes.max.x {
+        p.line_segment([pos2(x, lanes.min.y), pos2(x, lanes.max.y)], Stroke::new(1.0, t.grid_line));
+        x += 48.0;
+    }
+    let caret = lanes.min.x + lanes.width() * 0.42;
+    p.line_segment([pos2(caret, lanes.min.y), pos2(caret, lanes.max.y)], Stroke::new(1.5, t.insertion));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+    use crate::theme::lock_test_palette;
+    use egui::accesskit::Role;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+
+    /// SoundCraft's own colours back in force when the test ends, even a failing one. Declare it after the lock.
+    struct BuiltinAfter;
+
+    impl Drop for BuiltinAfter {
+        fn drop(&mut self) {
+            crate::theme::set_custom_look(&crate::look::CustomLook::default());
+        }
+    }
+
+    #[test]
+    fn a_refused_draft_stays_shown_when_a_later_draft_in_the_batch_applies() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        // Drafts apply in key order: the refused one comes first, the accepted one after it.
+        app.extra.look.drafts.insert((DraftMode::Dark, ColorToken::SurfacePanel.path()), "#gg3456".into());
+        app.extra.look.drafts.insert((DraftMode::Dark, ColorToken::TextNormal.path()), "#e0e0e0".into());
+        assert!(!commit_drafts(&mut app, &ctx), "a refused draft stops the footer action");
+        assert!(app.extra.look.error.is_some(), "so its refusal must still be on show");
+        assert!(app.ui.custom_look.color(Mode::Dark, ColorToken::TextNormal).is_some(), "the accepted draft still applies");
+    }
+
+    /// The app with the window open, and the palette held by the caller for the whole test: other tests change the mode.
+    fn customization_window(mut app: SoundApp) -> Harness<'static, SoundApp> {
+        app.extra.show_ui_customization = true;
+        let mut h = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(vec2(1600.0, 1000.0))
+            .with_pixels_per_point(1.0)
+            .build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.run_steps(4);
+        h
+    }
+
+    /// An app whose Dark and Light looks each have their own Panels and Track lanes colors.
+    fn both_modes_customized() -> SoundApp {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        for (mode, color) in [("dark", "#203040"), ("light", "#d0e0f0")] {
+            for token in ["surface.panel", "surface.lane"] {
+                app.run("ui.theme.color", json!({"token": token, "color": color, "mode": mode})).unwrap();
+            }
+        }
+        app
+    }
+
+    #[test]
+    fn the_reset_buttons_clear_the_mode_on_show_and_keep_the_other() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        for button in ["Reset section", "Reset all"] {
+            for (shown, on_show_is_dark) in [("dark", true), ("light", false)] {
+                let mut app = both_modes_customized();
+                app.run("ui.theme", json!({"mode": shown})).unwrap();
+                let before = app.ui.custom_look.clone();
+                let mut h = customization_window(app);
+                // Twice: the second press must not reach the other mode either.
+                for _ in 0..2 {
+                    h.get_by_role_and_label(Role::Button, button).click();
+                    h.run_steps(3);
+                }
+                let look = &h.state().ui.custom_look;
+                let (cleared, kept, kept_before) =
+                    if on_show_is_dark { (&look.dark, &look.light, &before.light) } else { (&look.light, &look.dark, &before.dark) };
+                assert!(!cleared.contains_key("surface.panel"), "{button} in {shown} clears that mode's Panels");
+                assert_eq!(cleared.is_empty(), button == "Reset all", "{button} in {shown}: only Reset all reaches the other section");
+                assert_eq!(kept, kept_before, "{button} in {shown} must keep the other mode's colors");
+            }
+        }
+    }
+
+    #[test]
+    fn a_warning_that_appears_keeps_the_open_picker_and_the_focus() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("ui.theme", json!({"mode": "dark"})).unwrap();
+        let mut h = customization_window(app);
+        // A dark Text warns under Window background too, which comes first, so the Text row moves down.
+        let set_text = |h: &mut Harness<'_, SoundApp>, color: &str| {
+            h.state_mut().run("ui.theme.color", json!({"token": "text.normal", "color": color, "mode": "dark"})).unwrap();
+            h.run_steps(3);
+        };
+        let warned = |h: &Harness<'_, SoundApp>| h.query_all_by_label_contains("Low contrast with Text").count() > 0;
+
+        h.get_by_label("Text color").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Text color").click();
+        h.run_steps(3);
+        assert!(egui::Popup::is_any_open(&h.ctx), "the swatch opens its picker");
+        assert!(!warned(&h));
+        set_text(&mut h, "#3a3a3c");
+        assert!(warned(&h), "the dark Text is warned about");
+        assert!(egui::Popup::is_any_open(&h.ctx), "the warning must not close the picker");
+        set_text(&mut h, "#e6e6e6");
+        assert!(!warned(&h) && egui::Popup::is_any_open(&h.ctx), "nor must a warning that goes away");
+
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        h.get_by_label("Text, hex color").focus();
+        h.run_steps(3);
+        set_text(&mut h, "#3a3a3c");
+        assert!(h.get_by_label("Text, hex color").is_focused(), "the warning must not take the focus from the field");
+    }
+
+    #[test]
+    fn dragging_in_the_picker_across_a_warning_follows_the_pointer() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("ui.theme", json!({"mode": "dark"})).unwrap();
+        let mut h = customization_window(app);
+        h.get_by_label("Text color").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Text color").click();
+        h.run_steps(3);
+        // The field of shades starts under the copy button's row and the color itself.
+        let copy = |h: &Harness<'_, SoundApp>| h.get_by_label("📋").rect();
+        let opened_at = copy(&h);
+        let x = opened_at.left();
+        let (from, to) = (opened_at.bottom() + 40.0, opened_at.bottom() + 240.0);
+        h.drag_at(pos2(x, from));
+        h.step();
+        let brightness = |h: &Harness<'_, SoundApp>| {
+            let look = &h.state().ui.custom_look;
+            look.color(Mode::Dark, ColorToken::TextNormal).map(|c| c.r())
+        };
+        let mut last = None;
+        for i in 1..=40 {
+            h.hover_at(pos2(x, from + (to - from) * i as f32 / 40.0));
+            h.run_steps(2);
+            assert_eq!(copy(&h), opened_at, "step {i}: the picker must not move under the pointer");
+            let now = brightness(&h);
+            assert!(last.is_none() || now < last, "step {i}: moving down must darken the color ({last:?} to {now:?})");
+            last = now;
+        }
+        assert!(h.query_all_by_label_contains("Low contrast with Text").count() > 0, "the drag crossed the threshold");
+        h.drop_at(pos2(x, to));
+        h.run_steps(2);
+        assert!(egui::Popup::is_any_open(&h.ctx), "letting go keeps the picker open");
+    }
+
+    #[test]
+    fn the_picker_offers_no_color_the_look_cannot_hold() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        for (section, color, translucent) in [("general", "Text", true), ("general", "Panels", false), ("edit", "Grid lines", true)] {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+            app.run("window.ui_customization", json!({"section": section})).unwrap();
+            let mut h = customization_window(app);
+            let swatch = format!("{color} color");
+            h.get_by_label(&swatch).scroll_to_me();
+            h.run_steps(3);
+            h.get_by_label(&swatch).click();
+            h.run_steps(3);
+            let picker = h.get_by_label("📋").rect();
+            assert!(h.query_by_label("Additive").is_none(), "{color}: an additive color can't be saved");
+            // The numbers beside the copy button: red, green, blue, and how opaque only where that can change.
+            let numbers = h.query_all_by_role(Role::SpinButton).filter(|n| n.rect().y_range().contains(picker.center().y)).count();
+            assert_eq!(numbers, if translucent { 4 } else { 3 }, "{color}");
+        }
+    }
+
+    /// The color the text `words` is painted in inside `within`, and the fill of the smallest filled box around it.
+    fn ink_and_fill(h: &Harness<'_, SoundApp>, words: &str, within: egui::Rect) -> (egui::Color32, egui::Color32) {
+        fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                s => out.push(s),
+            }
+        }
+        let mut shapes = vec![];
+        h.output().shapes.iter().for_each(|s| walk(&s.shape, &mut shapes));
+        let (at, text) = shapes
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| match s {
+                egui::Shape::Text(t) if t.galley.text() == words && within.expand(2.0).contains_rect(t.visual_bounding_rect()) => Some((i, t)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("`{words}` is not painted"));
+        let ink = text.override_text_color.unwrap_or_else(|| {
+            let own = text.galley.job.sections[0].format.color;
+            if own == egui::Color32::PLACEHOLDER { text.fallback_color } else { own }
+        });
+        let center = text.visual_bounding_rect().center();
+        // The last opaque box painted under the text is what it is read against.
+        let fill = shapes[..at]
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if r.fill.is_opaque() && r.rect.contains(center) => Some(r.fill),
+                _ => None,
+            })
+            .expect("a fill under the text");
+        (ink, fill)
+    }
+
+    fn assert_reads(h: &Harness<'_, SoundApp>, words: &str, within: egui::Rect) {
+        let (ink, fill) = ink_and_fill(h, words, within);
+        let ratio = crate::theme::contrast_ratio(ink, fill);
+        assert!(ratio >= 4.5, "`{words}` must read on what is under it: {ink:?} on {fill:?} is {ratio:.2} to 1");
+    }
+
+    #[test]
+    fn no_text_or_panel_color_hides_the_way_back() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let services = Services { pick_open: Some(Box::new(|_, _| None)), pick_save: Some(Box::new(|_, _| None)), ..Services::default() };
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+        app.run("window.ui_customization", json!({"section": "edit"})).unwrap();
+        app.run("ui.theme.color", json!({"token": "surface.lane", "color": "#203040", "mode": "dark"})).unwrap();
+        let mut h = customization_window(app);
+        // Text in the buttons' own fill, then text and panels alike.
+        for (text, panel) in [("#3a3a3c", None), ("#202020", Some("#202020")), ("#ffffff", Some("#ffffff"))] {
+            for (token, color) in [("text.normal", Some(text)), ("surface.panel", panel)] {
+                h.state_mut().run("ui.theme.color", json!({"token": token, "color": color, "mode": "dark"})).unwrap();
+            }
+            h.run_steps(4);
+            for button in ["Import…", "Export…", "Reset section", "Reset all", "Reset, Track lanes color"] {
+                let rect = h.get_by_role_and_label(Role::Button, button).rect();
+                assert_reads(&h, button.split(',').next().unwrap(), rect);
+            }
+            let field = h.get_by_label("Track lanes, hex color").rect();
+            let row = egui::Rect::from_x_y_ranges(field.left() - 250.0..=field.left(), field.y_range());
+            assert_reads(&h, "Track lanes", row);
+        }
+    }
+
+    #[test]
+    fn the_selected_sidebar_entry_reads_in_every_look() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut h = customization_window(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()));
+        for mode in ["dark", "light"] {
+            h.state_mut().run("ui.theme", json!({"mode": mode})).unwrap();
+            for accent in [None, Some("#101010"), Some("#f0f0f0")] {
+                h.state_mut().run("ui.theme.color", json!({"token": "accent.solid", "color": accent, "mode": mode})).unwrap();
+                h.run_steps(3);
+                let entry = h.get_by_role_and_label(Role::Button, "General").rect();
+                assert_reads(&h, "General", entry);
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_import_is_said_where_it_shows_without_scrolling() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let services = Services { pick_open: Some(Box::new(|_, _| Some("no such look.json".into()))), ..Services::default() };
+        let mut h = customization_window(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services));
+        let edge = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Reset all").rect().right_bottom();
+        let before = edge(&h);
+        h.get_by_role_and_label(Role::Button, "Import…").click();
+        h.run_steps(4);
+        let refusal = h.get_by_label_contains("Not applied").rect();
+        let import = h.get_by_role_and_label(Role::Button, "Import…").rect();
+        assert!(
+            refusal.bottom() <= import.top() && import.top() - refusal.bottom() < import.height(),
+            "{refusal:?} must stand right above {import:?}"
+        );
+        assert_eq!(edge(&h), before, "and the window must keep its size");
+    }
+
+    #[test]
+    fn import_and_export_are_off_only_without_a_file_chooser() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let picking = Services { pick_open: Some(Box::new(|_, _| None)), pick_save: Some(Box::new(|_, _| None)), ..Services::default() };
+        for (services, off) in [(Services::default(), true), (picking, false)] {
+            let h = customization_window(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services));
+            for button in ["Import…", "Export…"] {
+                assert_eq!(h.get_by_role_and_label(Role::Button, button).accesskit_node().is_disabled(), off, "{button}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_edit_preview_shows_selected_rows_in_the_list_and_not_on_the_track_header() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("window.ui_customization", json!({"section": "edit"})).unwrap();
+        app.run("ui.theme.color", json!({"token": "state.selected", "color": "#a02060", "mode": "dark"})).unwrap();
+        let h = customization_window(app);
+        let preview = h.get_by_label("Preview of Edit window").rect();
+        let list = egui::Rect::from_min_max(preview.min, pos2(preview.left() + 82.0, preview.bottom()));
+        let tracks = egui::Rect::from_min_max(pos2(list.right(), preview.top()), preview.max);
+        let custom = egui::Color32::from_rgb(0xa0, 0x20, 0x60);
+        assert_eq!(ink_and_fill(&h, "Track 2", list).1, custom, "the Tracks list uses Selected rows");
+        assert_ne!(ink_and_fill(&h, "Track 2", tracks).1, custom, "the selected track's header does not");
+    }
+}

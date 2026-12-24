@@ -221,6 +221,9 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn preset_codes(data: &[u8]) -> Option<[u32; 3]> {
+        crate::ffi::preset_codes(data)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -242,6 +245,14 @@ mod api {
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
         None
     }
+    pub fn preset_codes(_data: &[u8]) -> Option<[u32; 3]> {
+        None
+    }
+}
+
+/// The id of the plugin an `.aupreset` file (a saved state, [`Plugin::load_state`]) is for; `None` when it isn't one.
+pub fn preset_id(data: &[u8]) -> Option<String> {
+    api::preset_codes(data).map(|[ty, subtype, manufacturer]| format_id(ty, subtype, manufacturer))
 }
 
 /// Every hostable Audio Unit registered on the system (effects, music effects, instruments).

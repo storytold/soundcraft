@@ -1,4 +1,4 @@
-use super::args::{CmdSpec, EngineArgs, RunArgs, ScriptArgs};
+use super::args::{CmdSpec, EngineArgs, RunArgs, ScriptArgs, TimeArg};
 use super::error::{CliError, unicode};
 use super::output::print_json;
 use serde_json::{Value, json};
@@ -109,17 +109,11 @@ fn load_session(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliErr
 
 fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), CliError> {
     if let Some(path) = &args.bounce {
-        let mut p = json!({"path": unicode(path)?, "replace": args.replace});
-        if let Some(s) = &args.start {
-            p["start"] = s.to_json();
-        }
+        // Without --start, from the session's start and not from the edit selection the commands left; without --end,
+        // to the session's end.
+        let mut p = json!({"path": unicode(path)?, "replace": args.replace, "start": args.start.as_ref().map_or(json!(0), TimeArg::to_json)});
         if let Some(s) = &args.end {
             p["end"] = s.to_json();
-        }
-        // No range given: bounce the whole session, not whatever edit selection the commands left.
-        if p.get("start").is_none() && p.get("end").is_none() {
-            p["start"] = json!(0);
-            p["end"] = json!(e.session().content_end().max(1));
         }
         let v = e.execute("file.bounce_mix", &p)?;
         outln!(out, "{v}");
