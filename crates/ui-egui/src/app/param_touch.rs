@@ -21,6 +21,8 @@ pub(crate) struct ParamTouch {
     held: bool,
     /// Moved since the pass last wrote, so a click shorter than a write step is still written.
     fresh: bool,
+    /// Grabbed since the pass last wrote: a round that began meanwhile has it from its start.
+    grabbed: bool,
     /// Written in this pass: Latch and Write go on writing it.
     latched: bool,
     /// Still held from before a loop wrap: writes nothing until it is let go, like a fader.
@@ -93,6 +95,7 @@ impl SoundApp {
         let Some(plugin) = self.plugin_in(key.0, slot) else { return };
         if let Some(touch) = self.touched_params.get_mut(&key).filter(|p| p.plugin == plugin && (p.held || p.latched)) {
             // A control that only stays where it is has nothing new to write once it is let go.
+            touch.grabbed |= !touch.held;
             touch.fresh |= !touch.muted && (held || !touch.held || touch.value != value);
             (touch.value, touch.panel) = (value, panel);
             if held {
@@ -107,7 +110,7 @@ impl SoundApp {
             self.end_lane(&key, self.engine.transport.position);
         }
         let before = self.stored_param(key.0, lane).or(before).unwrap_or(value);
-        self.touched_params.insert(key, ParamTouch { plugin, value, before, held, fresh: true, latched: false, muted: false, panel });
+        self.touched_params.insert(key, ParamTouch { plugin, value, before, held, fresh: true, grabbed: true, latched: false, muted: false, panel });
     }
 
     /// Which plugin is in `slot`: its id and state generation.
@@ -161,7 +164,7 @@ impl SoundApp {
             let Some(info) = track.plugin_at(slot).and_then(|i| crate::mix_window::plugin_info(&i.plugin)) else { return false };
             let Some(info) = info.param(&param) else { return false };
             let now = !touch.muted && (touch.held || touch.fresh);
-            touch.fresh = false;
+            (touch.fresh, touch.grabbed) = (false, false);
             let mode = track.mixer.automation_mode;
             let writes = match mode {
                 M::Touch => now,
@@ -184,7 +187,7 @@ impl SoundApp {
     pub(crate) fn settle_params(&mut self) {
         self.touched_params.retain(|_, p| p.held);
         for p in self.touched_params.values_mut() {
-            (p.before, p.fresh, p.latched, p.muted) = (p.value, false, false, false);
+            (p.before, p.fresh, p.grabbed, p.latched, p.muted) = (p.value, false, false, false, false);
         }
     }
 
@@ -193,12 +196,13 @@ impl SoundApp {
         self.touched_params.values().any(|p| p.latched)
     }
 
-    /// The loop wrapped: outside Write, a lane is written again only once touched again.
+    /// The loop wrapped: outside Write, a lane is written again only once touched again. One
+    /// grabbed since the last write goes into the new round.
     pub(crate) fn wrap_params(&mut self) {
         let session = self.engine.session();
         for ((t, _), p) in &mut self.touched_params {
             if session.track(*t).is_none_or(|t| t.mixer.automation_mode != AutomationMode::Write) {
-                (p.latched, p.fresh, p.muted) = (false, false, p.held);
+                (p.latched, p.fresh, p.muted) = (false, p.fresh && p.grabbed, p.held && !p.grabbed);
             }
         }
     }
@@ -643,6 +647,36 @@ mod tests {
         frames(&mut app, 20);
         stop(&mut app);
         assert!(lane(&app, kick, THRESHOLD).unwrap().points.iter().all(|p| p.value != -5.0));
+    }
+
+    /// The wrap is seen in the same frame as the move: nothing of that hold is from the old round.
+    #[test]
+    fn a_knob_grabbed_as_the_loop_wraps_is_written_in_the_new_round() {
+        let cases = ["touch", "latch"].into_iter().flat_map(|m| [(false, false), (false, true), (true, false), (true, true)].map(|c| (m, c)));
+        for (mode, (ridden, held)) in cases {
+            let (mut app, kick, sec) = playing(mode);
+            stop(&mut app);
+            app.run("options.loop_playback", json!({"value": true})).unwrap();
+            app.run("edit.select", json!({"tracks": ["Kick"], "start": sec, "end": 2 * sec})).unwrap();
+            app.run("transport.play", json!({})).unwrap();
+            if ridden {
+                frames(&mut app, 2);
+                turn(&mut app, kick, -10.0, true);
+                frames(&mut app, 1);
+                turn(&mut app, kick, -10.0, false);
+            }
+            let rest = if ridden { 15 } else { 18 };
+            frames(&mut app, rest);
+            let before = app.engine.transport.position;
+            app.handle_transport(0.15);
+            let landed = app.engine.transport.position;
+            assert!(landed < before, "wrapped");
+            turn(&mut app, kick, -20.0, held);
+            app.write_automation();
+            assert_eq!(at(&app, kick, landed), -20.0, "{mode}, ridden {ridden}, held {held}");
+            assert_eq!(at(&app, kick, landed - 1), OLD, "{mode}, ridden {ridden}, held {held}");
+            stop(&mut app);
+        }
     }
 
     /// The session moved off the linked value: a click back to it is a hand's.
