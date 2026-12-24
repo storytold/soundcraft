@@ -668,3 +668,25 @@ fn a_bounce_refused_during_a_take_keeps_the_dialog_and_its_settings() {
     assert_eq!(Path::new(kept), path);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Space stops playback while the finished mix is being written: the key runs Play/Stop, and the publication
+/// holds nothing back that stopping would meet.
+#[test]
+fn space_stops_playback_while_the_mix_is_being_written() {
+    let dir = scratch("bounce-publish-space");
+    let path = dir.join("Mix.wav");
+    let mut h = harness();
+    let app = h.state_mut();
+    app.run("transport.play", json!({})).unwrap();
+    h.run_steps(2);
+    let app = h.state_mut();
+    assert!(app.is_playing());
+    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+    enter_publication(app);
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert!(!h.state().is_playing(), "Space did not stop playback: {}", h.state().ui.status);
+    finish_bounce(&mut h);
+    assert!(path.exists(), "{}", h.state().ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
