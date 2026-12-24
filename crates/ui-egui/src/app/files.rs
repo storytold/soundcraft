@@ -23,6 +23,7 @@ impl SoundApp {
         self.ops.clear_beat_analysis_range();
         // A plan kept from a Stop that couldn't read a take is the old session's.
         self.take_plan = None;
+        self.file_drops.forget_times();
         #[cfg(any(unix, windows))]
         {
             self.media.search_after_load();

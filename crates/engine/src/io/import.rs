@@ -334,6 +334,11 @@ impl DecodedImport {
         taken.map(Some).ok_or_else(|| EngineError::Io("its copy in the Media Folder was already used: import the file again".into()))
     }
 
+    /// Whether it plays the original file, until a save copies that into the session.
+    pub fn plays_original(&self) -> bool {
+        self.in_place.is_some()
+    }
+
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
         soundcraft_mix::source_frames(&self.audio)
@@ -922,7 +927,10 @@ pub(crate) fn place_decoded(
         if let Some(src) = e.session_mut().sources.last_mut() {
             src.reference.digest = Some(original.digest);
         }
-        if let Some(why) = original.warning {
+        // One read while the session was saved for the first time started without a folder to copy into.
+        let saved_since =
+            || format!("{name} plays from the original file until the session is saved again: it was still being read during the last save");
+        if let Some(why) = original.warning.or_else(|| e.path.is_some().then(saved_since)) {
             r["warning"] = json!(why);
             e.message(why);
         }
