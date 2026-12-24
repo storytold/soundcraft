@@ -128,3 +128,47 @@ fn midi_bounce_respects_tick_positions_at_different_tempos() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// #3432: imported at `at`, a file's tempo and meter changes move with its notes, so they land
+/// where the file has them counted from `at`, not from the start of the session.
+#[test]
+fn import_midi_at_a_position_moves_the_files_tempo_and_meter_with_its_notes() {
+    const BAR: i64 = 4 * 960;
+    let smf = soundcraft_midi::Smf {
+        format: 1,
+        tracks: vec![soundcraft_midi::SmfTrack {
+            name: "Keys".into(),
+            sequence: soundcraft_midi::Sequence {
+                notes: vec![soundcraft_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
+                ..Default::default()
+            },
+        }],
+        // The file starts at the session's 120 BPM and slows to 60 in its second bar, where it also turns to 3/4.
+        tempos: vec![(0, 120.0), (BAR, 60.0)],
+        meters: vec![(0, 4, 4), (BAR, 3, 4)],
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!("soundcraft-import-midi-at-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("slows.mid");
+    std::fs::write(&path, soundcraft_midi::write_smf(&smf).unwrap()).unwrap();
+
+    let mut e = Engine::default();
+    let sr = e.session().sample_rate;
+    assert_eq!(e.session().tempo.tempo_at_tick(0), 120.0, "the session starts at the file's own tempo");
+    // Bar 5 of the session.
+    let at_tick = 4 * BAR;
+    let at = e.session().tempo.tick_to_samples(at_tick, sr);
+    e.execute("file.import_midi", &json!({"path": path.to_string_lossy(), "at": at})).unwrap();
+
+    let tempo = &e.session().tempo;
+    assert_eq!(tempo.samples_to_ticks(at, sr), at_tick, "the session before `at` keeps its tempo");
+    assert_eq!(tempo.tempo_at_tick(BAR), 120.0, "the session doesn't slow down at the file's bar 2");
+    assert_eq!(tempo.meter_at_tick(BAR).numerator, 4, "nor turn to 3/4 there");
+    assert_eq!(tempo.tempo_at_tick(at_tick), 120.0, "the imported part starts at the file's first tempo");
+    assert_eq!(tempo.tempo_at_tick(at_tick + BAR), 60.0, "and slows down in its own second bar");
+    assert_eq!(tempo.meter_at_tick(at_tick + BAR).numerator, 3, "where it turns to 3/4");
+    let clip = &e.session().tracks.last().unwrap().clips()[0];
+    assert_eq!(clip.start, at, "the notes land at `at`");
+    let _ = std::fs::remove_dir_all(&dir);
+}

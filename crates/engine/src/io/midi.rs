@@ -65,14 +65,19 @@ pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: b
     let s = e.session();
     let mut tempo = s.tempo.clone();
     if tempo_map {
+        // The file's changes move with its notes: its tick 0 is the session's tick at `at`, read
+        // from the session's own map before any change goes in. A meter lands on the bar it falls
+        // in, as `set_meter` places every meter.
+        let offset = s.tempo.samples_to_ticks(at, s.sample_rate).max(0);
         for (tick, bpm) in &smf.tempos {
-            if tempo.tempo_at_tick(*tick) == *bpm {
+            let tick = tick.saturating_add(offset);
+            if tempo.tempo_at_tick(tick) == *bpm {
                 continue;
             }
-            let _ = tempo.set_tempo(*tick, *bpm);
+            let _ = tempo.set_tempo(tick, *bpm);
         }
         for (tick, n, d) in &smf.meters {
-            let _ = tempo.set_meter(*tick, u32::from(*n), u32::from(*d));
+            let _ = tempo.set_meter(tick.saturating_add(offset), u32::from(*n), u32::from(*d));
         }
     }
     let base_tick = tempo.samples_to_ticks(at, s.sample_rate);
