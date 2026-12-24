@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use soundcraft_ltc::Decoder;
 use soundcraft_model::{Session, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, SampleRate};
+use std::collections::BTreeSet;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -178,6 +179,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let mut s = e.session().clone();
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
+            keep_used_media(&mut s);
             let mut tmp = crate::Engine::new(s);
             let (_, why) = crate::io::save_session_warned(&mut tmp, &path)?;
             e.wrote_other_session(&crate::io::session_file(&path));
@@ -483,6 +485,32 @@ fn strip_to_template(s: &mut Session) {
     s.auto_names.clear();
     s.edit.selected_clips.clear();
     s.edit.selected_sources.clear();
+}
+
+/// Drops the audio, movies and MIDI performances that no clip on any playlist and no plugin of the
+/// session's tracks uses, as for a session made of some of another's tracks.
+fn keep_used_media(s: &mut Session) {
+    let clips: BTreeSet<_> = s.all_clips().map(|c| c.id).collect();
+    let schemes: BTreeSet<_> = s.all_clips().filter_map(|c| c.auto_name).collect();
+    let movies: BTreeSet<_> = s.all_clips().filter_map(|c| c.video_source()).collect();
+    // A warped clip plays a rendered file and goes back to the one it was rendered from.
+    let unwarped = s.all_clips().filter_map(|c| super::clip::warp_original(s, c.id)).map(|(src, ..)| src);
+    let played = s.all_clips().filter_map(|c| c.source()).chain(s.tracks.iter().flat_map(crate::plugin_sources));
+    let audio: BTreeSet<_> = played.chain(unwarped).collect();
+    for src in s.sources.iter().filter(|src| !audio.contains(&src.id)) {
+        // Not `remove`: that hands the audio back, and reads a recording played from disk whole for it.
+        s.pool.discard(src.id);
+    }
+    s.sources.retain(|src| audio.contains(&src.id));
+    s.videos.retain(|v| movies.contains(&v.id));
+    s.midi_originals.retain(|clip, _| clips.contains(&soundcraft_model::ClipId(*clip)));
+    s.auto_names.retain(|id, _| schemes.contains(id));
+    // As when a file is cleared from the Clip List: nothing is left for the room tone to play.
+    if s.room_tone.is_some_and(|t| !audio.contains(&t.source)) {
+        s.room_tone = None;
+    }
+    s.edit.selected_clips.retain(|c| clips.contains(c));
+    s.edit.selected_sources.retain(|f| audio.contains(f));
 }
 
 /// The session the template file at `path` starts, read with the checks and size limit any
