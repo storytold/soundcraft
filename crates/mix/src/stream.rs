@@ -195,7 +195,7 @@ impl Budget {
         }
         let mut evicted = false;
         for (st, idxs) in streams.iter().zip(out).filter(|(_, idxs)| !idxs.is_empty()) {
-            evicted |= st.evict(&idxs);
+            evicted |= st.evict(&idxs, now);
         }
         evicted
     }
@@ -456,13 +456,15 @@ impl StreamedAudio {
     }
 
     /// Drops the blocks `idxs` from the cache, as [`store`](Self::store) drops the one it evicts,
-    /// except those that became [`ESSENTIAL`] since they were chosen: a cue that found its block
-    /// cached doesn't read it. False when none was left to drop.
-    fn evict(&self, idxs: &[u64]) -> bool {
+    /// except those that became [`ESSENTIAL`] or that an offline read used since they were `chosen`:
+    /// a cue that found its block cached doesn't read it, and a bounce would read it again at once.
+    /// False when none was left to drop.
+    fn evict(&self, idxs: &[u64], chosen: std::time::Instant) -> bool {
         let mut cache = lock(&self.cache);
         let want = self.wanted_ranked();
         let essential = |idx: u64| want.iter().any(|w| w.1 == idx && w.0 <= ESSENTIAL);
-        let (out, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut cache.blocks).into_iter().partition(|b| idxs.contains(&b.0) && !essential(b.0));
+        let out = |b: &(u64, Block, u64, Option<std::time::Instant>)| idxs.contains(&b.0) && b.3.is_none_or(|at| at < chosen) && !essential(b.0);
+        let (out, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut cache.blocks).into_iter().partition(out);
         cache.blocks = keep;
         if out.is_empty() {
             return false;
@@ -640,17 +642,18 @@ impl StreamedAudio {
         }
     }
 
-    /// The most urgent wanted block that is not cached, not in `tried` and ranked before `below`,
-    /// with its rank. Marks the wanted blocks that are cached as just used, so the cache evicts
-    /// the others first.
-    fn next_missing(&self, tried: &[u64], below: u64) -> Option<(u64, u64)> {
+    /// The most urgent wanted block that is not cached and not in `tried`, with its rank. After a
+    /// block of rank and size `no_room` found no room, only a more urgent or a smaller one.
+    /// Marks the wanted blocks that are cached as just used, so the cache evicts the others first.
+    fn next_missing(&self, tried: &[u64], no_room: Option<(u64, u64)>) -> Option<(u64, u64)> {
         let want = self.wanted_ranked();
+        let may_fit = |rank, idx| no_room.is_none_or(|(r, size)| rank < r || self.size_of_block(idx) < size);
         let mut cache = lock(&self.cache);
         let mut missing = None;
         for &(rank, idx) in want.iter().rev() {
             match cache.find(idx) {
                 Some(at) => cache.touch(at, self.budget.tick()),
-                None if rank < below && !tried.contains(&idx) => missing = Some((rank, idx)),
+                None if may_fit(rank, idx) && !tried.contains(&idx) => missing = Some((rank, idx)),
                 None => {}
             }
         }
@@ -1073,18 +1076,19 @@ fn worker_step() {
     // A pass reads at most a cache's worth of tiers, then looks at the registry again, so a disk
     // slower than playback never keeps new streams waiting or dropped ones alive.
     let mut tried: Vec<Vec<u64>> = live.iter().map(|st| st.waiting_blocks()).collect();
-    // Once there is no room for a block, this pass looks only for more urgent ones.
-    let mut below = u64::MAX;
+    // Once there is no room for a block, this pass looks only for more urgent or smaller ones.
+    let mut no_room = None;
     for _ in 0..STREAM_CACHE_BLOCKS {
         let mut read_any = false;
         for (st, tried) in live.iter().zip(tried.iter_mut()) {
             #[cfg(test)]
             let Ok(_gate) = st.gate.try_lock() else { continue };
-            let Some((rank, idx)) = st.next_missing(tried, below) else { continue };
+            let Some((rank, idx)) = st.next_missing(tried, no_room) else { continue };
             tried.push(idx);
             read_any = true;
-            let Some(room) = st.budget.take(st.size_of_block(idx), rank) else {
-                below = rank;
+            let size = st.size_of_block(idx);
+            let Some(room) = st.budget.take(size, rank) else {
+                no_room = Some((rank, size));
                 continue;
             };
             READING.store(true, Ordering::Relaxed);
@@ -1786,9 +1790,23 @@ mod tests {
         let _paused = lock(&st.gate);
         assert!(st.load(5).is_some() && st.load(9).is_some());
         assert!(st.cue(5 * STREAM_BLOCK as u64));
-        assert!(st.evict(&[5, 9]));
+        assert!(st.evict(&[5, 9], std::time::Instant::now()));
         assert!(st.cached(5).is_some() && st.cached(9).is_none());
-        assert!(!st.evict(&[5]));
+        assert!(!st.evict(&[5], std::time::Instant::now()));
+    }
+
+    /// A bounce found its block cached while another thread was choosing what to evict.
+    #[test]
+    fn a_block_a_bounce_used_after_it_was_chosen_stays() {
+        let _own = own_budget(STREAM_CACHE_DEFAULT);
+        let (_audio, st) = mono_streams(1, 40).remove(0);
+        let _paused = lock(&st.gate);
+        assert!(st.load(5).is_some() && st.load(9).is_some());
+        std::thread::sleep(WORKER_PERIOD);
+        let chosen = std::time::Instant::now();
+        assert!(st.load(9).is_some());
+        assert!(st.evict(&[5, 9], chosen));
+        assert!(st.cached(5).is_none() && st.cached(9).is_some());
     }
 
     /// Many files read one after the other used to keep a full cache each.
@@ -1934,6 +1952,20 @@ mod tests {
         assert!(own.take(2 * MONO_BLOCK, ESSENTIAL + 1).is_none());
         assert_eq!(held(&streams), before);
         assert!(own.take(2 * MONO_BLOCK, ESSENTIAL).is_some(), "what plays next is read all the same");
+    }
+
+    /// The room left is too small for one file's next block, but not for another's short last one.
+    #[test]
+    fn a_block_that_does_not_fit_does_not_hold_up_a_smaller_one() {
+        let _own = own_budget(4 * MONO_BLOCK + MONO_BLOCK / 2);
+        let open = |frames: usize| open_streamed_mono(Path::new("take.mxf"), 48_000, frames as u64, |_, n| Ok(vec![0.5; n])).unwrap();
+        let audio = [open(40 * STREAM_BLOCK), open(2 * STREAM_BLOCK + STREAM_BLOCK / 2)];
+        let [long, short] = [0, 1].map(|n| streamed(&audio[n]).unwrap());
+        long.hint(0, true);
+        short.hint(0, true);
+        (0..5).for_each(|_| worker_step());
+        assert!(long.cached(1).is_some() && long.cached(2).is_none());
+        assert!(short.cached(2).is_some());
     }
 
     /// A file that can't be read any more (its drive went away) doesn't keep pushing out what the
