@@ -2,14 +2,18 @@
 //! shortcuts, MIDI setup) and File › Import › Session Data.
 use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_param, tracks_param};
 
-use super::more_util::{set_text, store_value, text, text_value, toggle_flag, values_with_prefix};
+use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{BusId, ChannelFormat, ClipContent, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
 use soundcraft_time::Timecode;
 use std::path::Path;
 
+/// An Options toggle; an `unused` one as in `view_more.rs`.
 macro_rules! option {
+    (unused $id:literal, $label:literal, $flag:literal) => {
+        cmd!(noundo $id, $label, ["Options"], None, "{value?: bool} (toggles when omitted) — nothing uses this setting yet: it is only saved with the session", always, |e, p| toggle_flag(e, p, $flag).map(unused))
+    };
     ($id:literal, $label:literal, $flag:literal) => {
         cmd!(noundo $id, $label, ["Options"], None, "{value?: bool} (toggles when omitted)", always, |e, p| toggle_flag(e, p, $flag))
     };
@@ -21,17 +25,17 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         option!("options.destructive_punch", "DestructivePunch", "options.destructive_punch"),
         option!("options.transport_online", "Transport Online", "options.transport_online"),
-        option!("options.dynamic_transport", "Dynamic Transport", "options.dynamic_transport"),
+        option!(unused "options.dynamic_transport", "Dynamic Transport", "options.dynamic_transport"),
         option!(
-            "options.marker_target_follows_selection",
+            unused "options.marker_target_follows_selection",
             "Marker Target Follows First Selected Track",
             "options.marker_target_follows_first_selected_track"
         ),
         option!("options.midi_thru", "MIDI Thru", "options.midi_thru"),
-        option!("options.auto_spot_clips", "Auto-Spot Clips", "options.auto_spot_clips"),
+        option!(unused "options.auto_spot_clips", "Auto-Spot Clips", "options.auto_spot_clips"),
         option!("options.keyboard_lock", "Edit/Tool Mode Keyboard Lock", "options.edit_tool_mode_keyboard_lock"),
-        option!("options.calibration_mode", "Calibration Mode", "options.calibration_mode"),
-        option!("options.midi_live_mode", "MIDI Live Mode", "options.midi_live_mode"),
+        option!(unused "options.calibration_mode", "Calibration Mode", "options.calibration_mode"),
+        option!(unused "options.midi_live_mode", "MIDI Live Mode", "options.midi_live_mode"),
         option!("options.low_latency_monitoring", "Low Latency Monitoring", "options.low_latency_monitoring"),
         // Off by default: arming a track does not feed its input to the outputs (#42). The flag is
         // `soundcraft_mix::MONITOR_ARMED_INPUT`.
@@ -50,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null} — output device and buffer. Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device. Headless stores the request and returns applied: false; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null} — output device and buffer. Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, and `pending: true` while an output that has not answered yet may still be taken up. Headless stores the request and returns applied: false; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -86,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "setup.current_feet_frames", "Current Feet+Frames Position...", ["Setup"], None, "{feet_frames: 'F+FF'} — the feet+frames reading at the insertion point", always, current_feet_frames),
         cmd!(noundo "setup.external_timecode_offset", "External Timecode Offset...", ["Setup"], None, "{frames?: ±, samples?: ±} — offset applied to incoming timecode", always, |e, p| offset_setting(e, p, "sync.external_offset")),
         cmd!(noundo "setup.video_sync_offset", "Video Sync Offset...", ["Setup"], None, "{frames?: ±, samples?: ±} — offset between audio and video playback", always, |e, p| offset_setting(e, p, "video.sync_offset")),
-        cmd!(noundo "setup.click_countoff", "Click/Countoff...", ["Setup"], None, "{volume_db?: -60..12, accent_note?: 0..127, normal_note?: 0..127, accent_velocity?, normal_velocity?, countoff?: bool, countoff_bars?: 1..16, only_during_record?: bool}", always, click_countoff),
+        cmd!(noundo "setup.click_countoff", "Click/Countoff...", ["Setup"], None, "{volume_db?: -60..12, accent_note?: 0..127, normal_note?: 0..127, accent_velocity?, normal_velocity?, note_value?: null|1|2|4|8|16|32|64, dotted?: bool, countoff?: bool, countoff_bars?: 1..16, only_during_record?: bool}", always, click_countoff),
         cmd!(query "setup.keyboard_shortcuts", "Keyboard Shortcuts...", ["Setup"], None, "{filter?} — every command shortcut", always, |_, p| {
             let f = str_param(p, "filter").map(str::to_ascii_lowercase);
             let rows: Vec<Value> = command_specs()
@@ -297,8 +301,10 @@ fn io_state(s: &Session) -> Value {
     json!({"busses": s.busses, "outputs": s.outputs})
 }
 
-/// Disconnect every track input, output and send that used bus `bid`.
-fn unroute_bus(s: &mut Session, bid: BusId) {
+/// Disconnect every track input, output and send that used bus `bid`. Returns the send slots it emptied, for the caller
+/// to mark with [`Engine::replace_send`].
+fn unroute_bus(s: &mut Session, bid: BusId) -> Vec<(soundcraft_model::TrackId, usize)> {
+    let mut emptied = Vec::new();
     for t in &mut s.tracks {
         if t.mixer.input == Route::Bus(bid) {
             t.mixer.input = Route::None;
@@ -306,12 +312,14 @@ fn unroute_bus(s: &mut Session, bid: BusId) {
         if t.mixer.output == Route::Bus(bid) {
             t.mixer.output = Route::None;
         }
-        for slot in &mut t.mixer.sends {
-            if slot.as_ref().is_some_and(|x| x.target == Route::Bus(bid)) {
-                *slot = None;
+        for slot in 0..t.mixer.sends.len() {
+            let uses = t.mixer.sends.get(slot).and_then(Option::as_ref).is_some_and(|x| x.target == Route::Bus(bid));
+            if uses && super::mix::empty_send_slot(t, slot) {
+                emptied.push((t.id, slot));
             }
         }
     }
+    emptied
 }
 
 fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -320,7 +328,10 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     if action == "list" {
         return Ok(io_state(e.session()));
     }
-    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(id, "`name` required"))?.to_string();
+    let requested_name = str_param(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| bad(id, "`name` required"))?;
+    let name = requested_name.trim().to_string();
+    let name =
+        if action == "rename_bus" { e.session().busses.iter().find(|b| b.name == requested_name).map_or(name, |b| b.name.clone()) } else { name };
     let new_name = str_param(p, "new_name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let format = match str_param(p, "format") {
         Some(f) => ChannelFormat::from_id(f).ok_or_else(|| bad(id, format!("unknown format `{f}`")))?,
@@ -353,6 +364,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     {
         return Ok(io_state(e.session()));
     }
+    let mut emptied = Vec::new();
     let s = e.session_mut();
     match action {
         "create_bus" => {
@@ -377,7 +389,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         "delete_bus" => {
             let bid: BusId = s.bus_by_name(&name).map(|b| b.id).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;
             s.busses.retain(|b| b.id != bid);
-            unroute_bus(s, bid);
+            emptied = unroute_bus(s, bid);
         }
         "create_output" => {
             if s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) {
@@ -411,7 +423,11 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         other => return Err(bad(id, format!("unknown action `{other}`"))),
     }
-    Ok(io_state(s))
+    let state = io_state(s);
+    for (t, slot) in emptied {
+        e.replace_send(t, slot);
+    }
+    Ok(state)
 }
 
 /// Whether `rename_bus` or `rename_output` would give the path the name it has, with no other
@@ -473,27 +489,86 @@ fn offset_setting(e: &mut Engine, p: &Value, key: &str) -> Result<Value> {
 }
 
 fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
-    let s = e.session_mut();
-    store_value(&mut s.edit, p, "volume_db", "click.volume_db", -60.0, 12.0);
-    store_value(&mut s.edit, p, "accent_note", "click.accent_note", 0.0, 127.0);
-    store_value(&mut s.edit, p, "normal_note", "click.normal_note", 0.0, 127.0);
-    store_value(&mut s.edit, p, "accent_velocity", "click.accent_velocity", 1.0, 127.0);
-    store_value(&mut s.edit, p, "normal_velocity", "click.normal_velocity", 1.0, 127.0);
-    if let Some(v) = p.get("countoff").and_then(Value::as_bool) {
-        s.edit.countoff = v;
+    let note_value = match p.get("note_value") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => {
+            let denominator = value
+                .as_f64()
+                .filter(|value| soundcraft_mix::CLICK_NOTE_DENOMINATORS.contains(value))
+                .ok_or_else(|| bad("setup.click_countoff", "`note_value` must be 1, 2, 4, 8, 16, 32, 64 or null"))?;
+            Some(Some(denominator))
+        }
+    };
+    const VOLUME_DB: f64 = -6.0;
+    const ACCENT_NOTE: f64 = 84.0;
+    const NORMAL_NOTE: f64 = 72.0;
+    const ACCENT_VELOCITY: f64 = 127.0;
+    const NORMAL_VELOCITY: f64 = 100.0;
+
+    let edit = &e.session().edit;
+    let numeric_updates = [
+        ("volume_db", "click.volume_db", VOLUME_DB, -60.0, 12.0),
+        ("accent_note", "click.accent_note", ACCENT_NOTE, 0.0, 127.0),
+        ("normal_note", "click.normal_note", NORMAL_NOTE, 0.0, 127.0),
+        ("accent_velocity", "click.accent_velocity", ACCENT_VELOCITY, 1.0, 127.0),
+        ("normal_velocity", "click.normal_velocity", NORMAL_VELOCITY, 1.0, 127.0),
+    ]
+    .map(|(key, setting, default, low, high)| {
+        let value = p.get(key)?.as_f64().filter(|v| v.is_finite())?.clamp(low, high);
+        (edit.value(setting, default) != value).then_some((setting, value))
+    });
+    let note_value = note_value.filter(|value| edit.values.get("click.note_value").copied() != *value);
+    let dotted = p
+        .get("dotted")
+        .map(|value| value.as_bool().ok_or_else(|| bad("setup.click_countoff", "`dotted` must be true or false")))
+        .transpose()?
+        .filter(|&value| value != edit.flag("click.dotted"));
+    let countoff = p.get("countoff").and_then(Value::as_bool).filter(|&value| value != edit.countoff);
+    let bars = p.get("countoff_bars").and_then(Value::as_u64).map(|value| value.clamp(1, 16) as u32).filter(|&value| value != edit.countoff_bars);
+    let only_during_record = p.get("only_during_record").and_then(Value::as_bool).filter(|&value| value != edit.flag("click.only_during_record"));
+    if numeric_updates.iter().any(Option::is_some)
+        || note_value.is_some()
+        || dotted.is_some()
+        || countoff.is_some()
+        || bars.is_some()
+        || only_during_record.is_some()
+    {
+        let edit = &mut e.session_mut().edit;
+        for (setting, value) in numeric_updates.into_iter().flatten() {
+            edit.values.insert(setting.to_string(), value);
+        }
+        match note_value {
+            Some(Some(value)) => {
+                edit.values.insert("click.note_value".to_string(), value);
+            }
+            Some(None) => {
+                edit.values.remove("click.note_value");
+            }
+            None => {}
+        }
+        if let Some(value) = dotted {
+            edit.set_flag("click.dotted", value);
+        }
+        if let Some(value) = countoff {
+            edit.countoff = value;
+        }
+        if let Some(value) = bars {
+            edit.countoff_bars = value;
+        }
+        if let Some(value) = only_during_record {
+            edit.set_flag("click.only_during_record", value);
+        }
     }
-    if let Some(b) = p.get("countoff_bars").and_then(Value::as_u64) {
-        s.edit.countoff_bars = b.clamp(1, 16) as u32;
-    }
-    if let Some(v) = p.get("only_during_record").and_then(Value::as_bool) {
-        s.edit.set_flag("click.only_during_record", v);
-    }
+    let s = e.session();
     Ok(json!({
-        "volume_db": s.edit.value("click.volume_db", -6.0),
-        "accent_note": s.edit.value("click.accent_note", 84.0),
-        "normal_note": s.edit.value("click.normal_note", 72.0),
-        "accent_velocity": s.edit.value("click.accent_velocity", 127.0),
-        "normal_velocity": s.edit.value("click.normal_velocity", 100.0),
+        "volume_db": s.edit.value("click.volume_db", VOLUME_DB),
+        "accent_note": s.edit.value("click.accent_note", ACCENT_NOTE),
+        "normal_note": s.edit.value("click.normal_note", NORMAL_NOTE),
+        "accent_velocity": s.edit.value("click.accent_velocity", ACCENT_VELOCITY),
+        "normal_velocity": s.edit.value("click.normal_velocity", NORMAL_VELOCITY),
+        "note_value": s.edit.values.get("click.note_value").copied().filter(|value| soundcraft_mix::CLICK_NOTE_DENOMINATORS.contains(value)),
+        "dotted": s.edit.flag("click.dotted"),
         "countoff": s.edit.countoff,
         "countoff_bars": s.edit.countoff_bars,
         "only_during_record": s.edit.flag("click.only_during_record"),
@@ -599,6 +674,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     if picked.is_empty() {
         return Err(bad(id, "nothing to import"));
     }
+    // Each track with its folder and its VCA Master, by the donor's ids.
+    let links: Vec<(TrackId, Option<TrackId>, Option<u64>)> = picked.iter().map(|t| (t.id, t.folder, t.mixer.vca)).collect();
     let mut needed: Vec<SourceId> =
         picked.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.source()))).collect();
     // What a plugin plays (a Sampler's sample, an IR Reverb's impulse response) is session audio too.
@@ -620,7 +697,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         match read {
             Ok(audio) => {
-                ns.frames = soundcraft_mix::source_frames(&audio) as u64;
+                missing.extend(crate::io::cut_short(&ns, &audio));
+                ns.frames = crate::io::frames_to_save(&ns, &audio);
                 ns.sample_rate = sr;
                 // A linked file stays linked; other audio is copied into this session on Save.
                 ns.unsaved = !crate::io::linked(&ns);
@@ -635,21 +713,30 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         s.sources.push(ns);
     }
     let mut out = Vec::new();
+    // Times count samples: a session at another rate has other numbers for the same places.
+    let from = other.sample_rate.hz();
     // The donor's Auto Rename schemes come along under new keys, shared as they were.
     let mut names: std::collections::BTreeMap<u64, u64> = Default::default();
+    let rate = s.sample_rate.as_f64() / other.sample_rate.as_f64().max(1.0);
     for mut tr in picked {
-        tr.id = TrackId(s.alloc());
+        let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
+        s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
         tr.name = s.unique_track_name(&tr.name);
         tr.folder = None;
         tr.mixer.vca = None;
+        tr.automation.iter_mut().for_each(|lane| crate::edit::curve_at_rate(&mut lane.points, |p| &mut p.at, from, sr));
         for pl in &mut tr.playlists {
+            crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
             for c in &mut pl.clips {
+                let effects = crate::ClipEffects::of(&other, c.id);
                 c.id = s.new_clip_id();
+                effects.give(s, c.id);
                 if let ClipContent::Audio { source, .. } = &mut c.content
                     && let Some(n) = map.get(&source.0)
                 {
                     *source = *n;
                 }
+                crate::edit::clip_at_rate(c, from, s);
                 c.auto_name = c.auto_name.and_then(|k| {
                     let scheme = other.auto_names.get(&k)?;
                     Some(*names.entry(k).or_insert_with(|| {
@@ -679,6 +766,14 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         let pos = s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len());
         out.push(tr.id);
         s.tracks.insert(pos, tr);
+    }
+    // A track stays in its folder and on its VCA Master where these came along.
+    let here: std::collections::BTreeMap<u64, TrackId> = links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)).collect();
+    for ((_, folder, vca), id) in links.iter().zip(&out) {
+        if let Some(tr) = s.track_mut(*id) {
+            tr.folder = folder.and_then(|f| here.get(&f.0).copied());
+            tr.mixer.vca = vca.and_then(|v| here.get(&v)).map(|v| v.0);
+        }
     }
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
@@ -747,6 +842,37 @@ mod tests {
         assert_eq!(e.session().outputs.len(), 2);
         assert!(e.execute("setup.io", &json!({"action": "nope", "name": "x"})).is_err());
         assert!(e.can_undo());
+    }
+
+    #[test]
+    fn io_rename_bus_keeps_whitespace_identity_and_undo() {
+        let mut e = crate::demo::demo_engine();
+        let spaced = e.session().bus_by_name("Verb").unwrap().id;
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "Delay"})).unwrap();
+        let unspaced = e.session().bus_by_name("Delay").unwrap().id;
+        {
+            let s = e.session_mut();
+            s.busses.iter_mut().find(|b| b.id == spaced).unwrap().name = " Verb ".into();
+            s.busses.iter_mut().find(|b| b.id == unspaced).unwrap().name = "Verb".into();
+        }
+
+        let err = e.execute("setup.io", &json!({"action": "rename_bus", "name": " Verb ", "new_name": "Verb"})).unwrap_err().to_string();
+        assert!(err.contains("a bus named `Verb` exists"));
+        assert_eq!(e.session().bus(spaced).unwrap().name, " Verb ");
+        assert_eq!(e.session().bus(unspaced).unwrap().name, "Verb");
+
+        e.execute("setup.io", &json!({"action": "rename_bus", "name": " Verb ", "new_name": "Hall"})).unwrap();
+        assert_eq!(e.session().bus(spaced).unwrap().name, "Hall");
+        assert_eq!(e.session().bus(unspaced).unwrap().name, "Verb");
+        assert!(e.undo());
+        assert_eq!(e.session().bus(spaced).unwrap().name, " Verb ");
+
+        // With no exact padded bus, a legacy padded request still falls back to the canonical name.
+        e.session_mut().busses.iter_mut().find(|b| b.id == spaced).unwrap().name = "Delay".into();
+        e.execute("setup.io", &json!({"action": "rename_bus", "name": " Verb ", "new_name": "Hall"})).unwrap();
+        assert_eq!(e.session().bus(unspaced).unwrap().name, "Hall");
+        assert!(e.undo());
+        assert_eq!(e.session().bus(unspaced).unwrap().name, "Verb");
     }
 
     #[test]
@@ -831,6 +957,90 @@ mod tests {
         assert_eq!(r["volume_db"], -12.0);
         assert_eq!(e.session().edit.countoff_bars, 4);
         assert!(e.session().edit.countoff);
+    }
+
+    #[test]
+    fn reading_or_reapplying_click_settings_does_not_change_the_session() {
+        let mut e = Engine::default();
+        let initial_revision = e.revision;
+        let defaults = e.execute("setup.click_countoff", &json!({})).unwrap();
+        assert_eq!(defaults["note_value"], Value::Null);
+        assert_eq!(e.revision, initial_revision);
+        let initial_session = e.session_arc();
+        assert_eq!(e.execute("setup.click_countoff", &defaults).unwrap(), defaults);
+        assert_eq!(e.revision, initial_revision);
+        assert!(std::sync::Arc::ptr_eq(&e.session_arc(), &initial_session));
+        assert!(!e.is_dirty());
+
+        let params = json!({"note_value": 4.0, "volume_db": -12.0, "dotted": true, "countoff_bars": 3});
+        let settings = e.execute("setup.click_countoff", &params).unwrap();
+        assert!(e.is_dirty());
+        e.mark_clean();
+        let revision = e.revision;
+        let session = e.session_arc();
+        for request in [json!({}), params, settings.clone(), json!({"unrelated": true, "volume_db": "ignored"})] {
+            assert_eq!(e.execute("setup.click_countoff", &request).unwrap(), settings);
+            assert_eq!(e.revision, revision);
+            assert!(std::sync::Arc::ptr_eq(&e.session_arc(), &session));
+            assert!(!e.is_dirty());
+            assert!(!e.can_undo());
+        }
+    }
+
+    #[test]
+    fn click_note_value_settings_round_trip_and_reject_invalid_denominators() {
+        let mut e = Engine::default();
+        let configured = e.execute("setup.click_countoff", &json!({"note_value": 4, "dotted": true})).unwrap();
+        assert_eq!(configured["note_value"].as_f64(), Some(4.0));
+        assert_eq!(configured["dotted"], true);
+        let saved = e.session().to_json().unwrap();
+        let mut restored = Engine::new(soundcraft_model::Session::from_json(&saved).unwrap());
+        let readback = restored.execute("setup.click_countoff", &json!({})).unwrap();
+        assert_eq!(readback["note_value"].as_f64(), Some(4.0));
+        assert_eq!(readback["dotted"], true);
+        let changed = restored.execute("setup.click_countoff", &json!({"note_value": 8, "dotted": false})).unwrap();
+        assert_eq!(changed["note_value"].as_f64(), Some(8.0));
+        assert_eq!(restored.execute("setup.click_countoff", &readback).unwrap(), readback);
+
+        for bad_value in [json!(3), json!(4.5), json!("4"), json!(true), json!([]), json!(-4), json!(128)] {
+            let error = restored.execute("setup.click_countoff", &json!({"note_value": bad_value, "dotted": false, "volume_db": -21.0})).unwrap_err();
+            assert!(error.to_string().contains("note_value"), "{error}");
+            assert_eq!(restored.execute("setup.click_countoff", &json!({})).unwrap(), readback);
+        }
+
+        let before_revision = restored.revision;
+        let before_session = restored.session_arc();
+        for bad_value in [json!("true"), json!(1), json!(null), json!({})] {
+            let error = restored.execute("setup.click_countoff", &json!({"dotted": bad_value, "note_value": 8, "volume_db": -21.0})).unwrap_err();
+            assert!(error.to_string().contains("dotted"), "{error}");
+            assert_eq!(restored.revision, before_revision);
+            assert!(std::sync::Arc::ptr_eq(&restored.session_arc(), &before_session));
+            assert_eq!(restored.execute("setup.click_countoff", &json!({})).unwrap(), readback);
+        }
+
+        let reset = restored.execute("setup.click_countoff", &json!({"note_value": null})).unwrap();
+        assert!(reset["note_value"].is_null());
+        assert_eq!(reset["dotted"], true, "resetting the denominator keeps the separate dotted setting");
+    }
+
+    #[test]
+    fn click_countoff_reports_the_meter_fallback_for_an_unsupported_saved_note_value() {
+        let mut session = soundcraft_model::Session::default();
+        session.edit.values.insert("click.note_value".into(), 3.0);
+        session.edit.set_flag("click.dotted", true);
+        let serialized = session.to_json().unwrap();
+        let mut e = Engine::new(soundcraft_model::Session::from_json(&serialized).unwrap());
+        let before = e.session_arc();
+        let revision = e.revision;
+        let settings = e.execute("setup.click_countoff", &json!({})).unwrap();
+        assert!(settings["note_value"].is_null(), "readback reports the effective meter fallback");
+        assert_eq!(settings["dotted"], true, "the independent preference remains stored");
+        assert!(std::sync::Arc::ptr_eq(&e.session_arc(), &before));
+        assert_eq!(e.revision, revision);
+        assert_eq!(e.session().edit.values.get("click.note_value"), Some(&3.0));
+
+        assert_eq!(e.execute("setup.click_countoff", &settings).unwrap(), settings, "the full response is valid input");
+        assert!(!e.session().edit.values.contains_key("click.note_value"), "the explicit reset removes the unsupported stored value");
     }
 
     #[test]
@@ -962,6 +1172,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #2920: as when that session is opened, also when this one runs at another rate, and again when this one is opened.
+    #[test]
+    fn import_session_data_names_a_file_that_was_cut_off() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        // A linked file at a rate of its own, whose length is rounded one way at 48 kHz and another at 96.
+        let take = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.25; 4_416]] };
+        std::fs::write(dir.join("take.wav"), craft_audio::encode(&take, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        donor.execute("file.import_audio", &json!({"path": dir.join("take.wav"), "link": true})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let kick = donor.session().track_by_name("Kick").unwrap().clips()[0].source().unwrap();
+        let wav = dir.join(&donor.session().source(kick).unwrap().path);
+        let rates = [44_100, 48_000, 96_000];
+        // The files named by the import, and by opening the session it went into, which is saved in a folder of its own.
+        let named = |folder: &str, rate: u32| {
+            let mut e = Engine::default();
+            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            let missing = e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "take"]})).unwrap()["missing"].clone();
+            let saved = dir.join(format!("{folder} {rate}/Song.scraft")).to_string_lossy().into_owned();
+            crate::io::save_session(&mut e, &saved).unwrap();
+            [missing, json!(crate::io::open_session(&mut Engine::default(), saved).unwrap())]
+        };
+        for rate in rates {
+            assert_eq!(named("whole", rate), [json!([]), json!([])], "a whole file is as long as expected at {rate} Hz");
+        }
+        let whole = std::fs::metadata(&wav).unwrap().len();
+        std::fs::File::options().write(true).open(&wav).unwrap().set_len(whole / 2).unwrap();
+        for named in rates.into_iter().flat_map(|rate| named("cut off", rate)) {
+            let [named] = named.as_array().unwrap().as_slice() else { panic!("one file was cut off: {named}") };
+            assert!(named.as_str().unwrap().contains("Kick.wav: its audio is shorter than the session expects"), "{named}");
+        }
+    }
+
+    /// A linked recording with a digest opens only at exactly its saved length, so the session it is imported into saves
+    /// the length it plays, not a longer one that the session it came from expected.
+    #[test]
+    fn a_verified_recording_imported_at_another_rate_still_opens() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let take = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4_800]] };
+        std::fs::write(dir.join("take.wav"), craft_audio::encode(&take, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let mut donor = Engine::default();
+        donor.execute("file.import_audio", &json!({"path": dir.join("take.wav"), "link": true})).unwrap();
+        donor.session_mut().sources[0].frames *= 2;
+        let path = dir.join("Donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut donor, &path).unwrap();
+
+        let mut e = Engine::default();
+        e.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        let reply = e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        assert_eq!(reply["missing"].as_array().unwrap().len(), 1, "{reply}");
+        let saved = dir.join("Mix/Song.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut e, &saved).unwrap();
+        let mut again = Engine::default();
+        assert_eq!(crate::io::open_session(&mut again, saved).unwrap(), Vec::<String>::new());
+        assert!(again.session().pool.get(again.session().sources[0].id).is_some());
+    }
+
     #[test]
     fn import_session_data_brings_auto_rename_schemes_under_new_keys() {
         let dir = std::env::temp_dir().join(format!("sc-import-names-{}", std::process::id()));
@@ -985,6 +1255,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// From a session at twice the rate every time has half as many samples here: clips that touch still do, and the two
+    /// points of a step in automation or clip gain stay a sample apart.
+    #[test]
+    fn import_session_data_keeps_every_time_of_a_session_at_another_sample_rate() {
+        use soundcraft_model::{AutoParam, Clip, FileFormat};
+        let dir = std::env::temp_dir().join(format!("sc-import-rate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = Engine::default();
+        donor.execute("session.new", &json!({"sample_rate": 96_000})).unwrap();
+        let s = donor.session_mut();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+        let second = craft_audio::AudioBuffer { sample_rate: 96_000, channels: vec![vec![0.5; 96_000]] };
+        let source = crate::io::add_source(s, "vox", second, None, FileFormat::Wav);
+        let mut a = Clip::audio(s.new_clip_id(), "a", source, 4_800, 192_001, 24_001);
+        (a.fade_in.len, a.fade_out.len, a.sync_point) = (480, 960, 9_600);
+        a.gain_env = vec![(0, 0.0), (12_001, 0.0), (12_002, -6.0)];
+        let b = Clip::audio(s.new_clip_id(), "b", source, 48_000, a.end(), 48_000);
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips = vec![a, b];
+        tr.lane_mut(&AutoParam::Volume).write_range(192_000, 240_000, -6.0, 0.0);
+        crate::io::save_session(&mut donor, &path).unwrap();
+
+        let mut e = Engine::default();
+        assert_eq!(e.session().sample_rate.hz(), 48_000);
+        e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        let tr = e.session().track_by_name("Vox").unwrap();
+        let clips: Vec<_> = tr.clips().iter().map(|c| (c.source_offset(), c.start, c.end())).collect();
+        assert_eq!(clips, [(2_400, 96_001, 108_001), (24_000, 108_001, 132_001)]);
+        let a = &tr.clips()[0];
+        assert_eq!((a.fade_in.len, a.fade_out.len, a.sync_point), (240, 480, 4_800));
+        assert_eq!(a.gain_env, [(0, 0.0), (6_001, 0.0), (6_002, -6.0)]);
+        let volume: Vec<_> = tr.lane(&AutoParam::Volume).unwrap().points.iter().map(|p| (p.at, p.value)).collect();
+        assert_eq!(volume, [(96_000, 0.0), (96_001, -6.0), (120_000, -6.0), (120_001, 0.0)]);
+        assert_eq!(e.execute("session.audio_health", &json!({})).unwrap()["healthy"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The clip plays all 16 samples of its file from sample 1 on: with both ends rounded it would get 18 here, its file 17.
+    /// That goes also for a file that is missing now and may be found later.
+    #[test]
+    fn import_session_data_keeps_a_clip_of_a_whole_file_within_its_audio_at_another_sample_rate() {
+        let dir = std::env::temp_dir().join(format!("sc-import-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = Engine::default();
+        donor.execute("session.new", &json!({"sample_rate": 44_100})).unwrap();
+        let s = donor.session_mut();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+        let audio = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.5; 16]] };
+        let source = crate::io::add_source(s, "vox", audio, None, soundcraft_model::FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "a", source, 0, 1, 16);
+        crate::edit::place_clip(s, t, clip);
+        crate::io::save_session(&mut donor, &path).unwrap();
+
+        for missing in [false, true] {
+            if missing {
+                std::fs::remove_dir_all(dir.join("Audio Files")).unwrap();
+            }
+            let mut e = Engine::default();
+            e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+            assert_eq!(e.execute("session.audio_health", &json!({})).unwrap()["healthy"], !missing);
+            let clip = &e.session().track_by_name("Vox").unwrap().clips()[0];
+            assert_eq!((clip.start, clip.length), (1, 17), "missing: {missing}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn import_session_data_brings_a_samplers_sample() {
         let dir = std::env::temp_dir().join(format!("sc-import-sampler-{}", std::process::id()));
@@ -1005,5 +1343,46 @@ mod tests {
         assert_eq!(src.name, "hit");
         assert!(e.session().pool.get(sample).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `tracks` of `donor`, imported into a session that has a track already.
+    fn import_from(donor: &mut Engine, name: &str, tracks: &[&str]) -> Engine {
+        let dir = std::env::temp_dir().join(format!("sc-import-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Vox"})).unwrap();
+        e.execute("file.import_session_data", &json!({"path": path, "tracks": tracks})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        e
+    }
+
+    #[test]
+    fn import_session_data_keeps_tracks_in_the_folders_that_come_along() {
+        let mut donor = Engine::default();
+        for name in ["Kick", "Snare", "Bass"] {
+            donor.execute("track.new", &json!({"name": name})).unwrap();
+        }
+        donor.execute("track.move_to_new_folder", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+        donor.execute("track.move_to_new_folder", &json!({"tracks": ["Drums", "Bass"], "name": "Rhythm"})).unwrap();
+        let e = import_from(&mut donor, "folders", &["Bass", "Kick", "Snare", "Drums"]);
+        let s = e.session();
+        let tracks: Vec<_> = s.tracks.iter().map(|t| (t.name.as_str(), t.folder.map(|f| s.track(f).unwrap().name.as_str()))).collect();
+        assert_eq!(tracks, [("Vox", None), ("Bass", None), ("Drums", None), ("Kick", Some("Drums")), ("Snare", Some("Drums"))]);
+    }
+
+    #[test]
+    fn import_session_data_keeps_tracks_on_the_vca_masters_that_come_along() {
+        let mut donor = Engine::default();
+        for (name, kind) in [("Kick", "audio"), ("Bass", "audio"), ("Drums", "vca"), ("Low", "vca")] {
+            donor.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+        }
+        donor.execute("track.vca", &json!({"tracks": ["Kick"], "vca": "Drums"})).unwrap();
+        donor.execute("track.vca", &json!({"tracks": ["Bass"], "vca": "Low"})).unwrap();
+        let e = import_from(&mut donor, "vcas", &["Kick", "Bass", "Drums"]);
+        let track = |name| e.session().track_by_name(name).unwrap();
+        assert_eq!(track("Kick").mixer.vca, Some(track("Drums").id.0));
+        assert_eq!(track("Bass").mixer.vca, None);
     }
 }
