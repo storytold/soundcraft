@@ -1004,8 +1004,8 @@ fn marker_keys(ui: &Ui) -> Vec<MarkerKey> {
                     egui::Key::Minus => Some(MarkerKey::Nudge(-1)),
                     _ => None,
                 },
-                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
-                    crate::shortcuts::history_command(*key, *modifiers, mac).map(MarkerKey::History)
+                egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers, .. } => {
+                    crate::shortcuts::history_command(*key, *physical_key, *modifiers, mac).map(MarkerKey::History)
                 }
                 _ => None,
             })
