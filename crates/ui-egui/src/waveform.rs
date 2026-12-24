@@ -20,6 +20,8 @@ pub struct Canvas<'a> {
 
 /// Draw a clip's audio across `body`, one band per channel, `channels` of them at most.
 pub fn draw(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usize, body: Rect, wave: Color32) {
+    let plain = soundcraft_mix::without_bypassed_gain(canvas.s, clip);
+    let clip = plain.as_ref().unwrap_or(clip);
     if let Some(st) = soundcraft_mix::streamed(audio) {
         streamed(canvas, clip, &st, channels, body, wave);
         return;

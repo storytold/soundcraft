@@ -28,6 +28,9 @@ struct GroupFile {
     lanes: Vec<Vec<Clip>>,
     /// Source id (as written) → audio file path relative to the group file.
     audio: BTreeMap<u64, String>,
+    /// The clips, by id (as written), whose clip gain is bypassed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gain_bypassed: Vec<ClipId>,
 }
 
 /// Write the clips `ids` (grouped by track) to `path`. Returns the number of clips written.
@@ -52,6 +55,7 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
         return Err(EngineError::BadParams("file.export_clip_groups".into(), "no clips to export".into()));
     };
     let n = clips.len();
+    let gain_bypassed = clips.iter().map(|c| c.id).filter(|id| soundcraft_mix::clip_gain_bypassed(s, *id)).collect();
     lanes.sort_by_key(|(i, _)| *i);
     let stem = p.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Clip Group").to_string();
     let audio_dir_name = format!("{} Audio", crate::io::sanitize_name(&stem));
@@ -80,7 +84,8 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
         }
         out_lanes.push(lane);
     }
-    let file = GroupFile { format: FORMAT.into(), version: 1, sample_rate: s.sample_rate.hz(), length: end - start, lanes: out_lanes, audio };
+    let file =
+        GroupFile { format: FORMAT.into(), version: 1, sample_rate: s.sample_rate.hz(), length: end - start, lanes: out_lanes, audio, gain_bypassed };
     let text = serde_json::to_string_pretty(&file).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_path(&p, text)?;
     Ok(n)
@@ -217,7 +222,9 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
             } else if !matches!(c.content, ClipContent::Midi { .. }) || !target_kind.is_some_and(TrackKind::is_midi) {
                 continue;
             }
+            let bypassed = file.gain_bypassed.contains(&c.id);
             c.id = s.new_clip_id();
+            crate::clip_effects::bypass_gain(s, c.id, bypassed);
             c.start = c.start.max(0);
             let end = crate::edit::clip_at_rate(&mut c, file.sample_rate, s);
             c.start = at.saturating_add(c.start);

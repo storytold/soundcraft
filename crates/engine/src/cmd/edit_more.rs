@@ -835,6 +835,8 @@ fn volume_at(lane: Option<&AutomationLane>, fader: f32, at: Samples) -> f32 {
 fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.automation_coalesce_volume_to_clip_gain", p)?;
     let s = e.session_mut();
+    let bypassed = crate::clip_effects::bypassed_gains(s);
+    let mut heard = Vec::new();
     let mut n = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
@@ -845,6 +847,15 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
         let fader = tr.mixer.volume_db;
         let Some(pl) = tr.playlist_mut() else { continue };
         for c in pl.clips.iter_mut().filter(|c| c.is_audio()) {
+            // The volume has to be heard, so a gain that wasn't makes way for it.
+            if bypassed.contains(&c.id) {
+                if fader == 0.0 && lane.as_ref().is_none_or(|l| l.points.is_empty()) {
+                    continue;
+                }
+                c.gain_db = 0.0;
+                c.gain_env.clear();
+                heard.push(c.id);
+            }
             let mut offs: Vec<Samples> = vec![0, c.length];
             offs.extend(c.gain_env.iter().map(|x| x.0));
             if let Some(l) = &lane {
@@ -859,16 +870,22 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.automation.retain(|l| l.param != AutoParam::Volume);
         tr.mixer.volume_db = 0.0;
     }
+    for clip in heard {
+        crate::clip_effects::bypass_gain(s, clip, false);
+    }
     Ok(json!({"clips": n}))
 }
 
 fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.automation_coalesce_clip_gain_to_volume", p)?;
     let s = e.session_mut();
+    // A bypassed gain isn't heard, so it stays with its clip.
+    let bypassed = crate::clip_effects::bypassed_gains(s);
     let mut n = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
-        let clips: Vec<Clip> = tr.clips().iter().filter(|c| c.is_audio() && (c.gain_db != 0.0 || !c.gain_env.is_empty())).cloned().collect();
+        let has_gain = |c: &&Clip| c.is_audio() && (c.gain_db != 0.0 || !c.gain_env.is_empty()) && !bypassed.contains(&c.id);
+        let clips: Vec<Clip> = tr.clips().iter().filter(has_gain).cloned().collect();
         if clips.is_empty() {
             continue;
         }

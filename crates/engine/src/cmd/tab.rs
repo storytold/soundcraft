@@ -144,7 +144,9 @@ fn transient(
 
 /// The transients of track `t` in `around`, from the cache when nothing there has changed.
 fn analysed(s: &Session, t: TrackId, around: Range) -> Vec<Samples> {
-    let clips: Vec<Clip> = s.track(t).map_or_else(Vec::new, |tr| tr.clips().iter().filter(|c| c.range().overlaps(&around)).cloned().collect());
+    // As they are heard, so that bypassing a clip gain counts as a change.
+    let heard = |c: &Clip| soundcraft_mix::without_bypassed_gain(s, c).unwrap_or_else(|| c.clone());
+    let clips: Vec<Clip> = s.track(t).map_or_else(Vec::new, |tr| tr.clips().iter().filter(|c| c.range().overlaps(&around)).map(heard).collect());
     let audio: Vec<Weak<SourceAudio>> = clips
         .iter()
         .filter_map(|c| if let ClipContent::Audio { source, .. } = c.content { s.pool.get(source).map(Arc::downgrade) } else { None })

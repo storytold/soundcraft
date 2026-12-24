@@ -90,6 +90,7 @@ mod panic_probe {
 
 #[cfg(test)]
 pub(crate) use clap::leave_out_system_plugin_folders;
+pub use clip::selected_gain_is_bypassed;
 pub use clip_more::is_looped;
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 pub use file::bounce_job;

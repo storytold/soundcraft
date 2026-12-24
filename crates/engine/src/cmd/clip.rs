@@ -101,24 +101,25 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("clip.gain_render", "Render", ["Clip", "Clip Gain"], None, "{clips?}", has_selection, |e, p| {
             let ids = clip_ids_param(e, p);
             let mut n = 0;
-            for id in ids {
-                if crate::io::render_clip_gain(e, "clip.gain_render", id, false)? {
+            for id in &ids {
+                if crate::io::render_clip_gain(e, "clip.gain_render", *id, false)? {
                     n += 1
                 }
             }
+            if n == 0 && ids.iter().any(|id| soundcraft_mix::clip_gain_bypassed(e.session(), *id)) {
+                return Err(bad("clip.gain_render", "the clip gain is bypassed, so there is nothing to render"));
+            }
             Ok(json!({"rendered": n}))
         }),
-        cmd!("clip.gain_bypass", "Bypass", ["Clip", "Clip Gain"], None, "{clips?}", has_selection, |e, p| {
-            let ids = clip_ids_param(e, p);
-            let s = e.session_mut();
-            for id in &ids {
-                if let Some(c) = s.find_clip_mut(*id) {
-                    c.gain_db = 0.0;
-                    c.gain_env.clear()
-                }
-            }
-            Ok(json!({}))
-        }),
+        cmd!(
+            "clip.gain_bypass",
+            "Bypass",
+            ["Clip", "Clip Gain"],
+            None,
+            "{clips?, value?} — bypass the clips' gain but keep it, or make it count again",
+            has_selection,
+            gain_bypass
+        ),
         cmd!("clip.identify_sync_point", "Identify Sync Point", ["Clip"], Some("Cmd+,"), "{clip?, at?}", has_selection, |e, p| {
             let at = position_param(e, "clip.identify_sync_point", p, "at")?.unwrap_or(e.session().edit.selection.start);
             let ids = clip_ids_param(e, p);
@@ -411,6 +412,33 @@ fn gain(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"clips": ids.len()}))
+}
+
+/// The clips among `ids` with a clip gain to bypass, or one that is bypassed.
+fn with_gain(s: &soundcraft_model::Session, ids: Vec<ClipId>) -> Vec<ClipId> {
+    let has_gain = |c: &soundcraft_model::Clip| c.is_audio() && (c.gain_db != 0.0 || !c.gain_env.is_empty());
+    ids.into_iter().filter(|id| soundcraft_mix::clip_gain_bypassed(s, *id) || s.find_clip(*id).is_some_and(|(_, c)| has_gain(c))).collect()
+}
+
+/// Whether the clip gain of the selected clips is bypassed: all of it, where some have none.
+pub fn selected_gain_is_bypassed(e: &Engine) -> bool {
+    let s = e.session();
+    let clips = with_gain(s, clip_ids_param(e, &json!({})));
+    !clips.is_empty() && clips.iter().all(|id| soundcraft_mix::clip_gain_bypassed(s, *id))
+}
+
+fn gain_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
+    let s = e.session();
+    let ids = with_gain(s, clip_ids_param(e, p));
+    if ids.is_empty() {
+        return Err(bad("clip.gain_bypass", "the clip has no clip gain"));
+    }
+    let on = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !ids.iter().all(|id| soundcraft_mix::clip_gain_bypassed(s, *id)));
+    let s = e.session_mut();
+    for id in &ids {
+        crate::clip_effects::bypass_gain(s, *id, on);
+    }
+    Ok(json!({"bypass": on, "clips": ids.len()}))
 }
 
 /// The audio clips `p` names (or the selected ones) that span session position `at`, ends included.

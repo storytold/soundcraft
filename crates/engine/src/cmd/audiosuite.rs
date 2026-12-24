@@ -187,7 +187,10 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         nc.clamp_fades();
         // The render already has the clip's stretch applied; keeping it would stretch the new file again.
         nc.stretch = 1.0;
-        if !keeps_gain {
+        if soundcraft_mix::clip_gain_bypassed(s, id) {
+            // It isn't in the new audio, so the clip keeps it, bypassed, fitted to the new length.
+            fit_gain_line(&mut nc, &clip, name == "reverse");
+        } else if !keeps_gain {
             nc.gain_db = 0.0;
             nc.gain_env.clear();
         }
@@ -195,6 +198,26 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         done += 1;
     }
     Ok(json!({"processed": done, "process": name}))
+}
+
+/// Stretch the gain line `c` has from `old` to the length of `c`, turned around with `reverse`.
+fn fit_gain_line(c: &mut Clip, old: &Clip, reverse: bool) {
+    if old.gain_env.is_empty() {
+        return;
+    }
+    if reverse {
+        let last = old.length.saturating_sub(1);
+        c.gain_env = old.gain_env.iter().rev().map(|&(at, db)| (last.saturating_sub(at), db)).filter(|p| p.0 >= 0).collect();
+        // The points at or past the old end are gone: the level there starts the line.
+        if c.gain_env.first().is_none_or(|p| p.0 > 0) {
+            c.gain_env.insert(0, (0, old.env_db_at(last)));
+        }
+    }
+    let scale = c.length as f64 / old.length.max(1) as f64;
+    for (at, _) in &mut c.gain_env {
+        *at = soundcraft_time::to_samples(*at as f64 * scale);
+    }
+    c.gain_env.dedup_by_key(|p| p.0);
 }
 
 /// Fill `r` on each selected audio track with a new clip from the generator `name`, over

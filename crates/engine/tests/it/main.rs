@@ -8,6 +8,7 @@ mod bounce;
 mod clap_e2e;
 mod cleanq_solo;
 mod clip_effects;
+mod clip_gain_bypass;
 mod commit_mix;
 mod commit_multichannel;
 mod consolidate_selection;

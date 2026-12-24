@@ -654,6 +654,54 @@ fn draw_crossfade_tail(cl: &ClipLane<'_>, g: &ClipGeom<'_>) {
     }
 }
 
+/// A bypassed clip gain line: dashed, its breakpoints hollow.
+fn draw_bypassed_gain_line(painter: &egui::Painter, pts: &[Pos2], breakpoints: usize, g: &ClipGeom<'_>) {
+    for (from, to, selected) in g.spans().into_iter().filter(|(from, to, _)| to > from) {
+        let p = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_x_y_ranges(from..=to, g.r.y_range())));
+        let mut strokes = vec![Stroke::new(1.0, if selected { MARK_CORE } else { mark_ink(GAIN_LINE_ALPHA) })];
+        if selected {
+            strokes.insert(0, Stroke::new(3.0, MARK_HALO));
+        }
+        for stroke in strokes {
+            p.extend(dashes(pts, p.clip_rect().x_range(), stroke));
+            for at in pts.iter().skip(1).take(breakpoints) {
+                p.circle_stroke(*at, 2.5, stroke);
+            }
+        }
+    }
+}
+
+/// The dashes of the line through `pts` that show within `shown`. A long clip zoomed in is millions of points wide, so
+/// those off screen are never made. Each segment's dashes count from its own start, so they stay put on the clip while
+/// the view scrolls.
+fn dashes(pts: &[Pos2], shown: egui::Rangef, stroke: Stroke) -> Vec<Shape> {
+    const DASH: f32 = 5.0;
+    const GAP: f32 = 4.0;
+    let mut shapes = Vec::new();
+    for w in pts.windows(2) {
+        let [a, b] = *w else { continue };
+        if a.x.max(b.x) < shown.min || a.x.min(b.x) > shown.max {
+            continue;
+        }
+        // In f64: an f32 is off by several points at the far end of a long clip.
+        let (ax, ay) = (f64::from(a.x), f64::from(a.y));
+        let (dx, dy) = (f64::from(b.x) - ax, f64::from(b.y) - ay);
+        let length = dx.hypot(dy);
+        let along = |x: f32| if dx == 0.0 { None } else { Some(((f64::from(x) - ax) / dx * length).clamp(0.0, length)) };
+        let (from, to) = match (along(shown.min), along(shown.max)) {
+            (Some(p), Some(q)) => (p.min(q), p.max(q)),
+            _ => (0.0, length),
+        };
+        let period = f64::from(DASH + GAP);
+        let from = (from / period).floor() * period;
+        if length > 0.0 {
+            let at = |d: f64| pos2((ax + dx * (d / length)) as f32, (ay + dy * (d / length)) as f32);
+            shapes.extend(Shape::dashed_line(&[at(from), at(to)], stroke, DASH, GAP));
+        }
+    }
+    shapes
+}
+
 /// The clip gain line and its icon.
 fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let ClipLane { painter, s, track, tl, lane, .. } = *cl;
@@ -664,16 +712,20 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         let pts = super::gain_line::line_points(s, tl, clip, body_r);
         // Breakpoints a trim has left past the clip's edges stay in the envelope but draw nothing.
         let painter = painter.with_clip_rect(body_r.intersect(painter.clip_rect()));
-        // Each part of the clip takes the ink that reads on its body.
-        for p in pts.iter().skip(1).take(clip.gain_env.len()) {
-            if g.covered.is_some_and(|(a, b)| (a..=b).contains(&p.x)) {
-                painter.circle_filled(*p, 3.5, MARK_HALO);
-                painter.circle_filled(*p, 2.5, MARK_CORE);
-            } else {
-                painter.circle_filled(*p, 2.5, mark_ink(GAIN_LINE_ALPHA));
+        if soundcraft_mix::clip_gain_bypassed(s, clip.id) {
+            draw_bypassed_gain_line(&painter, &pts, clip.gain_env.len(), g);
+        } else {
+            // Each part of the clip takes the ink that reads on its body.
+            for p in pts.iter().skip(1).take(clip.gain_env.len()) {
+                if g.covered.is_some_and(|(a, b)| (a..=b).contains(&p.x)) {
+                    painter.circle_filled(*p, 3.5, MARK_HALO);
+                    painter.circle_filled(*p, 2.5, MARK_CORE);
+                } else {
+                    painter.circle_filled(*p, 2.5, mark_ink(GAIN_LINE_ALPHA));
+                }
             }
+            g.mark_line(&painter, pts, 1.0, GAIN_LINE_ALPHA);
         }
-        g.mark_line(&painter, pts, 1.0, GAIN_LINE_ALPHA);
     }
     if !dim && let Some((icon, galley, pill)) = gain_pill(painter, s, tl, lane, clip) {
         // The icon and its value sit on a pill like the name's, so they read on any body.
@@ -690,7 +742,8 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
 /// The clip gain icon's rect, its value's text and the pill they sit on, when the icon shows.
 fn gain_pill(painter: &egui::Painter, s: &Session, tl: Rect, lane: Rect, clip: &Clip) -> Option<(Rect, Arc<egui::Galley>, Rect)> {
     let icon = clip_gain_icon(s, tl, lane, clip)?;
-    let galley = painter.layout_no_wrap(format!("{:+.1} dB", clip.gain_db), regular(9.5), Color32::WHITE);
+    let off = if soundcraft_mix::clip_gain_bypassed(s, clip.id) { format!(", {}", crate::localization::text("off")) } else { String::new() };
+    let galley = painter.layout_no_wrap(format!("{:+.1} dB{off}", clip.gain_db), regular(9.5), Color32::WHITE);
     let pill = Rect::from_min_max(pos2(icon.min.x - 2.0, icon.min.y - 1.0), pos2(icon.max.x + 3.0 + galley.size().x + PILL_PAD, icon.max.y + 1.0));
     Some((icon, galley, pill))
 }

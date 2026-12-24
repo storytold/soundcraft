@@ -78,7 +78,7 @@ fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
             return Some(format!("{family}.{{id}}.{suffix}"));
         }
     }
-    for family in ["clip.bpm", "clip.len0", "clip.pitch", "clip_fx.bypass"] {
+    for family in ["clip.bpm", "clip.len0", "clip.pitch", "clip_fx.bypass", "clip_gain.bypass"] {
         if key == format!("{family}.{}", id.0) {
             return Some(format!("{family}.{{id}}"));
         }
@@ -89,7 +89,7 @@ fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
 /// The families of per-clip metadata whose keys are `<family>.<clip>.<setting>`.
 const PREFIXED_FAMILIES: [&str; 2] = ["clip_fx", "elastic"];
 /// The families whose key is `<family>.<clip>`.
-const EXACT_FAMILIES: [&str; 4] = ["clip.bpm", "clip.len0", "clip.pitch", "clip_fx.bypass"];
+const EXACT_FAMILIES: [&str; 5] = ["clip.bpm", "clip.len0", "clip.pitch", "clip_fx.bypass", "clip_gain.bypass"];
 
 /// The keys of `edit.values` that belong to clip `id` (those `metadata_suffix` accepts), looked up by prefix, so the
 /// work depends on the clip's own entries and not on the size of the session's metadata.
@@ -123,7 +123,7 @@ fn clip_flag_keys(s: &Session, id: ClipId) -> Vec<&String> {
 }
 
 fn metadata_owner(key: &str) -> Option<u64> {
-    for prefix in ["clip_fx.bypass.", "clip.bpm.", "clip.len0.", "clip.pitch."] {
+    for prefix in ["clip_fx.bypass.", "clip_gain.bypass.", "clip.bpm.", "clip.len0.", "clip.pitch."] {
         if let Some(rest) = key.strip_prefix(prefix) {
             return rest.parse().ok();
         }
@@ -250,8 +250,9 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
         return Ok(());
     }
     // Per-clip effect, elastic and saved-performance settings describe the whole clip,
-    // so a piece can't carry them.
-    if s.midi_originals.contains_key(&c.id.0) || !clip_value_keys(s, c.id).is_empty() || !clip_flag_keys(s, c.id).is_empty() {
+    // so a piece can't carry them. A bypassed clip gain holds for any piece.
+    let whole_clip = clip_flag_keys(s, c.id).iter().any(|key| !key.starts_with("clip_gain.bypass."));
+    if s.midi_originals.contains_key(&c.id.0) || !clip_value_keys(s, c.id).is_empty() || whole_clip {
         return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be copied or split safely"));
     }
     Ok(())
@@ -633,7 +634,8 @@ fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget)
     let (points, bytes, metadata, metadata_bytes) = clip_cost(s, c)?;
     let touched = if shuffle { end > destination.start && c.start < limit } else { c.range().overlaps(&destination) };
     // The clip stays once; a touched one may be split into two pieces. The session already holds its
-    // metadata (a split piece carries none), so only the copies add entries and their bytes.
+    // metadata (a split piece carries at most its gain bypass, which `map_metadata` counts), so only
+    // the copies add entries and their bytes.
     let pieces = if touched { 2 } else { 1 };
     budget.charge(pieces, points.saturating_mul(pieces), bytes.saturating_mul(pieces), 0, 1)?;
     if let Some(piece) = c.range().intersect(&range) {
