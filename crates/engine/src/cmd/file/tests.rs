@@ -1451,6 +1451,35 @@ fn a_template_over_the_open_session_leaves_it_with_unsaved_changes() {
     assert_eq!(back.session().all_clips().count(), e.session().all_clips().count());
 }
 
+/// Every other export, and a track preset, that is given the open session's own file does the same.
+#[test]
+fn a_midi_text_score_clip_or_preset_file_over_the_open_session_leaves_it_with_unsaved_changes() {
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+    e.execute("edit.select", &json!({"tracks": ["Kick"], "clips": [clip.0]})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("Song.scraft");
+    e.execute("session.save_as", &json!({"path": own})).unwrap();
+    for id in [
+        "file.export_midi",
+        "file.export_session_text",
+        "file.export_sibelius",
+        "file.send_to_sibelius",
+        "file.print_score",
+        "file.export_clip_groups",
+        "track.save_preset",
+    ] {
+        e.execute(id, &json!({"path": dir.path().join(format!("{id}.out"))})).unwrap();
+        assert!(!e.is_dirty(), "{id}: a file of its own changes nothing here");
+        e.execute(id, &json!({"path": own, "replace": true})).unwrap();
+        assert!(e.is_dirty(), "{id}: its file is not the session now");
+        e.execute("session.save", &json!({})).unwrap();
+        assert!(!e.is_dirty(), "{id}: a save writes the whole session again");
+        let mut back = Engine::default();
+        assert!(crate::io::open_session(&mut back, &own).unwrap().is_empty(), "{id}");
+    }
+}
+
 #[test]
 fn selected_tracks_as_new_session_drops_the_markers_of_tracks_it_leaves_out() {
     let mut e = crate::demo::demo_engine();

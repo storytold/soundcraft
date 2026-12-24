@@ -137,6 +137,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let only = if p.get("tracks").is_some() || p.get("track").is_some() { Some(tracks_param(e, "file.export_midi", p)?) } else { None };
             let bytes = crate::io::export_midi(e, only.as_deref())?;
             crate::io::write_file(&path, &bytes)?;
+            e.wrote_other_session(std::path::Path::new(&path));
             Ok(json!({"path": path, "bytes": bytes.len()}))
         }),
         cmd!(noundo "file.export_session_text", "Session Info as Text...", ["File", "Export"], None, "{path?, replace?: false}", always, |e, p| {
@@ -144,6 +145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if let Some(path) = str_param(p, "path") {
                 refuse_replacing(e, "file.export_session_text", std::path::Path::new(path), p)?;
                 crate::io::write_file(path, text.as_bytes())?;
+                e.wrote_other_session(std::path::Path::new(path));
             }
             Ok(json!({"text": text}))
         }),
@@ -213,6 +215,7 @@ pub fn specs() -> Vec<CommandSpec> {
             refuse_replacing(e, "file.export_clip_groups", &crate::io::written_file("file.export_clip_groups", &path), p)?;
             let ids = clip_ids_param(e, p);
             let n = crate::clip_group_file::export(e, &ids, &path)?;
+            e.wrote_other_session(&crate::clip_group_file::with_extension(&path));
             Ok(json!({"path": path, "clips": n}))
         }),
         cmd!("file.import_clip_groups", "Clip Groups...", ["File", "Import"], None, "{path, track?: first target track, at?}", always, |e, p| {
@@ -647,6 +650,7 @@ fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> 
         None => std::env::temp_dir().join(format!("{}.{ext}", crate::io::sanitize_name(&setup.title))).to_string_lossy().to_string(),
     };
     crate::io::write_file(&path, text.as_bytes())?;
+    e.wrote_other_session(std::path::Path::new(&path));
     let measures = parts.iter().map(|p| p.measures.len()).max().unwrap_or(0);
     Ok(json!({"path": path, "parts": parts.len(), "measures": measures}))
 }
