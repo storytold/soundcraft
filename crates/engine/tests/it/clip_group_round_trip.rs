@@ -251,11 +251,20 @@ fn a_trimmed_midi_clip_in_a_group_plays_the_same_notes_wherever_it_starts() {
         let first = e.session().tracks[0].clips()[0].clone();
         assert_eq!(played(e.session(), &first), 2);
         export(&mut e, &path, &[first.id]);
-        for (bpm, at) in [(60.0, 0), (97.0, 13), (60.0, 31)] {
+        for (bpm, at) in [(60.0, 0), (97.0, 13), (60.0, 31), (20.0, 0), (300.0, 7)] {
             let mut n = Engine::default();
             n.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
             let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": at})).unwrap();
             assert_eq!(played(n.session(), &placed(&n, &r)[0]), 2, "{bpm} BPM, {off} samples off, at {at}");
+        }
+        // One sample more, and the note at the edge is heard.
+        e.execute("edit.trim_clip", &json!({"clip": clip, "end": end + 1})).unwrap();
+        e.execute("file.export_clip_groups", &json!({"path": path, "clips": [clip], "replace": true})).unwrap();
+        for bpm in [20.0, 97.0, 300.0] {
+            let mut n = Engine::default();
+            n.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+            assert_eq!(played(n.session(), &placed(&n, &r)[0]), 3, "{bpm} BPM, {off} samples off, with the note at the edge");
         }
     }
 }

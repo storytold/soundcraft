@@ -62,11 +62,18 @@ struct Beats {
 impl Beats {
     fn of(s: &Session, c: &Clip, origin: Samples) -> Beats {
         let tick = |at| s.tempo.samples_to_ticks_f(at, s.sample_rate);
-        Beats {
-            start: tick(c.start) - tick(origin),
-            end: tick(c.end()) - tick(origin),
-            heard: tick(c.end()) - s.tempo.samples_to_ticks(c.start, s.sample_rate) as f64,
+        let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+        let mut heard = tick(c.end()) - base as f64;
+        // A tick falls between samples and plays on the nearest one, so the end can be just past a tick that isn't heard, or
+        // just before one that is. At a slower tempo that would grow to whole samples.
+        let near = heard.round();
+        let plays = s.tempo.tick_to_samples(base.saturating_add(near as i64), s.sample_rate) < c.end();
+        if plays && heard <= near {
+            heard = near + 0.001;
+        } else if !plays && heard > near {
+            heard = near;
         }
+        Beats { start: tick(c.start) - tick(origin), end: tick(c.end()) - tick(origin), heard }
     }
 
     /// From a file, so any number can be there.
@@ -141,7 +148,11 @@ fn on_its_beats(c: &mut Clip, beats: Beats, at: Samples, fit: Fit, s: &Session) 
     }
     // Playback counts the events from here.
     let base = s.tempo.samples_to_ticks(start, s.sample_rate);
-    let uncut = place(base as f64 + beats.heard);
+    let whole = beats.heard.floor();
+    let [before, after] = [0, 1].map(|n| s.tempo.tick_to_samples(base.saturating_add(whole as i64 + n), s.sample_rate));
+    // Rounded up, so a tick just before the end is still inside the clip.
+    let part = ((beats.heard - whole) * after.saturating_sub(before) as f64).ceil();
+    let uncut = before.saturating_add(soundcraft_time::to_samples(part));
     let end = uncut.min(limit);
     let was = c.length.max(1);
     (c.start, c.length) = (start, end.saturating_sub(start).max(1));
@@ -156,9 +167,9 @@ fn on_its_beats(c: &mut Clip, beats: Beats, at: Samples, fit: Fit, s: &Session) 
         free = x.saturating_add(1);
     }
     let ClipContent::Midi { sequence } = &c.content else { return false };
-    // On its beats, a clip gives up less than a tick to the one it touches.
+    // Even on its beats, a clip can give up a part of a tick to the one it touches.
     let lost = |tick| (end..uncut).contains(&s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate));
-    matches!(fit, Fit::Until(_)) && sequence.notes.iter().any(|n| lost(n.start))
+    sequence.notes.iter().any(|n| lost(n.start))
 }
 
 /// Write the clips `ids` (grouped by track) to `path`. Returns the number of clips written.
