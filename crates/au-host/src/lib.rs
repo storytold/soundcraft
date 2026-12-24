@@ -25,6 +25,9 @@
 //!
 //! Host callbacks report the session's tempo, meter, position and play state.
 //!
+//! Parameter text and the current value are available on the UI thread through the editor handle
+//! while the unit renders.
+//!
 //! Editors: a unit that names a Cocoa view (`kAudioUnitProperty_CocoaUI`) has one. The view
 //! comes from its `AUCocoaUIBase` factory and only ever lives inside a host `NSWindow` (titled and
 //! closable, floating above the app); the window follows the view's size. [`Plugin::editor`]
@@ -209,11 +212,17 @@ mod api {
     pub fn rescan() -> Vec<AuDescriptor> {
         registry::rescan()
     }
+    pub fn listings() -> u64 {
+        registry::listings()
+    }
     pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, AuError> {
         registry::instantiate(id)
     }
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
+    }
+    pub fn preset_codes(data: &[u8]) -> Option<[u32; 3]> {
+        crate::ffi::preset_codes(data)
     }
 }
 
@@ -227,12 +236,23 @@ mod api {
     pub fn rescan() -> Vec<AuDescriptor> {
         Vec::new()
     }
+    pub fn listings() -> u64 {
+        0
+    }
     pub fn instantiate(_id: &str) -> Result<Box<dyn Plugin>, AuError> {
         Err(AuError::Unsupported)
     }
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
         None
     }
+    pub fn preset_codes(_data: &[u8]) -> Option<[u32; 3]> {
+        None
+    }
+}
+
+/// The id of the plugin an `.aupreset` file (a saved state, [`Plugin::load_state`]) is for; `None` when it isn't one.
+pub fn preset_id(data: &[u8]) -> Option<String> {
+    api::preset_codes(data).map(|[ty, subtype, manufacturer]| format_id(ty, subtype, manufacturer))
 }
 
 /// Every hostable Audio Unit registered on the system (effects, music effects, instruments).
@@ -244,6 +264,12 @@ pub fn scan() -> Vec<AuDescriptor> {
 /// Forgets the cached scan (and remembered failures) and lists again.
 pub fn rescan() -> Vec<AuDescriptor> {
     api::rescan()
+}
+
+/// How many times the system's Audio Units have been listed since the process started: once for
+/// the first `scan`, once more for each `rescan`. Zero: no list has been made yet.
+pub fn listings() -> u64 {
+    api::listings()
 }
 
 /// Creates a plugin by `au:<type>:<subtype>:<manufacturer>`, prepared for 48 kHz stereo with

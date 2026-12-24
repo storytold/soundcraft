@@ -7,7 +7,7 @@
 //! are re-pointed before each render.
 
 use soundcraft_dsp::Transport;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -29,6 +29,7 @@ const MAX_COMPONENTS: usize = 4096;
 const MAX_VALUE_STRINGS: CFIndex = 256;
 /// Largest state blob accepted or produced.
 const MAX_STATE: usize = 64 << 20;
+const CF_NUMBER_SINT64: CFIndex = 4;
 /// Longest CFString converted (bytes).
 const MAX_STRING: CFIndex = 4096;
 /// Most parameter edits queued between two editor idles (extra edits are dropped).
@@ -48,6 +49,9 @@ const PROP_PARAMETER_VALUE_STRINGS: u32 = 16;
 const PROP_TAIL_TIME: u32 = 20;
 const PROP_SET_RENDER_CALLBACK: u32 = 23;
 const PROP_HOST_CALLBACKS: u32 = 27;
+const PROP_OFFLINE_RENDER: u32 = 37;
+const PROP_PARAMETER_STRING_FROM_VALUE: u32 = 33;
+const PROP_PARAMETER_VALUE_FROM_STRING: u32 = 38;
 const PROP_COCOA_UI: u32 = 31;
 
 const SCOPE_GLOBAL: u32 = 0;
@@ -325,6 +329,20 @@ struct AudioUnitParameterInfo {
     flags: u32,
 }
 
+#[repr(C)]
+struct AudioUnitParameterStringFromValue {
+    in_param_id: u32,
+    in_value: *const f32,
+    out_string: CFTypeRef,
+}
+
+#[repr(C)]
+struct AudioUnitParameterValueFromString {
+    in_param_id: u32,
+    in_string: CFTypeRef,
+    out_value: f32,
+}
+
 /// `AudioUnitParameter`: one parameter of one unit, as parameter listeners name it.
 #[repr(C)]
 struct AudioUnitParameter {
@@ -426,6 +444,16 @@ assert_ffi_layout!(AudioUnitParameterInfo, size = 104, align = 8, {
     default_value = 92,
     flags = 96,
 });
+assert_ffi_layout!(AudioUnitParameterStringFromValue, size = 24, align = 8, {
+    in_param_id = 0,
+    in_value = 8,
+    out_string = 16,
+});
+assert_ffi_layout!(AudioUnitParameterValueFromString, size = 24, align = 8, {
+    in_param_id = 0,
+    in_string = 8,
+    out_value = 16,
+});
 
 #[link(name = "AudioToolbox", kind = "framework")]
 unsafe extern "C" {
@@ -474,6 +502,10 @@ unsafe extern "C" {
     fn CFStringGetLength(s: CFTypeRef) -> CFIndex;
     fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
     fn CFStringGetCString(s: CFTypeRef, buffer: *mut c_char, size: CFIndex, encoding: u32) -> u8;
+    fn CFStringCreateWithBytes(alloc: CFTypeRef, bytes: *const u8, count: CFIndex, encoding: u32, is_external_representation: u8) -> CFTypeRef;
+    fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(n: CFTypeRef, number_type: CFIndex, value: *mut i64) -> u8;
     fn CFArrayGetCount(a: CFTypeRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(a: CFTypeRef, i: CFIndex) -> CFTypeRef;
     fn CFDataCreate(alloc: CFTypeRef, bytes: *const u8, length: CFIndex) -> CFTypeRef;
@@ -527,9 +559,15 @@ pub struct RawComponent {
     pub version: u32,
 }
 
-/// Every component of type `ty` that can be instantiated synchronously.
+fn component_query(ty: u32, apple_only: Option<&OsStr>) -> AudioComponentDescription {
+    let manufacturer = if apple_only == Some(OsStr::new("1")) { u32::from_be_bytes(*b"appl") } else { 0 };
+    AudioComponentDescription { component_type: ty, component_manufacturer: manufacturer, ..Default::default() }
+}
+
+/// Every synchronous component of type `ty` admitted by the process's discovery policy.
 pub fn components(ty: u32) -> Vec<RawComponent> {
-    let desc = AudioComponentDescription { component_type: ty, ..Default::default() };
+    let apple_only = std::env::var_os("SOUNDCRAFT_AU_APPLE_ONLY");
+    let desc = component_query(ty, apple_only.as_deref());
     let mut out = Vec::new();
     let mut comp: AudioComponent = ptr::null_mut();
     for _ in 0..MAX_COMPONENTS {
@@ -551,7 +589,11 @@ pub fn components(ty: u32) -> Vec<RawComponent> {
         };
         let full = if ns == 0 { cf_string(name) } else { String::new() };
         release(name);
-        if ds != 0 || d.component_type != ty || d.component_flags & K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC != 0 {
+        if ds != 0
+            || d.component_type != ty
+            || (desc.component_manufacturer != 0 && d.component_manufacturer != desc.component_manufacturer)
+            || d.component_flags & K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC != 0
+        {
             continue;
         }
         out.push(RawComponent { ty, subtype: d.component_sub_type, manufacturer: d.component_manufacturer, name: full, version });
@@ -637,6 +679,9 @@ pub struct Instance {
     abl: AudioBufferList,
     has_input: bool,
     initialized: bool,
+    /// What the unit was last told about rendering offline; `None` until it is told, so playback
+    /// never writes the property.
+    offline: Option<bool>,
     channels: usize,
     max_frames: usize,
     sample_rate: f64,
@@ -649,6 +694,13 @@ pub struct Instance {
 // contract keeps on one thread at a time. The input state and host time are owned exclusively by
 // it (the host time is all atomics).
 unsafe impl Send for Instance {}
+
+/// Whether parameter text may go to the unit: not empty, no embedded NUL (as CLAP and VST3
+/// refuse), and at most 256 Unicode scalars, counted only as far as the 257th so a huge string
+/// is not scanned to the end.
+fn param_text_fits(text: &str) -> bool {
+    !text.is_empty() && !text.contains('\0') && text.chars().nth(256).is_none()
+}
 
 impl Instance {
     /// Creates (but does not initialize) the component `(ty, subtype, manufacturer)`.
@@ -683,6 +735,7 @@ impl Instance {
             has_input,
             link: std::sync::Arc::new(StateLink::new(unit)),
             initialized: false,
+            offline: None,
             channels: 0,
             max_frames: 0,
             sample_rate: 48_000.0,
@@ -739,6 +792,19 @@ impl Instance {
         self.set_property(PROP_STREAM_FORMAT, scope, 0, &asbd)
     }
 
+    /// Tells the unit whether it renders offline (a bounce) or in realtime, now and again each
+    /// time `configure` has uninitialized it (a unit may refuse the write while initialized).
+    /// False when the unit refuses it now, or has no such setting; it then renders the same way
+    /// either way.
+    pub fn set_offline(&mut self, offline: bool) -> bool {
+        self.offline = Some(offline);
+        self.write_offline(offline)
+    }
+
+    fn write_offline(&self, offline: bool) -> bool {
+        self.set_property(PROP_OFFLINE_RENDER, SCOPE_GLOBAL, 0, &u32::from(offline)) == 0
+    }
+
     /// (Re)configures and initializes the unit for `sample_rate`, `max_frames`-frame slices and
     /// (preferably) `channels` channels on its main input and output buses. Returns the channel
     /// count it accepted. Not realtime-safe (allocates the buffers).
@@ -747,6 +813,9 @@ impl Instance {
             // SAFETY: the unit is live and initialized.
             unsafe { AudioUnitUninitialize(self.unit) };
             self.initialized = false;
+        }
+        if let Some(offline) = self.offline {
+            let _ = self.write_offline(offline);
         }
         self.max_frames = 0;
         let mf = max_frames.clamp(1, MAX_SLICE);
@@ -885,15 +954,20 @@ impl Instance {
     }
 
     pub fn get_param(&self, id: u32) -> Option<f32> {
-        let mut v = 0f32;
-        // SAFETY: the unit is live; `v` is a local `f32`.
-        let st = unsafe { AudioUnitGetParameter(self.unit, id, SCOPE_GLOBAL, 0, &mut v) };
-        (st == 0 && v.is_finite()).then_some(v)
+        unit_param(self.unit, id)
     }
 
     pub fn set_param(&self, id: u32, value: f32) -> bool {
         // SAFETY: the unit is live; the call only takes plain values.
         unsafe { AudioUnitSetParameter(self.unit, id, SCOPE_GLOBAL, 0, value, 0) == 0 }
+    }
+
+    pub fn value_text(&self, id: u32, value: f32) -> Option<String> {
+        unit_value_text(self.unit, id, value)
+    }
+
+    pub fn value_from_text(&self, id: u32, text: &str) -> Option<f32> {
+        unit_value_from_text(self.unit, id, text)
     }
 
     /// The global-scope parameters.
@@ -984,28 +1058,128 @@ impl Instance {
     /// Restores a blob from [`StateLink::save_state`] (hostile input: parsed by CoreFoundation,
     /// must be a dictionary, and the unit validates it).
     pub fn load_state(&self, bytes: &[u8]) -> bool {
-        if bytes.is_empty() || bytes.len() > MAX_STATE {
-            return false;
-        }
-        // SAFETY: `bytes` is a live slice of `len` bytes (copied by CFDataCreate).
-        let data = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
-        if data.is_null() {
-            return false;
-        }
-        let mut err: CFTypeRef = ptr::null();
-        // SAFETY: `data` is a live CFData; the format out pointer may be null; `err` is local.
-        let plist = unsafe { CFPropertyListCreateWithData(ptr::null(), data, 0, ptr::null_mut(), &mut err) };
-        release(err);
-        release(data);
-        if plist.is_null() {
-            return false;
-        }
-        // SAFETY: `plist` is a live CF object we own.
-        let is_dict = unsafe { CFGetTypeID(plist) == CFDictionaryGetTypeID() };
-        let st = if is_dict { self.set_property(PROP_CLASS_INFO, SCOPE_GLOBAL, 0, &plist) } else { -50 };
+        let Some(plist) = class_info(bytes) else { return false };
+        let st = self.set_property(PROP_CLASS_INFO, SCOPE_GLOBAL, 0, &plist);
         release(plist);
         st == 0
     }
+}
+
+/// The property list dictionary in `bytes`, which the caller releases.
+fn class_info(bytes: &[u8]) -> Option<CFTypeRef> {
+    if bytes.is_empty() || bytes.len() > MAX_STATE {
+        return None;
+    }
+    // SAFETY: `bytes` is a live slice of `len` bytes (copied by CFDataCreate).
+    let data = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
+    if data.is_null() {
+        return None;
+    }
+    let mut err: CFTypeRef = ptr::null();
+    // SAFETY: `data` is a live CFData; the format out pointer may be null; `err` is local.
+    let plist = unsafe { CFPropertyListCreateWithData(ptr::null(), data, 0, ptr::null_mut(), &mut err) };
+    release(err);
+    release(data);
+    if plist.is_null() {
+        return None;
+    }
+    // SAFETY: `plist` is a live CF object we own.
+    if unsafe { CFGetTypeID(plist) == CFDictionaryGetTypeID() } {
+        return Some(plist);
+    }
+    release(plist);
+    None
+}
+
+/// The type, subtype and manufacturer codes a `ClassInfo` names (`AudioUnitProperties.h`: `kAUPresetTypeKey` and on).
+pub fn preset_codes(bytes: &[u8]) -> Option<[u32; 3]> {
+    let plist = class_info(bytes)?;
+    let codes = ["type", "subtype", "manufacturer"].map(|key| {
+        // SAFETY: CoreFoundation copies the live UTF-8 byte slice into a new CFString.
+        let name = unsafe { CFStringCreateWithBytes(ptr::null(), key.as_ptr(), key.len() as CFIndex, CF_STRING_ENCODING_UTF8, 0) };
+        if name.is_null() {
+            return None;
+        }
+        let mut code = 0i64;
+        // SAFETY: `plist` is a live dictionary and `name` a live string; the value is borrowed from `plist`, checked to
+        // be a number before it is read, and `code` is the 64-bit integer `CF_NUMBER_SINT64` asks for.
+        let read = unsafe {
+            let value = CFDictionaryGetValue(plist, name);
+            !value.is_null() && CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, CF_NUMBER_SINT64, &mut code) != 0
+        };
+        release(name);
+        read.then_some(code as u32)
+    });
+    release(plist);
+    let [ty, subtype, manufacturer] = codes;
+    Some([ty?, subtype?, manufacturer?])
+}
+
+/// Current global-scope value. `unit` must still be alive for the call: an [`Instance`] uses its
+/// own unit, and [`StateLink`] holds its mutex until this returns.
+fn unit_param(unit: AudioUnit, id: u32) -> Option<f32> {
+    let mut v = 0f32;
+    // SAFETY: `unit` stays live for this call. The instance calls this on its own unit. A state
+    // link holds the mutex `Instance::drop` takes before it disposes the unit, so the pointer
+    // cannot be disposed under this call. `v` is a local `f32`.
+    let st = unsafe { AudioUnitGetParameter(unit, id, SCOPE_GLOBAL, 0, &mut v) };
+    (st == 0 && v.is_finite()).then_some(v)
+}
+
+/// The unit's own text for a value. `unit` must still be alive for the call (see [`unit_param`]).
+fn unit_value_text(unit: AudioUnit, id: u32, value: f32) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    let mut request = AudioUnitParameterStringFromValue { in_param_id: id, in_value: &value, out_string: ptr::null() };
+    let mut size = std::mem::size_of::<AudioUnitParameterStringFromValue>() as u32;
+    // SAFETY: the property uses the SDK-documented struct layout; `request` and `size` are
+    // writable locals. `unit` stays live for the same reason as [`unit_param`]. A non-null
+    // `out_string` is an owned CFString even when the status is an error, and is released below.
+    let status = unsafe {
+        AudioUnitGetProperty(
+            unit,
+            PROP_PARAMETER_STRING_FROM_VALUE,
+            SCOPE_GLOBAL,
+            0,
+            (&mut request as *mut AudioUnitParameterStringFromValue).cast(),
+            &mut size,
+        )
+    };
+    let string = request.out_string;
+    let text = if status == 0 { cf_string(string) } else { String::new() };
+    release(string);
+    (status == 0 && !text.is_empty()).then_some(text)
+}
+
+/// Parses the unit's own text. Text longer than 256 scalars never reaches the unit. `unit` must
+/// still be alive for the call (see [`unit_param`]).
+fn unit_value_from_text(unit: AudioUnit, id: u32, text: &str) -> Option<f32> {
+    if !param_text_fits(text) {
+        return None;
+    }
+    // SAFETY: CoreFoundation copies the live UTF-8 byte slice into a new CFString.
+    let string = unsafe { CFStringCreateWithBytes(ptr::null(), text.as_ptr(), text.len() as CFIndex, CF_STRING_ENCODING_UTF8, 0) };
+    if string.is_null() {
+        return None;
+    }
+    let mut request = AudioUnitParameterValueFromString { in_param_id: id, in_string: string, out_value: 0.0 };
+    let mut size = std::mem::size_of::<AudioUnitParameterValueFromString>() as u32;
+    // SAFETY: the property uses the SDK-documented struct layout; `request` and `size` are
+    // writable locals and `in_string` stays live through the call. `unit` stays live for the
+    // same reason as [`unit_param`].
+    let status = unsafe {
+        AudioUnitGetProperty(
+            unit,
+            PROP_PARAMETER_VALUE_FROM_STRING,
+            SCOPE_GLOBAL,
+            0,
+            (&mut request as *mut AudioUnitParameterValueFromString).cast(),
+            &mut size,
+        )
+    };
+    release(string);
+    (status == 0 && request.out_value.is_finite()).then_some(request.out_value)
 }
 
 /// The parameter edits a listener heard, until the editor's next `idle`. Bounded: once full, an
@@ -1159,6 +1333,7 @@ unsafe impl Send for LinkedUnit {}
 /// make property and parameter calls from other threads during rendering). The audio thread never
 /// takes this lock. The instance closes the view and clears the link under its lock before it
 /// disposes of the unit, so a handle never reaches a dead unit.
+/// Every property call holds that same lock for the whole call, so a handle never reads a disposed unit.
 pub(crate) struct StateLink(std::sync::Mutex<LinkedUnit>);
 
 impl StateLink {
@@ -1199,6 +1374,34 @@ impl StateLink {
         };
         release(data);
         out
+    }
+
+    /// The current global-scope value (`None` once the instance is gone).
+    ///
+    /// The lock is held for the whole property call, as in [`Self::save_state`].
+    /// [`Instance::drop`] clears this link and then disposes the unit; dropping the guard
+    /// before `AudioUnitGetParameter` would let that dispose run while the call still uses
+    /// the pointer.
+    pub fn param_value(&self, id: u32) -> Option<f32> {
+        let g = self.lock();
+        let unit = g.unit?;
+        unit_param(unit, id)
+    }
+
+    /// The unit's own text for a value (`None` once the instance is gone). The lock is held for
+    /// the whole property call (see [`Self::param_value`]).
+    pub fn value_text(&self, id: u32, value: f32) -> Option<String> {
+        let g = self.lock();
+        let unit = g.unit?;
+        unit_value_text(unit, id, value)
+    }
+
+    /// Parses the unit's own text (`None` once the instance is gone). The lock is held for the
+    /// whole property call (see [`Self::param_value`]).
+    pub fn value_from_text(&self, id: u32, text: &str) -> Option<f32> {
+        let g = self.lock();
+        let unit = g.unit?;
+        unit_value_from_text(unit, id, text)
     }
 
     /// True when the unit names a Cocoa view (`kAudioUnitProperty_CocoaUI`). Loads nothing.
@@ -1570,7 +1773,49 @@ mod window {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parameter_text_is_refused_when_empty_with_a_nul_or_past_256_scalars() {
+        assert!(param_text_fits("12.5 ms"));
+        assert!(param_text_fits(&"é".repeat(256)), "256 scalars still fit, whatever their byte length");
+        assert!(!param_text_fits(&"é".repeat(257)));
+        assert!(!param_text_fits(""));
+        assert!(!param_text_fits("1\0"));
+    }
+
     use super::*;
+
+    /// The unit keeps the setting through initialization, and takes the other one back.
+    #[test]
+    fn a_unit_is_told_whether_it_renders_offline() {
+        let code = u32::from_be_bytes;
+        let offline = |i: &Instance| {
+            let (mut v, mut size) = (u32::MAX, std::mem::size_of::<u32>() as u32);
+            // SAFETY: the property is a `UInt32`; `v`/`size` are locals of the right types.
+            let st = unsafe { AudioUnitGetProperty(i.unit, PROP_OFFLINE_RENDER, SCOPE_GLOBAL, 0, (&mut v as *mut u32).cast(), &mut size) };
+            (st == 0).then_some(v)
+        };
+        let mut sampler = Instance::new(code(*b"aumu"), code(*b"samp"), code(*b"appl"), false).expect("AUSampler ships with macOS");
+        assert_eq!(offline(&sampler), Some(0));
+        assert!(sampler.set_offline(true));
+        sampler.configure(48_000.0, 512, 2).unwrap();
+        assert_eq!(offline(&sampler), Some(1));
+        sampler.configure(44_100.0, 256, 2).unwrap();
+        assert_eq!(offline(&sampler), Some(1), "told again when the unit is re-initialized");
+        assert!(sampler.set_offline(false));
+        assert_eq!(offline(&sampler), Some(0));
+    }
+
+    #[test]
+    fn a_cleared_state_link_answers_none_without_a_unit() {
+        let link = StateLink(std::sync::Mutex::new(LinkedUnit { unit: None, listener: None, editor: None }));
+        assert_eq!(link.param_value(1), None);
+        assert_eq!(link.value_text(1, 0.5), None);
+        assert_eq!(link.value_from_text(1, "0.5"), None);
+        link.kill();
+        assert_eq!(link.param_value(1), None);
+        assert_eq!(link.value_text(1, 0.0), None);
+        assert_eq!(link.value_from_text(1, "1"), None);
+    }
 
     #[test]
     fn host_callbacks_report_the_transport() {
@@ -1612,6 +1857,12 @@ mod tests {
         assert_eq!(std::mem::offset_of!(AudioUnitParameterInfo, cf_name_string), 72);
         assert_eq!(std::mem::offset_of!(AudioUnitParameterInfo, flags), 96);
         assert_eq!(std::mem::size_of::<AudioUnitParameterInfo>(), 104);
+        assert_eq!(std::mem::offset_of!(AudioUnitParameterStringFromValue, in_value), 8);
+        assert_eq!(std::mem::offset_of!(AudioUnitParameterStringFromValue, out_string), 16);
+        assert_eq!(std::mem::size_of::<AudioUnitParameterStringFromValue>(), 24);
+        assert_eq!(std::mem::offset_of!(AudioUnitParameterValueFromString, in_string), 8);
+        assert_eq!(std::mem::offset_of!(AudioUnitParameterValueFromString, out_value), 16);
+        assert_eq!(std::mem::size_of::<AudioUnitParameterValueFromString>(), 24);
         assert_eq!(std::mem::size_of::<AudioUnitParameter>(), 24);
     }
 
@@ -1741,5 +1992,26 @@ mod tests {
         }
         e.forget(0);
         assert_eq!(e.take(), vec![(3, 0.5)]);
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::component_query;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn apple_only_is_selected_before_catalog_lookup() {
+        const APPLE: u32 = u32::from_be_bytes(*b"appl");
+        // These are sample descriptions, not installed components. No AudioToolbox calls are needed.
+        let fixture_manufacturers = [APPLE, u32::from_be_bytes(*b"TEST")];
+        for ty in crate::SUPPORTED_TYPES {
+            let default = component_query(ty, None);
+            assert_eq!((default.component_type, default.component_manufacturer), (ty, 0));
+            let isolated = component_query(ty, Some(OsStr::new("1")));
+            let admitted = fixture_manufacturers.map(|m| isolated.component_manufacturer == m);
+            assert_eq!((isolated.component_type, admitted), (ty, [true, false]));
+            assert_eq!(component_query(ty, Some(OsStr::new("0"))).component_manufacturer, 0);
+        }
     }
 }
