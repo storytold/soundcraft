@@ -646,6 +646,13 @@ impl Roll<'_> {
     }
 }
 
+/// The smallest size the editor draws at; a smaller panel scrolls it. The piano roll scrolls its own rows, so it goes
+/// lower than the other views and its velocity lane stays in sight on a small screen.
+pub fn least_size(s: &Session) -> egui::Vec2 {
+    let height = if MidiEditorView::current(s) == MidiEditorView::PianoRoll { 200.0 } else { 260.0 };
+    vec2(420.0, height)
+}
+
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // Painter-only contents do not advance the layout. Claim the resized
     // space, including the empty state, so the dock keeps its chosen height.
@@ -797,7 +804,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
     app.midi.reference = Some(shown);
     if ui.rect_contains_pointer(roll) {
-        app.midi.scroll -= ui.input(|i| i.smooth_scroll_delta.y);
+        // The wheel is the notes' here: a panel that scrolls the whole editor stays still.
+        app.midi.scroll -= ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
     }
     app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
     let scroll = app.midi.scroll;

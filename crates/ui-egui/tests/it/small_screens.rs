@@ -221,3 +221,39 @@ fn a_floating_panel_larger_than_the_screen_shows_inside_it() {
     assert!(search(&small).width() < search(&wide).width());
     assert_eq!(saved(&small), saved(&wide), "the saved size stays");
 }
+
+fn open_piano_roll(app: &mut SoundApp) {
+    app.engine.execute("edit.select", &json!({"tracks": ["Keys"], "start": 0, "end": 1_000_000})).unwrap();
+    app.ui.show_midi_editor = true;
+}
+
+/// At 125% on a small laptop the piano roll gives up rows, and its velocity lane stays on the screen.
+#[test]
+fn the_piano_roll_keeps_its_velocity_lane_in_sight() {
+    let h = harness(vec2(1093.0, 576.0), open_piano_roll);
+    let seen = h.output().shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "Velocity" => shape.clip_rect.contains_rect(text.visual_bounding_rect()),
+        _ => false,
+    });
+    assert!(seen);
+}
+
+/// On a screen where the MIDI Editor scrolls as a whole, the wheel over the notes scrolls the notes alone.
+#[test]
+fn the_wheel_over_the_notes_leaves_the_midi_editor_in_place() {
+    let mut h = harness(SMALL, open_piano_roll);
+    let toolbar = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Quantize").rect();
+    let (at, rows) = (toolbar(&h), h.state().midi.scroll);
+    h.hover_at(at.center_bottom() + vec2(0.0, 30.0));
+    h.run_steps(1);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -1.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.run_steps(20);
+    assert!(h.state().midi.scroll > rows, "the notes scroll");
+    assert_eq!(toolbar(&h), at, "the editor stays");
+}
