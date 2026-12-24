@@ -323,3 +323,43 @@ fn a_chord_right_after_enter_for_a_focused_control_is_not_the_sessions() {
         assert_eq!(h.state().ui.window, window, "after Enter: {enter}");
     }
 }
+
+/// Shift with a letter is the session's (Shift+M is Mute, Shift+A bypasses the inserts), whichever list has the focus:
+/// neither list tells capitals apart.
+#[test]
+fn shift_with_a_letter_stays_with_the_shortcuts() {
+    for (list, label) in [("groups", GROUPS), ("clips", CLIPS)] {
+        let mut h = harness();
+        let kick = h.state().engine.session().track_by_name("Kick").unwrap().id;
+        h.state_mut().engine.session_mut().edit.selected_tracks = vec![kick];
+        let muted = |h: &Harness<'_, SoundApp>| h.state().engine.session().track_by_name("Kick").unwrap().mixer.mute;
+        let (before, selection) = (muted(&h), selected(&h));
+        // The mode stays on while no control has the keyboard, as after a click on the canvas.
+        h.state_mut().run("options.keyboard_focus", json!({"focus": list})).unwrap();
+        h.run_steps(2);
+        assert!(on(&h, label), "{list}");
+        h.key_press_modifiers(Modifiers::SHIFT, Key::M);
+        h.run_steps(2);
+        assert_ne!(muted(&h), before, "{list}: Shift+M still mutes");
+        h.key_press_modifiers(Modifiers::SHIFT, Key::A);
+        h.run_steps(2);
+        assert!(drums(&h), "{list}: Shift+A is no group letter");
+        assert_eq!(selected(&h), selection, "{list}: and no clip name");
+    }
+}
+
+/// A list opened in the flyout of a collapsed dock column is on screen: its letters reach it.
+#[test]
+fn a_group_letter_reaches_the_list_in_a_collapsed_columns_flyout() {
+    use craft_behavior::dock::{Action, Permissions};
+    use soundcraft_ui_egui::docking::Panel;
+    let mut h = harness();
+    h.state_mut().ui.docking.apply(Action::set_iconic(Panel::Tracks, true), false, |_| Permissions::default()).unwrap();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Tracks and Groups").click();
+    h.run_steps(8);
+    take_focus(&mut h, GROUPS);
+    assert!(on(&h, GROUPS));
+    press(&mut h, Key::A);
+    assert!(!drums(&h), "the letter turned the group off");
+}

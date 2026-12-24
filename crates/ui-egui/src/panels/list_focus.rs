@@ -79,14 +79,18 @@ pub(crate) fn focused_list(app: &SoundApp, ctx: &egui::Context) -> Option<List> 
     (free && here && shown.saturating_add(1) >= ctx.cumulative_pass_nr()).then_some(list)
 }
 
-/// The character `key` types into a list, if it is a letter, a digit or the hyphen (with Shift, the underscore) pressed
-/// alone or with Shift.
+/// The character `key` types into a list, if it is a letter or a digit pressed alone, or the hyphen (with Shift, the
+/// underscore). Shift with a letter or digit is left to the shortcuts (Shift+M is Mute): neither list tells capitals
+/// apart.
 pub(crate) fn typed(key: Key, mods: Modifiers) -> Option<char> {
     if mods.command || mods.ctrl || mods.alt {
         return None;
     }
     if key == Key::Minus {
         return Some('-');
+    }
+    if mods.shift {
+        return None;
     }
     let mut name = key.symbol_or_name().chars();
     let c = name.next().filter(char::is_ascii_alphanumeric)?;
