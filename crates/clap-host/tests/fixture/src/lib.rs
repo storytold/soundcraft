@@ -610,8 +610,10 @@ unsafe extern "C" fn gui_show(p: *const clap_plugin) -> bool {
 }
 
 unsafe extern "C" fn gui_hide(p: *const clap_plugin) -> bool {
-    unsafe { fx(p) }.gui_visible = false;
-    true
+    let f = unsafe { fx(p) };
+    // At full gain it declines, and stays on screen.
+    f.gui_visible = f.gain == 2.0;
+    !f.gui_visible
 }
 
 static GUI: clap_plugin_gui = clap_plugin_gui {

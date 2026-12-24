@@ -80,6 +80,15 @@ fn main() {
     // The fixture asks to be shown from inside its own `show`, and edits the gain each time it is shown.
     block(&mut p);
     assert!(ed.idle().is_empty(), "shown once, not again at every idle");
+    // At full gain the fixture declines to be hidden: it's still on screen, and isn't shown a second time.
+    p.set_param("7", 2.0);
+    block(&mut p);
+    ed.open().expect("on screen already");
+    block(&mut p);
+    assert!(ed.is_open());
+    assert!(ed.idle().is_empty(), "not shown again");
+    p.set_param("7", 0.25);
+    block(&mut p);
     ed.close();
     assert!(!ed.is_open());
     // Through the Plugin trait as well.

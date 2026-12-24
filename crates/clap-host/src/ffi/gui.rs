@@ -203,9 +203,8 @@ impl GuiLink {
             && g.window.is_none()
             && let Some(hide) = vt.hide
         {
-            // SAFETY: live plugin with a created GUI; main thread.
-            unsafe { hide(g.plugin) };
-            g.visible = false;
+            // SAFETY: live plugin with a created GUI; main thread. One that declines is still on screen.
+            g.visible = !unsafe { hide(g.plugin) };
         }
         if !g.visible {
             g.visible = match vt.show {
@@ -440,8 +439,7 @@ impl GuiLink {
                     && let Some(f) = vt.hide
                 {
                     // SAFETY: as above.
-                    unsafe { f(g.plugin) };
-                    g.visible = false;
+                    g.visible = !unsafe { f(g.plugin) };
                 }
             }
         }
