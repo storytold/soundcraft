@@ -69,6 +69,12 @@ pub enum Dialog {
         id: ClipId,
         name: String,
     },
+    // The MIDI Editor's piano keys › Name…: the name of one key of a track; empty for none.
+    NameKey {
+        track: TrackId,
+        key: u8,
+        name: String,
+    },
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
     MemoryLocation(Box<memory_location::Location>),
     // An Input or Output selector's Rename…: `bus` renames the bus called `old`, otherwise the output path.
@@ -345,6 +351,7 @@ impl Dialogs {
             Dialog::ClipGain { .. } => "clip_gain",
             Dialog::RenameTrack { .. } => "rename_track",
             Dialog::RenameClip { .. } => "rename_clip",
+            Dialog::NameKey { .. } => "name_key",
             Dialog::MemoryLocation(l) if l.id.is_none() => "new_memory_location",
             Dialog::MemoryLocation(_) => "edit_memory_location",
             Dialog::RenamePath { .. } => "rename_path",
@@ -393,6 +400,7 @@ impl Dialogs {
                 Dialog::ClipGain { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
+                    | Dialog::NameKey { .. }
                     | Dialog::MemoryLocation(_)
                     | Dialog::RenamePath { .. }
                     | Dialog::ClearClips { .. }
@@ -421,6 +429,10 @@ impl Dialogs {
 
     pub fn open_rename_clip(&mut self, id: ClipId, name: &str) {
         self.set(Dialog::RenameClip { id, name: name.to_string() });
+    }
+
+    pub(crate) fn open_name_key(&mut self, track: TrackId, key: u8, name: &str) {
+        self.set(Dialog::NameKey { track, key, name: name.to_string() });
     }
 
     /// Rename… on the Input or Output selector `origin`: renames the bus (`bus`) or output path called `old`.
@@ -521,6 +533,7 @@ impl Dialogs {
                     | Dialog::Group { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
+                    | Dialog::NameKey { .. }
                     | Dialog::ClipGain { .. }
                     | Dialog::AutoRename { .. }
             )
@@ -1230,6 +1243,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::RenameClip { .. } => "Rename Clip",
+        Dialog::NameKey { .. } => "Name Key",
         Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
         Dialog::MemoryLocation(_) => "Edit Memory Location",
         Dialog::RenamePath { bus: true, .. } => "Rename Bus",
@@ -1510,6 +1524,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::MemoryLocation(_)
                 | Dialog::RenameTrack { .. }
                 | Dialog::RenameClip { .. }
+                | Dialog::NameKey { .. }
                 | Dialog::AutoRename { .. } => {}
                 Dialog::Spot(d) => {
                     crate::spot::fields(ui, app.engine.session(), d);

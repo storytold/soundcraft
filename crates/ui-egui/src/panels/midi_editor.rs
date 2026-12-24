@@ -13,8 +13,11 @@ use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView};
 use soundcraft_midi::Note;
 use soundcraft_model::{ClipContent, ClipId, Session, Tool, TrackId};
 use soundcraft_time::TICKS_PER_QUARTER;
+use std::collections::BTreeMap;
 
 const KEY_W: f32 = 48.0;
+/// The piano keys' width while some of them have names.
+const NAMED_KEY_W: f32 = 104.0;
 const ROW_H: f32 = 9.0;
 const VEL_H: f32 = 64.0;
 /// Roll rows for white and black keys.
@@ -641,6 +644,7 @@ struct Roll<'a> {
     scroll: f32,
     grid_ticks: i64,
     rows: i32,
+    names: &'a BTreeMap<u8, String>,
 }
 
 impl<'a> Roll<'a> {
@@ -662,6 +666,10 @@ impl<'a> Roll<'a> {
 
     fn pitch_at(&self, y: f32) -> i32 {
         127 - ((y - self.roll.min.y + self.scroll) / ROW_H).floor() as i32
+    }
+
+    fn key_rect(&self, pitch: i32) -> Rect {
+        Rect::from_min_size(pos2(self.keys.min.x, self.y_of(pitch)), vec2(self.keys.width() - 2.0, ROW_H - 1.0))
     }
 
     /// The pitches whose rows are at least partly in view.
@@ -826,7 +834,9 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
     let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
-    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
+    let names = &soundcraft_engine::cmd::midi_key_names(&s.edit, track);
+    let key_w = if names.is_empty() { KEY_W } else { NAMED_KEY_W };
+    let roll = Rect::from_min_max(pos2(full.min.x + key_w, body_top), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
     let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
     // Vertical range: centre on the notes the first time.
@@ -853,7 +863,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
     let px_per_tick = roll.width() / len_ticks as f32;
-    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows };
+    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows, names };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
     // Other tracks' notes behind the edited ones; they take no part in editing.
@@ -1263,7 +1273,7 @@ fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
 
 /// Background rows, piano keys and the grid.
 fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
-    let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, .. } = *g;
+    let Roll { roll, px_per_tick, len_ticks, grid_ticks, rows, .. } = *g;
     // Background rows and keys.
     let top = g.pitch_at(roll.min.y);
     for r in 0..=rows + 1 {
@@ -1271,17 +1281,13 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
         let y = g.y_of(pitch);
         let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), ROW_H));
         painter.rect_filled(row, 0.0, if is_black(pitch) { ROW_BLACK } else { ROW_WHITE });
-        let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(KEY_W - 2.0, ROW_H - 1.0));
-        painter.rect_filled(key, 1.0, if is_black(pitch) { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(225, 225, 225) });
-        if pitch.rem_euclid(12) == 0 && (0..=127).contains(&pitch) {
-            painter.text(
-                pos2(key.max.x - 3.0, key.center().y),
-                Align2::RIGHT_CENTER,
-                soundcraft_midi::note_name(pitch as u8),
-                regular(8.0),
-                Color32::from_rgb(40, 40, 40),
-            );
-            painter.line_segment([pos2(roll.min.x, y + ROW_H), pos2(roll.max.x, y + ROW_H)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
+        let (fill, ink) = if is_black(pitch) { (20, 225) } else { (225, 40) };
+        painter.rect_filled(g.key_rect(pitch), 1.0, Color32::from_gray(fill));
+        if let Some(key) = u8::try_from(pitch).ok().filter(|p| *p < 128) {
+            draw_key_text(painter, g, key, Color32::from_gray(ink));
+            if key.is_multiple_of(12) {
+                painter.line_segment([pos2(roll.min.x, y + ROW_H), pos2(roll.max.x, y + ROW_H)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
+            }
         }
     }
     // Grid.
@@ -1295,6 +1301,19 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
             Stroke::new(1.0, if bar { Color32::from_rgb(80, 80, 86) } else { Color32::from_rgb(50, 50, 54) }),
         );
         tick = tick.saturating_add(step);
+    }
+}
+
+/// The writing on a piano key: its name, and a C's note.
+fn draw_key_text(painter: &egui::Painter, g: &Roll<'_>, key: u8, ink: Color32) {
+    let mut room = g.key_rect(i32::from(key)).shrink2(vec2(3.0, 0.0));
+    if key.is_multiple_of(12) {
+        let note = painter.text(room.right_center(), Align2::RIGHT_CENTER, soundcraft_midi::note_name(key), regular(8.0), ink);
+        room.max.x = note.min.x - 3.0;
+    }
+    if let Some(name) = g.names.get(&key) {
+        let name = crate::widgets::elided(painter, name, regular(8.0), ink, room.width());
+        painter.galley(pos2(room.min.x, room.center().y - name.size().y / 2.0), name, ink);
     }
 }
 
@@ -1704,14 +1723,14 @@ fn trim_feedback(app: &SoundApp, ui: &Ui, g: &Roll<'_>, resp: &egui::Response) {
 /// The pointer does not give them the keyboard, which stays with the roll and the transport. They
 /// are one stop in the Tab order: with the focus, Up and Down (Shift: an octave) choose a key, which
 /// is announced, and Enter or Space sounds it for a moment. The key that sounds is lit, so the sound is
-/// not the only sign that it played.
+/// not the only sign that it played. Their menu, by a right-click or Shift+F10, names the chosen key.
 fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
     let t = Tokens::current();
     let id = ui.scope_id().with("midi_piano_keys");
     let cursor = app.midi.key.unwrap_or(60);
     let resp = ui.interact(g.keys, id, Sense::click_and_drag());
-    let name =
-        crate::localized_format!("Piano keys, {key}: press a key, or use Up, Down and Enter, to hear it", key = soundcraft_midi::note_name(cursor));
+    let named = |key: u8| key_label(g.names.get(&key).map(String::as_str), key);
+    let name = crate::localized_format!("Piano keys, {key}: press a key, or use Up, Down and Enter, to hear it", key = named(cursor));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     if resp.has_focus() {
         // Up and Down choose a key here; they do not move egui's focus to another widget.
@@ -1735,19 +1754,22 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
             } else if y + ROW_H > g.roll.max.y {
                 app.midi.scroll += y + ROW_H - g.roll.max.y;
             }
-            announce(app, soundcraft_midi::note_name(u8::try_from(next).unwrap_or(60)));
+            announce(app, named(u8::try_from(next).unwrap_or(60)));
         }
     }
-    // The pointer holds a key while the button is down on the keys and the pointer is over them.
+    // The pointer holds a key while the primary button is down on the keys and the pointer is over them.
     if resp.is_pointer_button_down_on()
+        && ui.input(|i| i.pointer.primary_down())
         && let Some(p) = resp.interact_pointer_pos().filter(|p| g.keys.contains(*p))
         && let Ok(pitch) = u8::try_from(g.pitch_at(p.y).clamp(0, 127))
     {
         app.midi.key = Some(pitch);
         audition::hold(app, track, pitch);
     } else if resp.clicked() && !resp.clicked_by(PointerButton::Primary) {
-        // Enter or Space on the focused keys.
-        audition::tap(app, track, cursor, 100);
+        // Enter or Space on the focused keys; right behind Shift+F10 it is for the menu.
+        if !crate::widgets::context_menu_by_key(&resp) {
+            audition::tap(app, track, cursor, 100);
+        }
     } else if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos().filter(|p| g.keys.contains(*p))
         && let Ok(pitch) = u8::try_from(g.pitch_at(p.y).clamp(0, 127))
@@ -1755,16 +1777,62 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
         // A press and release in one frame: no pass held the key, so the click sounds it.
         app.midi.key = Some(pitch);
         audition::clicked(app, track, pitch);
+    } else if resp.secondary_clicked()
+        && let Some(p) = resp.interact_pointer_pos().filter(|p| g.keys.contains(*p))
+    {
+        app.midi.key = u8::try_from(g.pitch_at(p.y).clamp(0, 127)).ok();
     }
+    let chosen = g.key_rect(i32::from(app.midi.key.unwrap_or(60)));
+    // The keyboard opens the menu beside the chosen key, or at the end of the keys where that one is out of sight.
+    let beside = Rect::from_center_size(g.keys.clamp(chosen.center()), chosen.size());
+    crate::widgets::context_menu(&resp.clone().with_new_rect(beside), app.dialogs.open.is_none(), |ui| key_menu(app, ui, g.names, track, resp.id));
     // Light the key that sounds, and ring the chosen one while the keys have the focus.
     let painter = ui.painter().with_clip_rect(g.keys);
-    let key_rect = |pitch: u8| Rect::from_min_size(pos2(g.keys.min.x, g.y_of(i32::from(pitch))), vec2(KEY_W - 2.0, ROW_H - 1.0));
     if let Some(pitch) = app.midi.audition.sounding(track) {
-        painter.rect_filled(key_rect(pitch), 1.0, t.mode_on);
+        painter.rect_filled(g.key_rect(i32::from(pitch)), 1.0, t.mode_on);
+        draw_key_text(&painter, g, pitch, Color32::BLACK);
     }
     if resp.has_focus() {
-        // Inside the key: the ring is drawn outside its rect, and the keys' edge would clip it.
-        crate::widgets::focus_ring(&painter, key_rect(app.midi.key.unwrap_or(60)).shrink(3.0));
+        // The ring is drawn outside its rect: here on the key's edge, off the writing.
+        crate::widgets::focus_ring(&painter, chosen.shrink(2.0));
+    }
+}
+
+/// A key's note, after its name if it has one: "Kick (C1)".
+pub(super) fn key_label(name: Option<&str>, key: u8) -> String {
+    let note = soundcraft_midi::note_name(key);
+    name.map_or_else(|| note.clone(), |name| format!("{name} ({note})"))
+}
+
+/// The menu of the chosen piano key: its name, and those of all the keys of `track`. The name dialog gives the focus
+/// back to `keys` only after a choice by keyboard: after a click, Space must still play.
+fn key_menu(app: &mut SoundApp, ui: &mut Ui, names: &BTreeMap<u8, String>, track: TrackId, keys: egui::Id) {
+    let key = app.midi.key.unwrap_or(60);
+    let note = soundcraft_midi::note_name(key);
+    let name = ui.button(crate::localized_format!("Name {key}…", key = note));
+    if name.clicked() {
+        app.dialogs.open_name_key(track, key, names.get(&key).map_or("", String::as_str));
+        if !name.clicked_by(PointerButton::Primary) {
+            app.dialogs.return_focus_to(keys);
+        }
+        ui.close();
+    }
+    let of_one = (crate::localized_format!("Clear Name of {key}", key = note), names.contains_key(&key), json!({"names": {key.to_string(): null}}));
+    let of_all = [
+        (crate::localization::text("Add General MIDI Drum Names").to_owned(), true, json!({"general_midi": true})),
+        (crate::localization::text("Clear All Key Names").to_owned(), !names.is_empty(), json!({"clear": true})),
+    ];
+    for (i, (label, enabled, mut params)) in std::iter::once(of_one).chain(of_all).enumerate() {
+        if i == 1 {
+            ui.separator();
+        }
+        if ui.add_enabled(enabled, egui::Button::new(&label)).clicked() {
+            ui.close();
+            params["track"] = json!(track);
+            if app.run("midi.key_names", params).is_ok() {
+                announce(app, crate::localized_format!("Done: {action}", action = label));
+            }
+        }
     }
 }
 

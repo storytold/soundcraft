@@ -1089,6 +1089,8 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         out.push(nt.id);
         let midi = midi_settings_of_copy(&s.edit, t, nt.id, 1.0);
         s.edit.values.extend(midi);
+        let key_names = super::key_names::key_names_of_copy(&s.edit, t, nt.id);
+        s.edit.flags.extend(key_names);
         // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
         s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
     }

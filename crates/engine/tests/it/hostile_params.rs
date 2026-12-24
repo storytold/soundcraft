@@ -61,6 +61,9 @@ const KEYS: &[&str] = &[
     "note",
     "step",
     "on",
+    "names",
+    "clear",
+    "general_midi",
 ];
 
 fn hostile_value() -> impl Strategy<Value = Value> {

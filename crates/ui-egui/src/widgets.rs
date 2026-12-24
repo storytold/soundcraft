@@ -1628,6 +1628,13 @@ mod selector_visual_regressions {
     }
 }
 
+/// `text` on one line, cut with an ellipsis where it is wider than `width`.
+pub(crate) fn elided(painter: &egui::Painter, text: &str, font: egui::FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+    painter.layout_job(job)
+}
+
 /// True while the keyboard is opening `resp`'s context menu: Shift+F10 pressed on it this frame, or a menu
 /// it opened that has not yet handed the focus to its first item. A click on `resp` then is an Enter or
 /// Space typed right behind the menu key, meant for the menu, so the control should not act on it.

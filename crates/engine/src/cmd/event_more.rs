@@ -421,7 +421,7 @@ pub(crate) fn input_quantize_options(s: &Session) -> Option<QuantizeOptions> {
     s.edit.flag("midi.input_quantize").then(|| quantize_opts(s))
 }
 
-fn midi_target(e: &Engine, p: &Value, id: &str) -> Result<TrackId> {
+pub(super) fn midi_target(e: &Engine, p: &Value, id: &str) -> Result<TrackId> {
     if let Some(t) = track_param(e, id, p, "track")? {
         return if e.session().track(t).is_some_and(|x| x.kind.is_midi()) {
             Ok(t)

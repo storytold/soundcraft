@@ -24,6 +24,7 @@ The algorithm labels describe the existing behavior. This change does not add a 
 | Date | Name | Decision |
 | --- | --- | --- |
 | 2026-12-15 | Monitor Input on Record-Enabled Tracks (`options.monitor_record_enabled_input`) | Says what the option does in ordinary words; the incumbent's own name for this option is not used. No trademark register search was run (rule 4 of the naming standard): the name describes the behaviour rather than branding it |
+| 2026-12-24 | Key Names, with Name Key and Add General MIDI Drum Names (`midi.key_names`) | Ordinary words for names on the MIDI Editor's piano keys; the incumbent's own name for this feature is not used. No trademark register search was run (rule 4 of the naming standard): the name describes the behaviour rather than branding it |
 
 ## Deferred to RFC-0029
 
