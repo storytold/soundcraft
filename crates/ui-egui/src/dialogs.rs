@@ -402,6 +402,7 @@ impl Dialogs {
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
                     | Dialog::MidiInputFilter { .. }
+                    | Dialog::ScrollToTrack(_)
             )
         ) {
             self.open = None;
@@ -639,6 +640,8 @@ impl Dialogs {
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
+            // The command says why there is nothing to scroll to.
+            "track.scroll_to" if e.session().tracks.is_empty() => return false,
             "track.scroll_to" => Dialog::ScrollToTrack(scroll_to_track::ScrollToTrack::new(e.session())),
             "track.playlist_delete_unused" => return self.open_delete_playlists(e, &e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
@@ -1437,7 +1440,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                 }
                 Dialog::ScrollToTrack(form) => {
-                    if let Some(track) = form.show(ui, enter, first_frame) {
+                    if let Some(track) = form.show(ui, app.engine.session(), enter, first_frame) {
                         action = Some(("track.scroll_to".into(), json!({"track": track.0})));
                     }
                 }

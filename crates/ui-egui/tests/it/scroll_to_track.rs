@@ -66,3 +66,65 @@ fn text_that_no_track_matches_leaves_everything_as_it_was() {
     h.get_by_label("No track matches.");
     assert_eq!((selected(&h), h.state().edit_layout.scroll_y), (before, scroll));
 }
+
+#[test]
+fn tab_goes_past_the_list_to_ok() {
+    let mut h = dialog();
+    h.event(Event::Text("t1".into()));
+    h.run_steps(2);
+    for key in [Key::ArrowDown, Key::Tab, Key::Tab] {
+        press(&mut h, key);
+    }
+    assert!(h.get_by_label("OK").is_focused());
+    press(&mut h, Key::Space);
+    assert_eq!(selected(&h), ["T11"]);
+}
+
+#[test]
+fn typing_goes_on_after_an_enter_that_matched_nothing() {
+    let mut h = dialog();
+    h.event(Event::Text("t1x".into()));
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    press(&mut h, Key::Backspace);
+    h.event(Event::Text("8".into()));
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    assert_eq!((selected(&h), h.state().dialogs.open.is_none()), (vec!["T18".to_string()], true));
+}
+
+#[test]
+fn another_session_closes_the_window() {
+    let mut h = dialog();
+    h.state_mut().run("session.new", json!({"name": "Other"})).unwrap();
+    h.run_steps(2);
+    assert!(h.state().dialogs.open.is_none(), "it still lists the tracks of the session before");
+}
+
+#[test]
+fn down_typed_together_with_the_text_goes_to_the_next_match() {
+    let mut h = dialog();
+    h.event(Event::Text("t1".into()));
+    h.key_press_modifiers(Modifiers::NONE, Key::ArrowDown);
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    assert_eq!(selected(&h), ["T11"]);
+}
+
+#[test]
+fn a_track_deleted_meanwhile_leaves_the_list() {
+    let mut h = dialog();
+    h.event(Event::Text("t18".into()));
+    h.run_steps(2);
+    h.state_mut().run("track.delete", json!({"tracks": ["T18"]})).unwrap();
+    h.run_steps(2);
+    assert!(h.query_by_label("18 T18").is_none());
+}
+
+#[test]
+fn a_session_without_tracks_says_so_instead_of_opening_an_empty_list() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    menus::invoke_menu(&mut app, "track.scroll_to", "Track > Scroll to Track...");
+    assert!(app.dialogs.open.is_none());
+    assert!(app.ui.status.contains("no tracks"), "{}", app.ui.status);
+}

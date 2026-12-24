@@ -184,7 +184,8 @@ craft-ui's widgets from the next frame.
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
 Scroll Into View in the track name menu. A window not on screen catches up when it is next shown. With `"reveal":true`, a hidden track, or one in a closed folder, is
-shown first (`track.reveal`), as the Groups list's Tracks submenu does.
+shown first (`track.reveal`), as the Groups list's Tracks submenu does. `track.scroll_to {"track":"Bass"}`
+selects the track and then does the same with `"reveal":true`, so showing a hidden track adds an undo step.
 
 `meters.loudness` reads the loudness of the main mix as it has played since the last reset (after the
 master fader, without the metronome): `momentary_lufs`, `short_term_lufs`, `integrated_lufs` and
