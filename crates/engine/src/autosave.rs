@@ -287,11 +287,14 @@ fn snapshot_links(dir: &Path, origin: Option<&str>) -> (Option<PathBuf>, Option<
 /// With no session file, a recovery's folder is all the next autosave has to follow a network share
 /// from. When a full path in `s` opens from `saved_to` and not from `links` (Undo past a Save As to
 /// a share), the folder of `saved_to` becomes the session's, and what is relative to `links` is made
-/// full. Nothing changes unless every path that opens from `links` would still open.
+/// full. Nothing changes unless every linked file and movie that opens from `links` would still open:
+/// the audio the session holds itself (the song's own, on the share of `links`) is copied by the next
+/// autosave when its full path no longer opens, so it doesn't stop the change.
 fn follow_from_saved_to(s: &mut Session, links: &Path, saved_to: &Path) {
     let Some(folder) = saved_to.parent() else { return };
     let (mut full, mut needed) = (Vec::new(), false);
-    for path in s.sources.iter().map(|src| &src.path).chain(s.videos.iter().map(|v| &v.path)) {
+    let sources = s.sources.iter().map(|src| (&src.path, !crate::io::linked(src)));
+    for (path, copied) in sources.chain(s.videos.iter().map(|v| (&v.path, false))) {
         let here = crate::io::stored_path(path, links);
         let whole = match &here {
             _ if Path::new(path).is_absolute() => path.clone(),
@@ -303,7 +306,7 @@ fn follow_from_saved_to(s: &mut Session, links: &Path, saved_to: &Path) {
             Err(_) => return,
         };
         let there = crate::io::stored_path(&whole, saved_to).is_ok();
-        if here.is_ok() && !there {
+        if here.is_ok() && !there && !copied {
             return;
         }
         needed |= here.is_err() && there;
