@@ -9,6 +9,11 @@ A cross-context copy is refused; changing context means uninstalling the old cop
 
 App registration follows the selected context. Existing optional shortcuts and file-handler
 choices stay app-owned. No new cleanup operation or model/settings migration is introduced.
+SoundCraft's full setup UI offers an unchecked desktop shortcut option for a new installation.
+The shortcut follows the selected user or machine context. Silent and basic installs do not
+create one. Repair retains the installed choice, and major upgrades preserve an existing
+choice in the same context without adding a shortcut to an installation that had none.
+Uninstall removes the shortcut and its consent record with the package component.
 Packaged resources remain package-owned; separately downloaded shared models are not caches
 and are outside this installer's ownership.
 
