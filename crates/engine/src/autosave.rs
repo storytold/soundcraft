@@ -510,14 +510,16 @@ fn saved_in(origin: &Path, dir: &Path) -> bool {
     if ours.sources.len() != theirs.sources.len() {
         return false;
     }
+    let mut copies = Vec::new();
     for (a, b) in ours.sources.iter_mut().zip(&theirs.sources) {
         if a.unsaved {
             // A save writes such audio into the session's folder. A path to anywhere else, which could be on another
             // computer, isn't looked up.
             let beside = Path::new(&b.path).components().all(|c| matches!(c, std::path::Component::Normal(_)));
-            if b.unsaved || !beside || !same_file(Path::new(&a.path), &home.join(&b.path)) {
+            if b.unsaved || !beside {
                 return false;
             }
+            copies.push((PathBuf::from(&a.path), home.join(&b.path)));
             a.unsaved = false;
             a.format = b.format;
             a.reference.clone_from(&b.reference);
@@ -526,7 +528,8 @@ fn saved_in(origin: &Path, dir: &Path) -> bool {
         }
         a.path.clone_from(&b.path);
     }
-    ours == theirs
+    // Where the view was isn't work. The audio comes last, as it can be gigabytes.
+    crate::dirty::same_document(&theirs, &ours) && copies.iter().all(|(a, b)| same_file(a, b))
 }
 
 /// Whether two files hold the same bytes, read a block at a time.
@@ -2344,7 +2347,9 @@ mod tests {
         std::fs::remove_file(&recorded).unwrap();
         assert_eq!(leftovers(&root).len(), 1, "the length isn't known");
         std::fs::write(&recorded, len).unwrap();
-        // Now what was autosaved is saved.
+        // Now what was autosaved is saved. Only the view moved in between.
+        let edit = &mut e.session_mut().edit;
+        (edit.selection, edit.zoom.scroll) = (soundcraft_time::Range::new(100, 200), edit.zoom.scroll + 4_800);
         crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
         assert!(leftovers(&root).is_empty(), "the session file was saved since");
     }
