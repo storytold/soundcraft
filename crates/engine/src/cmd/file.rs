@@ -418,7 +418,7 @@ fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
 /// unsaved changes, unless `replace: true` says to discard them.
 fn refuse_discarding(e: &Engine, id: &str, p: &Value) -> Result<()> {
     if e.is_dirty() && !bool_or(p, "replace", false) {
-        return Err(bad(id, "the open session has unsaved changes: pass `replace: true` to discard them"));
+        return Err(bad(id, "the open session has unsaved changes: save it first, or pass `replace: true` to discard them"));
     }
     Ok(())
 }
