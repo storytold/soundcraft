@@ -160,17 +160,20 @@ impl SoundApp {
     /// holding the window up, #2222), say so once; when it answers, take it up. A take in progress
     /// is finished first: the player it runs on goes away with its clock.
     pub(super) fn await_output(&mut self) {
+        // Every frame comes here, so this is true on the first one only.
+        let first_frame = std::mem::take(&mut self.before_first_frame);
         let Some(p) = &self.player else { return };
         if !p.output_pending() {
             return;
         }
         if !self.output_wait_said {
             self.output_wait_said = true;
-            // The status line may hold a notice from before the first frame (the previous session's
-            // unclean exit, a file that failed to open on the command line): it stays, and this
-            // notice follows it.
+            // On the first frame the status line may hold a notice from before it (the previous
+            // session's unclean exit, a file that failed to open on the command line): it stays, and
+            // this notice follows it. Later, as after Reconnect or Apply, this notice replaces what
+            // the line says.
             let notice = crate::localization::text("Audio output: the device has not answered yet. There is no sound until it does.");
-            let said = if self.ui.status.is_empty() { notice.to_owned() } else { format!("{} {notice}", self.ui.status) };
+            let said = if first_frame && !self.ui.status.is_empty() { format!("{} {notice}", self.ui.status) } else { notice.to_owned() };
             self.ui.say(said);
         }
         if self.engine.transport.recording {

@@ -67,6 +67,21 @@ fn the_waiting_notice_follows_what_the_status_line_held_before_the_first_frame()
     assert!(app.ui.status.starts_with("The previous SoundCraft Nightly session did not finish normally. Audio output:"), "status: {}", app.ui.status);
 }
 
+/// A player that starts waiting after the first frame, as after Reconnect or Apply, says so in place
+/// of what the status line holds by then, so the line does not grow with each one.
+#[test]
+fn the_waiting_notice_of_a_later_player_replaces_the_status_line() {
+    let engine = soundcraft_engine::Engine::default();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app);
+    app.ui.status = "Said some time ago.".into();
+    let (_answer, answered) = channel();
+    app.set_player(Some(Player::waiting_for_output(app.engine.session_arc(), answered)));
+    frame(&ctx, &mut app);
+    assert!(app.ui.status.starts_with("Audio output: the device has not answered yet"), "status: {}", app.ui.status);
+}
+
 #[test]
 fn a_device_that_answers_that_it_cannot_open_leaves_the_silent_clock_and_says_so() {
     let (mut app, answer) = app_waiting_for_its_output();
