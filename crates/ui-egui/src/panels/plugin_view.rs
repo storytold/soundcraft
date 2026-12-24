@@ -69,6 +69,7 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         .kind(PlotKind::Editor)
         .nodes(nodes);
     // With its controls in panels below, the graph takes the height the window has left.
+    let mut by_rim = vec![false; view.bands.len()];
     let shown = if several {
         let size = egui::vec2(ui.available_width(), super::eq_panel::graph_height(ui, ui.available_height()));
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -84,10 +85,10 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
                 graph.band(&painter, color, |share| level_at(&table, share));
             }
             graph.curve(&painter, |share| level_at(&table, share));
-            for (((band, node), rim), color) in view.bands.iter().zip(&mut shown.nodes).zip(&rims).zip(colors) {
+            for (n, (((band, node), rim), color)) in view.bands.iter().zip(&mut shown.nodes).zip(&rims).zip(colors).enumerate() {
                 let has_gain = band.has_gain(info, &params);
                 let now = [f64::from(value(band.freq)), band.gain.filter(|_| has_gain).map_or(0.0, |gain| f64::from(value(gain)))];
-                rim.hand_on(ui, &graph, node, now, |[freq, gain]| inside(&limits(info, band), [freq, if has_gain { gain } else { 0.0 }]));
+                by_rim[n] = rim.hand_on(ui, &graph, node, now, |[freq, gain]| inside(&limits(info, band), [freq, if has_gain { gain } else { 0.0 }]));
                 let name = crate::localization::text(band.label);
                 let on = band.is_on(info, &params);
                 // Only where it shows: past the graph's edge it would lie over the buttons above.
@@ -110,9 +111,14 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
             ui.data_mut(|d| d.remove::<MoveState>(id));
         }
     }
-    let changes: Vec<(&EqBand, &NodeOutput, Change)> =
-        view.bands.iter().zip(&shown.nodes).filter_map(|(band, out)| change(info, band, &params, out).map(|change| (band, out, change))).collect();
-    for (band, out, change) in changes {
+    let changes: Vec<(&EqBand, &NodeOutput, bool, Change)> = view
+        .bands
+        .iter()
+        .zip(&shown.nodes)
+        .zip(&by_rim)
+        .filter_map(|((band, out), by_rim)| change(info, band, &params, out).map(|change| (band, out, *by_rim, change)))
+        .collect();
+    for (band, out, by_rim, change) in changes {
         // A change that sets nothing (a drag held at a band's end) is no edit: it only closes this node's
         // own step. A step held by something else (an automation pass) goes on.
         // Escape cancels only this node's move gesture, and so does letting go where the drag began.
@@ -124,7 +130,7 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         let mut moving = ui.data(|d| d.get_temp::<MoveState>(move_id)).unwrap_or_default();
         moving.split |= change.what == "move" && moving.start.is_some() && app.engine.merge_key() != Some(merge.as_str());
         let stored = [Some(band.freq), band.gain].map(|id| id.map_or(0.0, &value));
-        let returned = change.what == "move" && change.ends && moving.start.is_some_and(|start| change.lands_at(band, stored, start));
+        let returned = change.what == "move" && change.ends && moving.start.is_some_and(|start| change.lands_at(band, stored, start, by_rim));
         if (escaped || returned) && !moving.split {
             let selection = app.engine.session().edit.selection;
             let zoom = app.engine.session().edit.zoom;
@@ -198,15 +204,17 @@ struct Change {
 }
 
 impl Change {
-    /// Whether this change leaves `band`, whose frequency and gain are `stored`, at `start`.
-    fn lands_at(&self, band: &EqBand, stored: [f32; 2], start: [f32; 2]) -> bool {
+    /// Whether this change leaves `band`, whose frequency and gain are `stored`, at `start`. A rim's drag (`exact`) is
+    /// not on the node's grid, so a value it leaves a little off `start` is an edit, not the way back.
+    fn lands_at(&self, band: &EqBand, stored: [f32; 2], start: [f32; 2], exact: bool) -> bool {
         let set = |id: Option<&str>| id.and_then(|id| self.params.get(id)).and_then(Value::as_f64).map(|v| v as f32);
         let to = [set(Some(band.freq)).unwrap_or(stored[0]), set(band.gain).unwrap_or(stored[1])];
-        // A drag lands on the node's grid, so a start between two grid points comes back up to half a step off.
+        // A node's drag lands on its grid, so a start between two grid points comes back up to half a step off.
         // Reading a frequency back off the plot can round its last digit.
         to.into_iter().zip(start).zip(NODE_STEP).all(|((to, start), step)| {
             let rounding = (f64::from(start.abs()) * 1e-6).max(f64::from(f32::EPSILON));
-            (f64::from(to) - f64::from(start)).abs() <= step / 2.0 + rounding
+            let room = if exact { 0.0 } else { step / 2.0 };
+            (f64::from(to) - f64::from(start)).abs() <= room + rounding
         })
     }
 }

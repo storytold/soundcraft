@@ -136,17 +136,36 @@ struct RimDrag {
     grip: Vec2,
     /// The band's frequency and gain when the drag began.
     before: [f64; 2],
+    /// The axes (frequency, gain) the pointer has left the press along: the drag sets only those, and what changes the
+    /// others from elsewhere in the meantime stays.
+    owned: [bool; 2],
     /// The last pass the drag was seen in.
     pass: u64,
 }
 
 impl RimDrag {
-    /// The frequency and the gain with the pointer at `pos`. Along an axis it is back on, a value is the one the drag
-    /// began with, not that one as the position's rounding gives it.
-    fn value_at(&self, graph: &Graph, pos: Pos2) -> [f64; 2] {
+    /// This drag with the pointer at `pos`: the axes it has left the press along are the drag's.
+    fn reach(self, pos: Pos2) -> Self {
+        let moved = pos - self.press;
+        Self { owned: [self.owned[0] || moved.x != 0.0, self.owned[1] || moved.y != 0.0], ..self }
+    }
+
+    /// The frequency and the gain with the pointer at `pos`, after [`reach`](Self::reach)ing it; `now` is what the band
+    /// holds. An axis the pointer never left keeps what the band holds. Along one it is back on, a value is the one the
+    /// drag began with, not that one as the position's rounding gives it.
+    fn value_at(&self, graph: &Graph, pos: Pos2, now: [f64; 2]) -> [f64; 2] {
         let [hz, db] = graph.value_at(pos + self.grip);
         let moved = pos - self.press;
-        [if moved.x == 0.0 { self.before[0] } else { hz }, if moved.y == 0.0 { self.before[1] } else { db }]
+        let axis = |i: usize, value: f64, moved: f32| {
+            if !self.owned[i] {
+                now[i]
+            } else if moved == 0.0 {
+                self.before[i]
+            } else {
+                value
+            }
+        };
+        [axis(0, hz, moved.x), axis(1, db, moved.y)]
     }
 }
 
@@ -172,9 +191,10 @@ impl Rim {
     }
 
     /// Adds to `node` what the pointer did on the rim: a drag, a double click or the wheel. `now` is the
-    /// band's frequency and gain, and `keep` holds a value inside its ranges.
-    pub(super) fn hand_on(&self, ui: &Ui, graph: &Graph, node: &mut NodeOutput, now: [f64; 2], keep: impl Fn([f64; 2]) -> [f64; 2]) {
-        let Some(rim) = &self.response else { return };
+    /// band's frequency and gain, and `keep` holds a value inside its ranges. Returns whether a drag of the rim, not the
+    /// node, made the edits of `node` in this pass: its values are not on the node's grid.
+    pub(super) fn hand_on(&self, ui: &Ui, graph: &Graph, node: &mut NodeOutput, now: [f64; 2], keep: impl Fn([f64; 2]) -> [f64; 2]) -> bool {
+        let Some(rim) = &self.response else { return false };
         if rim.clicked() || rim.drag_started_by(PointerButton::Primary) {
             node.edit.response.request_focus();
         }
@@ -188,8 +208,10 @@ impl Rim {
         let response = node.edit.response.union(rim.clone()).with_new_rect(node.edit.response.rect);
         if events.is_empty() {
             node.edit.response = response;
+            false
         } else {
             node.edit = EditResponse::lifted(response, events, shown.map(|value| Mixed::Same(Arc::new(value.map(Mixed::Same)))));
+            true
         }
     }
 
@@ -208,7 +230,7 @@ impl Rim {
         let mut events = EditEvents::new();
         let started = rim.drag_started_by(PointerButton::Primary);
         if started && let Some(press) = ui.input(|i| i.pointer.press_origin()) {
-            let drag = RimDrag { press, grip: pos2(graph.x(now[0] as f32), graph.y(now[1] as f32)) - press, before: now, pass };
+            let drag = RimDrag { press, grip: pos2(graph.x(now[0] as f32), graph.y(now[1] as f32)) - press, before: now, owned: [false; 2], pass };
             ui.data_mut(|d| d.insert_temp(id, drag));
             events.push(EditEvent::begin(gesture, Mixed::Same(drag.before.map(Mixed::Same)), Arc::from(""), None));
         }
@@ -219,7 +241,8 @@ impl Rim {
             return (events, None);
         }
         let before = Mixed::Same(drag.before.map(Mixed::Same));
-        let to = rim.interact_pointer_pos().map(|pos| keep(drag.value_at(graph, pos)));
+        let drag = rim.interact_pointer_pos().map_or(drag, |pos| drag.reach(pos));
+        let to = rim.interact_pointer_pos().map(|pos| keep(drag.value_at(graph, pos, now)));
         if rim.dragged_by(PointerButton::Primary) {
             let to = to.unwrap_or(drag.before);
             ui.data_mut(|d| d.insert_temp(id, RimDrag { pass, ..drag }));

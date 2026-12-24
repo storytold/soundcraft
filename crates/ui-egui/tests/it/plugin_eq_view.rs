@@ -556,6 +556,54 @@ fn a_drag_by_the_edge_changes_only_what_moved() {
     }
 }
 
+/// A disc dragged by its edge along one axis leaves a change made to the other from elsewhere in the meantime as it is.
+#[test]
+fn a_drag_by_the_edge_keeps_a_change_made_to_the_axis_it_did_not_move() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    let from = disc_edge(&h, "LMF", 1.0);
+    move_to(&mut h, from);
+    pointer(&mut h, from, true);
+    for y in [-10.0, -20.0] {
+        move_to(&mut h, from + vec2(0.0, y));
+    }
+    let up = params(&h, track);
+    assert_eq!(changed(&before, &up), ["low_mid_gain"]);
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"low_mid_freq": 777.0}})).unwrap();
+    for y in [-30.0, -40.0] {
+        move_to(&mut h, from + vec2(0.0, y));
+    }
+    pointer(&mut h, from + vec2(0.0, -40.0), false);
+    h.run_steps(2);
+    let after = params(&h, track);
+    assert_eq!(after["low_mid_freq"], 777.0, "{after:?}");
+    assert!(after["low_mid_gain"] > up["low_mid_gain"], "the drag goes on along the axis it moves");
+}
+
+/// A disc let go by its edge a pointer's width from where it was pressed has moved: the drag's own values are kept, not
+/// rounded back to the start by the grid a node's drag lands on.
+#[test]
+fn a_drag_by_the_edge_let_go_a_little_from_where_it_began_is_kept() {
+    let (mut h, track) = harness();
+    let set = json!({"hpf_on": 1.0, "hpf_freq": 40.0});
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": set})).unwrap();
+    h.run_steps(3);
+    let before = params(&h, track);
+    let steps = h.state().engine.undo_history().len();
+    let from = disc_edge(&h, "LC", 1.0);
+    move_to(&mut h, from);
+    pointer(&mut h, from, true);
+    for x in [8.0, 12.0, 1.0] {
+        move_to(&mut h, from + vec2(x, 0.0));
+    }
+    pointer(&mut h, from + vec2(1.0, 0.0), false);
+    h.run_steps(2);
+    let after = params(&h, track);
+    assert_eq!(changed(&before, &after), ["hpf_freq"], "{after:?}");
+    assert!(after["hpf_freq"] > before["hpf_freq"]);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+}
+
 /// The band the keyboard moves shows a ring round its disc on the graph, and the others none.
 #[test]
 fn a_focused_band_shows_a_ring_on_the_graph() {
