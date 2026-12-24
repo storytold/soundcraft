@@ -699,6 +699,8 @@ pub struct SoundApp {
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
     /// Where a dropped audio file loads into a track's sampler (last frame's rects).
     pub sample_drop_targets: Vec<(egui::Rect, TrackId)>,
+    /// Where audio files dragged in from outside land in the Edit window, and the one hovering.
+    pub(crate) file_drops: edit_window::file_drop::FileDrops,
     /// How far to the front each of `sample_drop_targets` and `impulse_drop_targets` is drawn, in
     /// their order: of targets that overlap, the one in front takes a drop.
     pub(crate) sample_drop_fronts: Vec<usize>,
@@ -750,6 +752,13 @@ pub struct SoundApp {
     /// mid-drag) moves nothing.
     pub(crate) drag_origin: Option<(u64, String)>,
     last_rev: u64,
+    /// The auditions playback was last given (`Engine::auditions_rev`).
+    last_audition_rev: u64,
+    /// The auditions a plugin editor started while a button is down (their ids); they stop in the
+    /// first frame with no button down, even if the editor is gone or the insert moved.
+    pub(crate) held_auditions: Vec<u64>,
+    /// The plugin windows open last frame, so one that closed stops its audition.
+    shown_plugin_windows: Vec<(TrackId, usize)>,
     /// `Engine::state_generation_count` as of the last session handed to the player.
     last_gen_count: u64,
     fonts_ready: bool,
@@ -778,6 +787,9 @@ pub struct SoundApp {
     pub arrange_request: bool,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).
     touched: std::collections::HashSet<TrackId>,
+    /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is
+    /// live, so the next frame keeps it one undo step; taken every frame, so it lapses by itself.
+    keep_merge: bool,
     /// Sends whose level was touched during this pass (Touch/Latch writing), as (track, slot).
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.
