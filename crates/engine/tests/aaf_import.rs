@@ -2210,3 +2210,29 @@ fn damaged_aaf_files_are_read_as_plans_or_errors_never_panics() {
     assert!(panics.is_empty(), "{} of {} damaged files panicked:\n{}", panics.len(), cases.len(), panics.join("\n"));
     assert!(read > 0, "some damaged copies still read, so the sweep reaches past the file's header");
 }
+
+/// A long linked WAV that another program writes again, shorter, before the first save: the save says so.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_long_wav_cut_short_before_the_first_save_is_named() {
+    use craft_aaf::model::Document;
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let frames = (1usize << 23) + 5;
+    let mut src = f.source("Vocal.wav", 1, false);
+    src.length = Tick::from_units(frames as i64, 48_000);
+    let file = f.dir.join("Vocal.wav");
+    let wav = |frames: usize| [craft_audio::pcm_wav_header(frames as u32 * 2, 1, 48_000, 16), 8_000i16.to_le_bytes().repeat(frames)].concat();
+    std::fs::write(&file, wav(frames)).unwrap();
+    let composition = sound_composition("Song", FrameRate::FPS_25, vec![cut(0, 0, 25)]);
+    f.write(&Document { compositions: vec![composition], sources: vec![src], ..Default::default() });
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    // Its start was read last, as when the clip is cued.
+    soundcraft_mix::source_span(e.session().pool.get(e.session().sources[0].id).unwrap(), 0, 100).unwrap();
+    std::fs::write(&file, wav(100_000)).unwrap();
+    std::fs::create_dir(f.dir.join("Saved")).unwrap();
+    let saved = e.execute("session.save", &json!({"path": f.dir.join("Saved/Song.scraft")})).unwrap();
+    assert!(saved["warning"].as_str().is_some_and(|w| w.contains("Vocal.wav")), "{saved}");
+}
