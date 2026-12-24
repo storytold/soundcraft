@@ -30,10 +30,54 @@ fn main() {
             reports_while_loading_leave_the_stored_value(id, kind, param, slider_first);
         }
     }
+    for (id, kind, param) in [("clap:org.soundcraft.test.reporter", "audio", "7"), ("clap:org.soundcraft.test.reporter-synth", "instrument", "12")] {
+        for closed_again in [false, true] {
+            a_window_opened_before_the_first_play_leaves_the_stored_value(id, kind, param, closed_again);
+        }
+    }
+    a_value_that_moves_with_one_set_before_the_first_play_is_stored();
     println!("plugin_reports: ok");
 }
 
-fn reports_while_loading_leave_the_stored_value(id: &str, kind: &str, param: &str, slider_first: bool) {
+/// A CLAP plugin hands over its start values with the first block, long after its window opened.
+fn a_window_opened_before_the_first_play_leaves_the_stored_value(id: &str, kind: &str, param: &str, closed_again: bool) {
+    let (mut h, _dir) = saved_and_opened(id, kind, param);
+    settle(&mut h);
+    let track = h.state().engine.session().tracks[0].id;
+    let slot = if kind == "instrument" { soundcraft_mix::INSTRUMENT_SLOT } else { 0 };
+    h.state().player().unwrap().open_editor(track, slot).unwrap();
+    for _ in 0..3 {
+        settle(&mut h);
+    }
+    if closed_again {
+        h.state().player().unwrap().close_editor(track, slot);
+        settle(&mut h);
+    }
+    h.state().player().unwrap().play(0, None, None);
+    settle(&mut h);
+    assert!(h.state().player().unwrap().position() > 0, "it plays");
+    assert_eq!(values(&h, param), vec![Some(0.5)], "{id}: playing with its window open keeps the stored value");
+    assert!(!h.state().engine.is_dirty(), "{id}: playing a song is not a change");
+}
+
+/// "Mode" is set in SoundCraft's own panel right after opening, and moves the gain once a block runs.
+fn a_value_that_moves_with_one_set_before_the_first_play_is_stored() {
+    let (mut h, _dir) = saved_and_opened("clap:org.soundcraft.test.reporter", "audio", "7");
+    settle(&mut h);
+    let track = h.state().engine.session().tracks[0].id;
+    h.state_mut().run("mix.insert_param", json!({"track": "A", "slot": "a", "param": "3", "value": 1.0})).unwrap();
+    h.state().player().unwrap().value_set(track, 0);
+    for _ in 0..3 {
+        settle(&mut h);
+    }
+    assert_eq!(values(&h, "7"), vec![Some(0.5)], "stopped, nothing moved yet");
+    h.state().player().unwrap().play(0, None, None);
+    settle(&mut h);
+    assert_eq!(values(&h, "7"), vec![Some(0.25)], "what moved with it is stored, what it loaded with is not");
+}
+
+/// A song with `id` on its one track and 0.5 stored for `param`, saved and opened again.
+fn saved_and_opened(id: &str, kind: &str, param: &str) -> (Harness<'static, SoundApp>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let path = json!({"path": dir.path().join("song.scraft").to_string_lossy()});
     let mut e = Engine::default();
@@ -51,13 +95,18 @@ fn reports_while_loading_leave_the_stored_value(id: &str, kind: &str, param: &st
     let mut e = Engine::default();
     e.execute("session.open", &path).unwrap();
     let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).build_ui_state(
+    let h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.raw_input_hook(&ui.ctx().clone(), &mut egui::RawInput::default());
             app.logic(&ui.ctx().clone());
         },
         SoundApp::new(e, Some(player), Services::default()),
     );
+    (h, dir)
+}
+
+fn reports_while_loading_leave_the_stored_value(id: &str, kind: &str, param: &str, slider_first: bool) {
+    let (mut h, _dir) = saved_and_opened(id, kind, param);
     if slider_first {
         // Another of its values set while stopped, a while before the first block.
         settle(&mut h);

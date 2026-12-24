@@ -1300,6 +1300,8 @@ pub(crate) struct Side {
 pub(crate) const OPENING: std::time::Duration = std::time::Duration::from_millis(500);
 /// How long after a value is set from here the plugin may report others that moved with it.
 const AFTER_SET: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long after its first block a plugin may still report values it loaded with.
+const AFTER_START: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What tells the edits made in one editor from what its plugin reports by itself.
 #[derive(Default)]
@@ -1317,6 +1319,35 @@ pub(crate) struct Heard {
     /// while the transport is stopped the next one can be a long time off. Opening the window
     /// again keeps it, until a report comes.
     closed_unread: bool,
+    /// The values the plugin had before its first block, read once an edit could be waiting for that
+    /// block: what it then reports with the same value is what it loaded with, not that edit. A value
+    /// leaves this list once the plugin reports another for it.
+    start: Option<HashMap<String, f32>>,
+    /// When the plugin is done reporting what it loaded with. Not set before its first block.
+    pub(crate) start_ends: Option<std::time::Instant>,
+}
+
+impl Heard {
+    /// Notes what `e`'s plugin has before its first block (see [`Heard::start`]).
+    fn note_start(&mut self, e: &dyn PluginEditor) {
+        let starting = !self.reported && self.start_ends.is_none_or(|at| std::time::Instant::now() < at);
+        if starting && self.start.is_none() && e.edits_come_with_a_block() {
+            self.start = Some(e.values().into_iter().collect());
+        }
+    }
+
+    /// Takes out of `edits` what the plugin loaded with.
+    fn drop_start_values(&mut self, edits: &mut Vec<(String, f32)>) {
+        let Some(start) = &mut self.start else { return };
+        edits.retain(|(id, v)| match start.get(id) {
+            Some(had) if (had - v).abs() <= 1e-4 * (1.0 + had.abs()) => false,
+            Some(_) => {
+                start.remove(id);
+                true
+            }
+            None => true,
+        });
+    }
 }
 
 impl Side {
@@ -1425,27 +1456,43 @@ impl Side {
     pub(crate) fn editor_edits(&mut self) -> Vec<super::EditorEdit> {
         let mut out = Vec::new();
         for (&key, e) in &mut self.editors {
-            let edits = e.idle();
+            let mut edits = e.idle();
             let heard = self.heard.entry(key).or_default();
+            let read_nothing = edits.is_empty();
+            let now = std::time::Instant::now();
+            // Not `playing`: a monitored input or a MIDI keyboard runs blocks while stopped.
+            if heard.start_ends.is_none() && e.has_run() {
+                heard.start_ends = Some(now + AFTER_START);
+            }
+            let started = heard.start_ends.is_some_and(|at| at <= now);
+            if started {
+                heard.start = None;
+            }
+            heard.drop_start_values(&mut edits);
             let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
             // A slow first frame of the window can end after `OPENING`: what is read then came during it.
             let settled = std::mem::replace(&mut heard.was_settled, settled) && settled;
             let is_open = e.is_open();
+            if is_open && settled {
+                heard.note_start(e.as_ref());
+            }
             let set_unread = heard.set_unread;
             let set_here = set_unread || heard.set.is_some_and(|at| at.elapsed() < AFTER_SET);
             // A plugin that hands its edits over with a block has nothing to read until one runs. Its
-            // first report may be the values it loaded with, so that one isn't waited for.
-            let waits = set_unread && heard.reported && e.edits_come_with_a_block();
+            // first report may be the values it loaded with: that one is waited for only when those
+            // are known, or behind it.
+            let past_start = started || heard.reported || heard.start.as_ref().is_some_and(|s| !s.is_empty());
+            let waits = set_unread && past_start && e.edits_come_with_a_block();
             if waits && self.playing {
                 // Its blocks run now: what moved with the value comes in the next moment.
                 heard.set = Some(std::time::Instant::now());
             }
-            heard.set_unread = waits && !self.playing && edits.is_empty();
-            heard.reported |= !edits.is_empty();
+            heard.set_unread = waits && !self.playing && read_nothing;
+            heard.reported |= !read_nothing;
             let unread = heard.closed_unread;
             let from_window = ((is_open || heard.was_open) && settled) || unread;
             // Kept while the window is open again: the report may still be due from before it closed.
-            heard.closed_unread = from_window && (unread || !is_open) && edits.is_empty() && e.edits_come_with_a_block();
+            heard.closed_unread = from_window && (unread || !is_open) && read_nothing && e.edits_come_with_a_block();
             if from_window || set_here {
                 out.extend(edits.into_iter().map(|(id, v)| (key.0, key.1, id, v)));
             }
@@ -1485,8 +1532,9 @@ impl Side {
 
     /// A value of the plugin at `key` was set from here: what it reports in the next moment moved with it.
     pub(crate) fn value_set(&mut self, key: (TrackId, usize)) {
-        if self.editors.contains_key(&key) {
+        if let Some(e) = self.editors.get(&key) {
             let heard = self.heard.entry(key).or_default();
+            heard.note_start(e.as_ref());
             (heard.set, heard.set_unread) = (Some(std::time::Instant::now()), true);
         }
     }

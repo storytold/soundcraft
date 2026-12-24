@@ -489,6 +489,20 @@ impl PluginEditor for ClapEditor {
         true
     }
 
+    fn has_run(&self) -> bool {
+        self.link.host().ran.load(Ordering::Relaxed)
+    }
+
+    fn values(&self) -> Vec<(String, f32)> {
+        let params = self.ids.iter().zip(self.info.params.iter());
+        params
+            .filter_map(|(&cid, p)| {
+                let value = self.link.param_value(cid)? as f32;
+                value.is_finite().then(|| (p.id.to_string(), p.clamp(value)))
+            })
+            .collect()
+    }
+
     fn open(&mut self) -> Result<(), String> {
         // Edits reported before the editor opened are stale.
         let _ = self.link.idle();

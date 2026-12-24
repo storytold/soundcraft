@@ -396,6 +396,16 @@ pub trait PluginEditor: Send {
     fn edits_come_with_a_block(&self) -> bool {
         false
     }
+    /// Where [`Self::edits_come_with_a_block`]: whether a block has run since the plugin was loaded,
+    /// playing or for a monitored input.
+    fn has_run(&self) -> bool {
+        true
+    }
+    /// Where [`Self::edits_come_with_a_block`]: every parameter's current value on the live instance,
+    /// as `(param id, value)` in SoundCraft units. Main thread only; empty when it can't be read.
+    fn values(&self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
     /// The plugin's own text for a parameter value (SoundCraft units) when SoundCraft's
     /// [`ParamInfo::format`] would be wrong for it. Main thread only; `None` means "format it
     /// yourself".

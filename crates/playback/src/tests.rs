@@ -3722,6 +3722,130 @@ fn a_value_set_while_stopped_waits_for_playback_and_no_longer() {
     }
 }
 
+/// A plugin that hands its reports over with a block, loaded with 1.0 in both of its parameters.
+/// The last field says whether a block has run.
+struct Loaded(bool, Arc<Mutex<Vec<(String, f32)>>>, Arc<AtomicBool>);
+
+impl PluginEditor for Loaded {
+    fn open(&mut self) -> Result<(), String> {
+        self.0 = true;
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.0 = false;
+    }
+    fn is_open(&self) -> bool {
+        self.0
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        std::mem::take(&mut *self.1.lock().unwrap())
+    }
+    fn edits_come_with_a_block(&self) -> bool {
+        true
+    }
+    fn has_run(&self) -> bool {
+        self.2.load(Ordering::Relaxed)
+    }
+    fn values(&self) -> Vec<(String, f32)> {
+        vec![("7".into(), 1.0), ("8".into(), 1.0)]
+    }
+}
+
+#[test]
+fn the_first_block_tells_an_edit_from_the_values_a_plugin_loaded_with() {
+    let k = (TrackId(1), 0);
+    for how in ["window open", "window closed again", "value set"] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let (reports, ran) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        side.add_editor(k, Box::new(Loaded(false, reports.clone(), ran.clone())));
+        if how == "value set" {
+            side.value_set(k);
+        } else {
+            side.open_editor(k).unwrap();
+            opened_a_while_ago(&mut side, k);
+            side.editor_edits();
+        }
+        if how == "window closed again" {
+            side.editors.get_mut(&k).unwrap().close();
+        }
+        assert!(side.editor_edits().is_empty(), "{how}: stopped, nothing handed over yet");
+        if how == "value set" {
+            side.heard.get_mut(&k).unwrap().set = std::time::Instant::now().checked_sub(OPENING * 2);
+        }
+        side.playing = true;
+        ran.store(true, Ordering::Relaxed);
+        // 8 was turned before the first block; 7 is as the plugin loaded it.
+        *reports.lock().unwrap() = vec![("7".into(), 1.0), ("8".into(), 0.25)];
+        assert_eq!(side.editor_edits(), vec![(k.0, k.1, "8".to_string(), 0.25)], "{how}");
+    }
+}
+
+#[test]
+fn a_knob_turned_back_to_the_value_a_plugin_loaded_with_counts() {
+    let k = (TrackId(1), 0);
+    let mut side = Side::new(48_000.0, channel().1);
+    let (reports, ran) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+    side.add_editor(k, Box::new(Loaded(false, reports.clone(), ran.clone())));
+    side.open_editor(k).unwrap();
+    opened_a_while_ago(&mut side, k);
+    side.editor_edits();
+    side.playing = true;
+    ran.store(true, Ordering::Relaxed);
+    let turn = |side: &mut Side, id: &str, v: f32| {
+        reports.lock().unwrap().push((id.to_string(), v));
+        side.editor_edits().len()
+    };
+    assert_eq!(turn(&mut side, "7", 0.5), 1);
+    assert_eq!(turn(&mut side, "7", 1.0), 1, "right away, once it was elsewhere");
+    side.heard.get_mut(&k).unwrap().start_ends = Some(std::time::Instant::now());
+    assert_eq!(turn(&mut side, "8", 1.0), 1, "or after it has played for a while");
+}
+
+/// A block also runs for a monitored input or a MIDI keyboard, with nothing playing.
+#[test]
+fn a_value_put_back_in_the_window_counts_once_blocks_run_playing_or_not() {
+    let k = (TrackId(1), 0);
+    for playing in [false, true] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let (reports, ran) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        side.add_editor(k, Box::new(Loaded(false, reports.clone(), ran.clone())));
+        side.open_editor(k).unwrap();
+        opened_a_while_ago(&mut side, k);
+        side.editor_edits();
+        // SoundCraft's own slider moves 8 away from what the plugin loaded with.
+        side.value_set(k);
+        side.playing = playing;
+        ran.store(true, Ordering::Relaxed);
+        side.editor_edits();
+        let start = side.heard.get_mut(&k).unwrap();
+        assert!(start.start_ends.is_some(), "playing {playing}: the start is timed from the first block");
+        start.start_ends = Some(std::time::Instant::now());
+        reports.lock().unwrap().push(("8".into(), 1.0));
+        assert_eq!(side.editor_edits(), vec![(k.0, k.1, "8".to_string(), 1.0)], "playing {playing}");
+    }
+}
+
+/// Most plugins report nothing when they load, so having played must be enough to know that is behind them.
+#[test]
+fn a_value_set_while_stopped_after_playing_waits_for_playback_again() {
+    let k = (TrackId(1), 0);
+    let long_ago = || std::time::Instant::now().checked_sub(OPENING * 2);
+    let mut side = Side::new(48_000.0, channel().1);
+    let (reports, ran) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(true)));
+    side.add_editor(k, Box::new(Loaded(false, reports.clone(), ran)));
+    side.playing = true;
+    side.editor_edits();
+    side.heard.get_mut(&k).unwrap().start_ends = long_ago();
+    side.editor_edits();
+    side.playing = false;
+    side.value_set(k);
+    assert!(side.editor_edits().is_empty(), "stopped: nothing handed over yet");
+    side.heard.get_mut(&k).unwrap().set = long_ago();
+    side.playing = true;
+    reports.lock().unwrap().push(("8".into(), 0.25));
+    assert_eq!(side.editor_edits(), vec![(k.0, k.1, "8".to_string(), 0.25)]);
+}
+
 /// Reports what the test puts in; the last field says whether it does so with a block, as CLAP does.
 struct Late(bool, Arc<Mutex<Vec<(String, f32)>>>, bool);
 

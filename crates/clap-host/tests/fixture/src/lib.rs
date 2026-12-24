@@ -287,8 +287,8 @@ unsafe fn push_param(pr: &clap_process, param_id: u32, value: f64) {
 }
 
 /// Push the host-visible parameter edit and an ignorable note event onto the output queue.
-unsafe fn push_gui_edit(pr: &clap_process) {
-    unsafe { push_param(pr, 7, 0.25) };
+unsafe fn push_gui_edit(pr: &clap_process, gain: u32) {
+    unsafe { push_param(pr, gain, 0.25) };
     let out = unsafe { &*pr.out_events };
     // Other event types are accepted and ignored by the host.
     let note = clap_event_note {
@@ -334,13 +334,14 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
         }
         Some(unsafe { &*pr.audio_inputs })
     };
+    let gain_id = if f.synth { 12 } else { 7 };
     if f.gui_edit_pending {
         f.gui_edit_pending = false;
         f.gain = 0.25;
-        unsafe { push_gui_edit(pr) };
+        unsafe { push_gui_edit(pr, gain_id) };
     }
     if std::mem::take(&mut f.start_report_due) {
-        unsafe { push_param(pr, if f.synth { 12 } else { 7 }, 1.0) };
+        unsafe { push_param(pr, gain_id, 1.0) };
     }
     let mode = f.mode;
     let mut next = 0u32;
@@ -371,7 +372,7 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
     }
     if f.reporter && f.mode != mode {
         f.gain = 0.25;
-        unsafe { push_param(pr, 7, 0.25) };
+        unsafe { push_param(pr, gain_id, 0.25) };
     }
     if latency_for(f.mode) != f.latency && !f.restart_wanted {
         f.restart_wanted = true;
