@@ -76,9 +76,7 @@ const _: () = assert!(PARAM_QUEUE_CAP >= MAX_PARAMS as usize);
 const MAX_STATE_BYTES: usize = 64 << 20;
 /// Most editor parameter edits buffered between two UI frames.
 const EDIT_CAP: usize = 256;
-/// Magic of SoundCraft's state container: `SCV3` + u32 LE component length + component state +
-/// u32 LE controller length + controller state.
-const STATE_MAGIC: &[u8; 4] = b"SCV3";
+use crate::preset::STATE_MAGIC;
 
 // ---- strings -------------------------------------------------------------------------------
 

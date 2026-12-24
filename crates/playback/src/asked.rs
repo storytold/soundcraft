@@ -99,6 +99,7 @@ mod tests {
                 clock: None,
                 held: Mutex::new(None),
                 device_name: String::new(),
+                device_id: String::new(),
                 device_rate: 48_000,
                 device_channels: 2,
                 device_buffer: None,
