@@ -403,9 +403,18 @@ fn session_open_refuses_to_discard_unsaved_changes() {
     assert!(e.is_dirty());
     assert_eq!(e.session().tracks.len(), 1, "the dirty session must not have been replaced");
 
+    for malformed in [json!("true"), json!(1), json!(null)] {
+        let err = e.execute("session.open", &json!({"path": path, "replace": malformed})).unwrap_err().to_string();
+        assert!(err.contains("`replace` must be true or false"), "{err}");
+        assert!(e.is_dirty());
+        assert_eq!(e.session().tracks.len(), 1, "a malformed `replace` must not have replaced the dirty session");
+    }
+
     e.execute("session.open", &json!({"path": path, "replace": true})).unwrap();
     assert!(!e.is_dirty());
     assert_eq!(e.session().tracks.len(), 0);
+    // A clean session opens whatever `replace` holds: the flag only matters when there is something to discard.
+    e.execute("session.open", &json!({"path": path, "replace": "true"})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -422,6 +431,9 @@ fn new_and_close_refuse_to_discard_unsaved_changes() {
         assert!(e.session().track_by_name("Keys").is_some() && e.can_undo(), "{id} kept the session and its history");
 
         let mut discard = params.clone();
+        discard["replace"] = json!("true");
+        let err = e.execute(id, &discard).unwrap_err().to_string();
+        assert!(err.contains("`replace` must be true or false"), "{id}: {err}");
         discard["replace"] = json!(true);
         e.execute(id, &discard).unwrap();
         assert!(e.session().tracks.is_empty() && !e.is_dirty(), "{id}");

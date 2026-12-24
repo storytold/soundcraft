@@ -437,7 +437,7 @@ fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
 /// Refuses `id`, which puts another session in place of the open one, while the open one has
 /// unsaved changes, unless `replace: true` says to discard them.
 fn refuse_discarding(e: &Engine, id: &str, p: &Value) -> Result<()> {
-    if e.is_dirty() && !bool_or(p, "replace", false) {
+    if e.is_dirty() && !cmd::flag_param(p, id, "replace")? {
         return Err(bad(id, "the open session has unsaved changes: save it first, or pass `replace: true` to discard them"));
     }
     Ok(())
