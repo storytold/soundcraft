@@ -194,14 +194,14 @@ fn move_song_start(e: &mut Engine, p: &Value) -> Result<Value> {
     let from = s.edit.value("song.start", 0.0).max(0.0) as Samples;
     let delta = to - from;
     if delta == 0 {
-        return Ok(json!({"song_start": to, "moved": 0}));
+        return Ok(json!({"song_start": to, "moved": 0, "changes_lost": false}));
     }
     // Going back takes this much time away at the start of the timeline. A clip in it has nowhere to go.
     let removed = (-delta).max(0);
     let on_ticks = |tr: &soundcraft_model::Track| tr.ticks_timebase;
     let clips = s.tracks.iter().filter(|t| on_ticks(t)).flat_map(|t| t.playlists.iter().map(move |pl| (t, pl)));
     let first = clips.flat_map(|(t, pl)| pl.clips.iter().map(move |c| (c.start, t, pl))).min_by_key(|(start, ..)| *start);
-    if let Some((_, track, pl)) = first.filter(|(start, ..)| *start < removed) {
+    if let Some((_, track, pl)) = first.filter(|(start, ..)| removed > 0 && *start < removed) {
         // The clip can be out of sight, on a hidden track or another playlist.
         let on = if track.playlist().is_some_and(|active| std::ptr::eq(active, pl)) { String::new() } else { format!(", playlist {}", pl.name) };
         let why = format!("a clip on {}{on} would start before the beginning of the timeline: move it later first", track.name);
@@ -1275,6 +1275,11 @@ mod tests {
         e.execute("event.move_song_start", &json!({"to": 48_000})).unwrap();
         assert_eq!(e.session().track(t).unwrap().clips()[0].start, 48_000);
         assert_eq!(e.session().edit.value("song.start", 0.0), 48_000.0);
+        // A session file can hold a clip that starts before the timeline. Moving later is never refused for it.
+        e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips[0].start = -100;
+        e.execute("event.move_song_start", &json!({"to": 96_000})).unwrap();
+        assert_eq!(e.session().track(t).unwrap().clips()[0].start, 47_900);
+        assert_eq!(e.execute("event.move_song_start", &json!({"to": 96_000})).unwrap()["changes_lost"], false, "already there");
     }
 
     #[test]
