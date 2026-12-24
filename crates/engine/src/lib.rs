@@ -1154,11 +1154,13 @@ impl Engine {
     }
 
     /// Uses `settings` as this computer's Media Folders, for the thread that writes waveform
-    /// overviews too: every way of changing them comes here, so that thread never works from
-    /// older ones.
+    /// overviews too: every way of changing them comes here, so that thread starts no job from
+    /// older ones. A change waits up to two seconds for the overview being written, so it is
+    /// not still writing in a Media Folder just turned on when this returns (a drive that hangs
+    /// can leave that write under way; it still writes nothing under its real name there).
     #[cfg(any(unix, windows))]
     pub fn set_media_catalog(&mut self, settings: managed::Settings) {
-        self.media_folders.set(&settings);
+        self.media_folders.activate(&settings);
         self.media_catalog = settings;
     }
 

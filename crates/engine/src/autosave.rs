@@ -539,7 +539,7 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     let mut r = Engine::default();
     #[cfg(any(unix, windows))]
     {
-        r.media_catalog = e.media_catalog.clone();
+        r.set_media_catalog(e.media_catalog.clone());
         r.catalog_index = e.catalog_index.clone();
         r.defer_catalog = e.defer_catalog;
     }
