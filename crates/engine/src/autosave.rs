@@ -706,12 +706,37 @@ pub enum PlanKept {
     NotListed,
     /// The Media Catalog is off, so no Media Folder is in use.
     CatalogOff,
+    /// The file of the MIDI that was being recorded is there but couldn't be read.
+    MidiUnread,
+}
+
+/// What [`recover_reporting`] couldn't bring back.
+#[derive(Debug, Default)]
+pub struct Recovered {
+    /// The media that couldn't be loaded and the takes that couldn't be placed.
+    pub missing: Vec<String>,
+    /// Why a later recovery from the same autosave may still place what this one couldn't.
+    pub keep_plan: Option<PlanKept>,
+    /// What went wrong with each file of recorded MIDI of which some or all isn't in the session.
+    pub midi_unread: Vec<String>,
+    /// In how many places the MIDI that was placed lacks input that was dropped as it was
+    /// recorded ([`crate::io::MidiTake::gaps`]).
+    pub midi_gaps: usize,
 }
 
 /// Like [`recover`], also reporting whether a skipped managed take still needs
 /// the original plan, and why. Its mount point can exist even while its drive is away, and the
 /// drive can go between repairing a take and reading it to place it.
 pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<String>, Option<PlanKept>)> {
+    recover_reporting(e, left).map(|mut r| {
+        r.missing.append(&mut r.midi_unread);
+        (r.missing, r.keep_plan)
+    })
+}
+
+/// Like [`recover_with_status`], telling recorded MIDI that is lost or incomplete apart from
+/// missing audio.
+pub fn recover_reporting(e: &mut Engine, left: &Leftover) -> Result<Recovered> {
     let mut r = Engine::default();
     #[cfg(any(unix, windows))]
     {
@@ -775,10 +800,23 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     }
     // Each pass goes over the ones before it, as it was recorded. The plan of the audio is as old as
     // the snapshot, so its takes are of the oldest pass that is in neither.
-    for (plan, events, playhead) in midi_log::read(&left.dir, midi_held) {
-        crate::io::place_midi_recording(e, &plan, &events, playhead, std::mem::take(&mut with_audio));
+    let (mut midi_unread, mut midi_gaps) = (Vec::new(), 0);
+    for pass in midi_log::read_passes(&left.dir, midi_held) {
+        // A pass that couldn't be read is still the one the audio is of.
+        let same_pass = std::mem::take(&mut with_audio);
+        if let Some((plan, events, playhead)) = pass.take {
+            midi_gaps += crate::io::place_midi_recording(e, &plan, &events, playhead, same_pass).gaps;
+        }
+        if let Some(loss) = pass.loss {
+            // Read again later, the file may give all of it; a damaged one never will.
+            if loss.retry {
+                keep_plan.get_or_insert(PlanKept::MidiUnread);
+            }
+            log::warn!("recovery couldn't read all of the recorded MIDI: {}", loss.error);
+            midi_unread.push(loss.error);
+        }
     }
-    Ok((missing, keep_plan))
+    Ok(Recovered { missing, keep_plan, midi_unread, midi_gaps })
 }
 
 /// `file` may hold work newer than an autosave written at `time`, when it was `len` bytes long:
@@ -1318,48 +1356,94 @@ mod midi_log {
         }
     }
 
-    /// The MIDI passes after the pass `held` in the autosave folder `dir`, oldest first: what each was
-    /// recording, what was played, and where the playhead got to.
-    pub(super) fn read(dir: &Path, held: u64) -> Vec<(MidiRecording, Vec<MidiTakeEvent>, Samples)> {
-        let number = |f: std::fs::DirEntry| f.file_name().to_str()?.strip_prefix(FILE)?.strip_suffix(FILE_END)?.parse::<u64>().ok();
-        let mut passes: Vec<u64> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(number).filter(|&n| n > held).collect();
-        passes.sort_unstable();
-        passes.into_iter().filter_map(|n| read_pass(&file(dir, n))).collect()
+    /// What each pass was recording, what was played, and where the playhead got to.
+    pub(super) type Take = (MidiRecording, Vec<MidiTakeEvent>, Samples);
+
+    /// A pass as far as its file could be read.
+    pub(super) struct Pass {
+        pub(super) take: Option<Take>,
+        /// Why that isn't all the file holds. A last line that a crash cut short is no loss.
+        pub(super) loss: Option<Loss>,
     }
 
-    fn read_pass(path: &Path) -> Option<(MidiRecording, Vec<MidiTakeEvent>, Samples)> {
-        let mut file = BufReader::new(std::fs::File::open(path).ok()?);
+    pub(super) struct Loss {
+        pub(super) error: String,
+        /// The file couldn't be read now, which says nothing about what is in it.
+        pub(super) retry: bool,
+    }
+
+    /// The MIDI passes after the pass `held` in the autosave folder `dir`, oldest first.
+    pub(super) fn read_passes(dir: &Path, held: u64) -> Vec<Pass> {
+        let number = |f: std::fs::DirEntry| f.file_name().to_str()?.strip_prefix(FILE)?.strip_suffix(FILE_END)?.parse::<u64>().ok();
+        let listed = std::fs::read_dir(dir).and_then(Iterator::collect::<std::io::Result<Vec<_>>>);
+        let files = match listed {
+            Ok(files) => files,
+            Err(err) => return vec![Pass { take: None, loss: Some(unread(dir, &err)) }],
+        };
+        let mut passes: Vec<u64> = files.into_iter().filter_map(number).filter(|&n| n > held).collect();
+        passes.sort_unstable();
+        passes.into_iter().map(|n| read_pass(&file(dir, n))).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn read(dir: &Path, held: u64) -> Vec<Take> {
+        read_passes(dir, held).into_iter().filter_map(|p| p.take).collect()
+    }
+
+    fn unread(path: &Path, err: &std::io::Error) -> Loss {
+        // (text that isn't UTF-8)
+        Loss { error: format!("{}: {err}", path.display()), retry: err.kind() != std::io::ErrorKind::InvalidData }
+    }
+
+    fn read_pass(path: &Path) -> Pass {
+        let damaged = |what: &str| Some(Loss { error: format!("{}: {what}", path.display()), retry: false });
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => BufReader::new(file),
+            Err(err) => return Pass { take: None, loss: Some(unread(path, &err)) },
+        };
+        let mut loss = None;
         // A last line without its end was cut short, and may still read as a (wrong) number.
-        let mut lines = std::iter::from_fn(|| {
+        let mut next_line = |loss: &mut Option<Loss>| {
             let mut line = String::new();
-            file.read_line(&mut line).ok()?;
-            line.ends_with('\n').then_some(line)
-        });
-        let plan: MidiRecording = serde_json::from_str(&lines.next()?).ok()?;
+            match file.read_line(&mut line) {
+                Ok(_) => line.ends_with('\n').then_some(line),
+                Err(err) => {
+                    *loss = Some(unread(path, &err));
+                    None
+                }
+            }
+        };
+        let Some(plan) = next_line(&mut loss).and_then(|l| serde_json::from_str::<MidiRecording>(&l).ok()) else {
+            return Pass { take: None, loss: loss.or_else(|| damaged("it doesn't say what was being recorded")) };
+        };
         let on_timeline = |at: &Samples| (-MAX_POSITION..=MAX_POSITION).contains(at);
         if ![Some(plan.start), plan.punch.map(|r| r.start), plan.punch.map(|r| r.end), plan.looped.map(|r| r.start), plan.looped.map(|r| r.end)]
             .iter()
             .flatten()
             .all(on_timeline)
         {
-            log::warn!("recovery skipped the MIDI take in {}: it is outside the timeline", path.display());
-            return None;
+            return Pass { take: None, loss: damaged("the take is outside the timeline") };
         }
         let (mut events, mut playhead) = (Vec::new(), plan.start);
-        for line in lines.map_while(|l| serde_json::from_str::<Line>(&l).ok()) {
-            match line {
-                Line::Event(at, device, status, data1, data2) if on_timeline(&at) && events.len() < MOST => {
+        while let Some(line) = next_line(&mut loss) {
+            match serde_json::from_str::<Line>(&line) {
+                // (no more than this is written, and placing the take tells that it was cut)
+                Ok(Line::Event(..)) if events.len() >= MOST => break,
+                Ok(Line::Event(at, device, status, data1, data2)) if on_timeline(&at) => {
                     // The next round: the playhead noted before it says nothing about this one.
                     if let (MidiTakeEvent::WRAP, Some(l)) = (status, plan.looped) {
                         playhead = l.start;
                     }
                     events.push(MidiTakeEvent { at, device, status, data1, data2 });
                 }
-                Line::Playhead(at) if on_timeline(&at) => playhead = at,
-                _ => break,
+                Ok(Line::Playhead(at)) if on_timeline(&at) => playhead = at,
+                _ => {
+                    loss = damaged("a line in it is damaged");
+                    break;
+                }
             }
         }
-        Some((plan, events, playhead))
+        Pass { take: Some((plan, events, playhead)), loss }
     }
 }
 
@@ -2544,6 +2628,90 @@ mod tests {
         let text = std::fs::read(&file).unwrap();
         std::fs::write(&file, &text[..text.len() - 2]).unwrap();
         assert_eq!(playhead(), 48_000, "no further than the start of the round");
+    }
+
+    /// A pass whose file can't be read now is not passed over in silence: the others are placed,
+    /// the autosave is kept, and recovering again brings it back.
+    #[test]
+    fn a_midi_pass_that_cant_be_read_is_reported_and_can_be_recovered_later() {
+        let dir = Gone(folder("autosave-midi-unread"));
+        let (root, left) = midi_passes(&dir.0, &[&[key(1_000, 0x90), key(2_000, 0x80)], &[key(1_000, 0x90), key(2_000, 0x80)]]);
+        let (log, aside) = (left.dir.join("midi-recording-1.jsonl"), dir.0.join("aside"));
+        std::fs::rename(&log, &aside).unwrap();
+        // (no file can be read here, whoever runs the test)
+        std::fs::create_dir(&log).unwrap();
+        let mut e = Engine::default();
+        let got = recover_reporting(&mut e, &left).unwrap();
+        assert_eq!(e.session().all_clips().count(), 1, "the other pass is placed");
+        assert_eq!((got.keep_plan, got.midi_unread.len(), got.missing.len()), (Some(PlanKept::MidiUnread), 1, 0));
+
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::rename(&aside, &log).unwrap();
+        let mut e = Engine::default();
+        let got = recover_reporting(&mut e, &leftovers(&root)[0]).unwrap();
+        assert_eq!(e.session().all_clips().count(), 2);
+        assert!(got.keep_plan.is_none() && got.midi_unread.is_empty(), "{got:?}");
+    }
+
+    /// A line cut short by the crash is no loss, a damaged one before the end is: what comes
+    /// before it is placed and the rest is reported, but trying again wouldn't help.
+    #[test]
+    fn recovery_tells_a_damaged_midi_file_from_one_cut_short() {
+        let dir = Gone(folder("autosave-midi-damaged"));
+        let (_, left) = midi_passes(&dir.0, &[&[key(1_000, 0x90), key(2_000, 0x80)]]);
+        let log = left.dir.join("midi-recording-1.jsonl");
+        let whole = std::fs::read_to_string(&log).unwrap();
+        for (tail, unread) in [("[3000,0,14", 0), ("[3000,0,14\n[4000,0,144,62,100]\n", 1)] {
+            std::fs::write(&log, format!("{whole}{tail}")).unwrap();
+            let mut e = Engine::default();
+            let got = recover_reporting(&mut e, &left).unwrap();
+            assert_eq!(e.session().all_clips().count(), 1, "{tail:?}");
+            assert_eq!((got.midi_unread.len(), got.keep_plan), (unread, None), "{tail:?}");
+        }
+    }
+
+    /// Input that was dropped while recording is told after a recovery too, as Stop tells it.
+    #[test]
+    fn recovery_reports_a_gap_in_the_recorded_midi() {
+        for lost in [false, true] {
+            let dir = Gone(folder("autosave-midi-gap"));
+            let mut events = vec![key(1_000, 0x90), key(2_000, 0x80)];
+            if lost {
+                events.insert(1, key(1_500, MidiTakeEvent::LOST));
+            }
+            let (_, left) = midi_passes(&dir.0, &[&events]);
+            let got = recover_reporting(&mut Engine::default(), &left).unwrap();
+            assert_eq!(got.midi_gaps > 0, lost);
+            assert!(got.keep_plan.is_none() && got.midi_unread.is_empty(), "{got:?}");
+        }
+    }
+
+    fn key(at: i64, status: u8) -> MidiTakeEvent {
+        MidiTakeEvent { at, device: 0, status, data1: 60, data2: 100 }
+    }
+
+    /// An autosave in `dir`, left by a crash, with a file for each of `passes`, one after another
+    /// on the timeline: its folder and what a recovery finds there.
+    fn midi_passes(dir: &Path, passes: &[&[MidiTakeEvent]]) -> (PathBuf, Leftover) {
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [id], "value": true})).unwrap();
+        let inputs = crate::io::midi_record_inputs(&e);
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() }));
+        w.flush().unwrap();
+        drop(w);
+        let left = leftovers(&root).remove(0);
+        for (n, events) in (1_u32..).zip(passes) {
+            let start = i64::from(n) * 48_000;
+            let events: Vec<_> = events.iter().map(|e| MidiTakeEvent { at: start + e.at, ..*e }).collect();
+            let plan = MidiRecording { start, punch: None, looped: None, devices: vec!["Keys".into()], inputs: inputs.clone() };
+            let mut log = MidiLog::new(u64::from(n), plan);
+            log.add(&events, start + 10_000);
+            log.write(&left.dir).unwrap();
+        }
+        (root, left)
     }
 
     /// Recording again right after Stop, before the autosave has the clips of the pass before.

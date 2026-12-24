@@ -376,7 +376,7 @@ pub(crate) fn pass_stop(engine: Option<Samples>, ui: Samples) -> Samples {
 /// What to tell the user about a MIDI take that is not complete: input was dropped at `gaps`
 /// places, `uncollected` recorded events never reached this thread, or the audio engine did not
 /// confirm the end of the pass (`confirmed` false). `None` for a complete take.
-fn midi_take_problem(gaps: usize, uncollected: u64, confirmed: bool) -> Option<String> {
+pub(super) fn midi_take_problem(gaps: usize, uncollected: u64, confirmed: bool) -> Option<String> {
     let mut problems = Vec::new();
     if gaps > 0 || uncollected > 0 {
         log::warn!("MIDI recording: input was dropped at {gaps} place(s); {uncollected} recorded event(s) were not collected");

@@ -194,8 +194,8 @@ impl SoundApp {
         if !keep_current_take {
             self.close_autosave();
         }
-        match soundcraft_engine::autosave::recover_with_status(&mut self.engine, left) {
-            Ok((missing, keep_plan)) => {
+        match soundcraft_engine::autosave::recover_reporting(&mut self.engine, left) {
+            Ok(soundcraft_engine::autosave::Recovered { missing, keep_plan, midi_unread, midi_gaps }) => {
                 if keep_current_take {
                     self.release_autosave(true);
                 }
@@ -227,8 +227,19 @@ impl SoundApp {
                             "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
                             name = left.name
                         ),
+                        PlanKept::MidiUnread => crate::localized_format!(
+                            "Recorded MIDI that couldn't be read stays on disk: save your work and restart SoundCraft, then recover “{name}” again to place it.",
+                            name = left.name
+                        ),
                     };
                     status = format!("{status} {kept}");
+                }
+                if !midi_unread.is_empty() && keep_plan != Some(soundcraft_engine::autosave::PlanKept::MidiUnread) {
+                    let lost = crate::localization::text("Some of the recorded MIDI couldn't be read.");
+                    status = format!("{status} {lost}");
+                }
+                if let Some(gap) = super::midi::midi_take_problem(midi_gaps, 0, true) {
+                    status = format!("{status} {gap}.");
                 }
                 // The session file may have been saved since this autosave, so the recovery has no
                 // file of its own and saving it can't replace that newer work.
