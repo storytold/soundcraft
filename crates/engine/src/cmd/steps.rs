@@ -1,5 +1,5 @@
 //! Step grid on a MIDI clip: set or clear one step of one pitch, and read the grid back.
-//! A step is a note that starts in the step window and is one step long.
+//! Turning a step on adds a note at its start, one step long. A note belongs to the step whose start is nearest.
 use super::midi::{note_map, seq_mut, seq_ref, sort_notes_by};
 use super::{CommandSpec, always, bad, clip_id};
 
@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Step",
             [],
             None,
-            "{clip, pitch: 0..127, step: n, on: bool, velocity?: 1..127, grid?: \"1/1\"|\"1/2\"|\"1/4\"|\"1/8\"|\"1/16\" (default)|\"1/32\"|\"1/64\"} → {on, step, pitch, added, removed, updated, notes, note_map}; steps are 0-based and lie on the grid of the song's bars, so step 0 starts at the grid line nearest to the clip start (counted from the bar the clip begins in); a step at either end counts when at least half of it is in the clip; idempotent: on adds one note of that pitch, one step long (velocity default 100; a step 0 that starts before the clip gets its note at the clip start, shorter by the part before it); if the step already holds one, nothing changes unless `velocity` is given, which changes only its velocity; off removes the notes of that pitch starting in the step; a call that changes nothing adds no undo step",
+            "{clip, pitch: 0..127, step: n, on: bool, velocity?: 1..127, grid?: \"1/1\"|\"1/2\"|\"1/4\"|\"1/8\"|\"1/16\" (default)|\"1/32\"|\"1/64\"} → {on, step, pitch, added, removed, updated, notes, note_map}; steps are 0-based and lie on the grid of the song's bars, so step 0 starts at the grid line nearest to the clip start (counted from the bar the clip begins in); a step at either end counts when at least half of it is in the clip; a note belongs to the step whose start is nearest to its own; idempotent: on adds one note of that pitch, one step long (velocity default 100; a step 0 that starts before the clip gets its note at the clip start, shorter by the part before it); if the step already holds one, nothing changes unless `velocity` is given, which changes only its velocity; off removes the notes of that pitch that belong to the step; a call that changes nothing adds no undo step",
             always,
             step_set
         ),
@@ -40,10 +40,13 @@ struct Layout {
 }
 
 impl Layout {
-    /// The step a note that starts at `tick` belongs to, none for one outside the clip, which does not sound. A note ahead of a step 0 that starts after the clip does is step 0's.
+    /// The step a note that starts at `tick` belongs to: the one whose start is nearest, the earlier of two that are equally
+    /// near. So a pattern whose hits lie one step apart keeps one hit per step, wherever its clip starts. None for a note
+    /// outside the clip, which does not sound, or past the last step.
     fn step_at(&self, tick: i64) -> Option<i64> {
-        let step = (0..self.span).contains(&tick).then(|| (tick - self.origin).div_euclid(self.len).max(0))?;
-        (step < self.steps).then_some(step)
+        let at = tick - self.origin;
+        let nearest = (at + (self.len - 1) / 2).div_euclid(self.len).clamp(0, self.steps - 1);
+        ((0..self.span).contains(&tick) && at < self.steps * self.len).then_some(nearest)
     }
 
     /// Where the note of a step starts and how long it is: the step itself, without the part before the clip.
@@ -69,16 +72,21 @@ fn layout(e: &Engine, cmd: &str, p: &Value, id: ClipId) -> Result<Layout> {
     let clip = s.find_clip(id).map(|(_, c)| c).ok_or_else(|| bad(cmd, "no such clip"))?;
     let start = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
     let span = s.tempo.samples_to_ticks(clip.end(), s.sample_rate).saturating_sub(start);
-    let bar = s.tempo.bar_beat_at_tick(start).bar;
-    let (bar_start, next_bar) = (s.tempo.bar_start_tick(bar), s.tempo.bar_start_tick(bar.saturating_add(1)));
-    let into_bar = start.saturating_sub(bar_start);
+    // From the beat and not the bar's number, which a session can renumber past what an i64 holds.
+    let (at, meter) = (s.tempo.bar_beat_at_tick(start), s.tempo.meter_at_tick(start));
+    let into_bar = (at.beat - 1) * meter.ticks_per_beat() + at.tick;
+    // A meter change starts a bar, also where the one before it isn't full.
+    let full = start.saturating_sub(into_bar).saturating_add(meter.ticks_per_bar());
+    let next_bar = s.tempo.meters().iter().map(|m| m.tick).find(|t| *t > start).map_or(full, |t| t.min(full));
     // The nearest grid line, the earlier of two that are equally near. The next bar starts the grid again.
     let line = (into_bar + (len - 1) / 2) / len;
     let to_next = next_bar.saturating_sub(start);
     let (origin, bar_step) =
         if to_next <= line * len - into_bar || to_next < into_bar - line * len { (to_next, 0) } else { (line * len - into_bar, line) };
     let steps = (span - origin + len / 2) / len;
-    if steps <= 0 {
+    // The clip can also cut its only step at both ends.
+    let first = span.min(origin + len) - origin.max(0);
+    if steps <= 0 || first < len / 2 {
         return Err(bad(cmd, "the clip is too short for a step of this grid"));
     }
     Ok(Layout { label: format!("1/{denom}"), len, steps, origin, bar_step, span })

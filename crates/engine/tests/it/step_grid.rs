@@ -375,3 +375,46 @@ fn a_first_step_on_the_next_bar_line_is_that_bars_first() {
         assert_eq!((g["origin_ticks"].as_i64(), g["bar_step"].as_i64()), (Some(SIXTEENTH / 4), Some(0)), "{meter:?}");
     }
 }
+
+/// A sixteenth-note hi-hat made before, a hit on each of the 16 steps, in a clip that starts off the beat.
+#[test]
+fn a_pattern_from_before_keeps_one_step_per_hit() {
+    let mut seen = Vec::new();
+    for ticks in [0, 40, 100, 120, 130, 200, 239] {
+        let s = Engine::default();
+        let (mut e, clip) = fixture_at(s.session().tempo.tick_to_samples(ticks, s.session().sample_rate), CLIP_LEN);
+        for k in 0..16 {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 42, "start_ticks": k * SIXTEENTH, "length_ticks": SIXTEENTH})).unwrap();
+        }
+        let shown = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["rows"][0]["steps"].as_array().unwrap().len();
+        let removed = set(&mut e, clip, 42, 0, false)["removed"].as_i64().unwrap();
+        seen.push((ticks, shown, removed));
+    }
+    assert!(seen.iter().all(|(_, shown, removed)| (*shown, *removed) == (16, 1)), "(clip start, steps shown, hits removed by step 1): {seen:?}");
+}
+
+#[test]
+fn a_clip_with_less_than_half_a_step_has_none() {
+    let s = Engine::default();
+    let at = |ticks: i64| s.session().tempo.tick_to_samples(ticks, s.session().sample_rate);
+    // From a third of a step in: the first step starts before the clip and ends after it.
+    let (from, short, enough) = (at(SIXTEENTH / 3), at(SIXTEENTH / 5), at(SIXTEENTH * 3 / 5));
+    let (mut e, clip) = fixture_at(from, short);
+    assert!(e.execute("midi.step_grid", &json!({"clip": clip})).is_err());
+    let (mut e, clip) = fixture_at(from, enough);
+    assert_eq!(e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["steps"], 1);
+}
+
+#[test]
+fn steps_do_not_depend_on_the_number_the_first_bar_has() {
+    let grid = |first_bar: i64| {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_first_bar(first_bar);
+        let from = e.session().tempo.tick_to_samples(e.session().tempo.meter_at_tick(0).ticks_per_bar() * 2 + 30, e.session().sample_rate);
+        let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Steps"})).unwrap()["tracks"][0].clone();
+        let clip = e.execute("midi.new_clip", &json!({"track": track, "start": from, "length": CLIP_LEN})).unwrap()["clip"].clone();
+        e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()
+    };
+    assert_eq!(grid(i64::MAX), grid(1));
+    assert_eq!(grid(-7), grid(1));
+}

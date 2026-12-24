@@ -805,3 +805,32 @@ fn the_playing_step_follows_the_beat_in_a_clip_that_starts_off_it() {
         assert_eq!(marked, [playing], "at tick {tick}");
     }
 }
+
+/// A hit on each step made before the steps followed the beat: they lie one step apart from the clip's start.
+#[test]
+fn the_lane_and_a_click_change_the_hit_that_the_step_shows() {
+    let h16 = soundcraft_time::TICKS_PER_QUARTER / 4;
+    // A little more than half a step late, so the first step starts after the clip.
+    for ticks in [h16 / 3, h16 * 5 / 8] {
+        let mut h = harness();
+        let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+        let e = &mut h.state_mut().engine;
+        let at = e.session().tempo.tick_to_samples(ticks, e.session().sample_rate);
+        e.session_mut().find_clip_mut(clip).unwrap().start = at;
+        for k in 0..16 {
+            e.execute("midi.note_add", &json!({"clip": clip.0, "pitch": 36, "start_ticks": k * h16, "length_ticks": h16})).unwrap();
+        }
+        h.run_steps(3);
+        for step in [1, 2, 16] {
+            let before = velocities(&h);
+            pointer_at(&mut h, step, 0.3, Some(true));
+            pointer_at(&mut h, step, 0.3, Some(false));
+            let changed: Vec<usize> = velocities(&h).iter().zip(&before).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+            assert_eq!(changed, [step as usize - 1], "the bar of step {step}, clip {ticks} ticks late");
+        }
+        let count = notes(&h).len();
+        h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step 1")).click();
+        h.run_steps(3);
+        assert_eq!(notes(&h).len(), count - 1, "a click on step 1 takes out one hit, clip {ticks} ticks late");
+    }
+}

@@ -248,7 +248,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                     let here = Cursor { pitch, step };
                     // One tab stop: only the cursor cell takes keyboard focus, the others still click.
                     let sense = if here == cursor { Sense::click() } else { Sense::CLICK };
-                    let resp = ui.interact(rect, id, sense);
+                    let resp = ui.interact(shown, id, sense);
                     let velocity = on.get(&(pitch, step)).copied();
                     // Built only when egui asks: for an event or a screen reader, not on every frame.
                     resp.widget_info(|| {
@@ -309,7 +309,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
         velocity_lane(
             app,
             ui,
-            &Lane { clip: clip.0, pitch: cursor.pitch, first_step, count, now, width, x: &x_of, origin: g.origin, cut, odd_beat: &odd_beat },
+            &Lane { clip: clip.0, pitch: cursor.pitch, first_step, count, now, width, x: &x_of, origin: g.origin, steps, cut, odd_beat: &odd_beat },
             on,
             &t,
         );
@@ -394,6 +394,8 @@ struct Lane<'a> {
     x: &'a dyn Fn(i64) -> f32,
     /// Where step 0 starts, in ticks from the clip start.
     origin: i64,
+    /// How many steps the clip has.
+    steps: i64,
     /// The part of step 0 that is before the clip.
     cut: f32,
     odd_beat: &'a dyn Fn(i64) -> bool,
@@ -439,8 +441,11 @@ fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &m
     let tick = |at| before.tempo.samples_to_ticks(at, before.sample_rate);
     // A note past the clip's end does not sound, so it is no step's.
     let clip_end = tick(clip.end()) - tick(clip.start);
-    // The first step takes the notes from the clip start on, also where the step itself starts later.
-    let window = if step == 0 { 0 } else { l.origin + step * STEP_TICKS }..(l.origin + (step + 1) * STEP_TICKS).min(clip_end);
+    // A note is of the step whose start is nearest, the earlier of two, as in `midi.step_grid`. The first step also takes
+    // what is ahead of it and the last one all of its own length.
+    let from = |step: i64| l.origin + step * STEP_TICKS - (STEP_TICKS - 1) / 2;
+    let end = if step + 1 == l.steps { l.origin + l.steps * STEP_TICKS } else { from(step + 1) };
+    let window = if step == 0 { 0 } else { from(step) }..end.min(clip_end);
     let target = match written.get(&step) {
         Some(w) => written_index(&sequence.notes, Some(w)),
         None => {
