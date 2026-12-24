@@ -1,6 +1,6 @@
 use super::{
-    Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Ui, bold, gutter_scroll, json, panel_header, pos2, regular, rgb, vec2,
-    with_pending_offset,
+    Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Ui, bold, gutter_scroll, json, panel_header, panel_header_before, pos2, regular, rgb,
+    vec2, with_pending_offset,
 };
 
 use crate::track_reorder::{self, View};
@@ -61,7 +61,9 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     let header = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 22.0));
     panel_header(ui, "TRACKS");
     let plus = Rect::from_center_size(pos2(header.max.x - 13.0, header.center().y), vec2(18.0, 18.0));
-    let tip = crate::localized_format!("New Tracks… ({})", crate::shortcuts::display_shortcut("Cmd+Shift+N", ui.ctx().os().is_mac()));
+    let keys = crate::keymap::shown("track.new", ui.ctx().os().is_mac());
+    let tip =
+        if keys.is_empty() { crate::localization::text("New Tracks…").to_owned() } else { crate::localized_format!("New Tracks… ({})", keys) };
     if crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip).clicked() {
         let _ = crate::dialogs::open_or_refuse(app, "track.new");
     }
@@ -182,15 +184,19 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             "all"
         }
     };
-    // A list that leaves groups out says so in its title.
-    panel_header(
+    // 2 px left of the Groups Menu button, as that one is of the New Group button.
+    let focus = Rect::from_center_size(pos2(header.max.x - 58.0, header.center().y), vec2(28.0, 18.0));
+    // A list that leaves groups out says so in its title, which stops short of the buttons in a narrow column.
+    panel_header_before(
         ui,
         match display {
             "edit" => "EDIT GROUPS",
             "mix" => "MIX GROUPS",
             _ => "GROUPS",
         },
+        focus.min.x,
     );
+    super::list_focus::button(app, ui, focus, super::list_focus::List::Groups);
     let plus = Rect::from_center_size(pos2(header.max.x - 13.0, header.center().y), vec2(18.0, 18.0));
     // Drawn before the New Group button, which it sits left of, so Tab follows the same order.
     let menu = Rect::from_center_size(plus.center() - vec2(20.0, 0.0), plus.size());
@@ -203,7 +209,9 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     );
     menu.ctx.accesskit_node_builder(menu.id, |node| node.set_has_popup(egui::accesskit::HasPopup::Menu));
     crate::widgets::button_menu(&menu, app.dialogs.open.is_none(), |ui| groups_menu(app, ui, display, menu.id));
-    let tip = crate::localized_format!("New Group… ({})", crate::shortcuts::display_shortcut("Cmd+G", ui.ctx().os().is_mac()));
+    let keys = crate::keymap::shown("track.group", ui.ctx().os().is_mac());
+    let tip =
+        if keys.is_empty() { crate::localization::text("New Group…").to_owned() } else { crate::localized_format!("New Group… ({})", keys) };
     let new_group = crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip);
     if new_group.clicked() {
         let selected = app.engine.session().edit.selected_tracks.clone();
