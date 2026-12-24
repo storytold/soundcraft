@@ -579,6 +579,8 @@ pub struct SoundApp {
     take_plan: Option<soundcraft_engine::io::Recording>,
     /// The last Stop couldn't read a take back, and its status says what becomes of it.
     take_unread: bool,
+    /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
+    take_unsaved: bool,
     pub ui: UiState,
     /// The status text of the last invalid-parameter error from a document edit command, which
     /// a session replacement should clear. A later command error, an explicit status or a

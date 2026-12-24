@@ -74,6 +74,12 @@ impl SoundApp {
             ),
         };
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
+        if !recording && !playing && self.take_unread {
+            // A recording that ended with a take it couldn't read back already said why it ended
+            // (possibly for this very fault) and what becomes of the take: that stays.
+            log::warn!("audio output: {cause}");
+            return;
+        }
         if recording || playing {
             self.stop_play_unasked();
         }
@@ -86,6 +92,9 @@ impl SoundApp {
         } else {
             crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)
         };
+        if recording && self.take_unread {
+            self.ui.announce_status();
+        }
     }
 
     /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
@@ -118,6 +127,13 @@ impl SoundApp {
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
         };
+        if !recording && self.take_unread {
+            // Another fault of a recording that already ended with a take it couldn't read back
+            // (the output's, or the drive's and the device's together): its status says what
+            // becomes of the take, and "record again" would be refused.
+            log::warn!("audio input: {what}");
+            return;
+        }
         self.ui.status = if recording && self.take_unread {
             self.stopped_with_take_unread(&what)
         } else if recording {
@@ -125,6 +141,9 @@ impl SoundApp {
         } else {
             crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
         };
+        if recording && self.take_unread {
+            self.ui.announce_status();
+        }
     }
 
     /// Why a recording stopped, in front of what Stop said about the take it couldn't read back.

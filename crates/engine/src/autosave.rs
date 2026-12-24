@@ -63,14 +63,14 @@ impl Autosaver {
     }
 
     /// Wait until everything handed over so far is done. A failure returned here isn't reported
-    /// again by `failure`.
+    /// again by `failure`, and neither is an older one a successful write has since made good.
     pub fn flush(&self) -> Result<()> {
         let (tx, rx) = channel();
         self.send(Job::Flush(tx));
         let done = rx.recv().unwrap_or_else(|_| Err(STOPPED.into()));
-        if done.is_err() {
-            self.failure();
-        }
+        // The answer covers the newest write, so a failure of an earlier one not taken yet is
+        // either this answer's own or already superseded by it.
+        drop(self.failure());
         done.map_err(EngineError::Io)
     }
 
@@ -1100,6 +1100,31 @@ mod tests {
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         assert_eq!(r.session().sources.len(), 6);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_flush_that_succeeds_drops_the_failure_of_an_older_write() {
+        let dir = folder("autosave-superseded");
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        // A file where the folder goes: the first write fails.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&root, b"a file where the folder goes").unwrap();
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, None);
+        assert!(w.flush().is_err(), "the write fails");
+        assert_eq!(w.failure(), None, "a failure flush returned isn't reported again");
+        // The older write fails in the background; the next one, flushed, succeeds.
+        w.write(e.session_arc(), None, None);
+        let (tx, rx) = channel();
+        w.send(Job::Flush(tx));
+        assert!(rx.recv().unwrap().is_err());
+        std::fs::remove_file(&root).unwrap();
+        w.write(e.session_arc(), None, None);
+        w.flush().unwrap();
+        assert_eq!(w.failure(), None, "the write that succeeded made the older failure good");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Autosaves are unsaved work: on Unix the folders the autosaver makes are owner-only, and an

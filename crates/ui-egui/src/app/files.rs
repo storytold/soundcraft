@@ -23,6 +23,8 @@ impl SoundApp {
         self.ops.clear_beat_analysis_range();
         // A plan kept from a Stop that couldn't read a take is the old session's.
         self.take_plan = None;
+        self.take_unread = false;
+        self.take_unsaved = false;
         #[cfg(any(unix, windows))]
         {
             self.media.search_after_load();
@@ -58,7 +60,8 @@ impl SoundApp {
     /// plugins' own state reaches the session every two minutes (`autosave`).
     pub(super) fn autosave_changes(&mut self) {
         if let Some(e) = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::failure) {
-            self.ui.status = crate::localized_format!("Autosave failed: {e}", e = e);
+            self.take_unsaved |= self.take_plan.is_some();
+            self.ui.status = self.autosave_failure_status(e);
         }
         if self.autosave_dir.is_none() || self.engine.revision == self.autosaved_rev {
             return;
@@ -80,14 +83,30 @@ impl SoundApp {
     }
 
     /// Write the session to its own folder under `root` and wait for it; false when that failed.
+    /// A failed write leaves the revision unwritten, so the next frame's autosave tries it again.
     fn autosave_to(&mut self, root: &std::path::Path) -> bool {
         self.queue_autosave(root.to_path_buf());
         let Some(w) = &self.autosaver else { return false };
         let written = w.flush();
+        self.take_unsaved = written.is_err() && self.take_plan.is_some();
         if let Err(e) = &written {
-            self.ui.status = crate::localized_format!("Autosave failed: {e}", e = e);
+            self.autosaved_rev = 0;
+            self.ui.status = self.autosave_failure_status(e);
         }
         written.is_ok()
+    }
+
+    /// The status for an autosave that failed with `e`. While a take waits to be placed, its plan is
+    /// what the autosave holds: the status says to fix it before quitting, as Stop did.
+    fn autosave_failure_status(&self, e: impl std::fmt::Display) -> String {
+        let failed = crate::localized_format!("Autosave failed: {e}", e = e);
+        if self.take_plan.is_none() {
+            return failed;
+        }
+        let fix = crate::localization::text(
+            "Its place in the session couldn't be autosaved: fix that before you quit SoundCraft, or the take can't be recovered.",
+        );
+        format!("{fix} {failed}")
     }
 
     /// Autosave now, if the app has an autosave folder.
