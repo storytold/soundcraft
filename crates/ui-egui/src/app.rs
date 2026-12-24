@@ -143,6 +143,7 @@ impl SoundApp {
             fonts_installed: false,
             system_fonts: true,
             theme_applied: None,
+            look_applied: crate::look::CustomLook::default(),
             frame_os_theme: None,
             docking_context: None,
             docks: crate::docking::LiveDocks::default(),
@@ -293,19 +294,6 @@ impl SoundApp {
                 ctx.request_repaint();
             }
         }
-        // The OS theme `before_input` read for this frame, so craft-ui's root and this palette agree; a frame without
-        // that hook (an offscreen render), or one whose hook ran in Dark or Light, reads it here, and only for Follow
-        // System.
-        let os = match self.frame_os_theme {
-            Some((frame, os)) if frame == ctx.cumulative_frame_nr() => os,
-            _ if self.ui.theme == theme::ThemeMode::System => theme::os_theme(ctx, ctx.system_theme()),
-            _ => None,
-        };
-        let light = theme::wants_light(self.ui.theme, os);
-        if self.theme_applied != Some(light) || theme::is_light() != light {
-            theme::apply(ctx, light);
-            self.theme_applied = Some(light);
-        }
         // A logic-only tick while hidden gets no fresh events: `ctx.input` still says what the last
         // completed pass saw. Do not let that stale pointer/keyboard state keep writing automation
         // or hold a transient fader gesture (loss of visibility cancels a Touch drag by design).
@@ -328,6 +316,24 @@ impl SoundApp {
         // A control request may audition a note before `handle_transport` runs.
         self.sync_live_audio();
         crate::control::drain(self, ctx);
+        // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints SoundCraft's own painting and
+        // egui's widgets this frame. craft-ui took its root theme when the pass began, so its widgets follow from the
+        // next frame.
+        self.sync_look();
+        // The OS theme `before_input` read for this frame, so craft-ui's root and this palette agree; a frame without
+        // that hook (an offscreen render), or one whose hook ran in Dark or Light, reads it here, and only for Follow
+        // System.
+        let os = match self.frame_os_theme {
+            Some((frame, os)) if frame == ctx.cumulative_frame_nr() => os,
+            _ if self.ui.theme == theme::ThemeMode::System => theme::os_theme(ctx, ctx.system_theme()),
+            _ => None,
+        };
+        let light = theme::wants_light(self.ui.theme, os);
+        let want = (light, theme::look_generation());
+        if self.theme_applied != Some(want) || theme::is_light() != light {
+            theme::apply(ctx, light);
+            self.theme_applied = Some(want);
+        }
         crate::menus::dynamic::follow_scans(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();

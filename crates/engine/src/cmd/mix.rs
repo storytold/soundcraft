@@ -1842,6 +1842,35 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
     slots.into_iter().filter(used).collect()
 }
 
+/// The used plugin slots other commands copy, replace or remove (see [`Engine::plugin_slots_taken`]).
+pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    let slots = match id {
+        // Without a slot, or on many tracks, it only fills empty slots.
+        "mix.insert" => match (insert_targets(e, p), slot_of(p, "slot", INSERT_SLOTS)) {
+            (Ok(InsertTargets::One(t)), Some(slot)) => vec![(t, slot)],
+            _ => Vec::new(),
+        },
+        "mix.insert_remove" => track_slot(e, p, id, INSERT_SLOTS).map(|slot| vec![slot]).unwrap_or_default(),
+        "mix.instrument" | "mix.sampler_load" => {
+            tracks_required(e, id, p).ok().and_then(|t| t.first().map(|t| vec![(*t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap_or_default()
+        }
+        "track.duplicate" | "track.delete" | "track.load_preset" => {
+            // A copy without its inserts still has its instrument.
+            let inserts = if id == "track.duplicate" && !bool_or(p, "inserts", true) { 0 } else { INSERT_SLOTS };
+            let slots = |t| (0..inserts).chain([soundcraft_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
+            tracks_required(e, id, p).unwrap_or_default().into_iter().flat_map(slots).collect()
+        }
+        _ => Vec::new(),
+    };
+    slots.into_iter().filter(|slot| slot_used(e, *slot)).collect()
+}
+
+fn slot_used(e: &Engine, (t, k): (TrackId, usize)) -> bool {
+    e.session().track(t).is_some_and(|tr| {
+        if k == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.is_some() } else { tr.mixer.inserts.get(k).is_some_and(Option::is_some) }
+    })
+}
+
 fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = tracks_required(e, "mix.insert_move", p)?.first().copied().ok_or_else(|| bad("mix.insert_move", "no track"))?;
     let from = slot_of(p, "from", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`from` slot"))?;
