@@ -409,7 +409,7 @@ fn load_take(path: &Path, hz: u32, stream: bool) -> Result<(Arc<SourceAudio>, bo
     // (a file that can't be streamed, or opened, is decoded: that reports what is wrong with it)
     if stream
         && crate::file_access::check_read(path).is_ok()
-        && let Ok(Some(audio)) = super::session::stream_file(path, hz)
+        && let Ok(Some(audio)) = super::session::stream_file(path, hz, None)
     {
         return Ok((audio, false));
     }

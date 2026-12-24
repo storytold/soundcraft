@@ -24,10 +24,12 @@ pub mod credits;
 pub mod dialogs;
 pub mod docking;
 pub mod edit_window;
+mod export;
 pub mod fonts;
 pub mod framework;
 pub mod icons;
 pub mod import;
+pub mod keymap;
 pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]
@@ -109,6 +111,11 @@ pub fn build_version() -> &'static str {
 pub struct UiState {
     /// File › Open Recent, newest first (see `recent`).
     pub recent_sessions: Vec<String>,
+    /// The shortcuts the person changed, by command id (see `keymap`).
+    pub shortcuts: keymap::Rebinds,
+    /// While the Keyboard Shortcuts dialog is open: what Cancel there goes back to. Not saved.
+    #[serde(skip)]
+    pub shortcut_edit: Option<keymap::Rebinds>,
     pub docking: docking::Workspace,
     #[serde(default = "docking::mix_default")]
     pub mix_docking: docking::Workspace,
@@ -225,6 +232,7 @@ pub struct UiState {
     pub show_time_ops: bool,
     pub show_midi_ops: bool,
     pub show_rtp: bool,
+    pub show_midi_offsets: bool,
     pub show_score: bool,
     pub show_search: bool,
     /// Window › Video, Window › Video Universe, timecode burn-in in the Video window.
@@ -273,6 +281,8 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             recent_sessions: Vec::new(),
+            shortcuts: keymap::Rebinds::default(),
+            shortcut_edit: None,
             docking: docking::edit_default(),
             mix_docking: docking::mix_default(),
             docking_version: docking::LAYOUT_VERSION,
@@ -341,6 +351,7 @@ impl Default for UiState {
             show_time_ops: false,
             show_midi_ops: false,
             show_rtp: false,
+            show_midi_offsets: false,
             show_score: false,
             show_search: false,
             show_video: false,
@@ -593,6 +604,8 @@ pub struct SoundApp {
     /// start at when loop recording.
     punch: Option<Range>,
     recorder_failed: bool,
+    /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
+    presses_after_panels: Vec<shortcuts::Press>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
@@ -819,6 +832,8 @@ pub struct SoundApp {
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
+    /// Reports drained by a detached export, still owed to the next ordinary editor poll.
+    export_edits: Vec<export::PendingEdit>,
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
@@ -853,6 +868,10 @@ pub struct SoundApp {
     /// and colour assertions in one test can never straddle another test's palette change.
     #[cfg(test)]
     _palette_lock: theme::TestPaletteGuard,
+    #[cfg(test)]
+    captured_states_for_test: Option<soundcraft_playback::PluginStates>,
+    #[cfg(test)]
+    captured_generation_for_test: Option<(TrackId, usize, u64)>,
     /// Test-only count of synthetic batches acknowledged by a pass that received their events.
     #[cfg(test)]
     synthetic_applied_batches: u32,

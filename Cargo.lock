@@ -1664,6 +1664,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-menu"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
+dependencies = [
+ "craft-behavior",
+ "craft-host",
+ "craft-i18n",
+ "craft-keymap",
+ "craft-quit",
+ "craft-theme",
+ "craft-ui",
+ "craft-window",
+ "egui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-midi"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
@@ -1753,6 +1771,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
 dependencies = [
  "dispatch2",
+ "egui",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "wasm-bindgen",
@@ -6637,6 +6656,7 @@ dependencies = [
  "craft-update",
  "eframe",
  "egui",
+ "image",
  "log",
  "muda",
  "objc2 0.6.5",
@@ -6745,6 +6765,7 @@ dependencies = [
  "craft-scraft-format",
  "craft-xml",
  "log",
+ "nix",
  "proptest",
  "rustix 1.1.6",
  "same-file",
@@ -6852,6 +6873,7 @@ dependencies = [
  "craft-control",
  "craft-host",
  "craft-keymap",
+ "craft-menu",
  "craft-mime",
  "craft-theme",
  "craft-ui",
