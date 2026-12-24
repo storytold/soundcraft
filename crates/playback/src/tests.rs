@@ -3103,7 +3103,7 @@ fn the_callback_keeps_its_buffers_where_they_are() {
     let mut out = vec![0.0f32; 4096];
     let mut round = |st: &mut AudioState, n: u8| {
         s.track_mut(t).unwrap().mixer.volume_db = -f32::from(n);
-        tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+        tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
         tx.send(Cmd::Recording(true, 0)).unwrap();
         tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 3000)) }).unwrap();
         for len in [1024, 4096, 128, 666] {
