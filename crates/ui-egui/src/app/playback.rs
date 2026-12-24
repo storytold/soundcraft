@@ -126,7 +126,13 @@ impl SoundApp {
         self.engine.transport.playing = false;
         // An automation pass ends here, not on the next frame: a Play queued after this Stop
         // starts a new pass instead of carrying this one on. It ends before the take is placed, so
-        // the take is the newest step and one Undo removes it.
+        // the take is the newest step and one Undo removes it. The audio input stops taking in
+        // first, so the edits of the pass don't add what it hears meanwhile to the take.
+        if self.engine.transport.recording
+            && let Some(r) = &self.recorder
+        {
+            r.stop_capture();
+        }
         self.write_automation();
         if self.engine.transport.recording {
             self.finish_recording();
