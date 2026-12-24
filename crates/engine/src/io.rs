@@ -3076,8 +3076,9 @@ fn discard_saving_copy(_file: &Path) -> Result<()> {
 }
 
 /// With `target`, the opened `file`, locked: if a copy [`write_in_place`] kept is beside it, and
-/// the file is still the one it was made for and holds neither whole version, writes the old
-/// contents back and syncs them. The copy is removed in every case but a refusal.
+/// the file is still the one it was made for and holds the start of a version, writes the old
+/// contents back and syncs them. The copy is removed, but not after a refusal, nor beside a file
+/// that holds something else, which stays as it is.
 #[cfg(unix)]
 fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> {
     use std::io::{Read as _, Seek as _, Write as _};
@@ -3114,6 +3115,12 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
     // Whole as it was, or whole as saved (the save got that far, but not to removing the copy).
     if current == old || current == new {
         return drop_copy();
+    }
+    // A save stopped partway leaves the start of what it was writing, with zeros where a power cut
+    // lost some of it. Anything else was put there since then.
+    let start_of = |whole: &[u8]| current.len() <= whole.len() && current.iter().zip(whole).all(|(now, was)| now == was || *now == 0);
+    if !start_of(new) && !start_of(old) {
+        return Ok(());
     }
     let restored = (|| {
         target.set_len(0)?;
@@ -4302,6 +4309,24 @@ mod export_replacement_tests {
         let imported = e.execute("file.import_clip_groups", &serde_json::json!({"path": path}));
         assert_eq!(std::fs::read(&path).unwrap(), newer, "the import leaves a whole group alone");
         imported.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What was written into the file since the save stopped is not that save's, and stays.
+    #[cfg(unix)]
+    #[test]
+    fn what_was_written_since_an_interrupted_save_is_not_replaced() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("written-since");
+        let path = dir.join("look.json");
+        let (old, new) = (b"{ the old theme }", b"{ a new theme }");
+        for (now, after) in [(&b"{ a newer theme"[..], &b"{ a newer theme"[..]), (b"{ a new", old), (b"{ a \0\0\0", old), (b"", old)] {
+            std::fs::write(&path, now).unwrap();
+            let m = std::fs::metadata(&path).unwrap();
+            std::fs::write(saving_backup(&path), encode_saving_copy(m.dev(), m.ino(), old, new)).unwrap();
+            recover_interrupted_save(&path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), after);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
