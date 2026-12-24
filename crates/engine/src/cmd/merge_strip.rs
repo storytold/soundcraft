@@ -15,6 +15,7 @@ pub(super) enum Fresh {
     Trim,
     Vca,
     Sends,
+    SendPan,
     Timebase,
     Automation,
     Inactive,
@@ -93,6 +94,8 @@ pub(super) fn join(new: &mut Track, left: &Track, right: &Track) -> Vec<Fresh> {
         send.surround.or(if send.follow_main_pan { m.surround } else { None })
     };
     let follows = |m: &Mixer, i: usize| m.sends.get(i).and_then(Option::as_ref).is_some_and(|s| s.surround.is_none() && s.follow_main_pan);
+    // A stereo track's sends have no pan to automate.
+    let mut pan_ridden = false;
     for i in 0..l.sends.len().max(r.sends.len()) {
         let [a, b] = [l, r].map(|m| m.sends.get(i).and_then(Option::as_ref).map(plain));
         if a.is_none() && b.is_none() {
@@ -116,11 +119,15 @@ pub(super) fn join(new: &mut Track, left: &Track, right: &Track) -> Vec<Fresh> {
                 new.mixer.sends.resize(i + 1, None);
             }
             new.mixer.sends[i] = Some(SendSlot { surround, follow_main_pan, ..send });
+            pan_ridden |= [left, right].iter().any(|t| lane(t, &AutoParam::SendPan(slot)).is_some());
         }
     }
     if same(Fresh::Timebase, (left.ticks_timebase, &left.elastic) == (right.ticks_timebase, &right.elastic), &[]) {
         new.ticks_timebase = left.ticks_timebase;
         new.elastic.clone_from(&left.elastic);
+    }
+    if pan_ridden {
+        fresh.push(Fresh::SendPan);
     }
     if l.automation_mode == r.automation_mode {
         new.mixer.automation_mode = l.automation_mode;

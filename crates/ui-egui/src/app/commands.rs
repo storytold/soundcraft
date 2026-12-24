@@ -399,6 +399,7 @@ impl SoundApp {
             "trim" => text("trim"),
             "vca" => text("VCA"),
             "sends" => text("sends"),
+            "send_pan" => text("send pan automation"),
             "automation" => text("automation mode"),
             "inactive" => text("inactive state"),
             _ => text("timebase"),

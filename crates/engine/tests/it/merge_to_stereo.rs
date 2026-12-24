@@ -312,3 +312,17 @@ fn merging_inactive_tracks_stays_silent() {
     let mix = soundcraft_mix::render_range(e.session(), Range::new(0, 100), 64);
     assert!(mix.iter().flatten().all(|x| *x == 0.0));
 }
+
+/// The sends stay, but a stereo track's sends have no pan, so its automation is named.
+#[test]
+fn lost_send_pan_automation_is_named() {
+    let (mut e, tracks) = fixture(["A", "B"], [&[(0, 100)], &[(0, 100)]]);
+    e.execute("mix.new_bus", &json!({"name": "Verb", "format": "stereo"})).unwrap();
+    for t in tracks {
+        e.execute("mix.send", &json!({"track": t.0, "slot": 0, "bus": "Verb", "level_db": -6.0})).unwrap();
+    }
+    e.session_mut().track_mut(tracks[0]).unwrap().lane_mut(&AutoParam::SendPan(0)).set_point(50, 0.5);
+    let out = e.execute("track.merge_to_stereo", &json!({"tracks": tracks.map(|t| t.0)})).unwrap();
+    assert_eq!(out["started_fresh"], json!(["send_pan"]));
+    assert!(e.session().track(TrackId(out["track"].as_u64().unwrap())).unwrap().mixer.sends[0].is_some());
+}
