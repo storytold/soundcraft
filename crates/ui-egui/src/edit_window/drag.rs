@@ -392,7 +392,7 @@ fn write_stroke(app: &mut SoundApp, track: TrackId, param: &str, points: &[(Samp
         let from = last.replace(at).unwrap_or(at);
         let point = json!({"track": track.0, "param": param, "at": at, "value": value, "from": from});
         if let Err(e) = app.engine.execute_merged("automation.set_point", &point, &key) {
-            app.ui.status = crate::localization::error_text(&e.to_string());
+            app.ui.say(crate::localization::error_text(&e.to_string()));
             return;
         }
     }
