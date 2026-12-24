@@ -1617,6 +1617,111 @@ fn selected_tracks_as_new_session_keeps_what_their_clips_go_back_to() {
     assert_eq!((back.source(), back.length), (before.source(), before.length));
 }
 
+/// Issue #550: a damaged FLAC still imports at its full length (craft-audio fills the lost frames
+/// with silence), and the result says so instead of passing the silence off as audio: read by the
+/// command, decoded by the app's worker thread first, or linked.
+#[test]
+fn import_of_a_damaged_flac_keeps_its_length_and_warns() {
+    let dir = std::env::temp_dir().join(format!("sc-import-damaged-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("take.flac").to_string_lossy().into_owned();
+    let mut buf = AudioBuffer::new(48_000, 1, 48_000);
+    for (i, s) in buf.channels[0].iter_mut().enumerate() {
+        *s = (i as f32 * 0.05).sin() * 0.25;
+    }
+    let intact = craft_audio::encode(&buf, &EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+    let mut damaged = intact.clone();
+    damaged[intact.len() / 2] ^= 0xFF;
+
+    for (bytes, warns) in [(&intact, false), (&damaged, true)] {
+        std::fs::write(&path, bytes).unwrap();
+        let mut e = Engine::default();
+        let read = e.execute("file.import_audio", &json!({"path": path})).unwrap();
+        e.offer_import(crate::io::decode_import(&path, e.session().sample_rate.hz()).unwrap());
+        let offered = e.execute("file.import_audio", &json!({"path": path})).unwrap();
+        let mut results = vec![("read", read), ("offered", offered)];
+        if cfg!(any(unix, windows)) {
+            results.push(("linked", e.execute("file.import_audio", &json!({"path": path, "link": true})).unwrap()));
+        }
+        for (how, r) in results {
+            let file = &r["imported"][0];
+            assert_eq!(file["frames"], 48_000, "{how}: {r}");
+            let warning = file["warning"].as_str();
+            assert_eq!(warning.is_some(), warns, "{how}: {r}");
+            assert!(warning.is_none_or(|w| w.contains("take.flac") && w.contains("damaged")), "{how}: {r}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `tone_flac` (or `unknown_length_flac`) with a byte in the middle of its audio flipped: the
+/// frame it hits is lost, and craft-audio fills it with silence.
+fn damage(path: &str) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Whether the one file a `file.import_audio` result lists warns that it is damaged.
+fn warns_damaged(r: &Value, name: &str) -> bool {
+    r["imported"][0]["warning"].as_str().is_some_and(|w| w.contains(name) && w.contains("damaged"))
+}
+
+/// Issue #550: a damaged file decoded a block at a time still warns, whether it is held in memory
+/// (it does not say how long it is) or converted to a file played from disk (too long to hold).
+#[test]
+fn a_damaged_file_decoded_a_block_at_a_time_warns() {
+    let dir = fresh_dir("import-damaged-streamed");
+    let large = large_in(&dir);
+    let held = unknown_length_flac(&dir, "stream.flac");
+    let long = tone_flac(&dir, "long.flac");
+    for path in [&held, &long] {
+        let rate = 48_000;
+        let intact = crate::io::decode_import(path, rate).unwrap().frames();
+        damage(path);
+        let _limit = (path == &long).then(|| crate::io::ImportLimit::set(10_000));
+        let d = crate::io::decode_import_into(path, rate, Some(&large)).unwrap();
+        assert_eq!(soundcraft_mix::streamed(&d.audio).is_some(), path == &long, "{path}");
+        assert_eq!(d.frames(), intact, "{path}: the lost audio is silence, not missing");
+        let mut e = Engine::default();
+        e.offer_import(d);
+        let r = e.execute("file.import_audio", &json!({"path": path})).unwrap();
+        let name = std::path::Path::new(path).file_name().unwrap().to_string_lossy();
+        assert!(warns_damaged(&r, &name), "{path}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #550: copied into a Media Folder, and imported from bytes (the browser), a damaged file
+/// warns as well.
+#[test]
+fn a_damaged_file_warns_copied_into_a_media_folder_and_imported_from_bytes() {
+    let dir = fresh_dir("import-damaged-media-folder");
+    let flac = tone_flac(&dir, "take.flac");
+    damage(&flac);
+    #[cfg(any(unix, windows))]
+    {
+        let media = dir.join("Media");
+        std::fs::create_dir(&media).unwrap();
+        let mut e = Engine { catalog_index: Some(dir.join("index.sqlite")), ..Engine::default() };
+        e.execute("media.configure", &json!({"enabled": true, "folders": [media]})).unwrap();
+        let r = e.execute("file.import_audio", &json!({"path": flac, "media_folder": media})).unwrap();
+        assert!(warns_damaged(&r, "take.flac"), "copied: {r}");
+        // Decoded by the app's worker thread first, then placed.
+        let d = crate::io::decode_into(&flac, 48_000, &e.media_catalog, &media).unwrap();
+        e.offer_import(d);
+        let r = e.execute("file.import_audio", &json!({"path": flac, "media_folder": media})).unwrap();
+        assert!(warns_damaged(&r, "take.flac"), "copied by the worker: {r}");
+    }
+    let mut e = Engine::default();
+    let bytes = std::fs::read(&flac).unwrap();
+    let r = crate::io::import_audio_bytes(&mut e, "take.flac", &bytes, None, None, 0).unwrap();
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("take.flac") && w.contains("damaged")), "from bytes: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Copying a file too long for memory into a Media Folder is refused with a message that offers
 /// the session import instead, and leaves nothing in the folder.
 #[test]
