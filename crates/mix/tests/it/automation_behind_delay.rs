@@ -74,6 +74,7 @@ fn curves(m: &Mix) -> Vec<Curve> {
         ("send pan", m.vox, AutoParam::SendPan(0), [-1.0, 1.0]),
         ("plugin", m.vox, threshold.clone(), [0.0, -40.0]),
         ("volume of the VCA Master", m.vca, AutoParam::Volume, db),
+        ("mute of the VCA Master", m.vca, AutoParam::Mute, [1.0, 0.0]),
         ("volume of the return", m.aux, AutoParam::Volume, db),
         ("plugin of the return", m.aux, threshold.clone(), [0.0, -40.0]),
         ("volume of the Master", m.master, AutoParam::Volume, db),
