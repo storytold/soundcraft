@@ -521,7 +521,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
         });
     if let Some(at) = locate {
         let _ = app.run("transport.locate", json!({"at": at}));
-        let _ = app.run("edit.select", json!({"start": at, "end": at}));
+        let _ = app.run("edit.select", json!({"start": at, "end": at, "timeline": true}));
     }
     if !open {
         app.ui.show_video_universe = false;

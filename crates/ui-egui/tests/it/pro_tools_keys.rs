@@ -264,6 +264,24 @@ fn unlinked_clip_edge_keys_leave_the_timeline_selection() {
     }
 }
 
+/// The keys that go from clip edge to clip edge keep the selected clips, and Restore Last Selection goes back to the range
+/// they started from, linked or not.
+#[test]
+fn clip_edge_keys_keep_the_selected_clips_and_the_way_back() {
+    for linked in [true, false] {
+        let (ctx, mut app) = rig(OperatingSystem::Mac);
+        app.run("options.keyboard_focus", json!({"focus": "commands"})).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": linked})).unwrap();
+        let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].clone();
+        app.run("edit.select", json!({"clips": [clip.id.0]})).unwrap();
+        press(&ctx, &mut app, Key::Quote, Modifiers::NONE);
+        assert_eq!(start(&app), clip.end(), "linked: {linked}");
+        assert_eq!(app.engine.session().edit.selected_clips, [clip.id], "linked: {linked}");
+        app.run("edit.restore_last_selection", json!({})).unwrap();
+        assert_eq!(app.engine.session().edit.selection, clip.range(), "linked: {linked}");
+    }
+}
+
 /// Modified arrow keys stay with the global shortcuts, while an unmodified arrow still moves the selected note.
 #[test]
 fn the_piano_roll_leaves_modified_arrows_to_the_shortcuts() {

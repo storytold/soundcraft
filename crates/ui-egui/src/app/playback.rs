@@ -61,12 +61,11 @@ impl SoundApp {
     /// Move the edit insertion point to `at`, and the playhead with it while the edit and timeline selections are linked.
     /// The selected clips stay selected, as step entry goes on in them.
     pub(crate) fn move_insertion(&mut self, at: Samples) {
-        if self.engine.session().edit.link_timeline_edit {
-            let _ = self.run("transport.locate", json!({"at": at}));
+        let _ = if self.engine.session().edit.link_timeline_edit {
+            self.run("transport.locate", json!({"at": at}))
         } else {
-            // `edit.select` would drop the selected clips.
-            self.engine.session_mut().edit.selection = Range::point(at);
-        }
+            self.run("edit.select", json!({"start": at, "keep_clips": true}))
+        };
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
@@ -154,7 +153,7 @@ impl SoundApp {
         }
         // Stopped before the takes are placed: a long take then plays from its file, which the
         // engine opens only once the transport no longer runs.
-        self.engine.transport.playing = false;
+        let was_playing = std::mem::take(&mut self.engine.transport.playing);
         // An automation pass ends here, not on the next frame: a Play queued after this Stop
         // starts a new pass instead of carrying this one on. It ends before the take is placed, so
         // the take is the newest step and one Undo removes it. The record pass stops taking in
@@ -173,7 +172,8 @@ impl SoundApp {
         // mutable borrow, so no session borrow may span it.
         let (follow_insertion, after_playback) = {
             let s = self.engine.session();
-            (s.edit.insertion_follows_playback, s.edit.scrolling == "after_playback")
+            // Pressed while stopped, Stop has no playback to follow: the position is where an earlier one ended.
+            (was_playing && s.edit.insertion_follows_playback, s.edit.scrolling == "after_playback")
         };
         if follow_insertion {
             let pos = self.engine.transport.position;

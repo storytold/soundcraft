@@ -419,6 +419,64 @@ fn insertion_follows_playback_moves_the_timeline_selection_too() {
     }
 }
 
+/// Stop pressed again, with nothing playing, leaves the selections: there is no playback for the insertion to follow.
+#[test]
+fn stop_while_stopped_leaves_the_selections() {
+    let range = soundcraft_time::Range::new(12_000, 24_000);
+    for linked in [true, false] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": linked})).unwrap();
+        app.run("transport.play", json!({"from": 48_000})).unwrap();
+        app.handle_transport(0.25);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        for timeline in [false, true] {
+            app.run("edit.select", json!({"start": range.start, "end": range.end, "timeline": timeline})).unwrap();
+        }
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        let edit = &app.engine.session().edit;
+        assert_eq!((edit.selection, edit.timeline_selection), (range, range), "linked: {linked}");
+    }
+}
+
+/// A click on the strip of the Video Universe window moves the playhead. With the selections unlinked, the range and the clip
+/// selected for editing stay (#1925).
+#[test]
+fn the_video_universe_strip_leaves_an_unlinked_edit_selection() {
+    for linked in [true, false] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.engine.session_mut().add_track(soundcraft_model::TrackKind::Video, soundcraft_model::ChannelFormat::Mono, None);
+        let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].clone();
+        app.run("options.link_timeline_edit", json!({"value": linked})).unwrap();
+        app.run("edit.select", json!({"clips": [clip.id.0]})).unwrap();
+        app.ui.show_video_universe = true;
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.run_steps(4);
+        let strip = h.ctx.memory(|m| m.area_rect(egui::Id::unique("Video Universe"))).unwrap();
+        let click = egui::pos2(strip.max.x - 40.0, strip.center().y);
+        h.hover_at(click);
+        h.drag_at(click);
+        h.drop_at(click);
+        h.run_steps(2);
+        let edit = &h.state().engine.session().edit;
+        let at = edit.timeline_selection;
+        assert!(at.is_empty() && at.start > clip.end(), "the playhead goes where the click was: {at:?}");
+        let (selection, clips) = if linked { (at, vec![]) } else { (clip.range(), vec![clip.id]) };
+        assert_eq!((edit.selection, &edit.selected_clips), (selection, &clips), "linked: {linked}");
+    }
+}
+
 #[test]
 fn clear_all_clip_indicators_clears_every_meter() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
