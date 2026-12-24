@@ -340,7 +340,8 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
             let on = Some(path) == app.workspace.selected.as_ref();
             let sense = if i == stop_at { Sense::click() } else { Sense::CLICK };
             let r = ui.interact(rect, id(path), sense);
-            let details = app.workspace.details.get(path).unwrap_or_default();
+            let known = app.workspace.details.get(path);
+            let details = known.unwrap_or_else(|| Details { stamp: app.workspace.details.stamp(path), ..Details::default() });
             row(ui, rect, &r, &columns, (name, *is_dir, on, i % 2 == 1), &details);
             let spoken = if *is_dir { crate::localized_format!("{name}, folder", name = name) } else { name.clone() };
             r.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, on, &spoken));
