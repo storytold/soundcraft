@@ -269,15 +269,19 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_metadata = open;
 }
 
+/// The MIDI Event List's title in English, which is also its id.
+pub(crate) const EVENT_LIST: &str = "MIDI Event List";
+
 /// MIDI Event List for the target clip: velocity is editable, start/pitch/length are read-only, and notes can be
 /// deleted.
 fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_event_list;
-    win(ctx, &mut open, "MIDI Event List", vec2(420.0, 360.0), |ui| {
+    win(ctx, &mut open, EVENT_LIST, vec2(420.0, 360.0), |ui| {
         let Some(cid) = crate::midi_editor::target_clip(app) else {
             ui.label(crate::localization::text("Select a MIDI clip."));
             return;
         };
+        app.midi.switch_clip(cid);
         let notes = match app.engine.session().find_clip(cid).map(|(_, c)| c.content.clone()) {
             Some(ClipContent::Midi { sequence }) => sequence.notes,
             _ => Vec::new(),
