@@ -77,11 +77,23 @@ impl Settings {
     /// [`Settings::holds`], also for a folder that isn't there yet, and for a Media Folder that
     /// isn't: each is then placed in the folder it would be made in. A Media Folder that automation
     /// may not look at counts as holding it, as it might; one on a drive that isn't there doesn't.
+    /// A Media Folder that isn't there counts when its last name differs only in case, as on a
+    /// file system that ignores it it would be the same folder.
     pub(crate) fn would_hold(&self, folder: &Path) -> bool {
         let place = |p: &Path| super::canonical_path(p).ok().or_else(|| Some(super::canonical_path(p.parent()?).ok()?.join(p.file_name()?)));
-        self.enabled
-            && place(folder)
-                .is_some_and(|at| self.folders.iter().any(|f| file_access::check_read(f).is_err() || place(f).is_some_and(|f| at.starts_with(f))))
+        // A folder that isn't there has the case it was written in, and where names don't differ by
+        // case it may be another spelling of the one asked about: it counts then too.
+        let within = |at: &Path, f: &Path| {
+            if super::canonical_path(f).is_ok() {
+                return place(f).is_some_and(|f| at.starts_with(f));
+            }
+            place(f).is_some_and(|f| {
+                let (Some(parent), Some(name)) = (f.parent(), f.file_name()) else { return at.starts_with(&f) };
+                let same = |a: &std::ffi::OsStr| a == name || a.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase();
+                at.strip_prefix(parent).ok().and_then(|rest| rest.components().next()).is_some_and(|first| same(first.as_os_str()))
+            })
+        };
+        self.enabled && place(folder).is_some_and(|at| self.folders.iter().any(|f| file_access::check_read(f).is_err() || within(&at, f)))
     }
 
     /// [`Settings::holds`] for a path that is already real (links followed): it isn't checked
@@ -257,22 +269,50 @@ impl Finder {
         Ok((path, digest))
     }
 
+    /// The file at `path`, when it holds the MXF recording `identity` names. `None` when it isn't
+    /// that recording: there is no path, nothing is there, it isn't an MXF or it holds another
+    /// recording. An error when the path may not be read, or a file there can't be, so the caller
+    /// can't tell whether it is the recording.
+    fn open_recording(&self, identity: &MediaIdentity, path: &Path) -> Result<Option<super::RegularFile>> {
+        let MediaIdentity::Mxf { file_package_umid, .. } = identity else { return Ok(None) };
+        // An AAF hint the host refused to look up is empty.
+        if path.as_os_str().is_empty() {
+            return Ok(None);
+        }
+        let file = match self.open_candidate(path) {
+            Ok(file) => file,
+            // Gone, or a link to nothing, by the time it was opened. A path that may not be read
+            // isn't looked up again: its refusal stands.
+            Err(_) if file_access::check_read(path).is_ok() && matches!(path.try_exists(), Ok(false)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        match mxf::open(&file) {
+            Ok(mxf) => Ok(mxf.op_atom_track_by_package(file_package_umid, TrackKind::Sound).map(|_| file)),
+            Err(mxf::Error::Io(err)) => Err(error(format!("{}: {err}", path.display()))),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// A verified copy of the recording in the Media Folders, for when the file at `path` could not
+    /// be loaded. If that file is the same recording, the copy must hold the same bytes. If it
+    /// can't even be read, there is no telling, so no copy is taken.
+    pub(crate) fn find_instead_of(&mut self, identity: &MediaIdentity, path: &Path) -> Result<(PathBuf, [u8; 32])> {
+        if let Some(file) = self.open_recording(identity, path)? {
+            self.check_copies(identity, path, || file_digest(file))?;
+        }
+        self.find(identity, None)
+    }
+
     /// Where the recording is now: at `path`, or in the Media Folders. No audio is decoded.
     pub(crate) fn peek(&mut self, identity: &MediaIdentity, path: &Path) -> Result<PathBuf> {
-        let there = self.open_candidate(path).and_then(|file| {
-            let MediaIdentity::Mxf { file_package_umid, .. } = identity else { return Err(error("not an MXF recording")) };
-            let mxf = mxf::open(&file).map_err(error)?;
-            mxf.op_atom_track_by_package(file_package_umid, TrackKind::Sound).ok_or_else(|| error("wrong MXF package"))?;
-            Ok(file)
-        });
-        match there {
-            Ok(file) => {
+        match self.open_recording(identity, path)? {
+            Some(file) => {
                 // Only hash the hint when there are catalog entries to compare.
                 self.check_copies(identity, path, || file_digest(file))?;
                 Ok(path.to_owned())
             }
-            _ if self.enabled() => self.find(identity, None).map(|(path, _)| path),
-            _ => Err(error(format!("{}: not found", path.display()))),
+            None if self.enabled() => self.find(identity, None).map(|(path, _)| path),
+            None => Err(error(format!("{}: not found", path.display()))),
         }
     }
 
@@ -714,6 +754,22 @@ mod tests {
         let finder = Finder::for_import(&Engine::default(), dir.path());
         assert!(finder.open_candidate(&path).is_ok());
         assert!(finder.check_opened(&path, other.as_file()).is_err());
+    }
+
+    #[test]
+    fn a_path_that_may_not_be_read_is_not_taken_for_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (inside, outside) = (dir.path().join("inside"), dir.path().join("outside"));
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let roots = file_access::AutomationRoots::new(&[&inside], &[]).unwrap();
+        let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
+        let finder = Finder::new(&Engine::default());
+        file_access::confine(roots.as_ref(), || {
+            assert!(finder.open_recording(&identity, &outside.join("take.mxf")).is_err());
+            assert!(finder.open_recording(&identity, &inside.join("take.mxf")).unwrap().is_none());
+            assert!(finder.open_recording(&identity, Path::new("")).unwrap().is_none());
+        });
     }
 
     #[test]

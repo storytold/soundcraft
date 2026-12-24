@@ -382,9 +382,9 @@ fn velocity_at(y: f32, bars: Rect) -> u8 {
     (127.0 * (bars.max.y - y) / bars.height()).round().clamp(1.0, 127.0) as u8
 }
 
-/// Sets the velocity of one note of `step` to `v`: the one this drag wrote there before, or else the step's first,
+/// Sets the velocity of one note of `step` to `v`: the one this drag wrote there before, or else the step's own,
 /// which the lane shows. By index, so a second note in the step keeps its own. A step the drag has written leaves
-/// that note alone once another edit has moved or removed it: the step's first note is not the drag's to change then.
+/// that note alone once another edit has moved or removed it: the step's own note is not the drag's to change then.
 fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &mut HashMap<i64, (usize, Note)>) {
     let before = app.engine.session_arc();
     let Some(ClipContent::Midi { sequence }) = before.find_clip(ClipId(l.clip)).map(|(_, c)| &c.content) else { return };
@@ -392,11 +392,12 @@ fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &m
     let target = match written.get(&step) {
         Some(w) => written_index(&sequence.notes, Some(w)),
         None => {
-            // The same pick as `midi.step_grid`: the earliest, the first of those that start together.
+            // The same pick as `midi.step_grid`: the earliest, the last of those that start together.
             sequence
                 .notes
                 .iter()
                 .enumerate()
+                .rev()
                 .filter(|(_, n)| n.pitch == l.pitch && window.contains(&n.start))
                 .min_by_key(|(_, n)| n.start)
                 .map(|(i, n)| (i, *n))
@@ -408,14 +409,13 @@ fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &m
         return;
     }
     let p = json!({"clip": l.clip, "indices": [index], "values": [v]});
+    let in_use = super::midi_editor::notes_in_use(app);
     match app.engine.execute_merged("midi.notes_velocity", &p, VELOCITY_GESTURE) {
         Ok(reply) => {
-            // The piano roll selects notes by index, and notes at the same place are sorted by velocity: the reply
-            // says where each went, so the selection holds even while two of them are equal.
-            if app.midi.clip == Some(ClipId(l.clip)) {
-                app.midi.follow_moves(&reply);
-            } else {
-                super::midi_editor::reconcile_note_history(app, &before);
+            // The piano roll selects notes by index. The command keeps notes that start together in place whatever
+            // their velocity, and its reply says where each went, so the selection holds.
+            if let Some((clip, notes)) = in_use {
+                super::midi_editor::follow_notes(app, clip, notes.as_deref(), &reply);
             }
             // The reply says where the written note went; without it the note is no longer known.
             match reply["indices"][0].as_u64().and_then(|i| usize::try_from(i).ok()) {
