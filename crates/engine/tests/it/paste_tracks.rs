@@ -139,9 +139,9 @@ fn a_paste_clears_the_gaps_between_its_clips() {
     assert!(e.undo());
     assert_eq!(spans(&e), whole);
 
-    // Two repeats: the pause between them is silent as well.
+    // Two repeats: silent in the pause between them, and in the one after the last clip up to the end of the range.
     e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [b.0], "start": 10_000, "end": 22_000})).unwrap();
-    assert_eq!(spans(&e), [(0, 11_000), (11_000, 12_000), (14_000, 15_000), (17_000, 18_000), (20_000, 21_000), (21_000, 100_000)]);
+    assert_eq!(spans(&e), [(0, 11_000), (11_000, 12_000), (14_000, 15_000), (17_000, 18_000), (20_000, 21_000), (22_000, 100_000)]);
     assert!(e.undo());
 
     // The range ends in the pause of the second repeat: silent up to there.

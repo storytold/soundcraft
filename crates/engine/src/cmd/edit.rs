@@ -598,8 +598,7 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut at = range.start;
     let mut n = 0;
-    // Per track, where the repeats so far end: the gap up to the next clip is cleared too, also when that clip would start
-    // past the range.
+    // Per track, where the clips placed so far end: the gap up to the next one is cleared too.
     let mut ends: Vec<Option<Samples>> = vec![None; tracks.len()];
     while at < range.end && n < 10_000 {
         for (i, t) in tracks.iter().enumerate() {
@@ -623,15 +622,17 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
                 let ids = ops::paste(s, *t, at, &trimmed, (range.end - at).min(len), false).unwrap_or_default();
                 cb.give_effects(s, &trimmed, &ids);
-                if trimmed.len() < clips.len()
-                    && let Some(end) = ends[i].replace(range.end).filter(|end| *end < range.end)
-                {
-                    ops::clear_range(s, *t, soundcraft_time::Range::new(end, range.end), false);
-                }
             }
         }
         at += len;
         n += 1;
+    }
+    // The pause after the last clip, up to the end of what was filled.
+    let filled = at.min(range.end);
+    for (t, end) in tracks.iter().zip(ends) {
+        if let Some(end) = end.filter(|end| *end < filled) {
+            ops::clear_range(s, *t, soundcraft_time::Range::new(end, filled), false);
+        }
     }
     e.clipboard = cb;
     Ok(json!({"repeats": n}))
