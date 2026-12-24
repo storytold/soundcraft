@@ -530,8 +530,9 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
     }
     if let (Dialog::MemoryLocation(l), Some(Hosted(id, ..))) = (d, app.dialogs.hosted)
         && let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id)
+        && let Some(full) = l.sync(app.engine.session(), form)
     {
-        l.sync(app.engine.session(), form);
+        app.ui.say(full);
     }
     Outcome::Open
 }
