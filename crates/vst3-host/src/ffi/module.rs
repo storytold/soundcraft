@@ -517,6 +517,9 @@ impl Bundle {
                         pa.connect(b.as_ptr());
                         pb.connect(a.as_ptr());
                     }
+                    // Nothing else knows this instance yet: what the halves say as they are
+                    // connected arrives now, before the controller's parameter list is read.
+                    EditorLink::deliver_conn_pair(&to_ctrl, &to_comp);
                     inst.connections = Some((a, b));
                     conn = Some((to_ctrl, to_comp));
                 }

@@ -167,9 +167,13 @@ fn fixture_sync_payload(message: *mut IMessage) -> Option<u8> {
         let message = ComRef::from_raw(message)?;
         let attrs = ComRef::from_raw(message.getAttributes())?;
         let (mut data, mut size): (*const c_void, u32) = (std::ptr::null(), 0);
-        (attrs.getBinary(c"payload".as_ptr(), &mut data, &mut size) == kResultOk && !data.is_null() && size >= 1)
-            .then(|| *data.cast::<u8>())
+        (attrs.getBinary(c"payload".as_ptr(), &mut data, &mut size) == kResultOk && !data.is_null() && size >= 1).then(|| *data.cast::<u8>())
     }
+}
+
+/// Whether a connection message carries `id` (NUL-terminated, as `IMessage` requires).
+fn is_message(message: *mut IMessage, id: &std::ffi::CStr) -> bool {
+    unsafe { ComRef::from_raw(message).is_some_and(|m| std::ffi::CStr::from_ptr(m.getMessageID()) == id) }
 }
 
 struct GainProcessor {
@@ -223,7 +227,16 @@ impl IConnectionPointTrait for GainProcessor {
         }
         kResultOk
     }
-    unsafe fn notify(&self, _message: *mut IMessage) -> tresult {
+    unsafe fn notify(&self, message: *mut IMessage) -> tresult {
+        // The controller introduces itself while the halves connect; answer through the peer
+        // connection so it can learn that its parameters exist before the host reads them.
+        let peer = self.conn.lock().unwrap().as_ref().map(|(p, _)| p.clone());
+        if is_message(message, c"FixtureHello")
+            && let (Some(peer), Some(m)) = (peer, unsafe { ComRef::from_raw(message) })
+        {
+            unsafe { m.setMessageID(c"FixtureReply".as_ptr()) };
+            unsafe { peer.notify(message) };
+        }
         kResultOk
     }
 }
@@ -391,6 +404,13 @@ struct ConnCheck {
 struct GainController {
     gain: AtomicU64,
     freq: AtomicU64,
+    /// The host-created introduction sent while connecting, as a controller that learns its
+    /// parameter set only after the component answers.
+    hello: Mutex<Option<ComPtr<IMessage>>>,
+    introduced: AtomicBool,
+    /// Latest delivery report (f64 bits; NaN until a fixture sync message arrives). Saved in the
+    /// controller state so tests can read it without an editor idle draining the connection queues.
+    conn_report: AtomicU64,
     /// The host's component handler, kept so `notify` can report back as an edit.
     handler: Mutex<Option<ComPtr<IComponentHandler>>>,
     conn_check: Mutex<ConnCheck>,
@@ -462,22 +482,36 @@ impl Class for GainController {
 }
 
 impl IPluginBaseTrait for GainController {
-    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+    unsafe fn initialize(&self, context: *mut FUnknown) -> tresult {
+        assert!(!context.is_null(), "host context");
+        let Some(message) = host_message(context) else { return kResultFalse };
+        *self.hello.lock().unwrap() = Some(message);
         kResultOk
     }
     unsafe fn terminate(&self) -> tresult {
+        *self.hello.lock().unwrap() = None;
         kResultOk
     }
 }
 
 impl IConnectionPointTrait for GainController {
     unsafe fn connect(&self, other: *mut IConnectionPoint) -> tresult {
-        if other.is_null() { kInvalidArgument } else { kResultOk }
+        let Some(peer) = (unsafe { ComRef::from_raw(other) }) else { return kInvalidArgument };
+        let Some(hello) = self.hello.lock().unwrap().clone() else { return kNotInitialized };
+        unsafe { hello.setMessageID(c"FixtureHello".as_ptr()) };
+        unsafe { peer.notify(hello.as_ptr()) };
+        kResultOk
     }
     unsafe fn disconnect(&self, _other: *mut IConnectionPoint) -> tresult {
         kResultOk
     }
     unsafe fn notify(&self, message: *mut IMessage) -> tresult {
+        // The component's answer introduces this controller; before it the controller acts like
+        // one that cannot know its parameter set yet.
+        if is_message(message, c"FixtureReply") {
+            self.introduced.store(true, Ordering::Relaxed);
+            return kResultOk;
+        }
         // `notify` is a UI-thread call in the VST3 contract. Report the thread it ran on as a
         // Level edit the host's tests read back. The repeated-send pair must both contain the
         // odd, newest payload: an even first payload would mean the host snapshotted it before
@@ -486,7 +520,7 @@ impl IConnectionPointTrait for GainController {
         let payload = fixture_sync_payload(message);
         let mut check = self.conn_check.lock().unwrap();
         check.deliveries += 1;
-        let mut report = if on_ui_thread { 0.5 } else { 0.0 };
+        let mut report: f64 = if on_ui_thread { 0.5 } else { 0.0 };
         if check.deliveries == 1 {
             report += 0.5;
         } else if check.deliveries % 2 == 0 {
@@ -498,6 +532,7 @@ impl IConnectionPointTrait for GainController {
             }
         }
         drop(check);
+        self.conn_report.store(report.to_bits(), Ordering::Relaxed);
         if let Some(h) = &*self.handler.lock().unwrap() {
             unsafe { h.performEdit(13, report) };
         }
@@ -530,21 +565,26 @@ impl IEditControllerTrait for GainController {
     }
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
-        let mut bytes = [0u8; 8];
+        let mut bytes = [0u8; 16];
         let mut n = 0;
-        if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } == kResultOk && n == 8 {
-            self.freq.store(f64::from_le_bytes(bytes).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        if unsafe { s.read(bytes.as_mut_ptr().cast(), 16, &mut n) } == kResultOk && n >= 8 {
+            self.freq.store(f64::from_le_bytes(bytes[..8].try_into().unwrap()).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            if n == 16 {
+                self.conn_report.store(u64::from_le_bytes(bytes[8..].try_into().unwrap()), Ordering::Relaxed);
+            }
         }
         kResultOk
     }
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
-        let mut bytes = f64::from_bits(self.freq.load(Ordering::Relaxed)).to_le_bytes();
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&f64::from_bits(self.freq.load(Ordering::Relaxed)).to_le_bytes());
+        bytes[8..].copy_from_slice(&self.conn_report.load(Ordering::Relaxed).to_le_bytes());
         let mut n = 0;
-        unsafe { s.write(bytes.as_mut_ptr().cast(), 8, &mut n) }
+        unsafe { s.write(bytes.as_mut_ptr().cast(), 16, &mut n) }
     }
     unsafe fn getParameterCount(&self) -> i32 {
-        GAIN_PARAMS.len() as i32
+        if self.introduced.load(Ordering::Relaxed) { GAIN_PARAMS.len() as i32 } else { 0 }
     }
     unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
         let Some(&(id, title, units, steps, def, flags)) = GAIN_PARAMS.get(index as usize) else { return kInvalidArgument };
@@ -1110,6 +1150,9 @@ impl IPluginFactoryTrait for Factory {
             ComWrapper::new(GainController {
                 gain: AtomicU64::new(0.5f64.to_bits()),
                 freq: AtomicU64::new(0.5f64.to_bits()),
+                hello: Mutex::new(None),
+                introduced: AtomicBool::new(false),
+                conn_report: AtomicU64::new(f64::NAN.to_bits()),
                 handler: Mutex::new(None),
                 conn_check: Mutex::new(ConnCheck::default()),
                 _live: Live::new(&OBJECTS),

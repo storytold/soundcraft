@@ -86,6 +86,15 @@ fn identity_mapped_param_text_is_read_on_the_main_thread_only() {
     assert_eq!(ed.value_from_text("13", &"x".repeat(257)), None, "over 256 scalars is refused before the editor parse");
 }
 
+/// The halves introduce themselves by message as they are connected; the controller has no parameters before that.
+#[test]
+fn a_controller_introduced_by_a_message_has_its_parameters() {
+    let id = id_of("Fixture Gain");
+    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    assert!(p.set_param("7", 1.5), "a value the song stores reaches the plugin");
+    assert_eq!(soundcraft_vst3_host::plugin_info(&id).unwrap().params.len(), 5);
+}
+
 #[test]
 fn idle_reads_a_latency_the_plugin_has_not_announced_yet() {
     let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();

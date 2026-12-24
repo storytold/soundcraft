@@ -352,10 +352,12 @@ impl sv::IMessageTrait for HostMessage {
 pub(crate) const CONN_CAP: usize = 1024;
 
 /// An `IConnectionPoint` that queues `IMessage`s for delivery to its peer on the main thread.
-/// The VST3 SDK prescribes this proxy between a component and its controller instead of a
-/// direct `connect`: a direct link runs the receiver's `notify` on the sender's thread, and
-/// NI instruments' processors post every block, so their controllers did browser/database
-/// work per block on the audio thread and pinned every core (#1358). Deferred delivery costs
+/// The one exception is the connect-time round drained before a new instance is visible anywhere
+/// else, so a controller that learns its parameter set while the halves connect can answer the
+/// host's first parameter query. The VST3 SDK prescribes this proxy between a component and its
+/// controller instead of a direct `connect`: a direct link runs the receiver's `notify` on the
+/// sender's thread, and NI instruments' processors post every block, so their controllers did
+/// browser/database work per block on the audio thread and pinned every core (#1358). Deferred delivery costs
 /// the sender the peer's return value: `notify` reports whether the message was accepted for
 /// dispatch, not whether the peer handled it; a peer's refusal surfaces in the delivery log.
 ///
@@ -404,7 +406,8 @@ impl Class for ConnProxy {
 
 impl ConnProxy {
     /// Delivers every queued message to the connected peer. Called on the main thread under
-    /// the link lock that keeps the plugin's objects alive.
+    /// the link lock that keeps the plugin's objects alive, apart from the one connect-time
+    /// round before a new instance is visible anywhere else.
     pub(super) fn deliver(&self) {
         // Refusals are raised in the sender's `notify` (often the audio thread) but logged here,
         // on the delivery thread: logging itself may lock or allocate.
@@ -460,7 +463,7 @@ impl IConnectionPointTrait for ConnProxy {
 
     unsafe fn notify(&self, message: *mut sv::IMessage) -> sb::tresult {
         // SAFETY: `message` is the sender's valid message for the call; the clone add-refs it
-        // so it stays alive until the main thread delivers it.
+        // so it stays alive until delivery.
         let Some(msg) = (unsafe { ComRef::from_raw(message) }).map(|m| m.to_com_ptr()) else {
             return sb::kInvalidArgument;
         };
