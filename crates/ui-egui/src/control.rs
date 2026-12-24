@@ -645,6 +645,12 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.inspect" => {
             let mut v = app.inspect(ctx);
             v["edit_layout"] = json!(app.edit_layout);
+            // Where a drive is mounted can be outside the folders an agent may read.
+            if req.agent.is_some()
+                && let Some(settings) = v.pointer_mut("/ui/media_catalog").and_then(Value::as_object_mut)
+            {
+                settings.remove("mounts");
+            }
             ok(v)
         }
         "ui.menu.list" => ok(json!(

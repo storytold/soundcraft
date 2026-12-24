@@ -28,10 +28,13 @@ pub struct MediaCatalog {
     problems: Vec<String>,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct ExplicitChoices {
     preferred: bool,
     record: bool,
+    /// The folders removed in this visit, whether or not they are added again: whatever drive one
+    /// was on is forgotten at Apply, also a drive that was learned after the visit began.
+    removed: Vec<PathBuf>,
 }
 
 struct PendingSearch {
@@ -162,7 +165,7 @@ const SECTION: [&str; 4] = ["Media Catalog", "Enable Media Catalog", "Media Fold
 
 /// The body of Preferences' Media Catalog section.
 pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
-    let mut explicit = app.media.draft.as_ref().map(|(_, _, explicit)| *explicit).unwrap_or_default();
+    let mut explicit = app.media.draft.as_ref().map(|(_, _, explicit)| explicit.clone()).unwrap_or_default();
     let mut media = app.media.draft.as_ref().map(|(_, edited, _)| edited.clone()).unwrap_or_else(|| app.engine.media_catalog.clone());
     let before = media.clone();
     ui.checkbox(&mut media.enabled, text("Enable Media Catalog"))
@@ -202,6 +205,9 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
         if let Some(i) = remove {
             let gone = media.folders.remove(i);
             media.mounts.remove(&gone);
+            if !explicit.removed.contains(&gone) {
+                explicit.removed.push(gone.clone());
+            }
             if media.preferred.as_ref() == Some(&gone) {
                 media.preferred = None;
                 explicit.preferred = false;
@@ -251,9 +257,9 @@ pub(crate) fn apply_draft(app: &mut SoundApp) -> bool {
     if current.preferred.as_ref().is_some_and(|p| !current.folders.contains(p)) {
         current.preferred = None;
     }
-    // A folder removed and added again is used as it is now, whatever drive it was on.
-    let again = |f: &&PathBuf| edited.folders.contains(*f) && base.mounts.contains_key(*f) && !edited.mounts.contains_key(*f);
-    let again: Vec<&PathBuf> = current.folders.iter().filter(again).collect();
+    // A folder removed and added again is used as it is now, whatever drive it was on, also one
+    // the engine learned after this visit began (`base` doesn't have it).
+    let again: Vec<&PathBuf> = current.folders.iter().filter(|f| edited.folders.contains(*f) && explicit.removed.contains(*f)).collect();
     let mut params = json!(current);
     params["forget_drives"] = json!(again);
     if (current != app.engine.media_catalog || !again.is_empty()) && app.run("media.configure", params).is_err() {

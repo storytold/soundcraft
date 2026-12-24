@@ -1301,6 +1301,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                                 Err(error) => return Some(Err(error.to_string())),
                             }
                             app.media.forget();
+                            // Also a drive it learned: saved now, as `media.configure` does.
+                            app.recent_changed = true;
                         }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
