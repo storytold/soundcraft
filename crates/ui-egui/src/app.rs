@@ -81,6 +81,7 @@ impl SoundApp {
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
             stopped_volume_overrides: HashSet::new(),
+            stopped_send_overrides: HashSet::new(),
             edit_layout: edit_window::EditLayout::default(),
             midi: midi_editor::MidiEditorState::default(),
             ops: ops_windows::OpsState::default(),

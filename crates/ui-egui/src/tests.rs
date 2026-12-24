@@ -4326,16 +4326,45 @@ fn a_linked_send_held_before_play_keeps_its_balance() {
         app.run("automation.set_point", json!({"track": snare.0, "param": "send_f_level", "at": 0, "value": -30.0})).unwrap();
         app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_f_level"]})).unwrap();
         app.run("transport.locate", json!({"at": sec})).unwrap();
-        app.pointer_down = true;
-        crate::mix_window::move_send_fader(&mut app, kick, 5, -1.0);
+        // Moved once and let go, then moved again and held into Play.
+        for db in [-5.0, -10.0] {
+            let_go(&mut app);
+            app.pointer_down = true;
+            crate::mix_window::move_send_fader(&mut app, kick, 5, db);
+        }
         app.run("transport.play", json!({})).unwrap();
         play_frames(&mut app, 20);
-        crate::mix_window::move_send_fader(&mut app, kick, 5, -2.0);
+        crate::mix_window::move_send_fader(&mut app, kick, 5, -12.0);
         play_frames(&mut app, 20);
         let ridden = app.engine.transport.position - sec / 10;
         let_go(&mut app);
         stop_pass(&mut app);
         let level = app.engine.session().track(snare).unwrap().lane(&soundcraft_model::AutoParam::SendLevel(5)).unwrap().value_at(ridden, 0.0);
-        assert!((level - -32.0).abs() < 0.5, "{mode}: the linked send plays {level}");
+        assert!((level - -42.0).abs() < 0.5, "{mode}: the linked send plays {level}");
     }
+}
+
+/// A send moved by hand while stopped goes on from there when a linked one is moved next, not from its curve.
+#[test]
+fn a_linked_send_moved_by_hand_while_stopped_keeps_its_level() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+    for t in [kick, snare] {
+        app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 0.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+        app.run("automation.set_point", json!({"track": t.0, "param": "send_f_level", "at": 0, "value": -30.0})).unwrap();
+    }
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_f_level"]})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    let level = |app: &SoundApp, t| app.engine.session().track(t).unwrap().mixer.sends[5].as_ref().unwrap().level_db;
+    let mut grab = |t, db| {
+        let_go(&mut app);
+        app.pointer_down = true;
+        crate::mix_window::move_send_fader(&mut app, t, 5, db);
+        (level(&app, kick), level(&app, snare))
+    };
+    let (kick_before, snare_before) = grab(snare, -40.0);
+    let (kick_after, snare_after) = grab(kick, kick_before + 5.0);
+    assert!((snare_after - snare_before - (kick_after - kick_before)).abs() < 0.01, "{snare_before} went to {snare_after}");
 }
