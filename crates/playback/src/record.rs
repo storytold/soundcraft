@@ -161,8 +161,9 @@ pub struct Recorder {
     buffer: Option<u32>,
     buffer_range: Option<(u32, u32)>,
     buffer_running: Option<u32>,
-    /// The take writer, and each track's take: its first file and what it holds so far.
-    writer: Option<(std::thread::JoinHandle<Takes>, Vec<(TrackId, PathBuf, Arc<Mutex<LiveTake>>)>)>,
+    /// The take writer, each track's take (its first file and what it holds so far), and how the
+    /// take's further files are named.
+    writer: Option<(std::thread::JoinHandle<Takes>, Vec<(TrackId, PathBuf, Arc<Mutex<LiveTake>>)>, TakeFiles)>,
     /// The callback count last seen, and since when.
     seen: (u64, Instant),
 }
@@ -355,7 +356,7 @@ impl Recorder {
         self.shared.armed.store(true, Ordering::Release);
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
         match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels)) {
-            Ok(w) => self.writer = Some((w, live)),
+            Ok(w) => self.writer = Some((w, live, files)),
             Err(e) => {
                 self.shared.armed.store(false, Ordering::Release);
                 return Err(e.to_string());
@@ -403,11 +404,19 @@ impl Recorder {
 
     pub fn finish(&mut self) -> Takes {
         self.stop_capture();
-        let (takes, problem) = self.writer.take().map_or_else(Takes::default, |(writer, takes)| {
-            // Without the writer's answer, hand over each take's first file: its header is a second
-            // old at most.
+        let (takes, problem) = self.writer.take().map_or_else(Takes::default, |(writer, takes, naming)| {
+            // Without the writer's answer, hand over each take's files on disk: the first, and each
+            // further one the writer made (a file `part` names that exists is one of them, as the
+            // take never writes into one that did). Their headers are a second old at most. A take
+            // handed over in part would be placed, and its unused file removed, as if it were whole.
             writer.join().unwrap_or_else(|_| {
-                let files = takes.into_iter().map(|(id, path, _)| (id, path)).collect();
+                let mut files = Vec::new();
+                for (id, first, _) in takes {
+                    let further: Vec<PathBuf> =
+                        (2..).map(|n| (naming.part)(&first, n)).take_while(|p| std::fs::symlink_metadata(p).is_ok()).collect();
+                    files.push((id, first));
+                    files.extend(further.into_iter().map(|p| (id, p)));
+                }
                 (files, Some("the take writer hit an internal error (see the log)".into()))
             })
         });
@@ -1008,15 +1017,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Should the writer thread itself be gone, Stop still hands over the files it left and says so.
+    /// Should the writer thread itself be gone, Stop still hands over the files it left, every file
+    /// of a take that went on in further ones, and says so.
     #[test]
     fn a_writer_that_is_gone_is_reported_with_its_files() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-writer-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (vox, gtr) = (dir.join("Vox_01.wav"), dir.join("Gtr_01.wav"));
+        [&vox, &part(&vox, 2), &part(&vox, 3), &gtr].iter().for_each(|p| std::fs::write(p, b"x").unwrap());
         let mut r = recorder(&Arc::new(Shared::new(CaptureRing::new(64))));
         let writer = std::thread::spawn(|| std::panic::panic_any("a bug in the take writer"));
-        r.writer = Some((writer, vec![(TrackId(1), "Vox_01.wav".into(), Arc::default())]));
+        r.writer = Some((writer, vec![(TrackId(1), vox.clone(), Arc::default()), (TrackId(2), gtr.clone(), Arc::default())], ONE_FILE));
         let (done, problem) = r.finish();
-        assert_eq!(done, [(TrackId(1), PathBuf::from("Vox_01.wav"))]);
+        assert_eq!(done, [(TrackId(1), vox.clone()), (TrackId(1), part(&vox, 2)), (TrackId(1), part(&vox, 3)), (TrackId(2), gtr)]);
         assert!(problem.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

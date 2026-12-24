@@ -1,6 +1,7 @@
 //! A take whose last header is older than its audio, because the take writer hit a bug: Stop places all of it, or keeps
 //! its files and says so.
 
+use soundcraft_engine::file_access::{AutomationRoots, confine};
 use soundcraft_engine::io::{Recording, Take, finish_recording_keeping, take_header, take_part};
 use soundcraft_model::TrackId;
 use soundcraft_time::Range;
@@ -17,6 +18,11 @@ fn range(start: i64, end: i64) -> Option<Range> {
 /// Stops a recording with `pass` and `punch` whose take is `files`, each its header and the frames after it. Returns the
 /// lengths of the clips, whether all the files are still there, and what Stop said went wrong.
 fn stop(name: &str, files: &[(Vec<u8>, usize)], pass: Option<i64>, punch: Option<Range>) -> (Vec<i64>, bool, Vec<String>) {
+    stop_in(name, files, pass, punch, false)
+}
+
+/// [`stop`], with the take's folder readable but not writable to automation when `read_only`.
+fn stop_in(name: &str, files: &[(Vec<u8>, usize)], pass: Option<i64>, punch: Option<Range>, read_only: bool) -> (Vec<i64>, bool, Vec<String>) {
     let dir = std::env::temp_dir().join(format!("soundcraft-old-header-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -29,7 +35,8 @@ fn stop(name: &str, files: &[(Vec<u8>, usize)], pass: Option<i64>, punch: Option
         std::fs::write(path, [header.clone(), 0.25f32.to_le_bytes().repeat(*frames)].concat()).unwrap();
     }
     let plan = Recording { start: 0, pass, punch, rate: 48_000, takes: vec![Take { track, path: first, channels: 1 }] };
-    let (placed, _) = finish_recording_keeping(&mut e, &plan, paths.iter().map(|path| (track, path.clone())).collect());
+    let roots = if read_only { AutomationRoots::new(&[&dir], &[]).unwrap() } else { None };
+    let (placed, _) = confine(roots.as_ref(), || finish_recording_keeping(&mut e, &plan, paths.iter().map(|path| (track, path.clone())).collect()));
     let lengths = e.session().track(track).unwrap().clips().iter().map(|c| c.length).collect();
     let there = paths.iter().all(|path| path.exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -68,6 +75,15 @@ fn a_take_whose_header_stays_old_is_kept_and_reported() {
         assert_eq!((placed, there), (lengths, true), "{name}");
         assert!(errors.len() == 1 && errors[0].contains("Vox_01"), "{name}: {errors:?}");
     }
+}
+
+/// Stop under automation folders that may be read but not written doesn't rewrite the header: the file is left as it
+/// is, the take is placed as far as its header goes, and Stop names the file.
+#[test]
+fn a_take_in_a_folder_that_cannot_be_written_keeps_its_old_header() {
+    let (placed, there, errors) = stop_in("read-only", &[(header(48_000), 91_200)], None, None, true);
+    assert_eq!((placed, there), (vec![48_000], true));
+    assert!(errors.len() == 1 && errors[0].contains("Vox_01"), "{errors:?}");
 }
 
 /// Stop names every file of a take that it couldn't bring up to date, not just the first. One that can't be read at all
