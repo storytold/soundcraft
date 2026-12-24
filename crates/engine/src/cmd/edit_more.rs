@@ -763,17 +763,22 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
                 tr.playlists.len() - 1
             }
         };
+        if dest == Dest::Duplicate {
+            // It has everything already; pasting the selection would only cut the clips at its edges.
+            if mv {
+                ops::clear_range(s, *t, r, sh);
+            }
+            out.push(json!({"track": t, "playlist": idx}));
+            continue;
+        }
         // A move carries only what it clears from the main playlist; locked clips stay there.
         let clips = if mv { ops::take_range(s, *t, r) } else { ops::copy_range(s, *t, r) };
         let main = s.track(*t).map_or(0, |tr| tr.active_playlist);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = idx;
         }
-        for mut c in clips {
-            c.id = s.new_clip_id();
-            c.start = c.start.saturating_add(r.start);
-            ops::place_clip(s, *t, c);
-        }
+        // All at once, so clips that overlap (crossfades) don't cut each other. Without Shuffle nothing refuses.
+        let _ = ops::paste(s, *t, r.start, &clips, r.len(), false);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = main;
         }

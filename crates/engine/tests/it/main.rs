@@ -29,6 +29,7 @@ mod mix_required_params;
 mod muted_clip_audio;
 mod new_track_rows;
 mod paste_tracks;
+mod playlist_copies;
 mod plugin_presets;
 mod processing_keeps_crossfades;
 mod random_edits;
