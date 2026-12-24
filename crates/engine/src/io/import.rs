@@ -833,10 +833,18 @@ pub(crate) fn new_track_format(channels: usize) -> ChannelFormat {
 
 /// The format of a new audio track made for a file: the one with exactly the speakers the file
 /// names, so that each channel plays on its own speaker, else the usual one for its channel count.
+///
+/// Seven channels named as 6.1 can be any seven: Export Clips and Save name a file's speakers from its
+/// channel count alone, and a file without names is read the same way.
 fn file_track_format(info: &craft_audio::AudioInfo) -> ChannelFormat {
     let channels = usize::from(info.channels);
-    let named = info.layout.mask().and_then(|mask| ChannelFormat::ALL.iter().find(|f| f.channels() == channels && f.channel_mask() == mask));
-    named.copied().unwrap_or_else(|| new_track_format(channels))
+    let named = info.layout.mask().and_then(|mask| {
+        // One pair of surrounds can be named as sides or as backs. The channels are in the same order
+        // either way, unless the file has a speaker that comes between the two (0x1C0).
+        let mask = if mask & 0x7F0 == 0x600 { mask ^ 0x630 } else { mask };
+        ChannelFormat::ALL.into_iter().find(|f| f.channels() == channels && f.channel_mask() == mask)
+    });
+    named.filter(|f| *f != ChannelFormat::Surround61).unwrap_or_else(|| new_track_format(channels))
 }
 
 fn place_import(
@@ -866,7 +874,9 @@ fn place_import(
         Some(t) => t,
         None => {
             let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or("Audio").to_string();
-            let t = s.add_track(TrackKind::Audio, track_format, Some(&stem));
+            // The clip plays the channels that were decoded, whatever the file's header says.
+            let format = if track_format.channels() == channels { track_format } else { new_track_format(channels) };
+            let t = s.add_track(TrackKind::Audio, format, Some(&stem));
             crate::no_input::assign_first_input(s, t)
         }
     };
