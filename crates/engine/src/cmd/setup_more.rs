@@ -684,7 +684,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     needed.sort_by_key(|x| (!samples.contains(x), x.0));
     needed.dedup();
     let sr = e.session().sample_rate.hz();
-    let mut reader = crate::io::SourceReader::new(e, sr);
+    let mut reader = crate::io::SourceReader::new(e, sr, crate::io::DecodedAudioUse::from_session(e.session()));
     let s = e.session_mut();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
     let mut missing = Vec::new();

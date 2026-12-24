@@ -32,13 +32,13 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
+pub(crate) use import::{DecodedAudioUse, MAX_IMPORT_SAMPLES, Placed, at_rate, decode_whole, limit_within, new_track_format, place_decoded};
 pub use import::{
     DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes,
-    prepare_movie, relink_videos,
+    prepare_movie, relink_videos, remaining_decoded_audio,
 };
 #[cfg(test)]
-pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded};
+pub(crate) use import::{ImportLimit, SessionAudioLimit, WHOLE_READS};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 use import::{place_soundtrack, prepare_movie_bytes};
@@ -59,7 +59,7 @@ pub(crate) use render::{note_failed_plugins, refuse_missing_audio, refuse_missin
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::save_session_copy_to;
-pub(crate) use session::{SourceReader, cut_short, followed_from, frames_to_save, linked, open_session_linked};
+pub(crate) use session::{Hold, SourceReader, cut_short, followed_from, frames_to_save, linked, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
@@ -623,7 +623,8 @@ pub(crate) fn write_path(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Res
 /// only when the file has neither a readable picture nor audio.
 pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Samples) -> Result<Value> {
     let rate = e.session().sample_rate.hz();
-    place_movie(e, path, prepare_movie_bytes(path, bytes, rate), at)
+    let room = remaining_decoded_audio(e.session());
+    place_movie(e, path, prepare_movie_bytes(path, bytes, rate, room), at)
 }
 
 /// Place a movie prepared for this session's rate ([`prepare_movie`]) as [`import_video_bytes`] does.

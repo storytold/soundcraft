@@ -65,7 +65,8 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = Path::new(&path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Impulse Response").to_string();
     // Everything that can fail comes before the session is touched.
     let ext = Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
-    let (file, buf) = craft_audio::decode(&bytes, ext.as_deref()).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
+    let room = crate::io::remaining_decoded_audio(e.session());
+    let (file, buf) = crate::io::decode_whole(&bytes, ext.as_deref(), room).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
     if buf.frames() == 0 || buf.num_channels() == 0 {
         return Err(EngineError::Io(format!("{name}: no audio")));
     }
@@ -78,8 +79,8 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     if buf.channels.iter().flat_map(|c| c.iter().take(played)).all(|v| *v == 0.0) {
         return Err(EngineError::Io(format!("{name}: the file is silent, so it is no impulse response")));
     }
-    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES)
-        .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for an impulse response (two minutes of 192 kHz stereo at most)"))))?;
+    let (limit, why) = crate::io::limit_within(room, MAX_IMPULSE_VALUES, "too long for an impulse response (two minutes of 192 kHz stereo at most)");
+    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), limit).map_err(|r| EngineError::Io(format!("{name}: {}", r.message(why))))?;
     let channels = buf.num_channels();
     let s = e.session_mut();
     let src = crate::io::add_source(s, &name, buf, Some(&path), soundcraft_model::FileFormat::of(&file));

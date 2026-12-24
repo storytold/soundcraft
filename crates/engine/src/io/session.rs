@@ -1,7 +1,7 @@
 use super::bundle::save_session_bundle;
 #[cfg(test)]
 use super::import::add_source;
-use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos_saved_to};
+use super::import::{DecodedAudioUse, MAX_IMPORT_SAMPLES, at_rate, decode_whole, limit_within, relink_videos_saved_to, room_beside_disk};
 use super::overviews::Overviews;
 use super::{
     Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
@@ -164,7 +164,8 @@ fn rebind_streams(s: &mut Session, saved: &Path, overviews: Option<&Overviews>) 
         if super::same_path(st.path(), &abs) {
             continue;
         }
-        if let Ok(audio) = decode_file(&mut files, &abs, rate, false, overviews) {
+        // From disk as before, however short it is.
+        if let Ok(audio) = decode_file(&mut files, &abs, rate, Hold { whole: false, room: 0 }, overviews) {
             s.pool.insert(src.id, audio);
         }
     }
@@ -218,7 +219,7 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path, ori
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut missing = Vec::new();
     let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
-    let mut reader = SourceReader::new(e, s.sample_rate.hz());
+    let mut reader = SourceReader::new(e, s.sample_rate.hz(), DecodedAudioUse::default());
     // A recovered session is saved elsewhere, and its autosave folder goes away.
     if path == links {
         reader.overviews = Overviews::of_session(path, e);
@@ -254,10 +255,11 @@ pub(crate) fn followed_from<'a>(stored: &str, links: &'a Path, origin: Option<&'
     origin.filter(|o| Path::new(stored).is_absolute() && stored_path(stored, links).is_err() && stored_path(stored, o).is_ok()).unwrap_or(links)
 }
 
-/// Decode one source's audio file at the session rate.
-pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32) -> std::result::Result<Arc<SourceAudio>, String> {
-    let (_, buf) = craft_audio::decode(bytes, ext).map_err(|err| err.to_string())?;
-    let buf = at_rate(buf, rate, MAX_IMPORT_SAMPLES).map_err(|e| e.message("too large to load"))?;
+/// Decode one source's audio file at the session rate, into a session with `room` left for it.
+pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32, room: u64) -> std::result::Result<Arc<SourceAudio>, String> {
+    let (_, buf) = decode_whole(bytes, ext, room)?;
+    let (limit, why) = limit_within(room, MAX_IMPORT_SAMPLES, "too large to load");
+    let buf = at_rate(buf, rate, limit).map_err(|e| e.message(why))?;
     Ok(Arc::new(SourceAudio::new(buf)))
 }
 
@@ -301,9 +303,27 @@ pub(crate) fn linked(src: &Source) -> bool {
     src.reference.external || src.media_identity.is_some()
 }
 
+/// What may be held in memory of a file that is loaded.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Hold {
+    /// All of it, however long it is: a sampler reads its sample directly.
+    pub(crate) whole: bool,
+    /// The most samples there is room for.
+    pub(crate) room: u64,
+}
+
+impl Hold {
+    /// How many samples a file that can play from disk has to hold to do so.
+    pub(super) fn stream_from(self) -> Option<u64> {
+        (!self.whole).then(|| stream_min_samples().min(room_beside_disk(self.room).saturating_add(1)))
+    }
+}
+
 /// Reads the audio files a session names.
 pub(crate) struct SourceReader {
     rate: u32,
+    /// What the session holds in memory so far.
+    held: DecodedAudioUse,
     files: DecodedFiles,
     /// Where the overviews of takes played from disk are kept; `None` builds them each time.
     overviews: Option<Overviews>,
@@ -321,11 +341,13 @@ pub(crate) struct SourceReader {
 type Found = std::result::Result<(PathBuf, Arc<SourceAudio>, Option<[u8; 32]>), String>;
 
 impl SourceReader {
-    /// A reader at `rate`, looking for identified recordings in `e`'s Media Folders.
-    pub(crate) fn new(e: &Engine, rate: u32) -> Self {
+    /// A reader for a session at `rate` that holds `held` in memory already, looking for identified
+    /// recordings in `e`'s Media Folders.
+    pub(crate) fn new(e: &Engine, rate: u32, held: DecodedAudioUse) -> Self {
         let _ = e;
         Self {
             rate,
+            held,
             files: DecodedFiles::new(),
             overviews: None,
             #[cfg(any(unix, windows))]
@@ -338,9 +360,12 @@ impl SourceReader {
     }
 
     /// The audio of `src`, a source of the session file `links`. For a linked source, notes where
-    /// its file is or why it is offline. `whole` is [`decode_file`]'s.
+    /// its file is or why it is offline. `whole` is [`Hold::whole`].
     pub(crate) fn read(&mut self, src: &mut Source, links: &Path, whole: bool) -> std::result::Result<Arc<SourceAudio>, String> {
-        let found = self.find(src, links, whole);
+        let found = self.find(src, links, Hold { whole, room: self.held.remaining() });
+        if let Ok((_, audio, _)) = &found {
+            self.held.charge_source(audio);
+        }
         if linked(src) {
             src.reference.location = Some(found.as_ref().map(|(path, ..)| path.clone()).map_err(Clone::clone));
             src.reference.digest = src.reference.digest.or(found.as_ref().ok().and_then(|(_, _, digest)| *digest));
@@ -349,7 +374,7 @@ impl SourceReader {
         found.map(|(_, audio, _)| audio)
     }
 
-    fn find(&mut self, src: &Source, links: &Path, whole: bool) -> Found {
+    fn find(&mut self, src: &Source, links: &Path, hold: Hold) -> Found {
         let saved = stored_path(&src.path, links).map_err(|why| format!("{}: {why}", src.path));
         #[cfg(any(unix, windows))]
         if length_checked(src) {
@@ -360,21 +385,21 @@ impl SourceReader {
             if let Some((_, found)) = self.recordings.get(&key).and_then(|r| r.iter().find(|(x, _)| same(x))) {
                 return found.clone();
             }
-            let found = self.find_recording(src, saved, whole);
+            let found = self.find_recording(src, saved, hold);
             self.recordings.entry(key).or_default().push((src.clone(), found.clone()));
             return found;
         }
         // Legacy external links without either a digest or an ID still open by path.
         let path = saved?;
-        let audio = decode_file(&mut self.files, &path, self.rate, whole, self.overviews.as_ref())?;
+        let audio = decode_file(&mut self.files, &path, self.rate, hold, self.overviews.as_ref())?;
         Ok((path, audio, None))
     }
 
     /// Only an embedded identity allows searching Media Folders after the saved path fails.
     #[cfg(any(unix, windows))]
-    fn find_recording(&mut self, src: &Source, saved: std::result::Result<PathBuf, String>, whole: bool) -> Found {
+    fn find_recording(&mut self, src: &Source, saved: std::result::Result<PathBuf, String>, hold: Hold) -> Found {
         use super::managed::{Want, load_source};
-        let want = Want { rate: self.rate, whole, overviews: self.overviews.as_ref() };
+        let want = Want { rate: self.rate, hold, overviews: self.overviews.as_ref() };
         // A digestless AAF path is only a hint. Import may have refused it
         // because copies disagreed. Never grant it a digest by reopening.
         let unresolved = src.reference.digest.is_none() && matches!(src.media_identity, Some(soundcraft_model::MediaIdentity::Mxf { .. }));
@@ -409,25 +434,27 @@ type DecodedFiles = std::collections::HashMap<PathBuf, std::result::Result<Arc<S
 
 /// The audio of the file at `p` at `rate`, decoded the first time it is asked for. The error
 /// names the file.
-/// With `whole` the file is always decoded into memory (a sampler reads its sample directly); a file
+/// With [`Hold::whole`] the file is always decoded into memory; a file
 /// first asked for that way stays in memory for every source sharing it, so ask for those first.
 /// A file named in a session is hostile input too: a path that leaves the read root is not read.
 fn decode_file(
     files: &mut DecodedFiles,
     p: &Path,
     rate: u32,
-    whole: bool,
+    hold: Hold,
     overviews: Option<&Overviews>,
 ) -> std::result::Result<Arc<SourceAudio>, String> {
     crate::file_access::check_read(p)?;
     files
         .entry(file_key(p))
         .or_insert_with(|| {
-            if !whole && let Ok(Some(audio)) = stream_file(p, rate, overviews) {
+            if let Some(min) = hold.stream_from()
+                && let Ok(Some(audio)) = stream_file(p, rate, min, overviews)
+            {
                 return Ok(audio);
             }
             let bytes = read_file(p).map_err(|_| p.display().to_string())?;
-            decode_source(&bytes, p.extension().and_then(OsStr::to_str), rate).map_err(|err| format!("{}: {err}", p.display()))
+            decode_source(&bytes, p.extension().and_then(OsStr::to_str), rate, hold.room).map_err(|err| format!("{}: {err}", p.display()))
         })
         .clone()
 }
@@ -465,17 +492,18 @@ impl Drop for StreamThreshold {
     }
 }
 
-/// The file at `p` played from disk, its overview kept in `overviews` if given.
+/// The file at `p` played from disk, if it can be and holds at least `min` samples, its overview kept
+/// in `overviews` if given.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn stream_file(p: &Path, rate: u32, overviews: Option<&Overviews>) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
+pub(super) fn stream_file(p: &Path, rate: u32, min: u64, overviews: Option<&Overviews>) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
     match overviews {
-        Some(o) => soundcraft_mix::open_streamed_kept(p, rate, stream_min_samples(), &o.file_of(p)),
-        None => soundcraft_mix::open_streamed(p, rate, stream_min_samples()),
+        Some(o) => soundcraft_mix::open_streamed_kept(p, rate, min, &o.file_of(p)),
+        None => soundcraft_mix::open_streamed(p, rate, min),
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(super) fn stream_file(_: &Path, _: u32, _: Option<&Overviews>) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
+pub(super) fn stream_file(_: &Path, _: u32, _: u64, _: Option<&Overviews>) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
     Ok(None)
 }
 
@@ -2132,6 +2160,109 @@ mod open_tests {
         let first = pool.get(sources[0].id).unwrap();
         assert!(sources.iter().all(|src| pool.get(src.id).is_some_and(|a| Arc::ptr_eq(a, first))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `count` mono WAVs of `len` samples and then `last`, beside a session file that names them.
+    fn past_the_limit(
+        tag: &str,
+        count: usize,
+        len: usize,
+        last: Option<(&str, craft_audio::EncodeFormat)>,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("soundcraft-past-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; len]] };
+        let mut s = Session::default();
+        let mut add = |name: &str, format| {
+            std::fs::write(dir.join(name), craft_audio::encode(&audio, &EncodeOptions::new(format)).unwrap()).unwrap();
+            add_source(&mut s, name, audio.clone(), Some(name), FileFormat::Wav);
+        };
+        (0..count).for_each(|i| add(&format!("{i}.wav"), craft_audio::EncodeFormat::Wav));
+        if let Some((name, format)) = last {
+            add(name, format);
+        }
+        let path = dir.join("Song.scraft");
+        std::fs::write(&path, s.to_json().unwrap()).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn past_the_limit_an_impulse_response_still_loads() {
+        let (dir, path) = past_the_limit("ir", 3, 48_000, Some(("room.wav", craft_audio::EncodeFormat::Wav)));
+        let _room = crate::io::SessionAudioLimit::set(100_000);
+        let mut e = Engine::default();
+        assert_eq!(open_session(&mut e, &path).unwrap(), Vec::<String>::new());
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.insert", &serde_json::json!({"track": t, "plugin": "ir_reverb", "slot": 0})).unwrap();
+        let r = e.execute("mix.impulse_load", &serde_json::json!({"track": t, "slot": 0, "path": dir.join("room.wav")}));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn past_the_limit_a_file_that_cannot_stream_opens() {
+        let (dir, path) = past_the_limit("flac", 3, 48_000, Some(("last.flac", craft_audio::EncodeFormat::Flac)));
+        let _room = crate::io::SessionAudioLimit::set(100_000);
+        let missing = open_session(&mut Engine::default(), &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(missing, Vec::<String>::new());
+    }
+
+    /// #882. Three sources of one file count once; the file that no longer fits in memory plays from
+    /// disk instead of going missing, still does after Save As, and one that can't is named.
+    #[test]
+    fn a_session_past_what_fits_in_memory_plays_the_rest_from_disk() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-open-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
+        let write = |name: &str, format| std::fs::write(dir.join(name), craft_audio::encode(&audio, &EncodeOptions::new(format)).unwrap()).unwrap();
+        write("a.wav", craft_audio::EncodeFormat::Wav);
+        write("b.wav", craft_audio::EncodeFormat::Wav);
+        write("c.flac", craft_audio::EncodeFormat::Flac);
+        let mut s = Session::default();
+        for name in ["a.wav", "a.wav", "a.wav", "b.wav", "c.flac"] {
+            add_source(&mut s, name, audio.clone(), Some(name), FileFormat::Wav);
+        }
+        let path = dir.join("Song.scraft");
+        std::fs::write(&path, s.to_json().unwrap()).unwrap();
+
+        let opened = |room| {
+            let _room = crate::io::SessionAudioLimit::set(room);
+            let mut e = Engine::default();
+            let missing = open_session(&mut e, &path).unwrap();
+            (e, missing)
+        };
+        let from_disk = |e: &Engine| -> Vec<Option<bool>> {
+            let s = e.session();
+            s.sources.iter().map(|x| s.pool.get(x.id).map(|a| soundcraft_mix::streamed(a).is_some())).collect()
+        };
+        let (e, missing) = opened(3 * 480);
+        assert_eq!((from_disk(&e), missing.len()), (vec![Some(false); 5], 0));
+        let (mut e, missing) = opened(700);
+        assert_eq!(from_disk(&e), [Some(false), Some(false), Some(false), Some(true), None]);
+        assert!(missing.len() == 1 && missing[0].contains("c.flac") && missing[0].contains("too large"), "{missing:?}");
+        save_session(&mut e, &dir.join("Other/Song.scraft").to_string_lossy()).unwrap();
+        assert_eq!(from_disk(&e)[3], Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #882: many small files in a browser session are held to one limit too, and what a bundle may
+    /// hold always opens again.
+    #[test]
+    fn a_bundle_is_held_to_what_fits_in_memory() {
+        let mut s = Session::default();
+        for name in ["a", "b"] {
+            add_source(&mut s, name, AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] }, None, FileFormat::Wav);
+        }
+        let (bytes, _) = crate::io::session_bundle(&s).unwrap();
+        let missing = |room| {
+            let _room = crate::io::SessionAudioLimit::set(room);
+            crate::io::open_session_bytes(&mut Engine::default(), "Song.scraftz", &bytes).unwrap()
+        };
+        assert_eq!(missing(960), Vec::<String>::new());
+        assert_eq!(missing(959).len(), 1);
     }
 
     #[test]

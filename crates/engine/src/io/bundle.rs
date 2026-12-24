@@ -62,15 +62,21 @@ pub fn open_session_bytes(e: &mut Engine, name: &str, bytes: &[u8]) -> Result<Ve
     let mut missing = Vec::new();
     // Several sources may share one file (native sessions do): decode each path once and share the result.
     let mut decoded: std::collections::HashMap<String, Option<Arc<SourceAudio>>> = std::collections::HashMap::new();
+    let mut held = super::DecodedAudioUse::default();
     for src in &s.sources {
         let audio = decoded.entry(src.path.clone()).or_insert_with(|| match files.remove(&src.path) {
-            Some(bytes) => match decode_source(&bytes, Path::new(&src.path).extension().and_then(OsStr::to_str), s.sample_rate.hz()) {
-                Ok(audio) => Some(audio),
-                Err(err) => {
-                    missing.push(format!("{}: {err}", src.path));
-                    None
+            Some(bytes) => {
+                match decode_source(&bytes, Path::new(&src.path).extension().and_then(OsStr::to_str), s.sample_rate.hz(), held.remaining()) {
+                    Ok(audio) => {
+                        held.charge_source(&audio);
+                        Some(audio)
+                    }
+                    Err(err) => {
+                        missing.push(format!("{}: {err}", src.path));
+                        None
+                    }
                 }
-            },
+            }
             None => {
                 missing.push(src.path.clone());
                 None

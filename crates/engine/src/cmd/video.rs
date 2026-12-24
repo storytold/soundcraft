@@ -241,7 +241,7 @@ mod tests {
         let path = movie.to_string_lossy().into_owned();
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        let prepared = crate::io::prepare_movie(&path, rate).unwrap();
+        let prepared = crate::io::prepare_movie(&path, rate, u64::MAX).unwrap();
         assert!(!prepared.is_empty());
         // What is on disk now is no movie, at the length and time of the one that was read: only the offer can
         // import a picture.
@@ -284,6 +284,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A movie's sound counts toward what a session holds in memory, also when the session filled up after the
+    /// movie was read for it: the picture comes in, and the result says why the sound didn't.
+    #[test]
+    fn a_movies_sound_is_left_out_of_a_session_with_no_room_for_it() {
+        let dir = std::env::temp_dir().join(format!("sc-video-no-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("sound.mp4");
+        std::fs::write(&movie, soundcraft_video::synth::h264_mp4_with_sound(30, 10, &[[8_000, -8_000]; 48_000]).unwrap()).unwrap();
+        let path = movie.to_string_lossy().into_owned();
+        let read = crate::io::prepare_movie(&path, 48_000, u64::MAX).unwrap();
+        assert!(read.audio.is_ok());
+        assert!(crate::io::prepare_movie(&path, 48_000, 100).unwrap().audio.is_err());
+        let _room = crate::io::SessionAudioLimit::set(100);
+        for offered in [None, Some(read)] {
+            let mut e = Engine::default();
+            if let Some(read) = offered {
+                e.offer_movie(read);
+            }
+            let r = e.execute("file.import_video", &json!({"path": path})).unwrap();
+            assert!(r["audio_error"].as_str().is_some_and(|why| why.contains("already in the session")), "{r}");
+            assert_eq!((e.session().videos.len(), e.session().sources.len()), (1, 0));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The path the import queue asks with may name another file by the time the command runs (a link pointed
     /// elsewhere, a folder renamed): nothing was prepared for that file. The command does not take this for a
     /// direct call, which would read and decode it on the UI thread.
@@ -300,7 +326,7 @@ mod tests {
         let (read, named_now) = (movie("read.mp4", 30), movie("named-now.mp4", 60));
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        e.offer_movie(crate::io::prepare_movie(&read, rate).unwrap());
+        e.offer_movie(crate::io::prepare_movie(&read, rate, u64::MAX).unwrap());
         let err = e.execute("file.import_video", &json!({"path": named_now})).unwrap_err().to_string();
         assert!(err.contains("changed while it was being imported"), "{err}");
         assert!(e.session().videos.is_empty() && e.session().tracks.is_empty(), "the other movie was read in the command");

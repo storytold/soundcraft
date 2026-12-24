@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use soundcraft_model::{FileFormat, MediaIdentity, Session, Source, SourceAudio, SourceId};
 
-use super::import::{MAX_IMPORT_SAMPLES, at_rate};
+use super::Hold;
+use super::import::{DecodedAudioUse, MAX_IMPORT_SAMPLES, at_rate, limit_within};
 use crate::{Engine, EngineError, Result, file_access};
 
 /// This computer's Media Folders. Off by default: nothing is searched until it is turned on.
@@ -514,8 +515,8 @@ pub(crate) fn linked_cost(frames: u64) -> Option<u64> {
 pub(crate) struct Want<'a> {
     /// The session's sample rate.
     pub rate: u32,
-    /// Decode it into memory, however long it is.
-    pub whole: bool,
+    /// What may be held of it in memory.
+    pub hold: Hold,
     /// Where its overview is kept when it plays from disk; `None` builds it each time.
     pub overviews: Option<&'a super::overviews::Overviews>,
 }
@@ -523,7 +524,7 @@ pub(crate) struct Want<'a> {
 impl Want<'_> {
     /// Played from disk when it is long, with nothing kept.
     pub(crate) fn streamed(rate: u32) -> Self {
-        Want { rate, whole: false, overviews: None }
+        Want { rate, hold: Hold { whole: false, room: MAX_IMPORT_SAMPLES as u64 }, overviews: None }
     }
 }
 
@@ -539,7 +540,7 @@ fn load_open(
     path: &Path,
     identity: Option<&MediaIdentity>,
     expected: Option<[u8; 32]>,
-    Want { rate, whole, overviews }: Want<'_>,
+    Want { rate, hold, overviews }: Want<'_>,
     aaf_frames: Option<u64>,
 ) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
@@ -550,7 +551,8 @@ fn load_open(
         return Err(fail(&"its audio changed since the session was saved"));
     }
     let bytes = Arc::new(verified);
-    let threshold = super::session::stream_min_samples();
+    let streams = |samples: u64| hold.stream_from().is_some_and(|min| samples >= min);
+    let (limit, full) = limit_within(hold.room, MAX_IMPORT_SAMPLES, "too large to load");
     let other = "this is a different recording from the one the session used";
     let (audio, metadata) = match identity {
         Some(MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. }) => {
@@ -571,7 +573,7 @@ fn load_open(
             if aaf_frames.is_some_and(|n| n != frames as u64 || rate != sample_rate) {
                 return Err(fail(&"recording length or sample rate differs from the AAF"));
             }
-            if !whole && rate == sample_rate && frames as u64 >= threshold && frames > 0 {
+            if rate == sample_rate && streams(frames as u64) && frames > 0 {
                 // op_atom_track_by_package requires exactly one mono sound track.
                 let audio = soundcraft_mix::open_streamed_mono(
                     path,
@@ -585,8 +587,11 @@ fn load_open(
                 .map_err(|e| fail(&e))?;
                 return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0) });
             }
-            if frames == 0 || frames.saturating_mul(usize::try_from(sound.channels).unwrap_or(usize::MAX)) > MAX_IMPORT_SAMPLES {
-                return Err(fail(&"file is empty or too large to load"));
+            if frames == 0 {
+                return Err(fail(&"no audio"));
+            }
+            if frames.saturating_mul(usize::try_from(sound.channels).unwrap_or(usize::MAX)) > limit {
+                return Err(fail(&full));
             }
             let channels = file.read_pcm(&bytes, 0, 0, frames).map_err(|e| fail(&e))?;
             (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0))
@@ -602,34 +607,35 @@ fn load_open(
             }
             let metadata = super::import::metadata(info, rate);
             let samples = info.frames.saturating_mul(u64::from(info.channels));
-            if !whole
+            if streams(samples)
                 && info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS
                 && info.sample_rate == rate
-                && samples >= threshold
                 && dec.length_known()
                 && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
                 && info.codec == craft_audio::CodecId::Pcm
             {
-                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, keep)
+                let audio = soundcraft_mix::open_streamed_audio(path, rate, 0, bytes, ext, dec, keep)
                     .map_err(|e| fail(&e))?
                     .ok_or_else(|| fail(&"cannot stream recording"))?;
                 return Ok(Loaded { audio, digest, metadata });
             }
             let mut audio = craft_audio::AudioBuffer { sample_rate: info.sample_rate, channels: vec![Vec::new(); usize::from(info.channels)] };
             while let Some(block) = dec.next_block().map_err(|e| fail(&e))? {
-                if block.num_channels() != audio.num_channels()
-                    || audio.frames().saturating_add(block.frames()).saturating_mul(audio.channels.len()) > MAX_IMPORT_SAMPLES
-                {
-                    return Err(fail(&"invalid channel count or file too large to load"));
+                if block.num_channels() != audio.num_channels() {
+                    return Err(fail(&"invalid channel count"));
+                }
+                if audio.frames().saturating_add(block.frames()).saturating_mul(audio.channels.len()) > limit {
+                    return Err(fail(&full));
                 }
                 for (out, samples) in audio.channels.iter_mut().zip(block.channels) {
+                    out.try_reserve(samples.len()).map_err(|_| fail(&"not enough memory"))?;
                     out.extend(samples);
                 }
             }
             (audio, metadata)
         }
     };
-    let audio = at_rate(audio, rate, MAX_IMPORT_SAMPLES).map_err(|e| fail(&e.message("too large to load")))?;
+    let audio = at_rate(audio, rate, limit).map_err(|e| fail(&e.message(full)))?;
     if audio.frames() == 0 {
         return Err(fail(&"no audio"));
     }
@@ -667,6 +673,7 @@ pub struct Refresh {
     settings: Settings,
     index: Option<PathBuf>,
     rate: u32,
+    held: DecodedAudioUse,
     missing: Vec<Source>,
     samples: std::collections::HashSet<SourceId>,
     roots: Option<Arc<file_access::AutomationRoots>>,
@@ -700,6 +707,7 @@ impl Refresh {
             settings: e.media_catalog.clone(),
             index: e.catalog_index.clone(),
             rate: s.sample_rate.hz(),
+            held: DecodedAudioUse::from_session(s),
             missing,
             samples,
             roots: file_access::current(),
@@ -725,6 +733,7 @@ impl Refresh {
         let files = files.into_iter().map(|(_, path, m)| MediaFile { path, audio: m.kind == MediaKind::Audio, codec: m.codec }).collect();
         let mut finder = Finder { settings: self.settings, index: self.index, catalog: Some(Ok(catalog)), scanned: true, import_root: None };
         let mut found = Vec::new();
+        let mut held = self.held;
         let mut cache = HashMap::new();
         for src in self.missing {
             if cancelled() {
@@ -756,12 +765,20 @@ impl Refresh {
                         .find_saved(identity, src.reference.digest, saved.as_deref())
                         .and_then(|(path, digest)| {
                             finder
-                                .load_candidate(&src, &path, Some(digest), Want { rate: self.rate, whole, overviews: None })
+                                .load_candidate(
+                                    &src,
+                                    &path,
+                                    Some(digest),
+                                    Want { rate: self.rate, hold: Hold { whole, room: held.remaining() }, overviews: None },
+                                )
                                 .map(|l| (path, l.digest, l.audio))
                         })
                         .map_err(|err| err.to_string())
                 })
                 .clone();
+            if let Ok((_, _, audio)) = &loaded {
+                held.charge_source(audio);
+            }
             found.push((src, loaded));
         }
         Ok(Refreshed {
