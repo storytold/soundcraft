@@ -627,14 +627,17 @@ fn a_command_that_leaves_the_notes_alone_leaves_the_selection_and_gestures_alone
     click_note(&mut h, 62, 300);
     let origin = panel(&h.ctx).center();
     h.state_mut().midi.band = Some(origin);
+    h.state_mut().midi.erasing = Some(midi_editor::EraseDrag { notes: Vec::new(), last: origin });
     h.state_mut().run("transport.locate", json!({"at": 1000})).unwrap();
     h.state_mut().run("track.new", json!({"name": "Bass", "kind": "midi"})).unwrap();
     assert_eq!(selected_notes(h.state(), clip), [(62, 300)]);
     assert_eq!(h.state().midi.band, Some(origin), "a rubber band in progress goes on");
+    assert!(h.state().midi.erasing.is_some(), "so does an Erase drag");
     // One that does change them ends the gesture: it began on the old notes.
     h.state_mut().run("midi.note_add", json!({"clip": clip.0, "pitch": 60, "start_ticks": 100, "length_ticks": 140})).unwrap();
     assert_eq!(selected_notes(h.state(), clip), [(62, 300)]);
     assert!(h.state().midi.band.is_none());
+    assert!(h.state().midi.erasing.is_none(), "an Erase drag marked notes by their old indices");
 }
 
 #[test]
@@ -672,7 +675,7 @@ fn escape_takes_a_velocity_drag_back_and_the_rest_of_the_press_does_nothing() {
     // here the panel's tab, the Escape is the window's cancel instead.
     for tab_focused in [false, true] {
         let (mut h, clip) = midi_history_harness();
-        // In the second note's place and louder: the drag raises the second past it, so the two change places.
+        // In the second note's place and louder: the drag raises the second past it, and the two keep their places.
         h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":62, "start_ticks":300, "length_ticks":140, "velocity":110})).unwrap();
         // Something to redo.
         h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":70, "start_ticks":900})).unwrap();
@@ -684,7 +687,10 @@ fn escape_takes_a_velocity_drag_back_and_the_rest_of_the_press_does_nothing() {
 
         let at = drag_stem_up(&mut h, 500);
         let raised = state(&h);
-        assert!(raised.0 != before.0 && raised.1 != before.1, "the drag raises the selected notes and one passes its neighbour");
+        assert!(
+            raised.0 != before.0 && raised.1 == before.1,
+            "the drag raises the selected notes and one passes its neighbour, and the selection stays"
+        );
         if tab_focused {
             h.get_by_role_and_label(egui::accesskit::Role::Tab, "MIDI Editor").focus();
             h.step();

@@ -44,7 +44,7 @@ pub fn note(list: &mut Vec<String>, path: &str) -> bool {
 }
 
 /// "name — folder" for a session path.
-fn label(path: &str) -> String {
+pub(crate) fn label(path: &str) -> String {
     let p = Path::new(path);
     let name = p.file_stem().and_then(OsStr::to_str).unwrap_or(path);
     match p.parent().and_then(Path::file_name).and_then(OsStr::to_str) {
@@ -75,7 +75,7 @@ impl SoundApp {
     /// Whether each recent session still exists, re-checked at most every [`EXISTS_TTL`]. Timed by
     /// the app's monotonic clock, not egui's input time, which stands still on the logic-only
     /// ticks of a hidden window, when the macOS menu bar still reads this.
-    fn recent_exists(&mut self) -> Vec<bool> {
+    pub(crate) fn recent_exists(&mut self) -> Vec<bool> {
         let now = self.clock_now();
         let stale = self
             .recent_checked

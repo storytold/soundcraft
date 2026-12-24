@@ -264,6 +264,9 @@ fn read_cache(path: &Path) -> HashMap<PathBuf, CacheEntry> {
 /// Written to a temporary file and renamed over the old one, so a crash mid-write can't leave a
 /// half file behind.
 fn write_cache(path: &Path, entries: Vec<CacheEntry>) {
+    // The entry's key holds the path, and `from_cache` puts it back: as JSON text, one path that is not
+    // valid Unicode would fail the whole file.
+    let entries = entries.into_iter().map(|e| CacheEntry { outcome: e.outcome.for_bundle(Path::new("")), ..e }).collect();
     let text = match serde_json::to_string(&CacheFile { version: CACHE_VERSION, entries }) {
         Ok(t) => t,
         Err(e) => return log::warn!("cannot save the CLAP scan cache: {e}"),
@@ -1075,19 +1078,25 @@ mod tests {
         0
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
-    fn a_path_that_is_not_unicode_survives_the_cache() {
-        use std::os::unix::ffi::OsStringExt;
-        let odd = PathBuf::from(std::ffi::OsString::from_vec(b"/plugins/\xff\xfe/Odd.clap".to_vec()));
+    fn a_plugin_at_a_path_that_is_not_unicode_survives_the_cache() {
+        #[cfg(unix)]
+        let odd = PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(b"/plugins/\xff\xfe/Odd.clap".to_vec()));
+        #[cfg(windows)]
+        let odd = PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0x43, 0x3a, 0x5c, 0xd800]));
+        let plain = PathBuf::from("Plain.clap");
+        let stamp = Stamp { size: 1, modified_ns: 2 };
+        let entry = |p: &PathBuf| CacheEntry { path: NativePath(p.clone()), stamp, outcome: Outcome::Found(vec![descriptor("id", p)]) };
         let d = std::env::temp_dir().join(format!("soundcraft-clap-oddpath-{}", std::process::id()));
         let file = d.join("scan.json");
-        write_cache(
-            &file,
-            vec![CacheEntry { path: NativePath(odd.clone()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::Found(Vec::new()) }],
-        );
-        let back = read_cache(&file);
-        assert!(back.contains_key(&odd), "cached paths: {:?}", back.keys().collect::<Vec<_>>());
+        write_cache(&file, vec![entry(&odd), entry(&plain)]);
+        let bundles = [odd, plain];
+        let (hits, todo) = from_cache(&bundles, &read_cache(&file), &[Some(stamp); 2]);
+        assert!(todo.is_empty(), "not cached: {todo:?}");
+        for (hit, bundle) in hits.iter().zip(&bundles) {
+            assert!(matches!(hit, Some(Outcome::Found(ds)) if ds == &[descriptor("id", bundle)]), "{hit:?}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

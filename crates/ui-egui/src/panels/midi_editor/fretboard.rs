@@ -247,8 +247,18 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, (track, cid): (T
         .show(&mut child, |ui| {
             let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), BODY_H), Sense::hover());
             let (pressed, chosen, bottom) = draw_body(app, ui, area, base, &marks);
-            // A status line wrapped onto more lines in a narrow editor makes the body taller.
-            let extra = bottom + GAP - area.max.y;
+            // A status line wrapped onto more lines in a narrow editor makes the body taller. It names the fret under
+            // the pointer, so the body keeps the most room it has needed at this width: one that shrank with a shorter
+            // name would undo the scroll that moved the pointer there.
+            let extra_id = base.with("status_extra");
+            let stored = ui.data(|d| d.get_temp::<(f32, f32)>(extra_id));
+            let kept = stored.filter(|(width, _)| *width == area.width()).map_or(0.0, |(_, extra)| extra);
+            let extra = (bottom + GAP - area.max.y).max(kept);
+            // Also stored when the width changed and no room is needed, so that a width left earlier does not
+            // bring its old room back when the editor returns to it.
+            if extra > kept || stored.is_some_and(|(width, _)| width != area.width()) {
+                ui.data_mut(|d| d.insert_temp(extra_id, (area.width(), extra)));
+            }
             if extra > 0.0 {
                 ui.allocate_space(vec2(area.width(), extra));
             }
