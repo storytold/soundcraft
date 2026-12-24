@@ -298,10 +298,10 @@ fn key_param(cmd: &str, p: &Value) -> Result<Option<Key>> {
     key.map(Some).ok_or_else(|| bad(cmd, format!("{v} is not a key: give a note and major or minor, like \"F# minor\"")))
 }
 
-/// The index of the key change `p` points at with `at`.
+/// The index of the key change `p` points at with `at`. A session file may hold several there: the last one is in force.
 fn key_change_at(e: &Engine, cmd: &str, p: &Value) -> Result<usize> {
     let at = position_param(e, cmd, p, "at")?.ok_or_else(|| bad(cmd, "give `at`, the key change's position"))?;
-    e.session().key_signatures.iter().position(|(t, _)| *t == at).ok_or_else(|| bad(cmd, "there is no key change at that position"))
+    e.session().key_signatures.iter().rposition(|(t, _)| *t == at).ok_or_else(|| bad(cmd, "there is no key change at that position"))
 }
 
 fn add_key_change(e: &mut Engine, p: &Value) -> Result<Value> {

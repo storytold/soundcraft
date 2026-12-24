@@ -8200,6 +8200,35 @@ fn a_double_click_edits_the_key_under_it_or_adds_one_on_the_grid() {
     }
 }
 
+/// The menu is for the key the button came up on, also when the pointer is over another one by the end of the frame.
+#[test]
+fn a_right_click_opens_the_menu_of_the_key_it_was_released_on() {
+    let (mut h, [first, second]) = harness_with_keys();
+    let (on, past) = (ruler_point(&h, 210.0), ruler_point(&h, 410.0));
+    let button = |pressed| egui::Event::PointerButton { pos: on, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+    h.hover_at(on);
+    h.run_steps(2);
+    h.event(button(true));
+    h.run_steps(1);
+    h.input_mut().events.extend([button(false), egui::Event::PointerMoved(past)]);
+    h.run_steps(3);
+    h.get_by_label("Delete").click();
+    h.run_steps(3);
+    assert_eq!(keys(&h), [(second, "D major".to_owned())], "the key at {first} goes");
+}
+
+/// The dialog's key and position belong to the session it was opened in.
+#[test]
+fn another_session_closes_the_key_change_dialog() {
+    let (mut h, [first, _]) = harness_with_keys();
+    let app = h.state_mut();
+    app.dialogs.open_key_change(&app.engine, first);
+    h.run_steps(2);
+    h.state_mut().run("session.new", json!({"discard_changes": true})).unwrap();
+    h.run_steps(3);
+    assert!(!matches!(h.state().dialogs.open, Some(Dialog::KeyChange { .. })));
+}
+
 #[test]
 fn alt_click_deletes_a_key_change_but_not_the_key_the_session_starts_in() {
     let (mut h, [_, second]) = harness_with_keys();

@@ -171,7 +171,8 @@ fn controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[Stop], place:
     );
     let _ = group.ctx().accesskit_node_builder(group.unique_id(), |node| node.set_label(crate::localization::text("Key")));
     let control_id = |at: Samples| group.unique_id().with(("key", at));
-    let pressed = if ruler.secondary_clicked() { ruler.interact_pointer_pos().and_then(|p| stop_at(stops, p)).map(|stop| stop.at) } else { None };
+    let up = if ruler.secondary_clicked() { super::drag::released_at(group.ctx()).or_else(|| ruler.interact_pointer_pos()) } else { None };
+    let pressed = up.and_then(|p| stop_at(stops, p)).map(|stop| stop.at);
     // Read before any menu runs: a key that takes the focus from a deleted one must not also act on that key press.
     let focused = group.memory(|memory| memory.focused());
     let shown: Vec<(&Stop, Rect)> = stops.iter().filter_map(|stop| stop.area.map(|area| (stop, area))).collect();
