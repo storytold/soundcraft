@@ -120,18 +120,18 @@ pub(crate) fn record_input_click(app: &mut SoundApp, track: TrackId, mods: Modif
     } else {
         None
     };
-    let alone = tracks.is_none();
-    let done = match tracks {
+    // A refusal is on the status line already.
+    let _ = match tracks {
         Some(tracks) => app.run(cmd, json!({"tracks": tracks, "value": !lit, "follow_groups": false})),
         None => app.run(cmd, json!({"track": track.0})),
     };
-    if done.is_err() && alone && safe && cmd == "mix.record_arm" {
-        let source = if cfg!(target_os = "macos") {
-            "This track is in Record Safe: Cmd-click its Record button to allow recording"
-        } else {
-            "This track is in Record Safe: Ctrl-click its Record button to allow recording"
-        };
-        app.ui.status = crate::localization::text(source).to_string();
-        app.ui.announce_status();
-    }
+}
+
+/// What the status line says when Record Enable (its button or its shortcut) finds only tracks in Record Safe.
+pub(crate) fn record_safe_refusal() -> &'static str {
+    crate::localization::text(if cfg!(target_os = "macos") {
+        "In Record Safe: Cmd-click the Record button to allow recording"
+    } else {
+        "In Record Safe: Ctrl-click the Record button to allow recording"
+    })
 }

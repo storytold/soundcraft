@@ -454,7 +454,7 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session();
     let value = p.get("value").and_then(Value::as_bool);
     if value != Some(false) && tracks.iter().all(|t| safe::is_on(s, *t)) {
-        return Err(EngineError::Disabled(CMD.into(), "the track is in Record Safe: turn that off first (mix.record_safe)".into()));
+        return Err(EngineError::Disabled(CMD.into(), safe::REFUSAL.into()));
     }
     // A safe track is never armed, so it has no say in which way the others switch.
     let v = value.unwrap_or_else(|| !tracks.iter().filter(|t| !safe::is_on(s, **t)).all(|t| s.track(*t).is_some_and(|tr| tr.mixer.record_arm)));

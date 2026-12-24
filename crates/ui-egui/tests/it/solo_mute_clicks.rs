@@ -237,12 +237,22 @@ fn command_click_on_record_toggles_record_safe_and_a_plain_click_then_says_why_n
 
         click(&mut h, "Record enable for Kick", Modifiers::NONE);
         assert!(armed(&h).is_empty(), "mix {mix}");
-        assert!(h.state().ui.status.contains("Record Safe"), "mix {mix}: {}", h.state().ui.status);
+        let refusal = h.state().ui.status.clone();
+        assert!(refusal.contains("Record Safe") && refusal.contains("-click"), "mix {mix}: {refusal}");
+        h.state_mut().ui.status.clear();
+        let kick = h.state().engine.session().tracks.iter().find(|t| t.name == "Kick").unwrap().id.0;
+        h.state_mut().run("edit.select", json!({"tracks": [kick]})).unwrap();
+        h.key_press_modifiers(Modifiers::SHIFT, egui::Key::R);
+        h.run_steps(2);
+        assert_eq!(h.state().ui.status, refusal, "mix {mix}: Shift+R gives the same hint as the click");
         click(&mut h, "Record enable for Snare", ALT);
         assert!(armed(&h).contains(&"Snare".into()) && !armed(&h).contains(&"Kick".into()), "mix {mix}: {:?}", armed(&h));
         assert!(h.state().ui.status.contains("Record Safe"), "mix {mix}: {}", h.state().ui.status);
 
+        click(&mut h, "Record enable for Kick", Modifiers::NONE);
+        assert_eq!(h.state().ui.status, refusal, "mix {mix}");
         click(&mut h, "Record enable for Kick", CMD);
+        assert_ne!(h.state().ui.status, refusal, "mix {mix}: the hint goes once it is no longer true");
         assert!(record_safe(&h).is_empty() && !says(&h, "Record enable for Kick"), "mix {mix}");
     }
 }

@@ -140,6 +140,10 @@ impl SoundApp {
             // A refused drop is heard, like one that lands.
             self.ui.announce_status();
         }
+        if matches!(e, soundcraft_engine::EngineError::Disabled(_, why) if why == soundcraft_engine::record_safe::REFUSAL) {
+            self.ui.status = crate::solo_mute::record_safe_refusal().to_string();
+            self.ui.announce_status();
+        }
     }
 
     /// Stores the live settings of the plugins `id` makes again (moved, or on a track it makes stereo). Says whether it
@@ -310,6 +314,7 @@ impl SoundApp {
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     "edit.fades_create" => self.report_fades(&v),
                     "mix.record_arm" => self.report_record_safe(&v),
+                    "mix.record_safe" => self.report_record_safe_switch(&v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
@@ -362,6 +367,13 @@ impl SoundApp {
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
         }
+    }
+
+    /// Says which way Record Safe was switched, in place of the hint a refused click may have left.
+    fn report_record_safe_switch(&mut self, v: &Value) {
+        let source = if v["value"] == true { "Record Safe on" } else { "Record Safe off" };
+        self.ui.status = crate::localization::text(source).to_string();
+        self.ui.announce_status();
     }
 
     /// Says how many tracks Record Safe kept from being record-enabled with the others.
