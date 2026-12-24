@@ -644,3 +644,18 @@ fn a_position_form_closes_with_its_session() {
         assert_eq!(h.state().engine.session().to_json().unwrap(), before, "{} leaves the new session alone", POSITION_FORMS[n].0);
     }
 }
+
+/// The offset is shown to three decimals, so typing the shown number again keeps the stored one. At 29.97 fps one sample
+/// shows as 0.001, which is nearer to two.
+#[test]
+fn typing_the_shown_offset_again_changes_nothing() {
+    let mut h = position_form(2, 0, |app| {
+        app.run("setup.session", json!({"frame_rate": "29.97"})).unwrap();
+        app.run("setup.video_sync_offset", json!({"samples": 1})).unwrap();
+    });
+    let shown = focused_value(&h).trim_end_matches(" frames").to_owned();
+    type_over(&mut h, &shown);
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "OK closes the form");
+    assert_eq!(h.state_mut().run("setup.video_sync_offset", json!({})).unwrap()["samples"], 1.0, "typed {shown}");
+}

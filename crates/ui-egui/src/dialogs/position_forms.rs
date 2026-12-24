@@ -29,6 +29,9 @@ static FORMS: [Form; 3] = [
 /// The most frames `setup.video_sync_offset` moves the picture, either way.
 const MAX_OFFSET: f64 = 10_000.0;
 
+/// The decimals the offset's field shows.
+const OFFSET_DECIMALS: u8 = 3;
+
 /// An open form and its value.
 #[derive(Debug, Clone)]
 pub struct PositionForm {
@@ -49,7 +52,12 @@ pub(super) fn open(s: &Session, id: &str) -> Option<Dialog> {
     let value = match form.key {
         "timecode" => FieldValue::Text(s.format_position(at, TimeFormat::Timecode)),
         "feet_frames" => FieldValue::Text(s.format_position(at, TimeFormat::FeetFrames)),
-        _ => FieldValue::Number(s.edit.value("video.sync_offset", 0.0) / s.frame_rate.samples_per_frame(s.sample_rate)),
+        _ => {
+            // As the field shows it, so typing the shown number again is no change.
+            let shown = 10_f64.powi(OFFSET_DECIMALS.into());
+            let frames = s.edit.value("video.sync_offset", 0.0) / s.frame_rate.samples_per_frame(s.sample_rate);
+            FieldValue::Number((frames * shown).round() / shown)
+        }
     };
     Some(Dialog::Position(PositionForm { form, opened: value.clone(), value, refusal: None }))
 }
@@ -83,8 +91,9 @@ impl PositionForm {
             value => {
                 let frames = if let FieldValue::Number(n) = value { *n } else { 0.0 };
                 // A typed `+2` is the offset 2, not 2 added to the shown one.
-                let codec = NumberCodec::new(Reader::new(), 3).leading_plus_absolute(true);
-                Param::new(key, label, ParamKind::number(Some(-MAX_OFFSET), Some(MAX_OFFSET), frames, 1.0, 3)).codec(codec).unit_label(text("frames"))
+                let codec = NumberCodec::new(Reader::new(), OFFSET_DECIMALS.into()).leading_plus_absolute(true);
+                let kind = ParamKind::number(Some(-MAX_OFFSET), Some(MAX_OFFSET), frames, 1.0, OFFSET_DECIMALS.into());
+                Param::new(key, label, kind).codec(codec).unit_label(text("frames"))
             }
         }]
     }
