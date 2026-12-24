@@ -82,7 +82,7 @@ fn free_name(s: &Session, base: &str, destination: TrackId) -> String {
 pub(super) fn route_to_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.route_to_track";
     let mut sources = tracks_required(e, id, p)?;
-    if p.get("tracks").is_none() {
+    if !p.get("tracks").is_some_and(Value::is_array) {
         sources.truncate(1);
     }
     let destination = track_param(e, id, p, "destination")?.ok_or_else(|| bad(id, "`destination` required"))?;
@@ -413,6 +413,13 @@ mod tests {
         assert_eq!(e.undo_history().len(), steps + 1);
         e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!((output(&e, gtr), output(&e, keys)), before);
+        // Without a list only one selected track goes.
+        e.session_mut().edit.selected_tracks = vec![gtr, keys];
+        for p in [json!({"destination": verb.0}), json!({"tracks": null, "destination": verb.0})] {
+            e.execute("track.route_to_track", &p).unwrap();
+            assert_eq!(output(&e, keys), before.1, "{p}");
+            e.execute("edit.undo", &json!({})).unwrap();
+        }
     }
 
     fn routed(e: &mut Engine, source: TrackId, destination: TrackId) -> [bool; 2] {
