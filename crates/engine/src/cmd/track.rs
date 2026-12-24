@@ -1087,6 +1087,8 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         out.push(nt.id);
         let midi = midi_settings_of_copy(&s.edit, t, nt.id, 1.0);
         s.edit.values.extend(midi);
+        let safe = crate::record_safe::is_on(s, t);
+        crate::record_safe::set(s, nt.id, safe);
         // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
         s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
     }

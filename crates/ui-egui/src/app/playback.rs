@@ -1693,6 +1693,44 @@ mod tests {
         assert_eq!(app.engine.transport.position, 96_000, "the playhead stays where it stopped");
     }
 
+    /// Record Safe takes the track out of record at once, but an audio take under way is placed whole.
+    #[test]
+    fn an_audio_take_is_placed_whole_when_its_track_goes_into_record_safe_midway() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+        // What the recorder has written by the Stop.
+        let heard: Vec<f32> = (0..48_000u16).map(|n| f32::from(n) / 96_000.0).collect();
+        let take = std::env::temp_dir().join(format!("soundcraft-record-safe-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![heard.clone()] };
+        std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+        app.record_start = 0;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+        });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 24_000;
+        app.run("mix.record_safe", json!({"track": track})).unwrap();
+        assert!(app.engine.transport.recording, "the pass goes on");
+        app.engine.transport.position = 48_000;
+        app.stop_play();
+
+        let s = app.engine.session();
+        assert!(!s.track(track).unwrap().mixer.record_arm);
+        let clips = s.track(track).unwrap().clips();
+        assert_eq!(clips.iter().map(|c| (c.start, c.length)).collect::<Vec<_>>(), [(0, 48_000)], "{}", app.ui.status);
+        let placed = soundcraft_mix::whole(s.pool.get(s.sources[0].id).unwrap()).unwrap();
+        assert!(placed.buffer.channels[0] == heard, "every sample is there");
+        let _ = std::fs::remove_file(&take);
+    }
+
     /// A Stop in the pre-roll, before the punch range, keeps nothing: no clip, no take file left
     /// on disk, and the status says it stopped before the punch-in rather than blaming the input.
     #[test]

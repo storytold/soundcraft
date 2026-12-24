@@ -309,6 +309,7 @@ impl SoundApp {
                     "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     "edit.fades_create" => self.report_fades(&v),
+                    "mix.record_arm" => self.report_record_safe(&v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
@@ -361,6 +362,16 @@ impl SoundApp {
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
         }
+    }
+
+    /// Says how many tracks Record Safe kept from being record-enabled with the others.
+    fn report_record_safe(&mut self, v: &Value) {
+        self.ui.status = match v["record_safe"].as_array().map_or(0, Vec::len) {
+            0 => return,
+            1 => crate::localization::text("1 track in Record Safe was not record-enabled").to_string(),
+            n => crate::localized_format!("{n} tracks in Record Safe were not record-enabled", n = n),
+        };
+        self.ui.announce_status();
     }
 
     /// Says when Create Fades made a crossfade shorter than the selection, or left a boundary

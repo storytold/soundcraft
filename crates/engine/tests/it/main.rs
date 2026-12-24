@@ -29,6 +29,7 @@ mod new_track_rows;
 mod paste_tracks;
 mod processing_keeps_crossfades;
 mod random_edits;
+mod record_safe;
 mod recording;
 mod selection_repeat;
 mod session_inspect;

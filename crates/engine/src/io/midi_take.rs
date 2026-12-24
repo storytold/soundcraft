@@ -353,6 +353,20 @@ mod tests {
         TrackId(id)
     }
 
+    /// A pass settles what it records when it starts, so protecting the track doesn't lose the take.
+    #[test]
+    fn a_take_under_way_is_kept_when_its_track_goes_into_record_safe() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let inputs = midi_record_inputs(&e);
+        e.execute("mix.record_safe", &json!({"track": t.0})).unwrap();
+        let events = [ev(1_000, 0, 0x90, 60, 100), ev(2_000, 0, 0x80, 60, 0)];
+        let range = Range::new(0, 48_000);
+        add_midi_recording_from(&mut e, range, MidiPass::Linear, &events, &["Keys".into()], &inputs, false);
+        assert_eq!(sequence(&e, t, range).notes.len(), 1);
+        assert!(midi_record_inputs(&e).is_empty(), "the next pass leaves the track alone");
+    }
+
     fn midi_take_sequence(
         s: &Session,
         input: &MidiInput<'_>,

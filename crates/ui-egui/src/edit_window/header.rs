@@ -289,6 +289,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     if h >= 37.0 && !is_master {
         let (records, mixes) = (track.kind.has_playlist(), true);
         let implied = soundcraft_mix::solo_mutes(app.engine.session(), track);
+        let record_safe = soundcraft_engine::record_safe::is_on(app.engine.session(), id);
         let keys = [
             (HeaderKey::Rec, m.record_arm, false, "mix.record_arm", records),
             (HeaderKey::Input, m.input_monitor, false, "mix.input_monitor", records),
@@ -299,11 +300,19 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
             if !shown {
                 continue;
             }
-            let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, lit, implied);
-            let resp = if matches!(key, HeaderKey::Rec | HeaderKey::Input) {
-                resp.on_hover_text(crate::solo_mute::record_input_hint(track.kind == TrackKind::Video))
-            } else {
-                resp
+            let safe = key == HeaderKey::Rec && record_safe;
+            let look = match (lit, safe, implied) {
+                (true, ..) => KeyLook::Lit,
+                (_, true, _) => KeyLook::Safe,
+                (.., true) => KeyLook::Implied,
+                _ => KeyLook::Off,
+            };
+            let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, look);
+            let video = track.kind == TrackKind::Video;
+            let resp = match key {
+                HeaderKey::Rec => resp.on_hover_text(crate::solo_mute::record_hint(video, safe)),
+                HeaderKey::Input => resp.on_hover_text(crate::solo_mute::record_input_hint(video)),
+                HeaderKey::Solo | HeaderKey::Mute => resp,
             };
             if key == HeaderKey::Solo && m.solo_safe {
                 crate::solo_mute::mark_solo_safe(ui, &resp, lit);
@@ -654,9 +663,18 @@ enum HeaderKey {
     Mute,
 }
 
-/// Record, input, solo or mute: `lit` gives the key its colour, `implied` a dark shade of it (a
-/// mute that another track's solo implies). Record keys stay dark red when off, as in Pro Tools.
-fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: HeaderKey, lit: bool, implied: bool) -> egui::Response {
+/// How a header key is drawn: in its colour, in a dark shade of it (a mute that another track's solo
+/// implies), or greyed out (the record key of a track in Record Safe).
+#[derive(Clone, Copy, PartialEq)]
+enum KeyLook {
+    Off,
+    Lit,
+    Implied,
+    Safe,
+}
+
+/// Record, input, solo or mute. Record keys stay dark red when off, as in Pro Tools.
+fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: HeaderKey, look: KeyLook) -> egui::Response {
     let t = Tokens::current();
     let (source_label, color) = match key {
         HeaderKey::Rec => ("Record enable", t.rec),
@@ -675,28 +693,26 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
     };
     let name = crate::localized_format!("{} for {}", label, track_name);
     let resp = ui.interact(r, ui.scope_id().with((source_label, track.0)), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, &name));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), look == KeyLook::Lit, &name));
     let rec = key == HeaderKey::Rec;
-    let (tint, k) = if lit {
-        (color, 0.85)
-    } else if implied {
-        (shade(color, -0.35), 0.55)
-    } else if rec {
-        (shade(color, -0.5), 0.35)
-    } else {
-        (color, 0.0)
+    let (tint, k) = match look {
+        KeyLook::Lit => (color, 0.85),
+        KeyLook::Implied => (shade(color, -0.35), 0.55),
+        KeyLook::Off if rec => (shade(color, -0.5), 0.35),
+        KeyLook::Off | KeyLook::Safe => (color, 0.0),
     };
     let [top, bottom] = t.slot_face.map(|f| f.lerp_to_gamma(tint, k));
     raised_key(ui.painter(), r, [shade(top, 0.08), shade(bottom, -0.12)], resp.hovered());
-    let ink = if lit {
-        t.text_dark
-    } else if implied {
-        t.text.lerp_to_gamma(color, 0.3)
-    } else {
-        t.text
+    let ink = match look {
+        KeyLook::Lit => t.text_dark,
+        KeyLook::Implied => t.text.lerp_to_gamma(color, 0.3),
+        KeyLook::Off | KeyLook::Safe => t.text,
     };
-    if rec {
-        ui.painter().circle_filled(r.center(), 4.0, if lit { Color32::WHITE } else { t.text.lerp_to_gamma(color, 0.3) });
+    if look == KeyLook::Safe {
+        crate::solo_mute::paint_record_safe(ui.painter(), r.center(), 4.5);
+        crate::solo_mute::describe_record_safe(&resp);
+    } else if rec {
+        ui.painter().circle_filled(r.center(), 4.0, if look == KeyLook::Lit { Color32::WHITE } else { t.text.lerp_to_gamma(color, 0.3) });
     } else {
         ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(11.0), ink);
     }
