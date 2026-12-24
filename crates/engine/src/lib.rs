@@ -492,31 +492,26 @@ const MAX_OFFERED_IMPORTS: usize = 4;
 
 /// A take recording placed. Undo hands out the ids of what it takes back again, so a take goes by a
 /// number of its own.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RecordedTake {
     number: u64,
     /// The source of an audio take. It stays in the session when its clip is split, consolidated or
     /// cleared, and once it is gone there is nothing left to save. Notes have none: editing gives
     /// them to other clips.
     source: Option<SourceId>,
-    /// What a MIDI take recorded, to tell whether a session still holds it ([`midi_material`]).
-    material: Arc<MidiMaterial>,
 }
 
-/// What the MIDI clips of a session play, without when: how many notes of each pitch and channel,
-/// and which controllers move. Editing a take splits, joins and moves what it recorded, but this
-/// stays.
-type MidiMaterial = std::collections::BTreeMap<(u8, u8, u8), usize>;
-
-fn midi_material<'a>(clips: impl Iterator<Item = &'a Clip>) -> MidiMaterial {
+/// What the MIDI of `clips` holds, without when: how many of each note, and which controller values.
+/// Cutting, joining and moving clips keeps that.
+fn midi_material<'a>(clips: impl Iterator<Item = &'a Clip>) -> std::collections::BTreeMap<(u8, u8, u8, i32), usize> {
     use soundcraft_midi::CtrlKind;
-    let mut out = MidiMaterial::new();
+    let mut out = std::collections::BTreeMap::new();
     for clip in clips {
         let soundcraft_model::ClipContent::Midi { sequence } = &clip.content else { continue };
         for n in &sequence.notes {
-            *out.entry((0, n.channel, n.pitch)).or_default() += 1;
+            *out.entry((0, n.channel, n.pitch, i32::from(n.velocity))).or_default() += 1;
         }
-        // A split or a join can repeat or thin a controller's events: it counts once.
+        // Cutting or joining clips can repeat a controller's value: each counts once.
         for c in &sequence.ctrls {
             let (kind, number) = match c.kind {
                 CtrlKind::Cc(n) => (1, n),
@@ -525,15 +520,13 @@ fn midi_material<'a>(clips: impl Iterator<Item = &'a Clip>) -> MidiMaterial {
                 CtrlKind::PolyPressure(n) => (4, n),
                 CtrlKind::Program => (5, 0),
             };
-            out.insert((kind, c.channel, number), 1);
+            out.insert((kind, c.channel, number, c.value), 1);
+        }
+        for x in &sequence.sysex {
+            *out.entry((6, x.status, 0, i32::try_from(x.data.len()).unwrap_or(i32::MAX))).or_default() += 1;
         }
     }
     out
-}
-
-/// Whether `session` holds everything `take` recorded, in whichever clips.
-fn holds_material(session: &MidiMaterial, take: &MidiMaterial) -> bool {
-    take.iter().all(|(key, n)| session.get(key).is_some_and(|have| have >= n))
 }
 
 /// Where send slot 0 sits in [`StateGenerations`]: past every plugin slot, below `soundcraft_mix::INSTRUMENT_SLOT`.
@@ -1085,8 +1078,7 @@ impl Engine {
     pub(crate) fn note_recorded(&mut self, clips: &[ClipId]) {
         for id in clips {
             let Some(clip) = self.doc.all_clips().find(|c| c.id == *id) else { continue };
-            let material = Arc::new(midi_material(std::iter::once(clip)));
-            let take = RecordedTake { number: self.next_take, source: clip.source(), material };
+            let take = RecordedTake { number: self.next_take, source: clip.source() };
             self.next_take = self.next_take.wrapping_add(1);
             Arc::make_mut(&mut self.takes).push(take);
         }
@@ -1097,17 +1089,20 @@ impl Engine {
     /// ([`Self::wrote_other_session`]), nothing of what the session holds is in it until a save.
     pub fn has_unsaved_recording(&self) -> bool {
         let there = |take: &RecordedTake| take.source.is_none_or(|id| self.doc.sources.iter().any(|src| src.id == id));
-        let (in_doc, in_saved) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
+        let midi_back = std::cell::LazyCell::new(|| {
+            let saved = midi_material(self.saved.all_clips());
+            let file_lacks = |held: std::collections::BTreeMap<_, _>| held.iter().any(|(key, n)| saved.get(key).is_none_or(|have| have < n));
+            // Only Undo past the save, or pasting what was cut before it, brings a take back. Notes
+            // drawn since the save are no recording.
+            let undone = !Arc::ptr_eq(&self.takes, &self.saved_takes);
+            (undone || file_lacks(midi_material(self.clipboard.tracks.iter().flatten()))) && file_lacks(midi_material(self.doc.all_clips()))
+        });
         // A save while the take was cleared didn't write it, and Undo can bring it back since.
         let back = |take: &RecordedTake| match take.source {
             Some(id) => !self.saved.sources.iter().any(|src| src.id == id),
-            // Notes go by what they play, not by their clip: editing gives them to other clips, and
-            // the file holds them all the same when one of those is in it. Another clip doesn't.
-            None => {
-                let doc = in_doc.get_or_init(|| midi_material(self.doc.all_clips()));
-                let saved = in_saved.get_or_init(|| midi_material(self.saved.all_clips()));
-                holds_material(doc, &take.material) && !holds_material(saved, &take.material)
-            }
+            // Notes can be in any clip by now, so any the file lacks may be the take's: better the
+            // warning once too often than a take lost without it.
+            None => *midi_back,
         };
         self.takes.iter().any(|take| there(take) && (self.file_replaced || !self.saved_takes.contains(take) || back(take)))
     }
@@ -1125,6 +1120,8 @@ impl Engine {
     pub fn mark_clean(&mut self) {
         self.dirty = false;
         self.file_replaced = false;
+        // A list of its own, so a document from before this save is known by its older one.
+        self.takes = Arc::new(self.takes.to_vec());
         self.saved_takes = Arc::clone(&self.takes);
         self.saved = Arc::clone(&self.doc);
     }

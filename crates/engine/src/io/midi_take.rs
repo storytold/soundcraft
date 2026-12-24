@@ -490,28 +490,92 @@ mod tests {
         }
     }
 
-    /// The file holds a take when it holds what it played, in whichever clip, and not an empty one.
+    /// Saved with something else in the take's place, then brought back by Undo: other clips in the
+    /// file, even ones with the same notes, don't pass for the take, whatever clip its notes are in.
     #[test]
-    fn an_unrelated_or_empty_clip_in_the_file_is_not_the_take() {
-        for consolidated in [false, true] {
+    fn a_midi_take_that_undo_brings_back_is_not_taken_for_another_clip_in_the_file() {
+        let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0), ev(80_000, 0, 0x90, 64, 100), ev(90_000, 0, 0x80, 64, 0)];
+        let range = Range::new(48_000, 96_000);
+        for case in
+            ["empty clip in its place", "consolidated and cleared", "half of it cleared", "another track plays the same", "other part in its place"]
+        {
             let mut e = Engine::default();
             let keys = armed(&mut e, "Keys", "none");
-            let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
-            add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false);
-            if consolidated {
-                e.execute("edit.consolidate", &json!({"tracks": [keys.0], "start": 48_000, "end": 96_000})).unwrap();
-                let b = e.session().track(keys).unwrap().clips()[0].id;
-                e.execute("clip.clear", &json!({"clips": [b]})).unwrap();
-            } else {
-                e.execute("midi.new_clip", &json!({"track": keys.0, "start": 48_000, "end": 96_000})).unwrap();
+            if case == "another track plays the same" {
+                add_midi_recording(&mut e, range, &events, &["Keys".to_string()], false);
+                e.execute("track.duplicate", &json!({"tracks": [keys.0]})).unwrap();
+                e.mark_clean();
+                let first = e.session().track(keys).unwrap().clips()[0].id;
+                e.execute("clip.clear", &json!({"clips": [first.0]})).unwrap();
             }
+            add_midi_recording(&mut e, range, &events, &["Keys".to_string()], false);
+            let first = |e: &Engine| e.session().track(keys).unwrap().clips()[0].id.0;
+            match case {
+                "empty clip in its place" => e.execute("midi.new_clip", &json!({"track": keys.0, "start": 48_000, "end": 96_000})),
+                "consolidated and cleared" => {
+                    e.execute("edit.consolidate", &json!({"tracks": [keys.0], "start": 48_000, "end": 96_000})).unwrap();
+                    let clip = first(&e);
+                    e.execute("clip.clear", &json!({"clips": [clip]}))
+                }
+                "half of it cleared" => {
+                    e.execute("edit.separate", &json!({"tracks": [keys.0], "at": 72_000})).unwrap();
+                    let clip = first(&e);
+                    e.execute("clip.clear", &json!({"clips": [clip]}))
+                }
+                "another track plays the same" => {
+                    let clip = first(&e);
+                    e.execute("clip.clear", &json!({"clips": [clip]}))
+                }
+                _ => {
+                    // The same keys, played softer.
+                    let softer = events.map(|x| ev(x.at, x.device, x.status, x.data1, x.data2 / 2));
+                    add_midi_recording(&mut e, range, &softer, &["Keys".to_string()], false);
+                    Ok(json!({}))
+                }
+            }
+            .unwrap();
             e.mark_clean();
-            assert!(!e.has_unsaved_recording(), "consolidated: {consolidated}: nothing of the take is in the session");
+            assert!(!e.has_unsaved_recording(), "{case}: just saved");
             e.execute("edit.undo", &json!({})).unwrap();
-            assert!(e.has_unsaved_recording(), "consolidated: {consolidated}: the file has none of its notes");
+            assert!(e.has_unsaved_recording(), "{case}: the file was saved without it");
+            e.execute("edit.redo", &json!({})).unwrap();
+            assert!(!e.has_unsaved_recording(), "{case}: as saved again");
+            e.execute("edit.undo", &json!({})).unwrap();
             e.mark_clean();
-            assert!(!e.has_unsaved_recording(), "consolidated: {consolidated}");
+            assert!(!e.has_unsaved_recording(), "{case}: saved with it");
         }
+    }
+
+    #[test]
+    fn a_midi_take_cut_before_a_save_and_pasted_after_it_is_unsaved() {
+        let mut e = Engine::default();
+        armed(&mut e, "Keys", "none");
+        let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
+        let take = add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false).clips[0];
+        e.execute("edit.select", &json!({"clips": [take.0]})).unwrap();
+        e.execute("edit.cut", &json!({})).unwrap();
+        e.mark_clean();
+        assert!(!e.has_unsaved_recording());
+        e.execute("edit.paste", &json!({})).unwrap();
+        assert!(e.has_unsaved_recording(), "the file was saved without it");
+        e.mark_clean();
+        assert!(!e.has_unsaved_recording());
+        e.execute("edit.paste", &json!({"at": 480_000})).unwrap();
+        assert!(e.is_dirty() && !e.has_unsaved_recording(), "one more copy of a take the file has");
+    }
+
+    /// Edits after a save, and Undo of them, don't make a saved take a new recording.
+    #[test]
+    fn notes_drawn_after_a_save_are_not_a_new_recording() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
+        add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false);
+        e.mark_clean();
+        e.execute("track.duplicate", &json!({"tracks": [keys.0]})).unwrap();
+        assert!(e.is_dirty() && !e.has_unsaved_recording(), "more notes than the file, none of them recorded");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(!e.has_unsaved_recording());
     }
 
     #[test]
