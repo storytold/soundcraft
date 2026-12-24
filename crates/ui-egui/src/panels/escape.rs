@@ -28,7 +28,10 @@ fn state_id() -> Id {
 /// Start of the floating windows' pass: on an untaken Escape, picks the topmost of the windows drawn last pass.
 pub(crate) fn begin(app: &SoundApp, ctx: &Context) {
     let last: State = ctx.data(|d| d.get_temp(state_id())).unwrap_or_default();
-    let taken = last.busy || last.dragging || last.held || ctx.dragged_id().is_some() || crate::framework::overlay_open(app, ctx);
+    // On a slow frame the key can come up and go down again in one pass: that press is its own.
+    let pressed_anew = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. });
+    let repeat = last.held && !ctx.input(|i| i.raw.events.iter().any(pressed_anew));
+    let taken = last.busy || last.dragging || repeat || ctx.dragged_id().is_some() || crate::framework::overlay_open(app, ctx);
     let target = if !taken && crate::framework::escape_pressed(ctx) { topmost(ctx, &last.layers) } else { None };
     ctx.data_mut(|d| d.insert_temp(state_id(), State { target, ..State::default() }));
 }

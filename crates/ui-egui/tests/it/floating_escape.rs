@@ -214,3 +214,18 @@ fn a_held_escape_acts_once() {
     let after_drag = [shown(&h, "Transport"), shown(&h, "Big Counter")];
     assert_eq!((left.iter().filter(|w| **w).count(), after_drag), (1, [true, true]), "windows left after a hold, and after a hold that ends a drag");
 }
+
+/// On a slow frame the key can come up and go down again before the next pass: that is a second press.
+#[test]
+fn a_second_escape_in_the_same_pass_as_the_release_counts() {
+    let mut h = harness();
+    open_two(&mut h);
+    let key = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.push(key(true));
+    h.run_steps(1);
+    h.input_mut().events.extend([key(false), key(true)]);
+    h.run_steps(1);
+    h.input_mut().events.push(key(false));
+    h.run_steps(2);
+    assert_eq!([shown(&h, "Transport"), shown(&h, "Big Counter")], [false, false], "windows left after two presses");
+}
