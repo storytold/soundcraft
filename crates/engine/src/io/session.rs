@@ -17,6 +17,7 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
         return save_session_bundle(e, path);
     }
     let file = super::session_file(path);
+    separate_clashing_files(e, &file);
     let gone = gone_files(e, &file);
     let mut given = NewFiles::new();
     let saved = write_session(e.session(), path, false, &mut given);
@@ -48,14 +49,67 @@ fn saved_here(src: &Source, dir: &Path) -> Option<String> {
     parts.filter(|_| path.is_relative()).map(|parts| parts.join("/"))
 }
 
-/// The sessions Undo and Redo can bring back that are in the folder of the session file `file`.
+/// The sessions Undo and Redo can bring back that are in the folder of the session file `file`. A
+/// folder that differs from it in spelling is only looked up where the automation roots let it be
+/// read: resolving a link there could otherwise reach another computer.
 fn past_sessions_beside<'a>(e: &'a mut Engine, file: &'a Path) -> impl Iterator<Item = &'a mut Arc<Session>> {
-    e.past_sessions().filter(|doc| doc.folder.as_deref().zip(file.parent()).is_some_and(|(a, b)| beside(a, b)))
+    e.past_sessions().filter(|doc| beside(doc, file))
 }
 
-/// Whether a session's folder `a` is `b`. A folder automation may not read isn't looked up.
-fn beside(a: &Path, b: &Path) -> bool {
-    a == b || (crate::file_access::check_read(a).is_ok() && super::same_path(a, b))
+/// Whether the session `doc` is in the folder of the session file `file`, looked up as
+/// [`past_sessions_beside`] does.
+fn beside(doc: &Session, file: &Path) -> bool {
+    doc.folder.as_deref().zip(file.parent()).is_some_and(|(a, b)| a == b || (crate::file_access::check_read(a).is_ok() && super::same_path(a, b)))
+}
+
+/// Marks the sources of the open session and of the sessions Undo and Redo can bring back, beside the
+/// session file `file`, that name one file for different audio as not saved yet: the file holds the
+/// audio of only one of them, and which one isn't known. Their audio is in the pool, so the save
+/// writes it under a free name, or finds a file that already holds the same bytes. Sources with the
+/// same id, or with the same audio in the pool, are the same audio.
+fn separate_clashing_files(e: &mut Engine, file: &Path) {
+    let Some(dir) = file.parent() else { return };
+    let mut named: std::collections::HashMap<String, Vec<_>> = std::collections::HashMap::new();
+    let mut collect = |doc: &Session| {
+        for src in &doc.sources {
+            if let Some((audio, path)) = doc.pool.get(src.id).zip(saved_here(src, dir)) {
+                // A source unchanged across the history is one entry, so the comparison below is over
+                // the distinct (id, audio) pairs a path has.
+                let seen = named.entry(path).or_default();
+                if !seen.iter().any(|(id, a)| *id == src.id && Arc::ptr_eq(a, audio)) {
+                    seen.push((src.id, Arc::clone(audio)));
+                }
+            }
+        }
+    };
+    if beside(e.session(), file) {
+        collect(e.session());
+    }
+    for doc in past_sessions_beside(e, file) {
+        collect(doc);
+    }
+    named.retain(|_, v| v.iter().any(|(id, audio)| v.iter().any(|(other, b)| id != other && !Arc::ptr_eq(audio, b))));
+    if named.is_empty() {
+        return;
+    }
+    let clashes = |doc: &Session| {
+        doc.sources.iter().any(|src| doc.pool.get(src.id).is_some() && saved_here(src, dir).is_some_and(|path| named.contains_key(&path)))
+    };
+    let mark = |doc: &mut Session| {
+        for src in &mut doc.sources {
+            if doc.pool.get(src.id).is_some() && saved_here(src, dir).is_some_and(|path| named.contains_key(&path)) {
+                src.unsaved = true;
+            }
+        }
+    };
+    if beside(e.session(), file) && clashes(e.session()) {
+        mark(e.session_mut());
+    }
+    for doc in past_sessions_beside(e, file) {
+        if clashes(doc) {
+            mark(Arc::make_mut(doc));
+        }
+    }
 }
 
 /// The audio files, by their path from the session's folder, that Undo and Redo can bring back to the
@@ -114,7 +168,7 @@ fn write_again_after_failure(e: &mut Engine, file: &Path, given: &NewFiles) {
     for doc in past_sessions_beside(e, file) {
         mark_unsaved(doc, &again(doc));
     }
-    let now = e.session().folder.as_deref().is_some_and(|folder| beside(folder, dir)).then(|| again(e.session()));
+    let now = beside(e.session(), file).then(|| again(e.session()));
     if let Some(ids) = now.filter(|ids| !ids.is_empty()) {
         let s = e.session_mut();
         s.sources.iter_mut().filter(|src| ids.contains(&src.id)).for_each(|src| src.unsaved = true);
@@ -734,6 +788,41 @@ mod save_tests {
         let clips = s.session().tracks.iter().flat_map(|t| t.clips());
         let levels: Vec<_> = clips.map(|c| s.session().pool.get(c.source().unwrap()).unwrap().buffer.channels[0][0]).collect();
         assert_eq!(levels, [0.25, 0.5], "{names:?}");
+    }
+
+    /// Two takes in the undo history name one file, and the saved session has neither of them.
+    #[test]
+    fn two_takes_that_name_one_file_keep_their_own_audio() {
+        for (tag, save_between) in [("moved-takes-saved", true), ("moved-takes-unsaved", false)] {
+            let dir = Scratch::new(tag);
+            let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+            let mut e = Engine::default();
+            let track = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+            e.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+            save_session(&mut e, &path).unwrap();
+            let record = |e: &mut Engine, level: f32| {
+                let (track, _, file) = crate::io::plan_takes(e, &dir.0, 2).unwrap().remove(0);
+                let mut bytes = craft_audio::wav_float_header(48_000, 1, 4_800).unwrap();
+                bytes.extend([level.to_le_bytes(); 4_800].as_flattened());
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, bytes).unwrap();
+                crate::io::add_recording(e, 0, vec![(track, file)], None);
+            };
+            record(&mut e, 0.25);
+            let first = e.session().sources[0].id;
+            e.execute("clip.clear", &json!({"sources": [first.0], "with_clips": true})).unwrap();
+            std::fs::rename(dir.0.join("Song"), dir.0.join("Moved")).unwrap();
+            record(&mut e, 0.5);
+            assert!(e.undo());
+            if save_between {
+                save_session(&mut e, &path).unwrap();
+            }
+            assert!(e.undo());
+            save_session(&mut e, &path).unwrap();
+            let level = |e: &Engine| e.session().pool.get(first).unwrap().buffer.channels[0][0];
+            assert_eq!(level(&e), 0.25, "before saving ({tag})");
+            assert_eq!(level(&reopen(&path)), 0.25, "opened again ({tag})");
+        }
     }
 
     fn long_takes(dir: &Scratch, tracks: usize, frames: usize) -> String {
