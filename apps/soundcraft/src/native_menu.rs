@@ -23,20 +23,61 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType, NSPasteboard};
 use objc2_foundation::NSString;
 use soundcraft_ui_egui::menus::dynamic::{self, Action, Contents, Entry};
-use soundcraft_ui_egui::{SoundApp, menus, shortcuts};
+use soundcraft_ui_egui::{SoundApp, keymap, menus, shortcuts};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct Leaf {
+    parent: Submenu,
     item: CheckMenuItem,
     command: Option<String>,
     path: String,
     enabled: bool,
     checked: bool,
-    /// The key of the item's key equivalent, if it has one.
-    key: Option<egui::Key>,
+    /// The item's key equivalent, if it has one.
+    chord: Option<(egui::Modifiers, egui::Key)>,
+    /// Whether a text field does something of its own with that key equivalent ([`field_key`]).
+    field_key: bool,
+}
+
+impl Leaf {
+    /// Shows the shortcut the command has now in `shortcuts`, where it can be a key equivalent.
+    fn show_shortcut(&mut self, shortcuts: &keymap::Rebinds) -> muda::Result<()> {
+        let (chord, accelerator) = key_equivalent(shortcuts, self.command.as_deref()).unzip();
+        self.chord = chord;
+        self.field_key = chord.is_some_and(field_key);
+        if accelerator.is_some() {
+            return self.item.set_accelerator(accelerator);
+        }
+        // muda gives an item another key in place, but `set_accelerator(None)` leaves AppKit the old
+        // one: an item that has a key no more is made again, with its id, where it was.
+        let Some(at) = self.parent.items().iter().position(|i| i.id() == self.item.id()) else { return Ok(()) };
+        let item = CheckMenuItem::with_id(self.item.id().clone(), self.item.text(), self.enabled, self.checked, None);
+        self.parent.remove_at(at);
+        self.parent.insert(&item, at)?;
+        self.item = item;
+        Ok(())
+    }
+}
+
+/// The key equivalent of the shortcut `command` has in `shortcuts`, where it can be one.
+fn key_equivalent(shortcuts: &keymap::Rebinds, command: Option<&str>) -> Option<((egui::Modifiers, egui::Key), Accelerator)> {
+    let shortcut = shortcuts.shortcut_of(command?)?;
+    Some((shortcuts::menu_key_equivalent(&shortcut)?, shortcut.parse().ok()?))
+}
+
+/// Whether a text field does something of its own with this key: one it moves or deletes with, or one
+/// of [`TEXT_EDIT`]'s, whichever command a person gave it to.
+fn field_key(chord: (egui::Modifiers, egui::Key)) -> bool {
+    shortcuts::text_navigation_key(chord.1) || TEXT_EDIT.iter().any(|c| text_edit_key(c) == Some(chord))
+}
+
+/// The key a text field knows a command of [`TEXT_EDIT`] by: its default, also when the command has
+/// another shortcut now.
+fn text_edit_key(command: &str) -> Option<(egui::Modifiers, egui::Key)> {
+    keymap::default_of(command).and_then(shortcuts::menu_key_equivalent)
 }
 
 /// An item AppKit chose, read from its current event while it calls the handler: a key-down
@@ -76,6 +117,8 @@ pub struct NativeMenu {
     label_copy: bool,
     /// Whether the main window's input for this frame can change what the menu shows ([`acts`]).
     acted: bool,
+    /// The person's shortcuts the items show.
+    shortcuts: keymap::Rebinds,
     ctx: egui::Context,
     /// Key equivalents for a window other than the main one; see [`OtherViewports`].
     others: Arc<OtherViewports>,
@@ -189,6 +232,7 @@ impl NativeMenu {
             label_selected: false,
             label_copy: false,
             acted: false,
+            shortcuts: app.ui.shortcuts.clone(),
             ctx: ctx.clone(),
             others,
         };
@@ -259,11 +303,11 @@ impl NativeMenu {
     fn add_item(&mut self, app: &SoundApp, parent: &Submenu, label: &str, path: &str, command: Option<String>) -> muda::Result<()> {
         let (enabled, checked) = menus::item_state(app, path, command.as_deref());
         // The shortcut the in-window menus show, where it can be a key equivalent.
-        let shortcut = command.as_deref().and_then(menus::shortcut_for);
-        let (key, accelerator) = shortcut.and_then(|s| Some((shortcuts::menu_key_equivalent(s)?.1, s.parse::<Accelerator>().ok()?))).unzip();
+        let (chord, accelerator) = key_equivalent(&self.shortcuts, command.as_deref()).unzip();
         let item = CheckMenuItem::new(label, enabled, checked, accelerator);
         parent.append(&item)?;
-        self.entries.push(Leaf { item, command, path: path.into(), enabled, checked, key });
+        let field_key = chord.is_some_and(field_key);
+        self.entries.push(Leaf { parent: parent.clone(), item, command, path: path.into(), enabled, checked, chord, field_key });
         Ok(())
     }
 
@@ -273,26 +317,23 @@ impl NativeMenu {
             // A choice changes state (and Cocoa flips the item's check mark): sync on the next pass.
             self.last_sync = None;
             let entry = self.entries.iter().find(|e| e.item.id() == &chosen.id);
-            let key = entry.and_then(|e| e.key);
+            let key = entry.and_then(|e| e.chord).map(|(_, key)| key);
             let command = entry.and_then(|e| e.command.as_deref());
             let in_field = self.text_focused && command.is_some_and(|c| TEXT_EDIT.contains(&c));
             // A click on one of a focused text field's Edit items is its key for the field, and one
             // on Copy is ⌘C for a label's text when the session has nothing to copy.
-            let text_key = command
-                .filter(|c| in_field || (self.label_copy && *c == "edit.copy"))
-                .and_then(menus::shortcut_for)
-                .and_then(shortcuts::menu_key_equivalent);
-            // A key a text field moves or deletes with, chosen while a field has the keyboard: the
-            // item is enabled only so that the key reaches the field. Only the key goes to it; a
-            // click leaves the session's command to `process`, which finds it disabled.
-            let field_navigation = self.text_focused && key.is_some_and(shortcuts::text_navigation_key);
+            let text_key = command.filter(|c| in_field || (self.label_copy && *c == "edit.copy")).and_then(text_edit_key);
+            // A key a text field uses itself, chosen while a field has the keyboard: the item is
+            // enabled only so that the key reaches the field. Only the key goes to it; a click
+            // leaves the session's command to `process`, which finds it disabled.
+            let for_field = self.text_focused && entry.is_some_and(|e| e.field_key);
             match (chosen.key_down, key, text_key) {
                 // Every key equivalent has ⌘ or ⌃; a key-down without them is Return or Space in
                 // the open menu, which is a click. An auto-repeat goes on only to a
                 // text field, as without the menu bar: of the session's commands only the zooms
                 // repeat, and they have no item.
                 (Some((modifiers, repeat)), Some(key), _) if modifiers.command || modifiers.ctrl => {
-                    if !repeat || in_field || field_navigation {
+                    if !repeat || in_field || for_field {
                         self.keys.push((key, modifiers));
                     }
                 }
@@ -369,6 +410,16 @@ impl NativeMenu {
             return;
         }
         self.last_sync = Some(now);
+        if self.shortcuts != app.ui.shortcuts {
+            self.shortcuts = app.ui.shortcuts.clone();
+            for entry in &mut self.entries {
+                if key_equivalent(&self.shortcuts, entry.command.as_deref()).map(|(chord, _)| chord) != entry.chord
+                    && let Err(e) = entry.show_shortcut(&self.shortcuts)
+                {
+                    log::warn!("menu bar: {e}");
+                }
+            }
+        }
         self.text_focused = text_focused;
         self.label_selected = label_selected;
         self.label_copy = false;
@@ -378,9 +429,11 @@ impl NativeMenu {
             let (mut enabled, checked) = menus::item_state(app, &entry.path, entry.command.as_deref());
             // A focused text field undoes, cuts, copies, pastes and selects its own text, and moves
             // and deletes with ⌘ or ⌃ held: those items stay enabled, or AppKit would take the key.
-            enabled |= text_focused
-                && (entry.command.as_deref().is_some_and(|c| TEXT_EDIT.contains(&c)) || entry.key.is_some_and(shortcuts::text_navigation_key));
-            if label_selected && !enabled && entry.command.as_deref() == Some("edit.copy") {
+            enabled |= text_focused && (entry.command.as_deref().is_some_and(|c| TEXT_EDIT.contains(&c)) || entry.field_key);
+            // Keyboard Shortcuts takes any key as a new shortcut, also that of an item disabled now.
+            enabled |= app.ui.show_shortcuts && entry.chord.is_some();
+            // (a click on it is ⌘C, so not once a person gave that to another command)
+            if label_selected && !enabled && entry.command.as_deref() == Some("edit.copy") && !keymap::given_away("Cmd+C") {
                 enabled = true;
                 self.label_copy = true;
             }

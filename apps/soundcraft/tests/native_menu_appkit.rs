@@ -130,7 +130,7 @@ fn main() {
             }
             let shortcut = menus::command_for_path(&child.path, aliases).as_deref().and_then(menus::shortcut_for);
             let key = item.keyEquivalent().to_string();
-            match shortcut.and_then(shortcuts::menu_key_equivalent) {
+            match shortcut.as_deref().and_then(shortcuts::menu_key_equivalent) {
                 Some(want) => {
                     assert_eq!(key, equivalent(want.1), "{} {shortcut:?}", child.path);
                     assert_eq!(item.keyEquivalentModifierMask(), mask(want), "{} {shortcut:?}", child.path);
@@ -139,6 +139,16 @@ fn main() {
                 None => assert!(key.is_empty(), "{} has key equivalent {key:?} for {shortcut:?}", child.path),
             }
         }
+    }
+    /// Every menu of the bar, checked as [`check`] does; how many items show a shortcut.
+    fn check_bar(bar: &NSMenu) -> usize {
+        let aliases = menus::ui_aliases();
+        let mut shown = 0;
+        for (i, root) in menus::tree().iter().enumerate() {
+            let item = bar.itemAtIndex(i as isize + 1).expect("a menu per root");
+            check(&item.submenu().expect("a submenu"), root, &aliases, &mut shown);
+        }
+        shown
     }
     /// Make `event` AppKit's current event, as the run loop does before dispatching it.
     fn dequeue(nsapp: &NSApplication, event: &NSEvent) -> Retained<NSEvent> {
@@ -211,6 +221,40 @@ fn main() {
         let state = egui::text_edit::TextEditState::load(ctx, field).expect("the field has been shown");
         let selected = state.cursor.char_range().map(|r| r.sorted_cursors().map(|c| c.index.0));
         assert_eq!(selected, Some([0, chars]), "⌘⇧→ selected to the end of the field's row");
+    }
+
+    /// ⌘C given to a command that is disabled now (Designate as Target Playlist needs a selection)
+    /// still copies in the field, and so does a click on Copy, which has another key. `frame` runs
+    /// one with the field, which says "hello world".
+    fn given_away_copy(
+        nsapp: &NSApplication,
+        ctx: &egui::Context,
+        field: egui::Id,
+        app: &mut SoundApp,
+        edit: &NSMenu,
+        mut frame: impl FnMut(&mut SoundApp) -> Vec<egui::OutputCommand>,
+    ) {
+        let bar = nsapp.mainMenu().expect("a main menu");
+        let hello = egui::OutputCommand::CopyText("hello".into());
+        app.run("ui.shortcut", json!({"command": "edit.copy", "shortcut": "Cmd+Alt+K"})).expect("another key for Copy");
+        app.run("ui.shortcut", json!({"command": "track.designate_target_playlist", "shortcut": "Cmd+C"})).expect("its key given away");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        frame(app);
+        let mut state = egui::text_edit::TextEditState::load(ctx, field).expect("the field has been shown");
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(5))));
+        state.store(ctx, field);
+        frame(app);
+        assert!(bar.performKeyEquivalent(&dequeue(nsapp, &key_down("c", 8, NSEventModifierFlags::Command, false))), "⌘C in the field");
+        let output = frame(app);
+        assert!(output.contains(&hello), "⌘C copies in the field, whoever has it: {output:?}");
+        let copy = (0..edit.numberOfItems()).find(|&i| edit.itemAtIndex(i).is_some_and(|it| it.title().to_string() == "Copy")).expect("Copy");
+        dequeue(nsapp, &key_down("\r", 36, NSEventModifierFlags::empty(), false));
+        edit.performActionForItemAtIndex(copy);
+        let output = frame(app);
+        assert!(output.contains(&hello), "a click on Copy copies in the field: {output:?}");
+        app.run("ui.shortcut", json!({"reset": true})).expect("the defaults");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        frame(app);
     }
 
     /// In a focused text field the menu's keys edit the text, as they do without the menu bar:
@@ -347,6 +391,8 @@ fn main() {
             }
         });
 
+        given_away_copy(nsapp, ctx, field, app, edit, |app| typing(app, menu, &mut text).0);
+
         // A click (Return in the open menu) on Cut and then Undo edits the field too.
         let select_world = || {
             let mut state = egui::text_edit::TextEditState::load(ctx, field).expect("the field has been shown");
@@ -406,7 +452,9 @@ fn main() {
         let item =
             |title: &str| (0..edit.numberOfItems()).filter_map(|i| edit.itemAtIndex(i)).find(|it| it.title().to_string() == title).expect(title);
         let (copy, cut, paste) = (item("Copy"), item("Cut"), item("Paste"));
-        let track = app.engine.session().tracks.first().map(|t| t.id.0).expect("a demo track");
+        // Of a clip, as a Copy, Paste or Cut of nothing is no edit.
+        let clip = app.engine.session().tracks.iter().find_map(|t| t.clips().first().map(|c| (t.id.0, c.start, c.end())));
+        let (track, start, end) = clip.expect("a demo track with a clip");
         // The menu refreshes its enabled items a few times a second (`SYNC_EVERY`): run frames until
         // `item` is enabled, for at most five seconds.
         let synced = |app: &mut SoundApp, menu: &mut NativeMenu, item: &objc2_app_kit::NSMenuItem| {
@@ -426,7 +474,7 @@ fn main() {
         let (events, _) = frame(app, menu);
         assert!(events.is_empty(), "a disabled item's key equivalent adds nothing: {events:?}");
 
-        app.engine.execute("edit.select", &json!({"tracks": [track], "start": 0, "end": 48_000})).expect("a selection");
+        app.engine.execute("edit.select", &json!({"tracks": [track], "start": start, "end": end})).expect("a selection");
         synced(app, menu, &copy);
         assert!(!paste.isEnabled(), "no clips to paste yet");
         assert!(
@@ -447,7 +495,7 @@ fn main() {
         frame(app, menu);
         assert_eq!(last_edit(app).as_deref(), Some("Paste"), "⌘V pasted the clips");
 
-        app.engine.execute("edit.select", &json!({"tracks": [track], "start": 0, "end": 48_000})).expect("a selection");
+        app.engine.execute("edit.select", &json!({"tracks": [track], "start": start, "end": end})).expect("a selection");
         synced(app, menu, &cut);
         assert!(
             bar.performKeyEquivalent(&dequeue(nsapp, &key_down("x", 7, NSEventModifierFlags::Command, false))),
@@ -475,6 +523,71 @@ fn main() {
         bar.performKeyEquivalent(&dequeue(nsapp, &cmd("x", 7)));
         frame(app, menu);
         assert_eq!(last_edit(app).as_deref(), Some("Cut"), "⌘X right after ⌘A cut the selection");
+    }
+
+    /// Shortcuts the person changes (Setup › Keyboard Shortcuts) while the menu bar is up: every item
+    /// shows what its command has now, a key taken from a command runs the new one only, and one
+    /// given to none is nobody's.
+    fn changed_shortcuts(nsapp: &NSApplication, app: &mut SoundApp, menu: &mut NativeMenu, frame: &Frame) {
+        let bar = nsapp.mainMenu().expect("a main menu");
+        let give = |app: &mut SoundApp, command: &str, shortcut: Option<&str>| {
+            app.run("ui.shortcut", json!({"command": command, "shortcut": shortcut})).expect("a shortcut to change");
+        };
+        let settle = |app: &mut SoundApp, menu: &mut NativeMenu| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            frame(app, menu);
+            frame(app, menu);
+        };
+        let press = |chars: &str, code: u16, flags| bar.performKeyEquivalent(&dequeue(nsapp, &key_down(chars, code, flags, false)));
+        let (cmd, alt) = (NSEventModifierFlags::Command, NSEventModifierFlags::Option);
+        let before = check_bar(&bar);
+
+        // ⌘1 goes from Window › Transport to Setup › Keyboard Shortcuts, which has none by default.
+        give(app, "window.shortcuts", Some("Cmd+1"));
+        settle(app, menu);
+        assert_eq!(check_bar(&bar), before, "one item lost its key and one got it");
+        let transport = app.ui.show_transport;
+        assert!(press("1", 18, cmd), "⌘1 is Keyboard Shortcuts' key equivalent now");
+        frame(app, menu);
+        assert!(app.ui.show_shortcuts, "⌘1 opened Keyboard Shortcuts");
+        assert_eq!(app.ui.show_transport, transport, "and left Transport alone");
+        app.ui.show_shortcuts = false;
+        settle(app, menu);
+
+        // Another key in its place: ⌘1 is free again, and AppKit takes it for no item.
+        give(app, "window.shortcuts", Some("Cmd+Alt+K"));
+        settle(app, menu);
+        check_bar(&bar);
+        assert!(!press("1", 18, cmd), "no item has ⌘1");
+        assert!(press("k", 40, cmd | alt), "⌥⌘K is Keyboard Shortcuts' key equivalent");
+        frame(app, menu);
+        assert!(app.ui.show_shortcuts, "⌥⌘K opened Keyboard Shortcuts");
+
+        // While that window is open every key can be one to give: also ⌘X, whose item is disabled.
+        app.engine.execute("edit.select_none", &json!({})).expect("nothing selected");
+        settle(app, menu);
+        press("x", 7, cmd);
+        let (events, _) = frame(app, menu);
+        assert_eq!(events.len(), 2, "⌘X reaches the window that asks for a key: {events:?}");
+        app.ui.show_shortcuts = false;
+        settle(app, menu);
+
+        // A key that types text, and none: neither is a key equivalent.
+        for shortcut in [Some("Shift+K"), None] {
+            give(app, "window.shortcuts", shortcut);
+            settle(app, menu);
+            check_bar(&bar);
+            assert!(!press("k", 40, cmd | alt), "no item has ⌥⌘K");
+        }
+
+        app.run("ui.shortcut", json!({"reset": true})).expect("the defaults");
+        settle(app, menu);
+        assert_eq!(check_bar(&bar), before, "every item has its default key again");
+        assert!(press("1", 18, cmd), "⌘1 is Transport's again");
+        frame(app, menu);
+        assert_eq!(app.ui.show_transport, !transport, "⌘1 toggled Transport");
+        press("1", 18, cmd);
+        frame(app, menu);
     }
 
     /// With label text selected and nothing selected in the session, Edit › Copy is enabled and
@@ -537,12 +650,7 @@ fn main() {
         assert_eq!(frame(app, menu, vec![]), ["Take 7"], "a click on Copy copies the label's text");
     }
 
-    let aliases = menus::ui_aliases();
-    let mut shown = 0;
-    for (i, root) in menus::tree().iter().enumerate() {
-        let item = bar.itemAtIndex(i as isize + 1).expect("a menu per root");
-        check(&item.submenu().expect("a submenu"), root, &aliases, &mut shown);
-    }
+    let shown = check_bar(&bar);
     assert!(shown > 50, "only {shown} items show a shortcut");
 
     let submenu = |menu: &NSMenu, title: &str| -> Retained<NSMenu> {
@@ -643,6 +751,7 @@ fn main() {
     assert!(events.is_empty(), "Return in the menu is a click: {events:?}");
     assert_eq!(app.ui.show_transport, transport, "Return on Transport toggled it");
 
+    changed_shortcuts(&nsapp, &mut app, &mut menu, &frame);
     clip_keys(&nsapp, &mut app, &mut menu, &edit, &frame);
     text_field_keys(&nsapp, &ctx, &mut app, &mut menu, &edit);
     label_text_copy(&nsapp, &ctx, &mut app, &mut menu, &edit);
