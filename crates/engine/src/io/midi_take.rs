@@ -490,6 +490,30 @@ mod tests {
         }
     }
 
+    /// The file holds a take when it holds what it played, in whichever clip, and not an empty one.
+    #[test]
+    fn an_unrelated_or_empty_clip_in_the_file_is_not_the_take() {
+        for consolidated in [false, true] {
+            let mut e = Engine::default();
+            let keys = armed(&mut e, "Keys", "none");
+            let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
+            add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false);
+            if consolidated {
+                e.execute("edit.consolidate", &json!({"tracks": [keys.0], "start": 48_000, "end": 96_000})).unwrap();
+                let b = e.session().track(keys).unwrap().clips()[0].id;
+                e.execute("clip.clear", &json!({"clips": [b]})).unwrap();
+            } else {
+                e.execute("midi.new_clip", &json!({"track": keys.0, "start": 48_000, "end": 96_000})).unwrap();
+            }
+            e.mark_clean();
+            assert!(!e.has_unsaved_recording(), "consolidated: {consolidated}: nothing of the take is in the session");
+            e.execute("edit.undo", &json!({})).unwrap();
+            assert!(e.has_unsaved_recording(), "consolidated: {consolidated}: the file has none of its notes");
+            e.mark_clean();
+            assert!(!e.has_unsaved_recording(), "consolidated: {consolidated}");
+        }
+    }
+
     #[test]
     fn a_midi_take_that_undo_brings_back_after_a_save_without_it_is_unsaved() {
         let mut e = Engine::default();

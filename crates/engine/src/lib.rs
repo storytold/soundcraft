@@ -492,15 +492,48 @@ const MAX_OFFERED_IMPORTS: usize = 4;
 
 /// A take recording placed. Undo hands out the ids of what it takes back again, so a take goes by a
 /// number of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RecordedTake {
     number: u64,
-    /// The clip recording placed.
-    clip: ClipId,
     /// The source of an audio take. It stays in the session when its clip is split, consolidated or
     /// cleared, and once it is gone there is nothing left to save. Notes have none: editing gives
     /// them to other clips.
     source: Option<SourceId>,
+    /// What a MIDI take recorded, to tell whether a session still holds it ([`midi_material`]).
+    material: Arc<MidiMaterial>,
+}
+
+/// What the MIDI clips of a session play, without when: how many notes of each pitch and channel,
+/// and which controllers move. Editing a take splits, joins and moves what it recorded, but this
+/// stays.
+type MidiMaterial = std::collections::BTreeMap<(u8, u8, u8), usize>;
+
+fn midi_material<'a>(clips: impl Iterator<Item = &'a Clip>) -> MidiMaterial {
+    use soundcraft_midi::CtrlKind;
+    let mut out = MidiMaterial::new();
+    for clip in clips {
+        let soundcraft_model::ClipContent::Midi { sequence } = &clip.content else { continue };
+        for n in &sequence.notes {
+            *out.entry((0, n.channel, n.pitch)).or_default() += 1;
+        }
+        // A split or a join can repeat or thin a controller's events: it counts once.
+        for c in &sequence.ctrls {
+            let (kind, number) = match c.kind {
+                CtrlKind::Cc(n) => (1, n),
+                CtrlKind::PitchBend => (2, 0),
+                CtrlKind::ChannelPressure => (3, 0),
+                CtrlKind::PolyPressure(n) => (4, n),
+                CtrlKind::Program => (5, 0),
+            };
+            out.insert((kind, c.channel, number), 1);
+        }
+    }
+    out
+}
+
+/// Whether `session` holds everything `take` recorded, in whichever clips.
+fn holds_material(session: &MidiMaterial, take: &MidiMaterial) -> bool {
+    take.iter().all(|(key, n)| session.get(key).is_some_and(|have| have >= n))
 }
 
 /// Where send slot 0 sits in [`StateGenerations`]: past every plugin slot, below `soundcraft_mix::INSTRUMENT_SLOT`.
@@ -1052,7 +1085,8 @@ impl Engine {
     pub(crate) fn note_recorded(&mut self, clips: &[ClipId]) {
         for id in clips {
             let Some(clip) = self.doc.all_clips().find(|c| c.id == *id) else { continue };
-            let take = RecordedTake { number: self.next_take, clip: *id, source: clip.source() };
+            let material = Arc::new(midi_material(std::iter::once(clip)));
+            let take = RecordedTake { number: self.next_take, source: clip.source(), material };
             self.next_take = self.next_take.wrapping_add(1);
             Arc::make_mut(&mut self.takes).push(take);
         }
@@ -1063,18 +1097,16 @@ impl Engine {
     /// ([`Self::wrote_other_session`]), nothing of what the session holds is in it until a save.
     pub fn has_unsaved_recording(&self) -> bool {
         let there = |take: &RecordedTake| take.source.is_none_or(|id| self.doc.sources.iter().any(|src| src.id == id));
+        let (in_doc, in_saved) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
         // A save while the take was cleared didn't write it, and Undo can bring it back since.
         let back = |take: &RecordedTake| match take.source {
             Some(id) => !self.saved.sources.iter().any(|src| src.id == id),
-            // Its notes are in the file all the same when an edit undone since gave them to another clip there.
+            // Notes go by what they play, not by their clip: editing gives them to other clips, and
+            // the file holds them all the same when one of those is in it. Another clip doesn't.
             None => {
-                let has = |s: &Session, id: ClipId| s.all_clips().any(|c| c.id == id);
-                let elsewhere = |c: &Clip| {
-                    matches!(c.content, soundcraft_model::ClipContent::Midi { .. })
-                        && !has(&self.doc, c.id)
-                        && !self.saved_takes.iter().any(|take| take.clip == c.id)
-                };
-                has(&self.doc, take.clip) && !has(&self.saved, take.clip) && !self.saved.all_clips().any(elsewhere)
+                let doc = in_doc.get_or_init(|| midi_material(self.doc.all_clips()));
+                let saved = in_saved.get_or_init(|| midi_material(self.saved.all_clips()));
+                holds_material(doc, &take.material) && !holds_material(saved, &take.material)
             }
         };
         self.takes.iter().any(|take| there(take) && (self.file_replaced || !self.saved_takes.contains(take) || back(take)))
