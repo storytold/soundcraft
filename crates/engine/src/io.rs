@@ -58,8 +58,9 @@ pub use render::{FailedPlugin, commit_track, consolidate, merge_to_stereo, name_
 pub(crate) use render::{note_failed_plugins, refuse_missing_audio, refuse_missing_clip, render_track_checked, report_failed_plugins};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
-pub(crate) use session::save_session_copy_to;
-pub(crate) use session::{SourceReader, cut_short, followed_from, frames_to_save, linked, open_session_linked};
+pub(crate) use session::{
+    SourceReader, cut_short, followed_from, frames_to_save, linked, open_session_linked, save_session_copy_to, save_session_warned,
+};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
@@ -1904,6 +1905,8 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool) -> Result<(S
     let mut files: HashMap<*const SourceAudio, String> = HashMap::new();
     let mut queued: HashMap<*const SourceAudio, usize> = HashMap::new();
     let mut pending: Vec<(String, Arc<SourceAudio>, Vec<usize>)> = Vec::new();
+    // The links whose audio is saved with the session, as they were: one stays when its file can't be read.
+    let mut links: HashMap<usize, Source> = HashMap::new();
     for (i, src) in s.sources.iter_mut().enumerate() {
         if linked(src) {
             // Its file stays where it is. A path from the session's old folder still names it.
@@ -1914,7 +1917,18 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool) -> Result<(S
             {
                 src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
             }
-            continue;
+            // Opening this session file would refuse a path on another network share, so the audio
+            // is saved with it, as an import does with a file it can't link. A recording with an
+            // identity is found again through the Media Folders, and an autosave opens its links from
+            // the place of the session it belongs to.
+            let audio = s.pool.get(src.id).filter(|_| !overwrite && unreachable_link(src, &p));
+            let Some(audio) = audio else { continue };
+            links.insert(i, src.clone());
+            src.frames = frames_to_save(src, audio);
+            src.sample_rate = s.sample_rate.hz();
+            src.reference.external = false;
+            src.reference.location = None;
+            src.unsaved = true;
         }
         if !same_dir
             && s.pool.get(src.id).is_none()
@@ -2011,7 +2025,21 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool) -> Result<(S
             // A take played from disk (a long import, a long recording) can be larger than memory:
             // it is copied a block at a time instead of decoded whole.
             #[cfg(not(target_arch = "wasm32"))]
-            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz(), &named)?,
+            Some(st) => match store_streamed(&audio_dir, stem, &st, s.sample_rate.hz(), &named) {
+                Ok(stored) => stored,
+                // A link whose file can't be read any more (its drive is gone) stays a link: that must not
+                // keep the rest of the session from being saved. A copy that can't be written still does.
+                Err(err) => {
+                    let kept: Option<Vec<_>> = sources.iter().map(|i| Some((*i, links.get(i)?.clone()))).collect();
+                    let Some(kept) = kept.filter(|_| st.for_each_block(&mut |_| Ok(())).is_err()) else { return Err(err) };
+                    for (i, link) in kept {
+                        if let Some(src) = s.sources.get_mut(i) {
+                            *src = link;
+                        }
+                    }
+                    continue;
+                }
+            },
             _ => {
                 let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
                 let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
@@ -2044,6 +2072,24 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool) -> Result<(S
     }
     replace_file(&tmp, &p, text.as_bytes())?;
     Ok((s, written, p))
+}
+
+/// Whether `src` is a link that the session file `file` would not open: its path is on another network
+/// share ([`stored_path`]), and it has no identity to look for in the Media Folders.
+fn unreachable_link(src: &Source, file: &Path) -> bool {
+    linked(src) && src.media_identity.is_none() && stored_path(&src.path, file).is_err()
+}
+
+/// What to tell the person after `saved` was saved as `file`: each file that plays now but that `file` could
+/// not open, because it couldn't be read to copy it.
+fn uncopied_links(saved: &Session, file: &Path) -> Vec<String> {
+    let mut paths: Vec<_> =
+        saved.sources.iter().filter(|src| saved.pool.get(src.id).is_some() && unreachable_link(src, file)).map(|src| &src.path).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let why =
+        "this file can't be read any more, so the session was saved without a copy of it. Reconnect its drive or put the file back, then save again.";
+    paths.into_iter().map(|path| format!("{path}: {why}")).collect()
 }
 
 /// Write `bytes` to `tmp`, flush it to disk and rename it over `file`, so `file` holds either the
