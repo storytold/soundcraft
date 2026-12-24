@@ -745,7 +745,7 @@ impl MixEngine {
         if key != self.synced {
             self.sync(s);
             if key != self.ordered {
-                self.order = processing_order(s);
+                processing_order(s, &mut self.order);
                 self.ordered = key;
             }
             self.synced = key;
@@ -953,8 +953,16 @@ impl MixEngine {
     }
 
     fn path_latencies(&mut self, s: &Session, work: &[(usize, Strip)], blk: Block, plan: &mut PreparedPathPdc) -> bool {
-        if !s.edit.delay_compensation || self.monitor_only || !plan.matches(self.synced.0, s.sample_rate.hz(), self.max_block) {
+        if self.monitor_only || !plan.matches(self.synced.0, s.sample_rate.hz(), self.max_block) {
             return false;
+        }
+        if !s.edit.delay_compensation {
+            // A bypassed block still contributes to future delay reads.
+            plan.bypass();
+            self.track_latency = 0;
+            self.aux_latency = 0;
+            self.latency = 0;
+            return true;
         }
         for (i, st) in work {
             if let Some(t) = s.tracks.get(*i) {
@@ -1242,7 +1250,7 @@ impl MixEngine {
             let edge = plan.as_ref().and_then(|p| p.edge(t.id, i + 1));
             let align_delay = if plan.is_some() { 0 } else { strip.align.len };
             let dst_buf = match (&mut plan, edge) {
-                (Some(p), Some(edge)) => p.scratch(edge, frames),
+                (Some(p), Some(edge)) => p.scratch(edge, frames, false),
                 _ => &mut dst.buf,
             };
             let age = (|| {
@@ -1314,7 +1322,14 @@ impl MixEngine {
                 Some(age)
             })();
             if let (Some(p), Some(edge)) = (&mut plan, edge) {
-                dst.age.include(p.add(edge, &mut dst.buf, frames, if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age }));
+                let tap_age = if p.bypassed() {
+                    age.unwrap_or_default()
+                } else if snd.pre_fader {
+                    strip.send_pre_age
+                } else {
+                    strip.send_post_age
+                };
+                dst.age.include(p.add(edge, &mut dst.buf, frames, tap_age));
             } else if let Some(age) = age {
                 dst.age.include(age);
             }
@@ -1362,7 +1377,12 @@ impl MixEngine {
         let edge = plan.as_ref().and_then(|p| p.edge(t.id, 0));
         let path_active = plan.is_some();
         let dst = match (&mut plan, edge) {
-            (Some(p), Some(edge)) => p.scratch(edge, frames),
+            (Some(p), Some(edge)) => {
+                // Without surround pan, mono/stereo feeds only L/R in a speaker
+                // layout. Use the same stereo coefficients and keep the rest zero.
+                let front = src.len() <= 2 && t.mixer.surround.is_none() && matches!(dst_fmt.speakers(), [Speaker::L, Speaker::R, _, ..]);
+                p.scratch(edge, frames, front)
+            }
             _ => &mut *target,
         };
         let clock = blk.clock(strip.send_post_age.delayed(out_delay));

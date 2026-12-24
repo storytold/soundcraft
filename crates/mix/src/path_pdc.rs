@@ -1,5 +1,5 @@
 //! Bounded path compensation for acyclic Aux/Folder graphs.
-use super::routing::{acyclic_aux_depths, processing_order, structure_fingerprint};
+use super::routing::{processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
 use super::{BusId, ChannelFormat, Route, Session, TrackId, is_aux, is_live};
 use std::collections::HashMap;
@@ -26,6 +26,9 @@ struct Ring {
     next: usize,
     valid: usize,
     discard_input: bool,
+    // All planes past L/R have only ever held zeros. Once a full layout
+    // writes here, keep draining and overwriting every channel on later edits.
+    front_only: bool,
 }
 impl Ring {
     const PAGE: usize = 1024;
@@ -33,7 +36,7 @@ impl Ring {
     fn new(n: usize, capacity: usize) -> Self {
         // Capacities are powers of two, so only a single-page ring can be short.
         let pages = vec![vec![0.; n * capacity.min(Self::PAGE)]; capacity.div_ceil(Self::PAGE)];
-        Self { pages, capacity, next: 0, valid: 0, discard_input: false }
+        Self { pages, capacity, next: 0, valid: 0, discard_input: false, front_only: true }
     }
 
     fn inherit(&mut self, old: &mut Self) {
@@ -41,6 +44,9 @@ impl Ring {
             std::mem::swap(self, old);
             return;
         }
+        // The exchanged pages can return to either ring on a later edit.
+        self.front_only &= old.front_only;
+        old.front_only = self.front_only;
         self.next = old.next % self.capacity;
         self.valid = old.valid.min(self.capacity - 1);
         self.discard_input = old.discard_input;
@@ -48,25 +54,42 @@ impl Ring {
         // only the boundary fragments where the two rings wrap differently.
         let src_width = old.capacity.min(Self::PAGE);
         let dst_width = self.capacity.min(Self::PAGE);
-        // The next delay is solved after adoption and may grow. Preserve every
-        // available sample that fits. A page shared by both ends of the smaller
-        // ring must be copied in two fragments (together less than one page).
-        let whole = if src_width == dst_width {
-            let smaller = old.capacity.min(self.capacity);
-            smaller - (Self::PAGE - old.next % Self::PAGE) % Self::PAGE
-        } else {
-            0
-        };
         let mut left = self.valid;
-        let split = left > whole;
-        while left > 0 {
+        let mut stop = 0;
+        // On wrap, two different pages in the larger ring overlap one in the
+        // smaller ring. Move the longer part with its page and copy the shorter
+        // one. Split before swapping on growth, join after swapping on shrink.
+        let recent = old.next % Self::PAGE;
+        let smaller = old.capacity.min(self.capacity);
+        if src_width == dst_width && recent > 0 && left > smaller - Self::PAGE + recent {
+            let oldest = left - (smaller - Self::PAGE + recent);
+            let end = (old.next / Self::PAGE, self.next / Self::PAGE);
+            let start =
+                ((old.next + old.capacity - left) % old.capacity / Self::PAGE, (self.next + self.capacity - left) % self.capacity / Self::PAGE);
+            let (moved, copied, span) = if recent < oldest { (start, end, 0..recent) } else { (end, start, Self::PAGE - oldest..Self::PAGE) };
+            let copy = |src: &[f32], dst: &mut [f32]| {
+                for (from, to) in src.as_chunks::<{ Self::PAGE }>().0.iter().zip(dst.as_chunks_mut::<{ Self::PAGE }>().0) {
+                    to[span.clone()].copy_from_slice(&from[span.clone()]);
+                }
+            };
+            if old.capacity < self.capacity {
+                copy(&old.pages[copied.0], &mut self.pages[copied.1]);
+            }
+            std::mem::swap(&mut old.pages[moved.0], &mut self.pages[moved.1]);
+            if old.capacity > self.capacity {
+                copy(&old.pages[copied.0], &mut self.pages[copied.1]);
+            }
+            left -= oldest;
+            stop = recent;
+        }
+        while left > stop {
             let read = (old.next + old.capacity - left) % old.capacity;
             let write = (self.next + self.capacity - left) % self.capacity;
             let (r, w) = (read % Self::PAGE, write % Self::PAGE);
-            let n = left.min(src_width - r).min(dst_width - w);
+            let n = (left - stop).min(src_width - r).min(dst_width - w);
             let src = &mut old.pages[read / Self::PAGE];
             let dst = &mut self.pages[write / Self::PAGE];
-            if !split || n == Self::PAGE {
+            if src_width == dst_width {
                 std::mem::swap(src, dst);
             } else {
                 for (from, to) in src.chunks_exact(src_width).zip(dst.chunks_exact_mut(dst_width)) {
@@ -105,7 +128,7 @@ impl Ring {
             at += n;
             read = (read + n) & (capacity - 1);
         }
-        for (input, output) in src.iter().zip(dst).take(self.pages[0].len() / width) {
+        for (input, output) in src.iter().zip(dst) {
             if warmed_on_edit && !self.discard_input {
                 direct_warmup |= mix(&mut output[..cold], input);
             }
@@ -169,6 +192,7 @@ pub struct PreparedPathPdc {
     histories: HashMap<Key, usize>,
     edges: Vec<Edge>,
     scratch: Vec<Vec<f32>>,
+    bypassed: bool,
     pub(crate) main: usize,
 }
 
@@ -190,20 +214,28 @@ impl PreparedPathPdc {
 
     /// Prepare graph indexes and reserve all sample storage outside the audio callback.
     pub fn prepare(s: &Session, block: usize) -> Option<Self> {
+        Self::prepare_reusing(s, block, None)
+    }
+
+    /// Reuse only storage from a plan returned to the control thread. Signal
+    /// history comes solely from the last rendered graph at adoption time.
+    pub fn prepare_reusing(s: &Session, block: usize, retired: Option<Self>) -> Option<Self> {
         if s.tracks.len() > MAX_NODES || s.busses.len() > MAX_NODES {
             return None;
         }
-        let auxes: Vec<_> = s.tracks.iter().enumerate().filter(|(_, t)| is_aux(t)).map(|(i, _)| i).collect();
-        acyclic_aux_depths(s, &auxes)?;
+        let mut order = Vec::new();
+        if !processing_order(s, &mut order) {
+            return None;
+        }
         let buses: HashMap<_, _> = s.busses.iter().enumerate().map(|(i, b)| (b.id, i + 1)).collect();
         if buses.len() != s.busses.len() {
             return None;
         }
-        let mut nodes = Vec::new();
-        let mut edge_meta = Vec::new();
+        let mut nodes = Vec::with_capacity(order.len());
+        let mut edge_meta = Vec::with_capacity(order.len());
         let mut total_channels = 0usize;
         let mut max_channels = 0;
-        for index in processing_order(s) {
+        for index in order {
             let t = s.tracks.get(index)?;
             if !is_live(t) {
                 continue;
@@ -246,9 +278,17 @@ impl PreparedPathPdc {
         }
         let edge_indices = edge_meta.iter().enumerate().map(|(i, (k, _, _, _))| ((k.track, k.slot), i)).collect();
         let histories = edge_meta.iter().enumerate().map(|(i, (k, _, _, _))| (k.clone(), i)).collect();
+        let mut spare = retired.into_iter().flat_map(|p| p.edges);
         let edges = edge_meta
             .into_iter()
-            .map(|(key, dest, src, ch)| Edge { key, dest, src, delay: 0, warm_output: false, ring: Ring::new(ch, capacity) })
+            .map(|(key, dest, src, ch)| {
+                let mut ring = match spare.next() {
+                    Some(e) if e.ring.capacity == capacity && e.key.format.channels() == ch => e.ring,
+                    _ => Ring::new(ch, capacity),
+                };
+                ring.reset();
+                Edge { key, dest, src, delay: 0, warm_output: false, ring }
+            })
             .collect();
         Some(Self {
             key: structure_fingerprint(s),
@@ -263,6 +303,7 @@ impl PreparedPathPdc {
             arrivals: vec![0; s.busses.len() + 1],
 
             scratch: vec![vec![0.; block]; max_channels],
+            bypassed: false,
             main: 0,
         })
     }
@@ -276,8 +317,22 @@ impl PreparedPathPdc {
         }
     }
 
+    pub(crate) fn bypassed(&self) -> bool {
+        self.bypassed
+    }
+
+    pub(crate) fn bypass(&mut self) {
+        self.bypassed = true;
+        self.main = 0;
+        self.arrivals.fill(0);
+        for edge in &mut self.edges {
+            edge.delay = 0;
+        }
+    }
+
     /// Fixed-size propagation of measured insert latencies through the prepared graph.
     pub(crate) fn solve(&mut self) -> bool {
+        self.bypassed = false;
         self.arrivals.fill(0);
         for n in &mut self.nodes {
             let start = n.input.map_or(0, |i| self.arrivals[i]);
@@ -308,8 +363,10 @@ impl PreparedPathPdc {
     pub(crate) fn edge(&self, id: TrackId, slot: usize) -> Option<usize> {
         self.edge_indices.get(&(id, slot)).copied()
     }
-    pub(crate) fn scratch(&mut self, edge: usize, frames: usize) -> &mut [Vec<f32>] {
-        let ch = self.edges[edge].key.format.channels();
+    pub(crate) fn scratch(&mut self, edge: usize, frames: usize, front_only: bool) -> &mut [Vec<f32>] {
+        let e = &mut self.edges[edge];
+        e.ring.front_only &= front_only;
+        let ch = if e.ring.front_only { 2 } else { e.key.format.channels() };
         let buf = &mut self.scratch[..ch];
         for b in buf.iter_mut() {
             b[..frames].fill(0.);
@@ -322,8 +379,13 @@ impl PreparedPathPdc {
         // zeroed when allocated and invalidated in-place on explicit transport resets.
         // A new send has no earlier contribution. Passing it through now and
         // reading it again from the ring would play its first transient twice.
-        let (shifted, warmup) = e.ring.add(e.delay, &self.scratch, dst, frames, e.warm_output);
+        let channels = if e.ring.front_only { 2 } else { e.key.format.channels() };
+        let (shifted, warmup) = e.ring.add(e.delay, &self.scratch[..channels], &mut dst[..channels], frames, e.warm_output);
         e.warm_output &= e.ring.valid < e.delay;
+        // While bypassed, keep the strip clock even on a silent block.
+        if self.bypassed {
+            return source_age;
+        }
         match (shifted, warmup) {
             (true, false) => source_age.delayed(e.delay),
             (false, true) => source_age,
@@ -414,6 +476,25 @@ mod tests {
                 assert!(out.iter().flatten().all(|&x| x == 0.));
             }
         }
+    }
+
+    #[test]
+    fn growing_a_send_cannot_expose_unavailable_or_recycled_history() {
+        let mut old = Ring::new(1, 2048);
+        let mut spare = Ring::new(1, 4096);
+        let mut out = vec![vec![0.; 4096]];
+        spare.add(0, &[vec![-1.; 4096]], &mut out, 4096, false);
+        spare.reset();
+        let input: Vec<_> = (1..=4096).map(|i| i as f32).collect();
+        old.add(0, std::slice::from_ref(&input), &mut out, 4096, false);
+        spare.inherit(&mut old);
+        let delay = 2400;
+        let mut heard = vec![vec![0.; delay]];
+        spare.add(delay, &[vec![1.; delay]], &mut heard, delay, false);
+        let retained = 2048 - 1;
+        let (missing, actual) = heard[0].split_at(delay - retained);
+        assert!(missing.iter().all(|&x| x == 0.));
+        assert_eq!(actual, &input[input.len() - retained..]);
     }
 
     #[test]

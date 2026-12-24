@@ -49,27 +49,35 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
 }
 
 /// Audio/instrument tracks first, then auxes ordered so bus producers come before consumers.
-pub(crate) fn processing_order(s: &Session) -> Vec<usize> {
-    let mut order: Vec<usize> =
-        (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| !matches!(t.kind, TrackKind::Aux | TrackKind::Folder))).collect();
-    let mut auxes: Vec<usize> =
-        (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| matches!(t.kind, TrackKind::Aux | TrackKind::Folder))).collect();
-    if let Some(depths) = acyclic_aux_depths(s, &auxes) {
-        // Stable sorting preserves session order among auxes at the same longest-path depth.
-        auxes.sort_by_key(|&i| depths.get(i).copied().unwrap_or(0));
-    } else {
-        // A cycle keeps the existing bounded ordering for the entire graph, including any
-        // independent acyclic branches. Feedback does not have a finite longest-path depth.
-        let depths = bounded_aux_depths(s);
-        auxes.sort_by_key(|&i| depths.get(i).copied().unwrap_or(0));
+/// Reuse the engine's order buffer. Return false for feedback, where the
+/// bounded order is usable for playback but cannot give exact path delays.
+pub(crate) fn processing_order(s: &Session, order: &mut Vec<usize>) -> bool {
+    order.clear();
+    order.reserve(s.tracks.len());
+    let mut auxes = Vec::new();
+    for (i, t) in s.tracks.iter().enumerate() {
+        if reads_bus(t) {
+            auxes.push(i);
+        } else {
+            order.push(i);
+        }
     }
+    if auxes.is_empty() {
+        return true;
+    }
+    let depths = acyclic_aux_depths(s, &auxes);
+    let acyclic = depths.is_some();
+    // Feedback has no finite longest-path depth. Keep the bounded order
+    // for the whole graph, including independent acyclic branches.
+    let depths = depths.unwrap_or_else(|| bounded_aux_depths(s));
+    auxes.sort_by_key(|&i| depths.get(i).copied().unwrap_or(0));
     order.extend(auxes);
-    order
+    acyclic
 }
 
 /// Exact aux-hop depths when the whole Aux/Folder graph is acyclic. Bus joins retain only
 /// producer counts and consumers, avoiding a producer-by-consumer adjacency matrix.
-pub(crate) fn acyclic_aux_depths(s: &Session, auxes: &[usize]) -> Option<Vec<usize>> {
+fn acyclic_aux_depths(s: &Session, auxes: &[usize]) -> Option<Vec<usize>> {
     #[derive(Default)]
     struct BusDependencies {
         remaining: usize,
@@ -304,6 +312,12 @@ mod processing_order_tests {
     use soundcraft_model::ChannelFormat;
     use soundcraft_model::SendSlot;
 
+    fn order_for(s: &Session) -> Vec<usize> {
+        let mut order = Vec::new();
+        processing_order(s, &mut order);
+        order
+    }
+
     #[test]
     fn acyclic_bus_joins_use_longest_depth_and_keep_session_order_for_ties() {
         let mut s = Session::default();
@@ -327,7 +341,7 @@ mod processing_order_tests {
         folder.mixer.output = Route::Bus(join);
         folder.mixer.sends[0] = Some(SendSlot::new(Route::Bus(join)));
 
-        assert_eq!(processing_order(&s), vec![0, 2, 3, 4, 1]);
+        assert_eq!(order_for(&s), vec![0, 2, 3, 4, 1]);
     }
 
     #[test]
@@ -340,7 +354,7 @@ mod processing_order_tests {
             track.mixer.input = Route::Bus(busses[i]);
             track.mixer.output = if i == 0 { Route::Main } else { Route::Bus(busses[i - 1]) };
         }
-        assert_eq!(processing_order(&s), vec![9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+        assert_eq!(order_for(&s), vec![9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
         let cycle_bus = s.add_bus("Feedback", ChannelFormat::Stereo);
         let cycle = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
         let track = s.track_mut(cycle).unwrap();
@@ -348,7 +362,7 @@ mod processing_order_tests {
         track.mixer.output = Route::Bus(cycle_bus);
 
         // Both deepest independent returns tie with the cycle at the legacy eight-hop cap.
-        assert_eq!(processing_order(&s), vec![9, 8, 7, 6, 5, 4, 3, 2, 0, 1, 10]);
+        assert_eq!(order_for(&s), vec![9, 8, 7, 6, 5, 4, 3, 2, 0, 1, 10]);
     }
 
     /// The per-track feeder search `bounded_aux_depths` replaced, kept as its reference.
@@ -423,7 +437,7 @@ mod processing_order_tests {
             t.mixer.sends[0] = Some(SendSlot::new(Route::Bus(bus)));
         }
         let start = std::time::Instant::now();
-        let order = processing_order(&s);
+        let order = order_for(&s);
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
         assert_eq!(order, (0..3000).collect::<Vec<_>>());
     }

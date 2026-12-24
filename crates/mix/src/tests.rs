@@ -5483,3 +5483,39 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert!((top - front).abs() < 0.01, "top {top} front {front}");
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
+
+#[test]
+fn switching_a_delayed_front_pair_to_surround_preserves_all_speakers() {
+    let (mut session, id) = surround_session_with_sine(811., 2048);
+    let late = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.);
+    session.track_mut(late).unwrap().mixer.inserts[0] = Some(comp);
+    let mut mix = MixEngine::new(48000., 64);
+    mix.set_path_pdc_controlled();
+    let mut reference = MixEngine::new(48000., 64);
+    let mut expected = vec![vec![0.; 240]; 6];
+    let mut spare = None;
+    for pos in (0..1536).step_by(64) {
+        session.track_mut(id).unwrap().mixer.surround =
+            (320..576).contains(&pos).then_some(SurroundPan { x: 1., y: -1., lfe_db: -6., ..SurroundPan::default() });
+        let mut out = vec![vec![0.; 64]; 6];
+        session.edit.delay_compensation = false;
+        reference.render(&session, pos as i64, 64, &mut out);
+        for (stream, frame) in expected.iter_mut().zip(&out) {
+            stream.extend_from_slice(frame);
+        }
+        session.edit.delay_compensation = true;
+        if pos % 192 == 0 {
+            let path = PreparedPathPdc::prepare_reusing(&session, 64, spare.take());
+            spare = mix.replace_path_pdc(path);
+        }
+        mix.render(&session, pos as i64, 64, &mut out);
+        assert_eq!(mix.latency, 240);
+        for (stream, frame) in expected.iter().zip(&out) {
+            assert_eq!(&stream[pos..pos + 64], frame, "block at {pos}");
+        }
+    }
+    assert!(expected[2..].iter().flatten().any(|x| x.abs() > 0.01));
+    assert!(expected[2..].iter().all(|ch| ch[816..].iter().all(|&x| x == 0.)));
+}

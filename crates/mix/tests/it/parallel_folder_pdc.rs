@@ -548,3 +548,31 @@ fn wrapping_and_unwrapping_a_late_return_keeps_main_on_time() {
         assert!(wrong.is_empty(), "{} misplaced samples from {:?} to {:?}", wrong.len(), wrong.first(), wrong.last());
     }
 }
+
+#[test]
+fn a_delayed_send_keeps_feeding_history_with_compensation_switched_off() {
+    let mut s = Session::default();
+    let bus = s.add_bus("Join", ChannelFormat::Stereo);
+    let late = click(&mut s, "Lookahead", SourceId(902), 0);
+    s.track_mut(late).unwrap().mixer.output = Route::Bus(bus);
+    s.track_mut(late).unwrap().mixer.inserts[0] = Some(lookahead(5.));
+    let reference = click(&mut s, "Changing reference", SourceId(903), 1);
+    let signal: Vec<f32> = (0..FRAMES).map(|i| 0.125 + (i % 257) as f32 / 4096.).collect();
+    let buffer = AudioBuffer { sample_rate: 48000, channels: vec![vec![0.; FRAMES], signal.clone()] };
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(buffer)));
+    s.track_mut(reference).unwrap().mixer.output = Route::None;
+    send(&mut s, reference, bus, 0.);
+    node(&mut s, TrackKind::Aux, "Return", bus, Route::Main);
+    let mut mix = MixEngine::new(48_000., 64);
+    let mut out = vec![vec![0.; 64]; 2];
+    for pos in (0..2048).step_by(64) {
+        s.edit.delay_compensation = !(1024..1088).contains(&pos);
+        mix.render(&s, pos as i64, 64, &mut out);
+        let delay = if s.edit.delay_compensation { 240 } else { 0 };
+        assert_eq!(mix.latency, delay);
+        for (i, x) in out[1].iter().enumerate() {
+            let expected = (pos + i).checked_sub(delay).map_or(0., |at| signal[at]);
+            assert!((x - expected).abs() < 1e-5, "frame {}: {x} vs {expected}", pos + i);
+        }
+    }
+}

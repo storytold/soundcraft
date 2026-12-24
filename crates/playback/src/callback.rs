@@ -1603,6 +1603,8 @@ pub(crate) struct Side {
     /// and plugin/shape changes make new boundaries.
     coalescible: Option<Weak<PublicationSlot>>,
     path_key: Option<(usize, u32)>,
+    // One bounded set of delay buffers from a completed publication.
+    spare_path: Option<PreparedPathPdc>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
     /// Slots `prepare` was to give a new instance of the plugin they already run but could not:
@@ -1627,6 +1629,7 @@ impl Side {
             publications: Vec::new(),
             coalescible: None,
             path_key: None,
+            spare_path: None,
             tracks: HashSet::new(),
             #[cfg(test)]
             failed: Vec::new(),
@@ -1656,7 +1659,17 @@ impl Side {
         }
         // The control thread is the final strong owner. It does not release a slot
         // merely because the callback has marked completion while still holding it.
-        self.publications.retain(|p| Arc::strong_count(p) != 1);
+        self.publications.retain(|p| {
+            if Arc::strong_count(p) != 1 {
+                return true;
+            }
+            if let Ok(mut publication) = p.try_lock()
+                && let Some(retired) = publication.retired_path.take()
+            {
+                self.spare_path = Some(retired);
+            }
+            false
+        });
     }
 
     #[cfg(test)]
@@ -1810,7 +1823,7 @@ impl Side {
         // A same-shape edit keeps either the live plan or the plan already in the
         // coalescing slot. Build replacements before locking that slot.
         let key = PreparedPathPdc::session_key(&session);
-        let path = (self.path_key != Some(key)).then(|| PathChange(PreparedPathPdc::prepare(&session, BLOCK)));
+        let path = (self.path_key != Some(key)).then(|| PathChange(PreparedPathPdc::prepare_reusing(&session, BLOCK, self.spare_path.take())));
         // Keep only a plain edit in the most recent pending slot. A rate change, new
         // instance, removed/replaced slot, or failure carries its own ordered envelope.
         let plain = plan.handles.is_empty() && plan.keep.len() == self.shadow.len() && plan.rate == self.rate;
