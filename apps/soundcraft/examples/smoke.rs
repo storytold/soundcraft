@@ -15,7 +15,7 @@
 //! A Nightly build can't be checked this way: it starts no control server.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitCode, Stdio};
 use std::sync::mpsc;
@@ -36,6 +36,9 @@ const SILENCE: f32 = 0.001;
 
 /// The file that marks the output folder as this check's own, so a folder of other files is left alone.
 const OWNED: &str = ".soundcraft-smoke";
+
+/// What the marker holds: a file of that name with anything else in it isn't ours.
+const OWNED_TEXT: &str = "made by the smoke example; its files are cleared on each run\n";
 
 /// The most of the picture one colour may cover. A window that never drew its content is one colour.
 const MAX_ONE_COLOUR: f64 = 0.95;
@@ -66,11 +69,26 @@ fn smoke(app: &Path, out: &Path) -> Result<(), String> {
     }
     // Only a folder that is empty or that an earlier run marked as its own is cleared below: a folder
     // with other files in it may hold a `window.png`, a `demo.wav` or a `smoke-settings` of somebody's.
+    // The marker is never rewritten: a link or a file of somebody's under its name must not be written
+    // through, or taken for ours.
     let marker = out.join(OWNED);
-    if !marker.exists() && std::fs::read_dir(&out).map_err(|e| format!("{}: {e}", out.display()))?.next().is_some() {
-        return Err(format!("{} isn't empty and wasn't made by this check; give it an empty or new folder", out.display()));
+    let refused = || format!("{} isn't empty and wasn't made by this check; give it an empty or new folder", out.display());
+    match std::fs::symlink_metadata(&marker) {
+        Ok(found) => {
+            if !found.is_file() || std::fs::read_to_string(&marker).ok().as_deref() != Some(OWNED_TEXT) {
+                return Err(refused());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::read_dir(&out).map_err(|e| format!("{}: {e}", out.display()))?.next().is_some() {
+                return Err(refused());
+            }
+            let mut file =
+                std::fs::OpenOptions::new().write(true).create_new(true).open(&marker).map_err(|e| format!("{}: {e}", marker.display()))?;
+            file.write_all(OWNED_TEXT.as_bytes()).map_err(|e| format!("{}: {e}", marker.display()))?;
+        }
+        Err(e) => return Err(format!("{}: {e}", marker.display())),
     }
-    std::fs::write(&marker, "made by the smoke example; its files are cleared on each run\n").map_err(|e| format!("{}: {e}", marker.display()))?;
     let (picture, song) = (out.join("window.png"), out.join("demo.wav"));
     // Files of an earlier run must not pass for this one's, and each run is a first start.
     let settings = out.join("smoke-settings");
