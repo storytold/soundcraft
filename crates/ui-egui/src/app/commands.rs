@@ -2,6 +2,13 @@ use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
 use soundcraft_engine::cmd::{groups_suspended, send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
+/// Whether command `id` saves or renders what the plugins are set to.
+fn stores_plugin_settings(id: &str) -> bool {
+    id.starts_with("session.save")
+        || id.starts_with("file.bounce")
+        || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce")
+}
+
 impl SoundApp {
     /// Say on the status line, and through its live region, how many clips a move or copy
     /// placed, so a drop away from focus is heard, and how much automation didn't come along.
@@ -36,6 +43,13 @@ impl SoundApp {
     /// remembers its string for every caller, panel or automation alike (the parameter counts
     /// strings from 1, high E; the store from 0).
     fn note_fingering(&mut self, id: &str, params: &Value, v: &Value) {
+        if matches!(id, "midi.notes_paste" | "midi.notes_duplicate") {
+            let added = v["indices"].as_array().into_iter().flatten().filter_map(Value::as_u64);
+            if let Some(clip) = params["clip"].as_u64() {
+                self.midi.fingering.notes_added(self.engine.session(), soundcraft_model::ClipId(clip), added);
+            }
+            return;
+        }
         if !matches!(id, "midi.note_add" | "midi.fret_write") {
             return;
         }
@@ -225,16 +239,16 @@ impl SoundApp {
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {
             self.drag_origin = None;
+            // Undo can remove a track and a later one take its id: a MIDI Track Offset still being dragged is the
+            // old track's.
+            self.ops.forget_offset_drag();
         }
         let stored = self.store_moved_plugin_states(id, &params)?;
-        if !stored
-            && (id.starts_with("session.save")
-                || id.starts_with("file.bounce")
-                || ["file.export_selected_tracks_as_session", "track.save_preset"].contains(&id))
-        {
+        if !stored && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
-            // saved however the command was reached. An edit made in a plugin's editor since the last
-            // poll is taken first, or a queued older value would be stored beside the newer state.
+            // saved and heard however the command was reached. An edit made in a plugin's editor
+            // since the last poll is taken first, or a queued older value would be stored beside
+            // the newer state.
             self.editor_poll_due = true;
             self.apply_editor_edits();
             self.capture_plugin_states();
@@ -257,6 +271,21 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
+        // The note and range edits (from their view or an agent) don't say where every note went: the selection then
+        // stays on the notes it can still tell by value. The roll's own edits then select what the command returns.
+        let by_value = matches!(
+            id,
+            "midi.notes_cut"
+                | "midi.notes_paste"
+                | "midi.notes_duplicate"
+                | "midi.notes_split"
+                | "midi.notes_join"
+                | "midi.notes_fix_overlaps"
+                | "midi.notes_set"
+                | "midi.range_cut"
+                | "midi.range_delete"
+                | "midi.range_insert"
+        );
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
@@ -308,7 +337,11 @@ impl SoundApp {
                     self.midi.band = None;
                 }
                 if let Some((clip, before)) = notes_before {
-                    midi_editor::follow_notes(self, clip, before.as_deref(), &v);
+                    if by_value {
+                        midi_editor::follow_notes_by_value(self, clip, before.as_deref());
+                    } else {
+                        midi_editor::follow_notes(self, clip, before.as_deref(), &v);
+                    }
                 }
                 self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {
@@ -320,6 +353,11 @@ impl SoundApp {
                 }
                 if id == "view.zoom_toggle_cancel" && v["canceled"] == true {
                     self.edit_layout.forget_zoom_back();
+                }
+                if id == "file.import_midi" && v["tempo_map_changed"] == true {
+                    // #1702: say so when the file's tempo or meter replaced the session's, on the status
+                    // line and through its live region, so a screen reader hears it too.
+                    self.ui.say(crate::import::midi_tempo_replaced().to_owned());
                 }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
