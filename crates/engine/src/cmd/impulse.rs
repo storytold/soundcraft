@@ -430,6 +430,19 @@ mod tests {
         soundcraft_mix::streamed(e.session().pool.get(source.id).unwrap())
     }
 
+    /// A session at 96 kHz that streams `room`, a file at that rate, for a clip: with its track, and the file it streams.
+    fn streaming_room(d: &Path, room: &Path) -> (Engine, u64, PathBuf) {
+        let mut e = Engine::default();
+        e.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        e.execute("file.import_audio", &json!({"path": room.to_string_lossy()})).unwrap();
+        let session = d.join("96000.scraft").to_string_lossy().into_owned();
+        e.execute("session.save_as", &json!({"path": session})).unwrap();
+        let e = opened_streaming(&session);
+        let file = stream(&e, "room").unwrap().path().to_path_buf();
+        let track = e.session().tracks.last().unwrap().id.0;
+        (e, track, file)
+    }
+
     /// In the session that saved it, a preset brings its response back after the reverb was given
     /// another one, and after the session was saved and opened again, also when it streams the
     /// response that no plugin plays any more; on an Aux too.
@@ -500,26 +513,44 @@ mod tests {
         assert!(r.get("missing_samples").is_none(), "{r}");
 
         // And in one at the file's own rate, which streams it for a clip.
-        let mut c = Engine::default();
-        c.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
-        c.execute("file.import_audio", &json!({"path": room.to_string_lossy()})).unwrap();
-        let session = d.join("96000.scraft").to_string_lossy().into_owned();
-        c.execute("session.save_as", &json!({"path": session})).unwrap();
-        let mut c = opened_streaming(&session);
-        assert!(stream(&c, "room").is_some());
-        let track = c.session().tracks.last().unwrap().id.0;
+        let (mut c, track, streamed) = streaming_room(&d, &room);
         let r = load_preset(&mut c, &preset, track);
         assert_eq!(held(&c, track)[0], Some("room"), "{r}");
         assert!(r.get("missing_samples").is_none(), "{r}");
 
         // A preset saved there describes the file as before, also when the file is gone by then.
-        let source = c.session().sources.iter().find(|s| s.name == "room").unwrap();
-        std::fs::remove_file(crate::io::stored_path(&source.path, Path::new(&session)).unwrap()).unwrap();
+        std::fs::remove_file(streamed).unwrap();
         let next = d.join("next.json");
         c.execute("track.save_preset", &json!({"path": next.to_string_lossy(), "track": track})).unwrap();
         let file = |p: &Path| serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).unwrap()).unwrap()["insert_samples"][0]["file"].clone();
         assert!(file(&preset).is_object());
         assert_eq!(file(&next), file(&preset));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A file the session streams can be written again, with another sound of the same length, after a preset was compared
+    /// with it. The next preset is compared with what the file holds by now, which is what the reverb would play.
+    #[test]
+    fn a_track_preset_is_compared_with_what_a_streamed_file_holds_by_now() {
+        let d = dir("preset-rewritten");
+        let (mut a, t) = clicked(&d);
+        let [(room, room_preset), (hall, hall_preset)] = [("room", 24_000), ("hall", 12_000)].map(|(name, at)| {
+            let (file, preset) = (d.join(format!("{name}.wav")), d.join(format!("{name}.json")));
+            wav(&file, 96_000, vec![click(48_000, at, 0.8)]);
+            a.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": file.to_string_lossy()})).unwrap();
+            a.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t})).unwrap();
+            (file, preset)
+        });
+        let (mut c, track, streamed) = streaming_room(&d, &room);
+        let r = load_preset(&mut c, &hall_preset, track);
+        assert_eq!((held(&c, track)[0], &r["missing_samples"]), (None, &json!(["hall"])), "{r}");
+
+        std::fs::write(streamed, std::fs::read(&hall).unwrap()).unwrap();
+        assert!(stream(&c, "room").is_some());
+        let r = load_preset(&mut c, &room_preset, track);
+        assert_eq!((held(&c, track)[0], &r["missing_samples"]), (None, &json!(["room"])), "{r}");
+        let r = load_preset(&mut c, &hall_preset, track);
+        assert!(held(&c, track)[0].is_some() && r.get("missing_samples").is_none(), "{r}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

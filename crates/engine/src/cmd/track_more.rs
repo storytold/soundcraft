@@ -499,7 +499,9 @@ fn rebind(e: &mut Engine, ins: &mut Insert, saved: Option<&Value>, unnamed: &str
     match found {
         Some((id, audio)) => {
             // What is known of the file goes with the audio, so the next preset doesn't read it again.
-            let file = known_file_audio(e, id);
+            // Streamed audio is at its file's own rate, so what was just read says it.
+            let streamed = e.session().pool.get(id).is_some_and(|a| soundcraft_mix::streamed(a).is_some());
+            let file = if streamed { Some(file_identity(&audio.buffer.channels, audio.buffer.sample_rate)) } else { known_file_audio(e, id) };
             e.session_mut().pool.insert(id, audio);
             if let Some(file) = file {
                 remember_file_audio(e, id, file);
@@ -650,14 +652,20 @@ fn same_length(frames: u64, rate: u32, at: u64, at_rate: u32) -> bool {
 
 /// The source in `e`'s session whose file holds audio with fingerprint `want` at its own rate
 /// ([`file_fingerprint`]). Only sources as long as that audio and with its channel count have their
-/// file read.
+/// file read. One the session streams, which it does only at the file's own rate, is read here, once:
+/// its file may have been written again since it was last read, and what is compared is what will play.
 fn find_file_audio(e: &Engine, want: &str, frames: u64, rate: u32, channels: usize) -> Option<FoundAudio> {
     let s = e.session();
     let at_rate = s.sample_rate.hz();
-    let found = sources_of_size(s, channels, |n| same_length(frames, rate, n as u64, at_rate))
-        .into_iter()
-        .find(|(id, _)| file_fingerprint(e, *id).is_some_and(|(got, ..)| got == want));
-    found.and_then(|(id, a)| Some((id, soundcraft_mix::whole(a).ok()?)))
+    sources_of_size(s, channels, |n| same_length(frames, rate, n as u64, at_rate)).into_iter().find_map(|(id, a)| {
+        let audio = soundcraft_mix::whole(a).ok()?;
+        let got = if soundcraft_mix::streamed(a).is_some() {
+            audio_fingerprint(&audio.buffer.channels, audio.buffer.sample_rate)
+        } else {
+            file_fingerprint(e, id)?.0
+        };
+        (got == want).then_some((id, audio))
+    })
 }
 
 fn bypass_where(e: &mut Engine, p: &Value, pick: fn(usize, Option<Category>) -> bool) -> Result<Value> {
