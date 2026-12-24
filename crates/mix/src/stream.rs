@@ -1,3 +1,5 @@
+use crate::overview::{self, Keep, Kept, Overview, OverviewStore};
+use craft_audio::peak_file::PeakLevels;
 use craft_audio::{AudioBuffer, CodecId, Container, DecodeOptions, Decoder};
 use soundcraft_model::SourceAudio;
 use std::ffi::OsStr;
@@ -113,8 +115,8 @@ pub struct StreamedAudio {
     failed: AtomicU64,
     whole_reads: AtomicU64,
     playback_error: AtomicBool,
-    overview: Vec<Vec<(f32, f32)>>,
-    power: Vec<Vec<f32>>,
+    overview: Overview,
+    overview_loaded: bool,
 }
 
 impl std::fmt::Debug for StreamedAudio {
@@ -148,13 +150,19 @@ impl StreamedAudio {
 
     /// Per channel, the (min, max) of each run of [`OVERVIEW_FRAMES`] frames.
     pub fn overview(&self) -> &[Vec<(f32, f32)>] {
-        &self.overview
+        &self.overview.peaks
+    }
+
+    /// Whether the overview was loaded from a file ([`OverviewStore`]) instead of built by reading
+    /// the whole take.
+    pub fn overview_loaded(&self) -> bool {
+        self.overview_loaded
     }
 
     /// Per channel, the mean square of each run of the [`overview`](Self::overview), for a
     /// power (RMS) waveform.
     pub fn power(&self) -> &[Vec<f32>] {
-        &self.power
+        &self.overview.power
     }
 
     /// Bytes of decoded samples the cache and its views hold now.
@@ -174,8 +182,8 @@ impl StreamedAudio {
 
     /// Bytes the overview holds.
     pub fn overview_bytes(&self) -> usize {
-        self.overview.iter().map(|c| c.len() * size_of::<(f32, f32)>()).sum::<usize>()
-            + self.power.iter().map(|c| c.len() * size_of::<f32>()).sum::<usize>()
+        self.overview.peaks.iter().map(|c| c.len() * size_of::<(f32, f32)>()).sum::<usize>()
+            + self.overview.power.iter().map(|c| c.len() * size_of::<f32>()).sum::<usize>()
     }
 
     /// Samples the audio thread wanted before they were read: each played as silence.
@@ -731,6 +739,14 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
     }
 }
 
+/// The worker is reading blocks that playback needs soon.
+static READING: AtomicBool = AtomicBool::new(false);
+
+/// Playback is waiting for the disk: reads that can wait, such as for drawing, leave it alone.
+pub fn playback_reading() -> bool {
+    READING.load(Ordering::Relaxed)
+}
+
 fn worker_step() {
     reap(&STREAMS);
     let live: Vec<Arc<StreamedAudio>> =
@@ -749,6 +765,7 @@ fn worker_step() {
             let Some(idx) = st.next_missing(tried) else { continue };
             tried.push(idx);
             read_any = true;
+            READING.store(true, Ordering::Relaxed);
             if let Some(b) = st.read_block(idx) {
                 st.store(idx, b);
             } else {
@@ -759,6 +776,7 @@ fn worker_step() {
             break;
         }
     }
+    READING.store(false, Ordering::Relaxed);
     drop(live);
 }
 
@@ -780,16 +798,35 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
 /// [`open_streamed`], giving up (with an error) as soon as `stop` says to, between blocks of the
 /// pass that builds the overview: a long file takes a while to scan.
 pub fn open_streamed_until(path: &Path, rate: u32, min_samples: u64, stop: &dyn Fn() -> bool) -> Result<Option<Arc<SourceAudio>>, String> {
+    open_streamed_file(path, rate, min_samples, stop, None)
+}
+
+/// [`open_streamed`], with the overview kept in `store` between opens: when the one saved there
+/// matches the file, only the file's headers and its two ends are read.
+pub fn open_streamed_kept(path: &Path, rate: u32, min_samples: u64, store: &dyn OverviewStore) -> Result<Option<Arc<SourceAudio>>, String> {
+    open_streamed_file(path, rate, min_samples, &|| false, Some(store))
+}
+
+fn open_streamed_file(
+    path: &Path,
+    rate: u32,
+    min_samples: u64,
+    stop: &dyn Fn() -> bool,
+    store: Option<&dyn OverviewStore>,
+) -> Result<Option<Arc<SourceAudio>>, String> {
     let ext = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
     if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
         return Ok(None);
     }
     let file = Arc::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, stop)
+    let source: Arc<dyn craft_audio::ByteSource + Send + Sync> = Arc::clone(&file) as _;
+    let keep = store.map(|store| Keep { audio: &file, store });
+    open_streamed_audio_until(path, rate, min_samples, source, ext, dec, Scan { stop, keep })
 }
 
 /// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
+/// With `keep`, its overview is kept as [`open_streamed_kept`] does.
 pub fn open_streamed_audio(
     path: &Path,
     rate: u32,
@@ -797,8 +834,17 @@ pub fn open_streamed_audio(
     file: Arc<dyn craft_audio::ByteSource + Send + Sync>,
     ext: Option<String>,
     dec: Decoder<'static>,
+    keep: Option<Keep<'_>>,
 ) -> Result<Option<Arc<SourceAudio>>, String> {
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, &|| false)
+    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, Scan { stop: &|| false, keep })
+}
+
+/// How a take's overview is made.
+#[derive(Clone, Copy)]
+struct Scan<'a> {
+    /// Asked between blocks whether to give up.
+    stop: &'a dyn Fn() -> bool,
+    keep: Option<Keep<'a>>,
 }
 
 /// [`open_streamed_audio`], giving up as [`open_streamed_until`] does.
@@ -809,7 +855,7 @@ fn open_streamed_audio_until(
     file: Arc<dyn craft_audio::ByteSource + Send + Sync>,
     ext: Option<String>,
     dec: Decoder<'static>,
-    stop: &dyn Fn() -> bool,
+    scan: Scan<'_>,
 ) -> Result<Option<Arc<SourceAudio>>, String> {
     let info = dec.info().clone();
     let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
@@ -817,17 +863,63 @@ fn open_streamed_audio_until(
     if !pcm || !big || !dec.length_known() || info.sample_rate != rate || info.channels == 0 || info.channels > MAX_STREAM_CHANNELS {
         return Ok(None);
     }
-    register(path, rate, usize::from(info.channels), Backing::Audio { file, ext }, Some(dec), info.frames, stop)
+    register(path, rate, usize::from(info.channels), Backing::Audio { file, ext }, Some(dec), info.frames, scan)
 }
 
 /// Play a mono PCM recording through the same waveform, cue and cache paths as WAV and AIFF.
+/// With `keep`, its overview is kept as [`open_streamed_kept`] does.
 pub fn open_streamed_mono(
     path: &Path,
     rate: u32,
     frames: u64,
     read: impl Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync + 'static,
+    keep: Option<Keep<'_>>,
 ) -> Result<Arc<SourceAudio>, String> {
-    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, &|| false)?.ok_or_else(|| "could not start playback from disk".to_string())
+    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop: &|| false, keep })?
+        .ok_or_else(|| "could not start playback from disk".to_string())
+}
+
+/// Sums a take of `length` frames up in one pass over its samples; `None` when it can't be played
+/// from disk.
+fn scan_take(
+    backing: &Backing,
+    mut decoder: Option<&mut Decoder<'static>>,
+    channels: usize,
+    length: u64,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<PeakLevels>, String> {
+    let mut runs = overview::builder(channels).map_err(|e| e.to_string())?;
+    loop {
+        if stop() {
+            return Err("stopped".into());
+        }
+        let block = match backing {
+            Backing::Mono(read) => {
+                let frames = runs.frames();
+                if frames >= length {
+                    break;
+                }
+                let n = (length - frames).min(STREAM_BLOCK as u64) as usize;
+                let samples = read(frames, n)?;
+                if samples.len() != n {
+                    return Err("incomplete mono recording".into());
+                }
+                vec![samples]
+            }
+            Backing::Audio { .. } => {
+                let dec = decoder.as_deref_mut().ok_or("missing audio decoder")?;
+                let Some(b) = dec.next_block().map_err(|e| e.to_string())? else { break };
+                b.channels
+            }
+        };
+        if block.len() != channels {
+            return Ok(None);
+        }
+        let planes: Vec<&[f32]> = block.iter().map(Vec::as_slice).collect();
+        runs.push_planar(&planes).map_err(|e| e.to_string())?;
+    }
+    let levels = runs.finish().map_err(|e| e.to_string())?;
+    Ok((levels.frames() > 0).then_some(levels))
 }
 
 fn register(
@@ -837,66 +929,25 @@ fn register(
     backing: Backing,
     mut decoder: Option<Decoder<'static>>,
     length: u64,
-    stop: &dyn Fn() -> bool,
+    scan: Scan<'_>,
 ) -> Result<Option<Arc<SourceAudio>>, String> {
     if length == 0 {
         return Ok(None);
     }
-    let mut overview: Vec<Vec<(f32, f32)>> = (0..channels).map(|_| Vec::new()).collect();
-    let mut run = vec![(f32::INFINITY, f32::NEG_INFINITY); channels];
-    let mut power: Vec<Vec<f32>> = (0..channels).map(|_| Vec::new()).collect();
-    let mut squares = vec![0f64; channels];
-    let (mut frames, mut filled) = (0u64, 0usize);
-    loop {
-        if stop() {
-            return Err("stopped".into());
-        }
-        let b = match &backing {
-            Backing::Mono(read) => {
-                if frames >= length {
-                    break;
-                }
-                let n = (length - frames).min(STREAM_BLOCK as u64) as usize;
-                let samples = read(frames, n)?;
-                if samples.len() != n {
-                    return Err("incomplete mono recording".into());
-                }
-                AudioBuffer { sample_rate: rate, channels: vec![samples] }
+    let kept = scan.keep.and_then(|keep| Kept::new(keep, rate, channels, length));
+    let loaded = kept.as_ref().and_then(Kept::load);
+    let overview_loaded = loaded.is_some();
+    let (overview, frames) = match loaded {
+        Some(overview) => (overview, length),
+        None => {
+            let Some(levels) = scan_take(&backing, decoder.as_mut(), channels, length, scan.stop)? else { return Ok(None) };
+            let built = (Overview::of(&levels), levels.frames());
+            if let Some(kept) = kept {
+                kept.save(levels);
             }
-            Backing::Audio { .. } => {
-                let dec = decoder.as_mut().ok_or("missing audio decoder")?;
-                let Some(b) = dec.next_block().map_err(|e| e.to_string())? else { break };
-                b
-            }
-        };
-        if b.channels.len() != channels {
-            return Ok(None);
+            built
         }
-        for i in 0..b.frames() {
-            for (((r, c), o), (sq, p)) in run.iter_mut().zip(&b.channels).zip(overview.iter_mut()).zip(squares.iter_mut().zip(power.iter_mut())) {
-                let v = c.get(i).copied().unwrap_or(0.0);
-                *r = (r.0.min(v), r.1.max(v));
-                *sq += f64::from(v) * f64::from(v);
-                if filled + 1 == OVERVIEW_FRAMES {
-                    o.push(*r);
-                    *r = (f32::INFINITY, f32::NEG_INFINITY);
-                    p.push((*sq / OVERVIEW_FRAMES as f64) as f32);
-                    *sq = 0.0;
-                }
-            }
-            filled = (filled + 1) % OVERVIEW_FRAMES;
-        }
-        frames = frames.saturating_add(b.frames() as u64);
-    }
-    if filled > 0 {
-        for ((r, o), (sq, p)) in run.iter().zip(overview.iter_mut()).zip(squares.iter().zip(power.iter_mut())) {
-            o.push(*r);
-            p.push((*sq / filled as f64) as f32);
-        }
-    }
-    if frames == 0 {
-        return Ok(None);
-    }
+    };
     let stub = Arc::new(SourceAudio { buffer: AudioBuffer { sample_rate: rate, channels: vec![Vec::new(); channels] }, peaks: Vec::new() });
     let st = Arc::new(StreamedAudio {
         path: path.to_path_buf(),
@@ -923,7 +974,7 @@ fn register(
         whole_reads: AtomicU64::new(0),
         playback_error: AtomicBool::new(false),
         overview,
-        power,
+        overview_loaded,
     });
     if !ensure_worker() {
         return Ok(None);
@@ -1270,9 +1321,15 @@ mod tests {
     fn a_failed_background_block_is_visible_without_charging_an_export() {
         let broken = Arc::new(AtomicBool::new(false));
         let fail = broken.clone();
-        let audio = open_streamed_mono(Path::new("take.mxf"), 48_000, STREAM_BLOCK as u64, move |_, n| {
-            if fail.load(Ordering::Relaxed) { Err("verification failed".into()) } else { Ok(vec![0.5; n]) }
-        })
+        let audio = open_streamed_mono(
+            Path::new("take.mxf"),
+            48_000,
+            STREAM_BLOCK as u64,
+            move |_, n| {
+                if fail.load(Ordering::Relaxed) { Err("verification failed".into()) } else { Ok(vec![0.5; n]) }
+            },
+            None,
+        )
         .unwrap();
         let stream = streamed(&audio).unwrap();
         assert!(!stream.playback_error());
@@ -1421,7 +1478,9 @@ mod tests {
     }
 
     /// The audio thread reads a stream's views while a publisher writes them back to back: a
-    /// cached block is found whichever view is being written.
+    /// cached block is found whichever view is being written. The reads start once the publisher
+    /// runs and go on until it has published many times beside them, so a busy machine cannot run
+    /// them without a race.
     #[test]
     fn a_reader_racing_publications_always_finds_a_cached_block() {
         let dir = Scratch::new("race");
@@ -1432,23 +1491,33 @@ mod tests {
         assert!(st.load(1).is_some());
         let x = STREAM_BLOCK as i64 + 5;
         let want = decoded.buffer.channels[0][x as usize];
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let published = Arc::new(AtomicU64::new(0));
         let publisher = {
-            let (st, stop) = (Arc::clone(&st), Arc::clone(&stop));
+            let (st, stop, published) = (Arc::clone(&st), Arc::clone(&stop), Arc::clone(&published));
             std::thread::spawn(move || {
-                let mut published = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     let cache = lock(&st.cache);
                     st.publish(&cache);
-                    published += 1;
+                    published.fetch_add(1, Ordering::Relaxed);
                 }
-                published
             })
         };
+        // A publisher that panicked is finished: both loops end, and `join` reports it.
+        while published.load(Ordering::Relaxed) == 0 && !publisher.is_finished() {
+            std::thread::yield_now();
+        }
+        let first = published.load(Ordering::Relaxed);
         let before = st.misses();
-        let wrong = (0..200_000).filter(|_| st.reader(true).at(0, x) != want).count();
+        let (mut reads, mut wrong, mut raced) = (0, 0, 0);
+        while (reads < 200_000 || raced < 1_000) && !publisher.is_finished() {
+            wrong += (0..1_000).filter(|_| st.reader(true).at(0, x) != want).count();
+            reads += 1_000;
+            raced = published.load(Ordering::Relaxed) - first;
+        }
         stop.store(true, Ordering::Relaxed);
-        assert!(publisher.join().unwrap() > 0);
+        publisher.join().unwrap();
+        assert!(reads >= 200_000 && raced >= 1_000, "{reads} reads raced {raced} publications");
         assert_eq!((wrong, st.misses() - before), (0, 0), "every read found the block");
     }
 

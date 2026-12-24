@@ -55,8 +55,8 @@ In the window an agent's files stay inside the agent folders: the folders saved 
 on), or `Documents/ArtCraft/Agents/SoundCraft` for one left empty. Every file a command reads or
 writes, what its queued input runs and a screenshot path go through the same checks as the
 automation roots [below](#confining-file-access), and nothing is written in SoundCraft's settings
-folder. An agent can't change the agent settings or patch UI state with `ui.set`, since UI paths
-can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
+folder. An agent can't change the agent settings or the person's keyboard shortcuts (nor by input it
+sends to their dialogs; it can't close the shortcuts dialog over changes the person made there either), or patch UI state with `ui.set`, since UI paths can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
 write folder is readable too: an agent may open files already in it even when they lie outside the
 read folder.
 
@@ -135,6 +135,12 @@ works across the suite) keep the agent to the folders you give it:
   the record folder `setup.disk_allocation` sets and the Media Folder `file.import_audio` copies to, together with what a session save writes beside the session file
   (`Audio Files/`, `Backups/`) and its temporary file. A score command given no `path` writes to
   the temp folder, which is outside the write roots unless you made it one, so it is refused.
+- `file.export_midi`, `file.export_session_text`, `file.export_sibelius`, `file.send_to_sibelius`,
+  `file.print_score`, `file.export_clip_groups` and `track.save_preset` won't write over an existing
+  file unless `replace` is true, just as the commands that save a session don't. A clip group's audio
+  never replaces other audio: it gets a new name. In a write root that is no read root, the audio
+  already there isn't compared, so each export of the same group adds another numbered WAV.
+  A score command given no `path` writes over its last file.
 - Each flag may be given more than once (#874): a path inside any of the read roots may be read,
   one inside any of the write roots written, so one session can read a project folder and a shared
   samples folder, or write to an output folder and a scratch folder, without widening a root to
@@ -202,7 +208,7 @@ files it was given rather than guarding against other software on the computer.
 | `execute` | Run one command with JSON params. |
 | `batch` | Run up to 1000 commands in order (`keep_going` optional). Larger batches return `isError: true` before executing any command. Any failed call makes the tool result `isError: true`; with `keep_going` the remaining calls still run and every result is listed. |
 | `inspect_session` | Verify work: tracks, clips, mixer, plugins, sends, automation, markers, selection; each `sources[]` entry includes `loaded` (decoded audio in the pool). |
-| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate). `open_session` returns `missing`: the media files that could not be loaded (empty when all are found). `save_session` won't save over another existing file unless `replace` is true. |
+| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate). `open_session` returns `missing`: the media files that could not be loaded, or that hold less audio than the session saved for them (empty when nothing is missing). `save_session` won't save over another existing file unless `replace` is true. |
 | `import_audio` | WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF onto a new or existing track. Takes either `path` or `paths` (a list), not both; `at`; `track`; `new_tracks`; `link` (play the files from where they are instead of copying them); and `media_folder` (copy them into that Media Folder instead of the session). By default each file goes onto a new track of its own; `new_tracks: false` uses the selected audio track unless `track` is given. An existing track accepts one file, so several files with `track` or `new_tracks: false` are refused. |
 | `bounce_mix` | Render to WAV/AIFF/FLAC; returns peak dBFS and integrated LUFS. `normalize` peaks at -0.1 dBFS; `target_lufs` (with `true_peak_ceiling_db`, default -1) normalizes the loudness instead, and the true peak never ends over that ceiling (audio too short, quiet or silent to measure is not normalized, only lowered to the ceiling when it is over it), and gives a `warning` when the ceiling kept it short of the target, when the written file still measures off target, or when the audio is silent, too short or too quiet to measure. |
 | `parity` | Feature-parity report. |
@@ -211,12 +217,18 @@ files it was given rather than guarding against other software on the computer.
 
 Resources: `soundcraft://session` (full session JSON), `soundcraft://commands`.
 
+`file.import_midi` (through `execute`) applies the file's tempo and meter changes to the session by
+default; pass `tempo_map: false` to keep the session's. Its result's `tempo_map_changed` says whether
+the session's tempo or meter map was replaced. The tempo and meter changes land at the file's own
+positions, counted from the start of the session, whatever `at` is; only the clips move to `at`.
+
 ## Conventions
 
 - Programmatic calls never open dialogs; empty params act on the current selection.
 - Positions: samples, `{"seconds": x}`, or `"bars_beats:5|1|000"`-style strings.
 - Tracks by name or id; clips by id.
 - Use `mix.plugin_params` through `execute` to discover parameter ids and metadata for an insert or instrument, including hosted plugins without an editor.
+- Use `mix.plugin_presets` to find the preset files of the VST3 or Audio Unit plugin in a slot, and `mix.load_plugin_preset` to load one. Both read only inside the read roots: to use the presets installed on the computer, give each of their folders as one more `--automation-read-root` (on macOS `~/Library/Audio/Presets` for your own and `/Library/Audio/Presets` for shared ones); the list says which folders it skipped. CLAP presets aren't supported yet.
 - `mix.insert`, `mix.insert_param`, `mix.insert_params`, `mix.instrument` and `mix.instrument_param` accept a parameter value as a number or as text. A number is the stored value (`value` in `mix.plugin_params`). Text is read in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. `"29"` for 29 ms on a plugin that stores 0.028), or a built-in's display (e.g. `"-3 dB"`, `"1.2 kHz"`). Text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works).
 - A parameter key on those commands, and on `automation.set_point`, `automation.write_range`, `automation.clear`, `automation.write_to_current` and `edit.paste_to_current_automation`, may be an id, a number, or a name (case-insensitive; ids win), at most 200 characters. In a `params` object a numeric id is a string key, e.g. `"1575"`; JSON keys are strings. The session stores the id. An automation slot that is empty, or holds a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept). `automation.clear` also removes a lane left behind by a replaced plugin when the key is its exact stored id.
 - Every command is undoable through `edit.undo` unless it is a query or a view setting.

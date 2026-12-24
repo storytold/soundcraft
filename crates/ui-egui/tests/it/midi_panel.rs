@@ -76,7 +76,11 @@ fn only_pencil_inserts_notes_in_the_midi_roll() {
 }
 
 fn midi_history_harness() -> (Harness<'static, SoundApp>, ClipId) {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    midi_harness(SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default()))
+}
+
+/// `app` with a MIDI clip of three notes open in the editor: (58, 0), (62, 300) and (66, 500).
+fn midi_harness(mut app: SoundApp) -> (Harness<'static, SoundApp>, ClipId) {
     app.ui.show_midi_editor = true;
     app.run("track.new", json!({"name":"Keys", "kind":"midi"})).unwrap();
     let clip = app.run("midi.new_clip", json!({"track":"Keys", "start":0, "end":48_000})).unwrap()["clip"].as_u64().unwrap();
@@ -216,7 +220,7 @@ fn history_keeps_an_unchanged_note_and_drops_a_changed_note_without_reordering()
 
     // Identical duplicates in one snapshot cannot identify the selected instance.
     h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":66, "start_ticks":500, "length_ticks":140})).unwrap();
-    assert_eq!(selected_notes(h.state(), clip), [(66, 500)]);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "midi.note_add says where the selected note went (#2836)");
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(note_order(h.state(), clip), [(58, 0), (62, 300), (66, 500)]);
     assert!(selected_notes(h.state(), clip).is_empty());
@@ -284,7 +288,14 @@ fn an_undo_that_changes_the_notes_ends_the_velocity_drag() {
     let grabbed = notes(h.state(), clip)[1];
     let st = &mut h.state_mut().midi;
     st.selected = vec![1];
-    st.vel_drag = Some(midi_editor::VelocityDrag { targets: vec![1], start: vec![grabbed.velocity], press_y: 0.0, notes: 3, expect: vec![grabbed] });
+    st.vel_drag = Some(midi_editor::VelocityDrag {
+        targets: vec![1],
+        start: vec![grabbed.velocity],
+        press_y: 0.0,
+        notes: 3,
+        expect: vec![grabbed],
+        ..Default::default()
+    });
     // The control channel undoes an edit to another note while the button is held.
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert!(h.state().midi.vel_drag.as_ref().is_some_and(|d| d.targets.is_empty()), "the drag ends but stays until the button comes up");
@@ -507,4 +518,242 @@ fn a_slow_velocity_drag_that_ends_where_it_began_restores_the_velocity() {
     let (after, steps) = velocities_and_history(&h, clip);
     assert_eq!(after, before, "the release lands the drag where it ended: back at the starting velocity");
     assert!(steps.len() <= history.len() + 1, "the drag is at most one Undo step: {steps:?}");
+}
+
+/// #2836: a command that did not come from the editor (a menu, a shortcut, another client) can
+/// add, remove or re-sort the notes. The selection stays on the same notes, and a note that
+/// can no longer be told apart is deselected, never swapped for the note now at its index.
+#[test]
+fn the_selection_follows_notes_changed_by_a_command_from_elsewhere() {
+    let (mut h, clip) = midi_history_harness();
+    click_note(&mut h, 66, 500);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)]);
+
+    // A note added before the selected one moves it up an index.
+    h.state_mut().run("midi.note_add", json!({"clip": clip.0, "pitch": 60, "start_ticks": 100, "length_ticks": 140})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(58, 0), (60, 100), (62, 300), (66, 500)]);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "after midi.note_add");
+
+    // A note deleted before it moves it down again.
+    h.state_mut().run("midi.note_delete", json!({"clip": clip.0, "indices": [1]})).unwrap();
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "after midi.note_delete");
+
+    // An edit that re-sorts another note past it.
+    h.state_mut().run("midi.note_edit", json!({"clip": clip.0, "index": 0, "start_ticks": 600})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(62, 300), (66, 500), (58, 600)]);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "after midi.note_edit");
+
+    // A velocity leaves every note at its index: the selection stays, also on the changed note.
+    h.state_mut().run("midi.note_edit", json!({"clip": clip.0, "index": 1, "velocity": 40})).unwrap();
+    assert_eq!(notes(h.state(), clip)[1].velocity, 40);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "after a velocity change");
+
+    // The editor still draws and edits the selection it followed.
+    h.step();
+    history_key(&mut h, Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(note_order(h.state(), clip), [(62, 300), (58, 600), (66, 740)]);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 740)]);
+
+    // The selected note itself deleted: nothing is selected, not the note that took its index.
+    h.state_mut().midi.selected = vec![1];
+    h.state_mut().run("midi.note_delete", json!({"clip": clip.0, "indices": [1]})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(62, 300), (66, 740)]);
+    assert!(h.state().midi.selected.is_empty(), "the deleted note's index is not kept");
+
+    // A command that changes every note says where each went: the selection goes with its note.
+    h.state_mut().midi.selected = vec![0];
+    h.state_mut().run("event.transpose", json!({"semitones": 2, "clips": [clip.0]})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(64, 300), (68, 740)]);
+    assert_eq!(selected_notes(h.state(), clip), [(64, 300)], "after event.transpose");
+}
+
+/// A note can land on another note's old value. The selection follows where the command says
+/// each note went, never the value it had.
+#[test]
+fn the_selection_stays_on_its_voice_when_another_takes_its_old_value() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().run("midi.note_add", json!({"clip": clip.0, "pitch": 64, "start_ticks": 500, "length_ticks": 140})).unwrap();
+    click_note(&mut h, 66, 500);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)]);
+    h.state_mut().run("event.transpose", json!({"semitones": 2, "clips": [clip.0]})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(60, 0), (64, 300), (66, 500), (68, 500)]);
+    assert_eq!(selected_notes(h.state(), clip), [(68, 500)], "the top voice of the chord, not the lower one now at 66");
+
+    // Two notes alike but for velocity swap places when the quiet one gets louder.
+    let (mut h, clip) = midi_history_harness();
+    for velocity in [40, 100] {
+        h.state_mut()
+            .run("midi.note_add", json!({"clip": clip.0, "pitch": 70, "start_ticks": 900, "length_ticks": 140, "velocity": velocity}))
+            .unwrap();
+    }
+    let quiet = notes(h.state(), clip).iter().position(|n| n.pitch == 70 && n.velocity == 40).unwrap();
+    h.state_mut().midi.selected = vec![quiet];
+    h.state_mut().run("midi.note_edit", json!({"clip": clip.0, "index": quiet, "velocity": 125})).unwrap();
+    let ns = notes(h.state(), clip);
+    assert_ne!(ns[quiet].velocity, 125, "the engine re-sorted the two notes");
+    assert_eq!(h.state().midi.selected.iter().map(|&i| ns[i].velocity).collect::<Vec<_>>(), [125], "the selection went with the edited note");
+
+    // The two swap velocities: the notes sort back to the same values, but each is now where
+    // the other was.
+    let lower = notes(h.state(), clip).iter().position(|n| n.pitch == 70 && n.velocity == 100).unwrap();
+    h.state_mut().midi.selected = vec![lower];
+    h.state_mut().run("midi.notes_velocity", json!({"clip": clip.0, "indices": [lower, lower + 1], "values": [125, 100]})).unwrap();
+    let ns = notes(h.state(), clip);
+    assert_eq!(h.state().midi.selected.iter().map(|&i| ns[i].velocity).collect::<Vec<_>>(), [125], "the selection went with the note it named");
+
+    // A clip the selection names twice is transposed once, and the selection follows that once.
+    let (mut h, clip) = midi_history_harness();
+    click_note(&mut h, 62, 300);
+    h.state_mut().run("edit.select", json!({"clips": [clip.0, clip.0]})).unwrap();
+    h.state_mut().run("event.transpose", json!({"semitones": 2})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(60, 0), (64, 300), (68, 500)]);
+    assert_eq!(selected_notes(h.state(), clip), [(64, 300)]);
+}
+
+/// A command that changes the notes without saying where they went leaves no note identifiable:
+/// the selection clears rather than guess from the values.
+#[test]
+fn a_note_change_without_a_map_clears_the_selection() {
+    let (mut h, clip) = midi_history_harness();
+    click_note(&mut h, 58, 0);
+    h.state_mut().run("event.select_split_notes", json!({"clips": [clip.0], "pitch_from": 60, "pitch_to": 127, "action": "split"})).unwrap();
+    assert_eq!(note_order(h.state(), clip), [(58, 0)]);
+    assert!(h.state().midi.selected.is_empty());
+}
+
+#[test]
+fn a_command_that_leaves_the_notes_alone_leaves_the_selection_and_gestures_alone() {
+    let (mut h, clip) = midi_history_harness();
+    click_note(&mut h, 62, 300);
+    let origin = panel(&h.ctx).center();
+    h.state_mut().midi.band = Some(origin);
+    h.state_mut().midi.erasing = Some(midi_editor::EraseDrag { notes: Vec::new(), last: origin });
+    h.state_mut().run("transport.locate", json!({"at": 1000})).unwrap();
+    h.state_mut().run("track.new", json!({"name": "Bass", "kind": "midi"})).unwrap();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300)]);
+    assert_eq!(h.state().midi.band, Some(origin), "a rubber band in progress goes on");
+    assert!(h.state().midi.erasing.is_some(), "so does an Erase drag");
+    // One that does change them ends the gesture: it began on the old notes.
+    h.state_mut().run("midi.note_add", json!({"clip": clip.0, "pitch": 60, "start_ticks": 100, "length_ticks": 140})).unwrap();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300)]);
+    assert!(h.state().midi.band.is_none());
+    assert!(h.state().midi.erasing.is_none(), "an Erase drag marked notes by their old indices");
+}
+
+#[test]
+fn the_selection_follows_notes_changed_through_the_control_channel() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default()).with_control(rx);
+    let (mut h, clip) = midi_harness(app);
+    click_note(&mut h, 66, 500);
+    let params = json!({"clip": clip.0, "pitch": 60, "start_ticks": 100, "length_ticks": 140});
+    let (request, reply) = soundcraft_ui_egui::ControlRequest::new("engine.execute", json!({"command": "midi.note_add", "params": params}));
+    tx.send(request).unwrap();
+    h.step();
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert_eq!(note_order(h.state(), clip), [(58, 0), (60, 100), (62, 300), (66, 500)]);
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)]);
+}
+
+/// Presses the velocity lane on the stem of the notes starting at `start` and drags 30 points up,
+/// leaving the button down. Returns where the pointer ended.
+fn drag_stem_up(h: &mut Harness<'_, SoundApp>, start: i64) -> Pos2 {
+    let rect = panel(&h.ctx);
+    let press = pos2(rect.left() + 48.0 + start as f32 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    h.event(Event::PointerMoved(press));
+    h.event(button(press, true));
+    for dy in [10.0, 20.0, 30.0] {
+        h.event(Event::PointerMoved(press - vec2(0.0, dy)));
+    }
+    h.step();
+    press - vec2(0.0, 30.0)
+}
+
+#[test]
+fn escape_takes_a_velocity_drag_back_and_the_rest_of_the_press_does_nothing() {
+    // egui is given the Escape while the session view has the focus. While one of the framework's own widgets has it,
+    // here the panel's tab, the Escape is the window's cancel instead.
+    for tab_focused in [false, true] {
+        let (mut h, clip) = midi_history_harness();
+        // In the second note's place and louder: the drag raises the second past it, and the two keep their places.
+        h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":62, "start_ticks":300, "length_ticks":140, "velocity":110})).unwrap();
+        // Something to redo.
+        h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":70, "start_ticks":900})).unwrap();
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.state_mut().midi.selected = vec![0, 1, 3];
+        h.step();
+        let state = |h: &Harness<'_, SoundApp>| (notes(h.state(), clip).to_vec(), h.state().midi.selected.clone(), h.state().engine.undo_history());
+        let before = state(&h);
+
+        let at = drag_stem_up(&mut h, 500);
+        let raised = state(&h);
+        assert!(
+            raised.0 != before.0 && raised.1 == before.1,
+            "the drag raises the selected notes and one passes its neighbour, and the selection stays"
+        );
+        if tab_focused {
+            h.get_by_role_and_label(egui::accesskit::Role::Tab, "MIDI Editor").focus();
+            h.step();
+        }
+        let on_view = h.ctx.memory(|m| m.focused()) == Some(soundcraft_ui_egui::framework::session_view_id(true));
+        assert_ne!(on_view, tab_focused, "the press gave the session view the focus, and the tab took it");
+        history_key(&mut h, Key::Escape, Modifiers::NONE);
+        assert_eq!(state(&h), before, "Escape puts every velocity, the selection and the history back (tab focused: {tab_focused})");
+        for dy in [10.0, -20.0] {
+            h.event(Event::PointerMoved(at - vec2(0.0, dy)));
+            h.step();
+        }
+        h.event(button(at, false));
+        h.step();
+        assert_eq!(state(&h), before, "and nothing more happens until the button comes up (tab focused: {tab_focused})");
+        h.state_mut().run("edit.redo", json!({})).unwrap();
+        assert!(note_order(h.state(), clip).contains(&(70, 900)), "Redo still has its step");
+    }
+}
+
+#[test]
+fn escape_takes_a_velocity_drag_back_when_the_button_comes_up_in_the_same_frame() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![1];
+    h.step();
+    let before = velocities_and_history(&h, clip);
+    let at = drag_stem_up(&mut h, 300);
+    let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    one_frame(&mut h, vec![escape, button(at, false)]);
+    assert_eq!(velocities_and_history(&h, clip), before);
+}
+
+#[test]
+fn escape_leaves_an_earlier_velocity_drag_on_the_clip_alone() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![1];
+    h.step();
+    // While a widget has the keyboard the app does not end the first drag's merge.
+    h.get_by_label("Quantize").focus();
+    h.step();
+    let at = drag_stem_up(&mut h, 300);
+    h.event(button(at, false));
+    h.step();
+    let first = velocities_and_history(&h, clip);
+    h.state_mut().midi.selected = vec![2];
+    drag_stem_up(&mut h, 500);
+    assert_ne!(velocities_and_history(&h, clip).0, first.0, "the second drag raises its note");
+    history_key(&mut h, Key::Escape, Modifiers::NONE);
+    assert_eq!(velocities_and_history(&h, clip), first, "only the second drag is taken back");
+}
+
+#[test]
+fn escape_during_a_velocity_drag_leaves_a_floating_window_open() {
+    let (mut h, clip) = midi_history_harness();
+    let track = h.state().engine.session().find_clip(clip).unwrap().0;
+    h.state_mut().midi.selected = vec![1];
+    h.state_mut().ui.output_window = Some(track);
+    h.run_steps(2);
+    let at = drag_stem_up(&mut h, 300);
+    history_key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().ui.output_window.is_some(), "this Escape was the drag's");
+    h.event(button(at, false));
+    h.step();
+    history_key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().ui.output_window.is_none(), "the next one closes the window");
 }

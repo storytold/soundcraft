@@ -60,7 +60,7 @@ fn control_n_toggles_insertion_only_on_mac_and_leaves_new_session_available() {
     for (os, cmd) in OSES {
         let (ctx, mut app) = rig(os);
         let mac = os == OperatingSystem::Mac;
-        assert_eq!(shortcuts::shortcut_label(shortcut, mac), if mac { "Ctrl+N" } else { "" });
+        assert_eq!(shortcuts::shortcut_label(&shortcut, mac), if mac { "Ctrl+N" } else { "" });
         app.run("options.keyboard_focus", json!({"focus": "none"})).unwrap();
         let follows = app.engine.session().edit.insertion_follows_playback;
         press(&ctx, &mut app, Key::N, Modifiers::NONE);
@@ -129,7 +129,11 @@ fn commands_focus_nudges_matches_the_selections_plays_and_redoes() {
         press(&ctx, &mut app, Key::CloseBracket, Modifiers::NONE);
         assert_eq!(
             app.engine.transport_requests,
-            [TransportRequest::PlaySelection, TransportRequest::Locate(48_000), TransportRequest::Play],
+            [
+                TransportRequest::PlaySelection,
+                TransportRequest::Locate(48_000),
+                TransportRequest::PlayRange(soundcraft_time::Range::new(48_000, 96_000))
+            ],
             "{os:?}"
         );
     }

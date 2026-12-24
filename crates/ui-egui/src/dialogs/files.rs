@@ -21,6 +21,13 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
 
 /// Runs `id`, unless it asks to save first (`ask_to_save`).
 pub fn run_or_ask(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
+    // The in-window application menu uses this path rather than invoke_menu.
+    if id == "app.quit" && crate::bounce::defer_close(app) {
+        return Ok(Value::Null);
+    }
+    if let Some(result) = crate::bounce::publication_command(app, id) {
+        return result;
+    }
     if ask_to_save(app, id, &params) {
         return Ok(Value::Null);
     }
@@ -46,7 +53,7 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 }
 
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
-/// first), an AAF opens the Session Data window, MIDI imports, and anything else imports as audio, decoded in the background so a long
+/// first), an AAF or OMF opens the Session Data window, MIDI imports, and anything else imports as audio, decoded in the background so a long
 /// file doesn't freeze the window (#597). A name that is not valid Unicode goes on the status line.
 pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
     let p = match unicode(path) {
@@ -60,7 +67,7 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
     let lower = p.to_ascii_lowercase();
     let r = if lower.ends_with(".scraft") {
         run_or_ask(app, "session.open", json!({"path": p}))
-    } else if lower.ends_with(".aaf") {
+    } else if lower.ends_with(".aaf") || lower.ends_with(".omf") {
         app.run("window.import_aaf", json!({"path": p}))
     } else if lower.ends_with(".mid") || lower.ends_with(".midi") || lower.ends_with(".smf") {
         app.run("file.import_midi", json!({"path": p}))
@@ -99,22 +106,32 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     let _ = app.run("transport.stop", json!({}));
     // A punch still in its tail is placed first, so its live plan isn't kept as one still waiting.
     app.settle_take_tail();
-    let Ok(keep_take) = app.preserve_unplaced_take() else { return };
-    app.ui.status = match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
+    let Ok((keep_take, take_note)) = app.preserve_unplaced_take() else { return };
+    match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
         Ok(missing) => {
             // This path replaces the document without going through `SoundApp::run`.
             if keep_take {
                 app.release_autosave(true);
             }
             app.document_replaced();
-            if missing.is_empty() {
-                crate::localized_format!("Opened {name}", name = name)
-            } else {
-                crate::localized_format!("Opened {name} ({missing} missing media)", name = name, missing = missing.len())
-            }
+            app.ui.say(opened(&name, missing.len(), take_note));
         }
-        Err(e) => crate::localization::error_text(&e.to_string()),
+        Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+    }
+}
+
+/// What the status line says of an opened session, `missing` of whose files are missing or cut off. The `take_note` that a
+/// take of the session before it won't be placed goes after it.
+pub(crate) fn opened(name: &str, missing: usize, take_note: Option<String>) -> String {
+    let opened = if missing == 0 {
+        crate::localized_format!("Opened {name}", name = name)
+    } else {
+        crate::localized_format!("Opened {name} ({missing} missing media)", name = name, missing = missing)
     };
+    match take_note {
+        Some(note) => format!("{opened}. {note}"),
+        None => opened,
+    }
 }
 
 /// A path prompt for any command whose parameters start with a required `path` or `dir` (plus
