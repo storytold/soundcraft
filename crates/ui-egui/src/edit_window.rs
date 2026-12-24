@@ -16,6 +16,7 @@ use std::sync::Arc;
 mod automation;
 mod clips;
 mod drag;
+pub(crate) mod file_drop;
 mod gain_line;
 mod header;
 mod input;
@@ -23,12 +24,13 @@ mod layout;
 mod overlay;
 mod rulers;
 mod scroll;
+mod start_hint;
 mod track_markers;
 mod tracks;
 mod universe;
 
 #[cfg(test)]
-use automation::automation_id;
+use automation::{automation_id, draw_automation};
 pub(crate) use clips::draw_clip_labels;
 pub use clips::strip_silence_stroke;
 #[cfg(test)]
@@ -105,6 +107,13 @@ fn dock_tabs(app: &mut SoundApp, ui: &mut Ui) {
     }
 }
 
+/// The right end of the status bar: the undo label, then the frame time when the option is on, however slow the
+/// frames are (a slow frame is what the readout is for). While the app is idle, frames are only drawn every quarter
+/// second or so, and the readout counts those gaps too.
+fn status_right(undo: String, show_frame_time: bool, frame_ms: f32) -> String {
+    if show_frame_time { crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = frame_ms) } else { undo }
+}
+
 /// The session's details and the last message on the left, wrapped to the room the undo readout
 /// leaves, so a long message (what inserting on many tracks skipped) stays on screen; the bar grows
 /// to fit it.
@@ -120,17 +129,17 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     // Each part capped on its own, so a long session name can't push the message out.
     // The session name is a caption, not an instruction to add rows to the status bar.
     let mut name = s.name.replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
-    let mut status = app.ui.status.clone();
+    let status = capped_status(&app.ui.status);
     soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
-    soundcraft_model::truncate_chars(&mut status, 4 * soundcraft_model::MAX_NAME_CHARS);
     let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
-    let right = if app.frame_ms < 50.0 { crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = app.frame_ms) } else { undo };
+    let right = status_right(undo, app.ui.show_frame_time, app.frame_ms);
     let right = ui.painter().layout_no_wrap(right, regular(11.0), t.text_dim);
     let left = ui.painter().layout(left, regular(11.0), t.text_dim, (ui.available_width() - right.size().x - 40.0).max(80.0));
     let height = (left.size().y + 8.0).max(22.0);
     egui::Panel::bottom("edit_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
         let r = ui.max_rect();
+        let left_pos = pos2(r.min.x + 10.0, r.center().y - left.size().y / 2.0);
         // Other controls announce their own messages. Avoid speaking them again in this live region.
         #[cfg(any(unix, windows))]
         if app.engine.media_catalog.enabled {
@@ -143,9 +152,55 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
                 node.set_live(egui::accesskit::Live::Polite);
             });
         }
-        ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - left.size().y / 2.0), left, t.text_dim);
+        if !status.is_empty() {
+            let id = ui.scope_id().with("status_message");
+            let ctx = ui.ctx();
+            ctx.register_accesskit_parent(id, ui.unique_id());
+            let bounds = Rect::from_min_size(left_pos, left.size());
+            let _ = ctx.accesskit_node_builder(id, |node| {
+                node.set_role(egui::accesskit::Role::Label);
+                node.set_value(status.clone());
+                node.set_bounds(egui::accesskit::Rect::new(bounds.min.x as f64, bounds.min.y as f64, bounds.max.x as f64, bounds.max.y as f64));
+            });
+        }
+        ui.painter().galley(left_pos, left, t.text_dim);
         ui.painter().galley(pos2(r.max.x - 10.0 - right.size().x, r.center().y - right.size().y / 2.0), right, t.text_dim);
     });
+}
+
+/// `status` cut to the length either window's status line shows, so a very long one (a summary of
+/// many skipped tracks) isn't copied and laid out whole every frame.
+pub(crate) fn capped_status(status: &str) -> String {
+    let mut status = status.to_owned();
+    soundcraft_model::truncate_chars(&mut status, 4 * soundcraft_model::MAX_NAME_CHARS);
+    status
+}
+
+/// The Mix window's status line: `status`, capped as the Edit window's is ([`capped_status`]), laid
+/// out on one paragraph (a line break in a file name doesn't start a new line), wrapped at `wrap`,
+/// and at most `rows` lines, the rest cut off with an ellipsis.
+pub(crate) fn status_galley(ui: &Ui, status: &str, wrap: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
+    let flat = capped_status(status).replace(['\r', '\n'], " ");
+    let mut job = egui::text::LayoutJob::simple(flat, regular(11.0), Tokens::current().text_dim, wrap);
+    job.wrap.max_rows = rows;
+    job.wrap.overflow_character = Some('…');
+    ui.painter().layout_job(job)
+}
+
+/// Paints the Mix window's status `galley` (from [`status_galley`]) with its left middle at `pos`,
+/// labelled with the status, capped as it is drawn. A status cut short shows all of that on hover.
+/// Screen readers hear a status a feature announces through `app::status_live_region`, not here,
+/// so it isn't read twice.
+pub(crate) fn status_line(app: &SoundApp, ui: &mut Ui, pos: Pos2, galley: std::sync::Arc<egui::Galley>) {
+    let shown = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
+    let elided = galley.elided;
+    ui.painter().galley(shown.min, galley, Tokens::current().text_dim);
+    let mut said = ui.interact(shown, ui.scope_id().with("status"), egui::Sense::hover());
+    let status = capped_status(&app.ui.status);
+    if elided {
+        said = said.on_hover_text(status.as_str());
+    }
+    said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, status.as_str()));
 }
 
 pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
@@ -191,6 +246,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let header = Rect::from_min_max(full.min, pos2(tl.min.x, tl.max.y));
     let rulers_rect = Rect::from_min_max(pos2(full.min.x, full.min.y), pos2(full.max.x, tl.min.y));
     app.edit_layout.body = [full.min.x, full.min.y, full.max.x, full.max.y];
+    app.file_drops.timeline(tl, ui.clip_rect());
     app.edit_layout.timeline = [tl.min.x, tl.min.y, tl.max.x, tl.max.y];
     follow_zoom_toggle(app);
     ui.painter().rect_filled(full, 0.0, t.window_bg);
@@ -252,12 +308,14 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     if empty.height() > 4.0 {
         let resp = ui.interact(empty, ui.scope_id().with("empty"), Sense::click());
         if resp.double_clicked() {
-            let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+            let _ = crate::dialogs::open_or_refuse(app, "track.new");
         } else if resp.clicked() {
             let _ = app.run("edit.select_none", json!({}));
         }
     }
     overlay(app, ui, tl, Rect::from_min_max(pos2(tl.min.x, rulers_rect.min.y), tl.max));
+    // An empty session offers the ways to start over the timeline.
+    start_hint::show(app, ui, empty);
     let _ = header;
     // Horizontal scrollbar.
     let sb = Rect::from_min_max(pos2(tl.min.x, tl.max.y), pos2(tl.max.x, full.max.y));
@@ -269,8 +327,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         let frac = tl.height() / content_h;
         let off = app.edit_layout.scroll_y / content_h;
         let thumb = Rect::from_min_size(pos2(vs.min.x + 2.0, vs.min.y + vs.height() * off), vec2(vs.width() - 4.0, (vs.height() * frac).max(20.0)));
-        ui.painter().rect_filled(thumb, 3.0, t.button_hi);
         let resp = ui.interact(vs, ui.scope_id().with("vscroll"), Sense::drag());
+        ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
         if resp.dragged() {
             app.edit_layout.scroll_by(resp.drag_delta().y / frac, tl.height());
         }

@@ -1,5 +1,6 @@
-use super::plugin_menu::{MenuSearch, menu_row};
+use super::plugin_menu::{MenuSearch, styled_menu_row};
 use super::{Route, SoundApp, Track, TrackId, Ui, json};
+use std::collections::HashSet;
 
 pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
     match r {
@@ -99,7 +100,8 @@ pub(crate) fn midi_input_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             Route::Hardware(h) => h,
             _ => "none".to_string(),
         };
-        let _ = app.run("track.input", json!({"track": id.0, "input": input}));
+        // A bus may have the name of this device and channel; this menu has no bus rows.
+        let _ = app.run("track.input", json!({"track": id.0, "input": input, "hardware": true}));
     }
 }
 
@@ -111,6 +113,41 @@ pub(crate) fn input_name(app: &SoundApp, track: &Track) -> String {
     } else {
         route_name(app, &track.mixer.input)
     }
+}
+
+/// The Track submenu of an output or send menu: the tracks `source` can feed through a bus
+/// (`track.route_to_track`). Returns the picked track. With none to offer it is shown disabled,
+/// with the reason on hover.
+pub(crate) fn track_submenu(app: &SoundApp, ui: &mut Ui, source: TrackId) -> Option<TrackId> {
+    let destinations = track_destinations(app.engine.session(), source);
+    let label = crate::localization::text("Track");
+    if destinations.is_empty() {
+        ui.add_enabled(false, egui::Button::new(label)).on_disabled_hover_text(crate::localization::text(
+            "No Aux Input or Routing Folder track on a bus or no input that can take this track without a loop",
+        ));
+        return None;
+    }
+    let mut picked = None;
+    // A long list scrolls, as the bus lists do, rather than run off the screen.
+    let track = ui.menu_button(label, |ui| {
+        egui::ScrollArea::vertical().id_salt(("track-destinations", source.0)).max_height(420.0).show(ui, |ui| {
+            for (d, name) in &destinations {
+                if ui.button(name).clicked() {
+                    picked = Some(*d);
+                    ui.close();
+                }
+            }
+        });
+    });
+    ui.ctx().accesskit_node_builder(track.response.id, |node| {
+        node.set_expanded(track.inner.is_some());
+    });
+    picked
+}
+
+/// The tracks `source` can be routed into through a bus, with their names, in track order.
+fn track_destinations(s: &soundcraft_model::Session, source: TrackId) -> Vec<(TrackId, String)> {
+    soundcraft_engine::cmd::route_to_track_destinations(s, source).into_iter().filter_map(|d| s.track(d).map(|t| (d, t.name.clone()))).collect()
 }
 
 /// The input or output menu under `resp`. It closes only on a click outside, so its bus search
@@ -157,8 +194,42 @@ pub(crate) fn output_channels(app: &SoundApp) -> usize {
     app.player.as_ref().map_or(0, |player| usize::from(player.device_channels))
 }
 
-/// Input or output menu with searchable hardware paths and buses. `channels` is the device's
-/// input count (0 when unknown); the output menu lists the output paths in I/O Setup.
+/// What other tracks than `id` have as their input (`input`) or as their output, by the names the commands take: the
+/// hardware paths, then the busses. A bus may have the name of a hardware input.
+fn used_by_others(s: &soundcraft_model::Session, id: TrackId, input: bool) -> (HashSet<String>, HashSet<String>) {
+    let (mut paths, mut busses) = (HashSet::new(), HashSet::new());
+    // A MIDI or instrument track's input is a MIDI device and channel. A track with no audio path has the default routes
+    // without using them, but the instrument of a MIDI track plays into the track's output.
+    let used = |t: &Track| if input { t.kind.is_audio_path() && !t.kind.is_midi() } else { t.kind.is_audio_path() || t.instrument.is_some() };
+    for t in s.tracks.iter().filter(|t| t.id != id && used(t)) {
+        match if input { &t.mixer.input } else { &t.mixer.output } {
+            Route::Bus(b) => busses.extend(s.bus(*b).map(|b| b.name.clone())),
+            Route::Hardware(h) if input => {
+                paths.extend(soundcraft_engine::no_input::numbered_inputs(h, t.format.channels()).map(|i| format!("In {i}")));
+            }
+            Route::Main if !input => paths.extend(["main".to_string()]),
+            Route::Hardware(h) if s.outputs.first().is_some_and(|o| o.name.eq_ignore_ascii_case(h)) => paths.extend(["main".to_string()]),
+            Route::Hardware(h) => paths.extend(s.outputs.iter().find(|o| o.name.eq_ignore_ascii_case(h)).map(|o| o.name.clone())),
+            Route::Main | Route::Instrument { .. } | Route::None => {}
+        }
+    }
+    (paths, busses)
+}
+
+/// A path's row in the input or output menu, drawn by `draw`. One that another track uses is bold, and a screen reader
+/// says so.
+fn path_row(ui: &mut Ui, label: &str, used: bool, draw: impl FnOnce(&mut Ui, egui::RichText) -> egui::Response) -> bool {
+    let text = egui::RichText::new(label);
+    let row = draw(ui, if used { text.family(egui::FontFamily::Name("bold".into())) } else { text });
+    if used {
+        ui.ctx().accesskit_node_builder(row.id, |node| node.set_description(crate::localization::text("Used by another track")));
+    }
+    row.clicked()
+}
+
+/// Input or output menu: no route and buses on both, plus the hardware inputs, or the output paths in I/O Setup and
+/// the Track submenu. `channels` is the device's input count (0 when unknown). Its search field takes typing at once
+/// and finds any of them, not just the buses: the tracks an output can go into show as "Track: name" rows.
 fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channels: usize) {
     let key = if input { "input" } else { "output" };
     let cmd = if input { "track.input" } else { "track.output" };
@@ -168,8 +239,8 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
     let busses: Vec<String> = app.engine.session().busses.iter().map(|b| b.name.clone()).collect();
     // (label, the route the command is given)
     let mut fixed = vec![(crate::localization::text(if input { "no input" } else { "no output" }).to_string(), "none".to_string())];
+    let width = app.engine.session().track(id).map_or(1, |track| track.channels().max(1));
     if input {
-        let width = app.engine.session().track(id).map_or(1, |track| track.channels().max(1));
         let channels = if channels == 0 { soundcraft_engine::no_input::NUMBERED_INPUT_COUNT } else { channels };
         fixed.extend((width..=channels).map(|last| {
             let first = last + 1 - width;
@@ -188,33 +259,109 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
     } else {
         fixed.extend(output_path_choices(app));
     }
+    let (used_paths, used_busses) = used_by_others(app.engine.session(), id, input);
+    // A row of several inputs is used when another track has any of them.
+    let path_used = |value: &str| {
+        used_paths.contains(value)
+            || input && soundcraft_engine::no_input::numbered_inputs(value, width).any(|i| used_paths.contains(&format!("In {i}")))
+    };
+    let row = |ui: &mut Ui, highlighted: bool, label: &str, used: bool| path_row(ui, label, used, |ui, text| styled_menu_row(ui, highlighted, text));
     if search.typing() {
-        let visible: Vec<_> =
-            fixed.iter().map(|(l, v)| (l, v, false)).chain(busses.iter().map(|b| (b, b, true))).filter(|(l, _, _)| search.matches(l)).collect();
-        let picked =
-            search.rows(ui, visible.len(), list_height, |ui, i, highlighted| visible.get(i).is_some_and(|(l, _, _)| menu_row(ui, highlighted, l)));
-        if let Some((_, value, create_bus)) = picked.and_then(|i| visible.get(i)) {
-            let _ = app.run(cmd, json!({"track": id.0, key: value, "create_bus": create_bus}));
+        // The fixed rows come first. A bus may have the name of a hardware input, so those rows say which they are.
+        let fixed_rows = fixed.iter().filter(|(l, _)| search.matches(l)).count();
+        let fixed = fixed.iter().map(|(label, value)| (label, value, path_used(value)));
+        let visible: Vec<(&String, &String, bool)> =
+            fixed.chain(busses.iter().map(|b| (b, b, used_busses.contains(b)))).filter(|(l, ..)| search.matches(l)).collect();
+        // The tracks the output can go into through a bus, found by name like the rest.
+        let tracks: Vec<(TrackId, String)> = if input {
+            Vec::new()
+        } else {
+            track_destinations(app.engine.session(), id).into_iter().filter(|(_, name)| search.matches(name)).collect()
+        };
+        let track_label = crate::localization::text("Track");
+        let rows = visible.len() + tracks.len();
+        let picked = search.rows(ui, rows, list_height, |ui, i, highlighted| match visible.get(i) {
+            Some((l, _, used)) => row(ui, highlighted, l, *used),
+            None => tracks.get(i - visible.len()).is_some_and(|(_, name)| row(ui, highlighted, &format!("{track_label}: {name}"), false)),
+        });
+        if let Some((i, (_, value, _))) = picked.and_then(|i| Some((i, visible.get(i)?))) {
+            let hardware = input && i < fixed_rows && value.as_str() != "none";
+            let _ = app.run(cmd, json!({"track": id.0, key: value, "hardware": hardware, "create_bus": i >= fixed_rows}));
+            ui.close();
+        } else if let Some((destination, _)) = picked.and_then(|i| tracks.get(i.checked_sub(visible.len())?)) {
+            let _ = app.run("track.route_to_track", json!({"track": id.0, "destination": destination.0}));
             ui.close();
         }
         return;
     }
-    egui::ScrollArea::vertical().id_salt("route_paths").max_height(list_height).show(ui, |ui| {
-        for (label, value) in &fixed {
-            if ui.button(label).clicked() {
-                let _ = app.run(cmd, json!({"track": id.0, key: value, "create_bus": false}));
-                ui.close();
+    let mut picked = None;
+    let bus_label = crate::localization::text("Bus");
+    let mut bus_picked = false;
+    if input {
+        // One list for all of it, so the inputs of a wide interface and the buses below them can both be reached.
+        egui::ScrollArea::vertical().id_salt("route_paths").max_height(list_height).show(ui, |ui| {
+            for (label, value) in &fixed {
+                if path_row(ui, label, path_used(value), |ui, text| ui.button(text)) {
+                    picked = Some(value);
+                }
+            }
+            ui.separator();
+            ui.strong(bus_label);
+            for bus in &busses {
+                if row(ui, false, bus, used_busses.contains(bus)) {
+                    picked = Some(bus);
+                    bus_picked = true;
+                }
+            }
+        });
+    } else {
+        let (no_output, paths) = fixed.split_at(1);
+        for (label, value) in no_output {
+            if path_row(ui, label, false, |ui, text| ui.button(text)) {
+                picked = Some(value);
             }
         }
+        let output = ui.menu_button(crate::localization::text("Output"), |ui| {
+            egui::ScrollArea::vertical().id_salt("route_paths").max_height(list_height).show(ui, |ui| {
+                for (label, value) in paths {
+                    if path_row(ui, label, path_used(value), |ui, text| ui.button(text)) {
+                        picked = Some(value);
+                    }
+                }
+            });
+        });
+        ui.ctx().accesskit_node_builder(output.response.id, |node| {
+            node.set_expanded(output.inner.is_some());
+        });
         ui.separator();
-        ui.strong(crate::localization::text("Bus"));
-        for bus in &busses {
-            if menu_row(ui, false, bus) {
-                let _ = app.run(cmd, json!({"track": id.0, key: bus}));
-                ui.close();
-            }
+        if !busses.is_empty() {
+            let bus = ui.menu_button(bus_label, |ui| {
+                if let Some(bus) = search
+                    .rows(ui, busses.len(), 420.0, |ui, i, highlighted| {
+                        busses.get(i).is_some_and(|b| row(ui, highlighted, b, used_busses.contains(b)))
+                    })
+                    .and_then(|i| busses.get(i))
+                {
+                    picked = Some(bus);
+                    bus_picked = true;
+                }
+            });
+            ui.ctx().accesskit_node_builder(bus.response.id, |node| {
+                node.set_expanded(bus.inner.is_some());
+            });
         }
-    });
+    }
+    if let Some(value) = picked {
+        // An input row other than "no input" is a hardware input, whatever bus has its name.
+        let hardware = input && !bus_picked && value.as_str() != "none";
+        let _ = app.run(cmd, json!({"track": id.0, key: value, "hardware": hardware, "create_bus": bus_picked}));
+        ui.close();
+        return;
+    }
+    if !input && let Some(destination) = track_submenu(app, ui, id) {
+        let _ = app.run("track.route_to_track", json!({"track": id.0, "destination": destination.0}));
+        ui.close();
+    }
     if ui.button(crate::localization::text("new bus...")).clicked() {
         let name = free_bus_name(app.engine.session());
         let _ = app.run(cmd, json!({"track": id.0, key: name}));
@@ -226,7 +373,10 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
 mod tests {
     use super::{input_name, route_menu};
     use crate::{Services, SoundApp};
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
     use serde_json::json;
 
     #[test]
@@ -273,6 +423,8 @@ mod tests {
         h.run();
         h.get_by_label("Choose output").click();
         h.run();
+        h.get_by_label("Output").click();
+        h.run();
         for listed in ["Out 1-2", "Cue"] {
             assert!(h.query_by_label(listed).is_some(), "{listed} is listed");
         }
@@ -287,6 +439,8 @@ mod tests {
             assert!(h.query_by_label(listed).is_some(), "{listed} is listed");
         }
         assert!(h.query_by_label("Out 7-8").is_none(), "a pair with no path is still not listed");
+        h.get_by_role(egui::accesskit::Role::TextInput).click();
+        h.run();
         h.event(egui::Event::Text("9-10".into()));
         h.run();
         h.key_press(egui::Key::Enter);
@@ -294,6 +448,44 @@ mod tests {
         let session = h.state().engine.session();
         assert_eq!(session.tracks[0].mixer.output, soundcraft_model::Route::Hardware("Out 9-10".into()));
         assert!(session.busses.is_empty());
+    }
+
+    /// An input pair another track records any of, and an output path another track plays through, say so.
+    #[test]
+    fn taken_input_pairs_and_output_paths_say_that_another_track_uses_them() {
+        let _palette = crate::theme::lock_test_palette();
+        for (input, open, taken, free) in [(true, "In 1-2", "In 2-3", "In 5-6"), (false, "Output", "Cue", "Spare")] {
+            let mut engine = soundcraft_engine::Engine::default();
+            for name in ["Cue", "Spare"] {
+                engine.execute("setup.io", &json!({"action": "create_output", "name": name, "first_channel": 4})).unwrap();
+            }
+            engine.execute("track.new", &json!({"format": "stereo"})).unwrap();
+            engine.execute("track.new", &json!({"format": "mono"})).unwrap();
+            let (id, other) = (engine.session().tracks[0].id, engine.session().tracks[1].id);
+            engine.execute("track.input", &json!({"track": other.0, "input": "In 3", "hardware": true})).unwrap();
+            engine.execute("track.output", &json!({"track": other.0, "output": "cue"})).unwrap();
+            let app = SoundApp::new(engine, None, Services::default());
+            let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
+                move |ui, app: &mut SoundApp| {
+                    let button = ui.button("Choose path");
+                    egui::Popup::menu(&button)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| route_menu(app, ui, id, input, 8));
+                },
+                app,
+            );
+            crate::fonts::install(&h.ctx, false);
+            h.run();
+            h.get_by_label("Choose path").click();
+            h.run();
+            if !input {
+                h.get_by_label(open).click();
+                h.run();
+            }
+            let described = |label: &str| h.get_by_label(label).accesskit_node().description().is_some();
+            assert!(described(taken), "{taken}");
+            assert!(!described(free), "{free}");
+        }
     }
 
     #[test]
@@ -347,6 +539,10 @@ mod tests {
             {
                 h.get_by_label(button).click();
                 h.run();
+                if !input {
+                    h.get_by_label("Output").click();
+                    h.run();
+                }
                 assert!(h.query_by_label(&last).is_none_or(|node| node.rect().top() >= 290.0), "{last} is beyond the initial viewport");
                 h.hover_at(h.get_by_label(first).rect().center());
                 h.run();

@@ -15,6 +15,8 @@ pub(crate) struct HostState {
     pub callback: AtomicBool,
     pub latency_changed: AtomicBool,
     pub params_rescan: AtomicBool,
+    /// Whether the plugin is active, and whose turn it is to say so.
+    pub activation: super::activation::Activation,
     /// `clap_host_state.mark_dirty`.
     pub dirty: AtomicBool,
     /// `clap_host_gui` requests, serviced by the editor's `idle` on the main thread.
@@ -41,6 +43,7 @@ impl Default for HostState {
             callback: AtomicBool::new(false),
             latency_changed: AtomicBool::new(false),
             params_rescan: AtomicBool::new(false),
+            activation: super::activation::Activation::default(),
             dirty: AtomicBool::new(false),
             gui_closed: AtomicBool::new(false),
             gui_destroyed: AtomicBool::new(false),
@@ -67,14 +70,23 @@ impl HostState {
         }
     }
 
-    /// Tells the plugin the size `width`×`height` it requested, through `set_size` (returning its
-    /// answer). A request for that same size made during the call is the plugin echoing the size
-    /// back (a plugin answering `set_size` with `request_resize`): it is dropped, whatever the
-    /// answer, or every `idle` would apply it and ask again. A request for another size, or one
-    /// made after the call (a retry), stays.
-    pub(super) fn tell_size(&self, width: u32, height: u32, set_size: impl FnOnce() -> bool) -> bool {
+    /// Tells the plugin the size `width`×`height`, through `set_size` (returning its answer). A
+    /// request for that same size made during the call is the plugin echoing the size back (a
+    /// plugin answering `set_size` with `request_resize`): it is dropped, whatever the answer, or
+    /// every `idle` would apply it and ask again. A request for that size already waiting before
+    /// the call is the plugin's own: it is dropped only when the plugin took the size (the request
+    /// is met); when it declined (a plugin that thinks it is already that size), the next `idle`
+    /// still applies it, but only for a `user` resize. When `idle` itself applies a request
+    /// (`user` false), the host has just resized the window to that size, so a matching request
+    /// that arrived in between is met whatever the plugin answers, and is dropped too. A request
+    /// for another size, or one made after the call (a retry), stays.
+    pub(super) fn tell_size(&self, width: u32, height: u32, user: bool, set_size: impl FnOnce() -> bool) -> bool {
+        let size = packed(width, height);
+        let waiting = user && self.gui_resize.load(Ordering::Relaxed) == size;
         let answer = set_size();
-        let _ = self.gui_resize.compare_exchange(packed(width, height), 0, Ordering::Relaxed, Ordering::Relaxed);
+        if answer || !waiting {
+            let _ = self.gui_resize.compare_exchange(size, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
         answer
     }
 }
@@ -312,7 +324,7 @@ mod tests {
     fn a_size_echoed_from_set_size_is_dropped() {
         let host = HostState::default();
         for answer in [true, false] {
-            let told = host.tell_size(800, 600, || {
+            let told = host.tell_size(800, 600, true, || {
                 host.request_resize(800, 600);
                 answer
             });
@@ -326,14 +338,28 @@ mod tests {
     #[test]
     fn a_retry_or_another_size_is_kept() {
         let host = HostState::default();
-        assert!(!host.tell_size(800, 600, || false));
+        assert!(!host.tell_size(800, 600, true, || false));
         host.request_resize(800, 600);
         assert_eq!(host.gui_resize.load(Ordering::Relaxed), packed(800, 600), "a retry after the call");
         host.gui_resize.store(0, Ordering::Relaxed);
-        host.tell_size(800, 600, || {
+        host.tell_size(800, 600, true, || {
             host.request_resize(900, 700);
             true
         });
         assert_eq!(host.gui_resize.load(Ordering::Relaxed), packed(900, 700), "another size during the call");
+    }
+
+    /// When `idle` applies a request, a matching one that arrived after `idle` took the slot is
+    /// met by that same resize: it is dropped even if the plugin declines, so the next `idle` does
+    /// not resize again. A user resize keeps it on a decline.
+    #[test]
+    fn an_idle_resize_drops_a_matching_request_even_when_declined() {
+        let host = HostState::default();
+        host.request_resize(800, 600);
+        assert!(!host.tell_size(800, 600, false, || false));
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), 0, "idle: met by the resize just applied");
+        host.request_resize(800, 600);
+        assert!(!host.tell_size(800, 600, true, || false));
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), packed(800, 600), "user: kept for the next idle");
     }
 }

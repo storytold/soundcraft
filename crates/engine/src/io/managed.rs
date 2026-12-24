@@ -6,7 +6,7 @@
 //! unverified MXF lookup searches them. Saved digests can use the last scan.
 
 mod verified;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -28,6 +28,13 @@ pub struct Settings {
     pub folders: Vec<PathBuf>,
     /// The folder to play from when several hold the same recording.
     pub preferred: Option<PathBuf>,
+    /// The folder recordings are made in, instead of the session's own.
+    pub record_to: Option<PathBuf>,
+    /// Where the drive of each folder was mounted when it was last seen, for the folders on a
+    /// drive mounted in a folder ([`super::mount_of`]). An unplugged drive can leave that mount point
+    /// behind as an ordinary folder on the system disk, which this tells from the Media Folder.
+    /// SoundCraft fills it in: `media.configure` ignores what it is given here.
+    pub mounts: BTreeMap<PathBuf, PathBuf>,
 }
 
 fn error(e: impl std::fmt::Display) -> EngineError {
@@ -36,6 +43,14 @@ fn error(e: impl std::fmt::Display) -> EngineError {
 
 impl Settings {
     pub fn validate(&self) -> Result<()> {
+        self.validate_search()?;
+        if let Some(folder) = &self.record_to {
+            file_access::check_write(folder).map_err(error)?;
+        }
+        Ok(())
+    }
+
+    fn validate_search(&self) -> Result<()> {
         for folder in &self.folders {
             if !folder.is_absolute() || folder.components().any(|p| p == Component::ParentDir) {
                 return Err(error(format!("{}: a Media Folder needs a full path", folder.display())));
@@ -45,7 +60,68 @@ impl Settings {
         if self.preferred.as_ref().is_some_and(|p| !self.folders.contains(p)) {
             return Err(error("the preferred folder must be one of the Media Folders"));
         }
+        if self.record_to.as_ref().is_some_and(|folder| !self.folders.contains(folder)) {
+            return Err(error("the recording folder must be one of the Media Folders"));
+        }
         Ok(())
+    }
+
+    /// An error unless `folder` is a Media Folder in use that audio can be written to now.
+    pub(crate) fn check_destination(&self, folder: &Path) -> Result<()> {
+        if !self.enabled || !self.folders.iter().any(|f| f == folder) {
+            return Err(error(format!("{}: not one of the Media Folders in use", folder.display())));
+        }
+        super::check_folder(folder)?;
+        if let Some(folder) = self.away_at(folder) {
+            return Err(error(format!(
+                "the Media Folder isn't connected: {}. Its drive is away and left a folder with the same name on this computer. Connect the drive. If it still isn't found, move that folder somewhere else and connect the drive again. Or, to use the folder that is there now, remove it from the Media Folders and add it again",
+                folder.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether Media Folder `folder` was on a drive that isn't mounted now, whatever is at its
+    /// path. A folder never seen on one is taken as it is, unless it is inside one whose drive is
+    /// away: then it is part of what that drive left behind.
+    pub(crate) fn drive_away(&self, folder: &Path) -> bool {
+        self.away_at(folder).is_some()
+    }
+
+    /// The Media Folder whose drive is away, `folder` or the innermost one around it that was seen on
+    /// a drive, by its name or by where a link leads. That one is removed and added again to use what is there now.
+    fn away_at(&self, folder: &Path) -> Option<&PathBuf> {
+        let here = super::resolved(folder);
+        let around =
+            self.mounts.iter().map(|(f, mount)| (f, super::resolved(f), mount)).filter(|(f, at, _)| folder.starts_with(f) || here.starts_with(at));
+        let (at, _, mount) = around.max_by_key(|(f, at, _)| (at.components().count(), *f == folder))?;
+        if super::mount_of(mount).as_ref() == Some(mount) {
+            return None;
+        }
+        // Another drive can be mounted inside the folder that was left behind.
+        let other = at != folder && super::mount_of(folder).is_some_and(|m| m.starts_with(mount));
+        (!other).then_some(at)
+    }
+
+    /// Remember the drive Media Folder `folder` is on, for [`Settings::drive_away`]. While that
+    /// drive is away, what is remembered stays.
+    pub fn remember_drive(&mut self, folder: &Path) {
+        if !self.drive_away(folder)
+            && let Some(mount) = super::mount_of(folder)
+        {
+            self.mounts.insert(folder.to_owned(), mount);
+        }
+    }
+
+    /// These settings, checked, to use instead of `old`. The drives of the folders in both stay
+    /// remembered; a folder that is new is taken as it is now.
+    pub fn replacing(mut self, old: &Settings) -> Result<Settings> {
+        self.validate()?;
+        self.mounts = old.mounts.iter().filter(|(f, _)| self.folders.contains(f)).map(|(f, m)| (f.clone(), m.clone())).collect();
+        for folder in self.folders.clone() {
+            self.remember_drive(&folder);
+        }
+        Ok(self)
     }
 
     /// Whether `path` is inside a Media Folder that is in use.
@@ -53,10 +129,54 @@ impl Settings {
         self.enabled && super::canonical_path(path).is_ok_and(|path| self.holds_resolved(&path))
     }
 
+    /// [`Settings::holds`], also for a folder that isn't there yet, and for a Media Folder that
+    /// isn't: each is then placed in the folder it would be made in. A Media Folder that automation
+    /// may not look at counts as holding it, as it might; one on a drive that isn't there doesn't.
+    /// A Media Folder that isn't there counts when its last name differs only in case, as on a
+    /// file system that ignores it it would be the same folder.
+    pub(crate) fn would_hold(&self, folder: &Path) -> bool {
+        let place = |p: &Path| super::canonical_path(p).ok().or_else(|| Some(super::canonical_path(p.parent()?).ok()?.join(p.file_name()?)));
+        // A folder that isn't there has the case it was written in, and where names don't differ by
+        // case it may be another spelling of the one asked about: it counts then too.
+        let within = |at: &Path, f: &Path| {
+            if super::canonical_path(f).is_ok() {
+                return place(f).is_some_and(|f| at.starts_with(f));
+            }
+            place(f).is_some_and(|f| {
+                let (Some(parent), Some(name)) = (f.parent(), f.file_name()) else { return at.starts_with(&f) };
+                let same = |a: &std::ffi::OsStr| a == name || a.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase();
+                at.strip_prefix(parent).ok().and_then(|rest| rest.components().next()).is_some_and(|first| same(first.as_os_str()))
+            })
+        };
+        self.enabled && place(folder).is_some_and(|at| self.folders.iter().any(|f| file_access::check_read(f).is_err() || within(&at, f)))
+    }
+
     /// [`Settings::holds`] for a path that is already real (links followed): it isn't checked
-    /// again as text, where a mapped drive's real path names its share.
+    /// again as text, where a mapped drive's real path names its share. What is in the folder a
+    /// drive that is away left behind isn't in the Media Folder, nor in one around it.
     fn holds_resolved(&self, resolved: &Path) -> bool {
-        self.enabled && self.folders.iter().any(|f| super::canonical_path(f).is_ok_and(|f| resolved.starts_with(f)))
+        self.enabled && self.around(resolved).is_some_and(|f| !self.drive_away(f))
+    }
+
+    /// The innermost Media Folder around `resolved`, a real path.
+    fn around(&self, resolved: &Path) -> Option<&PathBuf> {
+        self.folders
+            .iter()
+            .filter_map(|f| super::canonical_path(f).ok().filter(|real| resolved.starts_with(real)).map(|real| (real, f)))
+            .max_by_key(|(real, _)| real.components().count())
+            .map(|(_, f)| f)
+    }
+
+    /// Whether `path` is in the folder left at a Media Folder's path by its drive, which is away.
+    pub(crate) fn left_behind(&self, path: &Path) -> bool {
+        self.enabled
+            && !self.mounts.is_empty()
+            && super::canonical_path(path).ok().and_then(|path| self.around(&path)).is_some_and(|f| self.drive_away(f))
+    }
+
+    /// The Media Folder the catalog lists the file at `path` under: the innermost one around it.
+    fn folder_of(&self, path: &Path) -> Option<&PathBuf> {
+        self.folders.iter().filter(|f| path.starts_with(f)).max_by_key(|f| f.components().count())
     }
 }
 
@@ -164,18 +284,26 @@ impl Finder {
     /// allocating a decoded buffer or building a streamed waveform overview.
     pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), rate, false, Some(src.frames))?;
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), Want::streamed(rate), Some(src.frames))?;
         check_source(src, path, rate, loaded)
     }
 
-    pub(crate) fn load_candidate(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
+    pub(crate) fn load_candidate(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, want: Want<'_>) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), rate, whole, None)?;
-        check_source(src, path, rate, loaded)
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), want, None)?;
+        check_source(src, path, want.rate, loaded)
     }
 
     pub(crate) fn enabled(&self) -> bool {
         self.settings.enabled
+    }
+
+    /// Whether the Media Folders hold a verified copy of the identified recording `src`: the lookup
+    /// that opening a session makes when the saved path fails. Unlike [`Finder::new`], it isn't put
+    /// off for a host that searches in the background after opening.
+    pub(crate) fn holds(e: &Engine, src: &Source) -> bool {
+        let mut finder = Self::base(e);
+        finder.enabled() && src.media_identity.as_ref().is_some_and(|identity| finder.find(identity, src.reference.digest).is_ok())
     }
 
     /// A verified copy of the recording, and its digest. With `expected`, only those exact bytes
@@ -187,12 +315,14 @@ impl Finder {
     /// A rejected AAF hint survives in the session path, even outside the catalog.
     /// It can veto a substitution, never supply playback outside the Media Folders.
     /// A hint refused by the host path resolver is absent. Never open its raw text.
+    /// What a drive that is away left at the saved path isn't the recording, so it vetoes nothing.
     pub(crate) fn find_saved(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>, saved: Option<&Path>) -> Result<(PathBuf, [u8; 32])> {
         let (path, digest) = self.find(identity, expected)?;
         if expected.is_none()
             && let MediaIdentity::Mxf { file_package_umid, .. } = identity
             && let Some(saved) = saved
             && path != saved
+            && !self.settings.left_behind(saved)
         {
             file_access::check_read(saved).map_err(error)?;
             if saved.try_exists().map_err(error)? {
@@ -218,22 +348,50 @@ impl Finder {
         Ok((path, digest))
     }
 
+    /// The file at `path`, when it holds the MXF recording `identity` names. `None` when it isn't
+    /// that recording: there is no path, nothing is there, it isn't an MXF or it holds another
+    /// recording. An error when the path may not be read, or a file there can't be, so the caller
+    /// can't tell whether it is the recording.
+    fn open_recording(&self, identity: &MediaIdentity, path: &Path) -> Result<Option<super::RegularFile>> {
+        let MediaIdentity::Mxf { file_package_umid, .. } = identity else { return Ok(None) };
+        // An AAF hint the host refused to look up is empty.
+        if path.as_os_str().is_empty() {
+            return Ok(None);
+        }
+        let file = match self.open_candidate(path) {
+            Ok(file) => file,
+            // Gone, or a link to nothing, by the time it was opened. A path that may not be read
+            // isn't looked up again: its refusal stands.
+            Err(_) if file_access::check_read(path).is_ok() && matches!(path.try_exists(), Ok(false)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        match mxf::open(&file) {
+            Ok(mxf) => Ok(mxf.op_atom_track_by_package(file_package_umid, TrackKind::Sound).map(|_| file)),
+            Err(mxf::Error::Io(err)) => Err(error(format!("{}: {err}", path.display()))),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// A verified copy of the recording in the Media Folders, for when the file at `path` could not
+    /// be loaded. If that file is the same recording, the copy must hold the same bytes. If it
+    /// can't even be read, there is no telling, so no copy is taken.
+    pub(crate) fn find_instead_of(&mut self, identity: &MediaIdentity, path: &Path) -> Result<(PathBuf, [u8; 32])> {
+        if let Some(file) = self.open_recording(identity, path)? {
+            self.check_copies(identity, path, || file_digest(file))?;
+        }
+        self.find(identity, None)
+    }
+
     /// Where the recording is now: at `path`, or in the Media Folders. No audio is decoded.
     pub(crate) fn peek(&mut self, identity: &MediaIdentity, path: &Path) -> Result<PathBuf> {
-        let there = self.open_candidate(path).and_then(|file| {
-            let MediaIdentity::Mxf { file_package_umid, .. } = identity else { return Err(error("not an MXF recording")) };
-            let mxf = mxf::open(&file).map_err(error)?;
-            mxf.op_atom_track_by_package(file_package_umid, TrackKind::Sound).ok_or_else(|| error("wrong MXF package"))?;
-            Ok(file)
-        });
-        match there {
-            Ok(file) => {
+        match self.open_recording(identity, path)? {
+            Some(file) => {
                 // Only hash the hint when there are catalog entries to compare.
                 self.check_copies(identity, path, || file_digest(file))?;
                 Ok(path.to_owned())
             }
-            _ if self.enabled() => self.find(identity, None).map(|(path, _)| path),
-            _ => Err(error(format!("{}: not found", path.display()))),
+            None if self.enabled() => self.find(identity, None).map(|(path, _)| path),
+            None => Err(error(format!("{}: not found", path.display()))),
         }
     }
 
@@ -266,7 +424,7 @@ impl Finder {
             let open = || -> Result<Catalog> {
                 let (mut catalog, kept) = open_catalog(self.index.as_deref())?;
                 if !kept || unverified {
-                    self.settings.validate()?;
+                    self.settings.validate_search()?;
                     catalog.scan(&self.settings.folders, ScanMode::Incremental, || false).map_err(error)?;
                 }
                 Ok(catalog)
@@ -279,7 +437,10 @@ impl Finder {
         let candidates = catalog.lookup(key(identity)).map_err(error)?.candidates;
         // A folder removed since the last search is out of it at once.
         let listed = |root: &Path| self.settings.folders.iter().any(|f| f.components().eq(root.components()));
-        let candidates: Vec<_> = candidates.into_iter().filter(|c| listed(&c.root) && c.media.kind == MediaKind::Audio).collect();
+        // What a drive that is away left at its path was searched too, but isn't the Media Folder's.
+        // A copy last seen on the drive itself is offline, and stays known.
+        let left_behind = |c: &Candidate| c.availability != Availability::Offline && self.settings.drive_away(&c.root);
+        let candidates: Vec<_> = candidates.into_iter().filter(|c| listed(&c.root) && c.media.kind == MediaKind::Audio && !left_behind(c)).collect();
         if unverified && let Some(copy) = candidates.iter().find(|c| matches!(c.availability, Availability::Stale | Availability::Unavailable(_))) {
             return Err(error(format!("conflict: {} could not be verified. Scan the Media Folders again", copy.path.display())));
         }
@@ -348,11 +509,29 @@ pub(crate) fn linked_cost(frames: u64) -> Option<u64> {
     Some(cache + verification + overview + hashes)
 }
 
+/// How a linked file is to be loaded.
+#[derive(Clone, Copy)]
+pub(crate) struct Want<'a> {
+    /// The session's sample rate.
+    pub rate: u32,
+    /// Decode it into memory, however long it is.
+    pub whole: bool,
+    /// Where its overview is kept when it plays from disk; `None` builds it each time.
+    pub overviews: Option<&'a super::overviews::Overviews>,
+}
+
+impl Want<'_> {
+    /// Played from disk when it is long, with nothing kept.
+    pub(crate) fn streamed(rate: u32) -> Self {
+        Want { rate, whole: false, overviews: None }
+    }
+}
+
 /// Verify and decode from one handle. A linked file always has a digest after import,
 /// even when there is no embedded identity to check or look up in the catalog.
-pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
+pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Option<[u8; 32]>, want: Want<'_>) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
-    load_open(super::open_regular(path)?, path, identity, expected, rate, whole, None)
+    load_open(super::open_regular(path)?, path, identity, expected, want, None)
 }
 
 fn load_open(
@@ -360,11 +539,12 @@ fn load_open(
     path: &Path,
     identity: Option<&MediaIdentity>,
     expected: Option<[u8; 32]>,
-    rate: u32,
-    whole: bool,
+    Want { rate, whole, overviews }: Want<'_>,
     aaf_frames: Option<u64>,
 ) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
+    let store = overviews.and_then(|o| Some((file.try_clone().ok()?, o.file_of(path))));
+    let keep = store.as_ref().map(|(audio, store)| soundcraft_mix::Keep { audio, store });
     let (verified, digest) = verified::Verified::new(file).map_err(|e| fail(&e))?;
     if expected.is_some_and(|d| d != digest) {
         return Err(fail(&"its audio changed since the session was saved"));
@@ -393,9 +573,15 @@ fn load_open(
             }
             if !whole && rate == sample_rate && frames as u64 >= threshold && frames > 0 {
                 // op_atom_track_by_package requires exactly one mono sound track.
-                let audio = soundcraft_mix::open_streamed_mono(path, rate, frames as u64, move |start, len| {
-                    file.read_pcm(&bytes, 0, start, len).map_err(|e| e.to_string())?.pop().ok_or_else(|| "missing mono audio".to_string())
-                })
+                let audio = soundcraft_mix::open_streamed_mono(
+                    path,
+                    rate,
+                    frames as u64,
+                    move |start, len| {
+                        file.read_pcm(&bytes, 0, start, len).map_err(|e| e.to_string())?.pop().ok_or_else(|| "missing mono audio".to_string())
+                    },
+                    keep,
+                )
                 .map_err(|e| fail(&e))?;
                 return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0) });
             }
@@ -424,7 +610,7 @@ fn load_open(
                 && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
                 && info.codec == craft_audio::CodecId::Pcm
             {
-                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec)
+                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, keep)
                     .map_err(|e| fail(&e))?
                     .ok_or_else(|| fail(&"cannot stream recording"))?;
                 return Ok(Loaded { audio, digest, metadata });
@@ -452,9 +638,9 @@ fn load_open(
 
 /// [`load`] for a source of a session at `rate`: the recording must be as long and wide as the
 /// one the session used.
-pub(crate) fn load_source(src: &Source, path: &Path, rate: u32, whole: bool) -> Result<Loaded> {
-    let loaded = load(path, src.media_identity.as_ref(), src.reference.digest, rate, whole)?;
-    check_source(src, path, rate, loaded)
+pub(crate) fn load_source(src: &Source, path: &Path, want: Want<'_>) -> Result<Loaded> {
+    let loaded = load(path, src.media_identity.as_ref(), src.reference.digest, want)?;
+    check_source(src, path, want.rate, loaded)
 }
 
 fn check_source(src: &Source, path: &Path, rate: u32, loaded: Loaded) -> Result<Loaded> {
@@ -502,14 +688,13 @@ impl Refresh {
         if !e.media_catalog.enabled {
             return Err(error("turn on the Media Catalog in Preferences first"));
         }
-        e.media_catalog.validate()?;
+        e.media_catalog.validate_search()?;
         let s = e.session();
         let missing = s.sources.iter().filter(|src| src.media_identity.is_some() && !s.pool.contains(src.id)).cloned().collect();
         // apply() also restores audio in saved and historical sessions. Undo can bring a
-        // cleared Sampler back, and the instrument needs the full buffer; so can a cancelled
-        // drag, with the history it puts back.
-        let samples =
-            std::iter::once(s).chain(e.kept_docs()).flat_map(|doc| doc.tracks.iter()).filter_map(|t| t.instrument.as_ref()?.sample).collect();
+        // cleared Sampler back, and the instrument needs the full buffer (as an IR Reverb does of
+        // its response); so can a cancelled drag, with the history it puts back.
+        let samples = std::iter::once(s).chain(e.kept_docs()).flat_map(|doc| doc.tracks.iter()).flat_map(crate::plugin_sources).collect();
         Ok(Self {
             session_path: e.path.as_deref().map(PathBuf::from),
             settings: e.media_catalog.clone(),
@@ -529,8 +714,14 @@ impl Refresh {
 
     fn scan(self, mut cancelled: impl FnMut() -> bool) -> Result<Refreshed> {
         let (mut catalog, _) = open_catalog(self.index.as_deref())?;
+        // Every Media Folder is given, also one whose drive is away: the catalog forgets the others.
         let report = catalog.scan(&self.settings.folders, ScanMode::Incremental, &mut cancelled).map_err(error)?;
-        let files = catalog.inventory().map_err(error)?;
+        let mut files = catalog.inventory().map_err(error)?;
+        let mut offline = report.offline_roots;
+        // These were searched as they are now: what was found is what the drive left behind.
+        let away: Vec<_> = self.settings.folders.iter().filter(|f| self.settings.drive_away(f) && !offline.contains(f)).cloned().collect();
+        files.retain(|(_, path, _)| !self.settings.folder_of(path).is_some_and(|f| away.contains(f)));
+        offline.extend(away);
         let files = files.into_iter().map(|(_, path, m)| MediaFile { path, audio: m.kind == MediaKind::Audio, codec: m.codec }).collect();
         let mut finder = Finder { settings: self.settings, index: self.index, catalog: Some(Ok(catalog)), scanned: true, import_root: None };
         let mut found = Vec::new();
@@ -564,7 +755,9 @@ impl Refresh {
                     finder
                         .find_saved(identity, src.reference.digest, saved.as_deref())
                         .and_then(|(path, digest)| {
-                            finder.load_candidate(&src, &path, Some(digest), self.rate, whole).map(|l| (path, l.digest, l.audio))
+                            finder
+                                .load_candidate(&src, &path, Some(digest), Want { rate: self.rate, whole, overviews: None })
+                                .map(|l| (path, l.digest, l.audio))
                         })
                         .map_err(|err| err.to_string())
                 })
@@ -574,7 +767,7 @@ impl Refresh {
         Ok(Refreshed {
             files,
             rejected: report.rejected.into_iter().map(|(p, why)| format!("{}: {why}", p.display())).collect(),
-            offline: report.offline_roots,
+            offline,
             rate: self.rate,
             found,
         })
@@ -652,6 +845,22 @@ mod tests {
     }
 
     #[test]
+    fn a_path_that_may_not_be_read_is_not_taken_for_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (inside, outside) = (dir.path().join("inside"), dir.path().join("outside"));
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let roots = file_access::AutomationRoots::new(&[&inside], &[]).unwrap();
+        let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
+        let finder = Finder::new(&Engine::default());
+        file_access::confine(roots.as_ref(), || {
+            assert!(finder.open_recording(&identity, &outside.join("take.mxf")).is_err());
+            assert!(finder.open_recording(&identity, &inside.join("take.mxf")).unwrap().is_none());
+            assert!(finder.open_recording(&identity, Path::new("")).unwrap().is_none());
+        });
+    }
+
+    #[test]
     fn linked_cost_switches_with_the_mxf_reader() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("threshold.mxf");
@@ -694,7 +903,7 @@ mod tests {
         let direct = if selected.ends_with("copy.mxf") { &path } else { &copy };
         assert!(finder.agrees(identity, direct, digest).is_err());
         assert!(finder.find(identity, None).is_err());
-        let err = finder.load_candidate(&src, &selected, Some(digest), 48_000, false).err().unwrap();
+        let err = finder.load_candidate(&src, &selected, Some(digest), Want::streamed(48_000)).err().unwrap();
         assert!(err.to_string().contains("audio changed"), "{err}");
     }
 }

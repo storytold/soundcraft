@@ -8,53 +8,50 @@ use crate::widgets::{
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 mod drop_notice;
 mod insert_drag;
+mod instrument_drag;
 mod modifiers;
 mod output;
 mod plugin_menu;
 mod route_context;
 mod routing;
+mod send_drag;
 mod sends;
 mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
+pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{free_bus_name, input_name, output_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
-pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window};
-pub(crate) use slots::{finish_bypass_gesture, gesture_holds_merge, insert_slot, instrument_slot};
+pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
+pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, insert_slot, instrument_slot, shown_name};
 
 pub fn strip_width(narrow: bool) -> f32 {
     if narrow { 64.0 } else { 98.0 }
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    // The Edit window's status line is not on screen here, so a status (a warning or an error) shows here too.
+    // A long one (a long file name) wraps, so a narrow window shows it, up to three lines: the
+    // strips stay in view, and all of it is on hover.
     if !app.ui.status.is_empty() {
         let t = Tokens::current();
-        // Wrapped to the window, so a long summary (skip reasons) stays readable at the narrowest size.
-        let galley = status_galley(ui, &app.ui.status, (ui.available_width() - 20.0).max(40.0), t.text_dim);
+        let wrap = (ui.available_width() - 20.0).max(40.0);
+        let galley = crate::edit_window::status_galley(ui, &app.ui.status, wrap, 3);
         let height = (galley.size().y + 8.0).max(22.0);
         egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
             let r = ui.max_rect();
-            ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+            crate::edit_window::status_line(app, ui, pos2(r.min.x + 10.0, r.center().y), galley);
         });
     }
     crate::docking::show(app, ui, crate::MainWindow::Mix);
-}
-
-/// The status line's text (as the Edit window has it, under its strips: the last message, such as
-/// what inserting on many tracks did and skipped) wrapped to `width`. egui's layout cache keeps it
-/// between passes and drops it when the font atlas is rebuilt, which a galley kept here would not see.
-fn status_galley(ui: &Ui, status: &str, width: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
-    let mut text = status.to_owned();
-    soundcraft_model::truncate_chars(&mut text, 4 * soundcraft_model::MAX_NAME_CHARS);
-    ui.painter().layout(text, regular(11.0), color, width)
 }
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can
@@ -64,10 +61,13 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
     let id = separate_viewport();
-    ctx.show_viewport_immediate(id, builder, |ui, _class| {
+    ctx.show_viewport_immediate(id, builder, |ui, class| {
         ui.set_style(ui.ctx().global_style());
-        // Control gestures go to the main window; a key the host injects here marks the pass itself.
-        crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
+        // Embedded viewports share the root pass, which already dispatched clipboard chords.
+        // Only a native viewport has its own event stream and needs its own conversion.
+        if class != egui::ViewportClass::EmbeddedWindow {
+            crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
+        }
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
@@ -125,7 +125,8 @@ const BODY_SHADE: f32 = 0.06;
 /// The least height of a strip's body before its controls are measured.
 const MIN_STRIP_H: f32 = 560.0;
 /// How far in from the strips' edges the outermost frame's line runs, and how much further in each nested frame's
-/// line runs: the lines stay in the margin round a strip's controls, never across them. With Track Color shown, the
+/// line runs: the lines stay in the margin round a strip's controls, never across them. A frame's side line steps
+/// in only for the lines of other frames down the same strip edge, see [`placed_runs`]. With Track Color shown, the
 /// top and bottom lines run instead along the colour bands' rows, each in the row of its folder's colour.
 const FRAME_INSET: f32 = FRAME_STROKE / 2.0;
 const FRAME_STEP: f32 = FRAME_STROKE + GUTTER;
@@ -133,9 +134,10 @@ const FRAME_STROKE: f32 = 1.5;
 /// The dark line between a colour band's folder rows, and round a nested frame, so neighbouring colours that are
 /// alike still read apart.
 const GUTTER: f32 = 1.0;
-/// How many nesting levels' lines the 4 pt margin holds. Past that, every folder still gets its outline: a strip
-/// nested deeper is wider by one [`FRAME_STEP`] each side per extra level, so its controls keep their width, and the
-/// strips' controls start one step lower per level the deepest strip has past this, so their rows still line up.
+/// How many frame lines the 4 pt margin holds side by side. Past that, every folder still gets its outline, and no
+/// strip moves or widens: the side lines of the deeper frames down one strip edge share the innermost of these slots
+/// (see [`placed_runs`]), and the strips' controls start one step lower per level the deepest strip has past this, so
+/// the top and bottom lines each keep their own row and their rows still line up.
 const MARGIN_LEVELS: usize = 2;
 /// The margin between a strip's edges and its controls.
 const STRIP_MARGIN: f32 = 4.0;
@@ -227,15 +229,13 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 ui.ctx().request_repaint();
             }
             if levels > 0 {
-                for level in 0..levels {
-                    for frame in folder_frames(&ids, &chains, &folders, &columns, level, color) {
-                        folder_frame(ui, &tracks, &frame);
-                    }
+                for frame in folder_frames(&ids, &chains, &folders, &columns, levels, color) {
+                    folder_frame(ui, &tracks, &frame);
                 }
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
             if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
-                let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+                let _ = crate::dialogs::open_or_refuse(app, "track.new");
             }
             drawn
         });
@@ -268,8 +268,11 @@ fn reveal_focused_control(ui: &Ui, strips: Rect, drawn: &[StripLayout]) {
 /// or only its strip when it is closed or empty, or only members when another strip parts them from the folder's.
 struct FolderFrame {
     folder: TrackId,
-    /// How many folders this one is nested in: deeper frames are drawn further in, inside their parents'.
+    /// How many folders this one is nested in: deeper frames' top and bottom lines are drawn further in, inside their
+    /// parents'.
     level: usize,
+    /// The margin slots its left and right lines take, see [`placed_runs`].
+    slots: (usize, usize),
     /// The frame's outline, inset from the strips it encloses.
     rect: Rect,
     /// The member strips it encloses, in order, the folder's own left out. The first tells apart two frames of one
@@ -277,23 +280,65 @@ struct FolderFrame {
     members: Vec<TrackId>,
 }
 
-/// The frames of folders nested `level` deep: each folder's strip with the run of its members' strips beside it, as
-/// one block with no line between them; a closed folder's frame holds only its strip. Members parted from their
-/// folder's strip by another strip get a frame of their own.
-fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], columns: &[Rect], level: usize, bands: bool) -> Vec<FolderFrame> {
-    let side = FRAME_INSET + FRAME_STEP * level as f32;
-    // On the bands, a frame's line runs along the row of its folder's colour, see [`band_line`].
-    let ends = if bands { band_line(level) } else { side };
-    frame_runs(ids, chains, folders, level)
+/// The frames of folders nested up to `levels` deep, outermost first: each folder's strip with the run of its
+/// members' strips beside it, as one block with no line between them; a closed folder's frame holds only its strip.
+/// Members parted from their folder's strip by another strip get a frame of their own.
+fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], columns: &[Rect], levels: usize, bands: bool) -> Vec<FolderFrame> {
+    placed_runs(ids, chains, folders, levels)
         .into_iter()
-        .filter_map(|run| {
+        .filter_map(|PlacedRun { run, level, left, right }| {
+            // Every frame's top and bottom lines have a row of their own, one step in per level: the room past the
+            // margin is kept over and under the controls. On the bands, a frame's line runs along the row of its
+            // folder's colour, see [`band_line`].
+            let ends = if bands { band_line(level) } else { FRAME_INSET + FRAME_STEP * level as f32 };
             let (first, last) = (columns.get(run.start)?, columns.get(run.end - 1)?);
-            let rect = Rect::from_min_max(first.min, pos2(last.max.x, first.max.y.max(last.max.y))).shrink2(vec2(side, ends));
+            let rect = Rect::from_min_max(
+                pos2(first.min.x + slot_inset(left), first.min.y + ends),
+                pos2(last.max.x - slot_inset(right), first.max.y.max(last.max.y) - ends),
+            );
             let members =
                 (run.start..run.end).filter(|i| member(chains, *i, level) == Some(run.folder)).filter_map(|i| ids.get(i).copied()).collect();
-            Some(FolderFrame { folder: run.folder, level, rect, members })
+            Some(FolderFrame { folder: run.folder, level, slots: (left, right), rect, members })
         })
         .collect()
+}
+
+/// How far in from a strip's edge a frame line in margin slot `slot` runs.
+fn slot_inset(slot: usize) -> f32 {
+    FRAME_INSET + FRAME_STEP * slot.min(MARGIN_LEVELS - 1) as f32
+}
+
+/// A folder's run of strips, nested `level` deep, and the margin slots its left and right lines take.
+struct PlacedRun {
+    run: FrameRun,
+    level: usize,
+    left: usize,
+    right: usize,
+}
+
+/// The frame runs of folders nested up to `levels` deep, outermost first, each with the slots its side lines take in
+/// the margin. A line takes the slot outside it only when the line of a frame round it runs down the same strip edge,
+/// so the lines down one edge sit outermost first, side by side, and a nested frame that starts or ends on a strip of
+/// its own has its line at the strip's edge. The margin holds [`MARGIN_LEVELS`] slots; deeper lines down an edge share
+/// the innermost, each frame drawn over its parents', so every frame keeps its own top and bottom lines and the
+/// corners where they meet that edge, and no strip widens however deep the folders nest.
+fn placed_runs(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], levels: usize) -> Vec<PlacedRun> {
+    // How many frames' lines already run down each strip's left and right edge.
+    let (mut lefts, mut rights) = (vec![0_usize; ids.len()], vec![0_usize; ids.len()]);
+    let take = |count: &mut usize| {
+        let slot = (*count).min(MARGIN_LEVELS - 1);
+        *count += 1;
+        slot
+    };
+    let mut placed = Vec::new();
+    for level in 0..levels {
+        for run in frame_runs(ids, chains, folders, level) {
+            let left = lefts.get_mut(run.start).map_or(0, take);
+            let right = rights.get_mut(run.end - 1).map_or(0, take);
+            placed.push(PlacedRun { run, level, left, right });
+        }
+    }
+    placed
 }
 
 /// The strips one folder's frame encloses, by index: from `start` to before `end`, its own strip and its members'.
@@ -334,15 +379,13 @@ fn frame_runs(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], level:
 /// frame, its left line and those of the frames round it that start there too; on the last, the right lines.
 fn frame_sides(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], levels: usize) -> Vec<(f32, f32)> {
     let mut sides = vec![(0.0_f32, 0.0_f32); ids.len()];
-    for level in 0..levels {
-        let reach = FRAME_STEP * level as f32 + FRAME_STROKE;
-        for run in frame_runs(ids, chains, folders, level) {
-            if let Some(s) = sides.get_mut(run.start) {
-                s.0 = s.0.max(reach);
-            }
-            if let Some(s) = sides.get_mut(run.end - 1) {
-                s.1 = s.1.max(reach);
-            }
+    let reach = |slot: usize| slot_inset(slot) + FRAME_STROKE / 2.0;
+    for PlacedRun { run, left, right, .. } in placed_runs(ids, chains, folders, levels) {
+        if let Some(s) = sides.get_mut(run.start) {
+            s.0 = s.0.max(reach(left));
+        }
+        if let Some(s) = sides.get_mut(run.end - 1) {
+            s.1 = s.1.max(reach(right));
         }
     }
     sides
@@ -370,13 +413,18 @@ fn folder_frame(ui: &mut Ui, tracks: &std::collections::HashMap<TrackId, &Track>
     if !ui.is_rect_visible(frame.rect) {
         return;
     }
+    if frame.level > 0 {
+        // A gutter round a nested frame, between its line and its parent's: over and under it, and beside a side line
+        // that sits inside another's. A side line at the strip's edge has none beside it; that side of the gutter runs
+        // under the line, which is wider and drawn over it.
+        let gutter = Stroke::new(GUTTER, Tokens::current().border);
+        let out = (FRAME_STROKE + GUTTER) / 2.0;
+        let beside = |slot: usize| if slot > 0 { out } else { 0.0 };
+        let round = Rect::from_min_max(frame.rect.min - vec2(beside(frame.slots.0), out), frame.rect.max + vec2(beside(frame.slots.1), out));
+        ui.painter().rect_stroke(round, CornerRadius::ZERO, gutter, StrokeKind::Middle);
+    }
     let stroke = Stroke::new(FRAME_STROKE, rgb(folder.color));
     ui.painter().rect_stroke(frame.rect, CornerRadius::ZERO, stroke, StrokeKind::Middle);
-    if frame.level > 0 {
-        // A gutter round a nested frame, between its line and its parent's.
-        let gutter = Stroke::new(GUTTER, Tokens::current().border);
-        ui.painter().rect_stroke(frame.rect.expand((FRAME_STROKE + GUTTER) / 2.0), CornerRadius::ZERO, gutter, StrokeKind::Middle);
-    }
     // The node takes only the frame's top edge, the strips' empty margin over their controls, so it never sits on a
     // control's pointer area.
     let edge = Rect::from_min_max(frame.rect.min - vec2(0.0, FRAME_STROKE), pos2(frame.rect.max.x, frame.rect.min.y + FRAME_STROKE));
@@ -415,9 +463,9 @@ fn contrast(a: Color32, b: Color32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// The text colour for a folder's colour fill: black or white, whichever reads better. One of the two always
+/// The text colour for a folder's or a MIDI note's colour fill: black or white, whichever reads better. One of the two always
 /// reaches 4.5:1 on any fill (at worst about 4.58:1, on a mid grey), which the theme's near-black text doesn't.
-fn ink_on(fill: Color32) -> Color32 {
+pub(crate) fn ink_on(fill: Color32) -> Color32 {
     if contrast(fill, Color32::BLACK) >= contrast(fill, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE }
 }
 
@@ -578,7 +626,7 @@ struct StripLayout {
 /// Returns the strip's `h` tall column and the height its controls need: the sections above the fader, the fader's
 /// least height and the footer. The track sits in the folders `chain`, and frame lines run `frame_sides` in from its
 /// left and right edges. Its controls keep `deep_top` clear above and below them for the lines of folders nested past
-/// the margin, and a strip nested past it is wider by its own. With Track Color shown, the colour bands at its top and
+/// the margin; every strip is as wide, however deep it is nested. With Track Color shown, the colour bands at its top and
 /// foot take their height from the controls' area, so the fader gives it up.
 fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll_here: bool, deep_top: f32, h: f32) -> StripLayout {
     let StripPlace { chain, frame_sides, bands } = place;
@@ -586,12 +634,9 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
     let narrow = app.ui.narrow_mix;
-    // A folder's own strip sits inside its frame, so its lines are one level deeper than its chain.
-    let lines = chain.len() + usize::from(track.is_folder());
-    let deep_side = lines.saturating_sub(MARGIN_LEVELS) as f32 * FRAME_STEP;
-    let (column, _) = ui.allocate_exact_size(vec2(strip_width(narrow) + 2.0 * deep_side, h), Sense::hover());
+    let (column, _) = ui.allocate_exact_size(vec2(strip_width(narrow), h), Sense::hover());
     let color = app.ui.mix_views.iter().any(|v| v == "color");
-    let mut r = column.shrink2(vec2(deep_side, deep_top));
+    let mut r = column.shrink2(vec2(0.0, deep_top));
     if scroll_here {
         // egui stops `item_spacing` short of the edge (the scroll area's, not the strips' 1 pt),
         // which would leave a sliver of the previous strip showing.
@@ -682,12 +727,11 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
                     crate::localization::text("Input Trim"),
                     track.name
                 ));
+            let step = format!("trim:{}", id.0);
             if resp.changed() {
-                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &format!("trim:{}", id.0));
+                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &step);
             }
-            if resp.drag_stopped() || resp.lost_focus() {
-                app.engine.end_merge();
-            }
+            crate::widgets::end_value_edit(&mut app.engine, &resp, &step);
         } else if track.mixer.trim_db != 0.0 && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) {
             // No input to trim, but a trim saved on this track (by an older session) still sets its
             // level: show it, and let it go back to 0 dB, rather than change the mix unseen. The
@@ -732,27 +776,59 @@ fn readout_style(style: &mut egui::Style, text: Color32) {
     style.visuals.extreme_bg_color = Color32::TRANSPARENT;
 }
 
-/// The instrument slot.
+/// The instrument slot. Instrument and MIDI tracks, and any track already holding an instrument
+/// plugin, show it; other strips keep the row's height, an empty panel, so sections line up.
 fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
     if cx.shows("instruments") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
         inset(ui.painter(), sec, t.strip_section);
-        section_label(ui, sec, "INSTRUMENT", narrow);
-        let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
-        let slot = track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)));
-        match slot {
-            _ if track.kind == TrackKind::Instrument => instrument_slot(app, ui, track, sr),
-            Some(k) => insert_slot(app, ui, track, k, sr),
-            None if track.kind == TrackKind::Midi => {
-                ui.painter().text(sr.center(), Align2::CENTER_CENTER, crate::localization::text("MIDI in: all"), regular(9.0), t.text_dim);
-            }
-            None => {}
+        if instrument_row(app, ui, track, Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0))) {
+            section_label(ui, sec, "INSTRUMENT", narrow);
         }
         y = sec.max.y + 4.0;
     }
     y
+}
+
+/// A track's instrument in `r`, here and in the Edit window's Instruments column. False, with nothing drawn, on a
+/// track that has none and can't pick one.
+pub(crate) fn instrument_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) -> bool {
+    let slot = instrument_insert(track);
+    // Instrument and MIDI tracks pick the track's own instrument here; a MIDI track whose
+    // only instrument sits in an insert slot (and any other strip with one) shows that insert.
+    let own = track.kind == TrackKind::Instrument || (track.kind == TrackKind::Midi && (track.instrument.is_some() || slot.is_none()));
+    match slot {
+        _ if own => instrument_slot(app, ui, track, r),
+        // The insert also shows in its Inserts row: this copy gets its own id scope so the two
+        // don't share egui's interaction and focus state.
+        Some(k) => {
+            // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
+            let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(r));
+            insert_slot(app, &mut child, track, k, r);
+        }
+        None => return false,
+    }
+    true
+}
+
+/// The first insert of `track` that holds an instrument plugin.
+fn instrument_insert(track: &Track) -> Option<usize> {
+    track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)))
+}
+
+/// The insert that [`instrument_row`] shows as the instrument of a MIDI track with none of its own, a session
+/// saved with its instrument in an insert. The Track menu's Instrument entry only names that instrument, and the
+/// native menu bar refuses a pick made before the track got into this state.
+pub(crate) fn midi_instrument_insert(track: &Track) -> Option<usize> {
+    if track.kind == TrackKind::Midi && track.instrument.is_none() { instrument_insert(track) } else { None }
+}
+
+/// The name of the instrument that [`midi_instrument_insert`] finds in `track`, as the plugin list names it.
+pub(crate) fn midi_instrument_insert_name(track: &Track) -> Option<String> {
+    let held = track.mixer.inserts[midi_instrument_insert(track)?].as_ref()?;
+    Some(plugin_info(&held.plugin).map_or(held.plugin.as_str(), |p| p.name).to_string())
 }
 
 /// The insert and send sections.
@@ -769,7 +845,12 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
             continue;
         }
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 16.0 + 5.0 * 17.0));
+        y = sec.max.y + 4.0;
         inset(ui.painter(), sec, t.strip_section);
+        // An empty panel keeps the sections of all strips level.
+        if is_send && !soundcraft_mix::has_pan_and_sends(track.kind) {
+            continue;
+        }
         section_label(ui, sec, title, narrow);
         for k in 0..5 {
             let sr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0 + k as f32 * 17.0), vec2(inner_w - 4.0, 15.0));
@@ -779,7 +860,6 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
                 insert_slot(app, ui, track, off + k, sr);
             }
         }
-        y = sec.max.y + 4.0;
     }
     y
 }
@@ -899,6 +979,7 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) -> Optio
                 let before = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).and_then(|s| s.cursor.char_range());
                 let mut out = egui::TextEdit::multiline(&mut c)
                     .id(edit_id)
+                    .char_limit(soundcraft_model::MAX_COMMENT_CHARS)
                     .desired_width(inner_w)
                     .desired_rows(COMMENTS_ROWS)
                     // With Track Color shown the box runs down to meet the colour band.
@@ -936,7 +1017,7 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) -> Optio
             })
             .inner;
         if field.changed() {
-            let _ = app.engine.execute_merged("track.comments", &json!({"track": id.0, "comments": c}), &format!("comments:{}", id.0));
+            app.store_track_comments(id, &c);
         }
         return Some((field.id, sec));
     }
@@ -1078,6 +1159,9 @@ fn group_selector(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
     y
 }
 
+/// The start of the undo key of a surround panner.
+const PANNER_KEY: &str = "span:";
+
 /// Pan: a surround panner when the output is multichannel, else the stereo knobs.
 fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, id, x0, inner_w, .. } = *cx;
@@ -1095,17 +1179,29 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
         c.spacing_mut().item_spacing.y = 1.0;
         let speakers = panner_speakers(out_fmt);
         let z = out_fmt.has_height().then_some(sp.z);
-        if let Some(edit) = surround_panner(&mut c, size, &speakers, (sp.x, sp.y), sp.divergence, z) {
-            let params = match edit {
-                PannerEdit::Position(x, y) => json!({"track": id.0, "x": x, "y": y}),
-                PannerEdit::Divergence(d) => json!({"track": id.0, "divergence": d}),
-                PannerEdit::Height(h) => json!({"track": id.0, "z": h}),
-            };
-            let _ = app.engine.execute_merged("mix.surround_pan", &params, &format!("span:{}", id.0));
+        let merge = format!("{PANNER_KEY}{}", id.0);
+        let (edit, gesture) = surround_panner(&mut c, size, &speakers, (sp.x, sp.y), sp.divergence, z, &track.name);
+        // The arrow keys pressed while a control keeps the focus are one undo step, and so are each drag and each click.
+        if gesture.boundary && app.engine.merge_key() == Some(merge.as_str()) {
+            app.engine.end_merge();
+        }
+        if edit != PannerEdit::default() {
+            let mut params = json!({"track": id.0});
+            let (x, y) = edit.position.unzip();
+            for (key, value) in [("x", x), ("y", y), ("divergence", edit.divergence), ("z", edit.height)] {
+                if let Some(value) = value {
+                    params[key] = json!(value);
+                }
+            }
+            let _ = app.engine.execute_merged("mix.surround_pan", &params, &merge);
+        }
+        if gesture.clicked && app.engine.merge_key() == Some(merge.as_str()) {
+            app.engine.end_merge();
         }
         y += size + rows * 11.0 + 6.0;
     } else if !track.mixer.pan.is_empty() && track.kind != TrackKind::Vca {
-        let n = track.mixer.pan.len().min(2);
+        // A master fader has nothing to pan. The room for the knobs stays, so its fader is level with the others.
+        let n = if soundcraft_mix::has_pan_and_sends(track.kind) { track.mixer.pan.len().min(2) } else { 0 };
         let ks = if n == 2 { (inner_w / 2.0 - 6.0).min(32.0) } else { 34.0 };
         for i in 0..n {
             let cx = if n == 2 { x0 + inner_w * (0.25 + 0.5 * i as f32) } else { x0 + inner_w * 0.5 };
@@ -1154,12 +1250,17 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind.has_playlist() {
         let input_label = crate::localized_format!("Input monitoring for {}", track.name);
-        if text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, &input_label).clicked() {
-            let _ = app.run("mix.input_monitor", json!({"track": id.0}));
+        let input = text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, &input_label);
+        let video = track.kind == TrackKind::Video;
+        if input.on_hover_text(crate::solo_mute::record_input_hint(video)).clicked() {
+            let mods = row.input(|i| i.modifiers);
+            crate::solo_mute::record_input_click(app, id, mods, "mix.input_monitor", track.mixer.input_monitor);
         }
         let record_label = crate::localized_format!("Record enable for {}", track.name);
-        if rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label).clicked() {
-            let _ = app.run("mix.record_arm", json!({"track": id.0}));
+        let record = rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label);
+        if record.on_hover_text(crate::solo_mute::record_input_hint(video)).clicked() {
+            let mods = row.input(|i| i.modifiers);
+            crate::solo_mute::record_input_click(app, id, mods, "mix.record_arm", track.mixer.record_arm);
         }
     }
     y += 22.0;
@@ -1193,9 +1294,9 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let fh = (r.max.y - cx.foot_h() - y).max(MIN_FADER_H);
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
-    if let Some(db) = fader(ui, fr, track.mixer.volume_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
-        app.gesture = Some(crate::Gesture::Fader { track: id, start_db: track.mixer.volume_db });
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+    let display_db = mixer_display_volume_db(app, track, id);
+    if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
+        move_track_fader(app, id, display_db, db);
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
     let slot = fader_slot(fr);
@@ -1227,6 +1328,62 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     }
 }
 
+/// The level shown by a Mix fader. Playback reads the volume lane in every automation mode
+/// except Off and Write; mirror that evaluated value here without changing the stored fader.
+/// A fader that is actively writing keeps showing its manual position so Touch/Latch rides
+/// remain controllable.
+fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool) -> f32 {
+    if !overrides_automation
+        && track.mixer.automation_mode.reads()
+        && track.mixer.automation_mode != soundcraft_model::AutomationMode::Write
+        && let Some(lane) = track.lane(&AutoParam::Volume)
+        && !lane.points.is_empty()
+    {
+        return lane.value_at(position, track.mixer.volume_db);
+    }
+    track.mixer.volume_db
+}
+
+fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
+    matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id)
+}
+
+/// Latch keeps writing after mouse-up, so it must keep the fader on its manual value for the
+/// remainder of the pass. Before a Latch fader has been touched, it still follows playback.
+fn fader_overrides_automation(grabbed: bool, mode: soundcraft_model::AutomationMode, latched: bool) -> bool {
+    grabbed || matches!(mode, soundcraft_model::AutomationMode::Latch | soundcraft_model::AutomationMode::TouchLatch) && latched
+}
+
+/// Both Mix displays follow playback while running and the edit insertion while stopped.
+pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId) -> f32 {
+    displayed_volume_db(
+        track,
+        app.position(),
+        fader_overrides_automation(fader_is_grabbed(app, id), track.mixer.automation_mode, app.touched.contains(&id))
+            || !app.is_playing() && app.stopped_volume_overrides.contains(&id),
+    )
+}
+
+/// Sample the displayed level before grabbing the fader switches it to its stored value.
+pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
+    commit_volume(app, id, db);
+    app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
+}
+
+/// Mix, Output and Edit controls use the same group movement and undo key. While stopped,
+/// keep the manual level on screen until the next playback lets Read take over again.
+/// The group follows the move from the level on screen, except when the stored level already is
+/// the target: a repeated reset on a playing Read track, whose fader goes back to the ride, then
+/// leaves the rest of the group where it is.
+pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
+    let Some(track) = app.engine.session().track(id) else { return };
+    let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
+    let params = json!({"track": id.0, "db": db, "group_from_db": from});
+    if app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok() && !app.is_playing() {
+        app.stopped_volume_overrides.insert(id);
+    }
+}
+
 /// Volume readout, kind label and name plate.
 fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     let StripCtx { track, id, chain, column, x0, inner_w, r, selected, .. } = *cx;
@@ -1243,20 +1400,23 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         None
     };
     inset(ui.painter(), vr, t.counter_bg);
+    let display_db = mixer_display_volume_db(app, track, id);
+    let display = db_text(display_db);
+    let edit_initial = format!("{display_db:.1}");
     let (_, entered) = editable_readout(
         ui,
         vr,
         ui.scope_id().with(("volume-value", id.0)),
         Readout {
             name: &crate::localized_format!("{} volume", track.name),
-            display: &db_text(track.mixer.volume_db),
-            edit_initial: &format!("{:.1}", track.mixer.volume_db),
+            display: &display,
+            edit_initial: &edit_initial,
             parse: parse_db,
             reset: 0.0,
         },
     );
     if let Some(db) = entered {
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+        commit_volume(app, id, db);
     }
     // The folder button's focus ring reaches past the gap to the readout, so it goes on after the readout.
     if let Some(ring) = button_ring {
@@ -1328,6 +1488,8 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         app.dialogs.open_rename_track(id, &track.name);
     }
     nresp.context_menu(|ui| crate::edit_window::track_context_menu(app, ui, id, nresp.id));
+    // A plugin dropped on the name goes to the track as a whole, as on an Edit window track header.
+    crate::plugin_browser::drop_target(app, ui, &nresp, crate::plugin_browser::DropTarget::Track(id));
     ui.painter().line_segment([pos2(column.max.x, column.min.y), column.max], Stroke::new(1.0, t.border));
 }
 
@@ -1451,9 +1613,13 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip
 
 #[cfg(test)]
 mod tests {
-    use super::{Readout, dragged_send_db, editable_readout, parse_db, parse_pan};
+    use super::{
+        Readout, displayed_volume_db, dragged_send_db, editable_readout, fader_overrides_automation, mixer_display_volume_db, parse_db, parse_pan,
+    };
     use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
-    use soundcraft_model::TrackKind;
+    use egui_kittest::kittest::Queryable;
+    use serde_json::json;
+    use soundcraft_model::{AutoParam, AutomationMode, ChannelFormat, Track, TrackId, TrackKind};
 
     fn eq(gain_db: f32, bypass: bool) -> soundcraft_model::Insert {
         let mut i = soundcraft_model::Insert::new("eq_1band");
@@ -1564,6 +1730,209 @@ mod tests {
     }
 
     #[test]
+    fn read_automation_moves_the_displayed_fader_but_not_a_grabbed_one() {
+        let mut track = Track::new(TrackId(1), "Vocal", TrackKind::Audio, ChannelFormat::Mono, [0, 0, 0]);
+        track.mixer.volume_db = -3.0;
+        track.mixer.automation_mode = AutomationMode::Read;
+        let lane = track.lane_mut(&AutoParam::Volume);
+        lane.set_point(0, -12.0);
+        lane.set_point(480, 0.0);
+
+        assert_eq!(displayed_volume_db(&track, 240, false), -6.0, "the cap follows the interpolated playback value");
+        assert_eq!(displayed_volume_db(&track, 240, true), -3.0, "a grabbed fader keeps its manual position");
+
+        track.mixer.automation_mode = AutomationMode::Write;
+        assert_eq!(displayed_volume_db(&track, 240, false), -3.0, "Write displays the value being written");
+
+        track.mixer.automation_mode = AutomationMode::Latch;
+        assert_eq!(
+            displayed_volume_db(&track, 240, fader_overrides_automation(false, track.mixer.automation_mode, false)),
+            -6.0,
+            "an untouched Latch fader follows playback"
+        );
+        assert_eq!(
+            displayed_volume_db(&track, 240, fader_overrides_automation(false, track.mixer.automation_mode, true)),
+            -3.0,
+            "an active Latch pass keeps its manual level after release"
+        );
+        assert!(!fader_overrides_automation(false, AutomationMode::Touch, true), "Touch returns to automation after release");
+    }
+
+    #[test]
+    fn stopped_mixer_displays_follow_the_edit_insertion() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
+        let track = app.engine.session_mut().track_mut(id).unwrap();
+        track.mixer.automation_mode = AutomationMode::Read;
+        let lane = track.lane_mut(&AutoParam::Volume);
+        lane.set_point(0, -12.0);
+        lane.set_point(480, 0.0);
+
+        // Selecting moves the stopped edit insertion but deliberately leaves the playhead alone.
+        app.run("edit.select", json!({"tracks": [id.0], "start": 240, "end": 240})).unwrap();
+        assert_eq!(app.engine.transport.position, 0, "the test did not locate the transport");
+        assert_eq!(app.position(), 240);
+
+        let track = app.engine.session().track(id).unwrap();
+        let display_db = mixer_display_volume_db(&app, track, id);
+        assert_eq!(display_db, -6.0, "the fader and readout share the stopped-insertion display value");
+        assert_eq!(format!("{display_db:.1}"), "-6.0", "numeric editing starts from the value shown in the readout");
+    }
+
+    #[test]
+    fn stopped_manual_volume_remains_visible_until_read_automation_plays() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
+        let track = app.engine.session_mut().track_mut(id).unwrap();
+        track.mixer.volume_db = -3.0;
+        track.mixer.automation_mode = AutomationMode::Read;
+        let lane = track.lane_mut(&AutoParam::Volume);
+        lane.set_point(0, -12.0);
+        lane.set_point(480, 0.0);
+        app.run("edit.select", json!({"tracks": [id.0], "start": 240, "end": 240})).unwrap();
+
+        let track = app.engine.session().track(id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, id), -6.0);
+        assert_eq!(track.mixer.volume_db, -3.0);
+
+        super::commit_volume(&mut app, id, -9.0);
+        assert!(app.stopped_volume_overrides.contains(&id));
+        let track = app.engine.session().track(id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, id), -9.0, "the typed static value remains visible while stopped");
+        assert_eq!(track.mixer.volume_db, -9.0);
+
+        app.engine.transport_requests.push(crate::TransportRequest::PlayFrom(240));
+        app.handle_transport(0.0);
+        assert!(app.is_playing());
+        assert_eq!(app.position(), 240);
+        assert!(app.stopped_volume_overrides.is_empty());
+        let track = app.engine.session().track(id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, id), -6.0, "Read automation takes over when playback begins");
+        assert_eq!(track.mixer.volume_db, -9.0, "playback must not overwrite the stored manual level");
+    }
+
+    #[test]
+    fn replacing_session_discards_stopped_fader_override() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Old"));
+        super::commit_volume(&mut app, id, -9.0);
+        assert!(app.stopped_volume_overrides.contains(&id));
+
+        // A failed open must leave the current session and its stopped level alone.
+        assert!(app.run("session.open", json!({"path": ""})).is_err());
+        assert!(app.stopped_volume_overrides.contains(&id));
+
+        app.run("session.new", json!({})).unwrap();
+        let new_id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("New"));
+        assert_eq!(id, new_id, "exercise a track ID reused by the new session");
+        let track = app.engine.session_mut().track_mut(new_id).unwrap();
+        track.mixer.automation_mode = AutomationMode::Read;
+        track.lane_mut(&AutoParam::Volume).set_point(0, -12.0);
+        let track = app.engine.session().track(new_id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, new_id), -12.0, "new session displays its automation");
+    }
+
+    #[test]
+    fn grouped_drag_follows_only_the_move_from_the_visible_read_level() {
+        for playing in [false, true] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+            let session = app.engine.session_mut();
+            let lead = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
+            let other = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+            session.track_mut(other).unwrap().mixer.volume_db = -3.0;
+            let track = session.track_mut(lead).unwrap();
+            track.mixer.volume_db = -3.0;
+            track.mixer.automation_mode = AutomationMode::Read;
+            track.lane_mut(&AutoParam::Volume).set_point(0, -12.0);
+            app.run("track.group", json!({"tracks": [lead.0, other.0]})).unwrap();
+            app.engine.transport.playing = playing;
+            let levels = |app: &crate::SoundApp| [lead, other].map(|id| app.engine.session().track(id).unwrap().mixer.volume_db);
+            super::move_track_fader(&mut app, lead, -12.0, -11.5);
+            assert_eq!(levels(&app), [-11.5, -2.5]);
+            super::move_track_fader(&mut app, lead, -11.5, -11.0);
+            assert_eq!(levels(&app), [-11.0, -2.0]);
+            app.engine.undo();
+            assert_eq!(levels(&app), [-3.0, -3.0]);
+        }
+    }
+
+    #[test]
+    fn repeated_reset_of_a_playing_read_track_moves_the_group_once() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let session = app.engine.session_mut();
+        let lead = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
+        let other = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+        session.track_mut(other).unwrap().mixer.volume_db = -3.0;
+        let track = session.track_mut(lead).unwrap();
+        track.mixer.volume_db = -3.0;
+        track.mixer.automation_mode = AutomationMode::Read;
+        track.lane_mut(&AutoParam::Volume).set_point(0, -12.0);
+        app.run("track.group", json!({"tracks": [lead.0, other.0]})).unwrap();
+        app.engine.transport.playing = true;
+        let levels = |app: &crate::SoundApp| [lead, other].map(|id| app.engine.session().track(id).unwrap().mixer.volume_db);
+        super::commit_volume(&mut app, lead, 0.0);
+        assert_eq!(levels(&app), [0.0, 9.0], "the first reset moves the group by the visible move");
+        super::commit_volume(&mut app, lead, 0.0);
+        assert_eq!(levels(&app), [0.0, 9.0], "the stored level already is 0 dB, so the group stays");
+        super::commit_volume(&mut app, lead, 0.0);
+        assert_eq!(levels(&app), [0.0, 9.0]);
+    }
+
+    #[test]
+    fn a_stopped_mix_fader_drag_holds_its_level_until_playback() {
+        use egui_kittest::{Harness, kittest::NodeT};
+
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
+        let track = app.engine.session_mut().track_mut(id).unwrap();
+        track.mixer.automation_mode = AutomationMode::Read;
+        let lane = track.lane_mut(&AutoParam::Volume);
+        lane.set_point(0, -12.0);
+        lane.set_point(480, 0.0);
+        app.run("edit.select", json!({"tracks": [id.0], "start": 240, "end": 240})).unwrap();
+        app.ui.window = crate::MainWindow::Mix;
+
+        let mut h = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(vec2(900.0, 700.0))
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(
+                |ui, app: &mut crate::SoundApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.run_steps(4);
+        let fader = h.get_by_label("Vocal level").rect();
+        let from = fader.center();
+        let to = from - vec2(0.0, 40.0);
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+        h.event(Event::PointerMoved(to));
+        h.step();
+        h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.step();
+
+        let held = h.state().engine.session().track(id).unwrap().mixer.volume_db;
+        assert!(held > -6.0, "the drag changed the level from the Read lane's stopped value");
+        assert!(h.state().stopped_volume_overrides.contains(&id), "releasing the Mix fader preserves the stopped manual level");
+        let stopped_display = h.get_by_label("Vocal level").accesskit_node().numeric_value().unwrap() as f32;
+        assert!((stopped_display - held).abs() < 0.01, "after release the fader still displays its manual level");
+
+        h.state_mut().engine.transport_requests.push(crate::TransportRequest::PlayFrom(240));
+        h.step();
+        assert!(h.state().is_playing());
+        assert!(h.state().stopped_volume_overrides.is_empty(), "normal playback clears the stopped manual hold");
+        let playback_display = h.get_by_label("Vocal level").accesskit_node().numeric_value().unwrap() as f32;
+        assert!(playback_display < held - 0.5, "Read automation retakes the fader display when playback starts");
+        assert_eq!(h.state().engine.session().track(id).unwrap().mixer.volume_db, held, "playback does not overwrite the manual level");
+    }
+
+    #[test]
     fn typed_db_accepts_console_notation_and_clamps() {
         assert_eq!(parse_db("-6 dB"), Some(-6.0));
         assert_eq!(parse_db("+3,5"), Some(3.5));
@@ -1630,5 +1999,44 @@ mod tests {
         }
         frame(vec![], true);
         assert_eq!(frame(vec![], true), (true, None), "hidden, the field lost focus, so the readout is back");
+    }
+
+    /// The field opens with a value rounded for display, so leaving it must not set that one.
+    #[test]
+    fn a_readout_sets_only_what_is_typed() {
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(40.0, 14.0));
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(200.0, 100.0)).build_ui_state(
+            |ui, set: &mut Vec<f32>| {
+                let readout = Readout { name: "Volume", display: "-5.4", edit_initial: "-5.4", parse: parse_db, reset: 0.0 };
+                set.extend(editable_readout(ui, r, egui::Id::unique("readout"), readout).1);
+            },
+            vec![],
+        );
+        let click = |h: &mut egui_kittest::Harness<'_, Vec<f32>>, pos| {
+            h.event(Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            }
+            h.run_steps(4);
+        };
+        for typed in [Some("-3"), None, Some("-5.4")] {
+            for enter in [true, false] {
+                h.state_mut().clear();
+                click(&mut h, r.center());
+                assert!(h.query_by_label("Volume").is_some(), "the click opens the field");
+                if let Some(text) = typed {
+                    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+                    h.event(Event::Text(text.into()));
+                }
+                if enter {
+                    h.key_press(egui::Key::Enter);
+                    h.run_steps(4);
+                } else {
+                    click(&mut h, pos2(150.0, 80.0));
+                }
+                assert!(h.query_by_label("Volume").is_none(), "the field is closed");
+                assert_eq!(*h.state(), typed.iter().map(|text| text.parse().unwrap()).collect::<Vec<f32>>(), "typed {typed:?}, Enter {enter}");
+            }
+        }
     }
 }

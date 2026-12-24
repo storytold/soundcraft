@@ -1,5 +1,6 @@
 //! The Edit window toolbar.
 
+use crate::keymap::{given_away, tip, tip_of_keys, tip_with};
 use crate::theme::{Tokens, bold, mono, regular};
 use crate::widgets::{icon_button, key, key_fill};
 use crate::{SoundApp, icons};
@@ -23,27 +24,20 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, t.toolbar_bg);
-    ui.add_space(4.0);
-    // Solid bar: it takes its own strip under the groups instead of floating over their bottom row.
-    // ponytail: HEIGHT (4 + 64 + the 10 pt bar) is sized for it by hand; taller groups would clip it.
-    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-    egui::ScrollArea::horizontal()
-        .id_salt("edit_toolbar_scroll")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                edit_modes(app, ui);
-                zoom_group(app, ui);
-                tools(app, ui);
-                counters(app, ui);
-                grid_nudge(app, ui);
-                transport(app, ui);
-                tempo_meter(app, ui);
-                output_meter(app, ui);
-            });
-        });
+    // craft-ui's tool bar: the toolbar role and name, and a row too long for the window scrolls under an overlay bar.
+    use craft_ui::bars::{Bar, BarKind};
+    use craft_ui::contract::ShowContainer as _;
+    Bar::new(crate::localization::text("Edit toolbar"), BarKind::Tool).show(ui, |ui, _| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        edit_modes(app, ui);
+        zoom_group(app, ui);
+        tools(app, ui);
+        counters(app, ui);
+        grid_nudge(app, ui);
+        transport(app, ui);
+        tempo_meter(app, ui);
+        output_meter(app, ui);
+    });
 }
 
 struct ModeCellState {
@@ -89,10 +83,10 @@ fn edit_modes(app: &mut SoundApp, ui: &mut Ui) {
     let state = ModeCellState { cur: ed.edit_mode, snap: ed.flag(SNAP_TO_GRID), locked: ed.flag(SHUFFLE_LOCK) };
     let cmd = crate::shortcuts::shortcut_label("Cmd", ui.ctx().os() == egui::os::OperatingSystem::Mac);
     let modes = [
-        (EditMode::Shuffle, 0, 0, "SHUFFLE", "F1"),
-        (EditMode::Spot, 1, 0, "SPOT", "F3"),
-        (EditMode::Slip, 0, 1, "SLIP", "F2"),
-        (EditMode::Grid, 1, 1, "GRID", "F4"),
+        (EditMode::Shuffle, 0, 0, "SHUFFLE", ["F1", "Alt+1"]),
+        (EditMode::Spot, 1, 0, "SPOT", ["F3", "Alt+3"]),
+        (EditMode::Slip, 0, 1, "SLIP", ["F2", "Alt+2"]),
+        (EditMode::Grid, 1, 1, "GRID", ["F4", "Alt+4"]),
     ];
     let widest = modes
         .iter()
@@ -104,7 +98,7 @@ fn edit_modes(app: &mut SoundApp, ui: &mut Ui) {
         let inner = r.shrink(6.0);
         let cw = inner.width() / 2.0;
         let ch = inner.height() / 2.0;
-        for (m, cx, cy, label, fkey) in modes {
+        for (m, cx, cy, label, keys) in modes {
             let cell = Rect::from_min_size(pos2(inner.min.x + cw * cx as f32, inner.min.y + ch * cy as f32), vec2(cw, ch)).shrink(1.0);
             let resp = ui.interact(cell, ui.scope_id().with(("mode", label)), Sense::click());
             draw_mode_cell(ui.painter(), cell, &resp, &t, m, &state, label);
@@ -113,7 +107,9 @@ fn edit_modes(app: &mut SoundApp, ui: &mut Ui) {
             if resp.clicked() {
                 mode_click(app, m, ui.input(|i| i.modifiers));
             }
-            resp.on_hover_text(edit_mode_tooltip(m, state.locked, &cmd, fkey));
+            // The first of its keys that was not given to another command, or a dash.
+            let key = keys.into_iter().find(|k| !given_away(k)).unwrap_or("–");
+            resp.on_hover_text(edit_mode_tooltip(m, state.locked, &cmd, key));
         }
     });
 }
@@ -138,21 +134,22 @@ fn mode_click(app: &mut SoundApp, m: EditMode, mods: egui::Modifiers) {
 }
 
 fn zoom_group(app: &mut SoundApp, ui: &mut Ui) {
+    let mac = ui.ctx().os().is_mac();
     group(ui, 128.0, 52.0, |ui, _| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(2.0, 3.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if icon_button(ui, vec2(28.0, 22.0), "minus", false, "Zoom out (Cmd+[)").clicked() {
+                if icon_button(ui, vec2(28.0, 22.0), "minus", false, &tip("Zoom out (Cmd+[)", "view.zoom_out", mac)).clicked() {
                     let _ = app.run("view.zoom_out", json!({}));
                 }
-                if icon_button(ui, vec2(30.0, 22.0), "wave", false, "Waveform zoom in (Cmd+Alt+])").clicked() {
+                if icon_button(ui, vec2(30.0, 22.0), "wave", false, tip_of_keys("Waveform zoom in (Cmd+Alt+])", &["Cmd+Alt+]"])).clicked() {
                     let _ = app.run("view.waveform_zoom", json!({"factor": 2.0}));
                 }
-                if icon_button(ui, vec2(28.0, 22.0), "plus", false, "Zoom in (Cmd+])").clicked() {
+                if icon_button(ui, vec2(28.0, 22.0), "plus", false, &tip("Zoom in (Cmd+])", "view.zoom_in", mac)).clicked() {
                     let _ = app.run("view.zoom_in", json!({}));
                 }
-                if icon_button(ui, vec2(28.0, 22.0), "zoom", false, "Fill window with session (Alt+A)").clicked() {
+                if icon_button(ui, vec2(28.0, 22.0), "zoom", false, &tip("Fill window with session (Alt+A)", "view.zoom_fit", mac)).clicked() {
                     let w = ui.ctx().content_rect().width() - 420.0;
                     let _ = app.run("view.zoom_fit", json!({"width_px": w}));
                 }
@@ -189,7 +186,9 @@ fn tools(app: &mut SoundApp, ui: &mut Ui) {
             ui.spacing_mut().item_spacing = vec2(2.0, 3.0);
             let row = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if icon_button(ui, vec2(36.0, 26.0), "zoom_toggle", app.engine.session().edit.zoom_toggle.is_some(), "Zoom Toggle (E)").clicked() {
+                let toggled = app.engine.session().edit.zoom_toggle.is_some();
+                let name = tip("Zoom Toggle (E)", "view.zoom_toggle", ui.ctx().os().is_mac());
+                if icon_button(ui, vec2(36.0, 26.0), "zoom_toggle", toggled, &name).clicked() {
                     crate::edit_window::zoom_toggle(app);
                 }
                 for (tool, icon) in [
@@ -215,7 +214,7 @@ fn tools(app: &mut SoundApp, ui: &mut Ui) {
             let bracket = Rect::from_min_max(pos2(bx0 - 2.0, r.min.y + 1.0), pos2(bx1 + 2.0, r.min.y + 5.0));
             let resp = ui.interact(bracket.expand2(vec2(0.0, 2.0)), ui.scope_id().with("smart"), Sense::click());
             ui.painter().rect_filled(bracket, 1.0, if cur == Tool::Smart { t.accent } else { t.tool_bracket_off });
-            if resp.on_hover_text(crate::localization::text("Smart Tool (F6+F7 / F7+F8)")).clicked() {
+            if resp.on_hover_text(tip_of_keys("Smart Tool (F6+F7 / F7+F8)", &["F6", "F7", "F8"])).clicked() {
                 let _ = app.run("edit.tool", json!({"tool": "smart"}));
             }
             ui.horizontal(|ui| {
@@ -268,7 +267,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         let s = app.engine.session();
         (s.edit.main_counter, s.edit.sub_counter.unwrap_or(TimeFormat::Samples), s.edit.selection)
     };
-    let pos = app.position();
+    let pos = app.engine.counter_position();
     let (whole, _) = ui.allocate_exact_size(vec2(318.0 + SOLO_COLUMN, 64.0), Sense::hover());
     ui.painter().rect(whole, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
     // The readouts keep their places; the clear-solos key takes a column at the right edge.
@@ -302,7 +301,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
     icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 158.0, y), vec2(8.0, 8.0)), "triangle_down", t.text_dim);
     format_menu(app, &sub_resp, sub_fmt, "view.sub_counter");
     let st = if app.engine.is_dirty() { "modified" } else { "saved" };
-    let dev = app.player.as_ref().map_or("no audio engine", |p| if p.silent { "silent clock" } else { "audio on" });
+    let dev = app.player().map_or("no audio engine", |p| if p.silent { "silent clock" } else { "audio on" });
     ui.painter().text(
         pos2(r.max.x - 8.0, y),
         Align2::RIGHT_CENTER,
@@ -634,37 +633,119 @@ fn menu_modifier(ui: &mut Ui, app: &mut SoundApp, cmd: &str, selected: bool, lab
     });
 }
 
+/// Read the click's own modifiers, even if the keys are up by the end of the
+/// input pass. A keyboard or accessibility activation remains ordinary Play.
+fn play_click_modifiers(resp: &egui::Response) -> egui::Modifiers {
+    let Some(clicked) = [egui::PointerButton::Primary, egui::PointerButton::Secondary].into_iter().find(|&button| resp.clicked_by(button)) else {
+        return egui::Modifiers::NONE;
+    };
+    resp.ctx.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::PointerButton { pressed: false, pos, button, modifiers } if *button == clicked && resp.rect.contains(*pos) => {
+                    Some(*modifiers)
+                }
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    })
+}
+
+/// The Edit toolbar and floating Transport share the same Play gestures and menu.
+pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2) {
+    let t = Tokens::current();
+    let playing = app.is_playing();
+    let mut looped = app.engine.session().edit.loop_playback;
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    let name = crate::localization::text(if looped { "Play (Loop Playback)" } else { "Play" });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), playing, name));
+    key(ui.painter(), r, &resp, if playing { Color32::from_rgb(40, 90, 50) } else { key_fill(&resp) });
+    let ink = if playing { Color32::from_rgb(120, 255, 140) } else { t.counter_text };
+    if looped {
+        icons::draw(ui.painter(), r, "loop", ink);
+        icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 10.0)), "play", ink);
+    } else {
+        icons::draw(ui.painter(), r.shrink(5.0), "play", ink);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(r.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
+    let mac = ui.ctx().os().is_mac();
+    let resp = resp.on_hover_ui(|ui| {
+        ui.label(&*tip("Play (Space)", "transport.play", mac));
+        ui.label(crate::localization::text("Shift-click for Half-Speed Playback when stopped"));
+        if mac {
+            ui.label(crate::localization::text("Control-click to toggle Loop Playback when stopped"));
+        }
+        ui.label(crate::localization::text("Right-click or press Shift+F10 for playback options"));
+    });
+    // Half-Speed starts from the selection. Don't restart a running pass or
+    // race a transport request that the host hasn't applied yet.
+    let stopped = !playing && !app.engine.transport.recording && app.engine.transport_requests.is_empty();
+    if (resp.clicked() || resp.secondary_clicked()) && !crate::widgets::context_menu_by_key(&resp) {
+        let modifiers = play_click_modifiers(&resp);
+        // macOS can deliver a Control-click as a secondary click. It owns
+        // the gesture either way, so it must not also open the menu.
+        if mac && modifiers == egui::Modifiers::CTRL {
+            egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+            if stopped {
+                let _ = app.run("options.loop_playback", json!({}));
+            }
+            return;
+        }
+        if resp.clicked() {
+            if modifiers == egui::Modifiers::SHIFT {
+                if stopped {
+                    let _ = app.run("transport.half_speed", json!({}));
+                }
+            } else {
+                let _ = app.run("transport.play", json!({}));
+            }
+        }
+    }
+    crate::widgets::context_menu(&resp, app.dialogs.open.is_none(), |ui| {
+        ui.add_enabled_ui(stopped, |ui| {
+            if ui.button(crate::localization::text("Half-Speed Playback")).clicked() {
+                let _ = app.run("transport.half_speed", json!({}));
+                ui.close();
+            }
+            if ui.checkbox(&mut looped, crate::localization::text("Loop Playback")).changed() {
+                let _ = app.run("options.loop_playback", json!({"value": looped}));
+                ui.close();
+            }
+        });
+    });
+}
+
 fn transport(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let playing = app.is_playing();
     let recording = app.engine.transport.recording;
     let looped = app.engine.session().edit.loop_playback;
+    let mac = ui.ctx().os().is_mac();
     // 4 buttons of 38 + 3 gaps of 3 + the group's 2 x 5 padding (ponytail: hand-counted, as in `tools`).
     group(ui, 4.0 * 38.0 + 3.0 * 3.0 + 10.0, 64.0, |ui, g| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                if icon_button(ui, vec2(38.0, 28.0), "loop", looped, "Loop Playback (Cmd+Shift+L)").clicked() {
+                if icon_button(ui, vec2(38.0, 28.0), "loop", looped, &tip("Loop Playback (Cmd+Shift+L)", "options.loop_playback", mac)).clicked() {
                     let _ = app.run("options.loop_playback", json!({}));
                 }
                 let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
                 key(ui.painter(), r, &resp, key_fill(&resp));
                 icons::draw(ui.painter(), r.shrink(5.0), "stop", if playing { t.text } else { t.accent });
-                if resp.on_hover_text(crate::localization::text("Stop (Space)")).clicked() {
+                if resp.on_hover_text(&*tip("Stop (Space)", "transport.stop", mac)).clicked() {
                     let _ = app.run("transport.stop", json!({}));
                 }
-                let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
-                key(ui.painter(), r, &resp, if playing { Color32::from_rgb(40, 90, 50) } else { key_fill(&resp) });
-                icons::draw(ui.painter(), r.shrink(5.0), "play", if playing { Color32::from_rgb(120, 255, 140) } else { t.counter_text });
-                if resp.on_hover_text(crate::localization::text("Play (Space)")).clicked() {
-                    let _ = app.run("transport.play", json!({}));
-                }
+                play_button(app, ui, vec2(38.0, 28.0));
                 let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
                 key(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
                 icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
                 // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-                let resp = resp.on_hover_text(crate::localization::text("Record (F12 or Cmd+Space)"));
+                let resp = resp.on_hover_text(&*tip_with("Record (F12 or Cmd+Space)", "transport.record", Some("F12"), mac));
                 if let Some(why) = app.record_hint() {
                     // Below the whole group, so the hint covers none of its buttons.
                     let below = Rect::from_min_max(r.min, pos2(r.max.x, g.max.y));
@@ -676,13 +757,13 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
             });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                for (icon, cmd, tip) in [
+                for (icon, cmd, name) in [
                     ("rtz", "transport.rtz", "Return to Zero (Home)"),
                     ("rewind", "transport.rewind", "Rewind"),
                     ("ffwd", "transport.fast_forward", "Fast Forward"),
                     ("end", "transport.go_to_end", "Go to End (End)"),
                 ] {
-                    if icon_button(ui, vec2(38.0, 22.0), icon, false, tip).clicked() {
+                    if icon_button(ui, vec2(38.0, 22.0), icon, false, &tip(name, cmd, mac)).clicked() {
                         let _ = app.run(cmd, json!({}));
                     }
                 }
@@ -690,6 +771,10 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
         });
     });
 }
+
+/// How far beside a small key a press still counts: craft-ui's bar takes it there, where egui alone would give a near miss
+/// to the key.
+const NEAR: f32 = 4.0;
 
 /// Count-off, meter and tempo readouts; the tempo value edits the event at or before the playhead.
 fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
@@ -703,7 +788,7 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(150.0, 64.0), Sense::hover());
     ui.painter().rect(r, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
     let co = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 6.0), vec2(64.0, 15.0));
-    let resp = ui.interact(co, ui.scope_id().with("countoff"), Sense::click());
+    let resp = ui.interact(co.expand(NEAR), ui.scope_id().with("countoff"), Sense::click());
     key(ui.painter(), co, &resp, if countoff { t.mode_on } else { t.counter_off });
     ui.painter().text(
         co.center(),
@@ -727,9 +812,10 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
     ui.painter().text(pos2(r.min.x + 70.0, r.min.y + 48.0), Align2::RIGHT_CENTER, crate::localization::text("Tempo"), regular(11.0), t.counter_label);
     icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 82.0, r.min.y + 48.0), vec2(13.0, 13.0)), "note", t.counter_text);
     tempo_value(app, ui, r.max.x - 8.0, r.min.y + 48.0, bpm);
+    tap_key(app, ui, Rect::from_min_size(pos2(r.min.x + 76.0, r.min.y + 25.0), vec2(28.0, 13.0)));
     let clk = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 40.0), vec2(18.0, 18.0));
     icons::draw(ui.painter(), clk, "click", if click { t.counter_text } else { t.text_dim });
-    if ui.interact(clk, ui.scope_id().with("click"), Sense::click()).on_hover_text(crate::localization::text("Click")).clicked() {
+    if ui.interact(clk.expand(NEAR), ui.scope_id().with("click"), Sense::click()).on_hover_text(crate::localization::text("Click")).clicked() {
         let _ = app.run("options.click", json!({}));
     }
 }
@@ -739,7 +825,9 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
 fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     let t = Tokens::current();
     let w = ui.painter().layout_no_wrap(format!("{bpm:.4}"), mono(11.0), t.counter_text).size().x;
-    let rect = Rect::from_min_max(pos2(right - w - 4.0, y - 8.0), pos2(right + 4.0, y + 8.0));
+    // Up to the group's edge: craft-ui's bar takes a press just beside a field, which egui alone would give to the field,
+    // and a selection often starts right of the last digit.
+    let rect = Rect::from_min_max(pos2(right - w - 8.0, y - 10.0), pos2(right + 8.0, y + 10.0));
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     c.style_mut().override_font_id = Some(mono(11.0));
     let v = c.visuals_mut();
@@ -753,17 +841,41 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     let resp = c
         .add_sized(rect.size(), egui::DragValue::new(&mut value).speed(0.1).range(5.0..=1000.0).fixed_decimals(4))
         .accessible_name(crate::localization::text("Tempo (BPM)"));
+    let step = "toolbar_tempo";
     if resp.changed() {
         let s = app.engine.session();
         let tick = s.tempo.samples_to_ticks(app.position(), s.sample_rate);
         let event = s.tempo.tempos().iter().rev().find(|e| e.tick <= tick).map_or(0, |e| e.tick);
         let at = s.tempo.tick_to_samples(event, s.sample_rate);
-        let _ = app.engine.execute_merged("event.tempo", &json!({"bpm": value, "at": at}), "toolbar_tempo");
+        let _ = app.engine.execute_merged("event.tempo", &json!({"bpm": value, "at": at}), step);
     }
-    if resp.drag_stopped() || resp.lost_focus() {
-        app.engine.end_merge();
-    }
+    crate::widgets::end_value_edit(&mut app.engine, &resp, step);
     resp.on_hover_text(crate::localization::text("Drag to change the tempo (Shift: fine steps), or click to type it"));
+}
+
+/// Tap key: each click is a beat, and from the second one the tempo at the playhead follows the
+/// clicks (`event.tap_tempo`).
+fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
+    let t = Tokens::current();
+    // Not further down: the tempo field starts right below, and a press there is no tap.
+    let hit = Rect::from_min_max(rect.min - vec2(NEAR, 3.0), rect.max + vec2(NEAR, 0.0));
+    let resp = ui.interact(hit, ui.scope_id().with("tap_tempo"), Sense::click());
+    key(ui.painter(), rect, &resp, t.counter_off);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::localization::text("Tap"), bold(10.0), t.mode_off_text);
+    // Keyboard users see which control Enter will activate, as on the other toolbar keys.
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("Tap Tempo")));
+    // A mouse tap counts when the button goes down, on the beat, however long it is held; a keyboard or
+    // accessibility activation, which has no press of its own, counts when it comes. A click pressed and released
+    // in one frame is no longer down on the key but counts as its press.
+    let (now, pressed) = ui.input(|i| (i.time * 1000.0, i.pointer.primary_pressed()));
+    let mouse_click = resp.clicked_by(egui::PointerButton::Primary);
+    if (pressed && (resp.is_pointer_button_down_on() || mouse_click)) || (resp.clicked() && !mouse_click) {
+        let _ = app.run("event.tap_tempo", json!({"time_ms": now, "at": app.position()}));
+    }
+    resp.on_hover_text(crate::localization::text("Click on the beat to set the tempo"));
 }
 
 /// Draws the compact stereo main-output meter.

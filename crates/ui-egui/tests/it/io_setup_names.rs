@@ -1,5 +1,8 @@
 use egui::vec2;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
@@ -119,7 +122,9 @@ fn a_refused_edit_is_explained_in_the_io_setup_window() {
         h.step();
     }
     assert_eq!(h.state().engine.session().outputs[1].name, "Cue");
-    assert!(h.query_by_label_contains("a bus named `Verb` exists").is_some(), "the reason shows in I/O Setup");
+    // The announcement is a label too, but without drawn text.
+    let drawn = h.query_all_by_label_contains("a bus named `Verb` exists").any(|node| NodeT::children(&node).next().is_some());
+    assert!(drawn, "the reason shows in I/O Setup");
     assert!(h.query_by_label_contains("bad parameters").is_none());
     assert!(!h.state().ui.status.contains("bad parameters"), "{}", h.state().ui.status);
 }
