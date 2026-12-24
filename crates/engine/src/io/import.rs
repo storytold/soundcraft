@@ -332,6 +332,11 @@ impl DecodedImport {
         taken.map(Some).ok_or_else(|| EngineError::Io("its copy in the Media Folder was already used: import the file again".into()))
     }
 
+    /// Whether it plays the original file, until a save copies that into the session.
+    pub fn plays_original(&self) -> bool {
+        self.in_place.is_some()
+    }
+
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
         soundcraft_mix::source_frames(&self.audio)
