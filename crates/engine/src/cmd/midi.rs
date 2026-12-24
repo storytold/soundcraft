@@ -703,10 +703,10 @@ impl NotesByKey {
 /// ended; a value of 0 where one note ends and the next begins lets go of the one that ends. It keeps its time when
 /// only one end of that note moved. It stays where it is when another note sounds with it, on its key or on the one it
 /// would go to: aftertouch is per key, so it could no longer be told from that note's.
-fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before: &[Note], after: &[Note]) {
+pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before: &[Note], after: &[Note]) {
     use soundcraft_midi::CtrlKind;
     let change = |i: usize| before.get(i).zip(after.get(i));
-    let moved = |i: usize| change(i).is_some_and(|(old, new)| (old.start, old.pitch) != (new.start, new.pitch));
+    let moved = |i: usize| change(i).is_some_and(|(old, new)| (old.start, old.channel, old.pitch) != (new.start, new.channel, new.pitch));
     if !has_pressure(ctrls) || !(0..before.len()).any(moved) {
         return;
     }
@@ -718,19 +718,25 @@ fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before: &[Note], a
         let release = ending.is_some();
         let Some(owner) = ending.or_else(|| were.sounding(c.channel, *key, at).next()).filter(|n| moved(n.index)) else { continue };
         let Some((old, new)) = change(owner.index) else { continue };
-        let by = if old.end() == new.end() { 0 } else { new.start.saturating_sub(old.start) };
+        let by = new.start.saturating_sub(old.start);
+        // Not by `Note::end`, which stops at the largest tick.
+        let by = if old.length.saturating_sub(new.length) == by { 0 } else { by };
         let tick = at.saturating_add(by);
         // A release at a tick comes before the notes that begin there.
         let sounds = |n: &Note, tick: i64| tick < n.end() && !(release && n.start == tick);
         let shared = were.sounding(c.channel, *key, at).any(|n| n.index != owner.index && !moved(n.index) && sounds(&n.note, at));
         // Notes that were on its key and moved the same way shared the event before, too.
-        let along =
-            |i: usize| change(i).is_some_and(|(o, n)| o.pitch == old.pitch && n.start.saturating_sub(o.start) == new.start.saturating_sub(old.start));
-        let taken = || are.sounding(c.channel, new.pitch, tick).any(|n| n.index != owner.index && !along(n.index) && sounds(&n.note, tick));
-        if shared || ((new.pitch, tick) != (*key, at) && taken()) {
+        let along = |i: usize| {
+            change(i).is_some_and(|(o, n)| {
+                (o.channel, o.pitch) == (old.channel, old.pitch) && n.start.saturating_sub(o.start) == new.start.saturating_sub(old.start)
+            })
+        };
+        let taken = || are.sounding(new.channel, new.pitch, tick).any(|n| n.index != owner.index && !along(n.index) && sounds(&n.note, tick));
+        if shared || ((new.channel, new.pitch, tick) != (c.channel, *key, at) && taken()) {
             continue;
         }
         *key = new.pitch;
+        c.channel = new.channel;
         c.tick = tick;
     }
 }
@@ -1491,6 +1497,29 @@ mod tests {
         let last = seq_mut(&mut e, ClipId(clip), "test").unwrap().notes.len() - 1;
         e.execute("midi.note_edit", &json!({"clip": clip, "index": last, "pitch": 48})).unwrap();
         assert_eq!(aftertouch(&mut e, clip), [(100, 64), (110, 62), (490, 62), (700, 72), (1000, 48)]);
+    }
+
+    #[test]
+    fn setting_a_pitch_or_channel_takes_the_aftertouch_along() {
+        let (mut e, clip) = aftertouch_clip();
+        e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0], "pitch": 62})).unwrap();
+        assert_eq!(aftertouch(&mut e, clip), [(100, 62), (100, 64), (480, 62), (700, 72), (1000, 60)]);
+        e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0], "channel": 3})).unwrap();
+        let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
+        let on_3: Vec<_> = seq.ctrls.iter().filter(|c| c.channel == 3).map(|c| (c.tick, c.kind)).collect();
+        let key = soundcraft_midi::CtrlKind::PolyPressure(62);
+        assert_eq!(on_3, [(100, key), (480, key)], "only the changed note's own");
+    }
+
+    #[test]
+    fn aftertouch_follows_a_note_whose_end_is_past_the_largest_tick() {
+        let (mut e, clip) = aftertouch_clip();
+        let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
+        seq.notes = vec![Note { start: 100, length: i64::MAX, ..seq.notes[0] }];
+        seq.ctrls.truncate(1);
+        seq.ctrls[0].tick = 200;
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "ticks": 480})).unwrap();
+        assert_eq!(aftertouch(&mut e, clip), [(680, 60)]);
     }
 
     #[test]
