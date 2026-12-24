@@ -811,6 +811,9 @@ pub struct SoundApp {
     write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
+    /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
+    /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
+    editor_states_unread: Vec<(TrackId, usize)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.

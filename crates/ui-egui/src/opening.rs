@@ -261,10 +261,12 @@ fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> 
     }
     // A knob still held in a plugin's own window: the session takes what it changed so far.
     let mut unread = false;
-    if !app.editor_states.is_empty() || !app.editor_instrument_params.is_empty() {
+    // Also one let go before the read ended whose state couldn't be read or stored then.
+    if !app.editor_states.is_empty() || !app.editor_states_unread.is_empty() || !app.editor_instrument_params.is_empty() {
         let failed = app.capture_plugin_states_checked();
-        // Its change is in no document to compare, so it is asked about all the same.
-        unread = !answered && app.editor_states.iter().any(|slot| failed.contains(slot));
+        // Its change is in no document to compare, so it is asked about all the same. (The capture
+        // keeps in `editor_states_unread` only the slots that still fail.)
+        unread = !answered && (!app.editor_states_unread.is_empty() || app.editor_states.iter().any(|slot| failed.contains(slot)));
     }
     // Changes made since it was asked for (by a plugin's own window, an agent) are not lost.
     if (unread || app.engine.edited_since(&leaving)) && crate::dialogs::ask_before_replacing(app, &id, &params, unread) {
@@ -282,6 +284,8 @@ fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> 
     app.engine.drop_offered_session();
     if done.is_ok() {
         app.opening.installed = Some(app.engine.session_serial());
+        // They were slots of the session that is gone.
+        app.editor_states_unread.clear();
     }
     Some(done)
 }
@@ -817,6 +821,23 @@ mod tests {
             session_at_queue: Some(1000.0),
             generation: app.engine.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT),
         });
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"));
+    }
+
+    #[test]
+    fn a_plugin_edit_let_go_before_the_read_ended_without_its_state_is_asked_about() {
+        let saved = Saved::new("let-go");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let track = app.engine.session().track_by_name("Keys").unwrap().id;
+        let tx = start(&mut app, &saved.song());
+        // The gesture ends and the plugin gives no state, so the session never holds the edit.
+        app.editor_states.push((track, soundcraft_mix::INSTRUMENT_SLOT));
+        app.editor_poll_fixture = Some(Box::new(|pending| crate::editor_changes(pending, Vec::new(), Vec::new(), |_| false, |_| Vec::new())));
+        app.editor_poll_due = true;
+        app.apply_editor_edits();
+        assert!(app.editor_states.is_empty() && !app.engine.is_dirty());
         tx.send(saved.read()).unwrap();
         step(&mut app);
         assert_eq!(app.dialogs.open_name(), Some("save_changes"));
