@@ -105,8 +105,10 @@ pub(crate) fn take_names(path: &Path) -> Vec<PathBuf> {
 /// later look can still find it on. A folder that came back after the first look holds the take
 /// again, so the take must still be missing under both its names once the folder is seen.
 pub(crate) fn deleted_from_connected_folder(path: &Path, file: &Path) -> bool {
-    take_names(path).iter().map(PathBuf::as_path).chain([file]).all(|f| matches!(f.try_exists(), Ok(false)))
-        && file.parent().is_some_and(super::folder_holds_other_files)
+    // The folder first, the names after: a drive that comes back between the two looks holds the
+    // take again, which the names then show.
+    file.parent().is_some_and(super::folder_holds_other_files)
+        && take_names(path).iter().map(PathBuf::as_path).chain([file]).all(|f| matches!(f.try_exists(), Ok(false)))
 }
 
 /// Where the take recorded at `path` is now, and whether that is a Media Folder, where it has
