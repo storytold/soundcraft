@@ -847,6 +847,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
+    // Get Info shows what the command returns in the Session Info window.
+    if id == "file.get_info" {
+        app.ui.show_session_info = true;
+        return;
+    }
     if let Some((_, w)) = MENU_WINDOWS.iter().find(|(p, _)| *p == path)
         && w.starts_with("window.")
     {
