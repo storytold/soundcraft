@@ -1314,7 +1314,8 @@ pub(crate) struct Heard {
     /// The plugin has reported something: the values it announces after loading are behind it.
     reported: bool,
     /// The window closed without a last report, and the plugin hands its edits over with a block:
-    /// while the transport is stopped the next one can be a long time off.
+    /// while the transport is stopped the next one can be a long time off. Opening the window
+    /// again keeps it, until a report comes.
     closed_unread: bool,
 }
 
@@ -1441,8 +1442,10 @@ impl Side {
             }
             heard.set_unread = waits && !self.playing && edits.is_empty();
             heard.reported |= !edits.is_empty();
-            let from_window = ((is_open || heard.was_open) && settled) || heard.closed_unread;
-            heard.closed_unread = from_window && !is_open && edits.is_empty() && e.edits_come_with_a_block();
+            let unread = heard.closed_unread;
+            let from_window = ((is_open || heard.was_open) && settled) || unread;
+            // Kept while the window is open again: the report may still be due from before it closed.
+            heard.closed_unread = from_window && (unread || !is_open) && edits.is_empty() && e.edits_come_with_a_block();
             if from_window || set_here {
                 out.extend(edits.into_iter().map(|(id, v)| (key.0, key.1, id, v)));
             }
@@ -1494,7 +1497,8 @@ impl Side {
         e.open()?;
         if !was_open {
             let heard = self.heard.entry(key).or_default();
-            (heard.opened, heard.was_settled, heard.closed_unread) = (Some(std::time::Instant::now()), false, false);
+            // `closed_unread` stays: an edit made before the window closed can still be on its way.
+            (heard.opened, heard.was_settled) = (Some(std::time::Instant::now()), false);
         }
         self.refused.remove(&key);
         Ok(())
