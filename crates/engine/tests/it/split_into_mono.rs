@@ -247,3 +247,26 @@ fn split_stereo_keeps_the_surround_position() {
         }
     }
 }
+
+/// The channels of a surround track must not all reach a send's bus on the right: their sends are left out.
+#[test]
+fn split_surround_leaves_the_sends_behind() {
+    let (mut e, track, _) = fixture(ChannelFormat::Surround51, 6);
+    let bus = e.session_mut().add_bus("Verb", ChannelFormat::Stereo);
+    e.session_mut().track_mut(track).unwrap().mixer.sends[0] = Some(SendSlot::new(Route::Bus(bus)));
+    e.execute("automation.set_point", &json!({"track": track.0, "param": "send_a_level", "at": 120, "value": -3.0})).unwrap();
+    for id in split(&mut e, track) {
+        let mono = e.session().track(id).unwrap();
+        assert!(mono.mixer.sends.iter().all(Option::is_none));
+        assert!(mono.automation.iter().all(|lane| !matches!(lane.param, AutoParam::SendLevel(_)) || lane.points.is_empty()));
+    }
+}
+
+#[test]
+fn split_of_an_inactive_track_stays_silent() {
+    let (mut e, track, _) = fixture(ChannelFormat::Stereo, 2);
+    e.execute("track.make_inactive", &json!({"tracks": [track.0], "inactive": true})).unwrap();
+    split(&mut e, track);
+    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, 192), 64);
+    assert!(mix.iter().flatten().all(|x| *x == 0.0));
+}

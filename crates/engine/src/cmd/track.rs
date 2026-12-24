@@ -115,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Split into Mono",
             ["Track"],
             None,
-            "{tracks?} — new mono tracks with the level, pan, mute, solo, VCA, output, sends, folder and automation of the track they come from, so the mix stays the same (a side that isn't panned hard left or right gets quieter by the pan law, which stereo panners don't have); plug-ins stay on the original → {tracks, plugins_left_out: how many plug-ins the new tracks do without}",
+            "{tracks?} — new mono tracks with the level, pan, mute, solo, VCA, output, sends, folder and automation of the track they come from, so the mix stays the same (a side that isn't panned hard left or right gets quieter by the pan law, which stereo panners don't have); plug-ins, and the sends of a track wider than stereo, stay on the original → {tracks, plugins_left_out: how many plug-ins the new tracks do without}",
             has_selection,
             split_mono
         ),
@@ -1247,6 +1247,11 @@ fn keep_strip_of_channel(new: &mut Track, src: &Track, ch: usize) {
     new.mixer.inserts = own.inserts;
     new.mixer.surround = place(src.mixer.surround);
     new.mixer.pan = vec![pan];
+    if !stereo {
+        // A send of a surround track folds or places every channel in its own way, which one pan can't say. Without it the
+        // centre, the surrounds and the LFE channel would all go hard right.
+        new.mixer.sends.fill(None);
+    }
     for send in new.mixer.sends.iter_mut().flatten() {
         // A stereo send puts the channels hard left and right, whatever its own pan says.
         send.pan = side;
@@ -1260,6 +1265,7 @@ fn keep_strip_of_channel(new: &mut Track, src: &Track, ch: usize) {
                 AutoParam::Pan(panner) if stereo && usize::from(*panner) == ch => AutoParam::Pan(0),
                 // The other side's panner, and the pan of a stereo send, which does nothing there.
                 AutoParam::Pan(_) | AutoParam::SendPan(_) => return None,
+                AutoParam::SendLevel(_) | AutoParam::SendMute(_) if !stereo => return None,
                 param @ AutoParam::Plugin { .. } if *param != super::track_more::trim_param() => return None,
                 param => param.clone(),
             };
@@ -1267,6 +1273,7 @@ fn keep_strip_of_channel(new: &mut Track, src: &Track, ch: usize) {
         })
         .collect();
     new.folder = src.folder;
+    new.inactive = src.inactive;
     new.ticks_timebase = src.ticks_timebase;
     new.elastic.clone_from(&src.elastic);
 }
