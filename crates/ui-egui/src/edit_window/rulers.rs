@@ -989,8 +989,11 @@ fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation,
     }
 }
 
-/// Keeps a ruler label inside the visible row while leaving a small gap after its tick.
+/// Keeps labels for visible ticks inside the row; off-screen labels scroll out naturally.
 fn ruler_label_left(mark_x: f32, row: Rect, label_width: f32) -> f32 {
+    if mark_x < row.min.x || mark_x > row.max.x {
+        return mark_x + 3.0;
+    }
     let left = row.min.x + 3.0;
     let right = (row.max.x - label_width - 3.0).max(left);
     (mark_x + 3.0).clamp(left, right)
@@ -1187,12 +1190,41 @@ mod ruler_label_tests {
         output.textures_delta.clear();
     }
 
-    /// Labels at either edge remain wholly inside the ruler row.
+    /// Visible ticks keep their labels inside the row while off-screen ticks scroll away.
     #[test]
     fn first_ruler_label_stays_inside_the_visible_row() {
         let row = Rect::from_min_max(pos2(100.0, 0.0), pos2(300.0, 20.0));
-        assert_eq!(ruler_label_left(80.0, row, 70.0), 103.0);
+        assert!(ruler_label_left(80.0, row, 70.0) < row.min.x);
+        assert!(ruler_label_left(310.0, row, 70.0) > row.max.x);
         assert_eq!(ruler_label_left(290.0, row, 70.0), 227.0);
         assert_eq!(ruler_label_left(150.0, row, 70.0), 153.0);
+    }
+
+    /// Scrolling does not pin an off-screen label over its visible neighbor in any time format.
+    #[test]
+    fn scrolled_ruler_labels_do_not_overlap_at_the_left_edge() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let row = Rect::from_min_size(pos2(100.0, 0.0), vec2(400.0, RULER_H));
+            for (format, first, second, spacing) in [
+                ("BarsBeats", "123456", "123457", 60.0),
+                ("Timecode", "01:23:45:12", "01:23:46:12", 70.0),
+                ("Samples", "3001976500", "3001976600", 100.0),
+                ("MinSecs", "123:45.000", "123:46.000", 70.0),
+                ("FeetFrames", "123456+00", "123457+00", 70.0),
+            ] {
+                let first = ruler_label_galley(ui.painter(), row, first.into(), Color32::WHITE);
+                let second = ruler_label_galley(ui.painter(), row, second.into(), Color32::WHITE);
+                for position in 0..200 {
+                    let scroll = spacing * position as f32 / 200.0;
+                    let first_x = row.min.x - scroll;
+                    let second_x = first_x + spacing;
+                    let first_right = ruler_label_left(first_x, row, first.size().x) + first.size().x;
+                    let second_left = ruler_label_left(second_x, row, second.size().x);
+                    assert!(first_right <= second_left, "{format} labels overlap at scroll position {position}");
+                }
+            }
+        });
+        output.textures_delta.clear();
     }
 }
