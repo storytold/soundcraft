@@ -66,12 +66,22 @@ impl SoundApp {
         if self.engine.transport.playing { self.engine.transport.position } else { self.engine.session().edit.selection.start }
     }
 
+    /// Sends the session as it is now to the audio thread. An insert moved while auditioned and played in the same tick:
+    /// the session carries the auditions' new slots, as the paired update in `logic` does.
+    fn publish_session(&mut self) {
+        let auditions = self.audition_changes();
+        if let Some(p) = &self.player {
+            p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
+        }
+    }
+
     /// Reads what plays at `from`, and at the start of the loop, from disk before playback starts there. It can take
-    /// seconds with many files on a slow disk.
-    fn cue_disk(&self, from: Samples, looped: Option<Range>) {
+    /// seconds with many files on a slow disk, so what was just changed, a mute for one, is heard before that.
+    fn cue_disk(&mut self, from: Samples, looped: Option<Range>) {
         if self.player.is_none() {
             return;
         }
+        self.publish_session();
         // One round for both places: a second call would replace the first one's cues.
         match looped {
             Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
@@ -94,11 +104,8 @@ impl SoundApp {
         if self.engine.transport.playing {
             self.leave_pass(self.engine.transport.position);
         }
-        // An insert moved while auditioned and played in the same tick: the session carries the
-        // auditions' new slots, as the paired update in `logic` does.
-        let auditions = self.audition_changes();
+        self.publish_session();
         if let Some(p) = &self.player {
-            p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
             p.play(from, end, looped);
         } else {
             self.sim = Some((from, end, looped));
@@ -1622,6 +1629,52 @@ mod tests {
         assert_eq!(clips[0].start, 48_000, "the take is trimmed to the punch");
         assert_eq!(clips[0].end(), 96_000, "the take covers the punch");
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// Play Selection while playing waits for the disk. What was changed just before, a mute for one, has reached the audio
+    /// thread by then, so it is heard while the files are read.
+    #[test]
+    fn a_mute_is_sent_before_play_selection_waits_for_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(dir.path().to_path_buf());
+        let long = dir.path().join("long.wav");
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 480_000]] };
+        std::fs::write(&long, craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        app.run("file.import_audio", json!({"path": long, "link": true})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        // For each read this thread waits for: who holds the session as it is now, besides the engine.
+        let watched = std::sync::Arc::new(std::sync::Mutex::new((std::sync::Weak::<soundcraft_model::Session>::new(), Vec::new())));
+        let (reads, window) = (watched.clone(), std::thread::current().id());
+        let audio = soundcraft_mix::open_streamed_mono(
+            &long,
+            48_000,
+            480_000,
+            move |_, n| {
+                if std::thread::current().id() != window {
+                    return Err("only this thread reads".into());
+                }
+                let (session, holders) = &mut *reads.lock().unwrap();
+                holders.push(session.strong_count());
+                Ok(vec![0.0; n])
+            },
+            None,
+        )
+        .unwrap();
+        let s = app.engine.session_mut();
+        let source = s.sources[0].id;
+        s.pool.insert(source, audio);
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        app.run("transport.play", json!({"from": 0})).unwrap();
+        app.handle_transport(0.0);
+        app.run("edit.select", json!({"tracks": [track], "start": 240_000, "end": 288_000})).unwrap();
+        app.run("mix.mute", json!({"tracks": [track], "value": true})).unwrap();
+        *watched.lock().unwrap() = (std::sync::Arc::downgrade(&app.engine.session_arc()), Vec::new());
+        app.run("transport.play_selection", json!({})).unwrap();
+        app.handle_transport(0.0);
+        let holders = watched.lock().unwrap().1.clone();
+        assert!(!holders.is_empty(), "the restart reads the file first");
+        assert!(holders.iter().all(|n| *n > 1), "the audio thread has the muted session by then: {holders:?}");
     }
 
     /// A take is placed where the transport starts, so what the input hears while the files that play
