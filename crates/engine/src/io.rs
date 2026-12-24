@@ -2031,7 +2031,7 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, mut left_out
     let mut written = 0;
     for (stem, audio, sources) in &pending {
         let named = |name: &str| names.get(&fold_case(name)).is_some_and(|by| by.iter().any(|i| !sources.contains(i)));
-        let players = Players { session, sources, links: &links };
+        let players: Players = (session, sources, &links);
         let (name, new) = match store_long(&audio_dir, stem, &players, audio, &named, left_out.as_deref_mut())? {
             Some(Ok(stored)) => stored,
             Some(Err(links)) => {
@@ -2832,13 +2832,9 @@ fn saved_copy(dir: &Path, audio: &Arc<SourceAudio>, rate: u32) -> Option<String>
 /// original gone, links to it by the index of the source.
 type Long = std::result::Result<(String, bool), Vec<(usize, Source)>>;
 
-/// The `sources` of `session`, by index, that play one piece of audio, and the `links` that this
-/// save was to copy, as they were.
-struct Players<'a> {
-    session: &'a Session,
-    sources: &'a [usize],
-    links: &'a std::collections::HashMap<usize, Source>,
-}
+/// A session, its sources by index that play one piece of audio, and the links that this save was to
+/// copy, as they were.
+type Players<'a> = (&'a Session, &'a [usize], &'a std::collections::HashMap<usize, Source>);
 
 /// Writes `audio`, played from disk by `players`, into `dir`. It can be larger than memory, so it is
 /// copied a block at a time. `None` for audio held in memory. With `left_out`, an import that can't
@@ -2854,7 +2850,7 @@ fn store_long(
     left_out: Option<&mut LeftOut>,
 ) -> Result<Option<Long>> {
     let Some(st) = soundcraft_mix::streamed(audio) else { return Ok(None) };
-    let Players { session, sources, links } = *players;
+    let (session, sources, links) = *players;
     let rate = session.sample_rate.hz();
     if let Some(name) = saved_copy(dir, audio, rate) {
         return Ok(Some(Ok((name, false))));
