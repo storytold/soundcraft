@@ -562,13 +562,10 @@ fn why_kept(e: &Engine, file: &Path, media: &[PathBuf], err: &std::io::Error) ->
 
 /// `err`, from repairing the take recorded at `path` (at `file` then), is that it isn't there while
 /// its folder is connected and holds other files: the file was deleted, and no later recovery will
-/// find it. An empty folder may be the mount point of a drive that is away, which a later recovery
-/// can still find it on. A folder that came back after the first look holds the take again, so the
-/// take must still be missing under both its names once the folder is seen.
+/// find it ([`crate::io::deleted_from_connected_folder`], which Stop asks too, so it doesn't keep
+/// a plan for a take that recovery would give up).
 fn deleted_from_connected_folder(path: &Path, file: &Path, err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::NotFound
-        && file.parent().and_then(|d| std::fs::read_dir(d).ok()).is_some_and(|mut entries| entries.next().is_some())
-        && crate::io::take_names(path).iter().map(PathBuf::as_path).chain([file]).all(|f| matches!(f.try_exists(), Ok(false)))
+    err.kind() == std::io::ErrorKind::NotFound && crate::io::deleted_from_connected_folder(path, file)
 }
 
 #[cfg(test)]
@@ -1489,11 +1486,13 @@ mod tests {
         };
         let clips = |e: &Engine, t| e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
 
-        let (part, aside) = (take_part(&vox_take, 2), dir.join("aside.wav"));
-        std::fs::rename(&part, &aside).unwrap();
+        // The second part can't be read at Stop, though it is there: its folder is connected and
+        // holds other files, so a missing file would be one deleted, which recovery gives up.
+        let part = take_part(&vox_take, 2);
         let takes = vec![(vox, vox_take.clone()), (vox, part.clone()), (gtr, gtr_take.clone())];
+        crate::io::FAIL_TAKE_READ_OF.set(Some("Vox_01-2"));
         let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
-        std::fs::rename(&aside, &part).unwrap();
+        crate::io::FAIL_TAKE_READ_OF.set(None);
         assert_eq!(placed.clips.len(), 2);
         assert_eq!((clips(&e, vox), clips(&e, gtr)), (vec![(120, 1_200)], vec![(120, 500)]));
         assert_eq!(kept, Some(Recording { takes: vec![plan.takes[0].clone()], ..plan.clone() }), "only the take Stop couldn't finish");
@@ -1514,6 +1513,42 @@ mod tests {
         let files: Vec<String> = std::fs::read_dir(&media).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect();
         let waves: Vec<&String> = files.iter().filter(|f| f.ends_with(".wav")).collect();
         assert!(waves.len() == 3 && waves.iter().all(|f| !f.starts_with('.')), "each part published once: {files:?}");
+    }
+
+    /// A take whose file is gone from a Media Folder that is connected and holds other files was
+    /// deleted: recovery gives it up, so Stop keeps no plan for it and doesn't promise one. In an
+    /// empty folder, which may be the mount point of a drive that is away, the plan is kept.
+    #[test]
+    fn a_media_folder_take_deleted_from_a_connected_folder_keeps_no_plan() {
+        use crate::io::Take;
+        for other in [true, false] {
+            let dir = folder(&format!("autosave-managed-stop-deleted-{other}"));
+            let _gone = Gone(dir.clone());
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            let mut track = |name: &str| {
+                soundcraft_model::TrackId(e.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap())
+            };
+            let (vox, gtr) = (track("Vox"), track("Gtr"));
+            let audio: Vec<f32> = (0..500).map(|i| i as f32 / 500.0).collect();
+            // The first take's file isn't there; the second's is, when there is one.
+            let missing = crate::io::take_into(&media, Path::new("Vox_01.wav"));
+            let mut takes = vec![(vox, missing.clone())];
+            let mut plan_takes = vec![Take { track: vox, path: missing, channels: 1 }];
+            if other {
+                let present = managed_take(&media, "Gtr_01.wav", &audio, &[500]);
+                takes.push((gtr, present.clone()));
+                plan_takes.push(Take { track: gtr, path: present, channels: 1 });
+            }
+            let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: plan_takes };
+            let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
+            assert_eq!(placed.clips.len(), usize::from(other), "other file: {other}");
+            assert_eq!(placed.load_errors.len(), 1, "the missing file is reported: {:?}", placed.load_errors);
+            let kept_plan = Some(Recording { takes: vec![plan.takes[0].clone()], ..plan.clone() });
+            assert_eq!(kept, if other { None } else { kept_plan }, "other file: {other}");
+        }
     }
 
     /// A take in a Media Folder a punch keeps nothing of isn't one Stop couldn't read: its plan

@@ -83,7 +83,7 @@ impl SoundApp {
             self.stop_play_unasked();
         }
         self.ui.status = if recording && self.take_unread {
-            self.stopped_with_take_unread(&cause)
+            self.stopped_with_take_unread(&cause, Some(then))
         } else if recording {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
         } else if playing {
@@ -128,11 +128,16 @@ impl SoundApp {
         if recording {
             self.stop_play_unasked();
         }
+        // How to get the device back: said after what Stop told about the take when quitting and
+        // opening SoundCraft again, which reopens the devices too, isn't what recovers that take.
+        let mut reconnect = None;
         let (what, then) = match trouble {
             Trouble::Device(what) => {
                 self.recorder = None;
                 self.recorder_failed = true;
-                (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))
+                let then = crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine.");
+                reconnect = Some(then);
+                (what, then)
             }
             Trouble::Disk(what) if !recording && self.take_unread && self.take_just_ended => {
                 // Another fault of the recording that just ended with a take it couldn't read back:
@@ -143,7 +148,7 @@ impl SoundApp {
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
         };
         self.ui.status = if recording && self.take_unread {
-            self.stopped_with_take_unread(&what)
+            self.stopped_with_take_unread(&what, reconnect)
         } else if recording {
             crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
         } else {
@@ -169,11 +174,17 @@ impl SoundApp {
     }
 
     /// Why a recording stopped, in front of what Stop said about the take it couldn't read back,
-    /// which becomes the notice later faults follow.
-    fn stopped_with_take_unread(&mut self, cause: &str) -> String {
+    /// which becomes the notice later faults follow. When the take isn't waiting in a saved plan (the
+    /// session has no autosave folder, or the autosave couldn't be written), quitting and opening
+    /// SoundCraft again isn't the way back for the device either: `reconnect`, how to get it back,
+    /// follows then.
+    fn stopped_with_take_unread(&mut self, cause: &str, reconnect: Option<&str>) -> String {
         let notice = format!("{} {}", crate::localized_format!("Recording stopped: {cause}.", cause = cause), self.ui.status);
         self.take_notice = Some(notice.clone());
-        notice
+        match reconnect {
+            Some(how) if self.take_plan.is_none() || self.take_unsaved => format!("{notice} {how}"),
+            _ => notice,
+        }
     }
 
     /// Reopen the audio devices, keeping a take in progress.
