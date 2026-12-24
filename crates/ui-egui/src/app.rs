@@ -159,6 +159,7 @@ impl SoundApp {
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
+            replaced_states: Default::default(),
             linked_echoes: LinkEchoes::default(),
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
@@ -362,14 +363,7 @@ impl SoundApp {
         self.handle_transport(dt);
         // A state given again unchanged moves only the generations, which the player must have too.
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
-            self.last_rev = self.engine.revision;
-            self.last_gen_count = self.engine.state_generation_count();
-            // Auditions that changed with the session (an insert moved while auditioned) go in the
-            // same message, so playback never pairs the new session with the old slots.
-            let auditions = self.audition_changes();
-            if let Some(p) = &self.player {
-                p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
-            }
+            self.update_player_session();
         }
         // While hidden the pointer state is stale (see above): a held audition ends.
         self.follow_auditions(!hidden && ctx.input(|i| i.pointer.any_down()));

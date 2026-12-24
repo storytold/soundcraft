@@ -810,6 +810,8 @@ pub struct SoundApp {
     write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
+    /// The state the last width change stored in each plugin slot, and the one it replaced (see `update_player_session`).
+    replaced_states: std::collections::BTreeMap<(TrackId, usize), (Vec<u8>, Option<Vec<u8>>)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.

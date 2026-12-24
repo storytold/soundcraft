@@ -240,3 +240,48 @@ fn redo_past_a_width_change_brings_back_a_knob_turned_after_it() {
     assert_eq!(live(&app), gain_state(0.5), "Undo turns it back");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Nor does a save write the settings the plugin refused.
+#[test]
+fn a_plugin_that_refuses_its_own_settings_at_another_width_goes_back_to_the_stored_ones() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-refused-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+    h.run_steps(2);
+    let app = h.state_mut();
+    let vox = app.engine.session().tracks[0].id;
+    let refused = vec![0xff; 16];
+    let reads = refused.clone();
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(move || Some(reads.clone())));
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    assert_eq!(stored(app), Some(refused), "read before the change");
+    h.run_steps(2);
+    let app = h.state_mut();
+    assert_eq!(live(app), gain_state(0.5));
+    app.run("session.save", json!({})).unwrap();
+    assert_eq!(stored(app), Some(gain_state(0.5)));
+    app.run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(live(h.state()), gain_state(0.5), "Undo");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_width_change_waits_for_plugin_settings_that_can_be_stored() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-large-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    let vox = app.engine.session().tracks[0].id;
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(vec![0; b64::MAX_DECODED_BYTES + 3])));
+    let before = app.engine.session_arc();
+    assert!(app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).is_err());
+    assert_eq!(app.engine.session().tracks, before.tracks);
+    assert!(!app.ui.status.is_empty());
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    next_frame(&app);
+    assert_eq!(live(&app), gain_state(1.5));
+    let _ = std::fs::remove_dir_all(&dir);
+}
