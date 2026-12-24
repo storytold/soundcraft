@@ -815,6 +815,15 @@ pub(crate) fn place_decoded(
     Ok((r, Placed(Some(file))))
 }
 
+/// The format of a new audio track made for a file with `channels` channels.
+pub(crate) fn new_track_format(channels: usize) -> ChannelFormat {
+    match channels {
+        // 7.1.4 is the only 12-channel layout in the registry.
+        12 => ChannelFormat::Atmos714,
+        _ => ChannelFormat::for_channels(channels),
+    }
+}
+
 fn place_import(
     e: &mut Engine,
     name: &str,
@@ -842,12 +851,7 @@ fn place_import(
         Some(t) => t,
         None => {
             let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or("Audio").to_string();
-            // 7.1.4 is the only 12-channel layout in the registry.
-            let format = match channels {
-                12 => ChannelFormat::Atmos714,
-                _ => ChannelFormat::for_channels(channels),
-            };
-            let t = s.add_track(TrackKind::Audio, format, Some(&stem));
+            let t = s.add_track(TrackKind::Audio, new_track_format(channels), Some(&stem));
             crate::no_input::assign_first_input(s, t)
         }
     };
@@ -862,8 +866,10 @@ fn place_import(
 /// checks as `mix.sampler_load`; not journaled, since the bytes can be large.
 pub fn load_sampler_bytes(e: &mut Engine, track: TrackId, name: &str, bytes: &[u8]) -> Result<Value> {
     let before = e.session_arc();
+    // The step keeps the generations the document had: loading the sample moves its slot's.
+    let gens = Arc::clone(&e.state_gens);
     let r = crate::cmd::sampler::attach(e, track, name, bytes, None, Vec::new())?;
-    e.push_undo("Load Sampler Sample", before);
+    e.push_history("Load Sampler Sample", before, gens);
     Ok(r)
 }
 
