@@ -549,17 +549,30 @@ fn finish(app: &mut SoundApp) {
 /// the path again.
 fn run_job(app: &mut SoundApp, job: Queued) {
     let name = file_name(job.params.get("path").and_then(Value::as_str).unwrap_or_default());
-    match file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params.clone())) {
-        Some(result) if job.kind == Kind::Movie => app.ui.status = movie_status(&name, &result),
+    let before = app.ui.announcements;
+    let result = file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params.clone()));
+    // The command announced what it had to say itself, a refusal or a warning.
+    let placed = result.is_some() && app.ui.announcements == before;
+    let mut in_part = false;
+    match result {
+        Some(result) if job.kind == Kind::Movie => {
+            app.ui.status = movie_status(&name, &result);
+            in_part = app.ui.status != imported(&name);
+        }
         // The status line has the warning.
         Some(result) if !result["warning"].is_null() => app.imports.warnings.push((app.engine.session_serial(), app.ui.status.clone())),
         Some(_) if linking(&job.params) => app.ui.status = crate::localized_format!("Linked {name}", name = name),
-        Some(_) => app.ui.status = crate::localized_format!("Imported {name}", name = name),
+        Some(_) => app.ui.status = imported(&name),
         #[cfg(not(target_arch = "wasm32"))]
         None if app.engine.offered_movie_was_refused() => read_again(app, job, &name),
         None => {}
     }
     keep_warnings(app);
+    // Heard for the last file waiting: with a folder full, one message per file would keep a screen reader talking.
+    // A movie that came in only in part is heard at once.
+    if placed && (in_part || !app.imports.busy()) {
+        app.ui.announce_status();
+    }
 }
 
 /// The command refused what the worker made of a movie: its file changed since, or the path names another file now.
@@ -570,7 +583,7 @@ fn run_job(app: &mut SoundApp, job: Queued) {
 fn read_again(app: &mut SoundApp, mut job: Queued, name: &str) {
     if job.tries < MOVIE_RETRIES {
         job.tries += 1;
-        app.ui.status = crate::localized_format!("{name}: the file changed while it was read. Reading it again.", name = name);
+        app.ui.say(crate::localized_format!("{name}: the file changed while it was read. Reading it again.", name = name));
         app.imports.queue.push_front(job);
     } else {
         app.ui.say(crate::localized_format!("{name}: the file kept changing while it was read. Import it again when it is complete.", name = name));
@@ -633,8 +646,12 @@ fn movie_status(name: &str, result: &Value) -> String {
         Some(why) if has_audio => {
             crate::localized_format!("{name}: imported without its soundtrack, which could not be used: {why}", name = name, why = why)
         }
-        _ => crate::localized_format!("Imported {name}", name = name),
+        _ => imported(name),
     }
+}
+
+fn imported(name: &str) -> String {
+    crate::localized_format!("Imported {name}", name = name)
 }
 
 /// A small, non-blocking note while files import, with Cancel: the rest of the app stays usable.
@@ -660,7 +677,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
 pub fn cancel_imports(app: &mut SoundApp) {
     if app.imports.busy() {
         app.imports.cancel();
-        app.ui.status = crate::localization::text("Import cancelled").into();
+        app.ui.say(crate::localization::text("Import cancelled").into());
         keep_warnings(app);
     }
 }
@@ -691,6 +708,34 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("import never finished");
+    }
+
+    /// Files imported together are heard once, when the last one is in; so is Cancel.
+    #[test]
+    fn the_last_of_several_imports_is_heard() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        for name in ["first.wav", "last.wav"] {
+            start(&mut app, json!({"path": tone_wav(name)}));
+        }
+        settle(&mut app, &ctx);
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("Imported last.wav", 1));
+
+        start(&mut app, json!({"path": tone_wav("first.wav")}));
+        cancel_imports(&mut app);
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("Import cancelled", 2));
+    }
+
+    /// A movie of which only the sound came in is heard, also with another file after it.
+    #[test]
+    fn a_movie_imported_in_part_is_heard_before_the_last_file() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mkv = movie("heard-in-part.mkv", soundcraft_video::synth::h264_mkv(0, Some(20_000_000)).unwrap());
+        start_video(&mut app, json!({"path": mkv}));
+        start(&mut app, json!({"path": tone_wav("last.wav")}));
+        settle(&mut app, &ctx);
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("Imported last.wav", 2));
     }
 
     #[cfg(any(unix, windows))]
