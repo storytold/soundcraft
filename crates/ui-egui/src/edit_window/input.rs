@@ -130,6 +130,8 @@ struct LaneCtx<'a> {
 fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) -> egui::Response {
     let id = ui.scope_id().with(("lane", track.id.0));
     let resp = ui.interact(lane, id, Sense::click_and_drag());
+    // Audio files dragged in from outside land on the lane under the pointer.
+    app.file_drops.lane(track, lane);
     // The clip menu is attached before the early return below: once the menu is open the pointer
     // is over the popup, the lane has no hover position, and the rest of this function bails out.
     // The clip is remembered at the right-click so the menu keeps its target while it is used.
@@ -737,7 +739,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
 fn menu_button(ui: &mut Ui, label: &str, cmd: &str, same_as_shortcut: bool) -> bool {
     let mut button = egui::Button::new(crate::localization::text(label));
     let mac = ui.ctx().os().is_mac();
-    let shortcut = crate::menus::shortcut_for(cmd).map(|s| crate::shortcuts::display_shortcut(s, mac));
+    let shortcut = crate::menus::shortcut_for(cmd).map(|s| crate::shortcuts::display_shortcut(&s, mac));
     // No empty shortcut text (no shortcut, or a Mac Control chord off a Mac): it would leave a trailing space in the
     // item's accessible name.
     if same_as_shortcut && let Some(text) = shortcut.filter(|t| !t.is_empty()) {

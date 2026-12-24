@@ -1,3 +1,4 @@
+use super::activation::{Setup, Turn};
 use super::bundle::Bundle;
 use super::events::{Event, RawEvent, ReadCursor, in_events_get, in_events_size, istream_read, out_events_try_push, transport_event};
 use super::gui::GuiLink;
@@ -66,6 +67,58 @@ impl PortBuffers {
 
 // ---- instances -----------------------------------------------------------------------------
 
+/// See [`Instance::audio_ports`].
+///
+/// # Safety
+/// `plugin` is live and `ports` is its `clap.audio-ports` extension, or null.
+pub(super) unsafe fn audio_ports(
+    plugin: *const clap_plugin,
+    ports: *const clap_plugin_audio_ports,
+    is_input: bool,
+) -> Result<Vec<PortInfo>, ClapError> {
+    // SAFETY: null or the plugin's static vtable (contract).
+    let Some(p) = (unsafe { ports.as_ref() }) else { return Ok(Vec::new()) };
+    let (Some(count), Some(get)) = (p.count, p.get) else { return Ok(Vec::new()) };
+    let dir = if is_input { "input" } else { "output" };
+    // SAFETY: vtable call with its instance.
+    let n = unsafe { count(plugin, is_input) };
+    if n > MAX_PORTS {
+        return Err(ClapError::Process(format!("{n} audio {dir} ports (at most {MAX_PORTS} supported)")));
+    }
+    let mut out = Vec::new();
+    for i in 0..n {
+        // SAFETY: plain data; all-zero (null port_type pointer) is valid.
+        let mut info: clap_audio_port_info = unsafe { std::mem::zeroed() };
+        // SAFETY: index below the count; `info` is writable.
+        if unsafe { get(plugin, i, is_input, &mut info) } {
+            if info.channel_count > MAX_PORT_CHANNELS {
+                return Err(ClapError::Process(format!(
+                    "audio {dir} port {i} has {} channels (at most {MAX_PORT_CHANNELS} supported)",
+                    info.channel_count
+                )));
+            }
+            out.push(PortInfo { channels: info.channel_count, main: info.flags & CLAP_AUDIO_PORT_IS_MAIN != 0 });
+        } else {
+            // Keep port indices aligned: an unreadable port still needs a (silent) buffer slot.
+            out.push(PortInfo { channels: 0, main: false });
+        }
+    }
+    Ok(out)
+}
+
+/// The latency the plugin reports now (0 without `clap.latency`).
+///
+/// # Safety
+/// `plugin` is live and `latency` is its `clap.latency` extension, or null.
+pub(super) unsafe fn plugin_latency(plugin: *const clap_plugin, latency: *const clap_plugin_latency) -> u32 {
+    // SAFETY: null or the plugin's static vtable (contract).
+    match unsafe { latency.as_ref() }.and_then(|l| l.get) {
+        // SAFETY: live instance (contract).
+        Some(f) => unsafe { f(plugin) },
+        None => 0,
+    }
+}
+
 /// What one audio port looks like.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PortInfo {
@@ -105,8 +158,6 @@ pub(crate) struct Instance {
     pub(super) raw: Vec<RawEvent>,
     /// Parameter values the plugin reported through output events in the current `process`.
     pub(super) out_params: Vec<(u32, f64)>,
-    pub(super) active: bool,
-    pub(super) processing: bool,
     pub(super) max_frames: usize,
     pub(super) created: bool,
     // Field order matters for drop: the plugin is destroyed in `Drop::drop` first; then the host
@@ -116,8 +167,9 @@ pub(crate) struct Instance {
     pub(super) _bundle: Arc<Bundle>,
 }
 
-// SAFETY: an `Instance` is used through `&mut self` only, so calls into the plugin are always
-// serialised. CLAP lets audio-thread functions run on any one thread at a time; SoundCraft creates
+// SAFETY: an `Instance` is used through `&mut self` only, so its own calls into the plugin are
+// always serialised; the main thread's calls through the `GuiLink` that would clash with processing
+// take a `Turn`. CLAP lets audio-thread functions run on any one thread at a time; SoundCraft creates
 // instances on the engine/UI thread and then moves them into the mix engine (documented
 // limitation: some main-thread calls such as `activate` may then happen on the audio thread).
 unsafe impl Send for Instance {}
@@ -143,6 +195,11 @@ impl Instance {
     /// The editor link shared with editor handles (`None` when the plugin has no `clap.gui`).
     pub fn gui(&self) -> Option<Arc<GuiLink>> {
         self.gui.available().then(|| Arc::clone(&self.gui))
+    }
+
+    /// The link itself, whatever the plugin has to offer over it.
+    pub fn link(&self) -> Arc<GuiLink> {
+        Arc::clone(&self.gui)
     }
 
     /// The same link, for state handles (`None` when the plugin has no `clap.state`).
@@ -247,34 +304,8 @@ impl Instance {
     /// `MAX_PORT_CHANNELS` channels per port is an error: we never hand a plugin fewer ports or
     /// channels than it advertised.
     pub fn audio_ports(&self, is_input: bool) -> Result<Vec<PortInfo>, ClapError> {
-        // SAFETY: see `params`.
-        let Some(p) = (unsafe { self.ports.as_ref() }) else { return Ok(Vec::new()) };
-        let (Some(count), Some(get)) = (p.count, p.get) else { return Ok(Vec::new()) };
-        let dir = if is_input { "input" } else { "output" };
-        // SAFETY: vtable call with its instance.
-        let n = unsafe { count(self.plugin, is_input) };
-        if n > MAX_PORTS {
-            return Err(ClapError::Process(format!("{n} audio {dir} ports (at most {MAX_PORTS} supported)")));
-        }
-        let mut out = Vec::new();
-        for i in 0..n {
-            // SAFETY: plain data; all-zero (null port_type pointer) is valid.
-            let mut info: clap_audio_port_info = unsafe { std::mem::zeroed() };
-            // SAFETY: index below the count; `info` is writable.
-            if unsafe { get(self.plugin, i, is_input, &mut info) } {
-                if info.channel_count > MAX_PORT_CHANNELS {
-                    return Err(ClapError::Process(format!(
-                        "audio {dir} port {i} has {} channels (at most {MAX_PORT_CHANNELS} supported)",
-                        info.channel_count
-                    )));
-                }
-                out.push(PortInfo { channels: info.channel_count, main: info.flags & CLAP_AUDIO_PORT_IS_MAIN != 0 });
-            } else {
-                // Keep port indices aligned: an unreadable port still needs a (silent) buffer slot.
-                out.push(PortInfo { channels: 0, main: false });
-            }
-        }
-        Ok(out)
+        // SAFETY: valid instance and its own extension.
+        unsafe { audio_ports(self.plugin, self.ports, is_input) }
     }
 
     /// Whether the main ports are mono in and stereo out.
@@ -302,54 +333,69 @@ impl Instance {
         unsafe { get(self.plugin, 0, true, &mut info) }.then_some(NotePort { supported: info.supported_dialects, preferred: info.preferred_dialect })
     }
 
+    /// The latency the plugin was last activated with, or announced since. Any thread.
     pub fn latency(&self) -> u32 {
-        // SAFETY: see `params`.
-        match unsafe { self.latency.as_ref() }.and_then(|l| l.get) {
-            // SAFETY: valid instance.
-            Some(f) => unsafe { f(self.plugin) },
-            None => 0,
-        }
+        self.state.activation.latency.load(Ordering::Relaxed)
+    }
+
+    /// Asks the plugin for its latency (main thread, or the owner outside playback).
+    pub fn refresh_latency(&self) {
+        // SAFETY: valid instance and its own extension.
+        let samples = unsafe { plugin_latency(self.plugin, self.latency) };
+        self.state.activation.latency.store(samples, Ordering::Relaxed);
+    }
+
+    /// The plugin will not run (it has no layout to run with): it delays nothing.
+    pub fn clear_latency(&self) {
+        self.state.activation.latency.store(0, Ordering::Relaxed);
     }
 
     pub fn is_active(&self) -> bool {
-        self.active
+        self.state.activation.active.load(Ordering::Relaxed)
     }
 
-    pub fn activate(&mut self, sample_rate: f64, min_frames: u32, max_frames: u32) -> Result<(), ClapError> {
+    /// The plugin stays inactive until something activates it: this is not just a restart under way.
+    pub fn is_off(&self) -> bool {
+        self.state.activation.off.load(Ordering::Relaxed)
+    }
+
+    /// The turn a block of processing needs; `None` while the main thread restarts the plugin.
+    /// Never blocks.
+    pub fn turn(&self) -> Option<Turn> {
+        Turn::take(&self.state)
+    }
+
+    /// Activates the plugin for the ports it has now, given as `ports` (inputs, outputs).
+    pub fn activate(&mut self, sample_rate: f64, max_frames: u32, ports: (Vec<PortInfo>, Vec<PortInfo>)) -> Result<(), ClapError> {
         self.deactivate();
-        let f = self.vt().activate.ok_or_else(|| ClapError::Process("plugin has no activate".into()))?;
-        // SAFETY: valid, inactive instance; arguments are sane (checked by the caller).
-        if !unsafe { f(self.plugin, sample_rate, min_frames, max_frames) } {
-            return Err(ClapError::Process("activate failed".into()));
-        }
-        self.active = true;
+        let turn = Turn::wait(&self.state);
+        // SAFETY: valid instance, inactive: without a setup nobody else activates it.
+        unsafe { turn.activate(self.plugin, sample_rate, max_frames)? };
         self.max_frames = max_frames as usize;
+        self.state.activation.note_setup(Some(Setup { sample_rate, max_frames, inputs: ports.0, outputs: ports.1 }));
         Ok(())
     }
 
     pub fn deactivate(&mut self) {
-        self.stop_processing();
-        if self.active {
-            if let Some(f) = self.vt().deactivate {
-                // SAFETY: valid, active instance.
-                unsafe { f(self.plugin) };
-            }
-            self.active = false;
-        }
+        let turn = Turn::wait(&self.state);
+        self.state.activation.note_setup(None);
+        self.state.activation.off.store(true, Ordering::Relaxed);
+        // SAFETY: valid instance.
+        unsafe { turn.deactivate(self.plugin) };
     }
 
-    fn stop_processing(&mut self) {
-        if self.processing {
-            if let Some(f) = self.vt().stop_processing {
-                // SAFETY: valid instance in the processing state.
-                unsafe { f(self.plugin) };
-            }
-            self.processing = false;
-        }
-    }
-
+    /// `clap_plugin.reset`. While the plugin is being restarted it waits for the next block.
     pub fn reset(&mut self) {
-        if self.active
+        let turn = self.turn();
+        self.state.activation.reset_wanted.store(turn.is_none(), Ordering::Relaxed);
+        if turn.is_some() {
+            self.reset_now();
+        }
+    }
+
+    /// During a turn of this thread's.
+    fn reset_now(&mut self) {
+        if self.is_active()
             && let Some(f) = self.vt().reset
         {
             // SAFETY: valid, active instance.
@@ -359,15 +405,18 @@ impl Instance {
 
     /// Runs one `clap_process` call over `frames` frames. Events must be sorted by time; their
     /// times are made relative to `offset`. Returns the CLAP process status.
-    pub fn process(&mut self, input: ProcessInput<'_>) -> Result<i32, ClapError> {
+    pub fn process(&mut self, _turn: &Turn, input: ProcessInput<'_>) -> Result<i32, ClapError> {
         let ProcessInput { frames, steady_time, inputs, outputs, events, offset, transport } = input;
-        if !self.active {
+        if !self.is_active() {
             return Err(ClapError::Process("not active".into()));
         }
         if frames == 0 || frames > self.max_frames || frames > inputs.frames || frames > outputs.frames {
             return Err(ClapError::Process("block larger than the activated size".into()));
         }
-        if !self.processing {
+        if self.state.activation.reset_wanted.swap(false, Ordering::Relaxed) {
+            self.reset_now();
+        }
+        if !self.state.activation.processing.load(Ordering::Relaxed) {
             let ok = match self.vt().start_processing {
                 // SAFETY: valid, active instance.
                 Some(f) => unsafe { f(self.plugin) },
@@ -376,7 +425,7 @@ impl Instance {
             if !ok {
                 return Err(ClapError::Process("start_processing failed".into()));
             }
-            self.processing = true;
+            self.state.activation.processing.store(true, Ordering::Relaxed);
         }
         let process = self.vt().process.ok_or_else(|| ClapError::Process("plugin has no process".into()))?;
         self.raw.clear();
@@ -437,9 +486,14 @@ pub(crate) struct ProcessInput<'a> {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self._bundle.deliver_waiting_messages();
         // Editors first (CLAP: destroy the GUI before the plugin), and no handle may call in after.
         self.gui.kill();
         self.deactivate();
+        // Stopping can make it post more; it is still whole here.
+        #[cfg(windows)]
+        self._bundle.deliver_waiting_messages();
         if self.created
             && let Some(f) = self.vt().destroy
         {
