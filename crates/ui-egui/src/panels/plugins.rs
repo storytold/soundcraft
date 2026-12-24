@@ -525,18 +525,20 @@ fn refused(ui: &Ui, name: &str) -> Entry {
     Entry::Refused(said)
 }
 
-/// The settings of a built-in plugin's preset that recall applies: a value for every setting the plugin has. An old
-/// preset can carry settings the plugin no longer has, which are left out, and lack ones it has gained, which go to their
-/// defaults: left as they are, the insert's own would change how the preset sounds.
+/// The settings of a plugin's preset that recall applies. An old preset can carry settings the plugin no longer has,
+/// which are left out. A setting it lacks goes to its default in a built-in plugin: left as it is, the insert's own would
+/// change how the preset sounds. A CLAP, VST3 or Audio Unit plugin keeps what it has for one, as it may hold it itself.
 pub(crate) fn recallable(
     info: &soundcraft_dsp::PluginInfo,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
+    let hosted = soundcraft_mix::is_third_party(info.id);
     info.params
         .iter()
-        .map(|p| {
-            let saved = params.get(p.id).filter(|value| value.as_f64().is_some_and(f64::is_finite));
-            (p.id.to_string(), saved.cloned().unwrap_or_else(|| json!(p.default)))
+        .filter_map(|p| {
+            let saved = params.get(p.id).filter(|value| value.as_f64().is_some_and(f64::is_finite)).cloned();
+            let value = saved.or_else(|| (!hosted).then(|| json!(p.default)))?;
+            Some((p.id.to_string(), value))
         })
         .collect()
 }
@@ -725,6 +727,10 @@ mod tests {
         for p in info.params.iter().filter(|p| p.id != "mid_gain") {
             assert_eq!(applied[p.id].as_f64(), Some(f64::from(p.default)), "{}", p.id);
         }
+        // A hosted plugin gets only what its preset has.
+        let hosted = soundcraft_dsp::PluginInfo { id: "clap:test", ..*info };
+        let applied = super::recallable(&hosted, saved.as_object().unwrap());
+        assert_eq!(applied.keys().collect::<Vec<_>>(), ["mid_gain"]);
     }
 
     /// The no-links way of renaming a preset moves it, and never writes over a file already at the new name.
