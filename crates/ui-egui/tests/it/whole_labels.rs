@@ -58,6 +58,15 @@ fn memory_locations_show_whole_marker_names() {
         });
         assert_whole(&h, "Second Intro");
     }
+    // A longer one gets more room.
+    let h = harness(1.0, |app| {
+        app.run("markers.edit", json!({"number": 1, "rename": "Second Intro, slow"})).unwrap();
+        app.run("window.memory_locations", json!({"value": true})).unwrap();
+    });
+    let mut fields = Vec::new();
+    h.output().shapes.iter().for_each(|s| collect(&s.shape, s.clip_rect, &mut fields));
+    let whole = |(clip, t): &&(Rect, &TextShape)| t.galley.text() == "Second Intro, slow" && clip.contains_rect(t.visual_bounding_rect());
+    assert!(fields.iter().any(|f| whole(&f)), "the window shows the longer name whole");
 }
 
 #[test]
@@ -100,12 +109,33 @@ fn a_long_preference_value_is_whole() {
 fn a_selection_location_leaves_the_delete_buttons_in_the_window() {
     use egui_kittest::kittest::Queryable;
     for counter in ["bars_beats", "timecode"] {
-        let h = harness(1.0, |app| {
+        let mut h = harness(1.0, |app| {
             app.run("view.main_counter", json!({"format": counter})).unwrap();
             app.run("markers.add", json!({"name": "Scene", "kind": "selection", "start": 480_000, "end": 960_000})).unwrap();
             app.run("window.memory_locations", json!({"value": true})).unwrap();
         });
-        let widths: Vec<f32> = h.query_all_by_label_contains("Delete marker").map(|n| n.rect().width()).collect();
-        assert!(!widths.is_empty() && widths.iter().all(|w| *w > 20.0), "{counter}: visible widths of the delete buttons: {widths:?}");
+        // Every frame: the name field settles instead of going back and forth.
+        for _ in 0..6 {
+            let widths: Vec<f32> = h.query_all_by_label_contains("Delete marker").map(|n| n.rect().width()).collect();
+            let rows = h.state().engine.session().markers.len();
+            assert!(widths.len() == rows && widths.iter().all(|w| *w > 20.0), "{counter}: visible widths of the {rows} delete buttons: {widths:?}");
+            h.run_steps(1);
+        }
     }
+}
+
+/// The list is wider than its window: a delete button out of view is scrolled there when the keyboard moves to it.
+#[test]
+fn a_delete_button_the_keyboard_moves_to_comes_into_view() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(1.0, |app| {
+        app.run("track.rename", json!({"track": "Kick", "name": "A track with quite a long name"})).unwrap();
+        app.run("markers.add", json!({"name": "Scene", "track": "A track with quite a long name", "start": 480_000})).unwrap();
+        app.run("window.memory_locations", json!({"value": true})).unwrap();
+    });
+    let visible = |h: &Harness<'_, SoundApp>| h.query_all_by_label_contains("Delete marker").map(|n| n.rect().width()).fold(0.0, f32::max);
+    let before = visible(&h);
+    h.query_all_by_label_contains("Delete marker").next().unwrap().focus();
+    h.run_steps(8);
+    assert!(before < 20.0 && visible(&h) > 20.0, "visible width before {before} and after {}", visible(&h));
 }
