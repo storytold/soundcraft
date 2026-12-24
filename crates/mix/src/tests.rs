@@ -703,7 +703,7 @@ fn a_block_that_reaches_a_breakpoint_at_the_last_timestamp_ends() {
     let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Volume);
     lane.points = [(i64::MAX, -6.0), (i64::MAX, 0.0)].iter().map(|&(at, value)| soundcraft_model::AutomationPoint { at, value }).collect();
     let mut buf = vec![vec![1.0; 8]];
-    apply_gain(&[Level::Lane(&lane, 0.0)], i64::MAX - 5, 8, f32::INFINITY, &mut buf);
+    apply_gain(&[Level::Lane(&lane, 0.0)], (i64::MAX - 5).into(), 8, f32::INFINITY, &mut buf);
     let gain = db_to_gain(-6.0);
     assert!(buf[0].iter().all(|x| (x - gain).abs() < 1e-5), "{:?}", buf[0]);
 }
@@ -936,6 +936,182 @@ impl Plugin for Ears {
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         self.heard.lock().unwrap().push((offset, msg));
     }
+}
+
+/// An instrument that writes down, in call order, the notes and MIDI messages it gets.
+struct Order {
+    inner: Box<dyn Plugin>,
+    seen: Arc<std::sync::Mutex<Vec<(usize, String)>>>,
+}
+
+impl Plugin for Order {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.inner.process(io, frames);
+    }
+    fn note_on(&mut self, offset: usize, note: u8, _: u8) {
+        self.seen.lock().unwrap().push((offset, format!("on {note}")));
+    }
+    fn note_off(&mut self, offset: usize, note: u8) {
+        self.seen.lock().unwrap().push((offset, format!("off {note}")));
+    }
+    fn midi(&mut self, offset: usize, msg: [u8; 3]) {
+        self.seen.lock().unwrap().push((offset, format!("midi {:02X} {}", msg[0], msg[1])));
+    }
+}
+
+/// What the instrument gets, in call order with its offset, for the block starting at `start` of
+/// the clips (all on one instrument track, each from sample 0, 48 000 samples long).
+fn heard_in_block(seqs: Vec<soundcraft_midi::Sequence>, start: i64) -> Vec<(usize, String)> {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.order"));
+    for seq in seqs {
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 48_000, seq));
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let order = Order { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
+    render_block(&mut eng, &s, start);
+    let heard = seen.lock().unwrap();
+    heard.clone()
+}
+
+/// What the instrument gets, in order, for the sample at tick 960 (sample 24 000) of a clip.
+fn heard_at_tick_960(seq: soundcraft_midi::Sequence) -> Vec<String> {
+    // The block starts at sample 23 808, so tick 960 is 192 samples in.
+    let heard = heard_in_block(vec![seq], 23_808);
+    heard.into_iter().filter(|(offset, _)| *offset == 192).map(|(_, what)| what).collect()
+}
+
+fn index_of(heard: &[String], what: &str) -> usize {
+    heard.iter().position(|h| h == what).unwrap_or_else(|| panic!("{what:?} not heard in {heard:?}"))
+}
+
+#[test]
+fn bank_and_program_on_a_notes_tick_reach_the_instrument_before_the_note() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 960, length: 240 });
+    for (kind, value) in [(CtrlKind::Cc(0), 127), (CtrlKind::Cc(32), 0), (CtrlKind::Program, 24)] {
+        seq.ctrls.push(CtrlEvent { tick: 960, channel: 0, kind, value });
+    }
+    let heard = heard_at_tick_960(seq);
+    let note = index_of(&heard, "on 60");
+    assert!(["midi B0 0", "midi B0 32", "midi C0 24"].iter().all(|m| index_of(&heard, m) < note), "{heard:?}");
+}
+
+#[test]
+fn a_pedal_down_on_the_tick_of_a_note_off_does_not_sustain_that_note() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 });
+    seq.ctrls.push(CtrlEvent { tick: 960, channel: 0, kind: CtrlKind::Cc(64), value: 127 });
+    let heard = heard_at_tick_960(seq);
+    assert!(index_of(&heard, "off 60") < index_of(&heard, "midi B0 64"), "{heard:?}");
+}
+
+#[test]
+fn a_note_off_and_a_note_on_of_one_pitch_on_one_tick_release_before_they_strike() {
+    use soundcraft_midi::{Note, Sequence};
+    let mut seq = Sequence::default();
+    // The note that starts is listed first, so list order alone would strike it before the release.
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 960, length: 240 });
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 });
+    let heard = heard_at_tick_960(seq);
+    assert!(index_of(&heard, "off 60") < index_of(&heard, "on 60"), "{heard:?}");
+}
+
+#[test]
+fn a_note_on_and_off_inside_one_block_keep_their_offsets() {
+    use soundcraft_midi::{Note, Sequence};
+    let mut seq = Sequence::default();
+    // Ticks 955..960: the block starts at tick 952.3, so both ends are in it, 67 and 192 samples in.
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 955, length: 5 });
+    let heard = heard_in_block(vec![seq], 23_808);
+    let at = |what: &str| heard.iter().find(|(_, h)| h == what).unwrap_or_else(|| panic!("{what:?} not heard in {heard:?}")).0;
+    assert!(at("on 60") < at("off 60"), "{heard:?}");
+}
+
+#[test]
+fn a_note_whose_ends_round_to_one_sample_is_not_struck_and_left_held() {
+    use soundcraft_midi::{Note, Sequence};
+    // 1000 BPM at 8 kHz is half a sample a tick: ticks 1 and 2 are both sample 1.
+    let mut s = Session { sample_rate: soundcraft_time::SampleRate::new(8_000).unwrap(), ..Session::default() };
+    s.tempo.set_tempo(0, 1000.0).unwrap();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.order"));
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 1, length: 1 });
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 8_000, seq));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let order = Order { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
+    let mut eng = MixEngine::new(8_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
+    render_block(&mut eng, &s, 0);
+    let heard = seen.lock().unwrap();
+    // The hit sounds, and its release follows it on the same sample, so nothing stays held.
+    let notes: Vec<&(usize, String)> = heard.iter().filter(|(_, what)| what.starts_with("on ") || what.starts_with("off ")).collect();
+    assert_eq!(notes.iter().map(|(_, what)| what.as_str()).collect::<Vec<_>>(), ["on 60", "off 60"], "{heard:?}");
+    assert_eq!(notes[0].0, notes[1].0, "{heard:?}");
+}
+
+#[test]
+fn a_pedal_down_on_the_end_tick_of_a_one_sample_note_does_not_sustain_it() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+    // 1000 BPM at 8 kHz is half a sample a tick: ticks 1 and 2 are both sample 1.
+    let mut s = Session { sample_rate: soundcraft_time::SampleRate::new(8_000).unwrap(), ..Session::default() };
+    s.tempo.set_tempo(0, 1000.0).unwrap();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.order"));
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 1, length: 1 });
+    // The Program Change on the start tick still comes before the note.
+    seq.ctrls.push(CtrlEvent { tick: 1, channel: 0, kind: CtrlKind::Program, value: 24 });
+    seq.ctrls.push(CtrlEvent { tick: 2, channel: 0, kind: CtrlKind::Cc(64), value: 127 });
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 8_000, seq));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let order = Order { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
+    let mut eng = MixEngine::new(8_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
+    render_block(&mut eng, &s, 0);
+    let heard: Vec<String> = seen.lock().unwrap().iter().map(|(_, what)| what.clone()).collect();
+    let (program, on, off, pedal) =
+        (index_of(&heard, "midi C0 24"), index_of(&heard, "on 60"), index_of(&heard, "off 60"), index_of(&heard, "midi B0 64"));
+    assert!(program < on && on < off && off < pedal, "{heard:?}");
+}
+
+#[test]
+fn a_program_change_in_an_overlapping_clip_reaches_the_instrument_before_the_note() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+    let mut notes = Sequence::default();
+    notes.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 960, length: 240 });
+    let mut patch = Sequence::default();
+    patch.ctrls.push(CtrlEvent { tick: 960, channel: 0, kind: CtrlKind::Program, value: 24 });
+    // The clip with the note comes first, so clip order alone would strike it on the old patch.
+    let heard: Vec<String> = heard_in_block(vec![notes, patch], 23_808).into_iter().filter(|(o, _)| *o == 192).map(|(_, w)| w).collect();
+    assert!(index_of(&heard, "midi C0 24") < index_of(&heard, "on 60"), "{heard:?}");
 }
 
 /// An instrument replaced while a clip note sounds (moved or copied in, say) is struck with it.
@@ -2843,6 +3019,44 @@ fn clicks_through(plugin: LateLatency) -> Vec<usize> {
     impulse_at(&out)
 }
 
+/// How long the plugins of an Aux and a Master take is noted before they run, so that the rest of the mix waits for them
+/// in the same block. An automated delay has one value in both places.
+#[test]
+fn the_mix_waits_as_long_as_the_plugins_of_an_aux_and_a_master_take() {
+    for on_master in [false, true] {
+        let (mut s, t) = session_with_dc(0.5, 9_600);
+        let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        let on = if on_master { master } else { aux };
+        let late = || {
+            let mut insert = Insert::new("compressor");
+            insert.params.insert("lookahead".into(), 5.0);
+            Some(insert)
+        };
+        let source = &mut s.track_mut(t).unwrap().mixer;
+        source.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+        source.inserts[0] = late();
+        let target = s.track_mut(on).unwrap();
+        target.mixer.inserts[..2].fill(late());
+        let lane = target.lane_mut(&AutoParam::Plugin { slot: 1, param: "lookahead".into() });
+        lane.set_point(999, 0.0);
+        lane.set_point(1_000, 5.0);
+        let mut mixer = MixEngine::new(48_000.0, 64);
+        let mut out = vec![vec![0.0; 64]; 2];
+        let mut waits = Vec::new();
+        for block in 0..50 {
+            mixer.render(&s, block * 64, 64, &mut out);
+            let takes = |id| mixer.strips[&id].plugins.iter().flatten().map(|p| p.plugin.latency()).sum::<usize>();
+            assert_eq!(mixer.latency, takes(t) + takes(on), "on the Master: {on_master}, block {block}");
+            waits.push(mixer.latency);
+        }
+        waits.dedup();
+        assert_eq!(waits, [480, 720], "on the Master: {on_master}");
+    }
+}
+
 /// A plugin whose latency settles in two steps (it changes again on the first block rendered a
 /// second time) still lines up: the render starts over until no latency changes.
 #[test]
@@ -4469,11 +4683,17 @@ fn the_lfe_low_pass_forgets_what_it_filtered_before_the_track_was_inactive() {
 }
 
 /// Mute automation silences the filtered LFE feed with the rest of the track, to the sample,
-/// on the output and on a send.
+/// on the output and on a send, and behind an insert that delays the track.
 #[test]
 fn the_lfe_low_pass_does_not_ring_into_a_mute_automation_gate() {
-    let build = |send: bool, mute: bool| {
+    let build = |send: bool, late: bool, mute: bool| {
         let (mut s, t) = surround_session_with_sine(60.0, 4_800);
+        if late {
+            let mut insert = Insert::new("compressor");
+            insert.params.insert("ratio".into(), 1.0);
+            insert.params.insert("lookahead".into(), 5.0);
+            s.track_mut(t).unwrap().mixer.inserts[0] = Some(insert);
+        }
         let pan = SurroundPan { lfe_db: 0.0, ..SurroundPan::default() };
         if send {
             let bus = s.add_bus("Sub", ChannelFormat::Surround51);
@@ -4495,15 +4715,15 @@ fn the_lfe_low_pass_does_not_ring_into_a_mute_automation_gate() {
         }
         s
     };
-    for send in [false, true] {
-        let open = render_range(&build(send, false), Range::new(0, 4_800), 512);
+    for (send, late) in [(false, false), (true, false), (false, true), (true, true)] {
+        let open = render_range(&build(send, late, false), Range::new(0, 4_800), 512);
         for block in [64, 512] {
-            let gated = render_range(&build(send, true), Range::new(0, 4_800), block);
-            assert_eq!(gated[3][..1_000], open[3][..1_000], "send {send}, block {block}: before the mute");
+            let gated = render_range(&build(send, late, true), Range::new(0, 4_800), block);
+            assert_eq!(gated[3][..1_000], open[3][..1_000], "send {send}, late {late}, block {block}: before the mute");
             let peak = |x: &[f32]| x.iter().fold(0.0f32, |a, v| a.max(v.abs()));
-            assert!(peak(&open[3][1_000..2_000]) > 0.1, "send {send}: unmuted, the LFE plays: {}", peak(&open[3][1_000..2_000]));
-            assert!(gated[3][1_000..2_000].iter().all(|x| *x == 0.0), "send {send}, block {block}: silent while muted");
-            assert!(peak(&gated[3][2_000..]) > 0.1, "send {send}, block {block}: back after the mute");
+            assert!(peak(&open[3][1_000..2_000]) > 0.1, "send {send}, late {late}: unmuted, the LFE plays: {}", peak(&open[3][1_000..2_000]));
+            assert!(gated[3][1_000..2_000].iter().all(|x| *x == 0.0), "send {send}, late {late}, block {block}: silent while muted");
+            assert!(peak(&gated[3][2_000..]) > 0.1, "send {send}, late {late}, block {block}: back after the mute");
         }
     }
 }

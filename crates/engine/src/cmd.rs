@@ -19,7 +19,7 @@ mod clip_more;
 mod edit;
 mod edit_more;
 mod event;
-mod event_more;
+pub(crate) mod event_more;
 mod file;
 mod health;
 pub(crate) mod impulse;
@@ -30,6 +30,7 @@ pub(crate) mod more_util;
 mod options;
 mod param_key;
 mod plugin_params;
+mod plugin_presets;
 mod plugin_state;
 mod plugins;
 mod query;
@@ -45,7 +46,7 @@ pub(crate) mod track_more;
 mod track_paths;
 mod transport;
 mod video;
-mod view;
+pub(crate) mod view;
 mod view_more;
 mod vst3;
 mod zoom_toggle;
@@ -53,6 +54,11 @@ mod zoom_toggle;
 /// See [`Engine::plugin_slots_moved`].
 pub(crate) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     mix::plugin_slots_moved(e, id, p)
+}
+
+/// See [`Engine::plugin_slots_taken`].
+pub(crate) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    mix::plugin_slots_taken(e, id, p)
 }
 
 pub use mix::{send_level_target, send_slot_target};
@@ -91,9 +97,11 @@ pub use midi::{
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 
 pub(crate) use edit::remember_selection;
+pub(crate) use mix::current_value;
+pub use mix::{route_to_track_destinations, route_to_track_refusal};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
-pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes};
+pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -143,12 +151,15 @@ impl CommandSpec {
     }
 }
 
-/// `cmd!(id, label, [menu…], shortcut, params, enabled, run)`; `query`/`noundo`/`view` variants.
+/// `cmd!(id, label, [menu…], shortcut, params, enabled, run)`; `query`/`noundo`/`view`/`live`
+/// variants. A `live` command changes runtime state beside the document (an audition), so it is
+/// neither journaled nor undone.
 #[macro_export]
 macro_rules! cmd {
     (query $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
     (noundo $($t:tt)*) => { $crate::cmd!(@spec true, false, false; $($t)*) };
     (view $($t:tt)*) => { $crate::cmd!(@spec false, false, true; $($t)*) };
+    (live $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
     (@spec $journal:literal, $undoable:literal, $view:literal; $id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
         $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $run, journal: $journal, undoable: $undoable, view: $view }
     };
@@ -189,6 +200,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(vst3::specs());
         v.extend(surround::specs());
         v.extend(plugin_params::specs());
+        v.extend(plugin_presets::specs());
         v.extend(plugin_state::specs());
         v.extend(plugins::specs());
         v.extend(instrument::specs());

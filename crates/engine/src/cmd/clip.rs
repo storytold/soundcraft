@@ -280,7 +280,7 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The audio a warped clip was rendered from, while that file is still in the session.
-fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<(soundcraft_model::SourceId, Samples, Samples)> {
+pub(super) fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<(soundcraft_model::SourceId, Samples, Samples)> {
     let v = |k: &str| s.edit.values.get(&format!("elastic.{}.{k}", id.0)).copied();
     let src = soundcraft_model::SourceId(v("src")? as u64);
     s.source(src)?;
@@ -516,9 +516,9 @@ fn quantize_to_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     let moves: Vec<(soundcraft_model::ClipId, i64)> =
         ids.iter().filter_map(|id| s.find_clip(*id).map(|(_, c)| (*id, crate::edit::grid_delta(s, c, 0, false, &ids)))).collect();
     let s = e.session_mut();
-    for (id, d) in &moves {
-        crate::edit::move_clips(s, &[*id], *d, &[]);
-    }
+    // One clip at a time by the amounts planned above; their automation is read before any moves.
+    let order: Vec<ClipId> = moves.iter().map(|(id, _)| *id).collect();
+    crate::edit::move_clips_in_turn(s, &order, |_, id| moves.iter().find(|(m, _)| *m == id).map(|(_, d)| *d));
     Ok(json!({"clips": moves.len()}))
 }
 

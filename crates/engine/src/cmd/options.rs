@@ -76,9 +76,14 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "setup.reset_edit_state", "Reset Edit Settings", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             let keep = (s.edit.selection, s.edit.selected_tracks.clone());
+            // A group suspension is not an edit setting: keep it and the groups it will bring back.
+            let suspended = super::track::GROUPS_SUSPENDED;
+            let suspension: Vec<_> =
+                s.edit.flags.iter().filter(|f| f.as_str() == suspended || f.strip_prefix(suspended).is_some_and(|r| r.starts_with('.'))).cloned().collect();
             s.edit = EditState::default();
             s.edit.selection = keep.0;
             s.edit.selected_tracks = keep.1;
+            s.edit.flags.extend(suspension);
             Ok(json!({}))
         }),
     ]

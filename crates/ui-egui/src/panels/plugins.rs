@@ -61,7 +61,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let mut window = egui::Window::new(format!("{place} · {} · {role_name}", info.name))
             .id(window_id(at))
             .open(&mut open)
-            .default_width(if info.view().is_some() { 560.0 } else { 340.0 })
+            .default_width(match info.view() {
+                Some(soundcraft_dsp::PluginView::CleanQ) => super::cleanq_editor::SIZE.x + 20.0,
+                Some(_) => 560.0,
+                None => 340.0,
+            })
             .default_pos(egui::pos2(ctx.content_rect().width() - 380.0, 120.0));
         // The reusable window now showing another plugin stays where it stood.
         if let Some((new, old)) = app.ui.plugin_window_focus.replaced
@@ -120,10 +124,15 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     if ui.button(label).clicked() {
                         let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
                     }
-                    ui.menu_button(crate::localization::text("Presets v"), |ui| {
+                    let presets = ui.menu_button(crate::localization::text("Presets v"), |ui| {
                         popups.push((ui.layer_id(), at));
                         preset_menu(app, ui, tid, slot, info, &ins);
+                        ui.will_parent_close()
                     });
+                    // An item that closed the menu had the focus: it goes back to the menu's button.
+                    if presets.inner == Some(true) {
+                        presets.response.request_focus();
+                    }
                 }
                 if soundcraft_mix::is_third_party(&ins.plugin) {
                     let open = app.player().is_some_and(|p| p.editor_open(tid, slot));
@@ -162,13 +171,19 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 super::impulse_window::impulse_strip(app, ui, tid, slot, &ins);
                 ui.add_space(4.0);
             }
-            if !instrument
-                && !soundcraft_mix::is_third_party(&ins.plugin)
-                && let Some(soundcraft_dsp::PluginView::Eq(view)) = info.view()
-            {
+            match info.view() {
+                // CleanQ's own editor, alone: its top bar, graph and band cards reach every
+                // parameter (and `mix.insert_params` does headlessly), so no generic list.
+                Some(soundcraft_dsp::PluginView::CleanQ) if !instrument => {
+                    super::cleanq_editor::editor(app, ui, tid, slot, &ins);
+                    return;
+                }
                 // The response with a node per band; the parameter list stays below it.
-                super::plugin_view::eq_view(app, ui, tid, slot, info, view, &ins);
-                ui.add_space(4.0);
+                Some(soundcraft_dsp::PluginView::Eq(view)) if !instrument && !soundcraft_mix::is_third_party(&ins.plugin) => {
+                    super::plugin_view::eq_view(app, ui, tid, slot, info, view, &ins);
+                    ui.add_space(4.0);
+                }
+                _ => {}
             }
             // The window's last refused entry, above the list so it shows wherever the list is
             // scrolled to, until a value applies (typed, stepped or dragged). It belongs to this window
@@ -648,6 +663,45 @@ fn copy_to_new(from: &std::path::Path, to: &std::path::Path, before_remove: impl
     })
 }
 
+/// Loads a preset file of a VST3 or Audio Unit plugin (`.vstpreset`, `.aupreset`).
+fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::TrackId, slot: usize, plugin: &str) {
+    let extension = if plugin.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+        "vstpreset"
+    } else if plugin.starts_with(soundcraft_au_host::ID_PREFIX) {
+        "aupreset"
+    } else {
+        return;
+    };
+    let can_pick = app.services.pick_open.is_some();
+    let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text("Load Preset File…")));
+    let load = if can_pick {
+        load
+    } else {
+        load.on_disabled_hover_text(crate::localization::text("No file chooser here: load a preset with the mix.load_plugin_preset command"))
+    };
+    if !load.clicked() {
+        return;
+    }
+    if let Some(pick) = &app.services.pick_open
+        && let Some(path) = pick("mix.load_plugin_preset", &[extension])
+    {
+        match crate::dialogs::unicode(&path) {
+            Ok(path) => {
+                if let Ok(loaded) = app.run("mix.load_plugin_preset", json!({"track": tid.0, "slot": slot, "path": path})) {
+                    let name = loaded["preset"].as_str().unwrap_or_default();
+                    app.ui.status = match loaded["linked"].as_array().map_or(0, Vec::len) {
+                        0 => crate::localized_format!("Loaded preset {name}", name = name),
+                        n => crate::localized_format!("Loaded preset {name}, also on linked tracks: {n}", name = name, n = n),
+                    };
+                }
+            }
+            Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+        }
+        app.ui.announce_status();
+    }
+    ui.close();
+}
+
 /// Factory default plus user presets for a plugin insert; user presets need a desktop preset directory.
 fn preset_menu(
     app: &mut SoundApp,
@@ -662,6 +716,7 @@ fn preset_menu(
         let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": defaults, "preset": "<factory default>"}));
         ui.close();
     }
+    preset_file_button(app, ui, tid, slot, info.id);
     let Some(dir) = preset_dir(app, info.id) else {
         ui.label(crate::localization::text("User presets need the desktop app."));
         return;
