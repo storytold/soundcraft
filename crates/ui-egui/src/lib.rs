@@ -812,6 +812,8 @@ pub struct SoundApp {
     write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
+    /// Plugins whose last change the session couldn't take: their settings couldn't be read or stored.
+    unstored_plugins: Vec<(TrackId, usize)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.

@@ -4157,3 +4157,40 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
     assert_eq!(cutoff(&part), Some(440.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A plugin said that it changed, and its settings couldn't be read when the session took them: leaving still asks.
+#[test]
+fn leaving_a_session_asks_about_a_change_that_could_not_be_read() {
+    struct Window(u8);
+    impl soundcraft_dsp::PluginEditor for Window {
+        fn open(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn is_open(&self) -> bool {
+            true
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+        fn state_changed(&mut self) -> bool {
+            let changed = self.0 > 0;
+            self.0 = self.0.saturating_sub(1);
+            changed
+        }
+    }
+    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    let e = soundcraft_engine::demo::demo_engine();
+    let keys = e.session().track_by_name("Keys").unwrap().id;
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    // The player takes the first report itself, when it gets the window.
+    player.set_editor(keys, slot, Box::new(Window(2)));
+    player.set_state_reader(keys, slot, Box::new(|| None));
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    for _ in 0..2 {
+        app.editor_poll_due = true;
+        app.apply_editor_edits();
+    }
+    assert!(!app.engine.is_dirty(), "the session doesn't have the change");
+    assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})));
+}

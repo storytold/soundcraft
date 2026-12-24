@@ -83,6 +83,9 @@ impl SoundApp {
         // write the session without those values, and `state: null` would clear a stored blob.
         let queued = self.queued_instrument_tracks();
         self.persist_queued_instrument_params(&queued);
+        // Of the slots that failed, those with a change are remembered, as the poll forgets them.
+        let changed: Vec<_> = self.editor_states.iter().chain(&self.unstored_plugins).copied().collect();
+        self.unstored_plugins = failed.iter().filter(|k| changed.contains(k)).copied().collect();
         failed
     }
 
@@ -332,13 +335,19 @@ impl SoundApp {
             self.panel_corrections.clear();
             return;
         };
+        let mut asked = Vec::new();
         let (edits, states, missed) = editor_changes(
             &mut self.editor_states,
             p.idle(),
             p.changed_states(),
             |(t, slot)| !p.editor_open(t, slot),
-            |due| p.capture_states_of(due),
+            |due| {
+                asked.extend_from_slice(due);
+                p.capture_states_of(due)
+            },
         );
+        self.unstored_plugins.retain(|k| !asked.contains(k));
+        self.unstored_plugins.extend(asked.into_iter().filter(|k| !states.iter().any(|(t, slot, _)| (*t, *slot) == *k)));
         self.finish_editor_capture(edits, states, &missed);
     }
 
@@ -403,7 +412,8 @@ impl SoundApp {
             }
         }
         self.panel_corrections.clear();
-        let _ = self.store_plugin_states(states);
+        let failed = self.store_plugin_states(states);
+        self.unstored_plugins.extend(failed);
     }
 }
 
