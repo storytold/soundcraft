@@ -16,9 +16,12 @@ fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
     }
     let key = egui::Id::unique(("mem_name", n));
     let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.to_string());
+    // Room for a short name, also where the system's font is a wide one.
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = (ui.fonts_mut(|f| f.glyph_width(&font, 'n')) * 10.0 + 12.0).max(90.0);
     let r = crate::widgets::named_text_field(
         // The grid offers a cell only what the column was, so the width has to be a minimum.
-        ui.add(egui::TextEdit::singleline(&mut edit).desired_width(90.0).min_size(egui::vec2(90.0, 0.0))),
+        ui.add(egui::TextEdit::singleline(&mut edit).desired_width(width).min_size(egui::vec2(width, 0.0))),
         crate::localization::text("Name"),
     );
     if r.changed() {

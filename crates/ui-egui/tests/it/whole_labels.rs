@@ -86,6 +86,8 @@ fn a_track_header_shows_touch_latch_whole() {
 fn a_long_preference_value_is_whole() {
     for scale in SCALES {
         let h = harness(scale, |app| {
+            // The value belongs to a setting that isn't available yet, and those can be hidden.
+            app.run("ui.set", json!({"show_unavailable_preferences": true})).unwrap();
             app.ui.show_preferences = true;
             app.ui.preferences_page = PreferencesPage::Metering;
         });
