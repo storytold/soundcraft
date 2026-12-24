@@ -88,10 +88,21 @@ fn lane_commands_survive_folder_and_bundle_save_reopen_with_exact_pcm() {
     let mut reopened = Engine::default();
     assert!(io::open_session(&mut reopened, &path).unwrap().is_empty());
     assert_eq!(render(&reopened), expected);
-    let mix = dir.join("Send.wav");
-    reopened.execute("file.bounce_mix", &json!({"path": mix, "bit_depth": "32f", "dither": false, "start": 0, "end": 512})).unwrap();
-    let (_, bounced) = craft_audio::decode(&std::fs::read(mix).unwrap(), None).unwrap();
-    assert_eq!(bounced.channels, expected);
+    // Use the ordinary reader for the reference so a shared validity error cannot mask a bad bounce.
+    let mut reference = vec![vec![0.0; 512]; 2];
+    soundcraft_mix::MixEngine::new(48_000.0, 512).render(e.session(), 0, 512, &mut reference);
+    assert_eq!(reference, expected);
+    for normalize in [false, true] {
+        let mix = dir.join(format!("Send-{normalize}.wav"));
+        let options = json!({"path": mix, "bit_depth": "32f", "dither": false, "start": 0, "end": 512, "normalize": normalize});
+        reopened.execute("file.bounce_mix", &options).unwrap();
+        let (_, bounced) = craft_audio::decode(&std::fs::read(mix).unwrap(), None).unwrap();
+        let mut wanted = reference.clone();
+        if normalize {
+            soundcraft_dsp::offline::normalize(&mut wanted, -0.1, false);
+        }
+        assert_eq!(bounced.channels, wanted, "normalize={normalize}");
+    }
     let tr = reopened.session().tracks.iter().find(|t| t.name == "Original").unwrap();
     assert_eq!(tr.lane(&AutoParam::SendPan(0)).unwrap().points.len(), 2);
     assert!(!reopened.is_dirty());
