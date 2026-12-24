@@ -643,6 +643,25 @@ impl AudioState {
         (f64::from(self.shared.speed.load(Ordering::Relaxed)) / 1000.0).clamp(0.1, 4.0)
     }
 
+    /// Where the buffers the callback renders and meters with are and how much room they have, for
+    /// tests that none grows or is replaced. The mix engine's strips are checked in its crate.
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> Vec<(usize, usize)> {
+        fn place<T>(v: &Vec<T>) -> (usize, usize) {
+            (v.as_ptr() as usize, v.capacity())
+        }
+        let shared = self.shared.meters.lock().unwrap();
+        let mut out = vec![place(&self.pending), place(&self.midi_pending), place(&self.mix.midi), place(&self.mix.input)];
+        out.extend(self.pending.iter().chain(&self.mix.input).map(place));
+        for (main, tracks) in [(&self.mix.main_meter, &self.mix.meters), (&self.unsent.main, &self.unsent.tracks), (&shared.main, &shared.tracks)] {
+            let mut tracks: Vec<_> = tracks.iter().collect();
+            tracks.sort_by_key(|(id, _)| **id);
+            out.push(place(&main.peaks));
+            out.extend(tracks.iter().map(|(_, m)| place(&m.peaks)));
+        }
+        out
+    }
+
     /// How far behind `pos` the playhead the player hears is: the output latency the stream
     /// reports (from a callback to when its first frame is heard), in session frames at the
     /// transport speed `speed`. The next frame out is the one at `pos` (to within a frame when the
@@ -1137,7 +1156,7 @@ impl AudioState {
             let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, reach, ..pass };
             let heard = self.capture_midi(callback, age_speed, pass);
             if let Some(feed) = &feed {
-                feed.capture_done(ended, heard);
+                feed.capture_done(ended, heard, pass.pos);
             }
             // The pass is over: rounds it rendered but nobody heard are not in its take.
             self.midi_wraps = 0;

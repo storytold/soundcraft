@@ -1090,3 +1090,107 @@ fn long_converted_bounce_can_start_without_allocating_the_whole_mix() {
     drop(bounce);
     assert_eq!(folder.path().read_dir().unwrap().count(), 0);
 }
+
+/// Adds to `e` a stereo track `name` with two quiet seconds, a click as loud as a float can hold
+/// after the first, and a Gain that turns it up by 24 dB: past what a float can hold.
+fn add_overflowing_track(e: &mut soundcraft_engine::Engine, name: &str) -> soundcraft_model::TrackId {
+    let mut samples = vec![0.01_f32; 96_000];
+    samples[48_000..48_010].fill(3e38);
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![samples.clone(), samples] };
+    let s = e.session_mut();
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+    let source = soundcraft_engine::io::add_source(s, name, audio, None, FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 96_000);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    e.execute("mix.insert", &serde_json::json!({"track": track.0, "slot": 0, "plugin": "gain", "params": {"gain": 24.0}})).unwrap();
+    track
+}
+
+/// #3150: a plugin that drops out of a render is named, and the render is finished without it.
+#[test]
+fn a_render_names_the_plugins_that_dropped_out_of_it() {
+    use serde_json::{Value, json};
+    let dir = scratch("bounce-failed-plugins");
+    let mut e = soundcraft_engine::Engine::default();
+    let vox = add_overflowing_track(&mut e, "Vox");
+    let path = dir.join("Mix.wav");
+    let one = json!([{"plugin": "Gain", "track": "Vox"}]);
+    let says = "Gain on Vox put out invalid audio, so the rest was rendered without it";
+
+    let fine = e.execute("file.bounce_mix", &json!({"path": path, "start": 0, "end": 40_000})).unwrap();
+    assert!(fine.get("warning").is_none() && fine.get("failed_plugins").is_none(), "{fine}");
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "bit_depth": "32f", "dither": false})).unwrap();
+    assert_eq!((&r["failed_plugins"], r["warning"].as_str()), (&one, Some(says)));
+    let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+    let (before, after) = (file.channels[0][30_000], file.channels[0][90_000]);
+    assert!(after > 0.0 && (before / after - soundcraft_dsp::db_to_gain(24.0)).abs() < 0.01, "{before} and {after}");
+
+    // Found in the pass that measures, and once; the other warning stays in front.
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "target_lufs": -10, "true_peak_ceiling_db": -20})).unwrap();
+    assert_eq!(r["failed_plugins"], one);
+    let warning = r["warning"].as_str().unwrap();
+    assert!(warning.contains("LUFS") && warning.ends_with(&format!("; {says}")), "{warning}");
+
+    let bass = add_overflowing_track(&mut e, "Bass");
+    let stems = json!({"dir": dir.join("stems")});
+    let r = e.execute("file.bounce_stems", &stems).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2));
+    let file = |of: &str| format!("{} - {of}.wav", e.session().name);
+    let (in_vox, in_bass) = (file("Vox"), file("Bass"));
+    let both = json!([{"plugin": "Gain", "track": "Vox", "files": [in_vox]}, {"plugin": "Gain", "track": "Bass", "files": [in_bass]}]);
+    assert_eq!(r["failed_plugins"], both);
+    let named = format!("Gain on Vox (in {in_vox}), Gain on Bass (in {in_bass})");
+    assert_eq!(r["warning"], format!("2 plugins put out invalid audio, so the rest was rendered without them: {named}"));
+
+    // A bus has only what reaches it, and two tracks of one name are two.
+    let bus = e.session_mut().add_bus("Stem", soundcraft_model::ChannelFormat::Stereo);
+    e.session_mut().track_mut(bass).unwrap().mixer.output = soundcraft_model::Route::Bus(bus);
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "source": "Stem"})).unwrap();
+    assert_eq!(r["failed_plugins"], json!([{"plugin": "Gain", "track": "Bass"}]));
+    e.session_mut().track_mut(bass).unwrap().mixer.output = soundcraft_model::Route::Main;
+    e.session_mut().track_mut(bass).unwrap().name = "Vox".into();
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true})).unwrap();
+    assert_eq!(r["failed_plugins"].as_array().map(Vec::len), Some(2));
+
+    // What nobody hears isn't missing.
+    e.session_mut().track_mut(bass).unwrap().mixer.mute = true;
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true})).unwrap();
+    assert_eq!(r["failed_plugins"], one);
+    assert_eq!(e.execute("file.bounce_stems", &stems).unwrap()["failed_plugins"][0]["files"], json!([in_vox]));
+
+    // Commit leaves the VCA out, however low it is.
+    let s = e.session_mut();
+    let vca = s.add_track(soundcraft_model::TrackKind::Vca, soundcraft_model::ChannelFormat::Stereo, None);
+    s.track_mut(vca).unwrap().mixer.volume_db = -144.0;
+    s.track_mut(vox).unwrap().mixer.vca = Some(vca.0);
+    let r = e.execute("track.commit", &json!({"tracks": [vox.0]})).unwrap();
+    assert_eq!((&r["failed_plugins"], r["warning"].as_str()), (&one, Some(says)));
+    let quiet = e.execute("track.commit", &json!({"tracks": r["tracks"]})).unwrap();
+    assert_eq!(quiet.get("warning"), None::<&Value>, "{quiet}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin on an aux that two stems go through may drop out of only one of them.
+#[test]
+fn a_plugin_shared_by_stems_is_named_with_the_stems_it_is_missing_from() {
+    use serde_json::json;
+    let dir = scratch("stems-failed-plugins");
+    let mut e = soundcraft_engine::Engine::default();
+    let (loud, calm) = (add_overflowing_track(&mut e, "Loud"), add_overflowing_track(&mut e, "Calm"));
+    let s = e.session_mut();
+    let bus = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
+    let aux = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.input = soundcraft_model::Route::Bus(bus);
+    for t in [loud, calm] {
+        let mixer = &mut s.track_mut(t).unwrap().mixer;
+        mixer.output = soundcraft_model::Route::Bus(bus);
+        mixer.inserts[0] = None;
+    }
+    s.track_mut(calm).unwrap().mixer.volume_db = -60.0;
+    e.execute("mix.insert", &json!({"track": aux.0, "slot": 0, "plugin": "gain", "params": {"gain": 24.0}})).unwrap();
+    let r = e.execute("file.bounce_stems", &json!({"dir": dir})).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2));
+    let file = format!("{} - Loud.wav", e.session().name);
+    assert_eq!(r["failed_plugins"], json!([{"plugin": "Gain", "track": "Verb", "files": [file]}]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
