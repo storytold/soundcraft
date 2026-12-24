@@ -8,7 +8,7 @@ pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CursorIcon, Key, Modifiers, PointerButton, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
-use serde_json::json;
+use serde_json::{Value, json};
 use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView};
 use soundcraft_midi::Note;
 use soundcraft_model::{ClipContent, ClipId, Session, Tool, TrackId};
@@ -137,6 +137,14 @@ impl MidiEditorState {
         self.pressed = None;
     }
 
+    /// Move the selection to where a command put its notes: `new_of[old index]`, `None` for a
+    /// note it deleted, which leaves the selection.
+    fn renumber(&mut self, new_of: &[Option<usize>]) {
+        self.selected = self.selected.iter().filter_map(|&i| new_of.get(i).copied().flatten()).collect();
+        self.selected.sort_unstable();
+        self.selected.dedup();
+    }
+
     pub(crate) fn has_note_interaction(&self) -> bool {
         self.clip.is_some() && (!self.selected.is_empty() || self.drag.is_some() || self.band.is_some() || self.erasing.is_some())
     }
@@ -221,32 +229,86 @@ pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
         .map(|c| c.id)
 }
 
-/// The history snapshots own note values but do not carry the editor's selection.
-pub(crate) fn reconcile_note_history(app: &mut SoundApp, before: &Session) {
-    let Some(id) = app.midi.clip else { return };
-    let Some((old, new)) = clip_notes(before, id).zip(clip_notes(app.engine.session(), id)).filter(|_| target_clip(app) == Some(id)) else {
+/// The notes of the editor's clip, when the selection or a gesture names some of them by index:
+/// what [`follow_notes`] compares with after a command ran. `None` for the notes when the clip
+/// is not there.
+pub(crate) fn notes_in_use(app: &SoundApp) -> Option<(ClipId, Option<Vec<Note>>)> {
+    let id = app.midi.clip.filter(|_| app.midi.has_note_interaction())?;
+    Some((id, clip_notes(app.engine.session(), id).map(<[Note]>::to_vec)))
+}
+
+/// Keep the selection on the same notes after a command that did not come from the editor.
+/// `before` is what [`notes_in_use`] gave before the command ran, `reply` the command's answer.
+/// A command that leaves the notes as they were changes nothing here.
+///
+/// A command that changes the notes says where each one went (`note_map`), and the selection
+/// follows that. Values alone cannot tell the notes apart: a transpose can land one note of a
+/// chord on another's old pitch. A command that changes the notes without a map clears the
+/// selection. Undo and Redo restore a snapshot, which carries no map: as before, a selected note
+/// keeps its place only if its exact value identifies a single note in both snapshots, and the
+/// selection ends when the editor no longer shows the clip.
+pub(crate) fn follow_notes(app: &mut SoundApp, id: ClipId, before: Option<&[Note]>, reply: &Value) {
+    if app.midi.clip != Some(id) {
+        return;
+    }
+    let history = reply["undone"] == true || reply["redone"] == true;
+    let now = clip_notes(app.engine.session(), id);
+    // Notes can trade places and still sort back to the same values (two notes alike but for
+    // velocity, swapping velocities): the map says so even when the values do not.
+    let map = before.zip(now).filter(|_| !history).and_then(|(old, new)| note_map_for(reply, id, old.len(), new.len()));
+    let reordered = map.as_ref().is_some_and(|m| m.iter().enumerate().any(|(i, to)| *to != Some(i)));
+    if !history && before == now && !reordered {
+        return;
+    }
+    let Some((old, new)) = before.zip(now).filter(|_| target_clip(app) == Some(id)) else {
+        if before != now || reordered {
+            drop_erase_drag(app);
+        }
         app.midi.clear_note_interaction();
         return;
     };
-    app.midi.notes_changed(old, new);
+    if history {
+        let marked = old != new && app.midi.erasing.as_ref().is_some_and(|d| !d.notes.is_empty());
+        app.midi.notes_changed(old, new);
+        if marked {
+            say_erase_dropped(app);
+        }
+        return;
+    }
+    if old == new && !reordered {
+        return;
+    }
+    drop_erase_drag(app);
+    app.midi.end_layout_gestures();
+    match map {
+        Some(new_of) => app.midi.renumber(&new_of),
+        None => app.midi.selected.clear(),
+    }
 }
 
 impl MidiEditorState {
-    /// The edited clip's notes went from `old` to `new` without the piano roll's knowledge.
-    /// A gesture started on the old note layout is dropped, and a selected note keeps its
-    /// identity only if its exact value identifies a single note in both lists.
-    pub(crate) fn notes_changed(&mut self, old: &[Note], new: &[Note]) {
-        if old == new {
-            return;
-        }
+    /// End the gestures that started on the old note layout. An Erase drag goes too: it marked
+    /// notes by index, and a command can leave a different note, or an identical replacement, at
+    /// a marked index, which the drag's check at draw time cannot tell from the note it marked.
+    fn end_layout_gestures(&mut self) {
         self.drag = None;
         self.band = None;
+        self.erasing = None;
         // The velocity drag ends but stays until the button comes up, so the held press cannot
         // start a new one on notes the selection no longer holds.
         if let Some(drag) = self.vel_drag.as_mut() {
             drag.end();
         }
-        self.erasing = None;
+    }
+
+    /// Undo or Redo took the edited clip's notes from `old` to `new`. A gesture started on the
+    /// old note layout is dropped, and a selected note keeps its identity only if its exact value
+    /// identifies a single note in both lists.
+    fn notes_changed(&mut self, old: &[Note], new: &[Note]) {
+        if old == new {
+            return;
+        }
+        self.end_layout_gestures();
         if !old.is_sorted_by_key(note_position) || !new.is_sorted_by_key(note_position) {
             self.selected.clear();
             return;
@@ -361,6 +423,29 @@ impl Fingerings {
             }
         }
     }
+}
+
+/// Move the selection to where the command's `note_map` for clip `id` put its notes; a selected
+/// note the command deleted leaves the selection. `false`, changing nothing, when the reply has no
+/// map for the clip, or one that does not fit the clip's notes before (`old_len`) and after
+/// (`new_len`).
+fn follow_note_map(app: &mut SoundApp, id: ClipId, reply: &Value, old_len: usize, new_len: usize) -> bool {
+    let Some(new_of) = note_map_for(reply, id, old_len, new_len) else { return false };
+    app.midi.renumber(&new_of);
+    true
+}
+
+/// The command's `note_map` for clip `id`, if it has exactly one that fits the clip's notes
+/// before (`old_len`) and after (`new_len`). Two maps for one clip would each be only a step of
+/// the change, so neither is taken.
+fn note_map_for(reply: &Value, id: ClipId, old_len: usize, new_len: usize) -> Option<Vec<Option<usize>>> {
+    let mut maps = reply["note_map"].as_array()?.iter().filter(|m| m["clip"].as_u64() == Some(id.0));
+    let map = maps.next()?;
+    if maps.next().is_some() {
+        return None;
+    }
+    let new_of: Vec<Option<usize>> = serde_json::from_value(map["new_of"].clone()).ok()?;
+    (new_of.len() == old_len && new_of.iter().flatten().all(|&i| i < new_len)).then_some(new_of)
 }
 
 fn clip_notes(session: &Session, id: ClipId) -> Option<&[Note]> {
@@ -1026,7 +1111,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
     let run = op.map(|(label, id, p)| (label.to_string(), id, p)).or(picked.map(|(label, p)| (label, "event.quantize", p)));
     if let Some((label, id, mut p)) = run {
         if id == "event.change_velocity" {
-            match app.run("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": p["add"]})) {
+            match app.run_note_edit("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": p["add"]})) {
                 Ok(reply) => {
                     app.midi.follow_moves(&reply);
                     announce(app, crate::localized_format!("Done: {action}", action = label));
@@ -1037,15 +1122,14 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
         }
         p["clips"] = json!([cid.0]);
         let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
-        match app.run(id, p) {
-            Ok(_) => {
-                // A velocity change leaves every note where it was, so the selection still names
-                // the same notes. Anything that moved, re-sorted or removed a note would leave the
-                // selected indices naming other notes.
-                let only_velocity = before
-                    .zip(clip_notes(app.engine.session(), cid))
-                    .is_some_and(|(old, new)| old.len() == new.len() && old.iter().zip(new).all(|(a, b)| Note { velocity: b.velocity, ..*a } == *b));
-                if !only_velocity {
+        match app.run_note_edit(id, p) {
+            Ok(reply) => {
+                // The engine re-sorts the notes: follow them to where it put them, so the selection
+                // never names other notes. Without a map, only notes left as they were keep it.
+                let now = clip_notes(app.engine.session(), cid);
+                let (old_len, new_len) = (before.as_ref().map_or(0, Vec::len), now.map_or(0, <[Note]>::len));
+                let unchanged = before.as_deref() == now;
+                if !follow_note_map(app, cid, &reply, old_len, new_len) && !unchanged {
                     app.midi.selected.clear();
                 }
                 announce(app, crate::localized_format!("Done: {action}", action = label));
@@ -1329,7 +1413,8 @@ fn note_pointer(
                         app.midi.selected.iter().filter(|&&i| i != d.index).filter_map(|&i| sequence.notes.get(i).copied()).collect();
                     // One command, so a start trim (which moves both fields) is one undo step. The
                     // engine re-sorts the notes: find the selected ones again.
-                    let edited = app.run("midi.note_edit", json!({"clip": cid.0, "index": d.index, "start_ticks": start, "length_ticks": length}));
+                    let edited =
+                        app.run_note_edit("midi.note_edit", json!({"clip": cid.0, "index": d.index, "start_ticks": start, "length_ticks": length}));
                     let at = edited.ok().and_then(|v| v["index"].as_u64()).and_then(|i| usize::try_from(i).ok());
                     app.midi.selected = match (at, app.engine.session().find_clip(cid).map(|(_, c)| &c.content)) {
                         (Some(at), Some(ClipContent::Midi { sequence })) => reselected(&sequence.notes, &others, at),
@@ -1338,7 +1423,8 @@ fn note_pointer(
                 }
             }
         } else if d.dx_ticks != 0 || d.dy_semi != 0 {
-            let _ = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi}));
+            let _ = app
+                .run_note_edit("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi}));
             app.midi.selected.clear();
         }
     }
@@ -1404,6 +1490,29 @@ fn note_sound(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, track: TrackId, resp: &
     }
 }
 
+/// End an Erase drag whose marked notes can no longer be trusted because the clip changed under
+/// it, and say so when it had marked any: the release erases nothing.
+fn drop_erase_drag(app: &mut SoundApp) {
+    if app.midi.erasing.take().is_some_and(|drag| !drag.notes.is_empty()) {
+        say_erase_dropped(app);
+    }
+}
+
+/// [`drop_erase_drag`], if the clip's notes are no longer what they were in `before`.
+pub(crate) fn drop_erase_if_changed(app: &mut SoundApp, before: &Session) {
+    let Some(id) = app.midi.clip else { return };
+    if clip_notes(before, id) != clip_notes(app.engine.session(), id) {
+        drop_erase_drag(app);
+    }
+}
+
+/// Tell the user, on the status line and to screen readers, that an Erase drag was dropped.
+fn say_erase_dropped(app: &mut SoundApp) {
+    let words = crate::localization::text("The notes changed during the drag; nothing was erased").to_string();
+    app.ui.status.clone_from(&words);
+    announce(app, words);
+}
+
 /// The Erase tool: a click deletes the note under the pointer; a drag marks every note it crosses
 /// and deletes them all when it ends, as one undo step. Escape drops the drag without deleting. If
 /// the clip changes during the drag (an undo, a command from elsewhere), the notes it marked may
@@ -1422,10 +1531,7 @@ fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &
     if let Some(drag) = &app.midi.erasing
         && drag.notes.iter().any(|(i, n)| g.sequence.notes.get(*i) != Some(n))
     {
-        app.midi.erasing = None;
-        let words = crate::localization::text("The notes changed during the drag; nothing was erased").to_string();
-        app.ui.status.clone_from(&words);
-        announce(app, words);
+        drop_erase_drag(app);
     }
     // The last stretch is taken on the frame the button comes up too.
     if (resp.dragged() || resp.drag_stopped())
@@ -1457,7 +1563,7 @@ fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &
     } else {
         Vec::new()
     };
-    if !gone.is_empty() && app.run("midi.note_delete", json!({"clip": cid.0, "indices": gone})).is_ok() {
+    if !gone.is_empty() && app.run_note_edit("midi.note_delete", json!({"clip": cid.0, "indices": gone})).is_ok() {
         app.midi.selected.clear();
     }
 }
@@ -1619,7 +1725,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         };
         // The held drag names its note by index, which a nudge or a Delete would shift to another note (#2849).
         if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() && app.midi.drag.is_none() {
-            let moved = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi}));
+            let moved = app.run_note_edit("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi}));
             // The engine re-sorts the notes: follow the moved ones to their new indices, so the
             // selection never points at other notes and the arrows can keep nudging it.
             app.midi.selected = moved.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
@@ -1635,7 +1741,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             })
         })
     {
-        let _ = app.run("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
+        let _ = app.run_note_edit("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
         app.midi.selected.clear();
     }
 }
@@ -1862,8 +1968,8 @@ fn velocity_drag_step(drag: &mut VelocityDrag, notes: &[soundcraft_midi::Note], 
 }
 
 impl MidiEditorState {
-    /// Follows the notes a `midi.notes_velocity` reply says changed places (a velocity edit
-    /// re-sorts notes that differ only in velocity), so the selection and the drag keep their notes.
+    /// Follows the notes a `midi.notes_velocity` reply says changed places (none, unless the notes
+    /// were stored out of order), so the selection and the drag keep their notes.
     pub(super) fn follow_moves(&mut self, reply: &serde_json::Value) {
         let Ok(mut moved) = serde_json::from_value::<Vec<[usize; 2]>>(reply["moved"].clone()) else { return };
         if moved.is_empty() {
@@ -1891,15 +1997,22 @@ fn drag_values(start: &[u8], delta: i64) -> Vec<i64> {
 }
 
 /// The note whose velocity stem is at `x`: within 8 points, the nearest, and a selected note over
-/// an unselected one at the same distance (a chord's stems sit on top of each other).
+/// an unselected one at the same distance (a chord's stems sit on top of each other). When the
+/// note found isn't selected, the last note with its start and pitch stands in for it: a synth
+/// plays that one, as the Step Sequencer shows it.
 fn velocity_stem_at(notes: &[soundcraft_midi::Note], selected: &[usize], x_of: impl Fn(i64) -> f32, x: f32) -> Option<usize> {
-    notes
+    let found = notes
         .iter()
         .enumerate()
         .map(|(i, n)| (i, (x_of(n.start) - x).abs()))
         .filter(|&(_, d)| d < 8.0)
         .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| selected.contains(&b.0).cmp(&selected.contains(&a.0))))
-        .map(|(i, _)| i)
+        .map(|(i, _)| i)?;
+    if selected.contains(&found) {
+        return Some(found);
+    }
+    let heard = notes.get(found)?;
+    notes.iter().rposition(|n| n.start == heard.start && n.pitch == heard.pitch).or(Some(found))
 }
 
 /// The notes a velocity drag on `grab`'s stem changes: the whole selection when `grab` is in it,
@@ -2069,6 +2182,23 @@ mod tests {
     }
 
     #[test]
+    fn pressing_the_shared_stem_of_two_stacked_notes_raises_the_one_a_synth_plays() {
+        let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
+        let note = |velocity| soundcraft_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start: 0, length: 240 };
+        let mut notes = vec![note(80), note(100)];
+        let mut selected = Vec::new();
+        let press = pos2(0.0, 90.0);
+        let mut drag = begin_velocity_drag(&mut selected, &notes, |t| t as f32, press, false);
+        assert_eq!(drag.targets, [1], "the press picks the last note of the stack, the one a synth plays");
+        assert_eq!(selected, [1]);
+        drag_to(&mut drag, &mut notes, vel, press.y - 60.0);
+        assert_eq!((notes[0].velocity, notes[1].velocity), (80, 127), "the raised note is the last one in the sequence");
+        // A chord's other pitches are not swept in: only the same start and pitch count.
+        let chord = [soundcraft_midi::Note { pitch: 64, ..note(90) }, note(80), note(100)];
+        assert_eq!(velocity_stem_at(&chord, &[], |t| t as f32, 0.0), Some(0), "the chord's first pitch stays the pick");
+    }
+
+    #[test]
     fn a_velocity_drag_back_to_its_press_point_changes_nothing() {
         // A lane where one point is one velocity step.
         let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
@@ -2173,7 +2303,7 @@ mod tests {
             let mut e = soundcraft_engine::Engine::default();
             let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
             let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
-            // The quieter of two notes in one place is dragged past the other, so they change places.
+            // The quieter of two notes in one place is dragged past the other; they keep their places.
             for v in [80, 100] {
                 e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
             }
@@ -2190,7 +2320,7 @@ mod tests {
             drag(&mut app, 30.0);
             app.run("track.new", json!({"name": "Other"})).unwrap();
             drag(&mut app, 20.0);
-            assert!(velocities(&app)[1] > 100, "the drag raises the quieter note past the other");
+            assert!(velocities(&app)[0] > 100, "the drag raises the quieter note past the other");
             cancel_velocity_drag(&mut app, cid);
             assert_eq!((velocities(&app), &app.midi.selected), (vec![80, 100], &vec![0]), "the note is back, and still selected (hold: {hold:?})");
             assert!(app.engine.session().track_by_name("Other").is_some(), "the other command's edit stays (hold: {hold:?})");
@@ -2198,12 +2328,13 @@ mod tests {
     }
 
     #[test]
-    fn the_selection_follows_a_note_a_velocity_edit_re_sorts() {
+    fn the_selection_stays_on_a_note_a_velocity_edit_raises_past_another() {
         use soundcraft_model::{ChannelFormat, TrackKind};
         let mut e = soundcraft_engine::Engine::default();
         let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
         let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
         // Two notes identical except for velocity; the quieter is selected and raised past the other.
+        // Velocity is no sort key, so both keep their places.
         for v in [80, 100] {
             e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
         }
