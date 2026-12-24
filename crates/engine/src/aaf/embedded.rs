@@ -209,7 +209,7 @@ fn approximations<'a>(media: &Media, sr: u32, tracks: impl IntoIterator<Item = &
     for track in tracks {
         let places = arrange(&track.items, sr);
         cuts += places.cuts;
-        shortened += places.shortened;
+        shortened += places.shortened.len();
         covered += places.covered.len();
         for (i, item) in track.items.iter().enumerate() {
             match item {
@@ -526,9 +526,10 @@ struct Places {
     clips: HashMap<usize, Place>,
     /// The transitions that stay fades.
     faded: HashSet<usize>,
-    /// How many became cuts, and how many beside a gap are shorter.
+    /// How many became cuts.
     cuts: usize,
-    shortened: usize,
+    /// The transitions beside a gap that don't fit: they are shorter, or what follows them comes in later.
+    shortened: HashSet<usize>,
     /// The clips that the cuts beside them leave nothing of.
     covered: HashSet<usize>,
 }
@@ -563,6 +564,8 @@ fn arrange(items: &[CItem], sr: u32) -> Places {
     let mut out = Places::default();
     // Up to where the track is taken, and the cut that the next clip begins at.
     let (mut used, mut cut) = (0i64, None);
+    // The fade into a gap that the track is taken up to the end of. It can be longer than the gap.
+    let mut over = None;
     for i in 0..items.len() {
         let Some((start, end)) = clip(i) else { continue };
         let before = i.checked_sub(1).filter(|&b| transition(b).is_some());
@@ -572,13 +575,17 @@ fn arrange(items: &[CItem], sr: u32) -> Places {
             (Some(b), _) => {
                 let begins = start.max(used);
                 let faded_in = spans[b].1.min(least(i, end)).max(begins);
-                out.shortened += usize::from(later(spans[b].1, faded_in) || later(begins, start));
+                if later(spans[b].1, faded_in) || later(begins, start) {
+                    out.shortened.insert(b);
+                }
                 out.faded.insert(b);
                 (begins, faded_in)
             }
             _ => {
-                // A fade out that is longer than the gap after it reaches into this clip.
-                out.shortened += usize::from(later(used, start));
+                // A fade out that is longer than the gap after it reaches into this clip, and maybe the next ones.
+                if later(used, start) {
+                    out.shortened.extend(over);
+                }
                 (start.max(used), start.max(used))
             }
         };
@@ -586,7 +593,9 @@ fn arrange(items: &[CItem], sr: u32) -> Places {
             (None, _) => (end, end),
             (Some(_), None) => {
                 let from = spans[i + 1].0.max(faded_in).min(end);
-                out.shortened += usize::from(later(from, spans[i + 1].0));
+                if later(from, spans[i + 1].0) {
+                    out.shortened.insert(i + 1);
+                }
                 out.faded.insert(i + 1);
                 (end, from)
             }
@@ -603,6 +612,7 @@ fn arrange(items: &[CItem], sr: u32) -> Places {
         };
         if later(ends, begins) {
             used = ends;
+            over = Some(i + 1).filter(|&t| transition(t).is_some() && clip(i + 2).is_none());
             out.clips.insert(i, Place { begins, ends, head: begins.saturating_sub(start), faded_in, fades_out });
         } else if later(end, start) {
             out.covered.insert(i);
@@ -626,11 +636,12 @@ fn samples(t: Tick, rate: u32) -> i64 {
 }
 
 impl Leaf<'_> {
-    /// Begins this much later.
-    fn skip(&mut self, by: i64, rate: u32) -> Result<()> {
+    /// Begins this much later. `first` moves by `frames`, as far as the edit's rounded start on the timeline did,
+    /// so what stays of it plays where it did.
+    fn skip(&mut self, by: i64, frames: i64) -> Result<()> {
         let later = |t: Tick| t.0.checked_add(by).map(Tick).ok_or_else(|| bad("source offset overflow"));
         self.start = later(self.start)?;
-        self.first = samples(self.start, rate);
+        self.first = self.first.checked_add(frames).ok_or_else(|| bad("source offset overflow"))?;
         if let Some(line) = &mut self.line {
             line.begins = later(line.begins)?;
         }
@@ -789,7 +800,7 @@ fn check_track<'a>(reader: &'a Media, sr: u32, t: &'a CTrack) -> Result<CheckedT
             let exact = Tick(place.ends.saturating_sub(place.begins));
             // A cut in the place of a transition takes a part of the clip.
             if place.head > 0 {
-                l.skip(place.head, sr)?;
+                l.skip(place.head, start - samples(Tick(place.begins.saturating_sub(place.head)), sr))?;
             }
             let mut len = stop - start;
             let frames = source_window(reader, sr, &mut l, &mut len, exact)?;
