@@ -73,7 +73,13 @@ fn freeze_shows_its_progress_and_is_one_undo_step() {
     app.run("track.freeze", json!({"tracks": ["Kick"], "value": true})).unwrap();
     app.run("edit.select", json!({"tracks": ["Kick", "Group"]})).unwrap();
     h.run_steps(3);
-    h.get_by_label("Kick").click_secondary();
+    let kick = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    let row = h.state().edit_layout.rows.iter().find(|r| r.0 == kick.0).unwrap().1;
+    let at = egui::pos2(row[0] + 60.0, row[1] + 10.0);
+    h.hover_at(at);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+    }
     h.run_steps(3);
     assert!(h.query_by_label("Unfreeze").is_some());
 }
@@ -182,7 +188,8 @@ fn freeze(e: &mut soundcraft_engine::Engine, tracks: &[&str]) {
 #[test]
 fn only_a_change_somebody_made_in_a_plugin_unfreezes_its_track() {
     let mut app = opened("rewrite", |e| {
-        e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "attributes": ["insert_a_controls"]})).unwrap();
+        e.execute("mix.insert", &json!({"track": "Bass", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+        e.execute("track.group", &json!({"tracks": ["Kick", "Snare", "Bass"], "attributes": ["insert_a_controls"]})).unwrap();
         freeze(e, &["Kick", "Snare"]);
     });
     let kick = app.engine.session().track_by_name("Kick").unwrap().clone();
@@ -207,6 +214,8 @@ fn only_a_change_somebody_made_in_a_plugin_unfreezes_its_track() {
     let params = &app.engine.session().track(kick.id).unwrap().mixer.inserts[0].as_ref().unwrap().params;
     assert_eq!(params.get("7"), Some(&0.5001));
     assert!(is_frozen(app, "Kick") && is_frozen(app, "Snare"), "nobody moved that knob");
+    let linked = app.engine.session().track_by_name("Bass").unwrap().mixer.inserts[0].as_ref().unwrap().params.get("7").copied();
+    assert_eq!(linked, Some(0.5001), "a track of the group that isn't frozen follows");
 
     // Only looked at: it wrote its settings in yet another way since the last read.
     gives(app, "Kick", Some("the same, a third way"));
@@ -237,7 +246,25 @@ fn a_change_that_could_not_be_read_at_first_still_unfreezes() {
     app.capture_plugin_states();
     assert!(!is_frozen(&app, "Kick"));
 
-    // Once a freeze took what a closed editor left, a rewrite is no change again.
+    // Also when a frozen return holds its sound already.
+    let mut app = opened("fed", |e| freeze(e, &["Verb"]));
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    report(&app, "Snare", Vec::new());
+    app.player().unwrap().open_editor(snare, 0).unwrap();
+    app.player().unwrap().close_editor(snare, 0);
+    gives(&app, "Snare", None);
+    app.run("track.freeze", json!({"tracks": ["Snare"]})).unwrap_err();
+    assert!(!is_frozen(&app, "Snare"));
+}
+
+#[test]
+fn once_a_freeze_took_what_a_closed_editor_left_a_rewrite_is_no_change() {
+    let mut app = opened("taken", |_| ());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    report(&app, "Kick", Vec::new());
+    app.player().unwrap().open_editor(kick, 0).unwrap();
+    app.player().unwrap().close_editor(kick, 0);
+    gives(&app, "Kick", Some("another sound"));
     app.run("track.freeze", json!({"tracks": ["Kick"]})).unwrap();
     gives(&app, "Kick", Some("that sound, written differently"));
     app.capture_plugin_states();
@@ -267,6 +294,10 @@ fn a_change_is_taken_when_the_editor_is_closed_and_unfreeze_never_freezes_again(
     gives(app, "Snare", Some("another sound"));
     let kick = id(app, "Kick");
     app.player().unwrap().close_editor(kick, 0);
+    // It can't give its state at first.
+    gives(app, "Kick", None);
+    h.run_steps(1);
+    gives(h.state(), "Kick", Some("another sound"));
     h.run_steps(2);
     let app = h.state_mut();
     assert!(!is_frozen(app, "Kick"));

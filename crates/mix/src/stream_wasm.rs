@@ -76,6 +76,8 @@ pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usi
 
 pub(crate) fn hint_upcoming(_: &soundcraft_model::Session, _: &soundcraft_model::Clip) {}
 
+pub(crate) fn hint_audio(_: &std::sync::Arc<SourceAudio>, _: i64) {}
+
 pub(crate) fn next_render_round() {}
 
 pub fn read_failures(_: &soundcraft_model::Session) -> u64 {

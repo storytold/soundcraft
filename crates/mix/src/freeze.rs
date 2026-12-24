@@ -231,6 +231,7 @@ pub struct FreezeRender {
     /// The last clip or plugin automation of what is rendered: nothing ends the render before it.
     end: usize,
     quiet: usize,
+    longest_tail: usize,
     /// Longest render, and what it holds when it is the memory limit that ends it.
     cap: usize,
     limit: usize,
@@ -288,6 +289,7 @@ impl FreezeRender {
             out: vec![Vec::new(); ch],
             end: frames(end),
             quiet: frames(s.sample_rate.samples(QUIET_SECS)),
+            longest_tail: frames(tail),
             cap,
             limit,
             heard: 0,
@@ -307,11 +309,11 @@ impl FreezeRender {
     }
 
     /// How long it must have been quiet for the sound to be over: longer with a plugin that says it
-    /// can go on after a pause, like a long echo.
+    /// can go on after a pause, like a long echo. Some say that they never end.
     fn quiet(&self) -> usize {
-        let strips = self.render.eng.strips.values();
+        let strips = self.render.eng.strips.values().filter(|s| !s.plays_frozen);
         let tail = strips.flat_map(|s| s.instrument.iter().chain(s.plugins.iter().flatten())).map(|p| p.plugin.tail_samples());
-        self.quiet.saturating_add(tail.fold(0, usize::saturating_add))
+        self.quiet.saturating_add(tail.fold(0, usize::saturating_add).min(self.longest_tail))
     }
 
     /// Whether some of the audio read so far could not be read from its file, and so was silent.
@@ -322,9 +324,12 @@ impl FreezeRender {
     /// A plugin this render plays without: one that isn't installed or doesn't load, or that broke
     /// partway. Its track and its id.
     pub fn plugin_left_out(&self) -> Option<(TrackId, &str)> {
+        let tracks = &self.session.tracks;
+        let read = |to: &Route| matches!(to, Route::Bus(_)) && tracks.iter().any(|t| !t.inactive && reads_bus(t) && t.mixer.input == *to);
         // A muted track still feeds its pre-fader sends.
-        let heard = |t: &&Track| !t.inactive && (t.id == self.track || !t.mixer.mute || t.mixer.sends.iter().flatten().any(|x| x.pre_fader));
-        self.session.tracks.iter().filter(heard).find_map(|t| {
+        let sends = |t: &Track| t.mixer.sends.iter().flatten().any(|x| x.pre_fader && read(&x.target));
+        let heard = |t: &&Track| !t.inactive && (t.id == self.track || !t.mixer.mute || sends(t));
+        tracks.iter().filter(heard).find_map(|t| {
             // A frozen one plays its render, without its plugins.
             let strip = self.render.eng.strips.get(&t.id).filter(|s| !s.plays_frozen)?;
             let inserts = t.mixer.inserts.iter().zip(&strip.plugins).filter_map(|(i, slot)| Some((i.as_ref()?, slot)));

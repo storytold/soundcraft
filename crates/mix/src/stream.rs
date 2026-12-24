@@ -985,13 +985,19 @@ fn render_round() -> u64 {
 /// audio thread for a clip that starts within a block after the one being rendered.
 pub(crate) fn hint_upcoming(s: &soundcraft_model::Session, clip: &soundcraft_model::Clip) {
     let soundcraft_model::ClipContent::Audio { source, offset } = clip.content else { return };
-    let Some(audio) = s.pool.get(source).filter(|a| is_stub(a)) else { return };
-    if !crate::on_audio_thread() {
+    if let Some(audio) = s.pool.get(source) {
+        hint_audio(audio, offset);
+    }
+}
+
+/// Lets the worker read `audio` from `frame` on, which may play soon. Does nothing off the audio thread.
+pub(crate) fn hint_audio(audio: &std::sync::Arc<SourceAudio>, frame: i64) {
+    if !is_stub(audio) || !crate::on_audio_thread() {
         return;
     }
     let Ok(streams) = STREAMS.try_read() else { return };
     if let Some((_, st)) = streams.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), &**audio) && w.strong_count() > 0) {
-        st.hint(u64::try_from(offset).unwrap_or(0), false);
+        st.hint(u64::try_from(frame).unwrap_or(0), false);
     }
 }
 

@@ -96,12 +96,12 @@ impl SoundApp {
         self.apply_editor_edits();
         let unread = self.capture_plugin_states_checked();
         let Some(p) = &self.player else { return Ok(()) };
-        let renders = soundcraft_engine::freeze::renders_anew(&self.engine, params);
-        if let Some((t, _)) = unread.iter().find(|(t, slot)| renders.contains(t) && p.touched(*t, *slot)) {
+        let plays = soundcraft_engine::freeze::plays_plugins_of(&self.engine, params);
+        if let Some((t, _)) = unread.iter().find(|(t, slot)| plays.contains(t) && p.touched(*t, *slot)) {
             let track = self.engine.session().track(*t).map_or("", |t| t.name.as_str());
             return Err(crate::localized_format!("Couldn't read the settings of a plugin on {}, so nothing was frozen. Try again.", track));
         }
-        p.forget_touched(&renders, &unread);
+        p.forget_touched(&soundcraft_engine::freeze::renders_anew(&self.engine, params), &unread);
         Ok(())
     }
 

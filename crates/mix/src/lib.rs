@@ -692,7 +692,7 @@ impl MixEngine {
         let blk = Block { pos, frames, soloed_out: false };
         solo_muted_tracks(s, &mut self.solo_muted);
         let armed_input = self.armed_input(pos, frames);
-        self.pick_frozen(s, any_solo(s));
+        self.pick_frozen(s, any_solo(s), pos);
         self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
@@ -745,7 +745,7 @@ impl MixEngine {
     }
 
     /// Decides which strips play their frozen audio in this block.
-    fn pick_frozen(&mut self, s: &Session, any_solo: bool) {
+    fn pick_frozen(&mut self, s: &Session, any_solo: bool, pos: Samples) {
         for t in &s.tracks {
             let Some(st) = self.strips.get_mut(&t.id) else { continue };
             let frozen = freeze::plays_frozen(s, t, st, self.monitor_only, any_solo);
@@ -756,6 +756,10 @@ impl MixEngine {
             }
             if !frozen {
                 st.held_latency = 0;
+                // It may play again in any block, when a solo or its live input ends.
+                if let Some(audio) = &st.frozen {
+                    stream::hint_audio(audio, pos);
+                }
             }
             st.plays_frozen = frozen;
         }
@@ -814,7 +818,6 @@ impl MixEngine {
                     st.chase = true;
                     st.live.clear();
                     st.fader_db = None;
-                    st.held_latency = 0;
                 }
             }
             self.last_end = pos.saturating_add(frames as i64);

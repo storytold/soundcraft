@@ -265,20 +265,22 @@ fn a_frozen_return_comes_back_in_time_next_to_a_slower_one() {
     s.track_mut(verb).unwrap().mixer.volume_db = 0.0;
     let slow = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Slow"));
     s.track_mut(slow).unwrap().mixer.inserts[0] = insert("maximizer", &[]);
-    let whole = played(&mut s, |s, block| s.track_mut(vox).unwrap().mixer.solo = (10..30).contains(&block));
+    let whole = played(&mut s, false, |s, block| s.track_mut(vox).unwrap().mixer.solo = (10..30).contains(&block));
     let back = &whole[0][30 * 512..];
     let step = 1.0 / LEN as f32;
     assert!(back.windows(2).all(|w| (w[1] - w[0] - step).abs() < step / 2.0), "from the first sample on it goes on evenly");
 }
 
 /// 40 blocks played in one go, with `each` changing the session before every block.
-fn played(s: &mut Session, mut each: impl FnMut(&mut Session, i64)) -> Vec<Vec<f32>> {
+/// Playback, of blocks 24 to 33 over and over when it loops.
+fn played(s: &mut Session, looped: bool, mut each: impl FnMut(&mut Session, i64)) -> Vec<Vec<f32>> {
     let mut e = MixEngine::new(48_000.0, 512);
     let mut out = vec![vec![0.0f32; 512]; 2];
     let mut whole = vec![Vec::new(); 2];
     for block in 0..40 {
         each(s, block);
-        e.render(s, block * 512, 512, &mut out);
+        let at = if looped && block >= 34 { block - 10 } else { block };
+        e.render(s, at * 512, 512, &mut out);
         whole.iter_mut().zip(&out).for_each(|(w, o)| w.extend_from_slice(o));
     }
     whole
@@ -292,13 +294,13 @@ fn freezing_a_track_while_it_plays_is_not_heard() {
     // Plugin automation moves once per block, and a freeze renders in blocks of its own size.
     s.track_mut(vox).unwrap().automation.retain(|l| !matches!(l.param, AutoParam::Plugin { .. }));
     s.track_mut(keys).unwrap().mixer.sends[0].as_mut().unwrap().pre_fader = true;
-    let live = played(&mut s, |_, _| ());
+    let live = played(&mut s, false, |_, _| ());
     assert!(loudest(&live) > 0.1);
     for id in s.tracks.iter().filter(|t| t.kind != TrackKind::Aux).map(|t| t.id).collect::<Vec<_>>() {
         let mut s = s.clone();
         let audio = frozen(&s, id);
         let render = source(&mut s, 800 + id.0, audio);
-        let joined = played(&mut s, |s, block| {
+        let joined = played(&mut s, false, |s, block| {
             if block == 30 {
                 set_frozen_source(s, id, Some(render));
             }
@@ -349,15 +351,17 @@ fn freezing_the_slowest_track_while_it_plays_moves_no_other() {
     let audio = frozen(&live, vox);
     let mut changed = live.clone();
     let id = source(&mut changed, 1_000, audio);
-    let expected = played(&mut live, |_, _| ());
-    assert!(loudest(&expected) > 0.1);
-    let heard = played(&mut changed, |s, block| {
-        if block == 30 {
-            set_frozen_source(s, vox, Some(id));
-        }
-    });
-    let off = expected.iter().flatten().zip(heard.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-    assert!(off < 1e-4, "{off}");
+    for looped in [false, true] {
+        let expected = played(&mut live, looped, |_, _| ());
+        assert!(loudest(&expected) > 0.1);
+        let heard = played(&mut changed.clone(), looped, |s, block| {
+            if block == 30 {
+                set_frozen_source(s, vox, Some(id));
+            }
+        });
+        let off = difference(&expected, &heard);
+        assert!(off < 1e-4, "looped: {looped}, off by {off}");
+    }
 }
 
 #[test]
@@ -377,5 +381,10 @@ fn a_missing_plugin_is_noticed_wherever_the_render_plays_it() {
     // Frozen, it plays its render and needs no plugin.
     let id = source(&mut s, 1_000, render);
     set_frozen_source(&mut s, vox, Some(id));
+    assert_eq!(left_out(&s), None);
+    // Nor is it missed when what a muted Vox sends goes elsewhere.
+    set_frozen_source(&mut s, vox, None);
+    let elsewhere = s.add_bus("Cue", ChannelFormat::Stereo);
+    s.track_mut(vox).unwrap().mixer.sends[0].as_mut().unwrap().target = Route::Bus(elsewhere);
     assert_eq!(left_out(&s), None);
 }

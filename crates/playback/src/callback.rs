@@ -1362,8 +1362,9 @@ pub(crate) struct Side {
     /// Instances whose editor was opened, or that hear a MIDI input: only there can someone have
     /// changed what they hold without the session knowing.
     pub(crate) touched: HashSet<(TrackId, usize)>,
-    /// The touched ones [`Side::take_settled`] gave since they were last touched.
-    settled: HashSet<(TrackId, usize)>,
+    /// The touched ones [`Side::take_settled`] gave since they were last touched, and how many more
+    /// times it gives them while their state can't be read.
+    settled: HashMap<(TrackId, usize), u8>,
     /// The tracks a freeze in the session last prepared holds the sound of: the frozen ones and
     /// what feeds them.
     frozen: HashSet<TrackId>,
@@ -1392,7 +1393,7 @@ impl Side {
             states: BTreeMap::new(),
             refused: HashSet::new(),
             touched: HashSet::new(),
-            settled: HashSet::new(),
+            settled: HashMap::new(),
             frozen: HashSet::new(),
             plays_input: HashSet::new(),
             untouched: Vec::new(),
@@ -1445,6 +1446,9 @@ impl Side {
         }
     }
 }
+
+/// How often a plugin whose window was closed is asked for its state when it doesn't give it.
+const SETTLED_READS: u8 = 5;
 
 /// Notes what the plugin at `key` holds, before it is touched for the first time, when a freeze holds its sound.
 fn note_untouched(
@@ -1508,11 +1512,18 @@ impl Side {
     }
 
     pub(crate) fn capture_states_of(&mut self, slots: &[(TrackId, usize)]) -> PluginStates {
-        self.states
+        let read: PluginStates = self
+            .states
             .iter_mut()
             .filter(|(k, _)| !self.refused.contains(*k) && slots.contains(k))
             .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
-            .collect()
+            .collect();
+        for (t, slot, _) in &read {
+            if let Some(left) = self.settled.get_mut(&(*t, *slot)) {
+                *left = 0;
+            }
+        }
+        read
     }
 
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
@@ -1581,18 +1592,21 @@ impl Side {
 
     /// The touched plugins a freeze holds the sound of that nobody can change any more: the editor
     /// was closed, or the track no longer plays its MIDI input. Not every plugin says that its
-    /// state changed, so theirs is read then. Each is given once.
+    /// state changed, so theirs is read then. Each is given until it was read, a few times at most.
     pub(crate) fn take_settled(&mut self) -> Vec<(TrackId, usize)> {
         let can_change = |k: &(TrackId, usize)| self.plays_input.contains(&k.0) || self.editors.get(k).is_some_and(|e| e.is_open());
-        let done: Vec<_> =
-            self.touched.iter().filter(|k| self.frozen.contains(&k.0) && !self.settled.contains(k) && !can_change(k)).copied().collect();
-        self.settled.extend(&done);
-        done
+        let left = |k: &(TrackId, usize)| self.settled.get(k).copied().unwrap_or(SETTLED_READS);
+        let due: Vec<_> = self.touched.iter().filter(|k| self.frozen.contains(&k.0) && left(k) > 0 && !can_change(k)).copied().collect();
+        for k in &due {
+            let left = self.settled.entry(*k).or_insert(SETTLED_READS);
+            *left = left.saturating_sub(1);
+        }
+        due
     }
 
     /// The plugins of the tracks that play a MIDI input can be changed from it.
     fn touch_from_input(&mut self) {
-        self.settled.retain(|k| !self.plays_input.contains(&k.0));
+        self.settled.retain(|k, _| !self.plays_input.contains(&k.0));
         let heard: Vec<_> = self.states.keys().filter(|k| self.plays_input.contains(&k.0) && !self.touched.contains(k)).copied().collect();
         for key in heard {
             note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);

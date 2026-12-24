@@ -13,7 +13,8 @@ Without `value` it switches between frozen and not.
 - The render holds the clips, the instrument and the inserts with their automation, and what still
   rings after the last clip. The volume, pan, mute and sends stay live, with their automation.
 - An aux or a folder is frozen with everything that reaches it at that moment. While a track is
-  soloed or a track that feeds it hears its input, it plays live.
+  soloed or a track that feeds it hears its input, it plays live. The tracks that feed it keep using
+  their plugins, so freeze those as well to free the processor.
 - A track that is record-enabled or hears its input plays live. So does everything while playback is
   stopped, so a stopped session uses its plugins as before.
 - Changing something that was rendered (a clip, a note, a plugin's setting, the tempo) unfreezes the

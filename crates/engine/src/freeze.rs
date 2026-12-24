@@ -7,7 +7,7 @@ use crate::{Engine, Result};
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
 use soundcraft_mix::{FreezeError, FreezeRender, can_freeze, freeze_feeds, frozen_source, has_render, same_freeze, set_frozen_source};
-use soundcraft_model::{FileFormat, Session, SourceId, TrackId};
+use soundcraft_model::{FileFormat, Session, SourceId, Track, TrackId};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -144,10 +144,29 @@ pub fn with_value(e: &Engine, mut p: Value) -> Value {
 pub fn renders_anew(e: &Engine, p: &Value) -> Vec<TrackId> {
     let Ok((tracks, true)) = asked(e, p) else { return Vec::new() };
     let s = e.session();
-    let heard = |t: &soundcraft_model::Track| std::iter::once(t.id).chain(freeze_feeds(s, t.id));
-    let held: BTreeSet<TrackId> = s.tracks.iter().filter(|t| has_render(s, t)).flat_map(heard).collect();
+    let held = held(s, |t| has_render(s, t));
     let todo = tracks.iter().filter_map(|t| s.track(*t)).filter(|t| can_freeze(t) && !has_render(s, t));
-    todo.flat_map(heard).filter(|t| !held.contains(t)).collect()
+    todo.flat_map(|t| heard(s, t.id)).filter(|t| !held.contains(t)).collect()
+}
+
+/// The tracks whose plugins `track.freeze` plays to make its renders for `p`: those it renders and
+/// what feeds them, but for the ones that play a render themselves. Empty when it unfreezes.
+pub fn plays_plugins_of(e: &Engine, p: &Value) -> Vec<TrackId> {
+    let Ok((tracks, true)) = asked(e, p) else { return Vec::new() };
+    let s = e.session();
+    let live = |t: &TrackId| s.track(*t).is_some_and(|t| !has_render(s, t));
+    let todo = tracks.into_iter().filter(|t| s.track(*t).is_some_and(can_freeze)).filter(live);
+    todo.flat_map(|t| heard(s, t)).filter(live).collect()
+}
+
+/// `track` and what feeds it.
+fn heard(s: &Session, track: TrackId) -> impl Iterator<Item = TrackId> {
+    std::iter::once(track).chain(freeze_feeds(s, track))
+}
+
+/// The tracks a freeze holds the sound of: the frozen ones and what feeds them.
+pub(crate) fn held(s: &Session, is_frozen: impl Fn(&Track) -> bool) -> BTreeSet<TrackId> {
+    s.tracks.iter().filter(|t| is_frozen(t)).flat_map(|t| heard(s, t.id)).collect()
 }
 
 /// The tracks `track.freeze` names, and whether it freezes or unfreezes them.
@@ -162,13 +181,13 @@ fn asked(e: &Engine, p: &Value) -> Result<(Vec<TrackId>, bool)> {
 /// A clip, a sampler or a reverb whose file is missing would be frozen as silence.
 fn check_audio(s: &Session, track: TrackId) -> Result<()> {
     // (what feeds it and is frozen plays its render)
-    let heard = || std::iter::once(track).chain(freeze_feeds(s, track)).filter_map(|t| s.track(t)).filter(|t| t.id == track || !has_render(s, t));
-    for c in heard().flat_map(|t| t.clips()).filter(|c| !c.muted) {
+    let played = || heard(s, track).filter_map(|t| s.track(t)).filter(|t| t.id == track || !has_render(s, t));
+    for c in played().flat_map(|t| t.clips()).filter(|c| !c.muted) {
         if c.source().is_some_and(|source| s.pool.get(source).is_none()) {
             return Err(bad(FREEZE, format!("audio unavailable for clip `{}`", c.name)));
         }
     }
-    for t in heard() {
+    for t in played() {
         if crate::track_plugins(t).any(|i| i.active && !i.bypass && i.sample.is_some_and(|source| s.pool.get(source).is_none())) {
             return Err(bad(FREEZE, format!("audio unavailable for a plugin on `{}`", t.name)));
         }
