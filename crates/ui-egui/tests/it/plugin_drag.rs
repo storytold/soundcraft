@@ -383,7 +383,15 @@ fn a_hidden_plugin_found_by_a_scan_after_the_menu_opened_stays_hidden() {
     let mut h = harness(e, MainWindow::Mix);
     h.get_by_label("Insert A for Voice").click_secondary();
     h.run_steps(3);
+    // The installer builds and registers the fixture only once per process, so another test may have done it already.
+    // Add the folder again now, with the menu open, so a scan publishes whatever the order of the tests.
     crate::track_preset_state::install_clap_fixture();
+    {
+        let _hosts = crate::plugin_manager::scanning_hosts();
+        let before = soundcraft_clap_host::published_version();
+        assert!(soundcraft_clap_host::add_search_dir(crate::common::fixture_dir()) > 0, "the fixture's plugins are found");
+        assert_ne!(soundcraft_clap_host::published_version(), before, "the scan after the menu opened published its list");
+    }
     h.get_by_label("CLAP").click();
     h.run_steps(3);
     h.get_by_label("SoundCraft tests").click();
