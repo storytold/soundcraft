@@ -432,3 +432,26 @@ fn a_new_favorite_is_saved_at_once() {
     assert_eq!(h.state().ui.workspace_favorites.len(), 1);
     assert!(h.state_mut().take_recent_changed());
 }
+
+/// Going to a favorite opens nothing of the folder that is left, and the list there takes the keyboard.
+#[test]
+fn a_favorite_opens_nothing_of_the_folder_before() {
+    let (mut h, dir) = workspace(1);
+    std::fs::copy(dir.path().join("Bass.wav"), dir.path().join("Drums/Kick.wav")).unwrap();
+    click(&mut h, Role::Button, "Favorite folder");
+    click(&mut h, Role::ListBoxOption, "Drums, folder");
+    press(&mut h, Key::Enter);
+    until(&mut h, |h| h.query_by_role_and_label(Role::ListBoxOption, "Kick.wav").is_some());
+    let tracks = h.state().engine.session().tracks.len();
+    let name = dir.path().file_name().unwrap().to_str().unwrap();
+    h.get_by_role_and_label(Role::Button, name).focus();
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    until(&mut h, |h| h.query_by_role_and_label(Role::ListBoxOption, "Bass.wav").is_some());
+    for _ in 0..50 {
+        h.run_steps(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.state().engine.session().tracks.len(), tracks, "{}", h.state().ui.status);
+    assert_eq!(focused_name(&h).as_deref(), Some("Drums, folder"));
+}

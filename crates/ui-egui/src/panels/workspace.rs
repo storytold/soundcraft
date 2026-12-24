@@ -252,14 +252,19 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
     if ui.available_width() >= places::ROOM {
         // Both columns keep to this height: a separator would take all there is.
         let height = (ui.available_height() - below).max(60.0);
+        let mut to = None;
         ui.allocate_ui_with_layout(vec2(ui.available_width(), height), egui::Layout::left_to_right(egui::Align::Min), |ui| {
             ui.allocate_ui_with_layout(vec2(places::WIDTH, height), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_max_width(places::WIDTH);
-                places::show(app, ui, dir);
+                to = places::show(app, ui, dir);
             });
             ui.separator();
             ui.vertical(|ui| files(app, ui, listing.as_ref(), 0.0));
         });
+        // Only now: the list drawn here is still that of the folder before.
+        if let Some(path) = to {
+            open(app, &path, true);
+        }
     } else {
         files(app, ui, listing.as_ref(), below);
     }

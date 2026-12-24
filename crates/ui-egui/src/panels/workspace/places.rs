@@ -111,8 +111,8 @@ pub(super) fn favorite_button(app: &mut SoundApp, ui: &mut Ui, dir: &str) {
     }
 }
 
-/// The list of places. A click on one shows it.
-pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, dir: &str) {
+/// The list of places. Gives the one that was clicked.
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, dir: &str) -> Option<PathBuf> {
     app.workspace.places.look(ui.ctx());
     ui.ctx().request_repaint_after(LOOK_EVERY);
     let (standard, drives) = app.workspace.places.found.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -161,7 +161,5 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, dir: &str) {
         app.ui.workspace_favorites.retain(|f| *f != path);
         app.recent_changed = true;
     }
-    if let Some(path) = to {
-        super::open(app, &path, true);
-    }
+    to
 }
