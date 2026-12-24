@@ -1,4 +1,5 @@
 use super::callback::{AudioState, Fault, guarded_block};
+use super::load::{LoadMeter, LoadWindow};
 use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
 
 /// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
@@ -25,6 +26,37 @@ pub(crate) struct Opened {
     pub(crate) tx: Sender<Cmd>,
     pub(crate) grx: Receiver<Vec<Box<dyn Plugin>>>,
     pub(crate) fault: Arc<Fault>,
+    pub(crate) load: Arc<LoadMeter>,
+    pub(crate) returned: Receiver<AudioState>,
+}
+
+/// The audio state as the stream callback owns it. cpal drops the callback on its own thread:
+/// when the stream is dropped, and on some backends when the device goes away (ALSA's worker
+/// returns on `DeviceNotAvailable` while the player lives on). Dropping the state there would
+/// destroy the plugin instances, and any editor still open, off the main thread; instead it is
+/// sent back to the player, which drops it after closing the editors.
+pub(crate) struct ReturnedOnDrop {
+    state: Option<AudioState>,
+    back: Sender<AudioState>,
+}
+
+impl ReturnedOnDrop {
+    pub(crate) fn new(state: AudioState, back: Sender<AudioState>) -> ReturnedOnDrop {
+        ReturnedOnDrop { state: Some(state), back }
+    }
+
+    pub(crate) fn state(&mut self) -> Option<&mut AudioState> {
+        self.state.as_mut()
+    }
+}
+
+impl Drop for ReturnedOnDrop {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            // With the player already gone (nothing can be open any more) it drops here.
+            let _ = self.back.send(state);
+        }
+    }
 }
 
 /// How long [`settle_rate_switch`] waits, at most, for the device to report its own rate switch.
@@ -103,30 +135,45 @@ pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
     None
 }
 
+/// What an output stream's callback shares with the player.
+pub(crate) struct Output<'a> {
+    pub(crate) channels: usize,
+    /// Device frames per second.
+    pub(crate) rate: f64,
+    pub(crate) fault: &'a Arc<Fault>,
+    pub(crate) shared: &'a Arc<Shared>,
+    pub(crate) load: &'a Arc<LoadMeter>,
+}
+
 /// The output stream: the mix renders f32 into a scratch buffer allocated here (so the callback
-/// never allocates), converted to the device's sample type.
+/// never allocates), converted to the device's sample type. Each callback is timed for the load
+/// meter.
 pub(crate) fn build_output<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    mut state: AudioState,
-    channels: usize,
-    fault: &Arc<Fault>,
-    shared: &Arc<Shared>,
+    mut state: ReturnedOnDrop,
+    out: &Output,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     use cpal::traits::DeviceTrait;
+    let (channels, rate) = (out.channels, out.rate);
     let frame = channels.max(1);
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
-    let (failed, guard, gone) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault));
-    #[cfg(not(target_arch = "wasm32"))]
-    let rate = f64::from(config.sample_rate);
+    let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
+    let meter = Arc::clone(out.load);
+    let xruns = Arc::clone(out.load);
+    let mut window = LoadWindow::default();
+    let host = device.id().ok().map(|id| id.host().name());
+    let hz = config.sample_rate;
     device.build_output_stream(
         config,
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
+            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
+            let Some(state) = state.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
             for out in data.chunks_mut(chunk) {
@@ -137,7 +184,13 @@ where
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            failed.note_callback(started.elapsed(), data.len() / frame, rate);
+            {
+                let took = started.elapsed();
+                meter.record(&mut window, took.as_secs_f64(), (data.len() / frame) as f64 / rate);
+                failed.note_callback(took, data.len() / frame, rate);
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = (&meter, &mut window, rate);
         },
         // cpal may call this on the audio thread (on ALSA in a loop while the device stays
         // broken): marked, so the logger hands the record off instead of writing it.
@@ -147,7 +200,12 @@ where
             // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
             // route, and an xrun is transient, so neither counts as losing the stream.
-            gone.note_stream_error(&e);
+            if gone.note_stream_error(&e) {
+                xruns.note_xrun();
+            }
+            if devices::stream_lost(&e) {
+                lost.output_latency.lose();
+            }
             log::warn!("audio stream error: {e}");
         },
         None,
@@ -193,8 +251,13 @@ pub(crate) fn output_attempts(picked: Option<OutputConfig>, default: Option<Outp
 /// above it (the extra channels stay silent), and the chosen buffer size when the device allows
 /// it. The device's default configuration (the mix resamples to it) follows, and is the only
 /// one when the device offers none of the requested rates. Each carries the buffer range the
-/// driver reports for it.
-pub(crate) fn open_device(want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Result<(cpal::Device, Vec<OutputAttempt>, String), String> {
+/// driver reports for it. The audio system's name (cpal's) comes with them, from the host the
+/// device was found on, which does not depend on the device's own id.
+pub(crate) fn open_device(
+    want_rate: u32,
+    want_ch: u16,
+    cfg: &AudioConfig,
+) -> Result<(cpal::Device, Vec<OutputAttempt>, String, &'static str), String> {
     use cpal::traits::DeviceTrait;
     let host = devices::host(cfg);
     let device = devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?;
@@ -206,7 +269,7 @@ pub(crate) fn open_device(want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Re
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
     let picked =
         pick_output_config(&configs, &rates, want_ch).or_else(|| pick_wider_output_config(&configs, &rates)).map(|(mut c, buffers, format)| {
-            c.buffer_size = devices::buffer_size(cfg.buffer_size, &buffers);
+            c.buffer_size = devices::buffer_size(devices::runnable_buffer(&device, cfg.buffer_size, c.sample_rate), &buffers);
             (c, format, devices::buffer_range(&buffers))
         });
     let default = match default_output_config(&device, &configs, want_rate, want_ch, cfg) {
@@ -218,7 +281,7 @@ pub(crate) fn open_device(want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Re
             None
         }
     };
-    Ok((device, output_attempts(picked, default), name))
+    Ok((device, output_attempts(picked, default), name, host.id().name()))
 }
 
 /// The device's default output configuration with the chosen buffer size, in a sample format the
@@ -247,7 +310,8 @@ fn default_output_config(
             .ok_or_else(|| format!("unsupported device sample format {format:?}"))?
     };
     let mut stream_config = c.config();
-    stream_config.buffer_size = devices::buffer_size(cfg.buffer_size, c.buffer_size());
+    let want = devices::runnable_buffer(device, cfg.buffer_size, c.sample_rate());
+    stream_config.buffer_size = devices::buffer_size(want, c.buffer_size());
     Ok((stream_config, c.sample_format(), devices::buffer_range(c.buffer_size())))
 }
 

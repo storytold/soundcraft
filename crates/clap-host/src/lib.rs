@@ -22,7 +22,10 @@
 //! floating window ([`Plugin::open_editor`], or [`Plugin::editor`] for a handle usable on the main
 //! thread while the instance processes on the audio thread). Plugins that offer only an embedded
 //! editor get a host window of SoundCraft's on Windows and on X11 (Linux, BSDs; resized on
-//! `request_resize`, closed by its title bar); on macOS they are not hosted yet, and SoundCraft's
+//! `request_resize`, closed by its title bar; on Windows, when the plugin `can_resize` the window
+//! gets a sizing border, and user resizes are shaped by `adjust_size` and applied with
+//! `set_size`, the window going back to the last size when the plugin refuses one); on macOS
+//! they are not hosted yet, and SoundCraft's
 //! generic parameter editor still works for them. On X11 the host also offers
 //! `clap.timer-support` and `clap.posix-fd-support`, serviced by the editor's `idle`, since X11
 //! editors have no event loop of their own.
@@ -36,6 +39,10 @@ pub mod scan;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 mod ffi;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod isolated;
+#[cfg(not(target_arch = "wasm32"))]
+mod load_error;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin;
 #[cfg(not(target_arch = "wasm32"))]
@@ -56,7 +63,7 @@ pub fn parse_id(id: &str) -> Option<&str> {
 }
 
 /// One plugin found by a scan.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClapDescriptor {
     /// SoundCraft id: `clap:<plugin_id>`.
     pub id: String,
@@ -90,10 +97,13 @@ pub enum ClapError {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod api {
-    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, registry};
+    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState, registry};
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         registry::cached()
+    }
+    pub fn published_version() -> u64 {
+        registry::published_version()
     }
     pub fn scan() -> Vec<ClapDescriptor> {
         registry::scan()
@@ -101,8 +111,50 @@ mod api {
     pub fn rescan() -> Vec<ClapDescriptor> {
         registry::rescan()
     }
+    pub fn scan_new() -> Vec<ClapDescriptor> {
+        registry::scan_new()
+    }
+    pub fn scan_reporting(all: bool) -> ScanRead {
+        registry::scan_reporting(all)
+    }
+    pub fn rescan_file(path: &Path) -> Result<usize, ClapError> {
+        registry::rescan_file(path)
+    }
+    pub fn set_search_dirs(dirs: Vec<PathBuf>) {
+        registry::set_search_dirs(dirs);
+    }
+    pub fn forget_unsearched() {
+        registry::forget_unsearched();
+    }
+    pub fn set_user_path_check(check: fn(&Path) -> bool) {
+        registry::set_user_path_check(check);
+    }
+    pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+        registry::search_dirs()
+    }
+    pub fn scan_failures() -> Vec<(PathBuf, String)> {
+        registry::scan_failures()
+    }
+    pub fn scan_in_background() -> ScanState {
+        registry::scan_in_background()
+    }
+    pub fn scan_running() -> bool {
+        registry::scan_running()
+    }
+    pub fn scans_in_process() -> bool {
+        !crate::isolated::enabled()
+    }
+    pub fn scan_progress() -> Option<(usize, usize)> {
+        registry::scan_progress()
+    }
+    pub fn is_scanned() -> bool {
+        registry::is_scanned()
+    }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
+    }
+    pub fn set_system_folders(on: bool) {
+        registry::set_system_folders(on);
     }
     pub fn scan_paths(dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
         registry::scan_paths(dirs)
@@ -116,14 +168,23 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn mono_to_stereo(id: &str) -> bool {
+        registry::mono_to_stereo(id)
+    }
+    pub fn shutdown() {
+        crate::isolated::stop_helpers();
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo};
+    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState};
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         Some(Vec::new())
+    }
+    pub fn published_version() -> u64 {
+        0
     }
     pub fn scan() -> Vec<ClapDescriptor> {
         Vec::new()
@@ -131,9 +192,43 @@ mod api {
     pub fn rescan() -> Vec<ClapDescriptor> {
         Vec::new()
     }
+    pub fn scan_new() -> Vec<ClapDescriptor> {
+        Vec::new()
+    }
+    pub fn scan_reporting(_all: bool) -> ScanRead {
+        ScanRead::default()
+    }
+    pub fn rescan_file(_path: &Path) -> Result<usize, ClapError> {
+        Err(ClapError::Unsupported)
+    }
+    pub fn set_search_dirs(_dirs: Vec<PathBuf>) {}
+    pub fn forget_unsearched() {}
+    pub fn set_user_path_check(_check: fn(&Path) -> bool) {}
+    pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+        (Vec::new(), Vec::new())
+    }
+    pub fn scan_failures() -> Vec<(PathBuf, String)> {
+        Vec::new()
+    }
+    pub fn scan_in_background() -> ScanState {
+        ScanState::Ready(Vec::new())
+    }
+    pub fn scan_running() -> bool {
+        false
+    }
+    pub fn scans_in_process() -> bool {
+        false
+    }
+    pub fn scan_progress() -> Option<(usize, usize)> {
+        None
+    }
+    pub fn is_scanned() -> bool {
+        true
+    }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
     }
+    pub fn set_system_folders(_on: bool) {}
     pub fn scan_paths(_dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
         Vec::new()
     }
@@ -146,10 +241,14 @@ mod api {
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
         None
     }
+    pub fn mono_to_stereo(_id: &str) -> bool {
+        false
+    }
+    pub fn shutdown() {}
 }
 
 /// Every plugin in the standard CLAP folders, `CLAP_PATH` and folders added with
-/// [`add_search_dir`]. Scanned on first call (loads each binary's entry, but creates no plugin
+/// [`add_search_dir`] or [`set_search_dirs`]. Scanned on first call (loads each binary's entry, but creates no plugin
 /// instances), then cached in memory.
 pub fn scan() -> Vec<ClapDescriptor> {
     api::scan()
@@ -160,10 +259,118 @@ pub fn rescan() -> Vec<ClapDescriptor> {
     api::rescan()
 }
 
-/// Adds a folder to the search path and merges its plugins into the cache. Returns how many
-/// plugins the folder holds.
+/// Scans for new and changed plugin files only: a file already read whose modified time hasn't changed is not read
+/// again. The first scan reads everything.
+pub fn scan_new() -> Vec<ClapDescriptor> {
+    api::scan_new()
+}
+
+/// [`scan_new`], or with `all` [`rescan`], saying what it took in (how many files, and the plugins they hold) rather
+/// than listing the whole catalog.
+pub fn scan_reporting(all: bool) -> ScanRead {
+    api::scan_reporting(all)
+}
+
+/// What a scan took in: the plugin files it read or the helpers' cache answered for, how many plugins they hold and
+/// how many of them couldn't be loaded. A file kept from an earlier scan, unchanged, isn't counted (nor is a failure
+/// kept with it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanRead {
+    pub files: usize,
+    pub plugins: usize,
+    /// How many of those files couldn't be loaded.
+    pub failures: usize,
+}
+
+/// Reads one plugin file again, whatever its modified time, unless it changed while its code is loaded (then it isn't
+/// read, and the error says a restart is needed): how many plugins it holds, or why it failed.
+pub fn rescan_file(path: &Path) -> Result<usize, ClapError> {
+    api::rescan_file(path)
+}
+
+/// Sets the folders searched on top of the standard ones (those [`add_search_dir`] added stay). Nothing is scanned
+/// here: the next scan reads new folders, and drops the plugins found only in removed ones ([`forget_unsearched`] drops
+/// them at once).
+pub fn set_search_dirs(dirs: Vec<PathBuf>) {
+    api::set_search_dirs(dirs);
+}
+
+/// Drops the plugins (and failures) found in folders no longer searched, reading and loading nothing: a removed
+/// folder's plugins leave the list without a scan. Waits for a scan that is reading.
+pub fn forget_unsearched() {
+    api::forget_unsearched();
+}
+
+/// Sets the check a scan applies to the user's folders ([`set_search_dirs`]) and to each plugin file in them, on the
+/// thread that scans: one it refuses is neither walked nor loaded (what an earlier scan found there is kept as it
+/// was). The standard folders and [`add_search_dir`]'s are not checked. Set once; later calls change nothing.
+pub fn set_user_path_check(check: fn(&Path) -> bool) {
+    api::set_user_path_check(check);
+}
+
+/// The standard folders searched, and the added ones.
+pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    api::search_dirs()
+}
+
+/// The files the scans couldn't load, with the reason, sorted by path.
+pub fn scan_failures() -> Vec<(PathBuf, String)> {
+    api::scan_failures()
+}
+
+/// Where [`scan_in_background`] got to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScanState {
+    /// The scan is done: every plugin found.
+    Ready(Vec<ClapDescriptor>),
+    /// Still scanning: `done` of `total` files so far (`total` is 0 until the files are listed).
+    Scanning { done: usize, total: usize },
+}
+
+/// For the UI thread: the plugins if the scan is done, otherwise how far it got, never waiting
+/// on a plugin. With helper processes ([`isolated::enable`]) the first call starts the scan on a
+/// background thread; without them it scans here, like [`scan`].
+pub fn scan_in_background() -> ScanState {
+    api::scan_in_background()
+}
+
+/// A scan is running, or started on the background thread and not finished. False again once
+/// the scan stored its list, and also when it ended without one, so a caller waiting for the
+/// list can stop waiting.
+pub fn scan_running() -> bool {
+    api::scan_running()
+}
+
+/// Scans load plugins in this process: [`isolated::enable`] was not called, so
+/// [`scan_in_background`] scans on the calling thread and returns only once every plugin has
+/// loaded. A UI should say so before it starts one, because its window stops drawing meanwhile.
+pub fn scans_in_process() -> bool {
+    api::scans_in_process()
+}
+
+/// How far a scan that is already running got, as `(done, total)`. `None` when none is running.
+/// Unlike [`scan_in_background`], this never starts a scan.
+pub fn scan_progress() -> Option<(usize, usize)> {
+    api::scan_progress()
+}
+
+/// Whether a scan has stored its list. Copies nothing and never starts a scan, unlike [`cached`].
+pub fn is_scanned() -> bool {
+    api::is_scanned()
+}
+
+/// Adds a folder to the search path and returns how many plugins the files read hold (a file that changed while its
+/// code is loaded isn't read again, and isn't counted). A cached scan takes the folder's plugins now; with none
+/// cached, every root is scanned now, this folder's files kept as just read.
 pub fn add_search_dir(dir: &Path) -> usize {
     api::add_search_dir(dir)
+}
+
+/// Whether scans read the machine's standard plugin folders (on by default). A test harness
+/// turns them off, so tests load only fixtures and the `..._PATH` folders, never the installed
+/// plugins; changing it forgets the cached scan.
+pub fn set_system_folders(on: bool) {
+    api::set_system_folders(on);
 }
 
 /// Scans the given folders without touching the cache.
@@ -174,6 +381,12 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
 /// The plugins of the last scan, without scanning: `None` until something has scanned.
 pub fn cached() -> Option<Vec<ClapDescriptor>> {
     api::cached()
+}
+
+/// How many times the list of the last scan was replaced: a window that shows the catalog compares two of these to see
+/// that a scan, run from anywhere (a menu's background scan, a script's rescan), published again, whatever it found.
+pub fn published_version() -> u64 {
+    api::published_version()
 }
 
 /// The plugins in one `.clap` file or bundle.
@@ -203,6 +416,41 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
 /// read its parameters; the result is cached (and leaked, see the crate docs).
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
+}
+
+/// Whether a `clap:<id>` plugin turns a mono input into a stereo output. Learned with its
+/// [`plugin_info`]; false for one that can't be loaded.
+pub fn mono_to_stereo(id: &str) -> bool {
+    api::mono_to_stereo(id)
+}
+
+/// For the app's exit: stops the scan helper processes that are running and starts no more, so a
+/// plugin stuck while loading cannot outlive the app (the helpers' time limit runs only in the app
+/// that started them). The scans that were using them end with their files unread, which the
+/// next launch reads again. Call it once, when the app quits; there is no way back.
+pub fn shutdown() {
+    api::shutdown();
+}
+
+/// Whether this thread may ask a CLAP plugin to turn text into a value. The plugin's parser is
+/// main-thread only (`clap.params` `text_to_value`), so elsewhere the answer is always "no value".
+pub fn param_text_on_this_thread() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ffi::on_main_thread()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        true
+    }
+}
+
+// Scans release the registry while walking folders and reading files. Keep other tests out of
+// the same registry until the scan and any restoration of its previous contents are complete.
+#[cfg(test)]
+fn registry_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -250,6 +498,8 @@ mod tests {
 
     #[test]
     fn garbage_files_are_errors_not_crashes() {
+        // The unknown ids below are looked up by a scan: of the test folders only.
+        set_system_folders(false);
         let d = fresh_private_dir("soundcraft-clap-garbage");
         std::fs::create_dir_all(d.join("Bundle.clap/Contents/MacOS")).unwrap();
         std::fs::write(d.join("garbage.clap"), b"\x7fELF this is not a plugin \x00\x01\x02").unwrap();
@@ -259,6 +509,7 @@ mod tests {
             assert!(load_bundle(&d.join(f)).is_err(), "{f}");
         }
         assert!(scan_paths(std::slice::from_ref(&d)).is_empty());
+        let _guard = registry_test_guard();
         assert!(create("clap:does.not.exist").is_none());
         assert!(plugin_info("clap:does.not.exist").is_none());
         assert!(instantiate("clap:does.not.exist").is_err());
@@ -275,6 +526,9 @@ mod tests {
         let msg = load_bundle(&f).err().map(|e| e.to_string()).unwrap_or_default();
         let reason = msg.split_once("failed: ").map_or("", |(_, r)| r.trim());
         assert!(!reason.is_empty(), "no reason in: {msg}");
+        if cfg!(windows) {
+            assert!(msg.contains("is damaged"), "nothing on what is wrong: {msg}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

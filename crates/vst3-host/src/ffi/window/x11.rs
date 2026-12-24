@@ -128,6 +128,11 @@ impl HostWindow {
         self.id as usize as *mut c_void
     }
 
+    /// X11 windows keep the size the plugin asks for (fixed size hints): user resizes are not
+    /// negotiated here yet, so the window takes no sizer and no resize handle.
+    pub fn set_sizer(&mut self, _sizer: &std::sync::Arc<super::sizer::ViewSizer>) {}
+    pub fn set_resizable(&self, _resizable: bool) {}
+
     /// The X11 window id the plugin view embeds into (`kPlatformTypeX11EmbedWindowID`).
     pub fn parent(&self) -> *mut c_void {
         self.raw()
@@ -141,6 +146,9 @@ impl HostWindow {
         let _ = x.conn.flush();
         self.shown.store(true, Ordering::Relaxed);
     }
+
+    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
+    pub fn service(&self) {}
 
     pub fn is_visible(&self) -> bool {
         let Some(x) = x().filter(|_| on_main_thread()) else { return false };

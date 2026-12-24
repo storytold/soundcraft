@@ -14,6 +14,7 @@ impl SoundApp {
         // copy appended last time before appending the still-pending batch again: otherwise a
         // single queued key press would arrive once per hidden tick and run N times on restore.
         self.remove_injected(raw);
+        self.release_scripted_modifiers(ctx, &mut raw.events);
         self.host_keys_down = None;
         // An expired key/scroll batch was already stripped from the retained input above. A UI
         // pass that received it before the deadline crossed has consumed these flags; a hidden
@@ -27,6 +28,7 @@ impl SoundApp {
             // Calling it from the UI instead could turn cancellation into a track reorder/drop.
             ctx.input_mut(|i| i.pointer = Default::default());
             ctx.stop_dragging();
+            crate::panels::escape::drag_cancelled(ctx);
             egui::DragAndDrop::clear_payload(ctx);
             self.pointer_down = false;
         }
@@ -75,18 +77,39 @@ impl SoundApp {
         }
         let mut injected = Vec::with_capacity(batch.len() * 2);
         for e in &batch {
-            if matches!(e, egui::Event::PointerButton { pressed: true, .. }) {
+            if let egui::Event::PointerButton { pressed: true, modifiers, .. } = e {
                 self.synthetic_pointer_active = true;
+                self.synthetic_modifiers = Some(*modifiers).filter(egui::Modifiers::any);
             }
             if let egui::Event::PointerButton { pos, .. } | egui::Event::PointerMoved(pos) = e {
                 // Keep the hover position current for widgets that check it.
                 injected.push(egui::Event::PointerMoved(*pos));
             }
         }
+        if let Some(modifiers) = self.synthetic_modifiers {
+            // Widgets read the input state's modifiers, which a pointer event's own never reach.
+            injected.push(egui::Event::ModifiersChanged(modifiers));
+        }
         injected.extend(batch);
         self.injected_at = raw.events.len();
         raw.events.extend(injected.iter().cloned());
         self.injected_events = injected;
+    }
+
+    fn release_scripted_modifiers(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+        if !self.synthetic_pointer_active && self.synthetic_modifiers.take().is_some() {
+            let host = self.host_modifiers;
+            // The framework follows the events; a hidden tick, whose events no pass reads, needs the state.
+            ctx.input_mut(|i| i.modifiers = host);
+            events.insert(0, egui::Event::ModifiersChanged(host));
+        }
+        for event in events {
+            match event {
+                egui::Event::ModifiersChanged(modifiers) => self.host_modifiers = *modifiers,
+                egui::Event::WindowFocused(false) => self.host_modifiers = egui::Modifiers::NONE,
+                _ => {}
+            }
+        }
     }
 
     /// The physical key state after the host's own events, ignoring any synthetic batch appended
@@ -131,19 +154,37 @@ impl SoundApp {
         self.injected_events.clear();
     }
 
-    /// Load dropped audio into the sampler track under the drop point; leave everything else for
-    /// the native/browser shell to open or import.
-    pub(super) fn route_dropped_files(&mut self) {
+    /// Load dropped audio into the IR Reverb window or the sampler track under the drop point, place
+    /// audio dropped on the Edit window's tracks where it was released, and leave everything else
+    /// for the native/browser shell to open or import.
+    pub(super) fn route_dropped_files(&mut self, ctx: &egui::Context, flip_snap: bool) {
         if self.pending_drops.is_empty() {
             return;
         }
         let mut claimed = false;
         for (file, pos) in std::mem::take(&mut self.pending_drops) {
-            // As before, one dropped audio file goes to the sampler under the pointer; the rest
-            // are left to the shell.
+            // As before, one dropped audio file goes to the window or track under the pointer;
+            // the rest are left to the shell.
             let claim = !claimed && sampler_window::is_audio_name(file.path());
-            let Some(track) = self.drop_track(pos).filter(|_| claim) else {
-                self.host_drops.push(file);
+            let sampler = self.drop_track_in_front(pos).filter(|_| claim);
+            // A response is read from its path, so a browser's drop (bytes, no path) is the shell's.
+            // Where an IR Reverb window and a sampler target are both under the pointer, the one
+            // drawn in front takes the drop.
+            let reverb = self
+                .drop_reverb_in_front(pos)
+                .filter(|(.., front)| claim && file.path().is_absolute() && sampler.is_none_or(|(_, sampler_front)| *front > sampler_front));
+            let sampler = sampler.map(|(track, _)| track);
+            if let Some((track, slot, _)) = reverb {
+                claimed = true;
+                self.drop_response(track, slot, file.path());
+                continue;
+            }
+            let Some(track) = sampler else {
+                // Not `pos`: egui's last pointer position may be from before the drag.
+                let released = self.file_drops.release_point();
+                if !crate::edit_window::file_drop::take(self, ctx, file.path(), released, flip_snap) {
+                    self.host_drops.push(file);
+                }
                 continue;
             };
             claimed = true;
@@ -158,6 +199,17 @@ impl SoundApp {
             } else {
                 self.sample_reads.push(sampler_window::SampleRead { track, file });
             }
+        }
+    }
+
+    /// Makes the dropped file at `path` the response of the IR Reverb in `slot` of `track`, as one
+    /// undo step; a refusal goes to the status line.
+    fn drop_response(&mut self, track: soundcraft_model::TrackId, slot: usize, path: &std::path::Path) {
+        match crate::dialogs::unicode(path) {
+            Ok(path) => {
+                let _ = self.run("mix.impulse_load", json!({"track": track.0, "slot": slot, "path": path}));
+            }
+            Err(e) => self.ui.status = crate::localization::error_text(&e.to_string()),
         }
     }
 }
