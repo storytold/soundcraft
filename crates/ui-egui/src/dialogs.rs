@@ -1726,14 +1726,18 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if keep {
         app.dialogs.open = Some(d);
     } else {
-        // A preset save's outcome belongs to the dialog that made it, not the next one.
-        ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
-        // So does the reason a ratio was refused.
-        if matches!(&d, Dialog::Elastic { refused: Some((_, why)), .. } if *why == app.ui.status) {
-            app.ui.status.clear();
-        }
+        forget_outcome(app, ctx, &d);
     }
     setup_forms::close_stale(app);
+}
+
+/// What the closed dialog `d` said of itself belongs to it, not to the next one: the outcome of a preset save, and the
+/// reason a ratio was refused.
+fn forget_outcome(app: &mut SoundApp, ctx: &egui::Context, d: &Dialog) {
+    ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
+    if matches!(d, Dialog::Elastic { refused: Some((_, why)), .. } if *why == app.ui.status) {
+        app.ui.status.clear();
+    }
 }
 
 /// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
