@@ -440,9 +440,10 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some(r) = replace {
             cut_track(s, *t, r, true, follow);
         }
-        let placed: std::collections::HashSet<_> =
-            ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.into_iter().collect();
-        pasted += placed.len();
+        let ids = ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?;
+        cb.give_effects(s, clips, &ids);
+        pasted += ids.len();
+        let placed: std::collections::HashSet<_> = ids.into_iter().collect();
         // Outside Shuffle, the curve over the copied range when Cut or Copy took one; every other
         // automation paste writes the copied breakpoints as before.
         let curve = !sh && !cb.automation_curves.is_empty();
@@ -611,7 +612,8 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
                         c
                     })
                     .collect();
-                let _ = ops::paste(s, *t, at, &trimmed, (range.end - at).min(len), false);
+                let ids = ops::paste(s, *t, at, &trimmed, (range.end - at).min(len), false).unwrap_or_default();
+                cb.give_effects(s, &trimmed, &ids);
             }
         }
         at += len;
@@ -998,7 +1000,7 @@ fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
         let clips = ops::copy_range(s, *t, r);
         let mut fresh = Vec::new();
         for mut c in clips {
-            c.id = s.new_clip_id();
+            c.id = crate::clip_effects::id_for_copy(s, c.id);
             c.start += r.start;
             fresh.push(c);
         }
