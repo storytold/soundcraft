@@ -1170,7 +1170,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     let shared = Shared::new();
     // The audio system every candidate is found on. It does not depend on the device's own id.
     let host_name = devices::host(cfg).id().name();
-    let (candidates, is_default) = devices::candidates(cfg, true);
+    let (candidates, is_default, expected) = devices::candidates(cfg, true);
     let opened = first_working(
         candidates,
         |device| {
@@ -1221,7 +1221,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
             return Tried::NoDevice;
         }
     };
-    if i > 0 && is_default {
+    if i >= expected && is_default {
         log::warn!("the default audio output did not open; playing through {name} instead");
     }
     let running = running_buffer(&opened.stream);

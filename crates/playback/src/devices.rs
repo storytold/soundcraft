@@ -425,20 +425,24 @@ pub(crate) fn fallback_devices(host: &cpal::Host, default: Option<&cpal::Device>
     )
 }
 
-/// The candidates in the order to try them, and whether the first is the system default. A
-/// `chosen` device is the only candidate (the default and the fallbacks are never looked up).
-/// Otherwise the default comes first, then the fallbacks, which are listed only once the caller
-/// gets past the default, so a working default costs no extra enumeration.
+/// The candidates in the order to try them, whether no device was chosen (the system default is
+/// wanted, with fallbacks), and how many candidates at the front are not fallbacks: 1 for the
+/// chosen device or the default, 0 when the host has no default (every candidate is then a
+/// fallback, whatever its place in the list). A `chosen` device is the only candidate (the default
+/// and the fallbacks are never looked up). Otherwise the default comes first, then the fallbacks,
+/// which are listed only once the caller gets past the default, so a working default costs no
+/// extra enumeration.
 pub(crate) fn lazy_candidates<D: Clone>(
     chosen: Option<D>,
     default: impl FnOnce() -> Option<D>,
     fallbacks: impl FnOnce(Option<&D>) -> Vec<D>,
-) -> (impl Iterator<Item = D>, bool) {
+) -> (impl Iterator<Item = D>, bool, usize) {
     let is_default = chosen.is_none();
     let first = if is_default { default() } else { chosen };
+    let expected = usize::from(first.is_some());
     let tried = first.clone();
     let rest = std::iter::once_with(move || if is_default { fallbacks(tried.as_ref()) } else { Vec::new() }).flatten();
-    (first.into_iter().chain(rest), is_default)
+    (first.into_iter().chain(rest), is_default, expected)
 }
 
 /// The device name `cfg` chooses for output, or for input when `output` is false.
@@ -446,10 +450,11 @@ pub(crate) fn choice(cfg: &AudioConfig, output: bool) -> Option<&str> {
     if output { cfg.output.as_deref() } else { cfg.input.as_deref() }
 }
 
-/// The output (or input) devices to try for `cfg`, in order, and whether the first is the system
-/// default: the device `cfg` names when the host has it, else the default then, on ALSA, the
-/// fallbacks [`fallback_devices`] picks.
-pub(crate) fn candidates(cfg: &AudioConfig, output: bool) -> (impl Iterator<Item = cpal::Device>, bool) {
+/// The output (or input) devices to try for `cfg`, in order, whether the system default is what
+/// is wanted (no device of `cfg` is there) and how many candidates at the front are not fallbacks
+/// ([`lazy_candidates`]): the device `cfg` names when the host has it, else the default then, on
+/// ALSA, the fallbacks [`fallback_devices`] picks.
+pub(crate) fn candidates(cfg: &AudioConfig, output: bool) -> (impl Iterator<Item = cpal::Device>, bool, usize) {
     let host = host(cfg);
     let name = choice(cfg, output);
     let chosen = chosen_device(&host, name, output);
@@ -832,7 +837,7 @@ mod tests {
     #[test]
     fn a_chosen_device_gets_no_fallback() {
         let (looked_default, looked_fallbacks) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
-        let (list, is_default) = lazy_candidates(
+        let (list, is_default, expected) = lazy_candidates(
             Some("USB interface"),
             || {
                 looked_default.set(true);
@@ -844,6 +849,7 @@ mod tests {
             },
         );
         assert!(!is_default);
+        assert_eq!(expected, 1);
         assert_eq!(list.collect::<Vec<_>>(), ["USB interface"]);
         assert!(!looked_default.get() && !looked_fallbacks.get());
     }
@@ -853,7 +859,7 @@ mod tests {
     #[test]
     fn the_default_comes_first_and_the_fallbacks_are_listed_lazily() {
         let looked = std::cell::Cell::new(false);
-        let (mut list, is_default) = lazy_candidates(
+        let (mut list, is_default, expected) = lazy_candidates(
             None,
             || Some("default"),
             |tried: Option<&&str>| {
@@ -863,11 +869,12 @@ mod tests {
             },
         );
         assert!(is_default);
+        assert_eq!(expected, 1);
         assert_eq!(list.next(), Some("default"));
         assert!(!looked.get(), "the fallbacks are listed only after the default");
         assert_eq!(list.collect::<Vec<_>>(), ["pipewire", "sysdefault:CARD=PCH"]);
-        // No device at all: only the fallbacks.
-        let (list, _) = lazy_candidates(
+        // No default at all: only the fallbacks, none of them the expected device.
+        let (list, is_default, expected) = lazy_candidates(
             None,
             || None,
             |tried: Option<&&str>| {
@@ -875,6 +882,8 @@ mod tests {
                 vec!["pipewire"]
             },
         );
+        assert!(is_default);
+        assert_eq!(expected, 0);
         assert_eq!(list.collect::<Vec<_>>(), ["pipewire"]);
     }
 

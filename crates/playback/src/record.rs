@@ -152,9 +152,9 @@ pub struct Recorder {
     pub device_name: String,
     /// The open device's id, as in [`crate::devices::DeviceInfo::id`].
     pub device_id: String,
-    /// True when the chosen input isn't there or the system default would not open, and this is
-    /// another one (another device than the user expects, which the app says, since a take from the wrong
-    /// microphone is only noticed afterwards).
+    /// True when the chosen input isn't there, or the system default would not open or the host
+    /// has none, and this is another one (another device than the user expects, which the app
+    /// says, since a take from the wrong microphone is only noticed afterwards).
     pub fell_back: bool,
     pub sample_rate: u32,
     pub channels: usize,
@@ -302,6 +302,16 @@ fn open_input(
     Ok((stream, shared, monitor, config))
 }
 
+/// Whether the input that opened, candidate `i` of a list that starts with `expected` candidates
+/// that are not fallbacks ([`crate::devices::candidates`]), is not the one the user expects.
+/// `is_default`: no input of the choice is there, so the default (then its fallbacks) was tried.
+/// `chosen`: the settings name an input, so the default is only tried when the host doesn't have
+/// that input, and it is another input then too. A host with no default has `expected` 0: the
+/// first candidate is a fallback, though it is at place 0.
+fn fell_back(is_default: bool, chosen: bool, i: usize, expected: usize) -> bool {
+    is_default && (chosen || i >= expected)
+}
+
 impl Recorder {
     /// Open the default input device. Errors when there is none (the caller shows a message).
     pub fn open() -> Result<Recorder, String> {
@@ -312,11 +322,12 @@ impl Recorder {
     /// size when the device offers them, else at the device's defaults. Integer devices (ASIO
     /// drivers usually are) are converted to f32. When the system default will not open, the
     /// fallback inputs are tried as for playback (see [`crate::devices::fallback_devices`]) and
-    /// [`Recorder::fell_back`] is set, as it is when the chosen device isn't there and the default
-    /// opens instead; a chosen device that is there has no fallback. The error is the first device's.
+    /// [`Recorder::fell_back`] is set, also when the host has no default and a fallback opens, and
+    /// as it is when the chosen device isn't there and the default opens instead; a chosen device
+    /// that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         use cpal::traits::StreamTrait;
-        let (candidates, is_default) = crate::devices::candidates(audio, false);
+        let (candidates, is_default, expected) = crate::devices::candidates(audio, false);
         let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
             candidates,
             |device| {
@@ -333,8 +344,7 @@ impl Recorder {
             "no audio input device",
         )?;
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
-        // With a chosen input, the default is only first when the host doesn't have the chosen one.
-        let fell_back = is_default && (i > 0 || audio.input.is_some());
+        let fell_back = fell_back(is_default, audio.input.is_some(), i, expected);
         if fell_back {
             let expected = audio.input.as_deref().unwrap_or("the default audio input");
             log::warn!("{expected} did not open; recording from {name} instead");
@@ -707,6 +717,21 @@ mod tests {
         let c = pick_input_config(&configs, 48_000).unwrap();
         assert_eq!((c.sample_rate(), c.channels(), c.sample_format()), (48_000, 8, cpal::SampleFormat::F32), "more channels win in the same format");
         assert!(pick_input_config(&configs, 192_001).is_none(), "an unsupported rate falls back to the device default");
+    }
+
+    /// The input that opens is "another one" unless it is the chosen device or the default itself,
+    /// also when the host has no default and a fallback is the first candidate.
+    #[test]
+    fn an_input_is_a_fallback_unless_it_is_the_one_expected() {
+        // The default opens first: nothing to say. A fallback opened after it: say it.
+        assert!(!fell_back(true, false, 0, 1));
+        assert!(fell_back(true, false, 1, 1));
+        // No default on the host: the first fallback is at place 0 and still not the default.
+        assert!(fell_back(true, false, 0, 0));
+        // A chosen input that is there is the only candidate; one that isn't means the default opens.
+        assert!(!fell_back(false, true, 0, 1));
+        assert!(fell_back(true, true, 0, 1));
+        assert!(fell_back(true, true, 0, 0));
     }
 
     fn recorder(shared: &Arc<Shared>) -> Recorder {
