@@ -134,6 +134,10 @@ pub struct Tokens {
     pub mode_on: Color32,
     pub mode_on_text: Color32,
     pub mode_off_text: Color32,
+    /// The Play key while playing and the mark on it, and the Record key while recording.
+    pub play_on: Color32,
+    pub play_on_mark: Color32,
+    pub record_on: Color32,
     pub button: Color32,
     pub button_hi: Color32,
     pub button_border: Color32,
@@ -146,6 +150,8 @@ pub struct Tokens {
     pub tempo_ruler: Color32,
     pub meter_ruler: Color32,
     pub marker_ruler: Color32,
+    /// The small readouts and the clip gain fader (see [`ReadoutColours`]).
+    pub readouts: ReadoutColours,
     /// The rulers' own colours: the tempo flags, the tempo graph and the chords row (see [`RulerColours`]).
     pub rulers: RulerColours,
     pub playlist_bg: Color32,
@@ -254,6 +260,52 @@ pub struct Tokens {
     pub fret_note_text: Color32,
     pub fret_cursor: Color32,
     pub fret_cursor_text: Color32,
+}
+
+/// The colours of the small readouts beside a track and of the clip gain fader, which are dark in both modes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReadoutColours {
+    /// A track header's volume and pan readout: its edge, ground and text, the line between its rows and a row
+    /// under the pointer or with the keyboard focus.
+    pub edge: Color32,
+    pub ground: Color32,
+    pub text: Color32,
+    pub rule: Color32,
+    pub hover: Color32,
+    /// A send's small level icon: its ground and the part the level fills.
+    pub level: Color32,
+    pub level_fill: Color32,
+    /// The marks of a track's timebase: ticks and samples.
+    pub ticks: Color32,
+    pub samples: Color32,
+    /// The clip gain fader: its panel and edge, the mark at 0 dB, and its cap and edge.
+    pub fader_panel: Color32,
+    pub fader_panel_edge: Color32,
+    pub fader_zero: Color32,
+    pub fader_cap: Color32,
+    pub fader_cap_edge: Color32,
+}
+
+impl ReadoutColours {
+    pub const DARK: ReadoutColours = ReadoutColours {
+        edge: Color32::from_gray(15),
+        ground: Color32::BLACK,
+        text: Color32::from_rgb(104, 220, 120),
+        rule: Color32::from_gray(35),
+        hover: Color32::from_gray(38),
+        level: Color32::from_rgb(36, 38, 8),
+        level_fill: Color32::from_rgb(51, 49, 11),
+        ticks: Color32::from_rgb(86, 172, 103),
+        samples: Color32::from_rgb(100, 184, 249),
+        fader_panel: Color32::from_rgb(38, 38, 40),
+        fader_panel_edge: Color32::from_rgb(10, 10, 10),
+        fader_zero: Color32::from_rgb(150, 150, 150),
+        fader_cap: Color32::from_rgb(210, 210, 210),
+        fader_cap_edge: Color32::from_rgb(20, 20, 20),
+    };
+
+    /// The same as Dark: they are dark in both modes.
+    pub const LIGHT: ReadoutColours = Self::DARK;
 }
 
 /// The colours of the rulers that keep a look of their own.
@@ -465,6 +517,9 @@ impl Tokens {
         mode_on: Color32::from_rgb(92, 196, 108),
         mode_on_text: Color32::from_rgb(10, 30, 12),
         mode_off_text: Color32::from_rgb(98, 196, 112),
+        play_on: Color32::from_rgb(40, 90, 50),
+        play_on_mark: Color32::from_rgb(120, 255, 140),
+        record_on: Color32::from_rgb(110, 30, 30),
         button: Color32::from_rgb(58, 58, 60),
         button_hi: Color32::from_rgb(78, 78, 80),
         button_border: Color32::from_rgb(20, 20, 20),
@@ -477,6 +532,7 @@ impl Tokens {
         tempo_ruler: Color32::from_rgb(46, 116, 78),
         meter_ruler: Color32::from_rgb(44, 108, 140),
         marker_ruler: Color32::from_rgb(46, 46, 48),
+        readouts: ReadoutColours::DARK,
         rulers: RulerColours::DARK,
         playlist_bg: Color32::from_rgb(36, 36, 37),
         playlist_alt: Color32::from_rgb(40, 40, 41),
@@ -570,6 +626,9 @@ impl Tokens {
         mode_on: Color32::from_rgb(48, 128, 64),
         mode_on_text: Color32::from_rgb(255, 255, 255),
         mode_off_text: Color32::from_rgb(20, 84, 34),
+        play_on: Color32::from_rgb(40, 90, 50),
+        play_on_mark: Color32::from_rgb(120, 255, 140),
+        record_on: Color32::from_rgb(110, 30, 30),
         button: Color32::from_rgb(214, 216, 220),
         button_hi: Color32::from_rgb(200, 203, 208),
         button_border: Color32::from_rgb(108, 111, 117),
@@ -582,6 +641,7 @@ impl Tokens {
         tempo_ruler: Color32::from_rgb(92, 156, 112),
         meter_ruler: Color32::from_rgb(80, 144, 172),
         marker_ruler: Color32::from_rgb(186, 189, 194),
+        readouts: ReadoutColours::LIGHT,
         rulers: RulerColours::LIGHT,
         playlist_bg: Color32::from_rgb(210, 212, 216),
         playlist_alt: Color32::from_rgb(202, 204, 208),
@@ -1726,6 +1786,8 @@ mod tests {
                 ("dimmed text on a selector", t.text_dim, slot),
                 ("an active counter key", t.mode_on_text, t.mode_on),
                 ("an idle counter key", t.mode_off_text, t.counter_off),
+                ("a track's readout", t.readouts.text, t.readouts.ground),
+                ("a track's readout under the pointer", t.readouts.text, t.readouts.hover),
                 ("the tempo ruler", t.marker_text, t.tempo_ruler),
                 ("the tempo graph", t.rulers.tempo_graph_text, t.rulers.tempo_graph),
                 ("the meter ruler", t.marker_text, t.meter_ruler),

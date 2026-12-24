@@ -456,7 +456,7 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
             raised_key(ui.painter(), r, t.slot_face, resp.hovered());
             let c = r.center();
             if track.ticks_timebase {
-                let green = Color32::from_rgb(86, 172, 103);
+                let green = t.readouts.ticks;
                 ui.painter().add(Shape::convex_polygon(
                     vec![c + vec2(-3.0, 3.25), c + vec2(3.0, 3.25), c + vec2(1.0, -3.25), c + vec2(-1.0, -3.25)],
                     green,
@@ -464,7 +464,7 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
                 ));
                 ui.painter().line_segment([c + vec2(0.0, 2.0), c + vec2(2.0, -3.0)], Stroke::new(1.0, t.text));
             } else {
-                ui.painter().circle_filled(c, 3.25, Color32::from_rgb(100, 184, 249));
+                ui.painter().circle_filled(c, 3.25, t.readouts.samples);
                 ui.painter().line_segment([c, c + vec2(0.0, -3.25)], Stroke::new(1.0, t.slot_face[1]));
                 ui.painter().line_segment([c, c + vec2(3.25, 0.0)], Stroke::new(1.0, t.slot_face[1]));
             }
@@ -834,13 +834,12 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         }
     }
     if let Some(vr) = stacked_readouts.or(compact_readouts).map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
-        ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
-        ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
+        ui.painter().rect_filled(vr, 2.0, t.readouts.edge);
+        ui.painter().rect_filled(vr.shrink(1.5), 1.5, t.readouts.ground);
         let m = &track.mixer;
         let has_pan = !m.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind);
         let pan = m.pan.first().filter(|_| has_pan).map_or("-".into(), |p| crate::widgets::pan_text(*p));
-        // The readout is black in both themes, so it takes the dark palette's green.
-        let ink = Tokens::DARK.counter_text;
+        let ink = t.readouts.text;
         // The two rows are buttons: a click opens a fader or pan sliders, an Alt-click resets.
         // The Mix window's strip has no stereo pan for a master, a VCA or a track on a multichannel output (it shows a surround panner), so the pan stays text.
         // ponytail: surround-panned tracks are placed in the Mix window. Upgrade: `widgets::surround_panner` in the pan popup.
@@ -881,7 +880,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.painter().text(pos2(vr.min.x + 7.0, vr.min.y + y), Align2::LEFT_CENTER, label, bold(10.0), ink);
             ui.painter().text(pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, value, bold(10.0), ink);
         }
-        ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, Color32::from_gray(35)));
+        ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, t.readouts.rule));
         readout_popup(&vol, !alt).show(|ui| volume_fader(app, ui, track));
         if let Some(resp) = &pan_resp {
             readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
@@ -957,7 +956,7 @@ fn readout_button(ui: &Ui, r: Rect, id: egui::Id, name: &str, value: &str, tip: 
     let resp = ui.interact(r, id, Sense::click()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} {value}")));
     if resp.hovered() || resp.has_focus() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)) {
-        ui.painter().rect_filled(r, 1.5, Color32::from_gray(38));
+        ui.painter().rect_filled(r, 1.5, Tokens::current().readouts.hover);
     }
     resp
 }

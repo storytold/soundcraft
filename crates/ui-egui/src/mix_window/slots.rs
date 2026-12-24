@@ -168,8 +168,8 @@ pub(super) fn used_slot(p: &egui::Painter, r: Rect, faces: [Color32; 2], mark: M
         let well = level_icon(r);
         p.rect_filled(well, 1.0, Color32::BLACK);
         let inner = well.shrink(1.0);
-        p.rect_filled(inner, 0.0, Color32::from_rgb(36, 38, 8));
-        p.rect_filled(inner.with_min_y(inner.max.y - inner.height() * k.clamp(0.0, 1.0)), 0.0, Color32::from_rgb(51, 49, 11));
+        p.rect_filled(inner, 0.0, t.readouts.level);
+        p.rect_filled(inner.with_min_y(inner.max.y - inner.height() * k.clamp(0.0, 1.0)), 0.0, t.readouts.level_fill);
         text.max.x = well.min.x - 1.0;
     }
     let g = p.layout_no_wrap(name.to_string(), bold(NAME_SIZE), color);

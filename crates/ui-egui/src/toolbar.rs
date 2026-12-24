@@ -661,8 +661,8 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2) {
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     let name = crate::localization::text(if looped { "Play (Loop Playback)" } else { "Play" });
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), playing, name));
-    key(ui.painter(), r, &resp, if playing { Color32::from_rgb(40, 90, 50) } else { key_fill(&resp) });
-    let ink = if playing { Color32::from_rgb(120, 255, 140) } else { t.counter_text };
+    key(ui.painter(), r, &resp, if playing { t.play_on } else { key_fill(&resp) });
+    let ink = if playing { t.play_on_mark } else { t.counter_text };
     if looped {
         icons::draw(ui.painter(), r, "loop", ink);
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 10.0)), "play", ink);
@@ -742,7 +742,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                 }
                 play_button(app, ui, vec2(38.0, 28.0));
                 let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
-                key(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
+                key(ui.painter(), r, &resp, if recording { t.record_on } else { key_fill(&resp) });
                 icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
                 // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
                 let resp = resp.on_hover_text(&*tip_with("Record (F12 or Cmd+Space)", "transport.record", Some("F12"), mac));
