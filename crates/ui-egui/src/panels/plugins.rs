@@ -615,7 +615,8 @@ pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::
     }
     let staged = dir.join(format!(".{name}.json.{}.tmp", std::process::id()));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&staged)?;
-    if let Err(error) = file.write_all(body.to_string().as_bytes()) {
+    // On the disk before it takes the old preset's place, so a power cut can't leave an empty one.
+    if let Err(error) = file.write_all(body.to_string().as_bytes()).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = std::fs::remove_file(&staged);
         return Err(error);

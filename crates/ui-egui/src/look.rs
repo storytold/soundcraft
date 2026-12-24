@@ -453,10 +453,9 @@ fn path_param(p: &Value, id: &str) -> Result<std::path::PathBuf, String> {
 /// the theme in force, which catches up only at the start of the next frame.
 fn export(app: &SoundApp, p: &Value) -> Result<Value, String> {
     let path = path_param(p, "ui.theme.export")?;
-    soundcraft_engine::file_access::check_write(&path)?;
     let theme = theme_with(crate::theme::builtin_theme(), &app.ui.custom_look);
     let text = format::to_file(&theme).and_then(|f| format::write(&f)).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    soundcraft_engine::io::write_file(&path.to_string_lossy(), text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(json!({"path": path.display().to_string()}))
 }
 
@@ -599,6 +598,12 @@ mod tests {
         app.run("ui.theme.color", json!({"token": "overlay.grid", "color": "#10203080", "mode": "light"})).unwrap();
         let ours = app.ui.custom_look.clone();
         app.run("ui.theme.export", json!({"path": path})).unwrap();
+        // Written as other exports are, never into the old file: one with a second name is refused.
+        let (twice, other_name) = (dir.join("twice.json"), dir.join("kept.json"));
+        std::fs::write(&twice, "the old look").unwrap();
+        std::fs::hard_link(&twice, &other_name).unwrap();
+        assert!(app.run("ui.theme.export", json!({"path": twice})).is_err());
+        assert_eq!(std::fs::read_to_string(&other_name).unwrap(), "the old look");
         app.run("ui.theme.reset", json!({})).unwrap();
         let imported = app.run("ui.theme.import", json!({"path": path})).unwrap();
         assert_eq!(app.ui.custom_look, ours, "the file brings back exactly the custom colours");
