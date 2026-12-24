@@ -604,7 +604,8 @@ impl Player {
         self.side().capture_states_of(slots)
     }
 
-    /// Per-UI-frame housekeeping: drops retired instances and services plugin editors. Returns
+    /// Per-UI-frame housekeeping: drops retired instances and services hosted plugins and their
+    /// editors (a CLAP plugin's new latency counts after the restart it gets here). Returns
     /// the parameter edits made in open editors since the last call.
     pub fn idle(&self) -> Vec<EditorEdit> {
         let mut side = self.side();
@@ -618,8 +619,8 @@ impl Player {
         out
     }
 
-    /// True when the plugin in this slot has an editor window. Parameter-only handles (Audio Units)
-    /// stay in the map so text can be read, and do not count.
+    /// True when the plugin in this slot has an editor window. Handles without one (Audio Units,
+    /// CLAP plugins) stay in the map so text can be read and the plugin serviced, and do not count.
     pub fn has_editor(&self, track: TrackId, slot: usize) -> bool {
         self.side().editors.get(&(track, slot)).is_some_and(|editor| editor.has_window())
     }
@@ -664,6 +665,14 @@ impl Player {
 
     pub fn editor_open(&self, track: TrackId, slot: usize) -> bool {
         self.side().editors.get(&(track, slot)).is_some_and(|e| e.is_open())
+    }
+
+    /// Hides the open editor windows while SoundCraft asks something, or brings them back (see
+    /// `PluginEditor::set_aside`). Main thread only.
+    pub fn set_editors_aside(&self, aside: bool) {
+        for e in self.side().editors.values_mut() {
+            e.set_aside(aside);
+        }
     }
 
     pub fn any_editor_open(&self) -> bool {
