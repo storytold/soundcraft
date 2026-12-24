@@ -466,7 +466,7 @@ fn finish(app: &mut SoundApp) {
         // With a movie handed over, the command places that one or none: it reads no file on this thread.
         Ok(Ready::Movie(movie)) => app.engine.offer_movie(*movie),
         Err(e) => {
-            app.ui.say(e);
+            app.ui.say(crate::localization::error_text(&e));
             return;
         }
     }
@@ -810,6 +810,18 @@ mod tests {
         assert!(app.imports.label().is_some_and(|(name, _)| name == "next-status.wav"), "the second import never started");
         assert!(!app.ui.status.is_empty() && !app.ui.status.starts_with("Importing"), "the failure was overwritten: {}", app.ui.status);
         settle(&mut app, &ctx);
+    }
+
+    #[test]
+    fn a_file_without_audio_is_reported_in_the_language_of_the_window() {
+        let _language = crate::localization::enter(crate::localization::Language::Spanish);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let path = tone_wav("sin-nada.wav");
+        let nothing = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![Vec::new()] };
+        std::fs::write(&path, craft_audio::encode(&nothing, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        start(&mut app, json!({"path": path}));
+        settle(&mut app, &egui::Context::default());
+        assert_eq!((app.ui.status.as_str(), app.ui.announcement.as_str()), ("sin-nada.wav: sin audio", "sin-nada.wav: sin audio"));
     }
 
     fn movie(name: &str, bytes: Vec<u8>) -> String {
