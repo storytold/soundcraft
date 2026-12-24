@@ -26,9 +26,11 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
     let (fresh, written, p) = write_session(e.session(), path, false)?;
     write_again_after_undo(e, &fresh, &p, &gone);
     let held = e.clipboard.held_sources(e.session());
+    let links: std::collections::HashSet<_> = e.session().sources.iter().filter(|src| linked(src)).map(|src| src.id).collect();
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     rebind_streams(e.session_mut(), &p);
+    keep_copies_after_undo(e, &links);
     // The session now holds new audio handles for what it played from the old files; the copied
     // sources it held keep being held, so a paste in this session doesn't add them a second time.
     let mut clipboard = std::mem::take(&mut e.clipboard);
@@ -37,6 +39,30 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
     e.path = Some(p.to_string_lossy().into_owned());
     e.mark_clean();
     Ok((written, super::uncopied_links(e.session(), &p)))
+}
+
+/// A link in `links` that the save just made copied is that copy in the sessions Undo and Redo bring back too: the
+/// saved session can't open the link, and its file may be gone by then.
+fn keep_copies_after_undo(e: &mut Engine, links: &std::collections::HashSet<soundcraft_model::SourceId>) {
+    let now = e.session_arc();
+    let copied: Vec<_> = now.sources.iter().filter(|src| links.contains(&src.id) && !linked(src)).collect();
+    if copied.is_empty() {
+        return;
+    }
+    for doc in e.past_sessions() {
+        for &src in &copied {
+            if !doc.sources.iter().any(|old| old.id == src.id && linked(old)) {
+                continue;
+            }
+            let doc = Arc::make_mut(doc);
+            for old in doc.sources.iter_mut().filter(|old| old.id == src.id) {
+                *old = Source { name: old.name.clone(), ..src.clone() };
+            }
+            if let Some(audio) = now.pool.get(src.id) {
+                doc.pool.insert(src.id, Arc::clone(audio));
+            }
+        }
+    }
 }
 
 /// The path from the session's folder `dir` of the saved file `src` has in there, if it has one. A
@@ -1174,13 +1200,23 @@ mod save_tests {
                 let id = if copy { "session.save_copy" } else { "session.save_as" };
                 (path.clone(), e.execute(id, &json!({"path": path})))
             };
-            // No folder takes a file with a name of 300 bytes: the audio can be read, its copy can't be written.
+            // The folder takes no files: the audio can be read, its copy can't be written. The other file is a link that
+            // works, so only that copy is to be written.
             #[cfg(unix)]
             {
-                let name = std::mem::replace(&mut e.session_mut().sources[0].name, "音".repeat(100));
-                let (path, refused) = save(&mut e, "Full");
-                assert!(refused.is_err() && !Path::new(&path).exists(), "{refused:?}");
-                e.session_mut().sources[0].name = name;
+                let near = e.session().sources[1].clone();
+                let here = dir.0.join("Long").join(&near.path).to_string_lossy().into_owned();
+                let src = &mut e.session_mut().sources[1];
+                (src.path, src.reference.external) = (here, true);
+                let folder = dir.0.join(format!("Full {copy}/Audio Files"));
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
+                // Root can write there all the same.
+                if std::fs::write(folder.join("try"), "").is_err() {
+                    let (path, refused) = save(&mut e, "Full");
+                    assert!(refused.is_err() && !Path::new(&path).exists(), "{refused:?}");
+                }
+                e.session_mut().sources[1] = near;
             }
 
             let whole = std::fs::read(&played).unwrap();
@@ -1201,25 +1237,40 @@ mod save_tests {
         }
     }
 
-    /// A link this computer can't open (a Windows share, on a Mac) doesn't stop Save As into another folder: it
-    /// stays as it is, and the file stays missing.
+    /// Save As copies a long linked file. Undo goes back to a session that still has the link: with the
+    /// file there, the next save finds the copy again; with its drive gone, the copy is all there is.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn save_as_keeps_a_link_this_computer_can_not_open() {
-        let dir = Scratch::new("foreign-link");
+    fn undo_past_a_save_that_copied_a_link_keeps_its_audio() {
+        let dir = Scratch::new("undo-link");
+        let long = long_takes(&dir, 2, 96 * soundcraft_mix::STREAM_BLOCK);
+        let _threshold = StreamThreshold::set(1 << 20);
         let share = r"\\studio-nas\loops\away.wav";
-        let mut song = Session::default();
-        let tone = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
-        add_source(&mut song, "away", tone, Some(share), FileFormat::Wav);
-        song.sources[0].reference.external = true;
-        let first = dir.0.join("Song.scraft");
-        std::fs::write(&first, song.to_json().unwrap()).unwrap();
-        let mut e = Engine::default();
-        assert_eq!(open_session(&mut e, &first).unwrap().len(), 1);
-        let copy = dir.0.join("Other/Song.scraft").to_string_lossy().into_owned();
-        e.execute("session.save_as", &json!({"path": copy})).unwrap();
-        let mut again = Engine::default();
-        assert_eq!(open_session(&mut again, &copy).unwrap().len(), 1);
-        assert_eq!(again.session().sources[0].path, share);
+        let mut e = reopen(&long);
+        let played = dir.0.join("Long").join(&e.session().sources[0].path);
+        let away = &mut e.session_mut().sources[0];
+        (away.path, away.unsaved, away.reference.external) = (share.into(), false, true);
+        e.session_mut().folder = None;
+        let track = e.session().tracks[0].id.0;
+        for db in [-3.0, -6.0] {
+            e.execute("mix.volume", &json!({"track": track, "db": db})).unwrap();
+        }
+        let path = dir.0.join("New/Song.scraft").to_string_lossy().into_owned();
+        let files = || std::fs::read_dir(dir.0.join("New/Audio Files")).unwrap().count();
+        let mut seen = Vec::new();
+        for gone in [None, Some(false), Some(true)] {
+            if let Some(gone) = gone {
+                assert!(e.undo());
+                if gone {
+                    std::fs::OpenOptions::new().write(true).open(&played).unwrap().set_len(1 << 16).unwrap();
+                }
+            }
+            let saved = e.execute("session.save_as", &json!({"path": path, "replace": true})).unwrap();
+            let mut again = Engine::default();
+            let missing = open_session(&mut again, &path).unwrap().len();
+            seen.push((saved.get("warning").is_some(), files(), missing));
+        }
+        assert_eq!(seen, [(false, 2, 0); 3], "(warned, files in Audio Files, missing when opened again)");
     }
 
     /// A linked file that lost its end since the session was opened (a copy to its share stopped halfway) is
