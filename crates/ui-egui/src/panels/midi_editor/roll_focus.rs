@@ -325,6 +325,10 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
         announce(app, crate::localized_format!("Notes selected: {n}", n = notes.len()));
         return;
     }
+    // A drag held on a note names it by index, which a nudge or a Delete would shift to another note (#2849).
+    if app.midi.drag.is_some() {
+        return;
+    }
     if let Some((ticks, semitones)) = super::nudge_pressed(ui, g.grid_ticks) {
         let edited = app.midi.edited_notes(notes.len());
         // The current one keeps its place among those of the moved notes that are like it.
@@ -355,7 +359,7 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
     }
     if super::delete_pressed(ui) {
         let edited = app.midi.edited_notes(notes.len());
-        if app.run("midi.note_delete", json!({"clip": clip.0, "indices": edited})).is_ok() {
+        if app.run_note_edit("midi.note_delete", json!({"clip": clip.0, "indices": edited})).is_ok() {
             // The focus goes to the note after the current one (see `followed`).
             app.midi.selected.clear();
             announce(app, crate::localized_format!("Notes deleted: {n}", n = edited.len()));

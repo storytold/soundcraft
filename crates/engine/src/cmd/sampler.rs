@@ -96,7 +96,7 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
         for pi in info.params {
             ins.params.insert(pi.id.to_string(), pi.default);
         }
-        tr.instrument = Some(ins);
+        super::instrument::fill_slot(tr, Some(ins));
     }
     if let Some(ins) = tr.instrument.as_mut() {
         ins.sample = Some(src);
@@ -171,6 +171,23 @@ mod tests {
 
     fn crossings(x: &[f32]) -> usize {
         x.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count()
+    }
+
+    #[test]
+    fn a_sample_in_place_of_another_instrument_does_not_follow_its_automation() {
+        let d = dir("lanes");
+        let wav = d.join("tone.wav").to_string_lossy().into_owned();
+        tone_wav(d.join("tone.wav").as_path(), 440.0, 48_000, 0.1, 1);
+        let mut e = Engine::default();
+        let t = instrument_track(&mut e);
+        e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth"})).unwrap();
+        let lanes = |e: &Engine| e.session().track(t).unwrap().automation.len();
+        for left in [0, 1] {
+            e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:instrument:level", "at": 100, "value": -30.0})).unwrap();
+            e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav})).unwrap();
+            assert_eq!(lanes(&e), left, "another sample in the Sampler keeps the Sampler's own");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -282,7 +299,7 @@ mod tests {
         assert!(r.get("incomplete_samples").is_none() && r.get("warning").is_none(), "a sampler with no sample is complete: {r}");
         let src = a.session().track(seq).unwrap().instrument.as_ref().and_then(|i| i.sample).unwrap();
         a.session_mut().pool.remove(src);
-        let r = a.execute("track.save_preset", &json!({"path": preset, "track": seq.0})).unwrap();
+        let r = a.execute("track.save_preset", &json!({"path": preset, "track": seq.0, "replace": true})).unwrap();
         assert_eq!(r["incomplete_samples"], json!(["tone"]), "the save names the sample it couldn't keep: {r}");
         assert!(r["warning"].is_string(), "{r}");
         let mut b = Engine::default();
@@ -322,7 +339,7 @@ mod tests {
         let r = a.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
         assert_eq!(sample(&a, fresh), sample(&a, t), "the same audio, under its new file: {r}");
         // Saved after: its file is now `Audio Files/...`, a name another session can use for other audio.
-        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0, "replace": true})).unwrap();
         let (mut b, u) = with_sample(&two.join("tone.wav"));
         b.execute("session.save_as", &json!({"path": two.join("B.scraft").to_string_lossy()})).unwrap();
         let path_of = |e: &Engine, t: TrackId| e.session().sources.iter().find(|x| Some(x.id) == sample(e, t)).map(|x| x.path.clone());
@@ -523,7 +540,7 @@ mod tests {
         // Loaded after the edit: the session plays the 220 Hz take, the file holds the 440 Hz one again.
         tone_wav(&wav, 440.0, 44_100, 0.5, 1);
         let (mut a, t, _) = at(48_000);
-        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0, "replace": true})).unwrap();
         tone_wav(&wav, 220.0, 44_100, 0.5, 1);
         let (mut c, _, fresh) = at(44_100);
         tone_wav(&wav, 440.0, 44_100, 0.5, 1);
