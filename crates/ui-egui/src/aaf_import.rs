@@ -94,7 +94,7 @@ impl ImportState {
         let mut reader = soundcraft_engine::Engine::default();
         #[cfg(any(unix, windows))]
         {
-            reader.media_catalog = engine.media_catalog.clone();
+            reader.set_media_catalog(engine.media_catalog.clone());
             reader.catalog_index = engine.catalog_index.clone();
         }
         let ctx = ctx.clone();

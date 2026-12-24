@@ -1080,6 +1080,7 @@ impl SoundApp {
                     self.touched.clear();
                     self.touched_sends.clear();
                     self.editor_instrument_params.clear();
+                    self.export_edits.clear();
                     self.write_pass = crate::WritePass::default();
                     self.last_write_at = i64::MIN;
                     self.edit_layout.follow_hold = false;
