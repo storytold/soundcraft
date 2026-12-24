@@ -381,19 +381,24 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let mut ids = clip_ids_param(e, p);
+    // Each clip once: a clip the selection names twice would otherwise get the operation twice.
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
     let s = e.session_mut();
     let mut n = 0;
+    let mut maps = Vec::new();
     for id in ids {
         if let Some(c) = s.find_clip_mut(id)
             && let ClipContent::Midi { sequence } = &mut c.content
         {
             f(&mut sequence.notes);
-            sequence.sort();
+            let new_of = super::midi::sort_tracked(sequence);
+            maps.push(super::midi::note_map(id, new_of.into_iter().map(Some)));
             n += sequence.notes.len();
         }
     }
-    Ok(json!({"notes": n}))
+    Ok(json!({"notes": n, "note_map": maps}))
 }
 
 fn grid_ticks(p: &Value) -> i64 {
@@ -465,9 +470,10 @@ fn add_note(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     match s.find_clip_mut(id).map(|c| &mut c.content) {
         Some(ClipContent::Midi { sequence }) => {
+            let added = sequence.notes.len();
             sequence.notes.push(note);
-            sequence.sort();
-            Ok(json!({"notes": sequence.notes.len()}))
+            let new_of = super::midi::sort_tracked(sequence);
+            Ok(json!({"notes": sequence.notes.len(), "note_map": [super::midi::note_map(id, new_of.into_iter().take(added).map(Some))]}))
         }
         _ => Err(bad("event.midi_note", "not a MIDI clip")),
     }
