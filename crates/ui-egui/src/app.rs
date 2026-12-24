@@ -18,7 +18,7 @@ mod plugins;
 
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
-pub(crate) use plugins::{LinkEchoes, trying_in};
+pub(crate) use plugins::{LinkEchoes, trying_in, trying_note};
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 

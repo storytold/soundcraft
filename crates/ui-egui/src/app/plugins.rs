@@ -295,10 +295,11 @@ impl SoundApp {
     /// gives way to this one.
     fn begin_try(&mut self, plugin: &str, slot: Option<(TrackId, usize)>) -> bool {
         self.waiting_picks.retain(|p| slot.is_none() || p.slot != slot);
+        self.settle_try_notes("");
         due_a_try(plugin)
     }
 
-    fn queue_pick(&mut self, plugin: &str, slot: Option<(TrackId, usize)>, run: Box<dyn FnOnce(&mut Self)>) {
+    pub(crate) fn queue_pick(&mut self, plugin: &str, slot: Option<(TrackId, usize)>, run: Box<dyn FnOnce(&mut Self)>) {
         let held = slot.and_then(|at| crate::plugin_windows::slot_plugin(self, at));
         self.waiting_picks.push(crate::WaitingPick {
             plugin: plugin.to_string(),
@@ -309,7 +310,19 @@ impl SoundApp {
             render: false,
             run,
         });
-        self.ui.say(crate::localization::text("Trying the plugin before its first use: it goes in when that's done").to_string());
+        self.ui.say(trying_note().to_string());
+    }
+
+    /// Once no pick waits any more, a status line or plugin panel that still says one does says `outcome` instead.
+    fn settle_try_notes(&mut self, outcome: &str) {
+        if self.waiting_picks.iter().any(|p| !p.render && p.epoch == self.doc_epoch) {
+            return;
+        }
+        for note in [&mut self.ui.status, &mut self.plugin_browser.note, &mut self.plugin_slot.note] {
+            if note == trying_note() {
+                outcome.clone_into(note);
+            }
+        }
     }
 
     /// Runs a command the user chose in the window. Undo takes back a plugin that waits for its try, when nothing was
@@ -396,7 +409,9 @@ impl SoundApp {
         let waited = self.undo_takes_back_pick();
         if waited {
             self.waiting_picks.pop();
-            self.ui.say(crate::localization::text("Taken back before it was done: the plugin is still being tried").to_string());
+            let outcome = crate::localization::text("Taken back before it was done: the plugin is still being tried");
+            self.ui.say(outcome.to_string());
+            self.settle_try_notes(outcome);
         }
         waited
     }
@@ -462,20 +477,26 @@ impl SoundApp {
         self.run_tried_picks(|p| due_a_try(&p.plugin));
     }
 
-    fn run_tried_picks(&mut self, waits: impl Fn(&crate::WaitingPick) -> bool) {
+    pub(crate) fn run_tried_picks(&mut self, waits: impl Fn(&crate::WaitingPick) -> bool) {
         let (wait, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting_picks).into_iter().partition(|p| waits(p));
         self.waiting_picks = wait;
+        if ready.is_empty() {
+            return;
+        }
+        let mut outcome = "";
         for pick in ready {
             if pick.epoch != self.doc_epoch {
                 continue;
             }
             // Something else was put in the slot, or taken out of it, since: that stays.
             if pick.slot.is_some_and(|at| crate::plugin_windows::slot_plugin(self, at) != pick.held) {
-                self.ui.say(crate::localization::text("The slot changed while the plugin was tried: choose the plugin again").to_string());
+                outcome = crate::localization::text("The slot changed while the plugin was tried: choose the plugin again");
+                self.ui.say(outcome.to_string());
                 continue;
             }
             (pick.run)(self);
         }
+        self.settle_try_notes(outcome);
     }
 
     /// Opens `key`'s window (a kept one when `kept`), or with `window` false only its hosted
@@ -722,6 +743,11 @@ const RENDERING: [&str; 2] = ["track.commit", "track.bounce"];
 /// Whether command `id` renders the session's plugins before it returns, also one the window itself renders in steps.
 fn renders(id: &str) -> bool {
     RENDERING.contains(&id) || matches!(id, "file.bounce_mix" | soundcraft_engine::io::BOUNCE_STEMS_ID)
+}
+
+/// What the status line and the plugin panels say while a pick waits for its plugin's try.
+pub(crate) fn trying_note() -> &'static str {
+    crate::localization::text("Trying the plugin before its first use: it goes in when that's done")
 }
 
 /// Whether a helper process is trying `plugin`, started now when it is due.
