@@ -428,10 +428,11 @@ impl SoundApp {
         // A take in a Media Folder that couldn't be read keeps its plan, for recovery to place it
         // once the folder is back: the autosaves after this Stop still hold it.
         let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &plan, takes);
-        // A pass stopped before its punch range never reached it: its takes hold nothing to place,
-        // so an unreadable file there leaves no take waiting.
-        let before_punch = plan.pass.is_none() && plan.punch.is_some_and(|p| stopped_at < p.start);
-        self.take_plan = kept.filter(|_| !before_punch);
+        // A pass stopped before its range, a punch or a loop (still in the pre-roll), never reached
+        // it: its takes hold nothing to place, so an unreadable file there leaves no take waiting.
+        let before_range = plan.punch.is_some_and(|p| stopped_at < p.start);
+        let before_punch = plan.pass.is_none() && before_range;
+        self.take_plan = kept.filter(|_| !before_range);
         // How many passes of a loop were placed on each track: a playlist holds one, whole or in
         // the clips of several files.
         let placed_ids: std::collections::HashSet<_> = placed.clips.iter().copied().collect();
@@ -469,7 +470,7 @@ impl SoundApp {
         } else if plan.pass.is_some() && midi_clips == 0 {
             if ids.is_empty() && loop_audio {
                 // Every position after the pre-roll is inside the loop.
-                loop_take_not_placed(&placed.load_errors, plan.punch.is_some_and(|p| stopped_at < p.start))
+                loop_take_not_placed(&placed.load_errors, before_range)
             } else {
                 crate::localized_format!("Loop-recorded {} take(s)", passes)
             }
@@ -1371,6 +1372,7 @@ mod tests {
             (None, None, true, true, "Recorded 1 clip"),
             (Some(500), None, true, true, "Loop-recorded 2 take(s)"),
             (None, punch, false, true, "Stopped before the punch-in point"),
+            (Some(500), punch, false, true, "Loop take"),
             (None, None, false, false, "Nothing could be placed"),
         ]
         .into_iter()
@@ -1401,7 +1403,7 @@ mod tests {
             app.engine.transport.recording = true;
             app.stop_play();
             let status = app.ui.status.clone();
-            // A pass stopped before its punch range reached nothing to place: no take waits for it.
+            // A pass stopped before its punch range or in a loop's pre-roll reached nothing to place: no take waits for it.
             let waits = punch.is_none();
             let plan_kept = app.take_plan.is_some();
             app.close_autosave();
