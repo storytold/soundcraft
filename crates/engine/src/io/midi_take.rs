@@ -524,18 +524,22 @@ mod tests {
         }
     }
 
+    /// docs/midi-input.md, "Record": an earlier note ends where the take begins, except one that can't be stored
+    /// short enough. At 1000% duration one tick plays as ten. That note stays and runs a few ticks into the take.
     #[test]
     fn a_take_keeps_a_note_that_is_too_short_to_end_where_it_begins() {
-        // At 1000% duration one tick plays as ten. The note right before the take isn't deleted, so
-        // it runs a few ticks into the take.
-        let mut e = Engine::default();
-        let t = armed(&mut e, "Keys", "none");
-        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
-        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 1919, "length_ticks": 1})).unwrap();
-        e.session_mut().edit.values.insert(format!("rtp.{}.duration", t.0), 1000.0);
-        crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 48_000, 24_000, Sequence::default()));
-        let end = soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap(), 48_000 * 600);
-        assert!(end > 48_000 && end <= 48_000 + 9 * 25, "{end}");
+        // The take begins at tick 1920. Each note's start and length, and how far past the take it plays.
+        for (start, length, past) in [(1900, 10, 0), (1910, 5, 0), (1911, 5, 1), (1919, 5, 9), (1919, 1, 9)] {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": length})).unwrap();
+            e.session_mut().edit.values.insert(format!("rtp.{}.duration", t.0), 1000.0);
+            crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 48_000, 24_000, Sequence::default()));
+            let s = e.session();
+            let end = soundcraft_mix::notes_end(s, s.track(t).unwrap(), 48_000 * 600);
+            assert_eq!(end, s.tempo.tick_to_samples(1920 + past, s.sample_rate), "{length} ticks from {start}");
+        }
     }
 
     #[test]
