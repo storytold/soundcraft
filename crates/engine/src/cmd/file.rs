@@ -121,8 +121,19 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| {
                 let path = str_param(p, "path").ok_or_else(|| bad("file.import_video", "`path` required"))?.to_string();
                 let at = position_param(e, "file.import_video", p, "at")?.unwrap_or(0).max(0);
-                let bytes = crate::io::read_file(&path)?;
-                crate::io::import_video_bytes(e, &path, bytes, at)
+                // When the app's import queue handed a movie over (`Engine::offer_movie`), this only places it. A
+                // direct call reads the file. The path is checked the same way either way.
+                crate::file_access::check_read(std::path::Path::new(&path)).map_err(crate::EngineError::Io)?;
+                match e.take_movie(std::path::Path::new(&path)) {
+                    crate::OfferedMovie::Ready(movie) => crate::io::place_movie(e, &path, *movie, at),
+                    // The queue runs this on the UI thread, where reading the file would hold the window up. It
+                    // reads the file again on its worker.
+                    crate::OfferedMovie::Stale => Err(crate::EngineError::Io(format!("{path}: the file changed while it was being imported"))),
+                    crate::OfferedMovie::None => {
+                        let bytes = crate::io::read_file(&path)?;
+                        crate::io::import_video_bytes(e, &path, bytes, at)
+                    }
+                }
             }
         ),
         cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target", always, bounce),

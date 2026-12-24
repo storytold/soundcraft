@@ -599,6 +599,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
+    movie: Option<MovieOffer>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
     live_plugins: Option<Box<dyn LivePlugins>>,
     /// Whether a command may load a temporary plugin instance to read parameter text (see
@@ -719,6 +721,24 @@ pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.transport.counters", true);
 }
 
+/// The movie handed over with [`Engine::offer_movie`].
+enum MovieOffer {
+    Waiting(Box<io::PreparedMovie>),
+    /// `file.import_video` did not place it: it is not of the file the command named, as that file is now.
+    Refused,
+}
+
+/// How `file.import_video` gets its movie ([`Engine::take_movie`]).
+pub(crate) enum OfferedMovie {
+    /// Handed over, and prepared from the file as it still is: placed.
+    Ready(Box<io::PreparedMovie>),
+    /// Handed over, but for another rate, from another file or from a version of it that is gone: refused. The
+    /// command runs on the UI thread then, and reads nothing.
+    Stale,
+    /// Nothing was handed over (the CLI, MCP, a script): the command reads the file itself.
+    None,
+}
+
 impl Engine {
     pub fn new(mut session: Session) -> Self {
         install_panic_hook();
@@ -780,6 +800,7 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            movie: None,
             live_plugins: None,
             temporary_plugins: true,
             serial: next_session_serial(),
@@ -862,9 +883,42 @@ impl Engine {
         self.refreshed.take()
     }
 
-    /// Drops audio offered for imports that never ran (the command failed or was not sent).
+    /// Drops what was offered for imports that never ran (the command failed or was not sent).
     pub fn drop_offered_imports(&mut self) {
         self.imports.clear();
+        self.movie = None;
+    }
+
+    /// Hands over a movie [`io::prepare_movie`] read off the UI thread. Until it is placed or dropped
+    /// ([`Engine::drop_offered_imports`]), `file.import_video` only places: this movie, if it was prepared at the
+    /// session's rate from the file the command names and that file was not written since, or none. Whatever the
+    /// path names by then, no file is read. The command still checks the path may be read.
+    pub fn offer_movie(&mut self, m: io::PreparedMovie) {
+        self.movie = Some(MovieOffer::Waiting(Box::new(m)));
+    }
+
+    /// The movie handed over, if it is of the file at `path` as that is now. One that is not stays refused until it
+    /// is dropped, so that a command which finds nothing to place never takes the call for a direct one.
+    pub(crate) fn take_movie(&mut self, path: &std::path::Path) -> OfferedMovie {
+        match self.movie.take() {
+            None => OfferedMovie::None,
+            // The clip plays the picture from the file: a movie read from another version of it is not placed.
+            Some(MovieOffer::Waiting(movie))
+                if movie.rate == self.session().sample_rate.hz() && movie.key == io::file_key(path) && movie.read_from_the_file_as_it_is(path) =>
+            {
+                OfferedMovie::Ready(movie)
+            }
+            Some(_) => {
+                self.movie = Some(MovieOffer::Refused);
+                OfferedMovie::Stale
+            }
+        }
+    }
+
+    /// Whether `file.import_video` refused the movie handed over, because the file is another one than was read or
+    /// was written since. The app then reads the file again on its worker.
+    pub fn offered_movie_was_refused(&self) -> bool {
+        matches!(self.movie, Some(MovieOffer::Refused))
     }
 
     /// The offered audio of the file at `path`, if it was decoded for the session's current rate

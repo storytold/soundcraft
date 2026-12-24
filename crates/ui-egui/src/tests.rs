@@ -2815,6 +2815,34 @@ fn a_file_dropped_on_a_window_over_a_lane_is_left_to_the_shell() {
     assert!(app.engine.session().track(audio).unwrap().clips().is_empty());
 }
 
+/// A movie released over a lane does not go onto that track: it is left to the shell, whose import reads it on a worker,
+/// never on this thread, and puts its sound on a track of its own at the edit selection. It gets no ghost.
+#[test]
+fn a_movie_dropped_on_a_lane_is_read_in_the_background_and_its_sound_lands_at_the_selection() {
+    let (ctx, mut app, audio) = drop_app();
+    let sound: Vec<[i16; 2]> = (0..24_000).map(|i| [((i as f32 * 0.05).sin() * 8_000.0) as i16; 2]).collect();
+    let mp4 = drop_tone("dropped-movie.wav").with_extension("mp4");
+    std::fs::write(&mp4, soundcraft_video::synth::h264_mp4_with_sound(30, 10, &sound).unwrap()).unwrap();
+    app.run("edit.select", serde_json::json!({"start": 4_800, "end": 4_800})).unwrap();
+    let p = drop_lane_point(&app, audio);
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&mp4], &[]);
+    }
+    assert_eq!(app.file_drops.hover_starts, 0, "no ghost, so nothing is decoded for one");
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&mp4]);
+    let left = app.take_dropped_files();
+    assert_eq!(left.len(), 1, "left to the shell");
+    // What the shell does with it.
+    crate::dialogs::open_path(&mut app, left[0].path());
+    assert!(app.imports.busy() && app.engine.session().sources.is_empty(), "it waits for a worker: nothing was read here");
+    drop_settle(&mut app, &ctx);
+    assert_eq!(app.imports.spawned, 1, "{}", app.ui.status);
+    let s = app.engine.session();
+    assert!(s.track(audio).unwrap().clips().is_empty(), "not on the track it was released over");
+    let sound: Vec<_> = s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Audio).flat_map(|t| t.clips()).map(|c| c.start).collect();
+    assert_eq!(sound, vec![4_800], "{}", app.ui.status);
+}
+
 /// A file dropped on a track is not placed in another session opened before its audio was read, even when that
 /// session has a track with the same id.
 #[test]
