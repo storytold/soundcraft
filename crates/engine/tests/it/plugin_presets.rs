@@ -64,8 +64,9 @@ fn a_vst3_preset_is_found_and_changes_the_sound_until_undone() {
     let before = peak(&e);
     let loaded = run(&mut e, "mix.load_plugin_preset", json!({"path": found["presets"][0]["path"]})).unwrap();
     assert_eq!(loaded["preset"], "Quiet");
-    assert_eq!(e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params["7"], 0.25, "the values shown are the preset's");
-    assert!(peak(&e) < before * 0.5, "before {before}, with the preset {}", peak(&e));
+    let stored = |e: &Engine| e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params.clone();
+    assert!(stored(&e).is_empty(), "the values stay in the plugin's state: {:?}", stored(&e));
+    assert!(peak(&e) < before * 0.75, "before {before}, with the preset {}", peak(&e));
     for bad in ["Other.vstpreset", "Broken.vstpreset", "Missing.vstpreset", "../../Refused.vstpreset"] {
         let revision = e.revision;
         assert!(run(&mut e, "mix.load_plugin_preset", json!({"path": bank.join(bad)})).is_err(), "{bad}");
@@ -73,6 +74,12 @@ fn a_vst3_preset_is_found_and_changes_the_sound_until_undone() {
     }
     e.execute("edit.undo", &json!({})).unwrap();
     assert!((peak(&e) - before).abs() < 1e-6);
+
+    // A value the session stores is sent after the state, so it has to become the preset's.
+    run(&mut e, "mix.insert_params", json!({"params": {"7": 1.0}})).unwrap();
+    run(&mut e, "mix.load_plugin_preset", json!({"path": found["presets"][0]["path"]})).unwrap();
+    assert_eq!(stored(&e)["7"], 0.25, "the values shown are the preset's");
+    assert!(peak(&e) < before * 0.75, "before {before}, with the preset over a stored value {}", peak(&e));
 }
 
 #[test]
