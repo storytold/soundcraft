@@ -73,12 +73,21 @@ impl Level<'_> {
             }
         }
     }
+
+    /// The level that holds from `pos` on until somebody moves it: that of a fader, or of a lane past its last point.
+    fn held(&self, pos: Samples) -> Option<f32> {
+        match self {
+            Level::Fixed(db) => Some(*db),
+            Level::Lane(l, _) => l.points.last().filter(|p| p.at <= pos).map(|p| p.value),
+            Level::Ramp { .. } => None,
+        }
+    }
 }
 
 /// What the faders that act on a strip, its own and its VCA master's, left its level at when a block ended.
 #[derive(Clone, Copy)]
 pub(crate) struct FaderEnd {
-    /// The level of each in dB. `None` while automation drives it.
+    /// The level of each in dB. `None` while automation still moves it.
     set: [Option<f32>; 2],
     /// Where the block was read from, and the level of both together there. A stopped transport stays at that place.
     here: (Samples, f32),
@@ -87,14 +96,15 @@ pub(crate) struct FaderEnd {
 }
 
 /// What goes on top of `faders` in the block of `frames` that `clock` reads. When a static fader moved since the
-/// previous block (a fader drag during playback), the level doesn't step at the block boundary: it goes on from what the
-/// faders stood at before the move, linearly in dB, and is back at the faders at the end of this one. A fresh strip
-/// (every offline bounce) has no previous level and renders as before.
+/// previous block (a fader drag during playback), or the level that a lane ends on (a drag that is written as
+/// automation), the level doesn't step at the block boundary: it goes on from what the faders stood at before the move,
+/// linearly in dB, and is back at the faders at the end of this one. A fresh strip (every offline bounce) has no
+/// previous level and renders as before.
 pub(crate) fn fader_ramp(before: &mut Option<FaderEnd>, faders: [Level<'_>; 2], clock: Clock, frames: usize) -> Level<'static> {
     // An empty block renders nothing, so it must not consume a pending ramp.
     let Some(last) = frames.checked_sub(1) else { return Level::Fixed(0.0) };
     let db = |frame: usize| faders.iter().map(|l| l.at(frame, clock.at(frame))).sum::<f32>();
-    let set = faders.map(|l| if let Level::Fixed(db) = l { Some(db) } else { None });
+    let set = faders.map(|l| l.held(clock.at(0)));
     let here = (clock.at(0), db(0));
     let Some(end) = before.replace(FaderEnd { set, here, next: db(frames) }) else { return Level::Fixed(0.0) };
     let moved = end.set.iter().zip(&set).any(|(was, is)| was.is_some() && is.is_some() && was != is);

@@ -379,7 +379,7 @@ impl SoundApp {
             // same message, so playback never pairs the new session with the old slots.
             let auditions = self.audition_changes();
             if let Some(p) = &self.player {
-                p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
+                p.update_session_with(self.session_to_play(), self.engine.state_generations(), auditions);
             }
         }
         // After the player has the session as it is now: the plugin states a late output takes

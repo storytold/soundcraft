@@ -3130,6 +3130,126 @@ fn a_round_behind_a_plugin_that_is_late_is_written_up_to_the_loops_end() {
     assert_eq!([kick_volume(&app, 3 * sec - 1), kick_volume(&app, 3 * sec)], [-30.0, -10.0]);
 }
 
+/// A steady track in `mode`, and the fader that is ridden: the track's own, that of its VCA Master, or that of its send,
+/// which is the only way out of the track then. That fader has an earlier ride at -3 dB, with a point every 20 ms.
+fn earlier_ride(fader: &str, mode: &str) -> (SoundApp, super::Gesture) {
+    use soundcraft_model::{AutoParam, AutomationPoint, ChannelFormat, Clip, Route, SendSlot, SourceAudio, SourceId, TrackKind};
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let s = app.engine.session_mut();
+    let [steady, vca, aux] = [TrackKind::Audio, TrackKind::Vca, TrackKind::Aux].map(|kind| s.add_track(kind, ChannelFormat::Stereo, None));
+    let bus = s.add_bus("Bus 1", ChannelFormat::Stereo);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480_000]; 2] };
+    s.pool.insert(SourceId(903), std::sync::Arc::new(SourceAudio::new(audio)));
+    let clip = Clip::audio(s.new_clip_id(), "steady", SourceId(903), 0, 0, 480_000);
+    let track = s.track_mut(steady).unwrap();
+    track.playlist_mut().unwrap().clips.push(clip);
+    track.mixer.vca = Some(vca.0);
+    if fader == "send" {
+        track.mixer.output = Route::None;
+        track.mixer.sends[0] = Some(SendSlot::new(Route::Bus(bus)));
+    }
+    if fader == "behind late plugins" {
+        // Eight times 10 ms.
+        for slot in &mut track.mixer.inserts[..8] {
+            let mut late = soundcraft_model::Insert::new("compressor");
+            late.params.insert("ratio".into(), 1.0);
+            late.params.insert("lookahead".into(), 10.0);
+            *slot = Some(late);
+        }
+    }
+    let (ridden, param, gesture) = match fader {
+        "send" => (steady, AutoParam::SendLevel(0), super::Gesture::SendFader { track: steady, slot: 0 }),
+        "vca" => (vca, AutoParam::Volume, super::Gesture::Fader { track: vca, start_db: -3.0 }),
+        _ => (steady, AutoParam::Volume, super::Gesture::Fader { track: steady, start_db: -3.0 }),
+    };
+    s.track_mut(ridden).unwrap().lane_mut(&param).points = (0..500).map(|i| AutomationPoint { at: i * 960, value: -3.0 }).collect();
+    app.run("mix.automation_mode", json!({"tracks": [ridden.0], "mode": mode})).unwrap();
+    (app, gesture)
+}
+
+/// Grabs the fader of `gesture` and moves it to `db`.
+fn ride_to(app: &mut SoundApp, gesture: &super::Gesture, db: f32) {
+    if let super::Gesture::SendFader { track, slot } = gesture {
+        app.run("mix.send_level", json!({"track": track.0, "slot": slot, "db": db})).unwrap();
+    } else if let super::Gesture::Fader { track, .. } = gesture {
+        app.run("mix.volume", json!({"track": track.0, "db": db})).unwrap();
+    }
+    app.pointer_down = true;
+    app.gesture = Some(gesture.clone());
+}
+
+/// Plays on for `frames` UI frames of 50 ms, and returns the level at the end of every 10 ms in dB. As in the running app,
+/// the player comes round a loop by itself, before the window knows.
+fn listen(app: &mut SoundApp, mixer: &mut soundcraft_mix::MixEngine, frames: usize) -> Vec<f32> {
+    let mut out = vec![vec![0.0; 480]; 2];
+    let mut heard = Vec::new();
+    for _ in 0..frames {
+        app.handle_transport(0.05);
+        let (session, mut at) = (app.session_to_play(), app.engine.transport.position);
+        for _ in 0..5 {
+            if let Some(round) = app.play_loop.filter(|round| at >= round.end) {
+                at = round.start;
+            }
+            mixer.render(&session, at, 480, &mut out);
+            heard.push(20.0 * out[0][479].abs().max(1e-9).log10());
+            at += 480;
+        }
+        app.meter_snapshot.tracks.clone_from(&mixer.meters);
+        app.write_automation();
+    }
+    heard
+}
+
+/// A ride over an earlier one is heard while it is made, also after a jump. Let go, Touch is back on the earlier one, and
+/// Latch stays.
+#[test]
+fn a_ride_over_an_earlier_ride_is_heard_while_it_is_made() {
+    for fader in ["own", "behind late plugins", "vca", "send"] {
+        for mode in ["touch", "latch", "write"] {
+            let (mut app, gesture) = earlier_ride(fader, mode);
+            // Write writes the fader from the start.
+            ride_to(&mut app, &gesture, -3.0);
+            let_go(&mut app);
+            let mut mixer = soundcraft_mix::MixEngine::new(48_000.0, 480);
+            app.run("transport.play", json!({})).unwrap();
+            let earlier = listen(&mut app, &mut mixer, 10)[49];
+            let near = |level: f32, db: f32| (level - earlier - db).abs() < 0.1;
+            ride_to(&mut app, &gesture, -30.0);
+            listen(&mut app, &mut mixer, 4);
+            let held = listen(&mut app, &mut mixer, 10);
+            assert!(held.iter().all(|level| near(*level, -27.0)), "{fader}, {mode}: held at -27 dB from {earlier}, heard {held:?}");
+            app.run("transport.locate", json!({"at": 192_000})).unwrap();
+            listen(&mut app, &mut mixer, 4);
+            let jumped = listen(&mut app, &mut mixer, 10);
+            assert!(jumped.iter().all(|level| near(*level, -27.0)), "{fader}, {mode}: after a jump {jumped:?}");
+            let_go(&mut app);
+            listen(&mut app, &mut mixer, 10);
+            let after = listen(&mut app, &mut mixer, 10);
+            let then = if mode == "touch" { 0.0 } else { -27.0 };
+            assert!(after.iter().all(|level| near(*level, then)), "{fader}, {mode}: let go {after:?}");
+        }
+    }
+}
+
+/// The player comes round a loop before the window knows. The next round plays the earlier ride from its first block, not
+/// the fader that is still held.
+#[test]
+fn a_ride_held_over_a_loops_end_is_not_heard_in_the_next_round() {
+    let (mut app, gesture) = earlier_ride("own", "latch");
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    // The round ends 20 ms into a frame.
+    app.run("edit.select", json!({"start": 48_000, "end": 48_000 + 20 * 2_400 + 960})).unwrap();
+    let mut mixer = soundcraft_mix::MixEngine::new(48_000.0, 480);
+    app.run("transport.play", json!({})).unwrap();
+    let earlier = listen(&mut app, &mut mixer, 5)[24];
+    ride_to(&mut app, &gesture, -30.0);
+    let heard = listen(&mut app, &mut mixer, 20);
+    let quiet = heard.iter().rposition(|level| *level < earlier - 26.0).expect("the ride is heard");
+    assert_eq!(app.engine.transport.position, 48_000 + 4 * 2_400, "in the next round");
+    assert_eq!(quiet, 14 * 5 + 1, "to the last block of the round and no further: {heard:?}");
+}
+
 /// Latch writes up to the stop point and then steps straight back to the curve that was there,
 /// instead of ramping from the stop point to the next old breakpoint. The mode stays Latch.
 #[test]
