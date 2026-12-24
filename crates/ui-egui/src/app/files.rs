@@ -11,6 +11,7 @@ impl SoundApp {
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
+        self.stopped_volume_overrides.clear();
         // The Output window shows a track of the old session: a track of the new one can have
         // the same id.
         self.ui.output_window = None;
@@ -25,6 +26,7 @@ impl SoundApp {
         self.take_plan = None;
         self.take_unread = false;
         self.take_unsaved = false;
+        self.file_drops.forget_times();
         #[cfg(any(unix, windows))]
         {
             self.media.search_after_load();

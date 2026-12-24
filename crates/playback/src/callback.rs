@@ -11,7 +11,7 @@ use soundcraft_model::TrackKind;
 #[derive(Default)]
 pub(crate) struct Fault {
     /// A block panicked: output stays silent from then on.
-    failed: AtomicBool,
+    pub(crate) failed: AtomicBool,
     /// The device went away or the stream was invalidated: only a reconnect can restore audio.
     pub(crate) gone: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
@@ -233,6 +233,8 @@ pub(crate) struct AudioState {
     /// Retired plugin instances go back to the UI thread to be dropped there.
     garbage: Sender<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<SyncSender<Arc<Session>>>,
+    /// Counts the Play, Stop and Locate commands taken, for the app (see [`super::asked`]).
+    taken: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Meters of blocks rendered while the UI held the shared snapshot (`try_lock` failed), so
     /// their peaks reach it with the next block instead of being lost.
     pub(crate) unsent: MeterSnapshot,
@@ -267,6 +269,7 @@ impl AudioState {
         AudioState {
             garbage,
             old_sessions: None,
+            taken: None,
             fold: fold_gains(&session),
             rx,
             shared,
@@ -314,7 +317,9 @@ impl AudioState {
 
     fn drain(&mut self) {
         let mut changed = false;
+        let mut answered = 0;
         while let Ok(c) = self.rx.try_recv() {
+            answered += u64::from(matches!(c, Cmd::Play { .. } | Cmd::Stop | Cmd::Locate(_)));
             match c {
                 Cmd::Input(r) => self.input = Some(r),
                 Cmd::Midi(f) => {
@@ -385,10 +390,11 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
-                Cmd::Session(s, instances) => {
+                Cmd::Session(s, instances, auditions) => {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
+                        self.mix.set_auditions(old.auditions());
                         // The auditions taken for the next block go with it (both hold
                         // `AUDITIONS`: nothing is allocated).
                         self.mix.audition.append(&mut old.audition);
@@ -410,8 +416,12 @@ impl AudioState {
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
                     }
+                    if let Some(a) = auditions {
+                        self.mix.set_auditions(a);
+                    }
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
+                Cmd::Taken(count) => self.taken = Some(count),
                 Cmd::Play { from, end, looped } => {
                     self.pos = from;
                     self.heard_from = from;
@@ -424,6 +434,7 @@ impl AudioState {
                     self.drop_waiting();
                     self.mix.reset();
                 }
+                Cmd::Auditions(a) => self.mix.set_auditions(a),
                 Cmd::Stop => {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
@@ -453,6 +464,13 @@ impl AudioState {
         }
         self.send_garbage();
         self.shared.playing.store(self.playing, Ordering::Relaxed);
+        if answered > 0 {
+            self.shared.position.store(self.pos, Ordering::Relaxed);
+            if let Some(taken) = &self.taken {
+                // Last: once the app sees this count, it goes by what is stored above.
+                taken.fetch_add(answered, Ordering::Release);
+            }
+        }
     }
 
     fn send_garbage(&mut self) {
