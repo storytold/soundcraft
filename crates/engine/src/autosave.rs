@@ -564,7 +564,8 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     let mut missing = open_session_linked(&mut r, &session, links.as_deref().unwrap_or(&session))?;
     let mut s = r.session().clone();
     let mut keep_plan = None;
-    let unfinished = unfinished_takes(e, left, links.as_deref().unwrap_or(&session), &s, &mut missing, &mut keep_plan);
+    let mut stopped = false;
+    let unfinished = unfinished_takes(e, left, links.as_deref().unwrap_or(&session), &s, &mut missing, &mut keep_plan, &mut stopped);
     // A session file saved since this autosave (one kept to place a take again) holds newer work:
     // the recovery gets no file, so saving it asks where instead of replacing that work.
     let origin_len = std::fs::read_to_string(left.dir.join(ORIGIN_LEN)).ok().and_then(|l| l.trim().parse().ok());
@@ -588,7 +589,6 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     if let Some((plan, takes, placed)) = unfinished {
         // A take repaired in a Media Folder whose drive went away before it could be read is
         // placed by recovering again from the plan, once the drive is back.
-        let stopped = unfinished_plan(left).is_some_and(|(_, stopped)| stopped);
         for unread in crate::io::place_recording_reporting(e, &plan, takes, &placed, stopped).1 {
             if unread.managed {
                 keep_plan.get_or_insert(PlanKept::Away);
@@ -623,6 +623,7 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 /// Media Folder take, `keep_plan` says why a later recovery may still place it ([`why_kept`]); it
 /// stays empty when none can. When the plan's start lies beyond ±[`MAX_POSITION`], none of its
 /// takes is placed: each is added to `skipped`, its file untouched, and `None` is returned.
+/// `stopped` is set from the same read of the plan: whether a Stop the user asked for kept it.
 fn unfinished_takes(
     e: &Engine,
     left: &Leftover,
@@ -630,8 +631,12 @@ fn unfinished_takes(
     s: &Session,
     skipped: &mut Vec<String>,
     keep_plan: &mut Option<PlanKept>,
+    stopped: &mut bool,
 ) -> Option<(Recording, Vec<(soundcraft_model::TrackId, PathBuf)>, Vec<PathBuf>)> {
-    let (plan, _) = unfinished_plan(left)?;
+    // The plan and its mark come from one read: a second read that failed would otherwise place a
+    // plan a Stop kept by the cut-off rule.
+    let (plan, plan_stopped) = unfinished_plan(left)?;
+    *stopped = plan_stopped;
     // A start off the timeline is a damaged plan: placing the takes at the nearest end instead
     // would overwrite what is there, so they are left where they are and reported.
     if !(-MAX_POSITION..=MAX_POSITION).contains(&plan.start) {
