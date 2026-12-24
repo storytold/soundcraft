@@ -5477,3 +5477,40 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert!((top - front).abs() < 0.01, "top {top} front {front}");
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
+
+/// What feeds a frozen return is in its render: a plugin there that drops out later isn't missing from the mix. One
+/// that is heard on its own way too is.
+#[test]
+fn a_plugin_that_only_feeds_a_frozen_return_is_not_missed() {
+    let mut s = synth_session(-6.0);
+    let synth = s.tracks[0].id;
+    s.track_mut(synth).unwrap().instrument = Some(Insert::new("clap:test.nan"));
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.track_mut(synth).unwrap().mixer.output = Route::Bus(bus);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let failed = |s: &Session| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(nan(synth, INSTRUMENT_SLOT, 2));
+        render_block(&mut eng, s, 0);
+        render_block(&mut eng, s, 512);
+        eng.failed_plugins(s, None, Range::new(0, 1024))
+    };
+    let missed = [(synth, INSTRUMENT_SLOT)];
+    assert_eq!(failed(&s), missed, "the return plays live");
+    let audio = SourceId(1_000);
+    s.pool.insert(
+        audio,
+        std::sync::Arc::new(soundcraft_model::SourceAudio::new(craft_audio::AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![vec![0.25; 4_096]; 2],
+        })),
+    );
+    freeze::set_frozen_source(&mut s, aux, Some(audio));
+    assert_eq!(failed(&s), [], "its render has the synth");
+    s.track_mut(synth).unwrap().mixer.output = Route::Main;
+    s.track_mut(synth).unwrap().mixer.sends[0] =
+        Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Bus(bus)) });
+    assert_eq!(failed(&s), missed, "it plays into the main mix itself");
+}

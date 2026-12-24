@@ -168,8 +168,15 @@ fn bounded_aux_depths(s: &Session) -> Vec<usize> {
 
 /// The tracks whose sound reaches `to` (the main mix or a bus) over `range` by their output or a send,
 /// straight or through auxes and folders. `muted` tells which tracks are silent after their fader. A
-/// fader or send that automation mutes or turns down only for a part of the range counts as heard.
-pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl Fn(&Track) -> bool) -> HashSet<TrackId> {
+/// fader or send that automation mutes or turns down only for a part of the range counts as heard. Nothing is heard
+/// through a track that `frozen` says plays its render.
+pub(crate) fn tracks_heard_in(
+    s: &Session,
+    to: Route,
+    range: Range,
+    muted: impl Fn(&Track) -> bool,
+    frozen: impl Fn(&Track) -> bool,
+) -> HashSet<TrackId> {
     let mut heard: HashSet<TrackId> = HashSet::new();
     if to == Route::Main {
         let masters = || s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive);
@@ -192,7 +199,7 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
             if (!muted && routes.contains(&t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
             {
                 heard.insert(t.id);
-                if reads_bus(t) && matches!(t.mixer.input, Route::Bus(_)) {
+                if reads_bus(t) && !frozen(t) && matches!(t.mixer.input, Route::Bus(_)) {
                     routes.push(t.mixer.input.clone());
                 }
             }

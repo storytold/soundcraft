@@ -738,9 +738,11 @@ impl MixEngine {
             return Vec::new();
         }
         let muted = |t: &Track| self.strips.get(&t.id).is_some_and(|strip| strip.muted);
-        let heard = routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), range, muted);
+        // A frozen track plays its render: neither its own plugins nor those of what feeds it are heard through it.
+        let frozen = |t: &Track| self.strips.get(&t.id).is_some_and(|strip| strip.plays_frozen);
+        let heard = routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), range, muted, frozen);
         let mut out = Vec::new();
-        for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
+        for t in s.tracks.iter().filter(|t| heard.contains(&t.id) && !frozen(t)) {
             let Some(strip) = self.strips.get(&t.id) else { continue };
             if failed(&strip.instrument) {
                 out.push((t.id, INSTRUMENT_SLOT));
