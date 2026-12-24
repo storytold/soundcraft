@@ -20,9 +20,11 @@ While SoundCraft lets agents in (*Let AI agents use this window* on *Preferences
 `AI-MCP` flag, the ArtCraft Launcher's switch instead), the open window serves a second control channel for agents
 (loopback only, `agent-connection.json` in the settings folder, a challenge handshake with the
 token there; requests are limited to 1 MiB). It takes the methods below, every request inside the
-agent folders; `agent.folders` returns them, and `ui.agent_settings` and `ui.set` are refused.
-`ui.set` can change paths that later UI frames read outside the agent folders. `soundcraft-cli mcp`
-is its only client; it is not a setup route, see [mcp.md](mcp.md) for that.
+agent folders; `agent.folders` returns them, and `ui.agent_settings`, `ui.set` and `ui.shortcut` are
+refused. `ui.set` can change paths that later UI frames read outside the agent folders, and
+`ui.shortcut` what the person's next key press runs. `window.shortcuts` is refused while it would
+close the Keyboard Shortcuts window after the person changed something there, which would undo it.
+`soundcraft-cli mcp` is its only client; it is not a setup route, see [mcp.md](mcp.md) for that.
 
 ## Isolated automation profiles
 
@@ -124,6 +126,7 @@ computer's own disks:
 | `ui.inspect` | `{}` | UI state (`window`, panels, dialogs), window size, playing/position, audio device, MIDI inputs (`midi_inputs`: name, enabled, open; `midi_events`: messages received so far; `midi_events_dropped`: messages a full input queue dropped), and `edit_layout` (timeline rect and every track row's rect, for clicking). |
 | `audio.health` | `{reset?: bool}` | How the realtime audio path keeps up since the output opened (or the last reset): `health` holds `callbacks`, `xruns` (underruns the device reported), `late_callbacks` (callbacks that overran their buffer period; not every one is audible, and the device may report the same overrun as an xrun) and `worst_load` (slowest callback as a share of its buffer period, to 0.001; 1.0 = it overran). Also `device`, `silent`, `sample_rate`, `buffer_frames` (the buffer in use: the size the device was opened with, which is longer than a chosen one too short to run, or on the device default the size the stream runs at; `null` when the device reports none; the `buffer_note` of `ui.audio_device` says when it is not the chosen size) and `buffer_default` (true when a non-silent output is open in Device default mode, that is with no fixed size chosen; on Core Audio the size it runs at can still be an earlier fixed size, #1779). The first blocks create plugins and may read late, so a stress run resets once playback is under way. `reset: true` returns the reading and counts afresh from it; no event falls between the two. |
 | `ui.set` | any `UiState` fields | e.g. `{"window": "Mix", "narrow_mix": true}`. `{"show_unavailable_preferences": true}` reveals disabled Preferences controls. Available to the person's control channel; refused for agents because UI paths can affect later reads outside their folders. |
+| `engine.execute {command: "ui.shortcut"}` | `{command?, shortcut?, reset?: bool}` | A command's keyboard shortcut. Available to the person's control channel; refused for agents. `command` in the params is the one the shortcut runs, e.g. `{"command": "ui.shortcut", "params": {"command": "edit.undo", "shortcut": "Cmd+Shift+X"}}`. `{command}` alone reads it. With `shortcut` it is set: a chord written as the registry writes them (`"Cmd+Shift+X"`; `Cmd` is Ctrl off macOS, and `Ctrl`, the Mac's Control key, is refused there unless it is the command's own default or with `Up` or `Down`, where it is the Ctrl key too), or `null` for none. Keys another command has go to this one, and that command has none until it is reset. A command given other keys, or none, no longer runs by the second keys it has beside its default either (F12 records, for one); Delete and the single keys of Commands Keyboard Focus have a meaning of their own and stay. A command that needs a choice one shortcut cannot make is refused and keeps its keys: one whose default is a family of keys (`edit.tool`, `clip.rating`, `view.zoom_preset`) or whose menu items each run it with their own choice (`view.ruler`, `options.scrolling`). So is one that needs a value and has no menu item or dialog (`view.zoom_by`), the twin of a window command whose menu item opens the window (`setup.hardware`, `event.time_ops_window`, `event.beat_detective`; give the keys to the `window.*` command), and one whose feature is not available yet (`options.midi_live_mode`, listed in `menus::NOT_IMPLEMENTED`). One key of a family (`F8`) can still be given to another command; the family's command is then read without it, and has it back once the other command lets it go or it is reset itself. `{command, reset: true}` gives one command its default back, also from a command that was given those keys, `{reset: true}` every command. Returns `{command, shortcut, default, changed, replaced}`: `replaced` is the command that had the keys. The changes are the `shortcuts` field of the UI state (command id → chords), saved with the preferences; `ui.set` takes them in the same form and refuses the ones refused here, and the same keys given to two commands. |
 | `ui.menu.list` | `{}` | Every catalog menu path and the command that implements it (or null). |
 | `ui.menu.invoke` | `{path}` or `{id}` | Like clicking the menu item: may open its dialog (e.g. `"Track > New..."`). A command that waits for Stop while a take records (New Session, Open Session, the Track commands that add or delete tracks) fails with `stop recording first`. |
 | `ui.click` | `{x, y, button?, count?, cmd?, shift?, alt?, ctrl?}` | Synthetic click (window points). The modifiers are held from the press until the release is applied. On macOS `ctrl` without `alt` or `cmd` makes it a right-click, as with a mouse. The reply is sent only after a UI pass has applied the press/release. |
@@ -218,10 +221,12 @@ editor closes when the slot leaves the window (Hide All Floating
 Windows included) and comes forward with it. `window.plugin` says what became of that editor in
 `editor`, with the reason in `editor_reason` (null when there is nothing to explain): `"open"`,
 `"none"` (the plugin has no editor of its own), `"failed"` (it has one that couldn't open),
-`"closed"` (the slot's window was already open and the user had closed the editor), `"pending"` (the
-session just changed, so the editor opens in a moment: send the command again to see), `"held"` (the
-plugin refused its saved settings, and its editor waits for the user to ask) or `"unavailable"` (no
-audio engine, or the plugin isn't loaded). The slot's SoundCraft window opens in every case.
+`"closed"` (the slot's window was already open and its editor isn't: the user closed it, or the
+plugin was loaded again since, as after a change of audio device or track width; close the window
+and open it again to get it back), `"pending"` (the session just changed, so the editor opens in a
+moment: send the command again to see), `"held"` (the plugin refused its saved settings, and its
+editor waits for the user to ask) or `"unavailable"` (no audio engine, or the plugin isn't loaded).
+The slot's SoundCraft window opens in every case.
 
 Note audition: `midi.audition {"track":"Keys","note":60,"on":true}` plays one note on a MIDI or
 instrument track's instrument, as pressing a piano key, a fret or a note in the MIDI Editor does; the

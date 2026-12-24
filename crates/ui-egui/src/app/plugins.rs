@@ -70,6 +70,13 @@ impl SoundApp {
     /// now hold: their instance failed to give it, or it couldn't be stored (too large, say). A
     /// state not stored because the slot was given another since isn't a failure.
     pub(crate) fn capture_plugin_states_checked(&mut self) -> Vec<(soundcraft_model::TrackId, usize)> {
+        #[cfg(test)]
+        if let Some(states) = &self.captured_states_for_test {
+            let failed = self.store_plugin_states(states.clone());
+            let queued = self.queued_instrument_tracks();
+            self.persist_queued_instrument_params(&queued);
+            return failed;
+        }
         let mut failed = Vec::new();
         if let Some(p) = &self.player {
             let (states, mut unread) = p.capture_states_checked();
@@ -164,7 +171,7 @@ impl SoundApp {
     /// The session still holds the instrument and the value recorded when `entry` was queued. A
     /// mismatch means a later command replaced the instrument or wrote the parameter; flushing the
     /// editor value would overwrite that command.
-    fn queued_param_matches_session(&self, entry: &QueuedInstrumentParam) -> bool {
+    pub(crate) fn queued_param_matches_session(&self, entry: &QueuedInstrumentParam) -> bool {
         self.engine.state_generation(entry.track, soundcraft_mix::INSTRUMENT_SLOT) == entry.generation
             && self.session_instrument_param(entry.track, &entry.param) == entry.session_at_queue
     }
@@ -193,7 +200,7 @@ impl SoundApp {
     }
 
     /// The state generation the live instance in this slot was made for.
-    fn live_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
+    pub(crate) fn live_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
         #[cfg(test)]
         if let Some(live) = self.live_generation_fixture {
             return Some(live);
@@ -205,16 +212,22 @@ impl SoundApp {
     /// parameter replaces `value` and keeps the session value recorded the first time, as long as
     /// the instrument has not been replaced since (same state generation). After a replacement the
     /// old entry is dropped and the new one records the current session value.
-    fn queue_editor_instrument_param(&mut self, track: TrackId, param: String, value: f32) {
-        let Some(current) = self.session_instrument_param(track, &param) else { return };
+    pub(crate) fn editor_instrument_param(&self, track: TrackId, param: String, value: f32) -> Option<QueuedInstrumentParam> {
+        let current = self.session_instrument_param(track, &param)?;
         let generation = self.engine.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT);
         let session_at_queue = self
             .editor_instrument_params
             .iter()
             .find(|e| e.track == track && e.param == param && e.generation == generation)
             .map_or(Some(current), |e| e.session_at_queue);
-        self.editor_instrument_params.retain(|e| e.track != track || e.param != param);
-        self.editor_instrument_params.push(QueuedInstrumentParam { track, param, value, session_at_queue, generation });
+        Some(QueuedInstrumentParam { track, param, value, session_at_queue, generation })
+    }
+
+    fn queue_editor_instrument_param(&mut self, track: TrackId, param: String, value: f32) {
+        if let Some(entry) = self.editor_instrument_param(track, param, value) {
+            self.editor_instrument_params.retain(|e| e.track != track || e.param != entry.param);
+            self.editor_instrument_params.push(entry);
+        }
     }
 
     /// Stores queued held parameters for `tracks` with `mix.insert_params` (slot `"instrument"`).
@@ -318,13 +331,18 @@ impl SoundApp {
         if !std::mem::take(&mut self.editor_poll_due) {
             return;
         }
+        let mut reports = self.take_export_edits();
         #[cfg(test)]
         if let Some(poll) = self.editor_poll_fixture.as_mut() {
             let (edits, states, missed) = poll(&mut self.editor_states);
-            self.finish_editor_capture(edits, states, &missed);
+            reports.extend(edits);
+            self.finish_editor_capture(reports, states, &missed);
             return;
         }
         let Some(p) = &self.player else {
+            if !reports.is_empty() {
+                self.store_editor_changes(reports, Vec::new());
+            }
             // No live plugin left to read. The queued values are still edits the session holds.
             let queued = self.queued_instrument_tracks();
             self.persist_queued_instrument_params(&queued);
@@ -332,13 +350,9 @@ impl SoundApp {
             self.panel_corrections.clear();
             return;
         };
-        let (edits, states, missed) = editor_changes(
-            &mut self.editor_states,
-            p.idle(),
-            p.changed_states(),
-            |(t, slot)| !p.editor_open(t, slot),
-            |due| p.capture_states_of(due),
-        );
+        reports.extend(p.idle());
+        let (edits, states, missed) =
+            editor_changes(&mut self.editor_states, reports, p.changed_states(), |(t, slot)| !p.editor_open(t, slot), |due| p.capture_states_of(due));
         self.finish_editor_capture(edits, states, &missed);
     }
 
@@ -737,7 +751,14 @@ mod tests {
             let r = app.run("window.plugin", json!({"track": t, "slot": slot, "keep": true})).unwrap();
             (r["editor"].as_str().unwrap_or("missing").to_string(), r["editor_reason"].as_str().map(str::to_string))
         };
-        assert_eq!(ask(&mut app, 0).0, "pending", "the player hasn't taken the new insert yet");
+        assert_eq!(ask(&mut app, 2).0, "none", "a built-in effect never gets an editor, so there is none to wait for");
+        ask(&mut app, 0);
+        let insert = |app: &mut crate::SoundApp, slot: usize, plugin: &str| {
+            app.engine.session_mut().tracks[0].mixer.inserts[slot].as_mut().unwrap().plugin = plugin.into();
+        };
+        insert(&mut app, 0, "au:no.such.plugin");
+        assert_eq!(app.editor_report((track, 0)).0, "pending", "the player hasn't taken the new insert yet");
+        insert(&mut app, 0, "compressor");
         let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
         player.set_editor(track, 0, Box::new(Editor(open[0].clone())));
         app.player = Some(player);
@@ -764,6 +785,11 @@ mod tests {
         app.run("window.plugin_close", json!({"track": t, "slot": 1})).unwrap();
         app.player.as_ref().unwrap().set_state_refused(track, 1);
         assert_eq!(ask(&mut app, 1).0, "held");
+        stuck.store(true, Relaxed);
+        app.player.as_ref().unwrap().open_editor(track, 1).unwrap_err();
+        let (editor, reason) = ask(&mut app, 1);
+        assert_eq!(editor, "held", "a failed try doesn't lift the hold");
+        assert!(reason.unwrap().contains("no room on this screen"), "and the reply says why it failed");
 
         app.engine.session_mut().tracks[0].mixer.inserts[2].as_mut().unwrap().plugin = "au:no.such.plugin".into();
         assert_eq!(app.editor_report((track, 2)).0, "unavailable", "a hosted plugin that didn't load");
