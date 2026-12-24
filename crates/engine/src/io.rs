@@ -17,6 +17,14 @@ mod import;
 pub mod managed;
 mod midi;
 mod midi_take;
+#[cfg(not(target_arch = "wasm32"))]
+mod overviews;
+#[cfg(target_arch = "wasm32")]
+#[path = "io/overviews_wasm.rs"]
+mod overviews;
+#[cfg(any(unix, windows))]
+pub(crate) use overviews::MediaFolders;
+pub use overviews::finish_overviews;
 mod record;
 mod render;
 mod session;
@@ -25,13 +33,15 @@ mod strip;
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
 pub use import::{
-    DecodedImport, ImportTo, LargeImport, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes, relink_videos,
+    DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes,
+    prepare_movie, relink_videos,
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
+use import::{place_soundtrack, prepare_movie_bytes};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs,
@@ -44,10 +54,11 @@ pub use record::{
     take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
-pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain, render_limit, sanitize_name};
+pub(crate) use render::{refuse_missing_audio, refuse_missing_clip, render_track_checked};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
+pub(crate) use session::save_session_copy_to;
 pub(crate) use session::{SourceReader, cut_short, frames_to_save, linked, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
@@ -414,6 +425,16 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
 }
 
+/// Create the folder `dir`, but not its parents, inside the automation write root when there is one.
+#[cfg(not(target_arch = "wasm32"))]
+fn make_folder_in_place(dir: &Path) -> Result<()> {
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    match std::fs::create_dir(dir) {
+        Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => Err(EngineError::Io(format!("{}: {err}", dir.display()))),
+        _ => Ok(()),
+    }
+}
+
 /// An error unless files can be written to Media Folder `dir` now: inside the automation write root
 /// when there is one, and connected. It isn't made when it's missing: that would hide that its
 /// drive is away.
@@ -488,6 +509,12 @@ pub(crate) fn canonical_path(path: impl AsRef<Path>) -> Result<PathBuf> {
     let checked = if path.as_os_str().is_empty() { Path::new(".") } else { path };
     crate::file_access::check_read(checked).map_err(EngineError::Io)?;
     std::fs::canonicalize(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+}
+
+/// Whether the folder `path` resolves. Only for the parent of a destination that passed
+/// `check_write`: it asks for no read access, which a write root doesn't grant.
+pub(crate) fn folder_resolves(path: &Path) -> bool {
+    path.canonicalize().is_ok()
 }
 
 /// The size and last change of the regular file at `path`, inside the automation read root when
@@ -576,21 +603,28 @@ pub(crate) fn write_path(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Res
 /// never copied) plus its audio on a new audio track when it has a usable audio stream. Fails
 /// only when the file has neither a readable picture nor audio.
 pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Samples) -> Result<Value> {
+    let rate = e.session().sample_rate.hz();
+    place_movie(e, path, prepare_movie_bytes(path, bytes, rate), at)
+}
+
+/// Place a movie prepared for this session's rate ([`prepare_movie`]) as [`import_video_bytes`] does.
+pub(crate) fn place_movie(e: &mut Engine, path: &str, movie: PreparedMovie, at: Samples) -> Result<Value> {
     let stem = Path::new(path).file_stem().and_then(OsStr::to_str).unwrap_or("Video").to_string();
-    let ext = Path::new(path).extension().and_then(OsStr::to_str).unwrap_or("mp4").to_ascii_lowercase();
-    let bytes: Arc<[u8]> = bytes.into();
-    let movie = soundcraft_video::Movie::open(Arc::clone(&bytes)).map(|m| m.info().clone());
-    let audio_name = format!("{stem} audio.{}", if ext == "mov" { "mp4" } else { ext.as_str() });
-    let audio = import_audio_bytes(e, &audio_name, &bytes, Some(path), None, at);
-    let info = match (movie, &audio) {
+    // Nothing is placed for a file with neither picture nor audio.
+    if let (Err(verr), Err(aerr)) = (&movie.picture, &movie.audio) {
+        return Err(EngineError::Io(format!("{path}: {verr}; no usable audio stream ({aerr})")));
+    }
+    let audio = movie.audio.and_then(|(info, audio)| place_soundtrack(e, path, &info, audio, at));
+    let info = match (movie.picture, &audio) {
         (Ok(info), _) => info,
         (Err(verr), Ok(a)) => {
             e.message(format!("{stem}: imported the audio; no picture ({verr})"));
-            return Ok(json!({"audio": a, "video": Value::Null, "video_error": verr.to_string()}));
+            return Ok(json!({"audio": a, "video": Value::Null, "video_error": verr}));
         }
         (Err(verr), Err(aerr)) => return Err(EngineError::Io(format!("{path}: {verr}; no usable audio stream ({aerr})"))),
     };
-    let abs = std::fs::canonicalize(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
+    // The file that was read, also when `path` is a link that names another one by now.
+    let abs = movie.key.to_string_lossy().into_owned();
     let s = e.session_mut();
     let sr = s.sample_rate.as_f64();
     let len = (info.duration * sr).round();
@@ -1102,6 +1136,9 @@ pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: boo
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     if !cfg!(target_arch = "wasm32") {
         let original_document = e.path.as_deref().map(Path::new);
+        if original_document.is_some_and(|open| same_save_destination(open, path)) {
+            return Err(bounce_error("choose a destination other than the open session"));
+        }
         if bounce_targets_media(e.session(), path, original_document, replace) {
             return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
         }
@@ -1409,6 +1446,8 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
     }
 }
 
+/// Command ID for bulk file export, shared by non-UI dispatchers.
+pub const BOUNCE_STEMS_ID: &str = "file.bounce_stems";
 /// How the system identifies the file at `path`: the same whichever of the file's names is asked for, and `None` when
 /// there is no such file. Compare two right away: some disks give a file a new number after a while.
 #[cfg(unix)]
@@ -1514,6 +1553,8 @@ impl From<StripNames> for soundcraft_model::AutoName {
 /// through [`write_file`]). Returns how many were written, and how many an integer depth cut off at full scale.
 pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str, opts: &EncodeOptions) -> Result<(usize, usize)> {
     let s = e.session();
+    // Before anything is written.
+    ids.iter().filter_map(|id| s.find_clip(*id)).try_for_each(|(_, c)| refuse_missing_clip(s, "file.export_clips", c))?;
     // A clip the format can't hold is refused before anything is written.
     for (t, _) in ids.iter().filter_map(|id| s.find_clip(*id)) {
         let channels = s.track(t).map_or(1, |t| t.channels());
@@ -1598,8 +1639,12 @@ fn clip_file(dir: &str, stem: &str, ext: &str, names: &mut ClipNames, on_disk: i
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
 /// files written and the final path.
 fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
+    write_session_at(session, session_file(path), overwrite)
+}
+
+/// Write to the already chosen destination, without probing for another extension.
+fn write_session_at(session: &Session, p: PathBuf, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
     use std::collections::{HashMap, HashSet};
-    let p = session_file(path);
     // Before any audio is written: a session saved outside the write root changes nothing.
     crate::file_access::check_write(&p).map_err(EngineError::Io)?;
     check_replaceable(&p)?;
@@ -2026,8 +2071,8 @@ pub fn written_file(command: &str, path: &str) -> PathBuf {
     }
 }
 
-/// True when `command` would write over the existing `file` (see [`written_file`]). Save, Save As and
-/// Save Copy In may write the open session's own file; commands not named here never ask.
+/// True when `command` would write over the existing `file` (see [`written_file`]). Save and Save As
+/// may write the open session's own file; Save Copy In refuses it in the writer.
 pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
     match command {
         "session.save" | "session.save_as" | "session.save_copy" => {
@@ -2049,6 +2094,18 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let full = |p: &Path| if p.as_os_str().is_empty() { Path::new(".").canonicalize() } else { p.canonicalize() };
     a == b || matches!((full(a), full(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Compare Save Copy's destination even when the open session file or its folder was moved or deleted.
+pub(crate) fn same_save_destination(open: &Path, destination: &Path) -> bool {
+    // The deepest folder that exists, resolved, then the rest of the path, ignoring ASCII case.
+    fn resolved(path: &Path) -> Option<PathBuf> {
+        let path = std::path::absolute(path).ok()?;
+        let (folder, found) = path.ancestors().skip(1).find_map(|folder| Some((folder, folder.canonicalize().ok()?)))?;
+        Some(found.join(path.strip_prefix(folder).ok()?.as_os_str().to_ascii_lowercase()))
+    }
+
+    same_path(open, destination) || matches!((resolved(open), resolved(destination)), (Some(a), Some(b)) if a == b)
 }
 
 /// Store `bytes` as the first of `<stem>.wav`, `<stem>_01.wav`, … in `dir` that is free or already
@@ -2424,6 +2481,19 @@ fn encode_streamed<W: std::io::Write + std::io::Seek>(out: W, st: &soundcraft_mi
 /// The one name of the file at `p` (links followed), so the same file named two ways is read once.
 pub(crate) fn file_key(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// When a file was last written and how long it is: what tells one version of it from the next.
+pub(crate) type MovieStamp = (std::time::SystemTime, u64);
+
+/// The [`MovieStamp`] of the file at `path`. `None` when the file may not be read, can't be opened, is not a
+/// regular file or can't be asked. A file written again at the same length within the clock's step has the same
+/// stamp. The app asks on its UI thread, so the file is opened as [`open_regular`] opens one: a pipe put in the
+/// movie's place is not waited on for a writer.
+pub(crate) fn movie_stamp(p: &Path) -> Option<MovieStamp> {
+    crate::file_access::check_read(p).ok()?;
+    let m = open_regular(p).ok()?.metadata().ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 /// Hands a finished file (name, bytes) to the person on a host without a filesystem: the web app
@@ -3993,6 +4063,31 @@ mod exclusive_tests {
         }
         std::fs::write(dir.join("ok.json"), b"{}").unwrap();
         assert_eq!(read_file_capped(dir.join("ok.json"), 64).unwrap(), b"{}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app asks for a movie's stamp on its UI thread before it places the movie. A pipe with no writer put in
+    /// the movie's place is not waited on: it has no stamp, so what was read from the movie is not placed.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_a_movies_place_has_no_stamp_and_is_not_waited_on() {
+        let dir = scratch("movie-pipe");
+        let movie = dir.join("movie.mp4");
+        std::fs::write(&movie, b"a movie").unwrap();
+        assert!(movie_stamp(&movie).is_some());
+        std::fs::remove_file(&movie).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&movie).status().is_ok_and(|s| s.success());
+        assert!(made || !cfg!(target_os = "linux"), "mkfifo failed");
+        if made {
+            // On a worker, so an open that waits for a writer fails the test instead of hanging the suite.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let at = movie.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(movie_stamp(&at));
+            });
+            let stamp = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the stamp waited on the pipe");
+            assert!(stamp.is_none());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

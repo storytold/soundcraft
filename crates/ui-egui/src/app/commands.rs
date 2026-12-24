@@ -235,6 +235,9 @@ impl SoundApp {
             }
             return r;
         }
+        if crate::export::is_detached(id) {
+            return self.run_detached_export(id, &params);
+        }
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {
