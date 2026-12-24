@@ -1358,6 +1358,30 @@ fn gain_of(plugin: &mut dyn soundcraft_dsp::Plugin) -> f32 {
     io[0][32]
 }
 
+/// A CLAP or VST3 plugin gets the parameters stored beside its state with a block. That is no change by the user either.
+#[test]
+fn a_refused_state_is_kept_when_playing_gives_the_plugin_its_stored_parameters() {
+    use soundcraft_model::Insert;
+    clap_fixture::fixture_dir();
+    let (_, mut audio, tx) = tone_session();
+    let mut s = (*audio.session).clone();
+    let t = s.tracks[0].id;
+    let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+    ins.set_state_bytes(&[0xff; 16]);
+    ins.params.insert("7".into(), 0.5);
+    s.tracks[0].mixer.inserts[0] = Some(ins);
+    let mut side = Side::new(48_000.0, channel().1);
+    let made = side.prepare(&s, &StateGenerations::new());
+    side.editors.insert((t, 0), Box::new(Window));
+    side.open_editor((t, 0)).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), made, None)).unwrap();
+    audio.fill(&mut [0.0; 1_024], 2);
+    assert_eq!(side.states.get_mut(&(t, 0)).unwrap().save_state(), Some(gain_state(0.5)));
+    assert!(side.capture_states().is_empty(), "only played");
+    side.states.insert((t, 0), Box::new(|| Some(gain_state(1.5))));
+    assert_eq!(side.capture_states(), vec![(t, 0, gain_state(1.5))], "the user's");
+}
+
 /// FredApps' case on #659: a slot's instance held state A, was edited to B (read back and stored),
 /// and then another insert's state A is copied onto the slot. The copy must win: the slot gets an
 /// instance playing A, and the next read stores A, not B, though A is a state it held before.

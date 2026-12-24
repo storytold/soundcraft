@@ -7,7 +7,7 @@ use super::{
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
 use soundcraft_dsp::offline::LiveKernel;
 use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
-use soundcraft_model::TrackKind;
+use soundcraft_model::{TrackKind, TrackPlugins};
 use std::sync::{Mutex, TryLockError, Weak};
 
 /// How the audio output is doing, for the UI.
@@ -1494,6 +1494,19 @@ pub(crate) struct Opened {
     edited: bool,
 }
 
+/// Gives a plugin that refused its stored state the parameters stored beside it, before the audio thread has it. CLAP and
+/// VST3 plugins take them with a block only. So its state is the one it plays with before its editor can open, and any
+/// other state after that is the user's work.
+fn play_stored_params(plugin: &mut dyn Plugin, s: &Session, spec: &soundcraft_mix::InstanceSpec) {
+    let slot = u8::try_from(spec.slot).unwrap_or(soundcraft_model::INSTRUMENT_AUTO_SLOT);
+    if let Some(ins) = s.track(spec.track).and_then(|t| t.plugin_at(slot)) {
+        for (id, value) in &ins.params {
+            plugin.set_param(id, *value);
+        }
+    }
+    plugin.process(&mut vec![vec![0.0; BLOCK]; spec.ch], BLOCK);
+}
+
 /// UI-thread bookkeeping of the third-party instances the audio thread holds.
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
@@ -1896,6 +1909,9 @@ impl Side {
             }
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
             if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {
+                if refused_state {
+                    play_stored_params(&mut *plugin, s, &spec);
+                }
                 slot.editor = plugin.editor();
                 slot.state = plugin.state_reader();
                 slot.refused = refused_state;
