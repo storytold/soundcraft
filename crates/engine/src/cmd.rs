@@ -26,6 +26,10 @@ pub(crate) mod impulse;
 mod impulse_library;
 mod instrument;
 mod midi;
+pub(crate) mod midi_clipboard;
+mod midi_overlaps;
+mod midi_range;
+mod midi_set;
 mod mix;
 pub(crate) mod more_util;
 mod options;
@@ -88,7 +92,7 @@ mod panic_probe {
 #[cfg(test)]
 pub(crate) use clap::leave_out_system_plugin_folders;
 pub use clip_more::is_looped;
-pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
+pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 pub use file::bounce_job;
 pub(crate) use impulse_library::Run as ImpulseRun;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
@@ -189,6 +193,10 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(midi_range::specs());
+        v.extend(midi_clipboard::specs());
+        v.extend(midi_overlaps::specs());
+        v.extend(midi_set::specs());
         v.extend(steps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
