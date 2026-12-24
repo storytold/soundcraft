@@ -127,6 +127,24 @@ fn publish_take(_: &Path) -> Result<Option<Link>, EngineError> {
     Ok(None)
 }
 
+/// Takes that got their names in their Media Folder ahead of being placed ([`publish_takes`]), by
+/// the names they were recorded under.
+#[derive(Default)]
+pub struct PublishedTakes(std::collections::HashMap<PathBuf, Result<Option<Link>, EngineError>>);
+
+/// Gives `takes` their names in their Media Folder, which reads each of those files whole for its
+/// digest: slow for a long take, so an app does it off its UI thread and hands the result to
+/// [`finish_recording_published`]. Other takes are left as they are.
+pub fn publish_takes(takes: &[(TrackId, PathBuf)]) -> PublishedTakes {
+    PublishedTakes(takes.iter().map(|(_, path)| (path.clone(), publish_take(path))).collect())
+}
+
+/// How many bytes [`publish_takes`] has to read for `takes`.
+pub fn bytes_to_publish(takes: &[(TrackId, PathBuf)]) -> u64 {
+    let managed = takes.iter().filter(|(_, path)| take_file(path).1);
+    managed.filter_map(|(_, path)| super::file_stamp(path).ok().flatten()).map(|(len, _)| len).sum()
+}
+
 /// The most samples (frames × channels) one take file recorded at `rate` holds in a session at
 /// `session_rate`, so that each file can be placed and the saved session opened again: no more
 /// than an import ([`MAX_IMPORT_SAMPLES`]), and, when the take is converted to the session's rate,
@@ -153,7 +171,7 @@ pub struct PlacedRecording {
 /// no clip (a loop take stopped before the middle of its first pass, or one whose file could not
 /// be read) adds no step.
 pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> PlacedRecording {
-    add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[]).recording()
+    add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[], PublishedTakes::default()).recording()
 }
 
 /// A take file that couldn't be read as its take was placed, which ended that take there.
@@ -175,7 +193,7 @@ pub(crate) fn place_recording_reporting(
     takes: Vec<(TrackId, PathBuf)>,
     placed: &[PathBuf],
 ) -> (Vec<soundcraft_model::ClipId>, Vec<Unread>) {
-    let placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, placed);
+    let placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, placed, PublishedTakes::default());
     (placed.clips, placed.unread)
 }
 
@@ -196,7 +214,18 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// from because the pre-roll, a punch or a loop keeps none of it isn't one of them, nor is one
 /// whose placed files recovery couldn't tell from the rest (one kept in memory, or a loop pass).
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
-    let mut placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[]);
+    finish_recording_published(e, plan, takes, PublishedTakes::default())
+}
+
+/// [`finish_recording_keeping`], for takes [`publish_takes`] was given first: none of those files
+/// is read whole here for its digest.
+pub fn finish_recording_published(
+    e: &mut Engine,
+    plan: &Recording,
+    takes: Vec<(TrackId, PathBuf)>,
+    published: PublishedTakes,
+) -> (PlacedRecording, Option<Recording>) {
+    let mut placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[], published);
     let unused = std::mem::take(&mut placed.unused);
     let retry = std::mem::take(&mut placed.retry);
     let placed = placed.recording();
@@ -237,7 +266,7 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
 /// `pass` (loop recording), a take becomes one clip per complete pass plus a final partial pass
 /// past its midpoint (at most 1000), each pass after the first on a new playlist.
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, start, takes, pass, None, &[]).clips
+    add_recording_in(e, start, takes, pass, None, &[], PublishedTakes::default()).clips
 }
 
 /// What [`add_recording_in`] placed and left.
@@ -263,7 +292,8 @@ impl Placed {
 /// [`add_recording`] with an optional selection: a punch cuts each clip to it, so the material
 /// around the punch isn't overwritten; a loop's passes start at it, after any pre-roll. Also
 /// returns the files of the takes nothing was placed from, whose files could all be read.
-/// The files in `placed` are already in the session ([`place_recording_reporting`]).
+/// The files in `placed` are already in the session ([`place_recording_reporting`]); those in
+/// `published` have their names in their Media Folder already, or were refused one.
 fn add_recording_in(
     e: &mut Engine,
     start: Samples,
@@ -271,6 +301,7 @@ fn add_recording_in(
     pass: Option<Samples>,
     punch: Option<Range>,
     placed: &[PathBuf],
+    mut published: PublishedTakes,
 ) -> Placed {
     let before = e.session_arc();
     let hz = e.session().sample_rate.hz();
@@ -318,7 +349,7 @@ fn add_recording_in(
             }
             // A take that can't be named in its Media Folder is kept like any unsaved audio, read
             // from where it is.
-            let link = publish_take(&path).unwrap_or_else(|err| {
+            let link = published.0.remove(&path).unwrap_or_else(|| publish_take(&path)).unwrap_or_else(|err| {
                 e.message(format!("{}: save the session to keep this recording, which couldn't be finished there ({err})", path.display()));
                 None
             });

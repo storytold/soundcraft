@@ -87,6 +87,9 @@ impl SoundApp {
         } else {
             crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)
         };
+        if recording {
+            self.say_again_once_placed();
+        }
     }
 
     /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
@@ -102,6 +105,12 @@ impl SoundApp {
             }
             return;
         };
+        self.input_failed(trouble);
+    }
+
+    /// What [`Self::watch_input`] does once the input can't go on.
+    pub(super) fn input_failed(&mut self, trouble: Trouble) {
+        let recording = self.engine.transport.recording;
         if recording {
             self.stop_play_unasked();
         }
@@ -118,6 +127,9 @@ impl SoundApp {
         } else {
             crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
         };
+        if recording {
+            self.say_again_once_placed();
+        }
     }
 
     /// Reopen the audio devices, keeping a take in progress.

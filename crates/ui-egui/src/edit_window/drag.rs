@@ -595,7 +595,19 @@ fn grabbed_first(s: &Session, clips: &[ClipId], from: TrackId) -> Vec<ClipId> {
     v
 }
 
+/// The clips already in the places a clip drag would land on.
+fn clips_under(s: &Session, drag: &ClipDrag) -> Vec<ClipId> {
+    ghost_landings(drag)
+        .filter_map(|(clip, track, start)| Some((s.track(track)?, Range::new(start, start.saturating_add(clip.length)))))
+        .flat_map(|(track, landing)| track.clips().iter().filter(move |c| Range::new(c.start, c.end()).overlaps(&landing)).map(|c| c.id))
+        .collect()
+}
+
 fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
+    // Before the drop is checked: a take placed as the clips land could change where they fit, or
+    // lie where they land, where the ghost never showed it.
+    let under = app.finishing.is_some().then(|| clips_under(app.engine.session(), drag));
+    app.finish_waiting_pass();
     let (plan, delta, from, to) = (&drag.plan, drag.delta, drag.from, drag.to);
     let s = app.engine.session();
     // Treat a structural change as a cancelled drag. The engine skips missing or locked
@@ -616,6 +628,7 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
         // The clips around the landing may have changed too (a Shuffle slot moves with them):
         // the drop has to land where the ghost was drawn, or not at all.
         || move_landings(plan, delta, drag.copy) != move_landings(&build_plan(s, &plan.clips, false, (from, to), drag.grab_at), delta, drag.copy)
+        || under.is_some_and(|under| under != clips_under(s, drag))
     {
         refuse_drop(app, crate::localization::text("The drop was cancelled: the clips changed while you dragged them.").to_owned());
         return;
