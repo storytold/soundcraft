@@ -21,7 +21,8 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         // The bars fill the window's width: room for the options on one line in English.
         .default_width(364.0)
         .show(ctx, |ui| {
-            let flags = app.engine.session().edit.flags.clone();
+            let flags = &app.engine.session().edit.flags;
+            let flags: std::collections::BTreeSet<String> = flags.iter().filter(|f| !f.starts_with(soundcraft_mix::SETTLED_FLAG)).cloned().collect();
             let expanded = flags.contains("view.transport.expanded");
             bar("Transport controls").show(ui, |ui, _| {
                 for (icon, cmd) in [

@@ -40,9 +40,15 @@ pub struct ClapPlugin {
     /// CLAP id of each `info.params` entry (same order).
     ids: Vec<u32>,
     values: Vec<f32>,
+    /// Whether each of `values` came from the plugin (read at creation or after a state load, or
+    /// set by us). One the plugin could not report holds the reported default for display, and
+    /// `param` does not pass it off as the plugin's own value.
+    known: Vec<bool>,
     /// Pending events, kept sorted by time (stable for equal times). Fixed capacity during
     /// processing; offline instances reserve all listed parameters before preparation.
     queue: Vec<Event>,
+    /// A parameter value did not reach the plugin: the queue was full, or it failed to process.
+    param_lost: bool,
     inputs: PortBuffers,
     outputs: PortBuffers,
     in_main: Option<usize>,
@@ -65,13 +71,17 @@ pub struct ClapPlugin {
 impl ClapPlugin {
     pub(crate) fn new(inst: Instance, info: &'static PluginInfo) -> ClapPlugin {
         let ids: Vec<u32> = info.params.iter().map(|p| p.id.parse::<u32>().unwrap_or(u32::MAX)).collect();
-        let values = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map_or(p.default, |v| p.clamp(v as f32))).collect();
+        let read: Vec<Option<f32>> = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map(|v| p.clamp(v as f32))).collect();
+        let known = read.iter().map(Option::is_some).collect();
+        let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
         ClapPlugin {
             inst,
             info,
             ids,
             values,
+            known,
             queue: Vec::with_capacity(EVENT_CAP),
+            param_lost: false,
             inputs: PortBuffers::new(&[], 0),
             outputs: PortBuffers::new(&[], 0),
             in_main: None,
@@ -90,13 +100,15 @@ impl ClapPlugin {
 
     /// Re-reads every parameter value from the plugin (after a state load).
     fn refresh_values(&mut self) {
-        for ((v, p), id) in self.values.iter_mut().zip(self.info.params).zip(&self.ids) {
+        for (((v, k), p), id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
             if let Some(x) = self.inst.param_value(*id) {
                 *v = p.clamp(x as f32);
+                *k = true;
             }
         }
         // Pending changes from before the load would undo it.
         self.queue.retain(|e| !matches!(e, Event::Param { .. }));
+        self.param_lost = false;
     }
 
     /// Queues an event other than a note release; see [`push_event`]. A note played while the plugin is off
@@ -105,7 +117,10 @@ impl ClapPlugin {
         if starts_note(&e) && self.inst.is_off() {
             return;
         }
-        push_event(&mut self.queue, e, false);
+        let param = matches!(e, Event::Param { .. });
+        if !push_event(&mut self.queue, e, false) {
+            self.param_lost |= param;
+        }
     }
 }
 
@@ -367,12 +382,21 @@ impl Plugin for ClapPlugin {
         if admission == ParamAdmission::Accepted {
             *slot = v;
         }
+        if admission == ParamAdmission::Accepted
+            && let Some(k) = self.known.get_mut(i)
+        {
+            *k = true;
+        }
         admission
+    }
+
+    fn has_params_set(&self) -> bool {
+        !self.param_lost && !self.queue.iter().any(|e| matches!(e, Event::Param { .. }))
     }
 
     fn param(&self, id: &str) -> Option<f32> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
-        self.values.get(i).copied()
+        self.known.get(i).copied().unwrap_or(false).then(|| self.values.get(i).copied()).flatten()
     }
 
     fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
@@ -445,7 +469,8 @@ impl Plugin for ClapPlugin {
                     transport: self.transport.as_ref(),
                 },
             );
-            self.queue.drain(..k);
+            let params = self.queue.drain(..k).filter(|e| matches!(e, Event::Param { .. })).count();
+            self.param_lost |= r.is_err() && params > 0;
             self.steady = self.steady.saturating_add(i64::try_from(n).unwrap_or(0));
             match (r, self.out_main) {
                 (Ok(_), Some(p)) => {
@@ -565,6 +590,10 @@ struct ClapEditor {
 }
 
 impl PluginEditor for ClapEditor {
+    fn edits_come_with_a_block(&self) -> bool {
+        true
+    }
+
     fn has_window(&self) -> bool {
         self.window
     }

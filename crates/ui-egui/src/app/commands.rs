@@ -319,6 +319,7 @@ impl SoundApp {
                     && v[result] == true
                 {
                     self.queue_restored_send_pre_fader(&before);
+                    self.show_restored_values(&before);
                     self.announce_restored_group_suspension(&before);
                 }
                 #[cfg(any(unix, windows))]

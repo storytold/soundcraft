@@ -1333,13 +1333,17 @@ fn shared_free_slot<'a>(tracks: impl Iterator<Item = &'a soundcraft_model::Track
     free.iter().position(|n| *n == best)
 }
 
-/// The plugin with its default parameters and any `params` given, checked before anything changes.
+/// The plugin with any `params` given, checked before anything changes, on top of its default
+/// parameters for a built-in one. A hosted plugin keeps its own initial state for the rest: the
+/// defaults it reports need not be what it loads with (#2681).
 /// `at` is the one track and slot it goes to; parameter text is then parsed by the live instance
 /// there when the app has the same plugin loaded. Many tracks have no single instance to ask.
 fn new_insert(e: &mut Engine, p: &Value, info: &soundcraft_dsp::PluginInfo, rate: f32, at: Option<(TrackId, usize)>) -> Result<Insert> {
     let mut ins = Insert::new(info.id);
-    for pi in info.params {
-        ins.params.insert(pi.id.to_string(), pi.default);
+    if !soundcraft_mix::is_third_party(info.id) {
+        for pi in info.params {
+            ins.params.insert(pi.id.to_string(), pi.default);
+        }
     }
     if let Some(params) = p.get("params") {
         let obj = params.as_object().ok_or_else(|| bad("mix.insert", "`params` must be an object"))?;
@@ -2224,7 +2228,8 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
-/// The static (non-automated) value of a parameter on a track.
+/// The static (non-automated) value of a parameter on a track. A plugin parameter the insert
+/// does not store uses the default the plugin reports. That default is not written onto the plugin.
 pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
     match param {
         AutoParam::Volume => tr.mixer.volume_db,

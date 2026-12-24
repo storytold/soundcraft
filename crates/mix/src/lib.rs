@@ -79,6 +79,7 @@ mod overview;
 mod pan;
 mod routing;
 mod send_automation;
+mod settled;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
 #[cfg(target_arch = "wasm32")]
@@ -110,6 +111,7 @@ pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 use routing::{processing_order, solo_muted_tracks, structure_fingerprint};
 pub use routing::{reads_bus, solo_mutes};
+pub use settled::{LiveValues, SETTLED_FLAG, note_settled, settled_flag, settled_values};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
@@ -376,6 +378,17 @@ impl MixEngine {
         self.synced = (usize::MAX, usize::MAX, usize::MAX);
     }
 
+    /// Sends a plugin its own value of a parameter the session no longer stores. A plugin whose
+    /// window shares its values with this instance can have one that was set and undone before the
+    /// next block, so no session this engine rendered held it. Does not allocate.
+    pub fn give_own(&mut self, track: TrackId, slot: usize, id: &str) {
+        let Some(strip) = self.strips.get_mut(&track) else { return };
+        let live = if slot == INSTRUMENT_SLOT { strip.instrument.as_mut() } else { strip.plugins.get_mut(slot).and_then(Option::as_mut) };
+        if let Some(live) = live {
+            strip::give_own(live, id);
+        }
+    }
+
     /// Instances taken out of service since the last call (drop them off the audio thread).
     /// Does not allocate.
     pub fn take_retired(&mut self) -> Vec<Box<dyn Plugin>> {
@@ -568,6 +581,7 @@ impl MixEngine {
             mb,
             external: self.external,
             offline: self.offline,
+            session: s,
             adopt: &mut self.adopt,
             unload: &self.unload,
             retired: &mut self.retired,
@@ -629,7 +643,7 @@ impl MixEngine {
                     Some(i) if slot.as_ref().is_none_or(|p| p.id != i.plugin || p.ch != ch) || cx.waiting(t.id, idx) => {
                         let old = slot.take();
                         cx.retire(old);
-                        *slot = cx.make(t.id, idx, i, ch);
+                        *slot = cx.make(t, idx, i, ch);
                     }
                     None => {
                         let old = slot.take();
@@ -648,7 +662,7 @@ impl MixEngine {
             {
                 let old = strip.instrument.take();
                 cx.retire(old);
-                strip.instrument = want.and_then(|i| cx.make(t.id, INSTRUMENT_SLOT, i, ich));
+                strip.instrument = want.and_then(|i| cx.make(t, INSTRUMENT_SLOT, i, ich));
                 strip.sample = None;
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.

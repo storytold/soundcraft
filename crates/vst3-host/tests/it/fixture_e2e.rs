@@ -4,7 +4,9 @@
 
 use soundcraft_dsp::{Category, ParamAdmission, Taper, Unit};
 
-use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
+use crate::common::{
+    fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, set_fixture_gain_hidden, set_fixture_gain_shown_doubled, take_fixture_calls,
+};
 
 fn id_of(name: &str) -> String {
     let found = soundcraft_vst3_host::scan_paths(&[fixture_dir().to_path_buf()]);
@@ -239,6 +241,7 @@ fn at_a_shared_sample_the_later_of_host_value_and_controller_wins() {
     let mut p = prepared_gain();
     p.midi(0, [0xB0, 5, 32]);
     assert!(p.set_param("7", 2.0));
+    assert!(!p.moved_by_midi(0));
     let out = gain_block(&mut p);
     assert!((out[0] - 2.0).abs() < 1e-6, "the newer host value lost to an older controller point: {}", out[0]);
     assert!((gain_block(&mut p)[63] - 2.0).abs() < 1e-6, "the host value did not stay");
@@ -246,6 +249,7 @@ fn at_a_shared_sample_the_later_of_host_value_and_controller_wins() {
     let mut p = prepared_gain();
     assert!(p.set_param("7", 2.0));
     p.midi(0, [0xB0, 5, 32]);
+    assert!(p.moved_by_midi(0));
     let out = gain_block(&mut p);
     assert!((out[0] - cc).abs() < 1e-6, "the newer controller point lost to an older host value: {}", out[0]);
     assert!((gain_block(&mut p)[63] - cc).abs() < 1e-6, "the older host value came back");
@@ -578,6 +582,76 @@ fn reactivate_sends_every_parameter_again_when_the_plugin_forgot_them() {
     p.reactivate().unwrap();
     assert_eq!(block(&mut p), 1.5, "the saved value was queued again after the plugin reset itself");
     set_fixture_activation_mode(false, false);
+}
+
+/// The plugin's own value of a parameter it can't report (here from its saved state) survives
+/// `prepare` and `reactivate`: neither sends the reported default over it. A value the session
+/// sets is sent as usual.
+#[test]
+fn a_value_the_plugin_cannot_report_is_not_replaced_by_its_default() {
+    use soundcraft_dsp::Plugin;
+    let mut p = fixture_gain();
+    p.set_param("7", 1.5);
+    assert_eq!(block(&mut p), 1.5);
+    let state = p.save_state().unwrap();
+    set_fixture_gain_hidden(true);
+    let mut p = fixture_gain();
+    assert!(p.load_state(&state));
+    assert_eq!(p.param("7"), None, "the plugin reports no gain");
+    p.prepare(44_100.0, 256, 2);
+    assert_eq!(block(&mut p), 1.5, "after prepare");
+    p.reactivate().unwrap();
+    assert_eq!(block(&mut p), 1.5, "after reactivate");
+    p.set_param("7", 0.5);
+    p.reactivate().unwrap();
+    assert_eq!(block(&mut p), 0.5, "the session's value is sent again");
+    set_fixture_gain_hidden(false);
+}
+
+/// A plugin that shows another value than it saved plays what it saved: neither `prepare` nor
+/// `reactivate` sends the shown value back. One the session sets is sent, also again.
+#[test]
+fn a_value_shown_other_than_saved_is_not_sent_back() {
+    use soundcraft_dsp::Plugin;
+    let mut p = fixture_gain();
+    p.set_param("7", 0.5);
+    block(&mut p);
+    let state = p.save_state().unwrap();
+    set_fixture_gain_shown_doubled(true);
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Gain")).unwrap();
+    assert!(p.load_state(&state));
+    assert_eq!(p.param("7"), Some(1.0), "the plugin shows twice the gain");
+    p.prepare(44_100.0, 256, 2);
+    assert_eq!(block(&mut p), 0.5, "after prepare");
+    p.reactivate().unwrap();
+    assert_eq!(block(&mut p), 0.5, "after reactivate");
+    assert!(p.has_params_set());
+    p.set_param("7", 1.5);
+    p.prepare(44_100.0, 256, 2);
+    assert!(!p.has_params_set(), "it waits for a block");
+    assert_eq!(block(&mut p), 1.5, "the session's value");
+    assert!(p.has_params_set());
+    set_fixture_gain_shown_doubled(false);
+}
+
+/// A value read before a state load says nothing about the loaded state: when the plugin no longer
+/// reports the parameter, the old value is not sent over the loaded one.
+#[test]
+fn a_value_the_plugin_stops_reporting_after_a_state_load_is_not_sent_again() {
+    use soundcraft_dsp::Plugin;
+    let mut p = fixture_gain();
+    p.set_param("7", 1.5);
+    block(&mut p);
+    let state = p.save_state().unwrap();
+    let mut p = fixture_gain();
+    p.set_param("7", 0.5);
+    assert_eq!(block(&mut p), 0.5);
+    set_fixture_gain_hidden(true);
+    assert!(p.load_state(&state));
+    assert_eq!(p.param("7"), None, "the plugin reports no gain");
+    p.reactivate().unwrap();
+    assert_eq!(block(&mut p), 1.5, "the loaded value");
+    set_fixture_gain_hidden(false);
 }
 
 /// The resend after a reactivation is the host value written before a controller point that came

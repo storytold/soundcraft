@@ -55,7 +55,7 @@ const BLOCK: usize = 512;
 #[cfg(test)]
 const OLD_SESSIONS: usize = 16;
 
-pub use callback::AudioHealth;
+pub use callback::{AudioHealth, OwnValues};
 /// The realtime audio thread marker lives in the mix engine, which renders every strip on the
 /// marked thread itself; the cpal callbacks here set it.
 pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
@@ -67,7 +67,7 @@ mod stream;
 
 use callback::{AudioState, Fault, PublicationSlot, Side, take_meter_snapshot};
 #[cfg(test)]
-use callback::{STALL, copy_meter_snapshot};
+use callback::{OPENING, STALL, copy_meter_snapshot};
 #[cfg(not(target_arch = "wasm32"))]
 use callback::{guarded_block, stalled};
 #[cfg(test)]
@@ -189,6 +189,8 @@ enum Cmd {
     Auditions(Auditions),
     /// Start the loudness measurement of the main mix again from nothing.
     ResetLoudness,
+    /// The session no longer stores this parameter: its plugin gets its own value again.
+    GiveOwn(TrackId, usize, &'static str),
 }
 
 struct Shared {
@@ -382,14 +384,34 @@ impl Player {
     /// [`Player::with_config`] for a session whose plugin slots have state generations already
     /// (see [`Player::update_session`]), so its instances aren't made again on the next update.
     pub fn with_generations(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
-        Player::open(Arc::clone(&session), cfg).started(session, gens)
+        Player::in_place_of(OwnValues::default(), session, gens, cfg)
+    }
+
+    /// [`Player::with_generations`], for a player that replaces the one `before` is from
+    /// ([`Player::own_values`]).
+    pub fn in_place_of(before: OwnValues, session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
+        Player::open(Arc::clone(&session), cfg).started_after(before, session, gens)
     }
 
     /// Hand the player the session it starts with, whose plugin slots are at `gens`.
     fn started(self, session: Arc<Session>, gens: &StateGenerations) -> Player {
+        self.started_after(OwnValues::default(), session, gens)
+    }
+
+    /// [`Player::started`], for a player that replaces the one `before` is from.
+    fn started_after(self, before: OwnValues, session: Arc<Session>, gens: &StateGenerations) -> Player {
+        self.side().before = before;
         // Hand the initial session's third-party plugins over.
         self.update_session(session, gens);
+        self.side().before.owed.clear();
         self
+    }
+
+    /// The values the plugins had of their own before any stored one was sent to them. The plugins of
+    /// the next player are made from settings that hold the stored ones, so they can't tell, and
+    /// Undo of a knob's first move goes back to them.
+    pub fn own_values(&self) -> OwnValues {
+        self.side().own_values()
     }
 
     /// How much of each device callback's time the render takes, and how many were late
@@ -605,7 +627,7 @@ impl Player {
             }
             let late = self.late.lock().unwrap_or_else(PoisonError::into_inner).take();
             match late {
-                Some(Late::Here(tried @ Tried::Opened(_))) => Some(Player::on(tried, &session).started(session, gens)),
+                Some(Late::Here(tried @ Tried::Opened(_))) => Some(Player::on(tried, &session).started_after(self.own_values(), session, gens)),
                 _ => None,
             }
         }
@@ -841,6 +863,12 @@ impl Player {
         self.side().capture_states_checked()
     }
 
+    /// The stored values this slot's instance had played with when its state was last read, which
+    /// that state then holds (`mix.insert_state`'s `values`).
+    pub fn captured_values(&self, track: TrackId, slot: usize) -> Vec<(&'static str, f32)> {
+        self.side().captured_values((track, slot))
+    }
+
     /// The plugins that said their state changed since the last call, so the session can keep
     /// changes made only in plugin editors.
     pub fn changed_states(&self) -> Vec<(TrackId, usize)> {
@@ -858,13 +886,7 @@ impl Player {
     pub fn idle(&self) -> Vec<EditorEdit> {
         let mut side = self.side();
         side.collect_garbage();
-        let mut out = Vec::new();
-        for (&(t, slot), e) in side.editors.iter_mut() {
-            for (id, v) in e.idle() {
-                out.push((t, slot, id, v));
-            }
-        }
-        out
+        side.editor_edits()
     }
 
     /// True when the plugin in this slot has an editor window. Handles without one (Audio Units,
@@ -931,6 +953,33 @@ impl Player {
     /// no editor, or it can't show a value the host gives it (`PluginEditor::shows_host_values`).
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
         self.side().editor_set_param((track, slot), id, value)
+    }
+
+    /// [`Player::editor_set_param`] for a value Undo or Redo brought back: what the plugin moves with
+    /// it doesn't count as an edit, unless its window is open.
+    pub fn editor_restore_param(&self, track: TrackId, slot: usize, id: &str, value: f32) {
+        self.side().editor_restore_param((track, slot), id, value);
+    }
+
+    /// Gives the plugin in this slot its own value of a parameter back, once Undo or Redo took the
+    /// stored one out of the session: the plugin may have it from its window or our sliders already,
+    /// while the audio thread never saw it stored.
+    pub fn give_own_param(&self, track: TrackId, slot: usize, id: &'static str) {
+        let gone = self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed);
+        let mut side = self.side();
+        if gone && let Some(generation) = side.generation((track, slot)) {
+            // Nothing takes it any more: the plugin of the next player gets it.
+            side.before.owed.push((track, slot, generation, id));
+            return;
+        }
+        side.seal_publication();
+        let _ = self.tx.send(Cmd::GiveOwn(track, slot, id));
+    }
+
+    /// Tells the player that a value of the plugin in this slot was just set in SoundCraft's own panel,
+    /// so the others it moves count as edits. [`Player::editor_set_param`] does this by itself.
+    pub fn value_set(&self, track: TrackId, slot: usize) {
+        self.side().value_set((track, slot));
     }
 
     /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it

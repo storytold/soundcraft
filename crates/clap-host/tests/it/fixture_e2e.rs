@@ -12,7 +12,7 @@ const SYNTH: &str = "clap:org.soundcraft.test.synth";
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
     let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 8);
+    assert_eq!(found.len(), 10);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
     assert_eq!(g.vendor, "SoundCraft tests");
@@ -105,6 +105,22 @@ fn gain_processes_audio_and_follows_params() {
     p.prepare(f32::NAN, 0, 0);
     let mut io = vec![vec![0.1f32; 8]];
     p.process(&mut io, 8);
+}
+
+/// A value counts as the plugin's once a block took it there, not while it waits for one, also when
+/// playback starts elsewhere meanwhile.
+#[test]
+fn a_value_is_set_once_a_block_took_it_to_the_plugin() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    assert!(p.has_params_set(), "none was given");
+    p.prepare(44_100.0, 256, 2);
+    let mut io = vec![vec![0.5f32; 64], vec![0.5f32; 64]];
+    p.set_param("7", 2.0);
+    p.reset();
+    assert!(!p.has_params_set());
+    p.process(&mut io, 64);
+    assert!(p.has_params_set() && io[0][63] == 1.0, "{}", io[0][63]);
 }
 
 #[test]

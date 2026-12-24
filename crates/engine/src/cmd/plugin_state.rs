@@ -15,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Store Plugin State",
         menu: &[],
         shortcut: None,
-        params: "{track, slot: index from 0 | letter from \"a\" | \"instrument\", state: base64 | null, generation?: n, params?: {id: number}} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and neither it nor `params` is stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. `params` keys are parameter ids as strings (a numeric hosted id is written as its decimal text); unknown ids and non-finite values are errors, values are clamped and rounded like mix.insert_params. Unlike mix.insert_params, a key is only the exact id and a value only a number, never a name or text: this is the app's capture path, which has both; names and text go through mix.insert_params. The state is not undoable and not journaled (states can be large). `params`, when a value changes, is stored in that same edit as one undo step and is not journaled.",
+        params: "{track, slot: index from 0 | letter from \"a\" | \"instrument\", state: base64 | null, generation?: n, values?: {id: number}, params?: {id: number}} → {bytes, stored}. With `generation` (the live instance's, as the player reports it) the state is what that instance holds, and neither it nor `params` is stored if the slot has since been given another state; without it the state replaces the slot's and the player loads it into a new instance. `values`, used only with `generation`, are the stored values that instance had played with when its state was read (as the player reports them): the session notes that the state holds those that are still stored, and an instance made from it later is not sent them again. `params` keys are parameter ids as strings (a numeric hosted id is written as its decimal text); unknown ids and non-finite values are errors, values are clamped and rounded like mix.insert_params. Unlike mix.insert_params, a key is only the exact id and a value only a number, never a name or text: this is the app's capture path, which has both; names and text go through mix.insert_params. The state is not undoable and not journaled (states can be large). `params`, when a value changes, is stored in that same edit as one undo step and is not journaled.",
         enabled: has_tracks,
         run: insert_state,
         journal: false,
@@ -142,6 +142,16 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
     if echo.is_some_and(|g| g != e.state_generation(key.0, key.1)) {
         return Ok(json!({"bytes": n, "stored": false}));
     }
+    let values = match p.get("values") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(v)) => (echo.is_some() && state.is_some()).then_some(v),
+        Some(_) => return Err(bad(CMD, "`values` must be an object")),
+    };
+    // The note that the state holds them, once it is stored.
+    let settled = |s: &soundcraft_model::Session| {
+        let values = values?;
+        soundcraft_mix::settled_flag(s, t, key.1, |id| values.get(id)?.as_f64().map(|v| v as f32))
+    };
     let writes = param_writes(e, t, slot, p)?;
     // Plugins report changes that leave their state as it was: don't modify the session for those.
     // A held parameter that actually moved is part of the same edit, so it does not publish a
@@ -152,13 +162,16 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         (state_matches(stored, state.as_deref()) && !params_changed, params_changed)
     };
     if unchanged {
+        if let Some(flag) = settled(e.session()) {
+            soundcraft_mix::note_settled(e.session_mut(), &flag);
+        }
         if echo.is_none() {
             e.replace_plugin_state(key.0, key.1);
         }
         return Ok(json!({"bytes": n, "stored": true}));
     }
     let undo = params_changed.then(|| e.session_arc());
-    {
+    let settled = {
         let s = e.session_mut();
         let ins = insert_mut(s, t, slot).ok_or_else(|| bad(CMD, "empty slot"))?;
         for (k, v) in &writes {
@@ -168,7 +181,8 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(bytes) => ins.set_state_bytes(bytes),
             None => ins.state = None,
         }
-    }
+        settled(s).inspect(|flag| soundcraft_mix::note_settled(s, flag))
+    };
     if let Some(mut before) = undo {
         // State is not undoable. Put the bytes just stored on the snapshot undo will restore, so
         // undo keeps the captured state and only restores the parameters. A merge already holds
@@ -180,6 +194,9 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
                     Some(bytes) => ins.set_state_bytes(bytes),
                     None => ins.state = None,
                 }
+            }
+            if let Some(flag) = &settled {
+                soundcraft_mix::note_settled(s, flag);
             }
         };
         if !e.update_merge_snapshot(apply_state) {

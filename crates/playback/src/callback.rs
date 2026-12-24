@@ -155,7 +155,7 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
-    fn new(
+    pub(crate) fn new(
         session: Arc<Session>,
         instances: Vec<PreparedInstance>,
         failed: Vec<(TrackId, usize)>,
@@ -410,6 +410,11 @@ impl AudioState {
                     let k = if crate::audition::before(self.audition_from, cut) { d.min(self.mix.audition.len()) } else { 0 };
                     self.mix.audition.drain(..k);
                     self.audition_from = self.audition_from.wrapping_add(k);
+                }
+                Cmd::GiveOwn(track, slot, id) => {
+                    // The plugin may have come with a session taken just before this.
+                    self.finish_publication_sync();
+                    self.mix.give_own(track, slot, id);
                 }
                 Cmd::Publish(slot) => self.pending_publication = Some(slot),
                 #[cfg(test)]
@@ -1513,16 +1518,27 @@ pub(crate) struct Side {
     /// audio itself, since another session can have other audio under the same source id.
     impulses: HashMap<(TrackId, usize), std::sync::Weak<soundcraft_model::SourceAudio>>,
     /// The state generation each slot's instance was made for (see [`StateGenerations`]).
-    made_for: HashMap<(TrackId, usize), u64>,
+    pub(crate) made_for: HashMap<(TrackId, usize), u64>,
     /// Session sample rate the instances were prepared for.
     rate: f32,
     /// Editor handles of the live instances.
     pub(crate) editors: HashMap<(TrackId, usize), Box<dyn PluginEditor>>,
+    /// When each editor's reports are edits (see [`Side::editor_edits`]).
+    pub(crate) heard: HashMap<(TrackId, usize), Heard>,
     /// State readers of the live instances.
     pub(crate) states: BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
     /// Instances that refused their stored state: saves keep that state until the plugin's editor
     /// is opened.
     pub(crate) refused: HashSet<(TrackId, usize)>,
+    /// Which stored values the live instances have.
+    pub(crate) values: HashMap<(TrackId, usize), Arc<soundcraft_mix::LiveValues>>,
+    /// What each of those said right before its state was last read.
+    captured: HashMap<(TrackId, usize), Vec<(&'static str, f32)>>,
+    /// The values of instances that went, until the audio thread let go of them too: it must not
+    /// be the one to free them.
+    old_values: Vec<Arc<soundcraft_mix::LiveValues>>,
+    /// The own values of the instances that went, here and in the player before this one: Undo can bring a slot back.
+    pub(crate) before: OwnValues,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     #[cfg(test)]
     old_sessions: Option<Receiver<Arc<Session>>>,
@@ -1538,7 +1554,81 @@ pub(crate) struct Side {
     failed: Vec<(TrackId, usize)>,
 }
 
+/// How long after a plugin's window opens its reports are still the plugin's own.
+pub(crate) const OPENING: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long after a value is set from here the plugin may report others that moved with it.
+const AFTER_SET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What tells the edits made in one editor from what its plugin reports by itself.
+#[derive(Default)]
+pub(crate) struct Heard {
+    pub(crate) opened: Option<std::time::Instant>,
+    was_open: bool,
+    was_settled: bool,
+    pub(crate) set: Option<std::time::Instant>,
+    /// A value was set and nothing was read since: a frame can come later than `AFTER_SET`.
+    set_unread: bool,
+    /// The window closed without a last report, and the plugin hands its edits over with a block:
+    /// while the transport is stopped the next one can be a long time off.
+    closed_unread: bool,
+}
+
+type OwnKey = (TrackId, usize, u64);
+
+/// Instances that went whose own values are kept, more than Undo has steps by default: a player lives
+/// through many songs.
+const MAX_GONE: usize = 1024;
+
+/// The own values of a player's plugins, for the player that replaces it: see [`super::Player::own_values`].
+/// By slot and the state generation its instance was made for.
+#[derive(Default, Clone)]
+pub struct OwnValues {
+    of: HashMap<OwnKey, (String, Arc<soundcraft_mix::LiveValues>)>,
+    /// Those of `of`, the one that went last at the end.
+    order: std::collections::VecDeque<OwnKey>,
+    /// Asked for while the output was gone, so no plugin got them (see [`super::Player::give_own_param`]).
+    pub(crate) owed: Vec<(TrackId, usize, u64, &'static str)>,
+}
+
+impl OwnValues {
+    fn keep(&mut self, (key, values): (OwnKey, (String, Arc<soundcraft_mix::LiveValues>))) {
+        if self.of.insert(key, values).is_some() {
+            self.order.retain(|k| *k != key);
+        }
+        self.order.push_back(key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has(&self, key: OwnKey) -> bool {
+        self.of.contains_key(&key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.of.len().max(self.order.len())
+    }
+
+    fn drop_oldest(&mut self) {
+        while self.order.len() > MAX_GONE
+            && let Some(key) = self.order.pop_front()
+        {
+            self.of.remove(&key);
+        }
+    }
+}
+
 impl Side {
+    pub(crate) fn own_values(&self) -> OwnValues {
+        let mut all = self.before.clone();
+        self.values.keys().filter_map(|&key| self.own_of(key)).for_each(|own| all.keep(own));
+        all
+    }
+
+    fn own_of(&self, key: (TrackId, usize)) -> Option<(OwnKey, (String, Arc<soundcraft_mix::LiveValues>))> {
+        let ((id, ..), v) = (self.shadow.get(&key)?, self.values.get(&key)?);
+        Some(((key.0, key.1, self.made_for.get(&key).copied().unwrap_or(0)), (id.clone(), Arc::clone(v))))
+    }
+
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
             shadow: HashMap::new(),
@@ -1546,8 +1636,13 @@ impl Side {
             made_for: HashMap::new(),
             rate,
             editors: HashMap::new(),
+            heard: HashMap::new(),
             states: BTreeMap::new(),
             refused: HashSet::new(),
+            values: HashMap::new(),
+            captured: HashMap::new(),
+            old_values: Vec::new(),
+            before: OwnValues::default(),
             garbage,
             #[cfg(test)]
             old_sessions: None,
@@ -1576,6 +1671,7 @@ impl Side {
                 drop(p);
             }
         }
+        self.old_values.retain(|v| Arc::strong_count(v) > 1);
         #[cfg(test)]
         if let Some(rx) = &self.old_sessions {
             rx.try_iter().for_each(drop);
@@ -1593,11 +1689,18 @@ impl Side {
     }
 
     pub(crate) fn forget(&mut self, key: (TrackId, usize)) {
+        if let Some(own) = self.own_of(key) {
+            self.before.keep(own);
+            self.before.drop_oldest();
+        }
         self.shadow.remove(&key);
         self.impulses.remove(&key);
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
+        self.heard.remove(&key);
+        self.old_values.extend(self.values.remove(&key));
+        self.captured.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
             e.close();
         }
@@ -1625,6 +1728,21 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
     out.loudness = source.shown_loudness();
 }
 
+/// Reads a plugin's state, and into `captured` the stored values it holds: those the plugin had
+/// played with before and still has after, as it may be given others meanwhile.
+fn read_state(
+    r: &mut dyn PluginStateReader,
+    values: Option<&Arc<soundcraft_mix::LiveValues>>,
+    captured: &mut Vec<(&'static str, f32)>,
+) -> Option<Vec<u8>> {
+    let played = || values.map(|v| v.played()).unwrap_or_default();
+    *captured = played();
+    let data = r.save_state();
+    let after: HashMap<_, _> = played().into_iter().collect();
+    captured.retain(|(id, v)| after.get(id) == Some(v));
+    data
+}
+
 impl Side {
     pub(crate) fn capture_states(&mut self) -> PluginStates {
         self.capture_states_checked().0
@@ -1633,13 +1751,42 @@ impl Side {
     /// Every live instance's state, and the slots whose instance failed to give one.
     pub(crate) fn capture_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
         let (mut read, mut failed) = (Vec::new(), Vec::new());
-        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)) {
-            match r.save_state() {
-                Some(data) => read.push((t, slot, data)),
-                None => failed.push((t, slot)),
+        for (&key, r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)) {
+            match read_state(r.as_mut(), self.values.get(&key), self.captured.entry(key).or_default()) {
+                Some(data) => read.push((key.0, key.1, data)),
+                None => failed.push(key),
             }
         }
         (read, failed)
+    }
+
+    /// Services the editors; returns the parameter edits made in them since the last call. A plugin
+    /// also reports values nobody turned, as when it loads or builds its window, and taken as edits
+    /// those would replace the ones the session holds. So a report counts only from a window that has
+    /// been open for a moment (or closed since the last one), or just after a value was set from
+    /// here, which can move other parameters of the same plugin.
+    pub(crate) fn editor_edits(&mut self) -> Vec<super::EditorEdit> {
+        let mut out = Vec::new();
+        for (&key, e) in &mut self.editors {
+            let edits = e.idle();
+            let heard = self.heard.entry(key).or_default();
+            let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
+            // A slow first frame of the window can end after `OPENING`: what is read then came during it.
+            let settled = std::mem::replace(&mut heard.was_settled, settled) && settled;
+            let is_open = e.is_open();
+            let set_here = std::mem::take(&mut heard.set_unread) || heard.set.is_some_and(|at| at.elapsed() < AFTER_SET);
+            let from_window = ((is_open || heard.was_open) && settled) || heard.closed_unread;
+            heard.closed_unread = from_window && !is_open && edits.is_empty() && e.edits_come_with_a_block();
+            if from_window || set_here {
+                out.extend(edits.into_iter().map(|(id, v)| (key.0, key.1, id, v)));
+            }
+            heard.was_open = is_open;
+        }
+        out
+    }
+
+    pub(crate) fn captured_values(&self, key: (TrackId, usize)) -> Vec<(&'static str, f32)> {
+        self.captured.get(&key).cloned().unwrap_or_default()
     }
 
     pub(crate) fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
@@ -1650,13 +1797,17 @@ impl Side {
         self.states
             .iter_mut()
             .filter(|(k, _)| !self.refused.contains(*k) && slots.contains(k))
-            .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
+            .filter_map(|(&key, r)| {
+                let data = read_state(r.as_mut(), self.values.get(&key), self.captured.entry(key).or_default())?;
+                Some((key.0, key.1, data))
+            })
             .collect()
     }
 
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
     pub(crate) fn add_editor(&mut self, key: (TrackId, usize), mut e: Box<dyn PluginEditor>) {
         let _ = e.state_changed();
+        self.heard.remove(&key);
         self.editors.insert(key, e);
     }
 
@@ -1665,12 +1816,33 @@ impl Side {
     pub(crate) fn editor_set_param(&mut self, key: (TrackId, usize), id: &str, value: f32) -> bool {
         let Some(e) = self.editors.get_mut(&key) else { return false };
         e.set_param(id, value);
-        e.shows_host_values()
+        let shows = e.shows_host_values();
+        self.value_set(key);
+        shows
+    }
+
+    pub(crate) fn editor_restore_param(&mut self, key: (TrackId, usize), id: &str, value: f32) {
+        if let Some(e) = self.editors.get_mut(&key) {
+            e.set_param(id, value);
+        }
+    }
+
+    /// A value of the plugin at `key` was set from here: what it reports in the next moment moved with it.
+    pub(crate) fn value_set(&mut self, key: (TrackId, usize)) {
+        if self.editors.contains_key(&key) {
+            let heard = self.heard.entry(key).or_default();
+            (heard.set, heard.set_unread) = (Some(std::time::Instant::now()), true);
+        }
     }
 
     pub(crate) fn open_editor(&mut self, key: (TrackId, usize)) -> Result<(), String> {
         let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no editor (or it is not loaded)".to_string())?;
+        let was_open = e.is_open();
         e.open()?;
+        if !was_open {
+            let heard = self.heard.entry(key).or_default();
+            (heard.opened, heard.was_settled, heard.closed_unread) = (Some(std::time::Instant::now()), false, false);
+        }
         self.refused.remove(&key);
         Ok(())
     }
@@ -1797,22 +1969,24 @@ impl Side {
 
     /// `specs`, where a plugin to be made again only because its track has another width goes on from
     /// its settings of now, which the stored state can be behind. Also the stored states those
-    /// replace (`None` for a slot with none), for a plugin that refuses the settings of now.
+    /// replace (`None` for a slot with none), for a plugin that refuses the settings of now, and the
+    /// stored values that are in the settings of now.
     fn with_live_settings(
         &mut self,
         mut specs: Vec<soundcraft_mix::InstanceSpec>,
         gens: &StateGenerations,
-    ) -> (Vec<soundcraft_mix::InstanceSpec>, HashMap<(TrackId, usize), Option<Vec<u8>>>) {
+    ) -> (Vec<soundcraft_mix::InstanceSpec>, HashMap<(TrackId, usize), Replaced>) {
         let mut stored = HashMap::new();
         for spec in &mut specs {
             let key = (spec.track, spec.slot);
+            let mut has = Vec::new();
             let rewidened = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch != spec.ch)
                 && self.made_for.get(&key).copied().unwrap_or(0) == gens.get(&key).copied().unwrap_or(0);
             if rewidened
                 && !self.refused.contains(&key)
-                && let Some(state) = self.states.get_mut(&key).and_then(|r| r.save_state())
+                && let Some(state) = self.states.get_mut(&key).and_then(|r| read_state(r.as_mut(), self.values.get(&key), &mut has))
             {
-                stored.insert(key, spec.state.replace(state));
+                stored.insert(key, Replaced { state: spec.state.replace(state), has });
             }
         }
         (specs, stored)
@@ -1842,13 +2016,29 @@ impl Side {
             // On a rate change the whole old engine goes in the same envelope.
             let was_live = same_rate && same_slot && self.shadow.get(&key).is_some_and(|(_, _, made)| *made);
             let mut made = soundcraft_mix::create_spec_instance(&spec, s, rate, BLOCK);
+            let replaced = stored.get(&key);
+            if let (Some(m), Some(was)) = (&mut made, replaced)
+                && !m.refused_state
+            {
+                m.has(&was.has);
+            }
             if made.as_ref().is_some_and(|m| m.refused_state)
-                && let Some(was) = stored.get(&key)
+                && let Some(was) = replaced
             {
                 // The plugin refused its settings of now: it starts from what the session holds, that
                 // state or, with none, its defaults.
-                let again = soundcraft_mix::InstanceSpec { state: was.clone(), ..spec.clone() };
+                let again = soundcraft_mix::InstanceSpec { state: was.state.clone(), ..spec.clone() };
                 made = soundcraft_mix::create_spec_instance(&again, s, rate, BLOCK).or(made);
+            }
+            if let Some(m) = &mut made {
+                let (id, was) = (spec.id.as_str(), generation);
+                let here = self.shadow.get(&key).filter(|(had, ..)| had == id && self.made_for.get(&key).copied().unwrap_or(0) == was);
+                let before = match here {
+                    Some(_) => self.values.get(&key),
+                    None => self.before.of.get(&(key.0, key.1, was)).filter(|(had, _)| had == id).map(|(_, v)| v),
+                };
+                let owed = self.before.owed.iter().filter(|(t, k, g, _)| (*t, *k, *g) == (key.0, key.1, was)).map(|(.., id)| *id);
+                m.keep_own(s, spec.track, spec.slot, before.map(Arc::as_ref), owed);
             }
             let mut slot = PreparedSlot {
                 key,
@@ -1858,6 +2048,7 @@ impl Side {
                 impulse: impulse.map(Arc::downgrade),
                 editor: None,
                 state: None,
+                values: None,
                 refused: false,
                 active: made.is_some(),
             };
@@ -1865,11 +2056,12 @@ impl Side {
                 plan.failed.push(key);
             }
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
-            if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {
+            if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state, values }) = made {
                 slot.editor = plugin.editor();
                 slot.state = plugin.state_reader();
                 slot.refused = refused_state;
-                plan.instances.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin });
+                slot.values = Some(Arc::clone(&values));
+                plan.instances.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin, values: Some(values) });
             }
             plan.handles.push(slot);
         }
@@ -1894,11 +2086,22 @@ impl Side {
             if let Some(state) = slot.state {
                 self.states.insert(slot.key, state);
             }
+            if let Some(values) = slot.values {
+                self.old_values.extend(self.values.insert(slot.key, values));
+            }
             if slot.refused {
                 self.refused.insert(slot.key);
             }
         }
     }
+}
+
+/// What a plugin's settings of now stand in for: see [`Side::with_live_settings`].
+struct Replaced {
+    /// The state stored for the slot.
+    state: Option<Vec<u8>>,
+    /// The stored values that are in the settings of now.
+    has: Vec<(&'static str, f32)>,
 }
 
 struct PreparedSlots {
@@ -1917,6 +2120,7 @@ struct PreparedSlot {
     impulse: Option<Weak<soundcraft_model::SourceAudio>>,
     editor: Option<Box<dyn PluginEditor>>,
     state: Option<Box<dyn PluginStateReader>>,
+    values: Option<Arc<soundcraft_mix::LiveValues>>,
     refused: bool,
     active: bool,
 }

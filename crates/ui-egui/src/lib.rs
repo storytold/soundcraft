@@ -857,6 +857,9 @@ pub struct SoundApp {
     /// Tests stand in for an editor that shows host values: the corrections it was given.
     #[cfg(test)]
     editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
+    /// The plugin parameters given their own value back, for tests.
+    #[cfg(test)]
+    given_own: Vec<(TrackId, usize, &'static str)>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
     /// Plugin scans started from the native menu bar that have not finished (#2632).

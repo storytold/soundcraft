@@ -1,6 +1,7 @@
+use super::settled::{LiveValues, insert, settled_values};
 use super::strip::strip_channels;
 use super::{Plugin, SampleSource, Session, TrackId, main_channels};
-use soundcraft_model::{Insert, SourceId};
+use soundcraft_model::{AutoParam, INSTRUMENT_AUTO_SLOT, Insert, SourceId};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -78,6 +79,8 @@ pub struct PreparedInstance {
     pub id: String,
     pub ch: usize,
     pub plugin: Box<dyn Plugin>,
+    /// From [`NewInstance::values`]. `None` sends it every stored value.
+    pub values: Option<Arc<LiveValues>>,
 }
 
 /// Every slot of a session whose instance is made off the audio thread in realtime use (hosted
@@ -120,6 +123,43 @@ pub struct NewInstance {
     pub plugin: Box<dyn Plugin>,
     /// The plugin refused the stored state and starts from its defaults.
     pub refused_state: bool,
+    /// Which of the values stored for its slot it has (see [`create_spec_instance`]).
+    pub values: Arc<LiveValues>,
+}
+
+impl NewInstance {
+    /// For one made from another state than the one stored: that state holds these stored values.
+    pub fn has(&mut self, values: &[(&'static str, f32)]) {
+        let values = values.iter().map(|(id, v)| ((*id).to_string(), *v)).collect();
+        self.values = Arc::new(LiveValues::new(self.plugin.info().params, values));
+    }
+
+    /// Notes the plugin's own values, which it gets back when the session no longer stores one. For a
+    /// parameter this slot of `s` stores, its own is the one the instance it replaces had (`before`):
+    /// the state this one was made from can hold the stored value. So it is for one a lane drives. Those
+    /// `owed` that nothing stores now are sent to the plugin.
+    pub fn keep_own(&mut self, s: &Session, track: TrackId, slot: usize, before: Option<&LiveValues>, owed: impl Iterator<Item = &'static str>) {
+        let Some((t, ins)) = s.track(track).and_then(|t| Some((t, insert(t, slot)?))) else { return };
+        for id in owed.filter(|id| !ins.params.contains_key(*id)) {
+            if let Some(v) = before.and_then(|b| b.own(id)) {
+                self.plugin.set_param(id, v);
+            }
+        }
+        let lane_slot = if slot == INSTRUMENT_SLOT { Some(INSTRUMENT_AUTO_SLOT) } else { u8::try_from(slot).ok() };
+        let driven =
+            |id: &str| t.automation.iter().any(|l| matches!(&l.param, AutoParam::Plugin { slot, param } if Some(*slot) == lane_slot && param == id));
+        if let Some(values) = Arc::get_mut(&mut self.values) {
+            values.note_own(self.plugin.as_ref(), |id| ins.params.contains_key(id) || driven(id), before);
+        }
+    }
+
+    /// Notes which of the values stored for this slot of `s` the plugin has from the state stored
+    /// there, which it was made from.
+    pub(crate) fn settle(&mut self, s: &Session, track: TrackId, slot: usize) {
+        if !self.refused_state {
+            self.values = Arc::new(LiveValues::new(self.plugin.info().params, settled_values(s, track, slot)));
+        }
+    }
 }
 
 /// Creates a plugin (built-in or hosted), restores `state` (if any) and prepares it. Expensive
@@ -135,6 +175,9 @@ pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, 
     if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
         let response = super::midi::PoolSample(Arc::clone(audio));
         made.plugin.load_impulse(Some(&response as &dyn SampleSource));
+    }
+    if spec.state.is_some() {
+        made.settle(s, spec.track, spec.slot);
     }
     Some(made)
 }
@@ -158,7 +201,8 @@ pub(crate) fn create_instance_for(
         log::warn!("{id}: the plugin did not accept its stored state");
     }
     plugin.prepare(sample_rate, max_block, ch);
-    Some(NewInstance { plugin, refused_state })
+    let values = Arc::new(LiveValues::new(plugin.info().params, Vec::new()));
+    Some(NewInstance { plugin, refused_state, values })
 }
 
 /// How often a strip's plugins were taken out of the signal path for putting out NaN or infinity.

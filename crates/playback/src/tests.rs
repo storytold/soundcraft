@@ -825,7 +825,12 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
     let (gtx, grx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(soundcraft_model::Session::default()), 48_000.0, gtx);
     let plugin = soundcraft_dsp::create("gain").unwrap();
-    tx.send(Cmd::Session(Arc::clone(&s), vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin }], None)).unwrap();
+    tx.send(Cmd::Session(
+        Arc::clone(&s),
+        vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin, values: None }],
+        None,
+    ))
+    .unwrap();
     let mut out = vec![0.0f32; 256];
     st.fill(&mut out, 2);
     assert!(grx.try_recv().is_err(), "nothing retired yet");
@@ -836,7 +841,14 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
     // A sample-rate change rebuilds the engine without dropping plugins on this thread.
     tx.send(Cmd::Session(
         Arc::clone(&s),
-        vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin: soundcraft_dsp::create("gain").unwrap() }],
+        vec![PreparedInstance {
+            track: t,
+            slot: 1,
+            id: "clap:test.fake".into(),
+            ch: 2,
+            plugin: soundcraft_dsp::create("gain").unwrap(),
+            values: None,
+        }],
         None,
     ))
     .unwrap();
@@ -1123,6 +1135,72 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
     assert_eq!(*closed.lock().unwrap(), Some(std::thread::current().id()), "closed on the dropping thread, before the audio side goes");
 }
 
+/// An editor that reports an edit at every poll.
+struct Reports(bool);
+
+impl PluginEditor for Reports {
+    fn open(&mut self) -> Result<(), String> {
+        self.0 = true;
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.0 = false;
+    }
+    fn is_open(&self) -> bool {
+        self.0
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        vec![("7".into(), 0.5)]
+    }
+}
+
+#[test]
+fn only_an_open_editor_makes_edits() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    side.add_editor(k, Box::new(Reports(false)));
+    assert!(side.editor_edits().is_empty(), "values the plugin was given");
+    side.open_editor(k).unwrap();
+    assert!(side.editor_edits().is_empty(), "reported while its window opens");
+    opened_a_while_ago(&mut side, k);
+    assert_eq!(side.editor_edits(), vec![(k.0, k.1, "7".to_string(), 0.5)]);
+    side.open_editor(k).unwrap();
+    assert_eq!(side.editor_edits().len(), 1, "raising the open window doesn't start over");
+    side.editors.get_mut(&k).unwrap().close();
+    assert_eq!(side.editor_edits().len(), 1, "the last ones, made before it closed");
+    assert!(side.editor_edits().is_empty());
+
+    side.open_editor(k).unwrap();
+    opened_a_while_ago(&mut side, k);
+    assert_eq!(side.editor_edits().len(), 1);
+    side.add_editor(k, Box::new(Reports(false)));
+    assert!(side.editor_edits().is_empty(), "a new instance in the slot: the open window was another's");
+}
+
+#[test]
+fn a_value_set_from_here_can_move_others_of_a_closed_editor() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    side.add_editor(k, Box::new(Reports(false)));
+    side.editor_restore_param(k, "3", 1.0);
+    assert!(side.editor_edits().is_empty(), "not what moves with a value Undo brought back");
+    side.editor_set_param(k, "3", 1.0);
+    assert_eq!(side.editor_edits(), vec![(k.0, k.1, "7".to_string(), 0.5)]);
+    side.editor_set_param(k, "3", 1.0);
+    side.heard.get_mut(&k).unwrap().set = std::time::Instant::now().checked_sub(OPENING * 2);
+    assert_eq!(side.editor_edits().len(), 1, "also when the next frame is a long time off");
+    assert!(side.editor_edits().is_empty(), "a while later it speaks for itself again");
+    side.value_set(k);
+    assert_eq!(side.editor_edits().len(), 1, "also when the value goes another way, as an instrument's does");
+    side.value_set((TrackId(2), 0));
+    assert_eq!(side.heard.len(), 1, "a slot without an editor has nothing to report");
+}
+
+fn opened_a_while_ago(side: &mut Side, k: (TrackId, usize)) {
+    side.heard.get_mut(&k).unwrap().opened = std::time::Instant::now().checked_sub(OPENING * 2);
+    side.editor_edits();
+}
+
 #[test]
 fn a_refused_state_is_kept_until_the_editor_opens() {
     let mut side = Side::new(48_000.0, channel().1);
@@ -1335,6 +1413,168 @@ fn a_plugin_made_again_at_another_width_keeps_the_settings_it_plays_with() {
         let made = side.prepare(&s, &StateGenerations::from([((t, 0), generation)]));
         assert_eq!(made.len(), 1, "it is made again for the new width");
         assert_eq!(&side.capture_states(), &vec![(t, 0, want.clone())], "generation {generation}");
+    }
+}
+
+/// The knob values that are in the settings of now are not sent to the plugin made again for
+/// another width: sending one can change the sound of a plugin that saves it another way.
+#[test]
+fn a_plugin_made_again_at_another_width_has_the_values_it_played_with() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+    ins.set_state_bytes(&gain_state(0.5));
+    ins.params.insert("7".into(), 1.5);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let gens = StateGenerations::from([((t, 0), 1)]);
+    let has = |side: &Side| side.values.get(&(t, 0)).unwrap().played();
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &gens, None));
+    assert!(has(&side).is_empty(), "the stored state is from before the knob was turned");
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    for _ in 0..4 {
+        st.fill(&mut [0.0; 2 * BLOCK], 2);
+    }
+    assert_eq!(has(&side), [("7", 1.5)]);
+    s.track_mut(t).unwrap().format = ChannelFormat::Mono;
+    assert!(side.publish_session(&tx, Arc::new(s), &gens, None));
+    assert_eq!(has(&side), [("7", 1.5)], "made again, from the settings of now");
+}
+
+/// Those settings can hold another value than the one stored, as one automation left there: the
+/// plugin made again is still sent the stored one, although the session notes that the state it
+/// stores holds that.
+#[test]
+fn a_plugin_made_again_at_another_width_is_sent_the_stored_value_automation_moved_it_from() {
+    use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut mix = soundcraft_mix::MixEngine::new(48_000.0, 64);
+    mix.set_external_instances(true);
+    let mut out = vec![vec![0.0_f32; 64]; 2];
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+    ins.set_state_bytes(&gain_state(0.5));
+    ins.params.insert("7".into(), 0.5);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let flag = soundcraft_mix::settled_flag(&s, t, 0, |_| Some(0.5)).unwrap();
+    soundcraft_mix::note_settled(&mut s, &flag);
+    let mut play = |side: &mut Side, s: &soundcraft_model::Session| {
+        mix.adopt(side.prepare(s, &StateGenerations::new()));
+        mix.sync(s);
+        mix.render(s, 0, 64, &mut out);
+        side.capture_states()
+    };
+    let mut lane = AutomationLane::new(AutoParam::Plugin { slot: 0, param: "7".into() });
+    lane.set_point(0, 1.5);
+    s.track_mut(t).unwrap().automation = vec![lane];
+    assert_eq!(play(&mut side, &s), vec![(t, 0, gain_state(1.5))], "automation moves the plugin");
+    s.track_mut(t).unwrap().automation.clear();
+    s.track_mut(t).unwrap().format = ChannelFormat::Mono;
+    assert_eq!(play(&mut side, &s), vec![(t, 0, gain_state(0.5))], "the stored value is back");
+}
+
+/// A plugin inserted, moved from its window and undone before the next callback has its own value too.
+#[test]
+fn a_first_move_undone_in_the_callback_that_brings_the_plugin_goes_back() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    struct Windowed(Arc<Mutex<f32>>);
+    impl Plugin for Windowed {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            soundcraft_dsp::plugin_info("gain").unwrap()
+        }
+        fn prepare(&mut self, _sr: f32, _mb: usize, _ch: usize) {}
+        fn reset(&mut self) {}
+        fn set_param(&mut self, _id: &str, v: f32) -> bool {
+            *self.0.lock().unwrap() = v;
+            true
+        }
+        fn param(&self, _id: &str) -> Option<f32> {
+            Some(0.5)
+        }
+        fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {}
+    }
+    for one_callback in [false, true] {
+        let (tx, rx) = channel();
+        let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, channel().0);
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.fake"));
+        let has = Arc::new(Mutex::new(0.5));
+        let plugin = Box::new(Windowed(Arc::clone(&has)));
+        let made = PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 2, plugin, values: None };
+        let publication = callback::Publication::new(Arc::new(s), vec![made], Vec::new(), Vec::new(), None);
+        tx.send(Cmd::Publish(Arc::new(Mutex::new(publication)))).unwrap();
+        if !one_callback {
+            st.fill(&mut [0.0; 2 * BLOCK], 2);
+        }
+        *has.lock().unwrap() = -7.0;
+        tx.send(Cmd::GiveOwn(t, 0, "gain")).unwrap();
+        st.fill(&mut [0.0; 2 * BLOCK], 2);
+        assert_eq!(*has.lock().unwrap(), 0.5, "one callback: {one_callback}");
+    }
+}
+
+/// The first move of a knob, then the audio device opened again (twice) or another width: the new
+/// instance is made from settings that hold the moved value, and Undo still gives the plugin the
+/// value it had before. So it does when the device was gone at the move and nothing played it.
+#[test]
+fn a_first_move_undone_after_the_plugin_was_made_again_goes_back_to_its_own_value() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (own, moved) = (gain_state(0.5), gain_state(1.5));
+    for (case, (reopened, played)) in [(true, true), (true, false), (false, true)].into_iter().enumerate() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let gens = StateGenerations::from([((t, 0), 1)]);
+        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        ins.set_state_bytes(&own);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let insert = |s: &mut Session, f: &dyn Fn(&mut Insert)| f(s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap());
+        let open = || {
+            let ((tx, rx), (gtx, grx)) = (channel(), channel());
+            (tx, Side::new(48_000.0, grx), AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx))
+        };
+        let block = |st: &mut AudioState| (0..2).for_each(|_| st.fill(&mut [0.0; 2 * BLOCK], 2));
+        let (mut tx, mut side, mut st) = open();
+        side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+        block(&mut st);
+        insert(&mut s, &|i| i.params.extend([("7".into(), 1.5)]));
+        if played {
+            side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            block(&mut st);
+            assert_eq!(side.capture_states(), [(t, 0, moved.clone())], "case {case}: moved");
+        }
+        if reopened {
+            insert(&mut s, &|i| i.set_state_bytes(&moved));
+            for _ in 0..2 {
+                let before = side.own_values();
+                (tx, side, st) = open();
+                side.before = before;
+                side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+                side.before = OwnValues::default();
+                block(&mut st);
+            }
+        } else {
+            s.track_mut(t).unwrap().format = ChannelFormat::Mono;
+            side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+            block(&mut st);
+        }
+        assert_eq!(side.capture_states(), [(t, 0, moved.clone())], "case {case}: made again");
+        // As the window does on Undo.
+        insert(&mut s, &|i| i.params.clear());
+        tx.send(Cmd::GiveOwn(t, 0, "7")).unwrap();
+        side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        block(&mut st);
+        assert_eq!(side.capture_states(), [(t, 0, own.clone())], "case {case}: undone");
     }
 }
 
@@ -3943,6 +4183,79 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
     assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
 }
 
+/// Reports once, from what happens while its window is first drawn.
+struct Burst(bool, Vec<(String, f32)>);
+
+impl PluginEditor for Burst {
+    fn open(&mut self) -> Result<(), String> {
+        self.0 = true;
+        self.1 = vec![("7".into(), 1.0)];
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.0 = false;
+    }
+    fn is_open(&self) -> bool {
+        self.0
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        std::mem::take(&mut self.1)
+    }
+}
+
+#[test]
+fn reports_from_a_slow_first_frame_of_a_window_are_not_edits() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    side.add_editor(k, Box::new(Burst(false, Vec::new())));
+    side.open_editor(k).unwrap();
+    side.heard.get_mut(&k).unwrap().opened = std::time::Instant::now().checked_sub(OPENING * 2);
+    assert!(side.editor_edits().is_empty(), "reported while its window opened, read late");
+}
+
+#[test]
+fn an_edit_handed_over_after_the_window_closed_still_counts() {
+    let k = (TrackId(1), 0);
+    for with_a_block in [true, false] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let late = Arc::new(Mutex::new(Vec::new()));
+        side.add_editor(k, Box::new(Late(false, late.clone(), with_a_block)));
+        let report = |v: f32| late.lock().unwrap().push(("7".to_string(), v));
+        side.open_editor(k).unwrap();
+        opened_a_while_ago(&mut side, k);
+        side.editors.get_mut(&k).unwrap().close();
+        for _ in 0..3 {
+            assert!(side.editor_edits().is_empty(), "stopped: nothing handed over yet");
+        }
+        report(0.25);
+        assert_eq!(side.editor_edits().len(), usize::from(with_a_block), "playing again");
+        report(1.0);
+        assert!(side.editor_edits().is_empty(), "what follows is its own");
+    }
+}
+
+/// Reports what the test puts in; the last field says whether it does so with a block, as CLAP does.
+struct Late(bool, Arc<Mutex<Vec<(String, f32)>>>, bool);
+
+impl PluginEditor for Late {
+    fn open(&mut self) -> Result<(), String> {
+        self.0 = true;
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.0 = false;
+    }
+    fn is_open(&self) -> bool {
+        self.0
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        std::mem::take(&mut *self.1.lock().unwrap())
+    }
+    fn edits_come_with_a_block(&self) -> bool {
+        self.2
+    }
+}
+
 /// Stands in for an open output stream: `closed` turns true when the player lets go of it.
 struct HeldStream(Arc<AtomicBool>);
 
@@ -4065,6 +4378,48 @@ fn an_output_that_answers_late_is_taken_up_then() {
     assert!(player.late_output(session, &Default::default()).is_none());
     drop(player);
     assert!(!closed.load(Ordering::Relaxed), "the stream belongs to the new player");
+}
+
+/// A knob's first move while the device still keeps the player waiting: Undo gives the plugin its own value back on the
+/// device too.
+#[test]
+fn a_first_move_undone_after_the_late_device_took_over_goes_back_to_its_own_value() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (own, moved) = (gain_state(0.5), gain_state(1.5));
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let gens = StateGenerations::from([((t, 0), 1)]);
+    let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+    ins.set_state_bytes(&own);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let (tried, rx, gtx) = opened_output(&Arc::new(AtomicBool::new(false)));
+    let (release, held) = channel::<()>();
+    let waiting = Player::open_within(Arc::new(s.clone()), SHORT_LIMIT, &Default::default(), move || {
+        let _ = held.recv();
+        tried
+    })
+    .started(Arc::new(s.clone()), &gens);
+
+    let insert = |s: &mut Session, f: &dyn Fn(&mut Insert)| f(s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap());
+    insert(&mut s, &|i| i.params.extend([("7".into(), 1.5)]));
+    waiting.update_session(Arc::new(s.clone()), &gens);
+    insert(&mut s, &|i| i.set_state_bytes(&moved));
+    drop(release);
+    let late = within_five_seconds(|| waiting.late_output(Arc::new(s.clone()), &gens)).expect("the device answered");
+    drop(waiting);
+    let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+    let mut block = || (0..2).for_each(|_| st.fill(&mut [0.0; 2 * BLOCK], 2));
+    block();
+    assert_eq!(late.side().capture_states(), [(t, 0, moved)], "made from what the session holds");
+
+    // As the window does on Undo.
+    insert(&mut s, &|i| i.params.clear());
+    late.tx.send(Cmd::GiveOwn(t, 0, "7")).unwrap();
+    late.update_session(Arc::new(s), &gens);
+    late.tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    block();
+    assert_eq!(late.side().capture_states(), [(t, 0, own)], "undone");
 }
 
 #[test]
@@ -4473,4 +4828,158 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
     st.fill(&mut [0.0; 256], 2);
     side.collect_garbage();
     assert_eq!(old.strong_count(), 0, "idle collection owns reclamation");
+}
+
+/// The first move of a knob, then the plugin is taken out, or replaced by a preset, and Undo brings it back: made from
+/// settings that hold the moved value. The next Undo takes the move back, and the plugin has the value it had before.
+#[test]
+fn a_first_move_undone_after_the_plugin_was_taken_out_and_back_goes_back_to_its_own_value() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (own, moved) = (gain_state(0.5), gain_state(1.5));
+    let mut seen = Vec::new();
+    for preset in [false, true] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let gens = StateGenerations::from([((t, 0), 1)]);
+        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        ins.set_state_bytes(&own);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let ((tx, rx), (gtx, grx)) = (channel(), channel());
+        let mut side = Side::new(48_000.0, grx);
+        let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+        let block = |st: &mut AudioState| (0..2).for_each(|_| st.fill(&mut [0.0; 2 * BLOCK], 2));
+        side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        block(&mut st);
+        s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().params.insert("7".into(), 1.5);
+        side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+        block(&mut st);
+        assert_eq!(side.capture_states(), [(t, 0, moved.clone())], "moved");
+        // The window stores the settings of a plugin that is about to go.
+        s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().set_state_bytes(&moved);
+        let (mut without, mut other) = (s.clone(), gens.clone());
+        if preset {
+            without.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().set_state_bytes(&gain_state(1.0));
+            other.insert((t, 0), 2);
+        } else {
+            without.track_mut(t).unwrap().mixer.inserts[0] = None;
+        }
+        side.publish_session(&tx, Arc::new(without), &other, None);
+        block(&mut st);
+        side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+        block(&mut st);
+        assert_eq!(side.capture_states(), [(t, 0, moved.clone())], "back");
+        // As the window does on Undo.
+        s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().params.clear();
+        tx.send(Cmd::GiveOwn(t, 0, "7")).unwrap();
+        side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+        block(&mut st);
+        seen.push(side.capture_states() == [(t, 0, own.clone())]);
+    }
+    assert_eq!(seen, [true, true], "has its own value (taken out and back, preset and back)");
+}
+
+/// A player lives through many songs: what it keeps of the plugins that went has a limit, and the
+/// one that went last is still there.
+#[test]
+fn the_values_of_plugins_that_went_do_not_pile_up() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+    ins.set_state_bytes(&gain_state(0.5));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let (tx, _rx) = channel();
+    let mut side = Side::new(48_000.0, channel().1);
+    side.publish_session(&tx, Arc::new(s), &StateGenerations::default(), None);
+    let values = Arc::clone(&side.values[&(t, 0)]);
+    let mut kept = 0;
+    for generation in 0..3000 {
+        side.shadow.insert((t, 0), ("clap:org.soundcraft.test.gain".into(), 2, true));
+        side.values.insert((t, 0), Arc::clone(&values));
+        side.made_for.insert((t, 0), generation);
+        side.forget((t, 0));
+        assert!(side.before.has((t, 0, generation)));
+        kept = kept.max(side.before.len());
+    }
+    assert!(kept < 3000 && !side.before.has((t, 0, 0)));
+}
+
+/// Undo of a knob's first move while the output device is gone: nothing plays there to take the value
+/// back, so the plugin of the next player gets it.
+#[test]
+fn a_first_move_undone_while_the_device_is_gone_goes_back_on_the_next_one() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (own, moved) = (gain_state(0.5), gain_state(1.5));
+    for undone in [true, false] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let gens = StateGenerations::from([((t, 0), 1)]);
+        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        ins.set_state_bytes(&own);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let insert = |s: &mut Session, f: &dyn Fn(&mut Insert)| f(s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap());
+        let (tried, _rx, _gtx) = opened_output(&Arc::new(AtomicBool::new(false)));
+        let first = Player::on(tried, &Arc::new(s.clone())).started(Arc::new(s.clone()), &gens);
+        insert(&mut s, &|i| i.set_state_bytes(&moved));
+        insert(&mut s, &|i| i.params.extend([("7".into(), 1.5)]));
+        first.update_session(Arc::new(s.clone()), &gens);
+        first.fault.gone.store(true, Ordering::Relaxed);
+        // As the window does on Undo, and on the Redo after it.
+        let stored = s.track(t).unwrap().mixer.inserts[0].as_ref().unwrap().params.clone();
+        insert(&mut s, &|i| i.params.clear());
+        first.give_own_param(t, 0, "7");
+        if !undone {
+            insert(&mut s, &|i| i.params.clone_from(&stored));
+        }
+
+        let (tried, rx, gtx) = opened_output(&Arc::new(AtomicBool::new(false)));
+        let next = Player::on(tried, &Arc::new(s.clone())).started_after(first.own_values(), Arc::new(s.clone()), &gens);
+        drop(first);
+        let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+        next.tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        (0..2).for_each(|_| st.fill(&mut [0.0; 2 * BLOCK], 2));
+        let expected = if undone { &own } else { &moved };
+        assert_eq!(next.side().capture_states(), [(t, 0, expected.clone())], "undone: {undone}");
+    }
+}
+
+/// Automation moved a knob nothing else set, and the audio device opened again: once the automation is
+/// cleared, the plugin has its own value, not the last automated one its settings hold by then.
+#[test]
+fn a_plugin_made_again_has_its_own_value_once_the_automation_is_cleared() {
+    use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (own, moved) = (gain_state(0.5), gain_state(1.5));
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let gens = StateGenerations::from([((t, 0), 1)]);
+    let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+    ins.set_state_bytes(&own);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let mut lane = AutomationLane::new(AutoParam::Plugin { slot: 0, param: "7".into() });
+    lane.set_point(0, 1.5);
+    s.track_mut(t).unwrap().automation = vec![lane];
+    let open = |before: OwnValues, s: &Session| {
+        let ((tx, rx), (gtx, grx)) = (channel(), channel());
+        let mut side = Side::new(48_000.0, grx);
+        side.before = before;
+        side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        (tx, side, AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx))
+    };
+    let block = |st: &mut AudioState| (0..2).for_each(|_| st.fill(&mut [0.0; 2 * BLOCK], 2));
+    let (_tx, mut side, mut st) = open(OwnValues::default(), &s);
+    block(&mut st);
+    assert_eq!(side.capture_states(), [(t, 0, moved.clone())], "automation moves it");
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().set_state_bytes(&moved);
+    let (tx, mut side, mut st) = open(side.own_values(), &s);
+    block(&mut st);
+    s.track_mut(t).unwrap().automation.clear();
+    side.publish_session(&tx, Arc::new(s), &gens, None);
+    block(&mut st);
+    assert_eq!(side.capture_states(), [(t, 0, own)], "cleared");
 }
