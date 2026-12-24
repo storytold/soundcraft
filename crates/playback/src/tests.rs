@@ -1132,7 +1132,7 @@ fn a_refused_state_is_kept_until_the_plugin_changes_after_its_editor_opened() {
     let live = Arc::clone(&state);
     side.states.insert(k, Box::new(move || Some(live.lock().unwrap().clone())));
     side.editors.insert(k, Box::new(Window));
-    side.refused.insert(k, None);
+    side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
     assert!(side.capture_states().is_empty());
     for _ in 0..2 {
         side.open_editor(k).unwrap();
@@ -1155,6 +1155,9 @@ impl PluginEditor for Reports {
     fn close(&mut self) {}
     fn is_open(&self) -> bool {
         true
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        (id == "tone").then_some(0.25)
     }
     fn idle(&mut self) -> Vec<(String, f32)> {
         std::mem::take(&mut self.0.lock().unwrap())
@@ -1184,7 +1187,7 @@ impl RefusedVst3 {
         side.shadow.insert(Self::SLOT, ("vst3:00000000000000000000000000000001".into(), 2, true));
         side.states.insert(Self::SLOT, Box::new(move || Some(live.lock().unwrap().clone())));
         side.editors.insert(Self::SLOT, Box::new(Reports(Arc::clone(&reports))));
-        side.refused.insert(Self::SLOT, None);
+        side.refused.insert(Self::SLOT, callback::Refused::Unopened(vec!["tone"]));
         side.open_editor(Self::SLOT).unwrap();
         RefusedVst3 { side, state, reports }
     }
@@ -1222,6 +1225,15 @@ fn a_refused_state_is_kept_when_the_editor_reports_a_parameter_that_has_not_chan
     assert_eq!(plugin.saved(vst3_state(b"defaults", b"page 1"), true), None);
 }
 
+/// The editor reports the value a parameter has already, and then the user only turns its page.
+#[test]
+fn a_refused_state_is_kept_when_another_page_follows_a_report_of_the_same_value() {
+    let mut plugin = RefusedVst3::new();
+    plugin.reports.lock().unwrap().push(("tone".into(), 0.25));
+    assert_eq!(plugin.side.edits(), vec![(TrackId(1), 0, "tone".into(), 0.25)]);
+    assert_eq!(plugin.saved(vst3_state(b"defaults", b"page 2"), false), None);
+}
+
 /// Nothing is there to compare later states with, so the user's work must not be left out of saves as unchanged.
 #[test]
 fn a_plugin_that_gives_no_state_as_its_editor_opens_is_read_again_by_saves() {
@@ -1231,7 +1243,7 @@ fn a_plugin_that_gives_no_state_as_its_editor_opens_is_read_again_by_saves() {
     let live = Arc::clone(&state);
     side.states.insert(k, Box::new(move || live.lock().unwrap().clone()));
     side.editors.insert(k, Box::new(Window));
-    side.refused.insert(k, None);
+    side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
     side.open_editor(k).unwrap();
     assert_eq!(side.capture_states_checked(), (Vec::new(), vec![k]), "a save says that it could not be read");
     *state.lock().unwrap() = Some(b"the user's".to_vec());
@@ -1269,7 +1281,7 @@ fn changed_states_are_reported_once_and_read_for_the_session() {
     side.editors.insert((a, 0), Box::new(Dirty(true)));
     side.editors.insert((a, 1), Box::new(Dirty(false)));
     side.editors.insert((b, 0), Box::new(Dirty(true)));
-    side.refused.insert((b, 0), None);
+    side.refused.insert((b, 0), callback::Refused::Unopened(Vec::new()));
     let mut changed = side.changed_states();
     changed.sort();
     assert_eq!(changed, vec![(a, 0), (b, 0)]);
@@ -1462,6 +1474,35 @@ fn a_plugin_made_again_at_another_width_keeps_the_settings_it_plays_with() {
         let made = side.prepare(&s, &StateGenerations::from([((t, 0), generation)]));
         assert_eq!(made.len(), 1, "it is made again for the new width");
         assert_eq!(&side.capture_states(), &vec![(t, 0, want.clone())], "generation {generation}");
+    }
+}
+
+/// What the user changed in a plugin that had refused its stored state goes on when the track's width changes, though no
+/// save has read it yet. A plugin nobody changed gets the stored state again.
+#[test]
+fn a_width_change_keeps_what_was_changed_in_a_plugin_that_refused_its_state() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    for edited in [false, true] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        ins.set_state_bytes(&[0xff; 16]);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let gens = StateGenerations::new();
+        let mut live = side.prepare(&s, &gens).pop().unwrap().plugin;
+        side.editors.insert((t, 0), Box::new(Window));
+        side.open_editor((t, 0)).unwrap();
+        if edited {
+            assert!(live.set_param("7", 1.5));
+            gain_of(live.as_mut());
+        }
+        s.track_mut(t).unwrap().format = ChannelFormat::Mono;
+        let made = side.prepare(&s, &gens);
+        assert_eq!(made.len(), 1);
+        let expected = edited.then(|| (t, 0, gain_state(1.5)));
+        assert_eq!(side.capture_states().pop(), expected, "edited: {edited}");
     }
 }
 

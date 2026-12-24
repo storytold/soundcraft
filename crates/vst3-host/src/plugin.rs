@@ -677,8 +677,10 @@ impl Vst3Editor {
 
 impl PluginEditor for Vst3Editor {
     fn open(&mut self) -> Result<(), String> {
-        // Edits reported before the editor opened (e.g. during setup) are stale.
-        let _ = self.host.take_edits();
+        // Edits reported before the editor opened (e.g. during setup) are stale. One that is only raised can have new ones.
+        if !self.is_open() {
+            let _ = self.host.take_edits();
+        }
         self.link.open(self.info.name)
     }
 

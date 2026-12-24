@@ -155,6 +155,8 @@ impl SoundApp {
         }
         let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested));
         if keep {
+            self.editor_poll_due = true;
+            self.apply_editor_edits();
             self.capture_plugin_states();
             self.write_autosave();
         }

@@ -634,7 +634,7 @@ impl Player {
 
     #[doc(hidden)]
     pub fn set_state_refused(&self, track: TrackId, slot: usize) {
-        self.side().refused.insert((track, slot), None);
+        self.side().refused.insert((track, slot), callback::Refused::Unopened(Vec::new()));
     }
 
     /// Opens the plugin's own editor window. Main thread only.

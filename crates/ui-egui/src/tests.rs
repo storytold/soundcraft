@@ -306,6 +306,23 @@ fn closing_during_a_plugin_editor_gesture_keeps_the_autosave() {
     }
 }
 
+/// The recovery copy kept at the end has what was changed in a plugin's editor since the last poll.
+#[test]
+fn the_final_autosave_includes_an_edit_waiting_in_the_editor() {
+    let (mut app, dir) = app_with_editor_gesture("gesture-last-edit", true);
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+    app.editor_poll_due = false;
+    app.editor_poll_fixture =
+        Some(Box::new(move |_| (vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, "cutoff".into(), 660.0)], Vec::new(), Vec::new())));
+    app.close_autosave();
+    let mut recovered = soundcraft_engine::Engine::default();
+    soundcraft_engine::io::open_session(&mut recovered, app.latest_autosave().unwrap()).unwrap();
+    let instrument = recovered.session().track(keys).unwrap().instrument.as_ref().unwrap();
+    assert_eq!(instrument.params.get("cutoff"), Some(&660.0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Play Edit (`transport.play_selection`) plays a range once, and plays on from an insertion
 /// point instead of playing a single sample and stopping.
 #[test]
