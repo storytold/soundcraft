@@ -1,7 +1,8 @@
 //! A process killed with unsaved work leaves an autosave that the next launch offers, with every
 //! edit made before the kill (#2880, step 5: "however it closes while editing"). The other autosave
 //! tests end by dropping the autosaver, which closes the folder politely; here the OS ends the
-//! process, so the folder's lock and files are exactly what a crash leaves.
+//! process, so the folder's lock and files are exactly what a crash leaves. The kill comes after the
+//! autosave is complete: one in the middle of a write, or edits not yet written, are not covered.
 
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
@@ -84,7 +85,15 @@ fn a_killed_process_leaves_its_unsaved_edits_for_the_next_launch() {
     child.0.kill().unwrap();
     assert!(!child.0.wait().unwrap().success());
 
-    let left = leftovers(&root);
+    // Windows may take a moment to release the locks of a process that has ended.
+    let mut left = leftovers(&root);
+    for _ in 0..50 {
+        if !left.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        left = leftovers(&root);
+    }
     assert_eq!(left.len(), 1, "a killed process's autosave is offered, not held by its dead owner");
     let mut recovered = Engine::default();
     recover(&mut recovered, &left[0]).unwrap();
