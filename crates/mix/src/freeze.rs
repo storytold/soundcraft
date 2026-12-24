@@ -268,7 +268,9 @@ impl FreezeRender {
             let points = plugin_lanes(t).flat_map(|l| l.points.iter().map(|p| p.at)).max().unwrap_or(0);
             // A track of notes plays later than its clips by its MIDI Track Offset.
             let late = super::midi::midi_offset(&session, t).max(0);
-            t.clips().iter().map(Clip::end).max().unwrap_or(0).saturating_add(late).max(points)
+            // One that is frozen plays its render, which may ring long after its clips.
+            let render = frozen_source(&session, t).and_then(|id| session.pool.get(id)).map_or(0, |a| i64::try_from(a.frames()).unwrap_or(i64::MAX));
+            t.clips().iter().map(Clip::end).max().unwrap_or(0).saturating_add(late).max(points).max(render)
         };
         let end = through.iter().filter_map(|id| session.track(*id)).map(last).max().unwrap_or(0);
         if end <= 0 {

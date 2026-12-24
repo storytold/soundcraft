@@ -388,3 +388,27 @@ fn a_missing_plugin_is_noticed_wherever_the_render_plays_it() {
     s.track_mut(vox).unwrap().mixer.sends[0].as_mut().unwrap().target = Route::Bus(elsewhere);
     assert_eq!(left_out(&s), None);
 }
+
+/// A frozen track plays its render in the freeze of its return, and that can go on after a long gap.
+#[test]
+fn a_late_echo_of_a_frozen_track_is_in_the_freeze_of_its_return() {
+    let mut s = Session::default();
+    let hit = source(&mut s, 902, vec![vec![0.01; 24_000]; 2]);
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let verb = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let bus = Route::Bus(s.add_bus("Verb", ChannelFormat::Stereo));
+    s.track_mut(verb).unwrap().mixer.input = bus.clone();
+    let clip = s.new_clip_id();
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = bus;
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(clip, "hit", hit, 0, 0, 24_000));
+    // The render of a plugin with an echo after 9 seconds.
+    let echo = [vec![0.01; 24_000], vec![0.0; 9 * LEN as usize], vec![0.01; 24_000]].concat();
+    let render = source(&mut s, 903, vec![echo; 2]);
+    set_frozen_source(&mut s, t, Some(render));
+    let range = Range::new(0, 11 * LEN);
+    let live = render_range(&s, range, 1024);
+    assert!(live[0][9 * LEN as usize..].iter().any(|x| x.abs() > 0.005));
+    freeze(&mut s, verb);
+    assert!(difference(&live, &render_range(&s, range, 1024)) < 1e-4);
+}
