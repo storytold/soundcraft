@@ -95,6 +95,7 @@ mod tests {
                 tx,
                 side: Arc::new(Mutex::new(Side::new(48_000.0, channel().1))),
                 _stream: None,
+                late: Mutex::new(None),
                 returned: channel().1,
                 clock: None,
                 held: Mutex::new(None),

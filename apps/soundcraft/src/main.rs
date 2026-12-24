@@ -1,6 +1,6 @@
 //! SoundCraft desktop app.
 //!
-//! Usage: `soundcraft [--demo] [--control <port>] [--no-audio] [session.scraft | audio files…]`; `soundcraft --help` lists the flags and `SOUNDCRAFT_CONTROL_PORT`.
+//! Usage: `soundcraft [--demo] [--control <port>] [--no-audio] [--no-update-check] [session.scraft | audio files…]`; `soundcraft --help` lists the flags and `SOUNDCRAFT_CONTROL_PORT`.
 //!
 //! `--control <port>` (or `SOUNDCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server
 //! (`0` picks a free port and prints it): `{"id":1,"method":"ui.inspect","params":{}}` →
@@ -176,9 +176,11 @@ impl eframe::App for App {
         let recovering = self.gpu.is_lost();
         if let Some(app) = self.app.borrow_mut().as_mut() {
             // A recovery close is not the end of the session: the autosave folder stays locked by
-            // this process, plugin hosting stays up, and no update or exit hook runs yet.
+            // this process, plugin hosting stays up, a bounce goes on in the next window, and no
+            // update or exit hook runs yet.
             if !recovering {
                 self.gpu.disarm();
+                finish_bounce(app);
                 app.close_autosave();
             }
             save_prefs(&self.env, &app.ui);
@@ -478,11 +480,21 @@ fn native_options(window_size: [f32; 2], maximized: bool, _forced_x11: bool) -> 
     options
 }
 
+/// Let a bounce that is writing its file finish before this process ends.
+fn finish_bounce(app: &mut SoundApp) {
+    if let Some(mut bounce) = app.bounce.take()
+        && let Err(error) = bounce.wait_for_publication()
+    {
+        log::warn!("bounce publication on exit: {error}");
+    }
+}
+
 /// The final process cleanup after recovery has decided not to open another window in this
 /// process. This is the normal `App::on_exit` cleanup, delayed because recovery closes are not exits.
 /// The session was handed over before ([`SoundApp::hand_over_session`]) or can't be kept.
 fn finish_after_recovery(shared: &SharedApp, env: &Env, logger: Option<&'static logging::AppLogger>) {
     if let Some(app) = shared.borrow_mut().as_mut() {
+        finish_bounce(app);
         save_prefs(env, &app.ui);
         if let Some(logger) = logger {
             logger.report_audio_thread();
@@ -666,6 +678,7 @@ fn main() -> eframe::Result {
     {
         std::process::exit(code);
     }
+    soundcraft_engine::register_plugin_ui_thread();
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     // Keep the application arguments, without the Nightly launch-profile header, for the one
     // graphics-recovery process fallback. That header is reconstructed around them when needed.
@@ -688,7 +701,7 @@ fn main() -> eframe::Result {
     // After the arguments and the logger: reading resolves the settings folder, which creates it,
     // and a malformed switch is logged.
     let env = Env::read();
-    let (demo, no_audio, control_port) = (launch.demo, launch.no_audio, launch.control_port);
+    let (demo, no_audio, no_update_check, control_port) = (launch.demo, launch.no_audio, launch.no_update_check, launch.control_port);
     // A replacement process opens what its parent had open, not the files of the original launch.
     let files = if launch.gpu_restarted { launch.gpu_reopen.into_iter().collect() } else { launch.files };
     // A diagnostic loss per window: each one given is used once, so a recreated window stays up.
@@ -733,7 +746,7 @@ fn main() -> eframe::Result {
     let prefs = load_prefs(&env).unwrap_or_default();
     #[cfg(any(unix, windows))]
     {
-        engine.media_catalog = prefs.media_catalog.clone();
+        engine.set_media_catalog(prefs.media_catalog.clone());
         engine.catalog_index = env.config_dir.as_ref().map(|d| d.join("media-catalog.sqlite"));
     }
     let initial_window = (prefs.window_size, prefs.window_maximized);
@@ -774,7 +787,7 @@ fn main() -> eframe::Result {
         };
         let mut app = SoundApp::new(start.engine, player, services());
         // Nightly is updated by ArtCraft Launcher only, never from inside the app.
-        app.set_startup_update_check(!launch_profile::current().is_nightly());
+        app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());
         app.set_system_fonts(env.system_fonts());
         app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
         app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
