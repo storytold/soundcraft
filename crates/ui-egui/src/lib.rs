@@ -437,6 +437,8 @@ pub(crate) struct WritePass {
     /// What the pass held for a send that another send took the slot of, by track, slot and the generation the send
     /// had: Undo can bring that send back, and the pass then goes on with it.
     pub(crate) parked: std::collections::HashMap<(TrackId, usize, u64), SendPass>,
+    /// Lanes whose ride an edit closed since the last write, and where (see [`SoundApp::close_ride`]).
+    pub(crate) closed: Vec<((TrackId, String), soundcraft_time::Samples)>,
     /// The pass has written a point: the pass and what is dragged during it stay one undo step
     /// until Stop, through rounds where nothing is touched.
     pub(crate) wrote: bool,

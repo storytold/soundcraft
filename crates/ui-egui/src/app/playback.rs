@@ -533,6 +533,7 @@ impl SoundApp {
         if playing && !automation_step_due(pos, self.last_write_at, step) {
             return;
         }
+        self.finish_ended_step();
         let mut from = std::mem::replace(&mut self.last_write_at, if playing { pos } else { i64::MIN });
         self.follow_delays(from);
         if let Some(round) = self.play_loop.filter(|_| playing && from != i64::MIN && pos < from) {
@@ -787,7 +788,7 @@ impl SoundApp {
     pub(crate) fn end_lane(&mut self, key: &(TrackId, String), at: Samples) {
         let (t, param) = key;
         let at = self.heard(*t, param, at);
-        let ours = self.write_pass.lanes_moved.get(key) == Some(&self.lanes_moved(*t, param)) && self.has_last_point(key);
+        let ours = self.is_ours(key);
         if let Some(i) = self.write_pass.returning.iter().position(|r| r.0 == *key) {
             let (_, lane, back) = self.write_pass.returning.remove(i);
             if ours {
@@ -997,6 +998,7 @@ impl SoundApp {
     /// that ride instead of over it, and a span the locate skipped keeps the curve it had.
     fn leave_pass(&mut self, at: Samples) {
         use soundcraft_model::AutomationMode as M;
+        self.finish_ended_step();
         let mut from = std::mem::replace(&mut self.last_write_at, i64::MIN);
         self.follow_delays(from);
         // The loop wrapped since the last write: that round ends at the loop end first.
@@ -1041,7 +1043,7 @@ impl SoundApp {
     /// as it would make one.
     pub(crate) fn close_ride(&mut self) {
         let from = self.last_write_at;
-        if from == i64::MIN || self.engine.merge_key() != Some(PASS) {
+        if from == i64::MIN || self.finish_ended_step() {
             return;
         }
         let pos = self.engine.transport.position;
@@ -1064,13 +1066,56 @@ impl SoundApp {
             if let Some(curve) = self.curve_before(t, &param, at.saturating_add(1)) {
                 self.put_point(t, &param, at.saturating_add(1), curve, i64::MIN);
             }
-            self.write_pass.last.insert((t, param), at);
+            self.write_pass.last.insert((t, param.clone()), at);
+            self.write_pass.closed.push(((t, param), at));
         }
+    }
+
+    /// Something that is no edit (a selection, another tool) ended the pass's undo step since its last
+    /// write, so the next write begins another: the document that one keeps gets the end of the ride
+    /// first. Not as a step, and the next write takes it out again. False when the step goes on.
+    pub(super) fn finish_ended_step(&mut self) -> bool {
+        if self.last_write_at == i64::MIN || self.engine.merge_key() == Some(PASS) {
+            return false;
+        }
+        let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().filter(|key| self.is_ours(key)).cloned().collect();
+        for key in keys {
+            let (t, param) = &key;
+            let Some(after) = self.write_pass.last.get(&key).map(|at| at.saturating_add(1)) else { continue };
+            if let Some(curve) = self.curve_before(*t, param, after)
+                && let Some(p) = soundcraft_model::parse_auto_param(param)
+                && let Some(track) = self.engine.session_mut().track_mut(*t)
+            {
+                track.lane_mut(&p).set_point(after, curve);
+                self.write_pass.closed.push((key, after - 1));
+            }
+        }
+        true
+    }
+
+    /// Takes the steps back that [`Self::close_ride`] made out of the lanes the pass still writes. Call
+    /// before the player gets the session: it plays those lanes, and would jump to the old curve until
+    /// the next write.
+    fn reopen_ride(&mut self) {
+        for (key, at) in std::mem::take(&mut self.write_pass.closed) {
+            if self.write_pass.writing.contains_key(&key)
+                && self.write_pass.last.get(&key) == Some(&at)
+                && self.is_ours(&key)
+                && let Some(held) = self.lane_now(&key).map(|l| l.value_at(at, 0.0))
+            {
+                self.put_point(key.0, &key.1, at.saturating_add(1), held, i64::MIN);
+            }
+        }
+    }
+
+    /// Whether a lane is still the one the pass wrote, with its last point in it.
+    fn is_ours(&self, key: &(TrackId, String)) -> bool {
+        self.write_pass.lanes_moved.get(key) == Some(&self.lanes_moved(key.0, &key.1)) && self.has_last_point(key)
     }
 
     /// Finishes the ride before command `id` becomes an undo step, or before Undo or Redo. For
     /// those two it returns the lanes the pass was writing (see [`Self::rest_if_undone`]).
-    pub(super) fn close_ride_before(&mut self, id: &str) -> Vec<(TrackId, String)> {
+    pub(super) fn close_ride_before(&mut self, id: &str) -> Vec<((TrackId, String), soundcraft_model::AutomationLane)> {
         let history = matches!(id, "edit.undo" | "edit.redo");
         if history || soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable) {
             self.close_ride();
@@ -1078,10 +1123,14 @@ impl SoundApp {
         if history { self.ridden_lanes() } else { Vec::new() }
     }
 
-    /// The lanes the pass has written, as far as its last point is still in them.
-    pub(crate) fn ridden_lanes(&self) -> Vec<(TrackId, String)> {
+    /// The lanes the pass has written, as they are now, as far as its last point is still in them.
+    pub(crate) fn ridden_lanes(&self) -> Vec<((TrackId, String), soundcraft_model::AutomationLane)> {
         let lanes = self.write_pass.writing.keys().chain(self.write_pass.returning.iter().map(|r| &r.0));
-        lanes.filter(|key| self.has_last_point(key)).cloned().collect()
+        lanes.filter(|key| self.has_last_point(key)).filter_map(|key| Some((key.clone(), self.lane_now(key)?.clone()))).collect()
+    }
+
+    fn lane_now(&self, key: &(TrackId, String)) -> Option<&soundcraft_model::AutomationLane> {
+        self.engine.session().track(key.0)?.lane(&soundcraft_model::parse_auto_param(&key.1)?)
     }
 
     fn tracks_in_write(&self) -> std::collections::HashSet<TrackId> {
@@ -1091,20 +1140,21 @@ impl SoundApp {
 
     fn has_last_point(&self, key: &(TrackId, String)) -> bool {
         let last = self.write_pass.last.get(key).copied();
-        let lane = soundcraft_model::parse_auto_param(&key.1).and_then(|p| self.engine.session().track(key.0)?.lane(&p));
-        lane.is_some_and(|l| l.points.iter().any(|p| Some(p.at) == last))
+        self.lane_now(key).is_some_and(|l| l.points.iter().any(|p| Some(p.at) == last))
     }
 
     /// After Undo or Redo: when it took back what the pass wrote to one of the `ridden` lanes, the
     /// pass starts over. Nothing is written until a control is touched again (one still held, once
     /// it is let go and grabbed again), and that is a new undo step.
-    /// Does nothing after another command `id`.
-    pub(crate) fn rest_if_undone(&mut self, id: &str, ridden: &[(TrackId, String)]) {
+    /// After another command `id` the ride goes on.
+    pub(crate) fn rest_if_undone(&mut self, id: &str, ridden: &[((TrackId, String), soundcraft_model::AutomationLane)]) {
         if !matches!(id, "edit.undo" | "edit.redo") {
+            self.finish_ended_step();
             return;
         }
         let in_write = self.tracks_in_write();
-        if ridden.iter().all(|key| self.has_last_point(key)) {
+        // The whole lane: an earlier ride from the same start has points in the same places.
+        if ridden.iter().all(|(key, lane)| self.lane_now(key) == Some(lane)) {
             // A later Undo or Redo can bring a track back to Write: that is no choice to write over it.
             if let Some(resting) = &mut self.write_pass.resting {
                 resting.extend(in_write.into_iter().filter(|t| !self.touched.contains(t)));
@@ -1419,6 +1469,7 @@ impl SoundApp {
                 self.stop_play();
             }
         }
+        self.reopen_ride();
         if !self.meters_live() {
             for d in self.meters.values_mut() {
                 feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
