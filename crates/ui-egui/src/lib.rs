@@ -799,6 +799,8 @@ pub struct SoundApp {
     pub quit_requested: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
+    /// Where playback started, was moved to or came round to: an automation pass writes nothing before it.
+    write_start: Samples,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).
     touched: std::collections::HashSet<TrackId>,
     /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is
