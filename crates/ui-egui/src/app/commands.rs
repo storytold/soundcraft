@@ -143,6 +143,14 @@ impl SoundApp {
         }
     }
 
+    /// After a command that would have replaced the session (`replacing`) failed: the open session stays, and so does
+    /// the take `waiting` to be placed in it.
+    fn keep_waiting_take(&mut self, replacing: bool, waiting: Option<soundcraft_engine::io::Recording>) {
+        if replacing {
+            self.take_plan = waiting;
+        }
+    }
+
     /// Puts a command's error on the status line, where screen readers hear it, and keeps its text when a session
     /// replacement should clear it.
     pub(crate) fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
@@ -389,9 +397,7 @@ impl SoundApp {
                 Ok(v)
             }
             Err(e) => {
-                if replacing {
-                    self.take_plan = waiting_take;
-                }
+                self.keep_waiting_take(replacing, waiting_take);
                 self.show_command_error(id, &e);
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
