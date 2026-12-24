@@ -695,7 +695,8 @@ impl SoundApp {
     /// differ, as one curve can't be right for all of them then.
     fn fader_late(&self, track: TrackId) -> Samples {
         let members = self.engine.session().tracks.iter().filter(|t| t.mixer.vca == Some(track.0) && !t.inactive);
-        let theirs = members.filter_map(|t| self.meter_snapshot.tracks.get(&t.id)).map(|m| m.late.fader);
+        // A member the meters don't know yet (added since the last poll) counts as not late, as `late` has it.
+        let theirs = members.map(|t| self.late(t.id).fader);
         theirs.min().unwrap_or_else(|| self.late(track).fader)
     }
 

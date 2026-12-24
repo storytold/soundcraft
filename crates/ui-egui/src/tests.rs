@@ -601,6 +601,31 @@ fn a_written_point_is_where_the_sound_is_that_the_control_acts_on() {
     assert_eq!(behind(vca, AutoParam::Volume), 200);
 }
 
+/// A member the meters don't know yet (added since the last poll) is not late, so a VCA Master is written on its sound.
+#[test]
+fn a_vca_master_is_written_at_a_member_the_meters_do_not_know_yet() {
+    use soundcraft_mix::{Late, StripMeter};
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"count": 2})).unwrap();
+    app.run("track.new", json!({"kind": "vca"})).unwrap();
+    let s = app.engine.session_mut();
+    let [late, new, vca] = s.tracks.iter().map(|t| t.id).collect::<Vec<_>>()[..] else { panic!("three tracks") };
+    for track in [late, new] {
+        s.track_mut(track).unwrap().mixer.vca = Some(vca.0);
+    }
+    let meter = StripMeter { late: Late { fader: 6_000, ..Late::default() }, ..StripMeter::default() };
+    app.meter_snapshot.tracks.insert(late, meter);
+    app.run("mix.automation_mode", json!({"tracks": [vca.0], "mode": "write"})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    for _ in 0..3 {
+        app.handle_transport(0.1);
+        app.write_automation();
+    }
+    let lane = app.engine.session().track(vca).unwrap().lane(&AutoParam::Volume).unwrap();
+    assert_eq!(app.engine.transport.position - lane.points.last().unwrap().at, 0);
+}
+
 /// A fader moved during playback behind plugins that make the sound late is heard at once, and comes back with the same
 /// sound.
 #[test]
