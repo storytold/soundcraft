@@ -503,8 +503,31 @@ fn snapshot(ins: &Insert) -> Vec<(&'static str, f32)> {
 }
 
 // ---------------------------------------------------------------- the editor
+/// What the plugin window adds above and below the editor: its title, its row of buttons and its margins.
+const WINDOW_CHROME: Vec2 = vec2(20.0, 84.0);
+
+/// The editor in its window: whole where the screen has room, and scrolling on a screen too small for it.
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {
+    let room = ui.ctx().content_rect().size() - WINDOW_CHROME;
+    if room.x >= SIZE.x && room.y >= SIZE.y {
+        editor(app, ui, tid, slot, ins);
+        return;
+    }
+    // The bar of a view that scrolls one way takes room from the other.
+    let bar = ui.spacing().scroll.allocated_width();
+    let wanted = SIZE + vec2(if room.y < SIZE.y { bar } else { 0.0 }, if room.x < SIZE.x { bar } else { 0.0 });
+    let view = wanted.min(room);
+    egui::ScrollArea::both()
+        .id_salt(("cleanq-scroll", tid.0, slot))
+        .max_width(view.x)
+        .max_height(view.y)
+        .min_scrolled_width(view.x)
+        .min_scrolled_height(view.y)
+        .show(ui, |ui| editor(app, ui, tid, slot, ins));
+}
+
 /// Draws CleanQ's editor for the insert in `slot` of track `tid`.
-pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {
+fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {
     let (ed, _) = ui.allocate_exact_size(SIZE, Sense::hover());
     let id = Id::unique(("cleanq-editor", tid.0, slot));
     let mut st = ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Editor>(id)));
@@ -748,7 +771,10 @@ fn out_box(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, r: Rect) {
 fn overlays(ui: &Ui, cx: &Cx, st: &Editor, ed: Rect) {
     let c = cx.c;
     let ga = cx.graph;
-    let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique(("cleanq-over", cx.tid.0, cx.slot)))).with_clip_rect(ed);
+    let fg = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique(("cleanq-over", cx.tid.0, cx.slot))))
+        .with_clip_rect(ed.intersect(ui.clip_rect()));
     if let Some((kind, at)) = st.shortcut {
         let over = ga.contains(at);
         let col = if over { cx.band_colour(cx.first_free().unwrap_or(0)) } else { c.text_faint };

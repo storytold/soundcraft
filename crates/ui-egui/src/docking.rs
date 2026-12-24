@@ -105,6 +105,26 @@ fn default_float(panel: Panel) -> Option<Rect> {
     }
 }
 
+/// `workspace` as a dock in `area` shows it, when a floating window doesn't fit there as saved: a window larger than
+/// the area shows as large as the area, and one still where it opens by default moves inside. A window placed by hand
+/// that fits stays where it is. The saved layout keeps its size for a larger screen.
+fn fit_floating(workspace: &Workspace, area: Rect) -> Option<Workspace> {
+    let mut fitted: Option<Workspace> = None;
+    for window in &workspace.layout().floating {
+        let Some(panel) = window.panels().next().copied() else { continue };
+        let size = window.rect.size().min(area.size());
+        if size == window.rect.size() && default_float(panel) != Some(window.rect) {
+            continue;
+        }
+        let at = window.rect.min.min(area.max - size).max(area.min);
+        let rect = Rect::from_min_size(at, size);
+        if rect != window.rect && apply(fitted.get_or_insert_with(|| workspace.clone()), Action::move_floating(panel, rect)).is_err() {
+            return None;
+        }
+    }
+    fitted
+}
+
 /// The dock side and column width a panel opens in when it has no recorded place.
 fn default_dock(panel: Panel) -> Option<(DockEdge, f32)> {
     match panel {
@@ -871,7 +891,8 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
         ui.ctx().data_mut(|data| data.remove::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
     }
     refresh_specs(app);
-    let shown = app.docks.shown(edit, &workspace);
+    let fitted = fit_floating(&workspace, ui.available_rect_before_wrap());
+    let shown = app.docks.shown(edit, fitted.as_ref().unwrap_or(&workspace));
     // The specs leave the app while its panels borrow it, and come back with their revision.
     let specs = std::mem::take(&mut app.docks.specs);
     // Floating windows stay inside the app window; a drop at an empty window edge makes a dock there, and the top and
@@ -920,7 +941,7 @@ fn panel_limits(panel: &Panel) -> SizeLimits {
         Panel::Memory => (vec2(260.0, 160.0), SizeLimits::BOUND),
         Panel::History => (vec2(200.0, 160.0), 720.0),
         Panel::Plugins => (vec2(320.0, 240.0), SizeLimits::BOUND),
-        Panel::PluginBrowser => (vec2(720.0, 360.0), SizeLimits::BOUND),
+        Panel::PluginBrowser => (vec2(720.0, 240.0), SizeLimits::BOUND),
         Panel::PluginSlot => (vec2(340.0, 360.0), SizeLimits::BOUND),
     };
     SizeLimits::new(min, vec2(max_width, SizeLimits::BOUND))

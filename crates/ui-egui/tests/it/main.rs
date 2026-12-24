@@ -114,6 +114,7 @@ mod shared_controls;
 mod shortcuts;
 mod side_lists_access;
 mod side_lists_text;
+mod small_screens;
 mod solo_mute_clicks;
 mod step_grid;
 mod strip_silence_dialog;
