@@ -223,7 +223,11 @@ fn step(e: &mut Engine, p: &Value) -> Result<Value> {
     if library.is_empty() {
         return Err(EngineError::Io(format!("{}: no audio files", folder.display())));
     }
-    let at = played(e, (t, slot)).and_then(|id| e.session().source(id)).and_then(|now| position(&library, now));
+    let at = played(e, (t, slot)).and_then(|id| match e.impulse_run.as_ref().filter(|run| run.source == Some(id)) {
+        // The last step loaded it, so its file is known, also when its source names none or was saved since.
+        Some(run) => library.iter().position(|r| r.path == run.file),
+        None => position(&library, e.session().source(id)?),
+    });
     // What lies ahead, nearest first. A reverb that plays none of them starts from the end it goes from.
     let numbered = library.iter().enumerate();
     let ahead: Vec<(usize, &Response)> =
@@ -233,15 +237,17 @@ fn step(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut past = usize::try_from(by.unsigned_abs() - 1).unwrap_or(usize::MAX).min(loadable.saturating_sub(1));
     let before = e.session_arc();
     let mut skipped = Vec::new();
-    for (i, r) in ahead {
-        if past > 0 && r.error.is_none() {
-            past -= 1;
-            continue;
-        }
+    let (passed, onward): (Vec<_>, Vec<_>) = ahead.into_iter().partition(|(_, r)| {
+        let pass = past > 0 && r.error.is_none();
+        past -= usize::from(pass);
+        pass
+    });
+    // If none loads from there to the end, the farthest one before it that does is as far as it goes.
+    for (i, r) in onward.into_iter().chain(passed.into_iter().rev()) {
         match load_response(e, (t, slot), r) {
             Ok(mut loaded) => {
                 let place = (i + 1, library.len());
-                join_run(e, (t, slot), before, (folder, place));
+                join_run(e, (t, slot), before, (folder, &r.path, place));
                 loaded["path"] = json!(r.path.to_string_lossy());
                 loaded["place"] = json!(place.0);
                 loaded["of"] = json!(place.1);
@@ -289,22 +295,22 @@ pub(crate) struct Run {
     start: Arc<Session>,
     /// The document its last step left.
     left: Arc<Session>,
-    /// The response its last step loaded.
+    /// The response its last step loaded, and its file.
     source: Option<SourceId>,
+    file: PathBuf,
     /// The folder that response is from, its number there and how many there are.
     folder: PathBuf,
     place: (usize, usize),
-    /// A track preset names that response too, so it stays when another takes its place.
-    pub(super) kept: bool,
 }
 
-/// Takes `had`, which a reverb no longer plays, out of the session if the last step brought it in
-/// and nothing else uses it: a clip (one on the clipboard too), another plugin, the room tone or a
+/// Takes `had`, which a reverb no longer plays, out of the session if a step brought it in, in any
+/// reverb, and nothing else uses it: a clip (one on the clipboard too), another plugin, the room tone or a
 /// track preset. So trying fifty responses leaves one, and one from before the steps stays. Its file,
 /// if it was saved, stays on disk.
 pub(super) fn drop_tried(e: &mut Engine, had: SourceId) {
-    let tried = e.impulse_run.as_ref().is_some_and(|run| run.source == Some(had) && !run.kept);
     let s = e.session();
+    // (Undo frees the number of a source: only the audio tells that this is the one a step loaded)
+    let tried = s.pool.get(had).is_some_and(|audio| e.impulses_tried.get(&had).is_some_and(|t| std::ptr::eq(t.as_ptr(), Arc::as_ptr(audio))));
     let used = s.clips_using(had).next().is_some()
         || s.tracks.iter().flat_map(crate::plugin_sources).any(|played| played == had)
         || s.room_tone.is_some_and(|tone| tone.source == had)
@@ -312,6 +318,7 @@ pub(super) fn drop_tried(e: &mut Engine, had: SourceId) {
     if !tried || used {
         return;
     }
+    e.impulses_tried.remove(&had);
     let s = e.session_mut();
     s.sources.retain(|x| x.id != had);
     s.pool.discard(had);
@@ -329,7 +336,7 @@ impl Engine {
 /// Puts the step from `before` into the history. Steps in a row are one undo step, which brings back
 /// the response from before them: trying fifty must not push fifty other edits out of the history.
 /// Any other change to the document in between starts a new one.
-fn join_run(e: &mut Engine, reverb: (TrackId, usize), before: Arc<Session>, (folder, place): (&Path, (usize, usize))) {
+fn join_run(e: &mut Engine, reverb: (TrackId, usize), before: Arc<Session>, (folder, file, place): (&Path, &Path, (usize, usize))) {
     let joined = e.impulse_run.take().filter(|run| {
         run.reverb == reverb
             && e.redo.is_empty()
@@ -344,7 +351,12 @@ fn join_run(e: &mut Engine, reverb: (TrackId, usize), before: Arc<Session>, (fol
         |run| run.start,
     );
     let (left, source) = (e.session_arc(), played(e, reverb));
-    e.impulse_run = Some(Run { reverb, start, left, source, folder: folder.to_path_buf(), place, kept: false });
+    if let Some((id, audio)) = source.and_then(|id| Some((id, Arc::downgrade(left.pool.get(id)?)))) {
+        // What was dropped with its undo step can't come back.
+        e.impulses_tried.retain(|_, audio| audio.strong_count() > 0);
+        e.impulses_tried.insert(id, audio);
+    }
+    e.impulse_run = Some(Run { reverb, start, left, source, file: file.to_path_buf(), folder: folder.to_path_buf(), place });
 }
 
 #[cfg(test)]
@@ -452,6 +464,10 @@ mod tests {
         assert_eq!(playing(&e).as_deref(), Some("A/two"));
         step(&mut e, t, d.path(), -10);
         assert_eq!(playing(&e).as_deref(), Some("A/one"), "a step past the end goes to the end");
+        std::fs::write(d.path().join("C.wav"), b"not audio").unwrap();
+        step(&mut e, t, d.path(), 10);
+        assert_eq!(playing(&e).as_deref(), Some("B/three"), "also when the last file can't be loaded");
+        step(&mut e, t, d.path(), -10);
         assert!(step(&mut e, t, d.path(), -1)["source"].is_null());
         // A reverb with no response from the folder starts from the end it goes from.
         e.execute("mix.impulse_clear", &json!({"track": t, "slot": 0})).unwrap();
@@ -537,6 +553,46 @@ mod tests {
             assert_eq!(playing(&e).as_deref(), Some("a"));
             assert!(e.session().pool.contains(response(&e).unwrap()), "with its audio");
         }
+    }
+
+    /// Comparing two reverbs, or taking the steps back and forth, leaves no more behind than going on
+    /// in one of them.
+    #[test]
+    fn trying_responses_on_two_reverbs_in_turn_or_after_a_redo_leaves_only_what_plays() {
+        let d = library(&["a.wav", "b.wav", "c.wav", "d.wav", "e.wav"]);
+        let (mut e, t) = reverb();
+        e.execute("mix.insert", &json!({"track": t, "plugin": "ir_reverb", "slot": 1})).unwrap();
+        let names = |e: &Engine| e.session().sources.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        for _ in 0..4 {
+            for slot in [0, 1] {
+                e.execute("mix.impulse_step", &json!({"track": t, "slot": slot, "folder": d.path().to_string_lossy()})).unwrap();
+            }
+        }
+        assert_eq!(names(&e), ["d", "d"]);
+        assert!(e.undo());
+        assert_eq!(names(&e), ["c", "d"], "in the order they were loaded");
+        e.execute("edit.redo", &json!({})).unwrap();
+        step(&mut e, t, d.path(), 1);
+        assert_eq!(names(&e), ["d", "e"]);
+        // One loaded by hand is no trial, also under the number that Undo took from one.
+        let tried = response(&e).unwrap();
+        assert!(e.undo());
+        e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": d.path().join("a.wav").to_string_lossy()})).unwrap();
+        assert_eq!(response(&e), Some(tried), "the test wants the same number");
+        step(&mut e, t, d.path(), 1);
+        assert!(names(&e).contains(&"a".to_string()), "{:?}", names(&e));
+    }
+
+    /// While trying, the folder is what tells two files of the same name apart, also after a save.
+    #[test]
+    fn another_folder_starts_at_its_first_file_after_a_save_too() {
+        let files = ["close.wav", "far.wav"];
+        let (one, two, saved) = (library(&files), library(&files), tempfile::tempdir().unwrap());
+        let (mut e, t) = reverb();
+        step(&mut e, t, one.path(), 1);
+        e.execute("session.save_as", &json!({"path": saved.path().join("film.scraft").to_string_lossy()})).unwrap();
+        let r = step(&mut e, t, two.path(), 1);
+        assert_eq!(r["path"].as_str(), two.path().join("close.wav").to_str(), "{r}");
     }
 
     #[test]

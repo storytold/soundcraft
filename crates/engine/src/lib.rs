@@ -562,6 +562,8 @@ pub struct Engine {
     tap_event: Option<i64>,
     /// The run of impulse responses the last `mix.impulse_step` belongs to: later steps join its undo step.
     impulse_run: Option<cmd::ImpulseRun>,
+    /// The responses that steps brought into the session, by the audio they had: one that is replaced leaves again.
+    impulses_tried: HashMap<soundcraft_model::SourceId, std::sync::Weak<soundcraft_model::SourceAudio>>,
     /// The undo label the running command chose for this call (see [`Engine::name_undo`]).
     undo_name: Option<&'static str>,
     /// What the current gesture's step displaced; dropped when the gesture ends or the history
@@ -741,6 +743,7 @@ impl Engine {
             tap_step: None,
             tap_event: None,
             impulse_run: None,
+            impulses_tried: HashMap::new(),
             undo_name: None,
             merge_start: None,
             merge_capture: None,
@@ -955,6 +958,7 @@ impl Engine {
         self.tap_step = None;
         self.tap_event = None;
         self.impulse_run = None;
+        self.impulses_tried.clear();
         self.zoom_fit = ZoomFit::default();
         self.file_audio.borrow_mut().clear();
         self.revision = self.revision.wrapping_add(1);
