@@ -472,8 +472,14 @@ fn load_open(
             let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
             let mut dec = craft_audio::Decoder::open(bytes.clone(), ext.as_deref(), &Default::default()).map_err(|e| fail(&e))?;
             let info = dec.info();
+            // An import counts a long recording at the session's rate as playing from disk, never as
+            // held whole.
+            let streams = info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS
+                && dec.length_known()
+                && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
+                && info.codec == craft_audio::CodecId::Pcm;
             // Checked before any audio is decoded, as above.
-            if described.is_some_and(|d| d != (info.sample_rate, info.channels, info.frames) || info.codec != craft_audio::CodecId::Pcm) {
+            if described.is_some_and(|d| d != (info.sample_rate, info.channels, info.frames) || !streams || FileFormat::of(info) != FileFormat::Wav) {
                 return Err(fail(&"media changed since analysis"));
             }
             if let Some(MediaIdentity::BroadcastWave(id)) = identity
@@ -483,14 +489,7 @@ fn load_open(
             }
             let metadata = super::import::metadata(info, rate);
             let samples = info.frames.saturating_mul(u64::from(info.channels));
-            if !whole
-                && info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS
-                && info.sample_rate == rate
-                && samples >= threshold
-                && dec.length_known()
-                && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
-                && info.codec == craft_audio::CodecId::Pcm
-            {
+            if !whole && streams && info.sample_rate == rate && samples >= threshold {
                 let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, stop)
                     .map_err(|e| fail(&e))?
                     .ok_or_else(|| fail(&"cannot stream recording"))?;
@@ -743,6 +742,33 @@ mod tests {
             let loaded = finder.load_aaf(src, &path, None, 48_000).unwrap();
             assert_eq!(soundcraft_mix::streamed(&loaded.audio).is_some(), frames >= threshold);
             assert_eq!(linked_cost(frames, 1).unwrap() < frames, frames >= threshold);
+        }
+    }
+
+    /// Audio in another container isn't what an AAF import looked at, whatever the file's name says and
+    /// however well the rest matches: it's refused before it's decoded.
+    #[test]
+    fn a_wav_of_an_import_must_be_a_wav_inside() {
+        let _long = crate::io::StreamThreshold::set(1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Take.wav");
+        let pcm = vec![1; 2000];
+        let mut wav = craft_audio::pcm_wav_header(2000, 1, 48_000, 16);
+        wav.extend(&pcm);
+        let mut caf = b"caff\0\x01\0\0desc\0\0\0\0\0\0\0\x20".to_vec();
+        caf.extend(48_000f64.to_be_bytes());
+        caf.extend(b"lpcm");
+        // Flags, bytes and frames per packet, channels, bits.
+        caf.extend([0u32, 2, 1, 1, 16].into_iter().flat_map(u32::to_be_bytes));
+        caf.extend(b"data\0\0\0\0\0\0\x07\xd4\0\0\0\0");
+        caf.extend(&pcm);
+        let mut s = soundcraft_model::Session::default();
+        let id = crate::io::add_source(&mut s, "Take", craft_audio::AudioBuffer::new(48_000, 1, 1000), None, FileFormat::Wav);
+        let src = s.source(id).unwrap();
+        for (bytes, ok) in [(wav, true), (caf, false)] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(load(&path, None, None, 48_000, false).is_ok(), "both are readable audio");
+            assert_eq!(load_described(src, &path, 48_000, (48_000, 1, 1000)).is_ok(), ok);
         }
     }
 
