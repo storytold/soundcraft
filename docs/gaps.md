@@ -127,7 +127,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   local references before expanding objects.
 - **Done (2026-12-08):** AAF export (`file.export_aaf`) of audio tracks, clips, clip gain, fades,
   crossfades and markers, with mono audio as WAV files beside the AAF or embedded in it. It names
-  what did not carry over. Disk-backed audio is read in spans. Encoding needs one complete
+  what did not carry over, by track, clip, group and marker (up to 50 names for each reason). Left
+  out without a note: track colours, heights, timebase, Elastic Audio setting, inputs, solo safe and
+  automation mode, and marker numbers and rulers. Disk-backed audio is read in spans. Encoding needs one complete
   mono channel at a time. Both modes preserve whole unstretched sources, including handles.
   Even a short edit can reach the 134,217,728-frame limit (about 46.6 minutes at 48 kHz,
   23.3 at 96 kHz or 11.7 at 192 kHz). Time-stretched clips are rendered from only the part they
