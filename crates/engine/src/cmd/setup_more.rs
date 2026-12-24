@@ -437,7 +437,7 @@ fn renames_to_own_name(s: &Session, action: &str, name: &str, to: &str) -> bool 
 fn current_timecode(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.current_timecode";
     let label = str_param(p, "timecode").ok_or_else(|| bad(id, "`timecode` required (HH:MM:SS:FF)"))?.trim();
-    if !label.contains([':', ';']) {
+    if !label.contains([':', ';', '.']) {
         return Err(bad(id, "use HH:MM:SS:FF, e.g. 01:00:00:00"));
     }
     let tc = Timecode::parse(label).map_err(|err| bad(id, err.to_string()))?;
@@ -912,6 +912,18 @@ mod tests {
             assert_eq!(e.session().to_json().unwrap(), before, "{wrong} changed nothing");
             e.execute("setup.current_timecode", &json!({"timecode": right})).unwrap();
             assert_eq!(e.session().format_position(48_000, TimeFormat::Timecode), right);
+        }
+    }
+
+    /// Dots separate the fields too, as in every other timecode field: a numeric keypad has no colon.
+    #[test]
+    fn current_timecode_takes_dots_and_refuses_bare_digits() {
+        let mut e = Engine::default();
+        e.execute("setup.current_timecode", &json!({"timecode": "01.00.00.00"})).unwrap();
+        assert_eq!(e.session().format_position(0, TimeFormat::Timecode), "01:00:00:00");
+        for digits in ["100", "01000000"] {
+            let err = e.execute("setup.current_timecode", &json!({"timecode": digits})).unwrap_err().to_string();
+            assert!(err.contains("HH:MM:SS:FF"), "{digits}: {err}");
         }
     }
 

@@ -364,7 +364,7 @@ impl Dialogs {
     }
 
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
-    /// session can reuse those ids for other objects.
+    /// session can reuse those ids for other objects, or a reading of the old session.
     pub(crate) fn session_replaced(&mut self, document_epoch: u64) {
         self.document_epoch = document_epoch;
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
@@ -384,6 +384,7 @@ impl Dialogs {
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
                     | Dialog::MidiInputFilter { .. }
+                    | Dialog::Position(_)
             )
         ) {
             self.open = None;

@@ -628,3 +628,19 @@ fn a_position_form_left_unchanged_changes_nothing() {
         }
     }
 }
+
+/// A form shows a reading of the session it was opened in: another session taking its place closes it, so what was typed
+/// for the old one doesn't reach the new one.
+#[test]
+fn a_position_form_closes_with_its_session() {
+    for (n, typed) in ["02:00:00:00", "100+00", "7"].into_iter().enumerate() {
+        let mut h = position_form(n, 480_000, |_| {});
+        type_over(&mut h, typed);
+        h.state_mut().run("session.new", json!({})).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open_name(), None, "{}", POSITION_FORMS[n].0);
+        let before = h.state().engine.session().to_json().unwrap();
+        press(&mut h, Key::Enter);
+        assert_eq!(h.state().engine.session().to_json().unwrap(), before, "{} leaves the new session alone", POSITION_FORMS[n].0);
+    }
+}
