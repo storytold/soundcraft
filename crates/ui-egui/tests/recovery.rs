@@ -206,6 +206,26 @@ fn the_reply_to_a_quit_counts_a_take_still_recording() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An autosave that can't be written keeps nothing, and the reply to a script's quit says so.
+#[test]
+fn the_reply_to_a_quit_says_when_the_work_couldnt_be_kept() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-script-quit-unwritable");
+    let root = dir.join("Autosave");
+    std::fs::write(&root, b"in the way").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = launch(&root).with_control(rx);
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    let (request, reply) = ControlRequest::new("app.quit", json!({}));
+    tx.send(request).unwrap();
+    soundcraft_ui_egui::control::drain(&mut app, &egui::Context::default());
+    app.close_autosave();
+    drop(app);
+    assert!(leftovers(&root).is_empty());
+    assert_eq!(reply.recv().unwrap()["result"]["unsaved_work_kept"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn quitting_while_recording_keeps_the_take_for_the_next_launch() {
     let _one = one_at_a_time();

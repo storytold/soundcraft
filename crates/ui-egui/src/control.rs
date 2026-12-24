@@ -782,7 +782,9 @@ fn quit_unasked(app: &mut SoundApp, params: &Value, mut reply: Value) -> Value {
     app.quit_keeps_work = !discard;
     // A take stays whatever the request says (`close_autosave`).
     let take = app.engine.transport.recording || app.take_plan.is_some();
-    reply["unsaved_work_kept"] = json!(app.autosave_dir.is_some() && (take || (!discard && app.has_unsaved_changes())));
+    let keep = take || (!discard && app.has_unsaved_changes());
+    // Written now, so `true` is only said of work that is on disk.
+    reply["unsaved_work_kept"] = json!(keep && app.write_autosave());
     reply
 }
 
