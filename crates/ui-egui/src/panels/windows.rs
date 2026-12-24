@@ -277,7 +277,7 @@ pub(crate) const EVENT_LIST: &str = "MIDI Event List";
 fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_event_list;
     win(ctx, &mut open, EVENT_LIST, vec2(420.0, 360.0), |ui| {
-        let Some(cid) = crate::midi_editor::selected_clip(app) else {
+        let Some(cid) = crate::midi_editor::show_selected_clip(app) else {
             ui.label(crate::localization::text("Select a MIDI clip."));
             return;
         };

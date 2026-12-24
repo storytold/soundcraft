@@ -36,6 +36,8 @@ pub struct MidiEditorState {
     pub drag: Option<NoteDrag>,
     pub scroll: f32,
     pub clip: Option<ClipId>,
+    /// The clip the other MIDI windows show. It is `clip`, unless the editor stays on its own.
+    other_windows: Option<ClipId>,
     /// The clip whose notes the piano roll last scrolled to. The other views open clips too.
     centred: Option<ClipId>,
     /// Rubber-band selection start (screen position).
@@ -247,7 +249,16 @@ pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
 /// The MIDI clip the Score Editor, the MIDI Event List and the MIDI Keyboard work on. They have no
 /// switch to stay on a clip, so they follow the track selection also while the editor doesn't.
 pub(crate) fn selected_clip(app: &SoundApp) -> Option<ClipId> {
-    soundcraft_engine::cmd::selected_midi_clip(app.engine.session(), app.midi.clip)
+    let s = app.engine.session();
+    let open = if soundcraft_engine::cmd::midi_follows_track(s) { app.midi.clip } else { app.midi.other_windows.or(app.midi.clip) };
+    soundcraft_engine::cmd::selected_midi_clip(s, open)
+}
+
+/// [`selected_clip`] for a window that draws it, which stays on it while the selection reaches it (after
+/// Select All, say), as the editor stays on its own.
+pub(crate) fn show_selected_clip(app: &mut SoundApp) -> Option<ClipId> {
+    app.midi.other_windows = selected_clip(app);
+    app.midi.other_windows
 }
 
 /// The notes of the editor's clip, when the selection or a gesture names some of them by index:
@@ -1320,6 +1331,7 @@ fn note_keys_held(app: &SoundApp, ui: &Ui) -> bool {
     crate::framework::widget_has_keyboard(ui.ctx())
         || note_drag_held(app, ui)
         || crate::shortcuts::shortcuts_held(app)
+        || crate::shortcuts::event_list_on_another_clip(app)
         || crate::framework::modal_open(ui.ctx())
 }
 
@@ -2635,6 +2647,50 @@ mod tests {
         rig.frame(vec![]);
         rig.frame(vec![]);
         assert_eq!(rig.app.midi.selected, [1]);
+    }
+
+    /// The piano roll on a clip with notes 60 and 64, both selected, and the pointer over the MIDI Event List on
+    /// another track's second clip. Returns the roll's clip and the list's.
+    fn list_on_another_clip() -> (NoteRig, ClipId, ClipId) {
+        let (mut rig, open) = second_clip_in("piano_roll", &[60, 64]);
+        rig.app.run("midi.follow_track", json!({"on": false})).unwrap();
+        rig.app.run("track.new", json!({"name": "Other", "kind": "midi"})).unwrap();
+        rig.app.run("midi.new_clip", json!({"track": "Other", "start": 0, "length": 48_000})).unwrap();
+        let new = json!({"track": "Other", "start": 96_000, "length": 48_000});
+        let listed = rig.app.run("midi.new_clip", new).unwrap()["clip"].as_u64().unwrap();
+        rig.app.run("midi.note_add", json!({"clip": listed, "pitch": 67, "start_ticks": 0})).unwrap();
+        rig.app.run("edit.select", json!({"tracks": ["Other"], "start": 96_000})).unwrap();
+        rig.app.ui.show_event_list = true;
+        rig.frame(vec![]);
+        rig.at = rig.ctx.memory(|m| m.area_rect(egui::Id::unique(crate::panels::windows::EVENT_LIST))).unwrap().center();
+        rig.frame(vec![egui::Event::PointerMoved(rig.at)]);
+        rig.app.midi.selected = vec![0, 1];
+        rig.frame(vec![]);
+        assert_eq!((target_clip(&rig.app), selected_clip(&rig.app)), (Some(open), Some(ClipId(listed))));
+        (rig, open, ClipId(listed))
+    }
+
+    /// Over the list the keys are the list's: they must not change the notes selected in the piano roll.
+    #[test]
+    fn keys_over_an_event_list_on_another_clip_leave_the_piano_rolls_notes_alone() {
+        use egui::Key::{Backspace, D, Delete, H, Plus, X};
+        let (none, cmd) = (Modifiers::NONE, Modifiers::COMMAND);
+        for (key, mods) in [(Backspace, none), (Delete, none), (X, cmd), (D, cmd), (H, cmd), (Plus, none)] {
+            let (mut rig, open, _) = list_on_another_clip();
+            let before = clip_notes(rig.app.engine.session(), open).unwrap().to_vec();
+            press(&mut rig, key, mods);
+            assert_eq!(clip_notes(rig.app.engine.session(), open), Some(&before[..]), "{key:?}");
+        }
+    }
+
+    /// Select All reaches every clip, and the list stays on its own, as the editor does.
+    #[test]
+    fn select_all_keeps_the_clip_the_event_list_shows() {
+        let (mut rig, open, listed) = list_on_another_clip();
+        rig.app.run("edit.select_all", json!({})).unwrap();
+        rig.frame(vec![]);
+        rig.frame(vec![]);
+        assert_eq!((target_clip(&rig.app), selected_clip(&rig.app)), (Some(open), Some(listed)));
     }
 
     /// With several clips under the selection the commands work on the one on screen, not on the first.

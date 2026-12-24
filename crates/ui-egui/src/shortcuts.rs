@@ -424,7 +424,7 @@ pub(crate) fn run_after_panels(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        if !(midi_editor_drawn(app) && roll_has_pointer(app)) {
+        if !(notes_take_keys(app) && roll_has_pointer(app)) {
             dispatch(app, press, mac, windows);
             ctx.request_repaint();
         }
@@ -438,7 +438,7 @@ fn roll_pointer_decides(app: &SoundApp, Press { key, mods, .. }: Press, mac: boo
     let decides = (key == Key::E && mods_match(Modifiers::COMMAND, mods, mac) && !app.midi.selected.is_empty())
         || (note_clipboard_chord(key, mods, windows, mac) == Some(Clip::Paste) && !app.engine.note_clipboard.is_empty())
         || (plain && matches!(key, Key::I | Key::O));
-    decides && midi_editor_drawn(app)
+    decides && notes_take_keys(app)
 }
 
 /// Runs what a press stands for. Returns whether it stood for anything.
@@ -834,7 +834,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
                 // No MIDI target can consume the notes any more: drop the stale selection.
                 app.midi.selected.clear();
             }
-            if midi_editor_drawn(app) && !app.midi.selected.is_empty() {
+            if notes_take_keys(app) && !app.midi.selected.is_empty() {
                 return false;
             }
             run_shortcut(app, "edit.clear");
@@ -844,23 +844,23 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         Key::C | Key::X | Key::V if notes_take_clipboard(app, key, m, false, mac) => true,
         Key::D | Key::H
             if mods_match(Modifiers::COMMAND, m, mac)
-                && midi_editor_drawn(app)
+                && notes_take_keys(app)
                 && !app.midi.selected.is_empty()
                 && crate::panels::midi_editor::target_clip(app).is_some() =>
         {
             true
         }
         // Split cuts at the pointer, so it is the editor's only with the pointer on the roll.
-        Key::E if mods_match(Modifiers::COMMAND, m, mac) && midi_editor_drawn(app) && !app.midi.selected.is_empty() && roll_has_pointer(app) => true,
+        Key::E if mods_match(Modifiers::COMMAND, m, mac) && notes_take_keys(app) && !app.midi.selected.is_empty() && roll_has_pointer(app) => true,
         // +/- nudge the notes selected in the MIDI editor, not the clips. With an audio clip selected since, the editor
         // has no clip and its old note selection counts for nothing.
         Key::Plus | Key::Equals | Key::Minus
-            if plain && midi_editor_drawn(app) && !app.midi.selected.is_empty() && crate::panels::midi_editor::target_clip(app).is_some() =>
+            if plain && notes_take_keys(app) && !app.midi.selected.is_empty() && crate::panels::midi_editor::target_clip(app).is_some() =>
         {
             true
         }
         // I and O set the range's ends while the pointer is over the piano roll.
-        Key::I | Key::O if plain && midi_editor_drawn(app) && roll_has_pointer(app) => true,
+        Key::I | Key::O if plain && notes_take_keys(app) && roll_has_pointer(app) => true,
         // Shift+=/- step the Grid value and Alt+Shift+=/- the Nudge value; macOS sends Alt+Shift+= as =, not +.
         Key::Plus | Key::Equals | Key::Minus if m.shift && !m.command && !m.ctrl && app.ui.window == MainWindow::Edit => {
             let step = if key == Key::Minus { -1 } else { 1 };
@@ -1199,6 +1199,19 @@ fn midi_editor_drawn(app: &SoundApp) -> bool {
     piano_roll_shown(app) && midi_editor_front(app)
 }
 
+/// Whether a key can mean the notes selected in the piano roll: it is on screen, and the pointer isn't on the
+/// MIDI Event List showing another clip, whose keys are the list's.
+fn notes_take_keys(app: &SoundApp) -> bool {
+    midi_editor_drawn(app) && !event_list_on_another_clip(app)
+}
+
+/// Whether the pointer is over the MIDI Event List while that shows another clip than the MIDI editor, which can
+/// stay on its clip.
+pub(crate) fn event_list_on_another_clip(app: &SoundApp) -> bool {
+    use crate::panels::midi_editor::{selected_clip, target_clip};
+    event_list_has_pointer(app) && selected_clip(app) != target_clip(app)
+}
+
 /// Whether the MIDI editor is on screen, in any of its views. The Mix window has none, and leaves the rect as it was.
 fn midi_editor_front(app: &SoundApp) -> bool {
     (app.ui.mix_separate || app.ui.window == MainWindow::Edit) && midi_dock_drawn(app)
@@ -1219,7 +1232,7 @@ pub(crate) fn note_clipboard_chord(key: Key, m: Modifiers, windows: bool, mac: b
 /// Whether the MIDI editor takes this clipboard chord for its notes: copy and cut with notes selected, paste with the
 /// pointer on the roll and notes copied.
 fn notes_take_clipboard(app: &SoundApp, key: Key, m: Modifiers, windows: bool, mac: bool) -> bool {
-    midi_editor_drawn(app)
+    notes_take_keys(app)
         && match note_clipboard_chord(key, m, windows, mac) {
             Some(Clip::Copy | Clip::Cut) => !app.midi.selected.is_empty() && crate::panels::midi_editor::target_clip(app).is_some(),
             Some(Clip::Paste) => roll_has_pointer(app) && !app.engine.note_clipboard.is_empty(),
