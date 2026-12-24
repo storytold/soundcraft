@@ -442,10 +442,10 @@ fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &m
     // A note past the clip's end does not sound, so it is no step's.
     let clip_end = tick(clip.end()) - tick(clip.start);
     // A note is of the step whose start is nearest, the earlier of two, as in `midi.step_grid`. The first step also takes
-    // what is ahead of it and the last one all of its own length.
+    // what is ahead of it and the last one what comes after it.
     let from = |step: i64| l.origin + step * STEP_TICKS - (STEP_TICKS - 1) / 2;
-    let end = if step + 1 == l.steps { l.origin + l.steps * STEP_TICKS } else { from(step + 1) };
-    let window = if step == 0 { 0 } else { from(step) }..end.min(clip_end);
+    let end = if step + 1 == l.steps { clip_end } else { from(step + 1).min(clip_end) };
+    let window = if step == 0 { 0 } else { from(step) }..end;
     let target = match written.get(&step) {
         Some(w) => written_index(&sequence.notes, Some(w)),
         None => {

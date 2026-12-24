@@ -366,6 +366,19 @@ fn a_note_hidden_past_the_clips_end_is_no_step() {
     assert_eq!(rows[0]["steps"].as_array().map(Vec::len), Some(2), "only the two steps set here: {rows}");
 }
 
+/// A clip that starts off the beat ends in less than half a step, which is no step of its own. A note there still sounds.
+#[test]
+fn a_note_after_the_last_step_belongs_to_it() {
+    let s = Engine::default();
+    let (mut e, clip) = fixture_at(s.session().tempo.tick_to_samples(SIXTEENTH / 3, s.session().sample_rate), CLIP_LEN);
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 16 * SIXTEENTH - 40, "length_ticks": 40, "velocity": 90})).unwrap();
+    let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+    let last = g["steps"].as_i64().unwrap() - 1;
+    assert_eq!(g["rows"], json!([{"pitch": 60, "steps": [{"step": last, "velocity": 90}]}]));
+    assert_eq!(set(&mut e, clip, 60, last, true)["added"], 0, "the step is on already");
+    assert_eq!(set(&mut e, clip, 60, last, false)["removed"], 1);
+}
+
 #[test]
 fn a_first_step_on_the_next_bar_line_is_that_bars_first() {
     // A quarter of a sixteenth before the second bar.
