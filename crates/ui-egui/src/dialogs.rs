@@ -279,6 +279,8 @@ pub struct Dialogs {
     after_save: Option<(String, Value)>,
     /// Import Audio's choice to link its file instead of copying it.
     link_audio: bool,
+    /// The bit depth Export Clips as Files writes.
+    pub clip_bit_depth: String,
     /// The Media Folder Import Audio copies its file to, instead of into the session.
     import_folder: Option<std::path::PathBuf>,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
@@ -727,7 +729,10 @@ impl Dialogs {
                 Dialog::Loop { by: LoopBy::Count, count: 4, length: length.clone(), format, start: clip.start, filled: (length, exact) }
             }
             _ => match path_dialog(id, &home, &name) {
-                Some(d) => d,
+                Some(d) => {
+                    self.clip_bit_depth = "24".into();
+                    d
+                }
                 None => return false,
             },
         };
@@ -908,6 +913,15 @@ fn import_folder(_: &mut SoundApp, _: &mut egui::Ui) -> Option<std::path::PathBu
     None
 }
 
+fn bit_depth_combo(ui: &mut egui::Ui, bit_depth: &mut String) {
+    let selected = crate::localized_format!("{b}-bit", b = bit_depth);
+    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(selected).show_ui(ui, |ui| {
+        for b in ["16", "24", "32f"] {
+            ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
+        }
+    });
+}
+
 /// The path prompt's form; the command to run once it is confirmed.
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
@@ -922,6 +936,10 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         } else if let Some(folder) = import_folder(app, ui) {
             params["media_folder"] = json!(folder);
         }
+    }
+    if cmd == "file.export_clips" {
+        bit_depth_combo(ui, &mut app.dialogs.clip_bit_depth);
+        params["bit_depth"] = json!(app.dialogs.clip_bit_depth);
     }
     let mut picked = None;
     // Import Audio picks several files at once; every other open dialog takes one.
@@ -1059,7 +1077,17 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
         (!names.is_empty()).then_some(names)
     };
     if cmd == "file.export_clips" {
-        app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
+        let dir = v["dir"].as_str().unwrap_or_default();
+        app.ui.say(if v["clipped"].as_u64().unwrap_or(0) == 0 {
+            crate::localized_format!("Exported {} clip(s) to {}", v["written"], dir)
+        } else {
+            crate::localized_format!(
+                "Exported {} clip(s) to {}. Cut off at full scale: {}. Choose 32f-bit to keep the level.",
+                v["written"],
+                dir,
+                v["clipped"]
+            )
+        });
     } else if let Some(names) = names("incomplete_samples") {
         // A preset saved without its sampler's audio says so, rather than look complete.
         app.ui.say(crate::localized_format!("Saved without the sampler's sample, which has no audio in this session: {}", names));
@@ -1323,11 +1351,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                                 ui.selectable_value(format, f, f.container().name());
                             }
                         });
-                        egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
-                            for b in ["16", "24", "32f"] {
-                                ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
-                            }
-                        });
+                        bit_depth_combo(ui, bit_depth);
                     });
                     ui.horizontal(|ui| {
                         let label = ui.label(crate::localization::text("Sample Rate"));
