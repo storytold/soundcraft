@@ -2,6 +2,7 @@
 //! only its peaks, a fixed number of them however long the file is; the window shows them as they
 //! come in.
 
+use super::Roots;
 use super::reader::Stamp;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,21 +127,22 @@ impl Drop for Overview {
 impl Overview {
     /// Turns to the file at `path`, which has `stamp` as far as known, and starts reading it
     /// unless that was done before.
-    /// One kept online is read only with `fetch`, as that downloads it.
-    pub fn show(&mut self, path: &Path, stamp: Option<Stamp>, fetch: bool, ctx: &egui::Context) {
+    /// One kept online is read only with `fetch`, as that downloads it, and any only if `roots` allow it.
+    pub fn show(&mut self, path: &Path, stamp: Option<Stamp>, fetch: bool, roots: &Roots, ctx: &egui::Context) {
         let (had, done) = self.with(|p| (p.stamp, p.done));
         self.fetched &= fetch;
         let left_online = done && had.is_some_and(|s| s.online);
         if self.path == path && !(fetch && !self.fetched && left_online) {
             // Each stamp the list has is compared once: the file may have grown since the list looked,
             // and reading it over and over wouldn't make the two agree.
-            if stamp.is_none() || stamp == self.listed {
+            // (while it is being read, what the list says is kept for afterwards)
+            if stamp.is_none() || stamp == self.listed || (had.is_none() && !done) {
                 return;
             }
             self.listed = stamp;
             // What was read of a file is right also while the list still has it as kept online.
             let here = stamp.map(|s| Stamp { online: false, ..s });
-            if had.is_none() || had == stamp || had == here {
+            if had.is_some() && (had == stamp || had == here) {
                 return;
             }
         }
@@ -152,10 +154,13 @@ impl Overview {
         }
         *self = Overview { path: path.to_owned(), listed: stamp, fetched: fetch, threads: Arc::clone(&threads), shared: Arc::default() };
         let (path, shared, ctx) = (path.to_owned(), Arc::clone(&self.shared), ctx.clone());
+        let roots = roots.clone();
         // Where there are no threads (the browser) there is no waveform.
         let _ = std::thread::Builder::new().name("workspace-waveform".into()).spawn(move || {
             // A damaged file shows what of it could be read, also when it makes the decoder panic.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&path, &shared, fetch, &ctx)));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                soundcraft_engine::file_access::confine(roots.as_ref(), || read(&path, &shared, fetch, &ctx))
+            }));
             shared.peaks().finish();
             drop(threads);
             ctx.request_repaint();
@@ -246,15 +251,15 @@ mod tests {
         };
         let state = |size, online| Some(Stamp { size, time: None, online });
         let old = state(1, false);
-        overview.show(&path, None, false, &ctx);
+        overview.show(&path, None, false, &None, &ctx);
         settle(&overview);
-        overview.show(&path, old, false, &ctx);
+        overview.show(&path, old, false, &None, &ctx);
         let read = settle(&overview);
         for _ in 0..3 {
-            overview.show(&path, old, false, &ctx);
+            overview.show(&path, old, false, &None, &ctx);
         }
         assert!(Arc::ptr_eq(&read, &overview.shared));
-        overview.show(&path, state(2, false), false, &ctx);
+        overview.show(&path, state(2, false), false, &None, &ctx);
         assert!(!Arc::ptr_eq(&read, &overview.shared), "news from the list is followed");
         let (read, threads) = (Arc::clone(&overview.shared), Arc::clone(&overview.threads));
         overview.leave();
@@ -276,7 +281,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             *before.peaks() = Peaks { stamp: found, done: true, ..Peaks::default() };
-            overview.show(path, listed, fetch, &ctx);
+            overview.show(path, listed, fetch, &None, &ctx);
             assert_eq!(!Arc::ptr_eq(&before, &overview.shared), again, "{why}");
         };
         step(state(true), state(true), false, false, "choosing it reads nothing");
@@ -288,6 +293,8 @@ mod tests {
         step(state(false), state(false), false, false, "also when the list notices");
         step(state(true), state(true), false, false, "left online");
         step(state(true), state(false), false, true, "something else brought it down");
+        step(None, state(false), false, false, "the list has said that before");
+        step(None, Some(Stamp { size: 2, time: None, online: false }), false, true, "the drive answers again");
     }
 
     #[test]

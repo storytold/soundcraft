@@ -29,10 +29,11 @@ impl FromFile for Details {
     const THREAD: &'static str = "workspace-details";
 
     fn read(path: &Path, stamp: Option<Stamp>, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        if stamp.is_some_and(|s| s.online) {
+        // (one outside an agent's folders is left alone when the agent chose the folder)
+        if stamp.is_some_and(|s| s.online) || soundcraft_engine::file_access::check_read(path).is_err() {
             return Details { stamp, format: ending(path), ..Details::default() };
         }
-        Details { stamp, ..read(path, stamp.map_or(0, |s| s.size), wanted) }
+        Details { stamp, ..read(path, wanted) }
     }
 
     fn stamp(&self) -> Option<Stamp> {
@@ -45,8 +46,8 @@ fn ending(path: &Path) -> String {
     path.extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_uppercase()
 }
 
-/// Reads the header of the file at `path`, of `size` bytes, giving up once `wanted` says no.
-fn read(path: &Path, size: u64, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Details {
+/// Reads the header of the file at `path`, giving up once `wanted` says no.
+fn read(path: &Path, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Details {
     let ending = ending(path);
     if !super::is_audio(path) {
         return Details { format: if matches!(ending.as_str(), "MID" | "MIDI") { "MIDI".into() } else { String::new() }, ..Details::default() };
@@ -58,8 +59,8 @@ fn read(path: &Path, size: u64, wanted: impl Fn() -> bool + Send + Sync + 'stati
     }));
     let info = match opened {
         Ok(Ok(info)) => info,
-        // (too large to be looked into here, which says nothing against it)
-        Ok(Err(_)) if size > super::WHOLE => return Details { format: ending, ..Details::default() },
+        // (a movie without sound, or too large to be looked into here, which says nothing against it)
+        Ok(Err(e)) if super::sound_file(&e) => return Details { format: ending, ..Details::default() },
         Ok(Err(e)) => return Details { format: ending, trouble: Some(e), ..Details::default() },
         Err(_) => return Details { format: ending, trouble: Some("the file can't be read".into()), ..Details::default() },
     };
