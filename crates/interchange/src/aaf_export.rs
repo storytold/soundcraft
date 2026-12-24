@@ -10,6 +10,11 @@ use soundcraft_model::{Clip, ClipContent, ClipId, Fade, FadeShape, MarkerKind, S
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
+/// A gain line gets a point every this many decibels.
+const GAIN_STEP_DB: f32 = 2.0;
+/// More than the whole clip gain range needs, for a session with impossible gains.
+const MAX_GAIN_STEPS: f32 = 200.0;
+
 /// The audio of one mono essence. `Export::media[i]` belongs to `Export::document.sources[i]`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Media {
@@ -299,14 +304,27 @@ impl<'a> Builder<'a> {
         if clip.gain_env.is_empty() {
             return (clip.gain_db != 0.0).then(|| Gain::Constant(linear(clip.gain_db)));
         }
-        self.notes.add("Clip gain lines are joined in amplitude rather than decibels", &clip.name);
         // Envelope offsets count from the clip start, which placing may have moved.
         let lead = p.start.saturating_sub(clip.start);
         let mut at: Vec<i64> = vec![0, p.length];
         at.extend(clip.gain_env.iter().map(|(t, _)| t.saturating_sub(lead)).filter(|t| *t > 0 && *t < p.length));
         at.sort_unstable();
         at.dedup();
-        let points = at.into_iter().map(|t| (self.ticks(t), linear(clip.gain_db + clip.env_db_at(t.saturating_add(lead))))).collect();
+        let db = |t: i64| clip.gain_db + clip.env_db_at(t.saturating_add(lead));
+        // The line is straight in decibels, and AAF joins its points in amplitude: a point every
+        // GAIN_STEP_DB between them keeps the two within 0.1 dB.
+        let between: Vec<i64> = at
+            .iter()
+            .zip(at.iter().skip(1))
+            .flat_map(|(&from, &to)| {
+                let steps = ((db(to) - db(from)).abs() / GAIN_STEP_DB).ceil().min(MAX_GAIN_STEPS) as i64;
+                (1..steps).map(move |n| from + (to - from).saturating_mul(n) / steps)
+            })
+            .collect();
+        at.extend(between);
+        at.sort_unstable();
+        at.dedup();
+        let points = at.into_iter().map(|t| (self.ticks(t), linear(db(t)))).collect();
         Some(Gain::Varying { linear: true, points })
     }
 

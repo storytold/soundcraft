@@ -702,9 +702,9 @@ fn trimmed_gain_and_drop_frame_timecodes_survive_aaf_readback() {
     let c = &placed(&doc, 0)[0].3;
     assert_eq!(doc.sources[c.source].start_tc, Some(60));
     let Some(Gain::Varying { points, .. }) = &c.gain else { panic!("lost gain envelope") };
-    assert_eq!(points.len(), 3);
-    for ((at, gain), (offset, db)) in points.iter().zip([(0, -10.0), (400, -6.0), (900, -16.0)]) {
-        assert_eq!(samples(*at), offset);
+    assert_eq!(points.last().map(|(at, _)| samples(*at)), Some(900));
+    for (offset, db) in [(0, -10.0), (400, -6.0), (900, -16.0)] {
+        let (_, gain) = points.iter().find(|(at, _)| samples(*at) == offset).unwrap();
         assert!((gain - 10f64.powf(db / 20.0)).abs() < 1e-5, "{points:?}");
     }
 }
@@ -831,12 +831,17 @@ fn import(path: &std::path::Path, media_dir: &std::path::Path) -> Engine {
 
 /// The mix of `a` minus the mix of `b` is below -100 dBFS, where the rounding of 24-bit audio and of the mix ends up.
 fn assert_cancels(a: &Engine, b: &Engine, what: &str) {
+    let left = left_of(a, b, what);
+    assert!(left < 1e-5, "{what}: {left} is left");
+}
+
+/// The loudest sample left when the mix of `b` is taken from that of `a`.
+fn left_of(a: &Engine, b: &Engine, what: &str) -> f32 {
     let range = soundcraft_time::Range::new(0, 24_000);
     let [a, b] = [a, b].map(|e| soundcraft_mix::render_range(e.session(), range, 512));
     assert_eq!(a.len(), b.len(), "{what}");
     assert!(a.iter().flatten().any(|x| x.abs() > 0.1), "{what}: there is something to hear");
-    let left = a.iter().zip(&b).flat_map(|(a, b)| a.iter().zip(b)).fold(0f32, |most, (x, y)| most.max((x - y).abs()));
-    assert!(left < 1e-5, "{what}: {left} is left");
+    a.iter().zip(&b).flat_map(|(a, b)| a.iter().zip(b)).fold(0f32, |most, (x, y)| most.max((x - y).abs()))
 }
 
 #[test]
@@ -852,6 +857,25 @@ fn an_exported_song_comes_back_the_same() {
     let path = dir.join("Files.aaf");
     export(&mut e, &path, json!({"audio": "files"}));
     assert_cancels(&e, &import(&path, &dir.join("Files Audio Files")), "audio files");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Lines in decibels, over a long and a short stretch, up and down, and cut by the clip's edge.
+#[test]
+fn gain_lines_come_back_as_loud_as_they_were() {
+    let dir = scratch("gain-lines");
+    for (n, line) in
+        [vec![(0, -30.0), (16_000, 0.0)], vec![(0, 0.0), (8_000, -60.0), (16_000, 6.0)], vec![(-4_000, -20.0), (20_000, 6.0)]].into_iter().enumerate()
+    {
+        let path = dir.join(format!("Line {n}.aaf"));
+        let mut e = engine(ChannelFormat::Mono, &[(0, 16_000, 2_000)]);
+        clips_of(&mut e)[0].gain_env = line;
+        export(&mut e, &path, json!({"audio": "embedded"}));
+        let what = format!("gain line {n}");
+        // The import leaves out points that the line passes within a tenth of a decibel.
+        let left = left_of(&e, &import(&path, &dir), &what);
+        assert!(left < 1e-3, "{what}: {left} is left");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
