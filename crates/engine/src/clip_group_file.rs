@@ -135,24 +135,30 @@ fn on_its_beats(c: &mut Clip, beats: Beats, at: Samples, fit: Fit, s: &Session) 
         let [before, after] = [0, 1].map(|n| s.tempo.tick_to_samples((whole as i64).saturating_add(n), s.sample_rate));
         soundcraft_time::to_samples(before as f64 + (tick - whole) * after.saturating_sub(before) as f64)
     };
-    let (first, start, limit) = match fit {
+    let (start, on_beat, limit) = match fit {
         Fit::Beats { touches } => {
-            let first = origin + beats.start;
-            (first, place(first), if touches { place(origin + beats.end) } else { Samples::MAX })
+            let end = place(origin + beats.end);
+            (place(origin + beats.start), end, if touches { end } else { Samples::MAX })
         }
-        Fit::Until(room) => (s.tempo.samples_to_ticks_f(c.start, s.sample_rate), c.start, room),
+        Fit::Until(room) => (c.start, place(s.tempo.samples_to_ticks_f(c.start, s.sample_rate) + beats.end - beats.start), room),
     };
     // Rounding alone can make a sample of difference.
-    if start.abs_diff(c.start) <= 1 && place(first + beats.end - beats.start).abs_diff(c.end()) <= 1 {
+    if start.abs_diff(c.start) <= 1 && on_beat.abs_diff(c.end()) <= 1 {
         return false;
     }
     // Playback counts the events from here.
     let base = s.tempo.samples_to_ticks(start, s.sample_rate);
+    let plays_at = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate);
     let whole = beats.heard.floor();
-    let [before, after] = [0, 1].map(|n| s.tempo.tick_to_samples(base.saturating_add(whole as i64 + n), s.sample_rate));
+    let [before, after] = [0, 1].map(|n| plays_at(whole as i64 + n));
     // Rounded up, so a tick just before the end is still inside the clip.
     let part = ((beats.heard - whole) * after.saturating_sub(before) as f64).ceil();
-    let uncut = before.saturating_add(soundcraft_time::to_samples(part));
+    let exact = before.saturating_add(soundcraft_time::to_samples(part));
+    // On its beat, the end still touches the next clip, and the copies of a loop stay alike. That can be a part of a tick
+    // off from `exact`, which only matters to an event in between.
+    let ClipContent::Midi { sequence } = &c.content else { return false };
+    let mut events = sequence.notes.iter().map(|n| n.start).chain(sequence.ctrls.iter().map(|e| e.tick)).chain(sequence.sysex.iter().map(|e| e.tick));
+    let uncut = if events.any(|tick| (exact.min(on_beat)..exact.max(on_beat)).contains(&plays_at(tick))) { exact } else { on_beat };
     let end = uncut.min(limit);
     let was = c.length.max(1);
     (c.start, c.length) = (start, end.saturating_sub(start).max(1));
@@ -168,8 +174,7 @@ fn on_its_beats(c: &mut Clip, beats: Beats, at: Samples, fit: Fit, s: &Session) 
     }
     let ClipContent::Midi { sequence } = &c.content else { return false };
     // Even on its beats, a clip can give up a part of a tick to the one it touches.
-    let lost = |tick| (end..uncut).contains(&s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate));
-    sequence.notes.iter().any(|n| lost(n.start))
+    sequence.notes.iter().any(|n| (end..uncut).contains(&plays_at(n.start)))
 }
 
 /// Write the clips `ids` (grouped by track) to `path`. Returns the number of clips written.

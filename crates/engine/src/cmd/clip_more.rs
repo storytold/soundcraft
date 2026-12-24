@@ -108,13 +108,14 @@ fn same_content(a: &Clip, b: &Clip) -> bool {
     }
 }
 
-fn same_material(a: &Clip, b: &Clip) -> bool {
+fn same_material(clips: &[Clip], a: &Clip, b: &Clip) -> bool {
     let same_loop = a.loop_id.is_some() && a.loop_id == b.loop_id;
+    // Whether they are pieces of a copy that was split: a whole copy is longer.
+    let pieces = || clips.iter().any(|x| x.loop_id == a.loop_id && x.length > a.length.max(b.length).saturating_add(2));
     match a.length.abs_diff(b.length) {
         0 => same_loop || same_content(a, b),
-        // Copies that an import brought to another tempo or sample rate can differ by a sample. So can the halves of a
-        // split copy, but those don't hold the same.
-        1 => same_loop && same_content(a, b),
+        // Copies that an import brought to another tempo or sample rate can differ by a sample or two.
+        1 | 2 => same_loop && same_content(a, b) && !pieces(),
         _ => false,
     }
 }
@@ -124,7 +125,7 @@ fn same_material(a: &Clip, b: &Clip) -> bool {
 /// does. When `full` is a whole copy (an iteration of the same length ends where it starts), that is
 /// enough. When `full` is the loop's origin alone, `short` also has to hold `full`'s material.
 fn cut_short(clips: &[Clip], full: &Clip, short: &Clip) -> bool {
-    let whole_copy = || clips.iter().any(|x| x.id != full.id && x.end() == full.start && same_material(x, full));
+    let whole_copy = || clips.iter().any(|x| x.id != full.id && x.end() == full.start && same_material(clips, x, full));
     full.loop_id.is_some()
         && full.loop_id == short.loop_id
         && short.length < full.length
@@ -139,7 +140,8 @@ fn loop_chain(s: &Session, t: TrackId, id: ClipId) -> Vec<ClipId> {
     let clips = tr.clips();
     let Some(mut cur) = clips.iter().find(|c| c.id == id) else { return Vec::new() };
     let mut guard = 0;
-    while let Some(prev) = clips.iter().find(|x| x.id != cur.id && x.end() == cur.start && (same_material(x, cur) || cut_short(clips, x, cur))) {
+    while let Some(prev) = clips.iter().find(|x| x.id != cur.id && x.end() == cur.start && (same_material(clips, x, cur) || cut_short(clips, x, cur)))
+    {
         cur = prev;
         guard += 1;
         if guard > clips.len() {
@@ -147,7 +149,7 @@ fn loop_chain(s: &Session, t: TrackId, id: ClipId) -> Vec<ClipId> {
         }
     }
     let mut chain = vec![cur.id];
-    while let Some(next) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && same_material(x, cur)) {
+    while let Some(next) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && same_material(clips, x, cur)) {
         chain.push(next.id);
         cur = next;
     }
@@ -491,6 +493,25 @@ mod tests {
         let all: Vec<u64> = e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect();
         e.execute("clip.unloop", &json!({"clips": all})).unwrap();
         assert_eq!(spans(&e, t), vec![(0, 101), (202, 50), (252, 51)]);
+    }
+
+    /// Halves that hold the same notes aren't copies either: the loop's whole copies are longer.
+    #[test]
+    fn unloop_keeps_the_halves_of_a_split_copy_that_hold_the_same_notes() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
+        let id = s.new_clip_id();
+        let mut seq = soundcraft_midi::Sequence::default();
+        for start in [0, 960] {
+            seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 });
+        }
+        crate::edit::place_clip(&mut s, t, Clip::midi(id, "m", 0, 48_001, seq));
+        let mut e = Engine::new(s);
+        e.execute("clip.loop", &json!({"clip": id.0, "count": 3})).unwrap();
+        crate::edit::separate_at(e.session_mut(), t, 120_002);
+        let all: Vec<u64> = e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect();
+        e.execute("clip.unloop", &json!({"clips": all})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 48_001), (96_002, 24_000), (120_002, 24_001)]);
     }
 
     #[test]

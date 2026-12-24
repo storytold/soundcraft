@@ -223,12 +223,13 @@ fn a_midi_loop_in_a_clip_group_is_still_a_loop_at_another_tempo() {
     let ids: Vec<ClipId> = e.session().tracks[0].clips().iter().map(|c| c.id).collect();
     export(&mut e, &path, &ids);
 
-    for bpm in [60.0, 97.0, 133.0] {
+    // Also where the group starts between two ticks.
+    for (bpm, at) in [(60.0, 0), (97.0, 0), (133.0, 0), (60.0, 13), (133.0, 13), (90.0, 48_013)] {
         let mut n = Engine::default();
         n.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
-        let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+        let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": at})).unwrap();
         let first = placed(&n, &r)[0].id.0;
-        assert_eq!(n.execute("clip.unloop", &json!({"clips": [first]})).unwrap()["copies"], 3, "{bpm} BPM");
+        assert_eq!(n.execute("clip.unloop", &json!({"clips": [first]})).unwrap()["copies"], 3, "{bpm} BPM at {at}");
     }
 }
 
