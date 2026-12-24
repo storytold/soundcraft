@@ -319,26 +319,30 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         let s = e.session();
         let clips = if cut { ops::take_range(s, *t, range) } else { ops::copy_range(s, *t, range) };
         cb.push_clips(s, range.start, clips);
-        let lanes = e
-            .session()
-            .track(*t)
-            .map(|tr| {
-                tr.automation
-                    .iter()
-                    .map(|l| {
-                        let mut l2 = l.clone();
-                        l2.points = l
-                            .points
-                            .iter()
-                            .filter(|p| range.contains(p.at))
-                            .map(|p| soundcraft_model::AutomationPoint { at: p.at - range.start, value: p.value })
-                            .collect();
-                        l2
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        cb.automation.push(lanes);
+        let lanes = |f: &dyn Fn(&soundcraft_model::AutomationLane) -> Vec<soundcraft_model::AutomationPoint>| {
+            e.session()
+                .track(*t)
+                .map(|tr| {
+                    tr.automation
+                        .iter()
+                        .map(|l| {
+                            let mut l2 = l.clone();
+                            l2.points = f(l);
+                            l2
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        cb.automation.push(lanes(&|l| {
+            l.points
+                .iter()
+                .filter(|p| range.contains(p.at))
+                .map(|p| soundcraft_model::AutomationPoint { at: p.at - range.start, value: p.value })
+                .collect()
+        }));
+        // The curve as it plays over the range, edges included, so a paste outside Shuffle reproduces it.
+        cb.automation_curves.push(lanes(&|l| if l.points.is_empty() { Vec::new() } else { ops::curve_over(l, range.start, range.end) }));
     }
     cb.keep_auto_names(e.session());
     cb.keep_sources(e.session());
@@ -370,9 +374,15 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     Ok(json!({"clips": n, "length": range.len()}))
 }
 
-/// Remove `r` from a track, closing the gap in Shuffle mode; automation follows when `follow`.
+/// Remove `r` from a track, closing the gap in Shuffle mode; automation follows when `follow`. Outside
+/// Shuffle the range keeps a straight line between the curve's values at its edges. A locked clip
+/// stays where it is (see [`ops::clear_range`]), and so does the automation over it. A locked clip in
+/// the range also keeps Shuffle from closing the gap, so then the range is flattened as outside
+/// Shuffle: the parts it leaves keep their edge values and the curve into the clip plays as before.
 fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, follow: bool) {
-    if follow && let Some(tr) = s.track_mut(t) {
+    if follow && (!sh || ops::holds_locked(s, t, r)) {
+        ops::flatten_unlocked(s, t, r.start, r.end);
+    } else if follow && let Some(tr) = s.track_mut(t) {
         for l in &mut tr.automation {
             l.clear_range(r.start, r.end);
         }
@@ -430,19 +440,35 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some(r) = replace {
             cut_track(s, *t, r, true, follow);
         }
-        pasted += ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
-        if follow && let (Some(lanes), Some(tr)) = (cb.automation.get(i), s.track_mut(*t)) {
-            for l in lanes {
-                if super::not_automatable(tr, &l.param).is_some() {
-                    skipped_lanes += usize::from(!l.points.is_empty());
+        let placed: std::collections::HashSet<_> =
+            ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.into_iter().collect();
+        pasted += placed.len();
+        // Outside Shuffle, the curve over the copied range when Cut or Copy took one; every other
+        // automation paste writes the copied breakpoints as before.
+        let curve = !sh && !cb.automation_curves.is_empty();
+        let from = if curve { &cb.automation_curves } else { &cb.automation };
+        if follow && let Some(lanes) = from.get(i) {
+            for l in lanes.iter().filter(|l| !l.points.is_empty()) {
+                if s.track(*t).is_some_and(|tr| super::not_automatable(tr, &l.param).is_some()) {
+                    // A curve covers every lane with any breakpoint; only a lane with a breakpoint
+                    // inside the copied range had automation to leave out.
+                    let inside = cb.automation.get(i).is_some_and(|a| a.iter().any(|m| m.param == l.param && !m.points.is_empty()));
+                    if !curve || inside {
+                        skipped_lanes += 1;
+                    }
                     continue;
                 }
-                let dst = tr.lane_mut(&l.param);
-                if !l.points.is_empty() {
+                if !curve {
+                    let Some(tr) = s.track_mut(*t) else { continue };
+                    let dst = tr.lane_mut(&l.param);
                     dst.clear_range(at, at + cb.length);
-                }
-                for pt in &l.points {
-                    dst.set_point(pt.at + at, pt.value);
+                    for pt in &l.points {
+                        dst.set_point(pt.at + at, pt.value);
+                    }
+                } else {
+                    // The curve around the pasted range plays as it did, and a locked clip the paste
+                    // lands over keeps the curve it hears.
+                    ops::write_curve_unlocked(s, *t, &l.param, at, cb.length, &l.points, &placed);
                 }
             }
         }
@@ -500,6 +526,9 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
         n = ops::remove_clips(s, &ids, sh);
     } else {
         for t in &tracks {
+            if !sh {
+                ops::flatten_unlocked(s, *t, range.start, range.end);
+            }
             n += ops::clear_range(s, *t, range, sh).len();
         }
     }
@@ -861,30 +890,53 @@ fn trim_to_file(e: &mut Engine, p: &Value, start: bool, end: bool) -> Result<Val
 }
 
 /// Moves the `start` and the `end` of each clip to that of the selection, or as far as its file reaches and its
-/// neighbours leave room. A trim of one end leaves a clip outside the selection alone: nothing of it would be left.
+/// neighbours leave room. A trim of one end only extends: it leaves alone a clip outside the selection (nothing of it
+/// would be left) and a clip whose named end already reaches the selection edge (it would shrink). A trim that
+/// moves no clip, as its neighbours or its file leave no room, reports `trimmed: 0` and leaves the history alone.
 fn trim_to_fill(e: &mut Engine, p: &Value, cmd: &str, start: bool, end: bool) -> Result<Value> {
     let r = range_param(e, cmd, p)?;
-    let ids = clip_ids_param(e, p);
+    let mut ids = clip_ids_param(e, p);
+    // Settle whether any clip moves before asking for mutable access: a command that changes nothing
+    // must not leave an empty Undo step that drops the Redo history. If no clip moves from the
+    // document as it is, none can move once the others are done, as the others stay where they are.
+    let s = e.session();
+    let extends = |c: &Clip| c.range().overlaps(&r) && (!start || c.start > r.start) && (!end || c.end() < r.end);
+    ids.retain(|id| trim_limits(s, *id).is_some() && s.find_clip(*id).is_some_and(|(_, c)| start == end || extends(c)));
+    let moves = |id: &ClipId| {
+        let (Some((frames, lo, hi)), Some((_, c))) = (trim_limits(s, *id), s.find_clip(*id)) else { return false };
+        let mut trimmed = c.clone();
+        fill_edges(&mut trimmed, frames, (lo, hi), r, start, end);
+        (trimmed.start, trimmed.length) != (c.start, c.length)
+    };
+    if !ids.iter().any(moves) {
+        return Ok(json!({"trimmed": 0}));
+    }
     let s = e.session_mut();
     let mut n = 0;
     for id in ids {
         if let Some((frames, lo, hi)) = trim_limits(s, id)
             && let Some(c) = s.find_clip_mut(id)
         {
-            if start != end && !c.range().overlaps(&r) {
-                continue;
+            let before = (c.start, c.length);
+            fill_edges(c, frames, (lo, hi), r, start, end);
+            if (c.start, c.length) != before {
+                n += 1;
             }
-            let (file_start, file_end) = file_span(c, frames);
-            if start {
-                c.trim_start_to(r.start.max(file_start).max(lo));
-            }
-            if end {
-                c.trim_end_to(r.end.min(file_end).min(hi));
-            }
-            n += 1;
         }
     }
     Ok(json!({"trimmed": n}))
+}
+
+/// Moves the named edges of `c` to those of the selection `r`, as far as its file (`frames` long) reaches and
+/// the `(lo, hi)` pair, the earliest start and the latest end its neighbours leave room for, allow.
+fn fill_edges(c: &mut Clip, frames: Samples, (lo, hi): (Samples, Samples), r: soundcraft_time::Range, start: bool, end: bool) {
+    let (file_start, file_end) = file_span(c, frames);
+    if start {
+        c.trim_start_to(r.start.max(file_start).max(lo));
+    }
+    if end {
+        c.trim_end_to(r.end.min(file_end).min(hi));
+    }
 }
 
 /// Where a clip's whole source file lies on the timeline. The mixer plays `offset + rel / stretch`,
@@ -1267,8 +1319,7 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     } else if effective_delta == 0 && stays {
         (0, 0)
     } else {
-        // Outside Shuffle a clip that is moved leaves the automation where it is.
-        (ops::move_clips(s, &ids, effective_delta, &dest), 0)
+        ops::move_clips_counted(s, &ids, effective_delta, &dest)
     };
     s.edit.selected_clips = ids;
     Ok(json!({"moved": n, "by": if mode == EditMode::Shuffle { delta } else { effective_delta }, "skipped_lanes": skipped_lanes}))
@@ -1928,6 +1979,47 @@ mod tests {
             let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 20_000)]);
             let r = e.execute(id, &json!({"clips": ids, "start": start, "end": start + 5_000})).unwrap();
             assert_eq!((bounds(&e, t), &r["trimmed"]), (vec![(20_000, 30_000, 20_000)], &json!(0)), "{id}");
+        }
+    }
+
+    /// Selecting across a gap picks up the clips on both sides: only the one whose named end is in the gap moves.
+    #[test]
+    fn a_trim_of_one_end_does_not_shrink_a_clip_past_the_selection_edge() {
+        for (id, expected) in [
+            ("edit.trim_start_to_fill_selection", [(0, 10_000, 0), (10_000, 30_000, 10_000)]),
+            ("edit.trim_end_to_fill_selection", [(0, 20_000, 0), (20_000, 30_000, 20_000)]),
+        ] {
+            let (mut e, t, ids) = trim_session(&[(0, 10_000, 0), (20_000, 10_000, 20_000)]);
+            let r = e.execute(id, &json!({"clips": ids, "start": 5_000, "end": 25_000})).unwrap();
+            assert_eq!((bounds(&e, t), &r["trimmed"]), (expected.to_vec(), &json!(1)), "{id}");
+        }
+    }
+
+    /// A one-sided fill trim that has no clip to extend changes nothing, so it leaves Redo as it was.
+    #[test]
+    fn a_trim_with_nothing_to_extend_keeps_redo() {
+        for id in ["edit.trim_start_to_fill_selection", "edit.trim_end_to_fill_selection"] {
+            let (mut e, t, ids) = trim_session(&[(0, 10_000, 0)]);
+            e.execute("edit.trim_end_to_fill_selection", &json!({"clips": ids, "start": 5_000, "end": 20_000})).unwrap();
+            e.execute("edit.undo", &json!({})).unwrap();
+            let r = e.execute(id, &json!({"clips": ids, "start": 5_000, "end": 9_000})).unwrap();
+            assert_eq!((bounds(&e, t), &r["trimmed"]), (vec![(0, 10_000, 0)], &json!(0)), "{id}");
+            e.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(bounds(&e, t), vec![(0, 20_000, 0)], "{id}");
+        }
+    }
+
+    /// A clip that its neighbour or the start of its file stops from growing is not trimmed, so it leaves Redo as it was.
+    #[test]
+    fn a_trim_with_no_room_to_extend_keeps_redo() {
+        for id in ["edit.trim_start_to_fill_selection", "edit.trim_end_to_fill_selection"] {
+            let (mut e, t, ids) = trim_session(&[(0, 10_000, 0), (10_000, 10_000, 10_000)]);
+            e.execute("edit.trim_end_to_fill_selection", &json!({"clips": [ids[1]], "start": 5_000, "end": 40_000})).unwrap();
+            e.execute("edit.undo", &json!({})).unwrap();
+            let r = e.execute(id, &json!({"clips": ids, "start": 5_000, "end": 15_000})).unwrap();
+            assert_eq!((bounds(&e, t), &r["trimmed"]), (vec![(0, 10_000, 0), (10_000, 20_000, 10_000)], &json!(0)), "{id}");
+            e.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(bounds(&e, t)[1].1, 40_000, "{id}");
         }
     }
 

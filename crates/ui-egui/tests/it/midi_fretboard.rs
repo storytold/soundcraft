@@ -343,9 +343,16 @@ fn a_fret_written_through_automation_is_marked_on_its_string() {
 
 #[test]
 fn a_short_editor_scrolls_the_fretboard_to_its_status_line() {
+    // The editor at its smallest, floating, and a little wider: at one of these widths, with most fonts, the line wraps
+    // for one of the frets that pass under the pointer and not for the next.
+    for width in (420..=480).step_by(5) {
+        short_editor_scrolls_to_its_status_line(width);
+    }
+}
+
+fn short_editor_scrolls_to_its_status_line(width: u32) {
     let (mut h, _) = harness();
-    // The editor at its smallest, floating.
-    h.state_mut().run("ui.dock", json!({"operation": "float", "panel": "midi", "rect": [100, 100, 420, 260]})).unwrap();
+    h.state_mut().run("ui.dock", json!({"operation": "float", "panel": "midi", "rect": [100, 100, width, 260]})).unwrap();
     h.run_steps(4);
     let editor = h.get_by_role_and_label(Role::TabPanel, "MIDI Editor").rect();
     let status = |h: &Harness<'_, SoundApp>| {
@@ -370,7 +377,7 @@ fn a_short_editor_scrolls_the_fretboard_to_its_status_line() {
     }
     h.run_steps(10);
     let after = status(&h);
-    assert!(editor.contains_rect(after), "the status line scrolls into the editor: {after:?} in {editor:?}");
+    assert!(editor.contains_rect(after), "the status line scrolls into an editor {width} wide: {after:?} in {editor:?}");
 }
 
 #[test]

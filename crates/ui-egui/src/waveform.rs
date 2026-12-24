@@ -1,8 +1,14 @@
 //! Clip waveforms, drawn per physical pixel, or as a line through the samples at the sample level.
 
+use craft_audio::peaks::Peaks;
 use egui::{Color32, Mesh, Painter, Rect, Shape, Stroke, pos2, vec2};
 use soundcraft_model::{Clip, Session, SourceAudio};
 use soundcraft_time::Samples;
+use std::sync::Arc;
+
+mod detail;
+
+pub(crate) use detail::sweep;
 
 /// Where to draw: the painter, the session and the timeline rect that maps samples to x.
 #[derive(Clone, Copy)]
@@ -15,7 +21,7 @@ pub struct Canvas<'a> {
 /// Draw a clip's audio across `body`, one band per channel, `channels` of them at most.
 pub fn draw(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usize, body: Rect, wave: Color32) {
     if let Some(st) = soundcraft_mix::streamed(audio) {
-        overview(canvas, clip, (st.overview(), st.power(), st.frames()), channels, body, wave);
+        streamed(canvas, clip, &st, channels, body, wave);
         return;
     }
     for (ch, band) in bands(body, channels.min(audio.peaks.len()).max(1)).enumerate() {
@@ -28,53 +34,168 @@ pub fn lanes(audio: &SourceAudio) -> usize {
     soundcraft_mix::streamed(audio).map_or(audio.peaks.len(), |st| st.channels())
 }
 
-/// The mean power of the overview runs from run `first` on, each weighted by its frames: every
-/// run holds [`soundcraft_mix::OVERVIEW_FRAMES`] frames except the last of a file of `frames`.
-fn mean_power(runs: &[f32], first: usize, frames: u64) -> Option<f32> {
-    let len = soundcraft_mix::OVERVIEW_FRAMES as u64;
-    let (sum, weight) = runs.iter().enumerate().fold((0.0, 0.0), |(sum, weight), (k, &m)| {
-        let w = frames.saturating_sub((first + k) as u64 * len).min(len) as f64;
-        (sum + f64::from(m) * w, weight + w)
-    });
-    (weight > 0.0).then(|| (sum / weight) as f32)
+/// Columns to sum up: how many, how far apart they start and how far each reaches into the next.
+#[derive(Clone, Copy)]
+struct Columns {
+    count: usize,
+    step: f64,
+    overlap: f64,
 }
 
-type Overview<'a> = (&'a [Vec<(f32, f32)>], &'a [Vec<f32>], u64);
+/// One channel summed up in runs of `len` frames, the last one shorter in audio of `frames`.
+#[derive(Clone, Copy)]
+struct Runs<'a> {
+    ranges: &'a [(f32, f32)],
+    /// The mean square of each run.
+    power: &'a [f32],
+    len: usize,
+    frames: u64,
+}
 
-fn overview(canvas: Canvas<'_>, clip: &Clip, (blocks, power, frames): Overview<'_>, channels: usize, body: Rect, wave: Color32) {
-    let Canvas { painter, s, tl } = canvas;
-    let (rectified, outlines) = (s.edit.flag("waveform.rectified"), s.edit.flag("waveform.outlines"));
-    let show_power = s.edit.flag("waveform.power");
-    let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
-    let len = soundcraft_mix::OVERVIEW_FRAMES as f64;
-    let gain = |pos: f64| clip.gain_at((pos as Samples).saturating_sub(clip.start).min(clip.length).max(0)) * s.edit.zoom.waveform_zoom;
-    for ((blocks, power), band) in blocks.iter().zip(power).zip(bands(body, channels.min(blocks.len()).max(1))) {
-        let Some(g) = Grid::new(painter, s, tl, band) else { continue };
-        let base = g.cy + g.half;
-        let ys: Vec<Option<(f32, f32)>> = (0..g.cols)
+impl Runs<'_> {
+    /// The (low, high) of the runs under each column, the first starting at frame `start`; with
+    /// `power`, their RMS either side of zero.
+    fn spans(&self, start: f64, cols: Columns, power: bool) -> Vec<Option<(f32, f32)>> {
+        let len = self.len as f64;
+        (0..cols.count)
             .map(|c| {
-                let a = g.start() + c as f64 * g.step - origin;
-                let (i, j) = ((a / len).floor().max(0.0) as usize, ((a + g.step + g.overlap()) / len).ceil().max(0.0) as usize);
-                let (lo, hi) = if show_power {
+                let a = start + c as f64 * cols.step;
+                let (i, j) = ((a / len).floor().max(0.0) as usize, ((a + cols.step + cols.overlap) / len).ceil().max(0.0) as usize);
+                let (lo, hi) = if power {
                     // The RMS of the runs under the column, as the in-memory power view draws it.
-                    let rms = mean_power(power.get(i..j.min(power.len()))?, i, frames)?.sqrt();
+                    let rms = self.mean_power(i, j)?.sqrt();
                     (-rms, rms)
                 } else {
-                    blocks.get(i..j.min(blocks.len()))?.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), b| (lo.min(b.0), hi.max(b.1)))
+                    self.ranges
+                        .get(i..j.min(self.ranges.len()))?
+                        .iter()
+                        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), b| (lo.min(b.0), hi.max(b.1)))
                 };
-                if lo > hi {
-                    return None;
-                }
-                let k = gain((g.k0 + c as f64 + 0.5) * g.step);
-                Some(if rectified {
-                    (base - level(lo.abs().max(hi.abs()) * k) * g.half * 2.0, base)
-                } else {
-                    (g.cy - level(hi * k) * g.half, g.cy - level(lo * k) * g.half)
-                })
+                (lo <= hi).then_some((lo, hi))
             })
-            .collect();
-        g.paint(painter, &ys, wave, outlines, rectified);
+            .collect()
     }
+
+    /// The mean power of runs `first..end`, each weighted by its frames.
+    fn mean_power(&self, first: usize, end: usize) -> Option<f32> {
+        let len = self.len as u64;
+        let runs = self.power.get(first..end.min(self.power.len()))?;
+        let (sum, weight) = runs.iter().enumerate().fold((0.0, 0.0), |(sum, weight), (k, &m)| {
+            let w = self.frames.saturating_sub((first + k) as u64 * len).min(len) as f64;
+            (sum + f64::from(m) * w, weight + w)
+        });
+        (weight > 0.0).then(|| (sum / weight) as f32)
+    }
+}
+
+/// The (low, high) of `samples` under each column, the first starting at sample `start`; with
+/// `power`, their RMS either side of zero.
+fn sample_spans(samples: &[f32], peaks: &Peaks, start: f64, cols: Columns, power: bool) -> Vec<Option<(f32, f32)>> {
+    let Columns { count, step, overlap } = cols;
+    if power {
+        peaks.rms_spans(samples, start, step, overlap, count).into_iter().map(|r| r.map(|r| (-r, r))).collect()
+    } else {
+        peaks.spans(samples, start, step, overlap, count)
+    }
+}
+
+/// Draw audio played from disk: from the detail read for the part on screen where there is some,
+/// else from the overview.
+fn streamed(canvas: Canvas<'_>, clip: &Clip, st: &Arc<soundcraft_mix::StreamedAudio>, channels: usize, body: Rect, wave: Color32) {
+    let Canvas { painter, s, tl } = canvas;
+    let Some(g) = Grid::new(painter, s, tl, body) else { return };
+    let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
+    // A sample more each way, for the line at the sample level.
+    let (from, to) = (g.start() - origin - 1.0, g.start() + g.cols as f64 * g.step + g.overlap() - origin + 2.0);
+    let detail = detail::Detail::gather(painter.ctx(), st, g.spp, from, to);
+    let overviews = st.overview().iter().zip(st.power());
+    for (ch, ((ranges, power), band)) in overviews.zip(bands(body, channels.min(st.channels()).max(1))).enumerate() {
+        let Some(g) = Grid::new(painter, s, tl, band) else { continue };
+        let runs = Runs { ranges, power, len: soundcraft_mix::OVERVIEW_FRAMES, frames: st.frames() };
+        streamed_channel(canvas, clip, &g, ch, runs, &detail, wave);
+    }
+}
+
+fn streamed_channel(canvas: Canvas<'_>, clip: &Clip, g: &Grid, ch: usize, overview: Runs<'_>, detail: &detail::Detail, wave: Color32) {
+    let show_power = canvas.s.edit.flag("waveform.power");
+    let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
+    let start = g.start() - origin;
+    let line = g.step <= 1.0;
+    let mut spans = Vec::with_capacity(g.cols);
+    while spans.len() < g.cols {
+        // The columns that start in one block are drawn from one chunk.
+        let c = spans.len();
+        let a = start + c as f64 * g.step;
+        let block = (a.max(0.0) / detail::BLOCK as f64) as u64;
+        let end = (block + 1) as f64 * detail::BLOCK as f64;
+        let count = (((end - a) / g.step).ceil().max(1.0) as usize).min(g.cols - c);
+        let cols = Columns { count, step: g.step, overlap: g.overlap() };
+        match detail.block(block) {
+            // Drawn as a line below.
+            Some(chunk) if line && chunk.samples(ch).is_some() => spans.resize(c + count, None),
+            Some(chunk) => spans.extend(chunk.spans(ch, a, cols, show_power)),
+            None => spans.extend(overview.spans(a, cols, show_power)),
+        }
+    }
+    if spans.iter().any(Option::is_some) {
+        paint_spans(canvas, clip, g, &spans, wave);
+    }
+    if line {
+        let (first, last) = g.samples(origin);
+        let mut points: Vec<(usize, f32)> = Vec::new();
+        for block in first as u64 / detail::BLOCK..=last as u64 / detail::BLOCK {
+            let from = (block * detail::BLOCK) as usize;
+            match detail.block(block).and_then(|chunk| Some((chunk.start as usize, chunk.samples(ch)?))) {
+                Some((start, samples)) => {
+                    let (a, b) = (first.max(from) - start, (last.min(from + detail::BLOCK as usize) - start).min(samples.len()));
+                    points.extend(samples.get(a..b).unwrap_or_default().iter().zip(start + a..).map(|(&v, i)| (i, v)));
+                }
+                None => sample_line(canvas, clip, g, std::mem::take(&mut points), wave),
+            }
+        }
+        sample_line(canvas, clip, g, points, wave);
+    }
+}
+
+/// The gain drawn at timeline position `pos`: the clip's, times the waveform zoom.
+fn gain(s: &Session, clip: &Clip, pos: f64) -> f32 {
+    clip.gain_at((pos as Samples).saturating_sub(clip.start).min(clip.length).max(0)) * s.edit.zoom.waveform_zoom
+}
+
+/// Draw `points`, (sample, value) pairs in order, as a line.
+fn sample_line(canvas: Canvas<'_>, clip: &Clip, g: &Grid, points: impl IntoIterator<Item = (usize, f32)>, wave: Color32) {
+    let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
+    let points: Vec<_> = points
+        .into_iter()
+        .map(|(i, v)| {
+            let pos = origin + i as f64;
+            pos2(g.x_at(pos), g.cy - level(v * gain(canvas.s, clip, pos)) * g.half)
+        })
+        .collect();
+    if !points.is_empty() {
+        canvas.painter.add(Shape::line(points, Stroke::new(g.weight, wave)));
+    }
+}
+
+/// Draw the (low, high) of each of the grid's columns.
+fn paint_spans(canvas: Canvas<'_>, clip: &Clip, g: &Grid, spans: &[Option<(f32, f32)>], wave: Color32) {
+    let Canvas { painter, s, .. } = canvas;
+    let (rectified, outlines) = (s.edit.flag("waveform.rectified"), s.edit.flag("waveform.outlines"));
+    let base = g.cy + g.half;
+    let ys: Vec<Option<(f32, f32)>> = spans
+        .iter()
+        .enumerate()
+        .map(|(c, span)| {
+            let (lo, hi) = (*span)?;
+            let k = gain(s, clip, (g.k0 + c as f64 + 0.5) * g.step);
+            Some(if rectified {
+                (base - level(lo.abs().max(hi.abs()) * k) * g.half * 2.0, base)
+            } else {
+                (g.cy - level(hi * k) * g.half, g.cy - level(lo * k) * g.half)
+            })
+        })
+        .collect();
+    g.paint(painter, &ys, wave, outlines, rectified);
 }
 
 fn bands(body: Rect, n: usize) -> impl Iterator<Item = Rect> {
@@ -86,41 +207,14 @@ fn channel(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, ch: usize, band
     let Canvas { painter, s, tl } = canvas;
     let (Some(samples), Some(peaks)) = (audio.channel(ch), audio.peaks.get(ch)) else { return };
     let Some(g) = Grid::new(painter, s, tl, band) else { return };
-    let (rectified, power, outlines) = (s.edit.flag("waveform.rectified"), s.edit.flag("waveform.power"), s.edit.flag("waveform.outlines"));
     let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
-    let gain = |pos: f64| clip.gain_at((pos as Samples).saturating_sub(clip.start).min(clip.length).max(0)) * s.edit.zoom.waveform_zoom;
     if g.step <= 1.0 {
-        let first = (g.pos_at(g.vis.min.x) - origin).floor().max(0.0) as usize;
-        let last = (g.pos_at(g.vis.max.x) - origin).ceil() as usize;
-        let from = first.saturating_sub(1);
-        let points = samples.get(from..samples.len().min(last.saturating_add(2))).unwrap_or_default().iter().zip(from..).map(|(&v, i)| {
-            let pos = origin + i as f64;
-            pos2(g.x_at(pos), g.cy - level(v * gain(pos)) * g.half)
-        });
-        painter.add(Shape::line(points.collect(), Stroke::new(g.weight, wave)));
+        let (from, to) = g.samples(origin);
+        sample_line(canvas, clip, &g, samples.get(from..samples.len().min(to)).unwrap_or_default().iter().zip(from..).map(|(&v, i)| (i, v)), wave);
         return;
     }
-    let (start, overlap) = (g.start() - origin, g.overlap());
-    let spans = if power {
-        peaks.rms_spans(samples, start, g.step, overlap, g.cols).into_iter().map(|r| r.map(|r| (-r, r))).collect()
-    } else {
-        peaks.spans(samples, start, g.step, overlap, g.cols)
-    };
-    let base = g.cy + g.half;
-    let ys: Vec<Option<(f32, f32)>> = spans
-        .into_iter()
-        .enumerate()
-        .map(|(c, span)| {
-            let (lo, hi) = span?;
-            let k = gain((g.k0 + c as f64 + 0.5) * g.step);
-            Some(if rectified {
-                (base - level(lo.abs().max(hi.abs()) * k) * g.half * 2.0, base)
-            } else {
-                (g.cy - level(hi * k) * g.half, g.cy - level(lo * k) * g.half)
-            })
-        })
-        .collect();
-    g.paint(painter, &ys, wave, outlines, rectified);
+    let cols = Columns { count: g.cols, step: g.step, overlap: g.overlap() };
+    paint_spans(canvas, clip, &g, &sample_spans(samples, peaks, g.start() - origin, cols, s.edit.flag("waveform.power")), wave);
 }
 
 /// Draw a take while it records across `body`, one band per channel: `blocks` holds each channel's
@@ -198,6 +292,14 @@ impl Grid {
 
     fn x_at(&self, pos: f64) -> f32 {
         self.tl_x + ((pos - self.scroll) / self.spp) as f32
+    }
+
+    /// The samples from..to that the line at the sample level goes through, for audio whose first
+    /// sample is at timeline position `origin`: those on screen and one past each edge.
+    fn samples(&self, origin: f64) -> (usize, usize) {
+        let first = (self.pos_at(self.vis.min.x) - origin).floor().max(0.0) as usize;
+        let last = (self.pos_at(self.vis.max.x) - origin).ceil() as usize;
+        (first.saturating_sub(1), last.saturating_add(2))
     }
 
     /// How far each column's window reaches into its neighbours': a column is `step` apart but sums
@@ -285,7 +387,7 @@ impl Grid {
 
 #[cfg(test)]
 mod tests {
-    use super::{Grid, mean_power};
+    use super::{Grid, Runs};
     use egui::{Painter, Rect, pos2};
     use soundcraft_mix::OVERVIEW_FRAMES;
 
@@ -338,10 +440,11 @@ mod tests {
     #[test]
     fn a_short_last_run_weighs_by_its_frames_in_the_power_view() {
         let len = OVERVIEW_FRAMES as u64;
+        let mean = |power: &[f32], first, frames| Runs { ranges: &[], power, len: OVERVIEW_FRAMES, frames }.mean_power(first, usize::MAX);
         // A silent run, then a last run of one full-scale frame.
-        let short = mean_power(&[0.0, 1.0], 0, len + 1).unwrap();
-        let full = mean_power(&[0.0, 1.0], 0, 2 * len).unwrap();
+        let short = mean(&[0.0, 1.0], 0, len + 1).unwrap();
+        let full = mean(&[0.0, 1.0], 0, 2 * len).unwrap();
         assert!(short < full / 10.0, "{short} against {full}");
-        assert!(mean_power(&[0.0], 4, len).is_none(), "runs past the end weigh nothing");
+        assert!(mean(&[0.0; 5], 4, len).is_none(), "runs past the end weigh nothing");
     }
 }

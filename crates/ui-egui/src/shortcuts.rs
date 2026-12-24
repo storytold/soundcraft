@@ -43,7 +43,7 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
 }
 
 /// Whether the held modifiers `got` fire a shortcut that asks for `want`.
-fn mods_match(want: Modifiers, got: Modifiers, mac: bool) -> bool {
+pub(crate) fn mods_match(want: Modifiers, got: Modifiers, mac: bool) -> bool {
     // Off macOS egui reports Ctrl as both `ctrl` and `command`: Ctrl is the shortcut's Cmd, and a shortcut's
     // Ctrl (the Mac Control key) has no key of its own there, so Ctrl+X is Cut, not Cmd+Ctrl+X.
     let ctrl = if mac { want.ctrl == got.ctrl } else { !want.ctrl };
@@ -61,7 +61,7 @@ pub(crate) fn go_to_end_chord(m: Modifiers, mac: bool) -> bool {
 
 /// What a clipboard chord asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Clip {
+pub(crate) enum Clip {
     Cut,
     Copy,
     Paste,
@@ -69,7 +69,7 @@ enum Clip {
 
 /// The clipboard request `key` with `m` makes, if any: Cmd/Ctrl+X/C/V, the dedicated Cut/Copy/Paste
 /// keys, and on Windows also Shift+Delete, Ctrl+Insert and Shift+Insert.
-fn clipboard_chord(key: Key, m: Modifiers, windows: bool) -> Option<Clip> {
+pub(crate) fn clipboard_chord(key: Key, m: Modifiers, windows: bool) -> Option<Clip> {
     match key {
         Key::Cut => Some(Clip::Cut),
         Key::Copy => Some(Clip::Copy),
@@ -207,7 +207,15 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
 /// (except the [`REPEATING`] zoom commands and the [`zoom_key`] zooms) while still running a host press alongside a scripted one.
+/// A press that depends on where the piano roll is waits for [`run_after_panels`], in the main window's pass only: a
+/// pass of another viewport (the separate Video window) runs its presses at once, and leaves the main window's waiting.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
+    let root = ctx.viewport_id() == egui::ViewportId::ROOT;
+    // Left by a pass that ended before its panels: too old to run. Another viewport's pass runs in between and
+    // must not wipe the main window's.
+    if root {
+        app.presses_after_panels.clear();
+    }
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     let floating = app.dialogs.open.as_ref().is_some_and(Dialog::floats);
@@ -274,13 +282,19 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let typing = in_window && ctx.text_edit_focused();
     let search_before = app.ui.show_search;
     let mut may_edit = false;
+    // A click, or Enter or Space for the focused control (the a-z button gives the Keyboard Focus back), earlier in
+    // the pass: the widgets run after this and may move the focus, or end the list's, so the keys after it are no
+    // longer the list's.
+    let mut list_ends = false;
     // The presses seen so far that stay in the input, for `take_key` to step over.
     let mut kept: Vec<(Key, Modifiers)> = Vec::new();
     for (n, event) in events.iter().copied().enumerate() {
         let Some((key, physical, mods, repeat)) = event else {
             may_edit = true;
+            list_ends = true;
             continue;
         };
+        list_ends |= wants_keys && matches!(key, Key::Enter | Key::Space);
         // A shortcut that opened a dialog holding back the shortcuts (Ctrl+S asking where to save
         // a new session) ends the pass: the keys after it belong to that dialog, not to the session
         // behind it, and the focus state read above no longer applies.
@@ -294,6 +308,21 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             }
             break;
+        }
+        // Single keys go to the Clip List or the Groups list while it has the Keyboard Focus. Asked for each key,
+        // as the one before may have opened a dialog.
+        if let Some(c) = crate::panels::list_focus::typed(key, mods)
+            && !transport
+            && !list_ends
+            && !covered(app, ctx)
+            && let Some(list) = crate::panels::list_focus::focused_list(app, ctx)
+            && (c != '-' || list == crate::panels::list_focus::List::Clips)
+        {
+            if !repeat {
+                crate::panels::list_focus::type_into(app, ctx, list, c);
+            }
+            take_key(ctx, key, mods, kept.iter().filter(|press| **press == (key, mods)).count());
+            continue;
         }
         let history = (note_grid || panner) && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
         let chord = passes_focus(key, mods);
@@ -313,17 +342,22 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             kept.push((key, mods));
             continue;
         }
-        let ran = if repeat {
-            repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
-        } else if let Some(id) = legacy_clipboard_command(key, mods, windows) {
-            if !crate::menus::invoke_shortcut_dialog(app, id) {
-                let _ = app.run(id, json!({}));
+        let press = Press { key, physical, mods };
+        if root && !repeat && !focused && roll_pointer_decides(app, press, mac, windows) {
+            app.presses_after_panels.push(press);
+            continue;
+        }
+        // A key after one that waits: that one runs now, so the two keep their order.
+        if root {
+            for earlier in std::mem::take(&mut app.presses_after_panels) {
+                dispatch(app, earlier, mac, windows);
             }
-            true
+        }
+        let ran = if repeat {
+            let key = bracket_typing_plus(key, physical, mods, mac).unwrap_or(key);
+            repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else {
-            fixed(app, key, mods, mac)
-                || registered(app, key, mods, mac)
-                || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
+            dispatch(app, press, mac, windows)
         };
         // The focused control keeps the focus, but not a key that ran a shortcut: it must not act
         // on it too (Space must not also press a focused button). A key no shortcut uses stays
@@ -340,6 +374,55 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             kept.push((key, mods));
         }
     }
+}
+
+/// A key press [`handle`] read from this pass's events.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Press {
+    key: Key,
+    physical: Option<Key>,
+    mods: Modifiers,
+}
+
+/// Runs the presses [`handle`] left for after the panels: whether the piano roll or the Edit window takes them depends
+/// on the pointer being over the roll, and only now is the roll's place this frame's. With the pointer over it, the
+/// roll has already acted on them as it was drawn.
+pub(crate) fn run_after_panels(app: &mut SoundApp, ctx: &egui::Context) {
+    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    for press in std::mem::take(&mut app.presses_after_panels) {
+        if shortcuts_held(app) {
+            break;
+        }
+        if !(midi_editor_drawn(app) && roll_has_pointer(app)) {
+            dispatch(app, press, mac, windows);
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Whether this press is the piano roll's with the pointer over it and the Edit window's otherwise: Split with notes
+/// selected, Paste with notes copied, and the range keys I and O.
+fn roll_pointer_decides(app: &SoundApp, Press { key, mods, .. }: Press, mac: bool, windows: bool) -> bool {
+    let plain = !mods.command && !mods.alt && !mods.ctrl && !mods.shift;
+    let decides = (key == Key::E && mods_match(Modifiers::COMMAND, mods, mac) && !app.midi.selected.is_empty())
+        || (note_clipboard_chord(key, mods, windows, mac) == Some(Clip::Paste) && !app.engine.note_clipboard.is_empty())
+        || (plain && matches!(key, Key::I | Key::O));
+    decides && midi_editor_drawn(app)
+}
+
+/// Runs what a press stands for. Returns whether it stood for anything.
+fn dispatch(app: &mut SoundApp, Press { key, physical, mods }: Press, mac: bool, windows: bool) -> bool {
+    if let Some(id) = legacy_clipboard_command(key, mods, windows) {
+        if !notes_take_clipboard(app, key, mods, windows, mac) && !crate::menus::invoke_shortcut_dialog(app, id) {
+            let _ = app.run(id, json!({}));
+        }
+        return true;
+    }
+    fixed(app, key, mods, mac)
+        || registered(app, key, mods, mac)
+        || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
+        || bracket_typing_plus(key, physical, mods, mac).is_some_and(|key| fixed(app, key, mods, mac) || registered(app, key, mods, mac))
 }
 
 /// The Edit command Windows' older clipboard chords run: Shift+Delete, Ctrl+Insert and Shift+Insert
@@ -513,6 +596,17 @@ fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Opti
     })
 }
 
+/// The bracket key a Cmd or Ctrl chord is meant for on a layout that types + in its place (#1441).
+/// egui names a key by the character it types when it has a [`Key`] for it, else by its place on a
+/// US keyboard. On German, Spanish and Italian keyboards the key in ]'s place types +, so Cmd+]
+/// (Zoom In) never fired there, while ü, è or a dead key in ['s place already arrives as [. A
+/// command of Cmd++'s own comes first.
+fn bracket_typing_plus(key: Key, physical: Option<Key>, mods: Modifiers, mac: bool) -> Option<Key> {
+    physical
+        .filter(|p| key == Key::Plus && mods.command && matches!(p, Key::OpenBracket | Key::CloseBracket))
+        .filter(|_| command_for(key, mods, mac).is_none() && ui_command_for(key, mods, mac).is_none())
+}
+
 /// The command a host auto-repeat of this chord runs: whatever [`zoom_key`] gives, else a registry
 /// command that is one of [`REPEATING`]. A repeat resolves its chord the way a press falls through to
 /// these zooms ([`zoom_key`], then the registry) without the earlier [`fixed`] / [`fixed_more`] arms,
@@ -569,6 +663,27 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run("edit.clear", json!({}));
             true
         }
+        // The MIDI editor's own copy, cut, paste, duplicate, split and join run instead of the clip ones.
+        Key::C | Key::X | Key::V if notes_take_clipboard(app, key, m, false, mac) => true,
+        Key::D | Key::H
+            if mods_match(Modifiers::COMMAND, m, mac)
+                && midi_editor_drawn(app)
+                && !app.midi.selected.is_empty()
+                && crate::panels::midi_editor::target_clip(app).is_some() =>
+        {
+            true
+        }
+        // Split cuts at the pointer, so it is the editor's only with the pointer on the roll.
+        Key::E if mods_match(Modifiers::COMMAND, m, mac) && midi_editor_drawn(app) && !app.midi.selected.is_empty() && roll_has_pointer(app) => true,
+        // +/- nudge the notes selected in the MIDI editor, not the clips. With an audio clip selected since, the editor
+        // has no clip and its old note selection counts for nothing.
+        Key::Plus | Key::Equals | Key::Minus
+            if plain && midi_editor_drawn(app) && !app.midi.selected.is_empty() && crate::panels::midi_editor::target_clip(app).is_some() =>
+        {
+            true
+        }
+        // I and O set the range's ends while the pointer is over the piano roll.
+        Key::I | Key::O if plain && midi_editor_drawn(app) && roll_has_pointer(app) => true,
         // Shift+=/- step the Grid value and Alt+Shift+=/- the Nudge value; macOS sends Alt+Shift+= as =, not +.
         Key::Plus | Key::Equals | Key::Minus if m.shift && !m.command && !m.ctrl && app.ui.window == MainWindow::Edit => {
             let step = if key == Key::Minus { -1 } else { 1 };
@@ -889,8 +1004,35 @@ fn timeline_half_width(app: &SoundApp) -> f64 {
 /// window's Clear there (#1627).
 fn midi_editor_drawn(app: &SoundApp) -> bool {
     piano_roll_shown(app)
+        // The Mix window has no MIDI Editor, and leaves the rect as it was.
+        && (app.ui.mix_separate || app.ui.window == MainWindow::Edit)
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
         && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
+}
+
+/// The clipboard request a chord makes of the MIDI editor's notes. On a Mac, Cmd+Ctrl+X is Cut Clip Gain, not Cut.
+pub(crate) fn note_clipboard_chord(key: Key, m: Modifiers, windows: bool, mac: bool) -> Option<Clip> {
+    clipboard_chord(key, m, windows).filter(|_| !(mac && m.ctrl))
+}
+
+/// Whether the MIDI editor takes this clipboard chord for its notes: copy and cut with notes selected, paste with the
+/// pointer on the roll and notes copied.
+fn notes_take_clipboard(app: &SoundApp, key: Key, m: Modifiers, windows: bool, mac: bool) -> bool {
+    midi_editor_drawn(app)
+        && match note_clipboard_chord(key, m, windows, mac) {
+            Some(Clip::Copy | Clip::Cut) => !app.midi.selected.is_empty() && crate::panels::midi_editor::target_clip(app).is_some(),
+            Some(Clip::Paste) => roll_has_pointer(app) && !app.engine.note_clipboard.is_empty(),
+            None => false,
+        }
+}
+
+/// Whether the pointer is on the piano roll itself, not the keys, header or velocity lane.
+fn roll_has_pointer(app: &SoundApp) -> bool {
+    piano_roll_has_pointer(app)
+        && app.docking_context.as_ref().is_some_and(|c| {
+            let roll = c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-roll")));
+            c.pointer_hover_pos().zip(roll).is_some_and(|(p, r)| r.contains(p))
+        })
 }
 
 /// Whether the pointer is over the MIDI editor, whose piano roll moves the selected notes with the arrow keys.
@@ -1409,6 +1551,37 @@ mod tests {
             assert!(!super::fixed_more(&mut app, key, Modifiers::NONE, false));
             assert_eq!(app.engine.session().edit.zoom.scroll, 0);
         }
+    }
+
+    /// A pass of `viewport` with the given events: the main window's, or another viewport's such as the Video window's.
+    fn viewport_pass(ctx: &egui::Context, viewport: egui::ViewportId, events: Vec<egui::Event>, mut run: impl FnMut(&egui::Context)) {
+        let windows = [egui::ViewportId::ROOT, viewport].into_iter().map(|id| (id, egui::ViewportInfo::default())).collect();
+        let raw = egui::RawInput { viewport_id: viewport, viewports: windows, events, ..Default::default() };
+        ctx.run_ui(raw, |ui| run(ui.ctx())).textures_delta.clear();
+    }
+
+    /// The main window's held presses wait for `run_after_panels` across another viewport's pass, which runs its own
+    /// presses at once and leaves the main window's alone.
+    #[test]
+    fn another_viewports_pass_leaves_the_held_presses_of_the_main_window() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_selection();
+        app.ui.show_midi_editor = true;
+        app.docking_context = Some(ctx.clone());
+        let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+        app.midi.selected = vec![0];
+        let video = egui::ViewportId::from_hash_of("video");
+        let ctrl_e = vec![press(Key::E, PC_CTRL)];
+
+        viewport_pass(&ctx, egui::ViewportId::ROOT, ctrl_e.clone(), |ctx| super::handle(&mut app, ctx));
+        assert_eq!(app.presses_after_panels.len(), 1, "Ctrl+E waits for the panels in the main window's pass");
+        viewport_pass(&ctx, video, Vec::new(), |ctx| super::handle(&mut app, ctx));
+        assert_eq!(app.presses_after_panels.len(), 1, "another viewport's pass keeps the main window's press");
+        viewport_pass(&ctx, video, ctrl_e, |ctx| super::handle(&mut app, ctx));
+        assert_eq!(app.presses_after_panels.len(), 1, "another viewport's own press does not wait");
+        viewport_pass(&ctx, egui::ViewportId::ROOT, Vec::new(), |ctx| super::run_after_panels(&mut app, ctx));
+        assert!(app.presses_after_panels.is_empty(), "the main window's press ran after its panels");
     }
 
     #[test]
