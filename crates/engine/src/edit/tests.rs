@@ -29,6 +29,180 @@ fn clips(s: &Session, t: TrackId) -> Vec<(Samples, Samples, Samples)> {
     s.track(t).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect()
 }
 
+/// Sessions at `to` Hz, each with a file of `frames` samples at `from` Hz that was converted for it, and `from`.
+fn converted_files(frames: usize) -> impl Iterator<Item = (Session, SourceId, u32)> {
+    [(44_100, 48_000), (48_000, 44_100), (96_000, 44_100), (22_050, 96_000)].into_iter().map(move |(from, to)| {
+        let mut s = Session { sample_rate: SampleRate::new(to).unwrap(), ..Session::default() };
+        let audio = craft_audio::AudioBuffer { sample_rate: from, channels: vec![vec![0.5; frames]] };
+        let file = crate::io::add_source(&mut s, "a", audio, None, soundcraft_model::FileFormat::Wav);
+        (s, file, from)
+    })
+}
+
+/// The place in its file that the mixer reads for the sample `at` of the clip.
+fn read_at(c: &Clip, at: Samples) -> f64 {
+    let stretch = if (c.stretch - 1.0).abs() < 1e-9 { 1.0 } else { c.stretch };
+    c.source_offset() as f64 + at as f64 / stretch
+}
+
+/// Clips that played their file to its end, at another sample rate now: each with the length of the file there, and with
+/// the end that its times alone would give it. The last two have a stretch that counts as none, and only the last sample.
+fn clips_to_the_end_of_their_files() -> Vec<(Clip, f64, Samples)> {
+    let mut clips = Vec::new();
+    for (all, (s, file, from)) in (30..50).flat_map(|all| converted_files(all).map(move |f| (all as Samples, f))) {
+        let frames = s.source(file).unwrap().frames as f64;
+        for (offset, stretch) in [(0, 1.0), (7, 1.0), (0, 0.5), (7, 1.5), (0, 1.1), (18, 2.2), (7, 1.0 + 5e-10), (all - 1, 20.0)] {
+            for start in 0..100 {
+                let mut c = Clip::audio(ClipId(1), "a", file, offset, start, ((all - offset) as f64 * stretch) as Samples);
+                c.stretch = stretch;
+                let end = at_rate(c.end(), from, s.sample_rate.hz());
+                clip_at_rate(&mut c, from, &s);
+                clips.push((c, frames, end));
+            }
+        }
+    }
+    clips
+}
+
+/// Its start and its end are rounded, and so is the length of the file.
+#[test]
+fn a_clip_at_another_sample_rate_plays_no_further_than_its_file() {
+    for (c, frames, _) in clips_to_the_end_of_their_files() {
+        let last = read_at(&c, c.length - 1);
+        assert!(last < frames, "{last} of {frames}: {c:?}");
+    }
+}
+
+#[test]
+fn a_clip_at_another_sample_rate_gives_up_no_sample_that_its_file_has() {
+    for (c, frames, end) in clips_to_the_end_of_their_files() {
+        let next = read_at(&c, c.length);
+        assert!(c.end() == end || next >= frames, "its next sample would be {next} of {frames}: {c:?}");
+    }
+}
+
+/// In its own session, what it has past the end of the file is silence.
+#[test]
+fn a_clip_longer_than_its_file_keeps_its_length_at_another_sample_rate() {
+    for (s, file, from) in converted_files(40) {
+        let mut c = Clip::audio(ClipId(1), "a", file, 0, 0, 100);
+        clip_at_rate(&mut c, from, &s);
+        assert_eq!(c.length, at_rate(100, from, s.sample_rate.hz()));
+    }
+}
+
+/// No clip gives up a sample where its file goes on.
+#[test]
+fn the_pieces_of_a_clip_still_touch_at_another_sample_rate() {
+    for (s, file, from) in converted_files(100) {
+        for (start, cut) in (0..100).flat_map(|start| (10..90).map(move |cut| (start, cut))) {
+            let mut a = Clip::audio(ClipId(1), "a", file, 0, start, cut);
+            let mut b = Clip::audio(ClipId(2), "b", file, cut, a.end(), 100 - cut);
+            for c in [&mut a, &mut b] {
+                clip_at_rate(c, from, &s);
+            }
+            assert_eq!(a.end(), b.start, "from {from} Hz to {} Hz, at {start} cut at {cut}", s.sample_rate.hz());
+        }
+    }
+}
+
+/// They are heard as the uncut clip is: no sample is left out or played twice at the cut.
+#[test]
+fn the_pieces_of_a_clip_go_on_in_its_file_at_another_sample_rate() {
+    for (s, file, from) in converted_files(100) {
+        for (start, cut) in (0..100).flat_map(|start| (10..90).map(move |cut| (start, cut))) {
+            let mut a = Clip::audio(ClipId(1), "a", file, 3, start, cut);
+            let mut b = Clip::audio(ClipId(2), "b", file, 3 + cut, a.end(), 97 - cut);
+            for c in [&mut a, &mut b] {
+                clip_at_rate(c, from, &s);
+            }
+            assert_eq!(a.source_offset() + a.length, b.source_offset(), "from {from} Hz to {} Hz, at {start} cut at {cut}", s.sample_rate.hz());
+        }
+    }
+}
+
+/// Clips shorter than a sample at the new rate, with a neighbour that touches them, can't all keep a sample of their own.
+#[test]
+fn clips_of_less_than_a_sample_do_not_overlap_their_neighbour_at_another_sample_rate() {
+    let mut s = Session { sample_rate: SampleRate::new(48_000).unwrap(), ..Session::default() };
+    let audio = craft_audio::AudioBuffer { sample_rate: 96_000, channels: vec![vec![0.5; 1_000]] };
+    let file = crate::io::add_source(&mut s, "a", audio, None, soundcraft_model::FileFormat::Wav);
+    for lengths in [vec![1, 1, 1, 1], vec![1, 5, 1, 7, 1, 1], vec![3, 1, 1, 1, 9], vec![1, 1]] {
+        for first in 0..4 {
+            let mut at = first;
+            let mut all = Vec::new();
+            for (i, length) in lengths.iter().enumerate() {
+                all.push(Clip::audio(ClipId(i as u64 + 1), "a", file, at, at, *length));
+                at += length;
+            }
+            drop_collapsed_at_rate(&mut all, 96_000, 48_000);
+            all.iter_mut().for_each(|c| {
+                clip_at_rate(c, 96_000, &s);
+            });
+            assert!(!all.is_empty());
+            for pair in all.windows(2) {
+                assert!(pair[0].end() <= pair[1].start, "{lengths:?} from {first}: {pair:?}");
+            }
+        }
+    }
+    // Clips that overlapped before, over a crossfade, stay.
+    let mut over = vec![Clip::audio(ClipId(1), "a", file, 0, 10, 1), Clip::audio(ClipId(2), "b", file, 0, 10, 20)];
+    drop_collapsed_at_rate(&mut over, 96_000, 48_000);
+    assert_eq!(over.len(), 2);
+    // Between sessions at one rate nothing is dropped.
+    let mut same = vec![Clip::audio(ClipId(1), "a", file, 0, 1, 1), Clip::audio(ClipId(2), "b", file, 0, 2, 1)];
+    drop_collapsed_at_rate(&mut same, 48_000, 48_000);
+    assert_eq!(same.len(), 2);
+}
+
+/// Curves with a point on every sample, as one drawn at full zoom has, at another sample rate now: the two rates, and the
+/// time of each point that is left, now and before.
+fn dense_curves() -> impl Iterator<Item = (u32, u32, Vec<(Samples, Samples)>)> {
+    [(96_000, 48_000), (192_000, 44_100), (48_000, 44_100), (44_100, 96_000)].into_iter().map(|(from, to)| {
+        let mut curve = (0..1_000).map(|at| (at, at)).collect();
+        curve_at_rate(&mut curve, |(at, _)| at, from, to);
+        (from, to, curve)
+    })
+}
+
+#[test]
+fn no_point_of_a_curve_is_further_than_a_sample_from_its_place_at_another_sample_rate() {
+    for (from, to, curve) in dense_curves() {
+        for (at, before) in curve {
+            let place = at_rate(before, from, to);
+            assert!(at == place || at == place + 1, "from {from} Hz to {to} Hz: {before} is at {at} instead of {place}");
+        }
+    }
+}
+
+#[test]
+fn each_point_of_a_curve_has_a_sample_of_its_own_at_another_sample_rate() {
+    for (from, to, curve) in dense_curves() {
+        assert!(curve.is_sorted_by(|a, b| a.0 < b.0), "from {from} Hz to {to} Hz: {curve:?}");
+    }
+}
+
+/// Its value holds from there on.
+#[test]
+fn a_curve_ends_with_its_last_point_at_another_sample_rate() {
+    for (from, to, curve) in dense_curves() {
+        assert_eq!(curve.last().map(|(_, before)| *before), Some(999), "from {from} Hz to {to} Hz");
+    }
+}
+
+#[test]
+fn fades_and_sync_point_stay_within_a_clip_at_another_sample_rate() {
+    for (s, file, from) in converted_files(41) {
+        for start in 0..100 {
+            let mut c = Clip::audio(ClipId(1), "a", file, 0, start, 41);
+            (c.fade_in.len, c.fade_out.len, c.sync_point) = (41, 41, 41);
+            clip_at_rate(&mut c, from, &s);
+            let inside = [c.fade_in.len, c.fade_out.len, c.sync_point].iter().all(|at| *at <= c.length);
+            assert!(inside, "from {from} Hz to {} Hz, at {start}: {c:?}", s.sample_rate.hz());
+        }
+    }
+}
+
 #[test]
 fn copy_range_resets_fades_at_cut_edges() {
     let (mut s, t) = session_with_clip();
@@ -150,6 +324,66 @@ fn split_then_heal_rejoins_stretched_clip() {
     assert_eq!(clips(&s, t), vec![(1000, 4000, 1000)]);
 }
 
+/// The clip menu offers Heal Separation only when `can_heal` says so; it must agree with `heal`.
+#[test]
+fn can_heal_agrees_with_heal() {
+    let split = |s: &mut Session, t| {
+        separate_at(s, t, 3000);
+    };
+    let cut = |s: &mut Session, t| {
+        clear_range(s, t, Range::new(2000, 3000), false);
+    };
+    let other_file = |s: &mut Session, t| {
+        separate_at(s, t, 3000);
+        if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut())
+            && let ClipContent::Audio { source, .. } = &mut pl.clips[1].content
+        {
+            *source = SourceId(501);
+        }
+    };
+    let louder = |s: &mut Session, t| {
+        separate_at(s, t, 3000);
+        if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+            pl.clips[1].gain_db = 3.0;
+        }
+    };
+    // Another file's clip starts exactly at the seam and comes before the right-hand piece in the playlist, though
+    // its id is higher: Heal orders clips that start together by id, so it still joins the two pieces.
+    let layered = |s: &mut Session, t| {
+        separate_at(s, t, 3000);
+        let id = s.new_clip_id();
+        if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+            pl.clips.insert(1, Clip::audio(id, "over", SourceId(501), 0, 3000, 500));
+        }
+    };
+    // A fade at the seam would be lost by joining, so Heal leaves the pieces apart.
+    let faded = |s: &mut Session, t| {
+        separate_at(s, t, 3000);
+        if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+            pl.clips[1].fade_in.len = 100;
+        }
+    };
+    let cases: [fn(&mut Session, TrackId); 6] = [split, cut, other_file, louder, layered, faded];
+    for (i, setup) in cases.into_iter().enumerate() {
+        for range in [Range::new(0, 10_000), heal_range(Range::point(3000)), heal_range(Range::point(2500)), Range::new(6000, 7000)] {
+            let (mut s, t) = session_with_clip();
+            setup(&mut s, t);
+            let predicted = can_heal(&s, &[t], range);
+            assert_eq!(predicted, heal(&mut s, t, range) > 0, "case {i}, range {range:?}");
+        }
+    }
+    // The check must not be vacuous: a split heals at its seam, another file or a faded seam never does.
+    let (mut s, t) = session_with_clip();
+    split(&mut s, t);
+    assert!(can_heal(&s, &[t], heal_range(Range::point(3000))));
+    let (mut s, t) = session_with_clip();
+    other_file(&mut s, t);
+    assert!(!can_heal(&s, &[t], Range::new(0, 10_000)));
+    let (mut s, t) = session_with_clip();
+    faded(&mut s, t);
+    assert!(!can_heal(&s, &[t], Range::new(0, 10_000)));
+}
+
 #[test]
 fn clear_slip_and_shuffle() {
     let (mut s, t) = session_with_clip();
@@ -227,11 +461,11 @@ fn insert_silence_and_trim() {
 #[test]
 fn fades_and_crossfades() {
     let (mut s, t) = session_with_clip();
-    assert_eq!(create_fades(&mut s, t, Range::new(500, 1500), FadeShape::Linear), 1);
+    assert_eq!(create_fades(&mut s, t, Range::new(500, 1500), FadeShape::Linear).made, 1);
     assert_eq!(s.track(t).unwrap().clips()[0].fade_in.len, 500);
     let (mut s, t) = session_with_clip();
     separate_at(&mut s, t, 3000);
-    assert_eq!(create_fades(&mut s, t, Range::new(2900, 3100), FadeShape::EqualPower), 1);
+    assert_eq!(create_fades(&mut s, t, Range::new(2900, 3100), FadeShape::EqualPower).made, 1);
     let c = s.track(t).unwrap().clips();
     assert_eq!(c[0].end(), 3100);
     assert_eq!(c[1].start, 2900);
@@ -258,7 +492,7 @@ fn three_clips() -> (Session, TrackId, [ClipId; 3]) {
 #[test]
 fn shuffle_moves_reorder_clips_and_keep_the_silence() {
     let (mut s, t, [_, b, _]) = three_clips();
-    assert_eq!(shuffle_clips(&mut s, &[b], -900, &[]), Ok(1));
+    assert_eq!(shuffle_clips(&mut s, &[b], -900, &[]), Ok((1, 0)));
     assert_eq!(clips(&s, t), vec![(0, 2000, 1000), (2000, 1000, 0), (5000, 1000, 3000)]);
     let (mut s, t, [a, ..]) = three_clips();
     assert_eq!(shuffle_slot(&s, t, 900, &[a]), 0);
@@ -302,7 +536,7 @@ fn shuffle_leaves_locked_clips_and_what_follows_them_in_place() {
     assert_eq!(make_room(&mut s, t, 0, 2500), Err(NO_ROOM));
     assert_eq!(make_room(&mut s, t, 0, 2000), Ok(()));
     assert_eq!(clips(&s, t), vec![(2000, 1000, 0), (3000, 2000, 1000), (5000, 1000, 3000)]);
-    assert_eq!(shuffle_clips(&mut s, &[a2], 2500, &[]), Ok(1));
+    assert_eq!(shuffle_clips(&mut s, &[a2], 2500, &[]), Ok((1, 0)));
     assert_eq!(clips(&s, t)[2], (5000, 1000, 3000));
     let (mut s, t, _) = three_clips();
     s.find_clip_mut(c).unwrap().time_locked = true;
