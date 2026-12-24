@@ -756,7 +756,8 @@ mod tests {
         let path = "Event > MIDI Operations > Change Velocity...";
         let id = crate::menus::command_for_path(path, &crate::menus::ui_aliases()).unwrap();
         crate::menus::invoke_menu(&mut app, &id, path);
-        assert!(app.ui.show_midi_ops);
+        assert!(std::mem::take(&mut app.ui.show_midi_ops));
+        assert!(crate::menus::invoke_shortcut_dialog(&mut app, &id) && app.ui.show_midi_ops, "from a shortcut");
         assert_eq!(app.engine.undo_history().len(), before, "nothing changes before Apply");
         app.ops.velocity_add = 20;
         let mut h = egui_kittest::Harness::builder()
