@@ -103,7 +103,7 @@ pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
     // The name field gives way when the row wouldn't fit the window, but keeps room for a short name,
     // also where the system's font is a wide one.
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let least = (ui.fonts_mut(|f| f.glyph_width(&font, 'n')) * 10.0 + 12.0).clamp(90.0, 140.0);
+    let least = (ui.fonts_mut(|f| f.glyph_width(&font, 'n')) * 7.0 + 12.0).clamp(64.0, 140.0);
     let key = ui.scope_id().with("mem_name_room");
     let room: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(least);
     let width = room.clamp(least, 140.0);
