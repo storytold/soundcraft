@@ -1616,6 +1616,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool, mut left_out: O
     let mut files: HashMap<*const SourceAudio, String> = HashMap::new();
     let mut queued: HashMap<*const SourceAudio, usize> = HashMap::new();
     let mut pending: Vec<(String, Arc<SourceAudio>, Vec<usize>)> = Vec::new();
+    // The links whose audio is saved with the session, as they were: one stays when its file can't be read.
+    let mut links: HashMap<usize, Source> = HashMap::new();
     for (i, src) in s.sources.iter_mut().enumerate() {
         if linked(src) {
             // Its file stays where it is. A path from the session's old folder still names it.
@@ -1626,7 +1628,18 @@ fn write_session(session: &Session, path: &str, overwrite: bool, mut left_out: O
                 let original = stored_path(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?;
                 src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
             }
-            continue;
+            // Opening this session file would refuse a path on another network share, so the audio
+            // is saved with it, as an import does with a file it can't link. A recording with an
+            // identity is found again through the Media Folders, and an autosave opens its links from
+            // the place of the session it belongs to.
+            let audio = s.pool.get(src.id).filter(|_| !overwrite && unreachable_link(src, &p));
+            let Some(audio) = audio else { continue };
+            links.insert(i, src.clone());
+            src.frames = frames_to_save(src, audio);
+            src.sample_rate = s.sample_rate.hz();
+            src.reference.external = false;
+            src.reference.location = None;
+            src.unsaved = true;
         }
         if !same_dir
             && s.pool.get(src.id).is_none()
@@ -1718,7 +1731,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool, mut left_out: O
     let mut written = 0;
     for (stem, audio, sources) in &pending {
         let named = |name: &str| names.get(&fold_case(name)).is_some_and(|by| by.iter().any(|i| !sources.contains(i)));
-        let (name, new) = match store_long(&audio_dir, stem, session, sources, audio, &named, left_out.as_deref_mut())? {
+        let players = Players { session, sources, links: &links };
+        let (name, new) = match store_long(&audio_dir, stem, &players, audio, &named, left_out.as_deref_mut())? {
             Some(Ok(stored)) => stored,
             Some(Err(links)) => {
                 for (i, link) in links {
@@ -1761,6 +1775,22 @@ fn write_session(session: &Session, path: &str, overwrite: bool, mut left_out: O
     }
     replace_file(&tmp, &p, text.as_bytes())?;
     Ok((s, written, p))
+}
+
+/// Whether `src` is a link that the session file `file` would not open: its path is on another network
+/// share ([`stored_path`]), and it has no identity to look for in the Media Folders.
+fn unreachable_link(src: &Source, file: &Path) -> bool {
+    linked(src) && src.media_identity.is_none() && stored_path(&src.path, file).is_err()
+}
+
+/// What to tell the person after `saved` was saved as `file`: each file that plays now but that `file` could
+/// not open, because it couldn't be read to copy it.
+fn uncopied_links(saved: &Session, file: &Path) -> Vec<String> {
+    let mut paths: Vec<_> =
+        saved.sources.iter().filter(|src| saved.pool.get(src.id).is_some() && unreachable_link(src, file)).map(|src| &src.path).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths.into_iter().map(|path| cannot_copy(path)).collect()
 }
 
 /// Write `bytes` to `tmp`, flush it to disk and rename it over `file`, so `file` holds either the
@@ -2490,21 +2520,29 @@ fn saved_copy(dir: &Path, audio: &Arc<SourceAudio>, rate: u32) -> Option<String>
 /// original gone, links to it by the index of the source.
 type Long = std::result::Result<(String, bool), Vec<(usize, Source)>>;
 
-/// Writes `audio`, played from disk by the `sources` of `session`, into `dir`. It can be larger
-/// than memory, so it is copied a block at a time. `None` for audio held in memory. With
-/// `left_out`, an import that can't be read any more is linked and noted there instead of failing.
-/// A name that is `named` by other audio isn't free, as in [`store_wav`].
+/// The `sources` of `session`, by index, that play one piece of audio, and the `links` that this
+/// save was to copy, as they were.
+struct Players<'a> {
+    session: &'a Session,
+    sources: &'a [usize],
+    links: &'a std::collections::HashMap<usize, Source>,
+}
+
+/// Writes `audio`, played from disk by `players`, into `dir`. It can be larger than memory, so it is
+/// copied a block at a time. `None` for audio held in memory. With `left_out`, an import that can't
+/// be read any more is linked and noted there instead of failing, and a link that was to be copied
+/// stays that link. A name that is `named` by other audio isn't free, as in [`store_wav`].
 #[cfg(not(target_arch = "wasm32"))]
 fn store_long(
     dir: &Path,
     stem: &str,
-    session: &Session,
-    sources: &[usize],
+    players: &Players,
     audio: &Arc<SourceAudio>,
     named: &dyn Fn(&str) -> bool,
     left_out: Option<&mut LeftOut>,
 ) -> Result<Option<Long>> {
     let Some(st) = soundcraft_mix::streamed(audio) else { return Ok(None) };
+    let Players { session, sources, links } = *players;
     let rate = session.sample_rate.hz();
     if let Some(name) = saved_copy(dir, audio, rate) {
         return Ok(Some(Ok((name, false))));
@@ -2513,31 +2551,36 @@ fn store_long(
         Ok(stored) => return Ok(Some(Ok(stored))),
         Err(err) => err,
     };
-    let used: Vec<&Source> = sources.iter().filter_map(|&i| session.sources.get(i)).collect();
-    let Some(links) = links_to_unreadable(&used, &st) else { return Err(err) };
-    if let Some(stored) = links.first().and_then(|link| store_stand_in(dir, stem, link, audio, rate, named)) {
+    // A link that was to be copied stays the link it was. The rest have to be imports.
+    let imports: Vec<usize> = sources.iter().copied().filter(|i| !links.contains_key(i)).collect();
+    let used: Vec<&Source> = imports.iter().filter_map(|&i| session.sources.get(i)).collect();
+    let Some(made) = links_to_unreadable(&used, &st) else { return Err(err) };
+    let made: Vec<_> = imports.into_iter().zip(made).collect();
+    let mut kept = made.clone();
+    kept.extend(sources.iter().filter_map(|i| Some((*i, links.get(i)?.clone()))));
+    // (without a digest there is no telling whether the file there now is the same one)
+    let known = kept.iter().map(|(_, link)| link).find(|link| link.reference.digest.is_some());
+    if let Some(stored) = known.and_then(|link| store_stand_in(dir, stem, link, audio, rate, named)) {
         return stored.map(|stored| Some(Ok(stored)));
     }
     let Some(left_out) = left_out else { return Err(err) };
-    if let Some(link) = links.first() {
-        left_out.why.push(format!("{}: this file can't be read any more, so the session was saved without a copy of it. Reconnect its drive or put the file back, then save again.", link.path));
+    if let Some((_, link)) = made.first() {
+        left_out.why.push(cannot_copy(&link.path));
     }
-    let links: Vec<_> = sources.iter().copied().zip(links).collect();
-    left_out.links.extend(links.iter().cloned());
-    Ok(Some(Err(links)))
+    left_out.links.extend(made);
+    Ok(Some(Err(kept)))
+}
+
+/// What to tell the person about the file at `path`, whose audio the session plays but couldn't be saved with.
+fn cannot_copy(path: &str) -> String {
+    format!(
+        "{path}: this file can't be read any more, so the session was saved without a copy of it. Reconnect its drive or put the file back, then save again."
+    )
 }
 
 /// The browser holds all audio in memory.
 #[cfg(target_arch = "wasm32")]
-fn store_long(
-    _: &Path,
-    _: &str,
-    _: &Session,
-    _: &[usize],
-    _: &Arc<SourceAudio>,
-    _: &dyn Fn(&str) -> bool,
-    _: Option<&mut LeftOut>,
-) -> Result<Option<Long>> {
+fn store_long(_: &Path, _: &str, _: &Players, _: &Arc<SourceAudio>, _: &dyn Fn(&str) -> bool, _: Option<&mut LeftOut>) -> Result<Option<Long>> {
     Ok(None)
 }
 

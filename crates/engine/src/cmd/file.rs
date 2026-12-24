@@ -12,6 +12,20 @@ use soundcraft_model::{Session, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, SampleRate};
 use std::collections::BTreeSet;
 
+/// Saves the session at `path`. `warning` says what could not be saved with it.
+fn save(e: &mut Engine, path: &str) -> Result<Value> {
+    let (written, why) = crate::io::save_session_warned(e, path)?;
+    Ok(with_warning(json!({"path": path, "audio_files_written": written}), &why))
+}
+
+/// `result` of a save, with what it could not do as its `warning`.
+fn with_warning(mut result: Value, why: &[String]) -> Value {
+    if !why.is_empty() {
+        result["warning"] = json!(why.join("\n"));
+    }
+    result
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo|<path of a saved template> (a template keeps its tracks, routing and settings, but no clips, at its own sample rate: a different `sample_rate` is refused; it keeps its own bit depth unless `bit_depth` is given)}", always, new_session),
@@ -553,20 +567,6 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
         })
     };
     Ok(Value::Array(s.sources.iter().map(row).collect()))
-}
-
-/// Saves the session at `path`. `warning` says what could not be saved with it.
-fn save(e: &mut Engine, path: &str) -> Result<Value> {
-    let (written, why) = crate::io::save_session_warned(e, path)?;
-    Ok(with_warning(json!({"path": path, "audio_files_written": written}), &why))
-}
-
-/// `result` of a save, with what it could not do as its `warning`.
-fn with_warning(mut result: Value, why: &[String]) -> Value {
-    if !why.is_empty() {
-        result["warning"] = json!(why.join("\n"));
-    }
-    result
 }
 
 /// The audio of `path`, read for `to`.

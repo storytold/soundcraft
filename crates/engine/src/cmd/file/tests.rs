@@ -1943,7 +1943,8 @@ fn a_long_import_plays_its_original_when_the_session_folder_cannot_be_written() 
 }
 
 /// A second and a bit of mono, as a long file that is gone once `e` has imported it, beside a
-/// short take; both are named by two sources, as after a clip is copied between sessions.
+/// short take. Two sources name the long file, each with its own clip, as after a clip is copied
+/// between sessions.
 fn lost_import(e: &mut Engine, dir: &std::path::Path) -> (String, crate::io::StreamThreshold) {
     let (wav, _, threshold) = long_wav(dir);
     e.execute("file.import_audio", &json!({"path": wav})).unwrap();
@@ -1955,6 +1956,13 @@ fn lost_import(e: &mut Engine, dir: &std::path::Path) -> (String, crate::io::Str
     let audio = s.pool.get(twin.id).cloned().unwrap();
     twin.id = soundcraft_model::SourceId(9_000);
     s.pool.insert(twin.id, audio);
+    let playlist = s.tracks[0].playlist_mut().unwrap();
+    let mut clip = playlist.clips[0].clone();
+    (clip.id, clip.start) = (soundcraft_model::ClipId(9_001), clip.start + clip.length);
+    if let soundcraft_model::ClipContent::Audio { source, .. } = &mut clip.content {
+        *source = twin.id;
+    }
+    playlist.clips.push(clip);
     s.sources.push(twin);
     std::fs::write(&wav, b"gone").unwrap();
     (wav, threshold)
