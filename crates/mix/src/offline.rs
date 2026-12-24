@@ -54,6 +54,22 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
     }
 }
 
+/// How long delay compensation makes the tracks of a session wait for the slowest one, and for the slowest aux.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Alignment {
+    pub(crate) tracks: usize,
+    pub(crate) auxes: usize,
+}
+
+impl Alignment {
+    /// Of the main mix of `s` where `range` starts. Makes every plugin of `s` once and renders one block.
+    pub fn of(s: &Session, range: Range) -> Self {
+        let mut render = RangeRender::new(s, None, range, 1024);
+        render.next_block(s);
+        Self { tracks: render.eng.track_latency, auxes: render.eng.aux_latency }
+    }
+}
+
 /// How many times [`RangeRender`] renders its first block again while a plugin's latency changes.
 const FIRST_BLOCK_TRIES: usize = 4;
 
@@ -97,6 +113,12 @@ impl RangeRender {
         let tmp = vec![vec![0.0f32; eng.max_block()]; nch];
         let len = if nch == 0 { 0 } else { usize::try_from(range.len().max(0)).unwrap_or(0) };
         RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0 }
+    }
+
+    /// Delay compensation waits at least as long as `a` says, so a session with some tracks left out plays the
+    /// rest exactly as the whole session `a` was taken from does.
+    pub fn set_alignment(&mut self, a: Alignment) {
+        self.eng.least = a;
     }
 
     /// The engine, for tests that hand it fake hosted plugins.

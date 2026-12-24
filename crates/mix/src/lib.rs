@@ -101,8 +101,8 @@ pub use meter::{Late, Loudness, StripMeter};
 pub use midi::{delayed_tick, rtp_delay};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
-    MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range, render_track_pre_fader,
-    source_channels,
+    Alignment, MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range,
+    render_track_pre_fader, source_channels,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use overview::{BuiltOverview, Keep, OverviewStore};
@@ -215,6 +215,8 @@ pub struct MixEngine {
     /// such a bus waits for it, so a bounce of the bus drops it as well.
     aux_fed: Vec<BusId>,
     aux_latency: usize,
+    /// Delay compensation waits at least this long (see [`RangeRender::set_alignment`]).
+    least: Alignment,
     /// Live input for the next block (planar), set by the audio host for input monitoring.
     pub input: Vec<Vec<f32>>,
     /// Live MIDI input for the next block, set by the audio host: record-enabled and
@@ -305,6 +307,7 @@ impl MixEngine {
             track_latency: 0,
             aux_fed: Vec::new(),
             aux_latency: 0,
+            least: Alignment::default(),
             input: Vec::new(),
             midi: Vec::new(),
             midi_ports: None,
@@ -893,9 +896,9 @@ impl MixEngine {
                 }
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
-        let lmax_a =
-            if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
+        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0).max(self.least.tracks) } else { 0 };
+        let slowest_aux = || self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0);
+        let lmax_a = if pdc { slowest_aux().max(self.least.auxes) } else { 0 };
         // The master faders' inserts delay the whole main mix, so their latency is part of the
         // mix's too (the faders run one after the other: it adds up).
         let mut lmax_m = 0usize;
