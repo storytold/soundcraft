@@ -212,7 +212,8 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
         || c.fade_out.len > c.length
         || !c.fade_out.curvature.is_finite()
         || !(-1.0..=1.0).contains(&c.fade_out.curvature)
-        // Points past either edge stay where Separate or a trim leaves them; a piece drops them.
+        // Points past either edge stay where Separate or a trim leaves them; a piece keeps those before its start
+        // and drops those past its end.
         || c.gain_env.iter().any(|(_, value)| !value.is_finite())
         || c.gain_env.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| a.0 >= b.0))
     {
@@ -258,7 +259,8 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
 }
 
 /// The part of `c` inside `range`, placed at `start`. Source offset, stretch and gain follow
-/// the trim; a fade at a cut edge is dropped. MIDI is assigned in the source before rebasing.
+/// the trim; a fade at a cut edge is dropped. Gain points before the piece's start stay, hidden.
+/// MIDI is assigned in the source before rebasing.
 fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Result<Clip> {
     if range.is_empty() || range.start < c.start || range.end > c.end() {
         return Err(unsupported("fragment lies outside its clip"));
@@ -266,7 +268,7 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
     let mut out = c.clone();
     out.id = id;
     if range.start > out.start {
-        out.trim_start_to(range.start);
+        crate::edit::trim_start(&mut out, range.start);
         out.fade_in = soundcraft_model::Fade::default();
     }
     if range.end < out.end() {
@@ -274,12 +276,14 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
         out.fade_out = soundcraft_model::Fade::default();
     }
     if !out.gain_env.is_empty() && (range.start > c.start || range.end < c.end()) {
-        // Keep the gain at both ends of the piece and drop the points the trim left outside it.
+        // Keep the gain at both ends of the piece. The points the trim left before the piece stay hidden, as
+        // Separate leaves them; those past its end are dropped.
         let last = out.length.saturating_sub(1);
         let (first_db, last_db) = (out.env_db_at(0), out.env_db_at(last));
-        out.gain_env.retain(|&(at, _)| (0..out.length).contains(&at));
-        if out.gain_env.first().is_none_or(|&(at, _)| at != 0) {
-            out.gain_env.insert(0, (0, first_db));
+        out.gain_env.retain(|&(at, _)| at < out.length);
+        if !out.gain_env.iter().any(|&(at, _)| at == 0) {
+            let hidden = out.gain_env.partition_point(|&(at, _)| at < 0);
+            out.gain_env.insert(hidden, (0, first_db));
         }
         if out.gain_env.last().is_none_or(|&(at, _)| at != last) {
             out.gain_env.push((last, last_db));

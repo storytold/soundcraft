@@ -177,3 +177,47 @@ fn hidden_clip_gain_survives_a_paste_and_a_coalesce() {
     let lane = e.session().track(track).unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap();
     assert!(lane.points.iter().all(|p| p.at >= 400), "{:?}", lane.points);
 }
+
+/// A paste that reaches a trimmed edge, and a Duplicate that cuts a trimmed clip, leave the curve the trim hides as it was.
+#[test]
+fn hidden_clip_gain_survives_a_paste_at_an_edge_and_a_duplicate_through_the_clip() {
+    let build = || {
+        let mut session = Session::default();
+        let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let audio = soundcraft_engine::io::add_source(
+            &mut session,
+            "a.wav",
+            craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 1_000]] },
+            None,
+            soundcraft_model::FileFormat::Wav,
+        );
+        let id = session.new_clip_id();
+        let mut clip = Clip::audio(id, "a", audio, 0, 0, 1_000);
+        clip.gain_env = vec![(0, 0.0), (200, -12.0), (500, 3.0), (800, -12.0), (1_000, -6.0)];
+        session.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip];
+        (Engine::new(session), track, id)
+    };
+    let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.1);
+    let (whole, track, id) = build();
+    let level = gains(&whole, id);
+
+    // The stretch pasted is another one than the edge had, in each case.
+    for (trim, at, hidden) in [(json!({"start": 400}), 400, 0..40), (json!({"end": 600}), 400, 60..100)] {
+        let (mut e, ..) = build();
+        e.execute("edit.copy_clip_gain", &json!({"tracks": [track.0], "start": 700, "end": 900})).unwrap();
+        let mut params = trim;
+        params["clip"] = json!(id.0);
+        e.execute("edit.trim_clip", &params).unwrap();
+        e.execute("edit.paste_clip_gain", &json!({"tracks": [track.0], "at": at})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 0, "end": 1_000})).unwrap();
+        assert!(near(&gains(&e, id)[hidden.clone()], &level[hidden]), "paste: {:?}", gains(&e, id));
+    }
+
+    // The selection leaves a piece at each side of the destination. Both keep what lies before their starts.
+    let (mut e, ..) = build();
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 400})).unwrap();
+    e.execute("edit.duplicate", &json!({"tracks": [track.0], "start": 500, "end": 600})).unwrap();
+    assert!(near(&gains(&e, id)[..60], &level[..60]), "left piece: {:?}", gains(&e, id));
+    let right = e.session().track(track).unwrap().clips().iter().find(|c| c.start == 700).unwrap().id;
+    assert!(near(&gains(&e, right), &level), "right piece: {:?}", gains(&e, right));
+}

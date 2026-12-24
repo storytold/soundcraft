@@ -400,10 +400,14 @@ fn paste_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
             old.push((0, clip_db(c, 0)));
             old.push((c.length, clip_db(c, c.length)));
             pts.extend(old.into_iter().filter(|(o, _)| *o < a || *o > b));
-            if a > 0 {
+            // A paste that reaches an edge with points hidden beyond it anchors the hidden curve there too, so the
+            // pasted level at the edge doesn't bend it.
+            let hidden_before = c.gain_env.first().is_some_and(|p| p.0 < 0);
+            let hidden_after = c.gain_env.last().is_some_and(|p| p.0 > c.length);
+            if a > 0 || hidden_before {
                 pts.push((a - 1, clip_db(c, a - 1)));
             }
-            if b < c.length {
+            if b < c.length || hidden_after {
                 pts.push((b, clip_db(c, b)));
             }
             for &(o, v) in env {
