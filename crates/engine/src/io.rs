@@ -45,7 +45,7 @@ pub use record::{
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
 pub(crate) use render::render_track_checked;
-pub use render::{commit_track, consolidate, merge_to_stereo, refuse_longer, render_clip_gain, render_limit, sanitize_name};
+pub use render::{commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::{SourceReader, cut_short, frames_to_save, linked, open_session_linked};
@@ -367,6 +367,24 @@ fn check_media_folder(path: &Path) -> Result<()> {
 pub fn stored_path(stored: &str, session: &Path) -> std::result::Result<PathBuf, String> {
     let session = std::path::absolute(session).unwrap_or_else(|_| session.to_path_buf());
     craft_docpath::resolve_absolute(stored, Some(&session)).map_err(|why| format!("not opened: {why}"))
+}
+
+/// The full path of a link that isn't one, stored in the session file `session`, for storing it in
+/// a session elsewhere. `None` when it was saved on another system and can't be used on this one
+/// (`C:\take.mxf` counts as relative on Unix, `/Volumes/take.mxf` on Windows): it is kept as
+/// written. An error when it is refused for any other reason, as from another folder the same text
+/// could name another file.
+fn path_from(stored: &str, session: &Path) -> std::result::Result<Option<PathBuf>, String> {
+    // Windows itself writes a path from the top of the session's drive with `\`.
+    if cfg!(windows) && stored.starts_with('/') {
+        return Ok(None);
+    }
+    let session = std::path::absolute(session).unwrap_or_else(|_| session.to_path_buf());
+    match craft_docpath::resolve(stored, Some(&session)) {
+        Ok(path) => Ok(path.is_absolute().then_some(path)),
+        Err(craft_docpath::Refused::Network) => Ok(None),
+        Err(why) => Err(format!("not opened: {why}")),
+    }
 }
 
 /// Whether the Media Folders in use hold a verified copy of the identified recording `src`, which is
@@ -1137,15 +1155,13 @@ impl Out {
                 builder.permissions(std::fs::Permissions::from_mode(0o700));
             }
             let dir = builder.tempdir_in(parent)?;
-            // Staging remains private because the containing directory is private.
-            // Preserve the normal creation mode (filtered by umask) at publication.
-            let file_builder = &mut tempfile::Builder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file_builder.permissions(std::fs::Permissions::from_mode(0o666));
-            }
-            let file = file_builder.tempfile_in(dir.path())?;
+            // Staging remains private because the containing directory is private and unique, so a
+            // fixed name in it is safe. Opened like any new file, it gets the normal creation mode
+            // (filtered by umask), which it keeps at publication.
+            let staged = dir.path().join("bounce");
+            let staged = tempfile::TempPath::try_from_path(staged)?;
+            let opened = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&staged)?;
+            let file = tempfile::NamedTempFile::from_parts(opened, staged);
             crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
             Ok(Out::File(std::io::BufWriter::with_capacity(1 << 20, file), dir))
         }
@@ -1455,7 +1471,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
-        let name = format!("{} - {}", sanitize_name(&s.name), sanitize_name(&name));
+        let name = render::stem_name(&s.name, &name);
         let mut path = Path::new(dir).join(format!("{name}.{ext}"));
         // Two tracks can end up at one file: `Vox?` and `Vox*` give the same file name, and `Kick` and `kick` are one
         // file on a disk that ignores case. The later one is numbered, as Export Clips as Files does. The stems of an
@@ -1611,8 +1627,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             if !same_dir
                 && Path::new(&src.path).is_relative()
                 && let Some(f) = &from
+                && let Some(original) = path_from(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?
             {
-                let original = stored_path(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?;
                 src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
             }
             continue;
@@ -4017,6 +4033,21 @@ mod exclusive_tests {
 
 #[cfg(test)]
 mod stem_tests {
+    /// Stems have the session's name in front, so tracks AUX and _AUX keep names that differ.
+    #[test]
+    fn stems_of_tracks_aux_and_underscore_aux_are_two_files() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-aux-stems-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = crate::Engine::default();
+        for name in ["AUX", "_AUX"] {
+            e.execute("track.new", &serde_json::json!({"kind": "audio", "name": name})).unwrap();
+        }
+        let r = e.execute("file.bounce_stems", &serde_json::json!({"dir": dir.to_string_lossy(), "start": 0, "end": 480})).unwrap();
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(files, 2, "{r}");
+    }
+
     #[test]
     fn stems_one_file_per_track() {
         let mut e = crate::demo::demo_engine();

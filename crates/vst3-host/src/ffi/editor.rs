@@ -1,3 +1,4 @@
+use super::host::ConnProxy;
 use super::instance::Instance;
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::run_loop;
@@ -132,6 +133,9 @@ pub(super) struct EditorInner {
     pub(super) view: Option<ComPtr<sb::IPlugView>>,
     pub(super) frame: Option<ComWrapper<PlugFrame>>,
     pub(super) window: Option<window::HostWindow>,
+    /// Queued `component ↔ controller` messages (`IConnectionPoint` proxies, drained per frame
+    /// on the main thread so a sender never runs its peer's `notify` on its own thread — #1358).
+    pub(super) conn: Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)>,
     /// The editor was closed while the view was inside a call negotiating a user resize: it is
     /// torn down once that call returns (by the next `idle`).
     pub(super) closing: bool,
@@ -372,11 +376,13 @@ impl EditorLink {
         }
     }
 
-    /// Main-thread housekeeping: tears the view down when the user closed its window.
+    /// Main-thread housekeeping: delivers queued `component ↔ controller` messages (#1358)
+    /// and tears the view down when the user closed its window.
     pub fn idle(&self) {
         if !window::on_main_thread() {
             return;
         }
+        self.deliver_conn();
         let mut g = self.lock();
         if g.closing || g.window.as_ref().is_some_and(|w| !w.is_open()) {
             EditorLink::close_view(&mut g);
@@ -390,6 +396,31 @@ impl EditorLink {
                 f.dispatch();
             }
         }
+    }
+
+    /// Delivers queued `component ↔ controller` messages (#1358), on the main thread only:
+    /// `IConnectionPoint::notify` is a UI-thread call in the VST3 interface contract, offline
+    /// rendering included. SoundCraft's offline renders are driven on the main thread, where
+    /// this runs between blocks; called from any other thread the messages stay queued for the
+    /// next main-thread `idle` rather than breaking the plugin's thread contract.
+    pub fn deliver_conn(&self) {
+        if !window::on_main_thread() {
+            return;
+        }
+        let g = self.lock();
+        if let Some((to_ctrl, to_comp)) = &g.conn {
+            EditorLink::deliver_conn_pair(to_ctrl, to_comp);
+        }
+    }
+
+    /// One delivery round over a pair of connection proxies.
+    pub(super) fn deliver_conn_pair(to_ctrl: &ConnProxy, to_comp: &ConnProxy) {
+        to_ctrl.deliver();
+        to_comp.deliver();
+        // Delivering to the component can make it answer the controller immediately; carry
+        // that answer in the same idle rather than leaving it one frame (or, offline, the
+        // rest of the render) behind.
+        to_ctrl.deliver();
     }
 
     /// Normalized → plain through the controller (main thread).
@@ -469,6 +500,12 @@ impl EditorLink {
             // SAFETY: valid controller, main thread.
             unsafe { c.setParamNormalized(id, n.clamp(0.0, 1.0)) };
         }
+    }
+
+    /// Takes the connection proxies out so the instance can disconnect them: a `None` left
+    /// behind keeps a later `idle` from delivering to dead plugin objects.
+    pub(super) fn take_conn(&self) -> Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)> {
+        self.lock().conn.take()
     }
 
     /// Called by the instance before it terminates: closes the editor and cuts the handles off.
