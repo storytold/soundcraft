@@ -2,6 +2,7 @@
 //! context-sensitive keys (Space, Enter, F-keys, nudge, Tab) are handled here.
 
 use crate::dialogs::Dialog;
+use crate::keymap::keeps_default;
 use crate::{MainWindow, SoundApp};
 use egui::{Key, Modifiers};
 use serde_json::json;
@@ -48,6 +49,24 @@ pub(crate) fn mods_match(want: Modifiers, got: Modifiers, mac: bool) -> bool {
     // Ctrl (the Mac Control key) has no key of its own there, so Ctrl+X is Cut, not Cmd+Ctrl+X.
     let ctrl = if mac { want.ctrl == got.ctrl } else { !want.ctrl };
     want.command == got.command && want.shift == got.shift && want.alt == got.alt && ctrl
+}
+
+/// Whether Ctrl in a shortcut is the Ctrl key off macOS too, where the Mac's Control key otherwise has no like: with Up
+/// and Down, for Track Height and Clip Gain, which [`fixed_more`] answers there.
+fn ctrl_arrow(m: Modifiers, key: Key) -> bool {
+    m.ctrl && !m.command && !m.alt && matches!(key, Key::ArrowUp | Key::ArrowDown)
+}
+
+/// The modifiers a shortcut is pressed with here: off macOS the Ctrl key is Cmd, also where the shortcut has Ctrl.
+fn pressed(m: Modifiers, key: Key, mac: bool) -> Modifiers {
+    if !mac && ctrl_arrow(m, key) { Modifiers { ctrl: false, command: true, ..m } } else { m }
+}
+
+/// The modifiers the registry writes for a chord pressed here, the other way round from [`pressed`]. A changed shortcut
+/// is kept in this form, so that it is found to be the default of the command that has those keys.
+pub(crate) fn written(m: Modifiers, key: Key, mac: bool) -> Modifiers {
+    let ctrl = Modifiers { ctrl: true, command: false, ..m };
+    if !mac && m.command && !m.ctrl && ctrl_arrow(ctrl, key) { ctrl } else { m }
 }
 
 /// Cmd+Ctrl+S opens Search. Off macOS Ctrl+S is Save (Cmd+S), so Search is reached from the Window menu.
@@ -97,7 +116,8 @@ const PASTE_WAIT: f64 = 3.0;
 /// system clipboard held no text. Text fields listen for those clipboard events, so while one has the
 /// keyboard a chord becomes the event again (a paste asks the window for the clipboard's text, which
 /// arrives in the next pass). Otherwise the chord stays a key for [`handle`], and a copy is also
-/// offered to selected label text. The browser sends its own clipboard events, so the web build does nothing.
+/// offered to selected label text, unless the person gave its keys to another command: they run only
+/// that then. The browser sends its own clipboard events, so the web build does nothing.
 ///
 /// The text a paste asks for is meant for the widget that had the keyboard when the chord came:
 /// if the keyboard has moved elsewhere by the time the text arrives (a click in the same pass, or
@@ -137,6 +157,7 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
     // Any other focused control, and the session view, leaves the chord to the clip commands (see `handle`).
     let editing = text_has_keyboard(ctx);
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let injected = craft_ui::runtime::windows::WindowHost::of(ctx).injected_pass();
     let paste = ctx.input_mut(|i| {
         let mut paste = false;
@@ -152,7 +173,7 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
                 Some(Clip::Cut) if editing => *e = egui::Event::Cut,
                 Some(Clip::Copy) if editing => *e = egui::Event::Copy,
                 Some(Clip::Paste) if editing => paste = true,
-                Some(Clip::Copy) => copy = true,
+                Some(Clip::Copy) if rebound_for(*key, *modifiers, mac).is_none_or(|id| id == "edit.copy") => copy = true,
                 _ => {}
             }
         }
@@ -180,7 +201,7 @@ fn text_has_keyboard(ctx: &egui::Context) -> bool {
 
 /// Whether a dialog that holds back the shortcuts is open.
 fn dialog_open(app: &SoundApp) -> bool {
-    app.dialogs.open.is_some() || app.ui.show_preferences
+    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_shortcuts
 }
 
 /// Whether a menu, a list, a dialog or Search is open over the window: it keeps every chord. The framework's own menus
@@ -195,9 +216,10 @@ fn covered(app: &SoundApp, ctx: &egui::Context) -> bool {
             .any(|(id, ..)| overlay::entry(ctx, id).is_some_and(|layer| matches!(layer.keys, OwnerClass::Menu | OwnerClass::PassivePopup)))
 }
 
-/// Whether an open dialog holds back every shortcut: one that does not float, or Preferences.
+/// Whether an open dialog holds back every shortcut: one that does not float, Preferences, or Keyboard Shortcuts, where
+/// keys pressed are keys to give.
 fn shortcuts_held(app: &SoundApp) -> bool {
-    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_shortcuts
 }
 
 /// Whether Tab has something to do in the focused session view: the shortcuts run and `edit.tab` has a stop ahead.
@@ -210,6 +232,7 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 /// A press that depends on where the piano roll is waits for [`run_after_panels`], in the main window's pass only: a
 /// pass of another viewport (the separate Video window) runs its presses at once, and leaves the main window's waiting.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
+    crate::keymap::sync(&app.ui.shortcuts);
     let root = ctx.viewport_id() == egui::ViewportId::ROOT;
     // Left by a pass that ended before its panels: too old to run. Another viewport's pass runs in between and
     // must not wipe the main window's.
@@ -270,13 +293,15 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    // Read here, not while the input is changed below, which holds the context.
+    let text = text_has_keyboard(ctx);
     if transport {
         // A Space chord that runs a command here is taken out of the input (with its auto-repeats), so the focused
-        // button doesn't also take it as a press. Any other Space chord, such as Alt+Space, stays the control's.
-        ctx.input_mut(|i| {
-            i.events
-                .retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if space_runs_a_command(*modifiers, mac)))
-        });
+        // button doesn't also take it as a press. Any other Space chord, such as Alt+Space or one given to a command
+        // that doesn't run from here, stays the control's.
+        let given = |mods| transport_key(Key::Space, mods, mac, text) || note_grid && history_key(Key::Space, mods, mac);
+        let taken = |mods| given(mods) && space_runs_a_command(mods, mac);
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if taken(*modifiers))));
     }
     let focused = wants_keys || floating && crate::framework::widget_has_keyboard(ctx);
     let typing = in_window && ctx.text_edit_focused();
@@ -324,12 +349,15 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             take_key(ctx, key, mods, kept.iter().filter(|press| **press == (key, mods)).count());
             continue;
         }
-        let history = (note_grid || panner) && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
+        let named = rebound_key(key, physical, mods, mac);
+        let history = (note_grid || panner) && history_key(named, mods, mac);
         let chord = passes_focus(key, mods);
-        let passes = chord && chords && !covered(app, ctx) || transport && key == Key::Space || history;
-        let fields = (mods.command || mods.ctrl || mods.alt) && key != Key::Space || clipboard_chord(key, mods, windows).is_some();
+        let starts_edit = !chord && !(note_grid && note_grid_key(key));
+        let passes = chord && chords && !covered(app, ctx) || transport && transport_key(named, mods, mac, text) || history;
+        // Space aside, a key given to play, stop or record counts here even without Cmd, Ctrl or Alt: it could be text.
+        let fields = (mods.command || mods.ctrl || mods.alt || wants_keys) && key != Key::Space || clipboard_chord(key, mods, windows).is_some();
         if wants_keys && !passes || focused && may_edit && fields && !history {
-            may_edit |= !chord;
+            may_edit |= starts_edit;
             kept.push((key, mods));
             continue;
         }
@@ -338,7 +366,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // Cmd moves the edit cursor between clip boundaries, as it does with no window open.
         let focus_tab = key == Key::Tab && !(mods.command || mods.ctrl || mods.alt);
         if floating && (matches!(key, Key::Enter | Key::Escape) || focus_tab || (focused && kept_by_focus(key, mods, typing))) {
-            may_edit |= !chord;
+            may_edit |= starts_edit;
             kept.push((key, mods));
             continue;
         }
@@ -354,7 +382,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
         let ran = if repeat {
-            let key = bracket_typing_plus(key, physical, mods, mac).unwrap_or(key);
+            let key = bracket_typing_plus(key, physical, mods, mac).unwrap_or(named);
             repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else {
             dispatch(app, press, mac, windows)
@@ -370,7 +398,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if (ran || held_play || wants_keys && repeat) && focused {
             take_key(ctx, key, mods, kept.iter().filter(|press| **press == (key, mods)).count());
         } else {
-            may_edit |= !chord;
+            may_edit |= starts_edit;
             kept.push((key, mods));
         }
     }
@@ -413,30 +441,37 @@ fn roll_pointer_decides(app: &SoundApp, Press { key, mods, .. }: Press, mac: boo
 
 /// Runs what a press stands for. Returns whether it stood for anything.
 fn dispatch(app: &mut SoundApp, Press { key, physical, mods }: Press, mac: bool, windows: bool) -> bool {
+    // A shortcut the person set comes before the keys with a meaning of their own, the older clipboard chords among them.
+    if rebound(app, rebound_key(key, physical, mods, mac), mods, mac) {
+        return true;
+    }
     if let Some(id) = legacy_clipboard_command(key, mods, windows) {
         if !notes_take_clipboard(app, key, mods, windows, mac) && !crate::menus::invoke_shortcut_dialog(app, id) {
             let _ = app.run(id, json!({}));
         }
         return true;
     }
-    fixed(app, key, mods, mac)
+    (!released(key, mods, mac) && fixed(app, key, mods, mac))
         || registered(app, key, mods, mac)
         || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
-        || bracket_typing_plus(key, physical, mods, mac).is_some_and(|key| fixed(app, key, mods, mac) || registered(app, key, mods, mac))
+        || bracket_typing_plus(key, physical, mods, mac)
+            .is_some_and(|key| !released(key, mods, mac) && fixed(app, key, mods, mac) || registered(app, key, mods, mac))
 }
 
 /// The Edit command Windows' older clipboard chords run: Shift+Delete, Ctrl+Insert and Shift+Insert
 /// do what Ctrl+X, Ctrl+C and Ctrl+V do. The window layer no longer turns them into clipboard events,
-/// so without this Shift+Delete would reach the Delete handlers as a plain delete.
+/// so without this Shift+Delete would reach the Delete handlers as a plain delete. None for a command
+/// that was given other keys, or none.
 fn legacy_clipboard_command(key: Key, mods: Modifiers, windows: bool) -> Option<&'static str> {
     if !matches!(key, Key::Delete | Key::Insert) {
         return None;
     }
-    clipboard_chord(key, mods, windows).map(|clip| match clip {
+    let command = clipboard_chord(key, mods, windows).map(|clip| match clip {
         Clip::Cut => "edit.cut",
         Clip::Copy => "edit.copy",
         Clip::Paste => "edit.paste",
-    })
+    });
+    command.filter(|id| keeps_default(id))
 }
 
 /// Whether a focused control outside the floating windows leaves `key` to the shortcuts: a chord with Cmd,
@@ -461,6 +496,13 @@ fn passes_focus(key: Key, mods: Modifiers) -> bool {
             | Key::Insert
     );
     (mods.command || mods.ctrl || mods.alt) && !control
+}
+
+/// Whether a step or fret with the focus acts on `key` itself: it moves to another one, or changes the note. None of these
+/// starts a text edit.
+fn note_grid_key(key: Key) -> bool {
+    let moves = matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::PageUp | Key::PageDown);
+    moves || matches!(key, Key::Enter | Key::Plus | Key::Equals | Key::Minus)
 }
 
 /// The keys a focused control in a floating window keeps from the shortcuts: the plain arrows
@@ -546,27 +588,84 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
 }
 
 fn ui_command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
-    crate::menus::UI_COMMANDS.iter().find(|c| c.3.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac))).map(|c| c.0)
+    crate::menus::UI_COMMANDS
+        .iter()
+        .filter(|c| keeps_default(c.0))
+        .find(|c| c.3.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
+        .map(|c| c.0)
+}
+
+/// Whether these keys were the default of a command the person changed (`keymap::released`).
+fn released(key: Key, mods: Modifiers, mac: bool) -> bool {
+    crate::keymap::released(|m, k| k == key && mods_match(m, mods, mac))
+}
+
+/// The command a shortcut the person set (`keymap`) runs for this press.
+fn rebound_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    crate::keymap::rebound_command(|m, k| k == key && mods_match(pressed(m, k, mac), mods, mac))
+}
+
+/// The key by which a shortcut the person set names this press: the one reported or, for a shifted character, the one it
+/// is typed with ([`shifted_symbol_base`]), or the bracket key whose place types + ([`bracket_typing_plus`]). The key
+/// reported when none of them was given to a command.
+fn rebound_key(key: Key, physical: Option<Key>, mods: Modifiers, mac: bool) -> Key {
+    let given = |key: &Key| rebound_for(*key, mods, mac).is_some();
+    if given(&key) {
+        return key;
+    }
+    let base = shifted_symbol_base(key, physical, mods).filter(given);
+    base.or_else(|| bracket_typing_plus(key, physical, mods, mac).filter(given)).unwrap_or(key)
+}
+
+/// The commands whose keys reach the session from a plugin window or the Step Sequencer.
+const TRANSPORT: [&str; 5] = ["transport.toggle", "transport.play", "transport.stop", "transport.half_speed", "transport.record"];
+
+/// Whether a press reaches the session from a plugin window or the Step Sequencer: the Space chords, or the keys
+/// the person gave play, stop, half speed or record instead. A key without Cmd, Ctrl or Alt that was given to one of them
+/// stays text while a text field is typed in (`text`).
+fn transport_key(key: Key, mods: Modifiers, mac: bool, text: bool) -> bool {
+    match rebound_for(key, mods, mac) {
+        Some(id) => TRANSPORT.contains(&id) && (mods.command || mods.ctrl || mods.alt || !text),
+        None => key == Key::Space,
+    }
+}
+
+/// Whether a press undoes or redoes, by the keys the two have now.
+fn history_key(key: Key, mods: Modifiers, mac: bool) -> bool {
+    matches!(rebound_for(key, mods, mac).or_else(|| command_for(key, mods, mac)), Some("edit.undo" | "edit.redo"))
+}
+
+/// Run the command a shortcut the person set names for this press. Returns true when there is one.
+fn rebound(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
+    let Some(id) = rebound_for(key, mods, mac) else { return false };
+    if !crate::menus::invoke_shortcut_dialog(app, id) {
+        let _ = app.run(id, json!({}));
+    }
+    true
 }
 
 /// The transport command [`fixed`] runs for a Space chord: Space plays or stops, Shift+Space plays at half speed and
-/// Cmd+Space records. Alt+Space without Cmd runs none of them.
-fn space_command(m: Modifiers) -> Option<&'static str> {
-    if m.command {
-        Some("transport.record")
+/// Cmd+Space records, while the command has those keys. Alt+Space without Cmd runs none of them.
+fn space_command(m: Modifiers, mac: bool) -> Option<&'static str> {
+    let (keys, id) = if m.command {
+        (Modifiers::COMMAND, "transport.record")
     } else if m.alt {
-        None
+        return None;
     } else if m.shift {
-        Some("transport.half_speed")
+        (Modifiers::SHIFT, "transport.half_speed")
     } else {
-        Some("transport.toggle")
-    }
+        (Modifiers::NONE, "transport.toggle")
+    };
+    (!released(Key::Space, keys, mac)).then_some(id)
 }
 
 /// Whether a press of Space with these modifiers runs a command: the same match [`handle`] dispatches it by
 /// ([`fixed`], then the registry and UI shortcuts).
 fn space_runs_a_command(mods: Modifiers, mac: bool) -> bool {
-    space_command(mods).is_some() || command_for(Key::Space, mods, mac).is_some() || ui_command_for(Key::Space, mods, mac).is_some()
+    rebound_for(Key::Space, mods, mac).is_some()
+        || space_command(mods, mac).is_some()
+        || command_for(Key::Space, mods, mac).is_some()
+        || ui_command_for(Key::Space, mods, mac).is_some()
 }
 
 /// The key a shortcut names for a Shift chord the layout reports by its shifted character. With
@@ -574,7 +673,7 @@ fn space_runs_a_command(mods: Modifiers, mac: bool) -> bool {
 /// "Shift+/" never matched a real press, only a scripted one built from the shortcut string. The key's
 /// position (`physical_key`, named after the US layout) gives the key back. Only punctuation: a letter
 /// or digit position must not stand in for a symbol another layout types there.
-fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Option<Key> {
+pub(crate) fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Option<Key> {
     let shifted = matches!(key, Key::Questionmark | Key::Pipe | Key::OpenCurlyBracket | Key::CloseCurlyBracket | Key::Colon | Key::Plus);
     physical.filter(|p| {
         mods.shift
@@ -604,7 +703,7 @@ fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Opti
 fn bracket_typing_plus(key: Key, physical: Option<Key>, mods: Modifiers, mac: bool) -> Option<Key> {
     physical
         .filter(|p| key == Key::Plus && mods.command && matches!(p, Key::OpenBracket | Key::CloseBracket))
-        .filter(|_| command_for(key, mods, mac).is_none() && ui_command_for(key, mods, mac).is_none())
+        .filter(|_| rebound_for(key, mods, mac).is_none() && command_for(key, mods, mac).is_none() && ui_command_for(key, mods, mac).is_none())
 }
 
 /// The command a host auto-repeat of this chord runs: whatever [`zoom_key`] gives, else a registry
@@ -612,35 +711,45 @@ fn bracket_typing_plus(key: Key, physical: Option<Key>, mods: Modifiers, mac: bo
 /// these zooms ([`zoom_key`], then the registry) without the earlier [`fixed`] / [`fixed_more`] arms,
 /// so an arm added there for one of these chords must keep the two paths in agreement.
 fn repeating_command(key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
-    zoom_key(key, mods, mac).or_else(|| command_for(key, mods, mac).filter(|id| REPEATING.contains(id)).map(|id| (id, json!({}))))
+    // A chord the person gave a command is that command's alone: its auto-repeat runs it when it is one of
+    // the repeating zooms, and nothing otherwise.
+    if let Some(id) = rebound_for(key, mods, mac) {
+        return REPEATING.contains(&id).then(|| (id, json!({})));
+    }
+    let own = if released(key, mods, mac) { None } else { zoom_key(key, mods, mac) };
+    own.or_else(|| command_for(key, mods, mac).filter(|id| REPEATING.contains(id)).map(|id| (id, json!({}))))
 }
 
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
     soundcraft_engine::command_specs()
         .iter()
+        .filter(|c| keeps_default(c.id))
         .find(|c| c.shortcut.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
         .map(|c| c.id)
 }
 
-/// Keys with context-dependent meaning. Returns true when handled.
+/// Keys with context-dependent meaning. Returns true when handled. A key that only runs a command which also has a
+/// shortcut (F12 records, as Cmd+Space does) goes with that shortcut: a command given other keys, or none, no longer
+/// runs by it. Delete and Backspace, and the single keys of Commands Keyboard Focus, do more than the command they can
+/// end in, and stay.
 fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
     if key == Key::Space
-        && let Some(id) = space_command(m)
+        && let Some(id) = space_command(m, mac)
     {
         let _ = app.run(id, json!({}));
         return true;
     }
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
-        Key::S if search_chord(m, mac) => {
+        Key::S if search_chord(m, mac) && keeps_default("window.search") => {
             let _ = app.run("window.search", json!({}));
             true
         }
-        Key::Equals if m.command && !(mac && m.ctrl) => {
+        Key::Equals if m.command && !(mac && m.ctrl) && !released(key, Modifiers::COMMAND, mac) => {
             let _ = app.run("window.toggle_mix_edit", json!({}));
             true
         }
-        Key::Enter if go_to_end_chord(m, mac) => {
+        Key::Enter if go_to_end_chord(m, mac) && keeps_default("transport.go_to_end") => {
             let _ = app.run("transport.go_to_end", json!({}));
             true
         }
@@ -690,7 +799,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run(if m.alt { "view.nudge" } else { "view.grid" }, json!({"step": step}));
             true
         }
-        Key::F12 if plain => {
+        Key::F12 if plain && keeps_default("transport.record") => {
             let _ = app.run("transport.record", json!({}));
             true
         }
@@ -757,20 +866,27 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         }
         // Pro Tools' Control+Up/Down track height, on Ctrl off macOS too (its Start key isn't available there).
         Key::ArrowUp | Key::ArrowDown if m.ctrl && (m.alt || !m.shift) => {
+            let id = if key == Key::ArrowUp { "track.height_up" } else { "track.height_down" };
+            // Off macOS these keys are not the registry's chord, so `released` does not know them.
+            if !keeps_default(id) {
+                return false;
+            }
             let s = app.engine.session();
             let tracks = crate::edit_window::height_targets(s, m, &s.edit.selected_tracks);
-            let id = if key == Key::ArrowUp { "track.height_up" } else { "track.height_down" };
             let _ = app.run(id, if tracks.is_empty() { json!({}) } else { json!({"tracks": tracks}) });
             true
         }
-        // Extend Edit Down is Control+Shift+;, which macOS sends as Control+:.
-        Key::Semicolon | Key::Colon if mac && m.ctrl && m.shift && !m.alt && !m.command => {
+        // Extend Edit Down is Control+Shift+;, which macOS sends as Control+: (so `released` does not know it).
+        Key::Semicolon | Key::Colon if mac && m.ctrl && m.shift && !m.alt && !m.command && keeps_default("edit.extend_selection_down") => {
             let _ = app.run("edit.extend_selection_down", json!({}));
             true
         }
         // Ctrl+Shift+Up/Down nudge clip gain off macOS too (the registry's Ctrl is the Mac Control key).
         Key::ArrowUp | Key::ArrowDown if !mac && m.ctrl && m.shift && !m.alt => {
             let id = if key == Key::ArrowUp { "clip.gain_nudge_up" } else { "clip.gain_nudge_down" };
+            if !keeps_default(id) {
+                return false;
+            }
             let _ = app.run(id, json!({}));
             true
         }
@@ -804,7 +920,10 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
 fn zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
-        Key::R | Key::T if plain => Some((if key == Key::T { "view.zoom_in" } else { "view.zoom_out" }, json!({}))),
+        Key::R | Key::T if plain => {
+            let id = if key == Key::T { "view.zoom_in" } else { "view.zoom_out" };
+            keeps_default(id).then(|| (id, json!({})))
+        }
         Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND | Modifiers::ALT, m, mac) => {
             Some(("view.waveform_zoom", json!({"factor": if key == Key::CloseBracket { 2.0 } else { 0.5 }})))
         }
@@ -865,12 +984,13 @@ fn tool_key(app: &SoundApp, pressed: Key) -> &'static str {
 }
 
 /// The key shown after an Edit tool's name: its function key, or Cmd+6 for Pencil, which has none (F10 is the
-/// menu bar's, #2164).
+/// menu bar's, #2164). None once that key was given to another command.
 pub fn tool_shortcut(tool: soundcraft_model::Tool) -> Option<&'static str> {
-    match tool {
+    let key = match tool {
         soundcraft_model::Tool::Pencil => Some("Cmd+6"),
         _ => tool.fkey(),
-    }
+    };
+    key.filter(|key| !crate::keymap::given_away(key))
 }
 
 /// What choosing Grid picks: in Grid the other Grid mode, from another mode the one used last.
@@ -1057,8 +1177,12 @@ fn digit(key: Key) -> u8 {
 /// Shortcut text for display. The registry stores macOS-style strings ("Cmd+N"); off macOS the Cmd
 /// modifier is the Ctrl key. Mac-only Control chords ("Cmd+Ctrl+S") have no key there, so they show nothing.
 pub fn shortcut_label(s: &str, mac: bool) -> String {
+    if s.contains(", ") {
+        // The keys of a command with several, each as it is by itself.
+        return s.split(", ").map(|keys| shortcut_label(keys, mac)).filter(|keys| !keys.is_empty()).collect::<Vec<_>>().join(", ");
+    }
     let has = |m: &str| s.split('+').any(|p| p == m);
-    if mac || (!has("Cmd") && !has("Ctrl")) || PC_CTRL_CHORDS.contains(&s) {
+    if mac || (!has("Cmd") && !has("Ctrl")) || parse(s).is_some_and(|(m, k)| ctrl_arrow(m, k)) {
         return s.to_string();
     }
     if has("Ctrl") {
@@ -1070,19 +1194,14 @@ pub fn shortcut_label(s: &str, mac: bool) -> String {
 /// The label shown for a shortcut: the key names are translated, so "Space" can read as the
 /// local name of that key.
 pub fn display_shortcut(s: &str, mac: bool) -> String {
-    shortcut_label(s, mac)
-        .split('+')
-        .map(|part| {
-            let key = format!("key:{part}");
-            let translated = crate::localization::text(&key);
-            if translated == key { part.to_owned() } else { translated.to_owned() }
-        })
-        .collect::<Vec<_>>()
-        .join("+")
+    let shown = |part: &str| {
+        let key = format!("key:{part}");
+        let translated = crate::localization::text(&key);
+        if translated == key { part.to_owned() } else { translated.to_owned() }
+    };
+    let keys = |keys: &str| keys.split('+').map(shown).collect::<Vec<_>>().join("+");
+    shortcut_label(s, mac).split(", ").map(keys).collect::<Vec<_>>().join(", ")
 }
-
-/// Mac Control chords that `fixed` also maps to Ctrl off macOS.
-const PC_CTRL_CHORDS: [&str; 4] = ["Ctrl+Up", "Ctrl+Down", "Ctrl+Shift+Up", "Ctrl+Shift+Down"];
 
 #[cfg(test)]
 mod label_tests {
@@ -1114,8 +1233,8 @@ mod label_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        Clip, PC_CTRL_CHORDS, clipboard_chord, clipboard_keys, command_for, legacy_clipboard_command, mods_match, parse, search_chord,
-        shortcut_label, ui_command_for,
+        Clip, clipboard_chord, clipboard_keys, command_for, ctrl_arrow, legacy_clipboard_command, mods_match, parse, search_chord, shortcut_label,
+        ui_command_for,
     };
     use egui::{Key, Modifiers};
 
@@ -1463,7 +1582,7 @@ mod tests {
                     continue;
                 }
                 // Off macOS a shortcut's Ctrl matches nothing in the list, so only code of its own can run these.
-                let not_from_list = !mac && PC_CTRL_CHORDS.contains(&shortcut);
+                let not_from_list = !mac && ctrl_arrow(want, key);
                 if !not_from_list {
                     assert_eq!(command_for(key, modifiers, mac), Some(command.id), "{shortcut:?}, mac: {mac}");
                 }
