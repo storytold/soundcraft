@@ -303,6 +303,69 @@ fn rust_reader_turns_an_aaf_file_into_editable_tracks() {
     assert_eq!(e.session().tracks[1].channels(), 2);
 }
 
+/// The recordings an import of `f` brings in, by the first sample of each.
+fn imported(f: &AafFolder, preview: &Value) -> soundcraft_engine::Result<Vec<f32>> {
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": f.dir, "selected": [0, 1]}))?;
+    Ok(e.session().sources.iter().map(|s| e.session().pool.get(s.id).unwrap().buffer.channels[0][0]).collect())
+}
+
+/// An AAF with separate files has them in "<its name> Audio Files" beside it. They are found with the AAF's own folder
+/// as the media folder, also when the AAF was renamed, and a file of the same name beside the AAF isn't taken instead.
+#[test]
+fn an_aafs_audio_folder_beside_it_is_found() {
+    let names = ["Diálogo á #1.wav", "Ambiente estéreo.wav"];
+    // Named after the AAF.
+    let f = AafFolder::new();
+    let folder = f.dir.join("Montaje sintético Audio Files");
+    std::fs::create_dir(&folder).unwrap();
+    for name in names {
+        std::fs::rename(f.dir.join(name), folder.join(name)).unwrap();
+    }
+    let preview = f.preview().unwrap();
+    assert!(!preview["plan"]["warnings"].to_string().contains("Missing media"), "{preview}");
+    assert_eq!(imported(&f, &preview).unwrap().len(), 2);
+    // Another media folder was chosen: only that one is looked in.
+    let other = f.dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let aaf = f.dir.join("Montaje sintético.aaf");
+    assert!(Engine::default().execute("file.preview_aaf", &json!({"path": aaf, "media_dir": other})).is_err());
+
+    // Named by the locator, with another recording of that name and length beside the AAF.
+    let f = AafFolder::new();
+    let folder = f.dir.join("Mix Audio Files");
+    std::fs::create_dir(&folder).unwrap();
+    let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![0.5; 384000]] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+    std::fs::write(folder.join("Dialogue.wav"), craft_audio::encode(&audio, &options).unwrap()).unwrap();
+    std::fs::rename(f.dir.join(names[0]), f.dir.join("Dialogue.wav")).unwrap();
+    let preview = with_locator(&f, "Mix%20Audio%20Files/Dialogue.wav").unwrap();
+    let levels = imported(&f, &preview).unwrap();
+    assert!(levels.iter().any(|l| (l - 0.5).abs() < 0.01), "the recording in the audio folder: {levels:?}");
+}
+
+/// An audio folder that is a link isn't followed, and a plan can't name one to leave the media folder.
+#[test]
+fn an_aafs_audio_folder_that_is_a_link_is_not_followed() {
+    let f = AafFolder::new();
+    let (outside, inside) = (f.dir.join("elsewhere"), f.dir.join("Montaje sintético Audio Files"));
+    let preview = f.preview().unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    for name in ["Diálogo á #1.wav", "Ambiente estéreo.wav"] {
+        std::fs::rename(f.dir.join(name), outside.join(name)).unwrap();
+    }
+    if !folder_link(&outside, &inside) {
+        return;
+    }
+    let found = f.preview();
+    let mut plan = preview.clone();
+    plan["plan"]["sources"][0]["path"] = json!(inside.join("Diálogo á #1.wav"));
+    let named = imported(&f, &plan);
+    remove_link(&inside);
+    assert!(found.unwrap_err().to_string().contains("none of the referenced files were found"));
+    assert!(named.unwrap_err().to_string().contains("outside the media folder"));
+}
+
 #[test]
 fn preview_names_every_missing_wav_when_no_media_resolves() {
     let f = AafFolder::new();

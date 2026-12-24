@@ -3417,12 +3417,22 @@ fn has_take_parts(names: &[String], first: &Path) -> bool {
     })
 }
 
-/// Checks that `path` is a file directly inside the media folder `media_dir` once both are
-/// canonical (symlinks resolved), so a plan handed to an import cannot name media elsewhere.
+/// The end of the name of the folder an AAF's separate audio files are in, beside the AAF: `Song Audio Files` for
+/// `Song.aaf`.
+const AAF_AUDIO_FOLDER: &str = " Audio Files";
+
+/// Whether the real path `folder` is an AAF's audio folder ([`AAF_AUDIO_FOLDER`]) directly inside the real path `dir`.
+fn is_aaf_audio_folder(folder: &Path, dir: &Path) -> bool {
+    folder.parent() == Some(dir) && folder.file_name().and_then(OsStr::to_str).is_some_and(|name| name.ends_with(AAF_AUDIO_FOLDER))
+}
+
+/// Checks that `path` is a file directly inside the media folder `media_dir`, or inside an AAF's audio
+/// folder in it, once both are canonical (symlinks resolved), so a plan handed to an import cannot name
+/// media elsewhere.
 pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path) -> Result<()> {
     let dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(format!("media folder {}: {e}", media_dir.display())))?;
     let file = std::fs::canonicalize(path).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))?;
-    if file.parent() != Some(dir.as_path()) {
+    if !file.parent().is_some_and(|folder| folder == dir || is_aaf_audio_folder(folder, &dir)) {
         return Err(EngineError::Io(format!("{} is outside the media folder {}", path.display(), dir.display())));
     }
     Ok(())
@@ -3449,7 +3459,8 @@ impl MediaFolder {
 /// (made absolute) and the file's name. The plan may name the folder another way: as its real path
 /// (which preview hands back, and which on a mapped drive names the share the local scope refuses
 /// as text), in another case, or through a link. A folder that names another computer or a device
-/// is refused from its text; any other is looked up and must be the media folder itself.
+/// is refused from its text; any other is looked up and must be the media folder itself or an AAF's
+/// audio folder in it.
 /// [`check_in_media_dir`] still checks the rebuilt path's real folder.
 pub(crate) fn media_file_path(path: &str, media_dir: &MediaFolder) -> Result<String> {
     let MediaFolder { text, given, real } = media_dir;
@@ -3457,8 +3468,10 @@ pub(crate) fn media_file_path(path: &str, media_dir: &MediaFolder) -> Result<Str
     let (Some(folder), Some(name)) = (Path::new(path).parent(), Path::new(path).file_name()) else { return Err(outside()) };
     if folder != given && folder != real {
         crate::file_access::refuse_network_and_device(folder).map_err(|_| outside())?;
-        if std::fs::canonicalize(folder).ok().as_ref() != Some(real) {
-            return Err(outside());
+        let found = std::fs::canonicalize(folder).map_err(|_| outside())?;
+        if found != *real {
+            let inside = found.file_name().filter(|_| is_aaf_audio_folder(&found, real)).ok_or_else(outside)?;
+            return Ok(given.join(inside).join(name).to_string_lossy().into_owned());
         }
     }
     Ok(given.join(name).to_string_lossy().into_owned())
@@ -3536,8 +3549,9 @@ impl AafStamp {
 }
 
 /// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
-/// are opened; every referenced WAV must be named in that folder (exact name, no search). MXF
-/// recordings are only named, not looked for.
+/// are opened; every referenced WAV must be named in that folder (exact name, no search), or, when it
+/// is the AAF's own folder, in the AAF's audio folder there ([`BesideAaf`]). MXF recordings are only
+/// named, not looked for.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
     use soundcraft_interchange::aaf::{AafOptions, read_aaf, read_turnover_from};
@@ -3550,7 +3564,8 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let options = AafOptions { composition, base_dir: &base, default_name: &stem };
-    let mut media = LocalMedia { media_dir: Some(media_dir) };
+    let audio_folder = std::fs::canonicalize(&base).is_ok_and(|own| own == media_dir).then(|| format!("{stem}{AAF_AUDIO_FOLDER}"));
+    let mut media = BesideAaf { media_dir, audio_folder };
     let reader = file.try_clone().map_err(|e| EngineError::Io(e.to_string()))?;
     let plan = match read_turnover_from(reader, &options, &mut media) {
         Ok(plan) => Ok(plan),
@@ -3563,6 +3578,56 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     };
     let plan = plan.map_err(|e| EngineError::Io(e.to_string()))?;
     serde_json::to_value(plan).map_err(|e| EngineError::Io(e.to_string()))
+}
+
+/// Resolves the locators of an AAF by file name in `media_dir` ([`LocalMedia`]). When that is the AAF's
+/// own folder, each file is also looked for in the audio folder beside the AAF: the one its locator
+/// names, which stays right when the AAF is renamed, or the one named after the AAF.
+#[cfg(not(target_arch = "wasm32"))]
+struct BesideAaf {
+    /// Canonical.
+    media_dir: PathBuf,
+    /// The name of the folder named after the AAF, when `media_dir` is where the AAF is.
+    audio_folder: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BesideAaf {
+    /// The audio folder `name` in the media folder, unless it is a link or leads elsewhere.
+    fn folder(&self, name: &str) -> Option<LocalMedia> {
+        if crate::file_access::names_no_file(OsStr::new(name)) {
+            return None;
+        }
+        let folder = self.media_dir.join(name);
+        // A link is refused by its own entry, before it is followed.
+        let real = std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) && crate::file_access::check_read_canonical(&folder).is_ok();
+        let folder = std::fs::canonicalize(&folder).ok().filter(|_| real)?;
+        is_aaf_audio_folder(&folder, &self.media_dir).then_some(LocalMedia { media_dir: Some(folder) })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl soundcraft_interchange::aaf::MediaResolver for BesideAaf {
+    fn resolve(&mut self, locator: &Path) -> std::result::Result<soundcraft_interchange::aaf::MediaInfo, soundcraft_interchange::aaf::MediaError> {
+        use soundcraft_interchange::aaf::MediaError;
+        let mut chosen = LocalMedia { media_dir: Some(self.media_dir.clone()) };
+        let Some(after_aaf) = &self.audio_folder else { return chosen.resolve(locator) };
+        // The folder the locator names comes first: a file of the same name beside the AAF is another one.
+        let named = locator.to_str().and_then(|text| text.rsplit(['/', '\\']).nth(1)).filter(|name| name.ends_with(AAF_AUDIO_FOLDER));
+        if let Some(mut folder) = named.and_then(|name| self.folder(name)) {
+            match folder.resolve(locator) {
+                Err(MediaError::Missing(_)) => {}
+                found => return found,
+            }
+        }
+        match chosen.resolve(locator) {
+            Err(MediaError::Missing(path)) => match self.folder(after_aaf).map(|mut folder| folder.resolve(locator)) {
+                None | Some(Err(MediaError::Missing(_))) => Err(MediaError::Missing(path)),
+                Some(found) => found,
+            },
+            found => found,
+        }
+    }
 }
 
 /// Resolves AAF locators to local WAV files, optionally relinking by exact file name.
