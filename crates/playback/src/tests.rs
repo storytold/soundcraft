@@ -3916,7 +3916,7 @@ fn an_output_that_never_answers_leaves_the_player_on_the_silent_clock() {
     // The audio system holds the open until the test ends.
     let (release, held) = channel::<()>();
     let start = std::time::Instant::now();
-    let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, move || {
+    let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, &Default::default(), move || {
         let _ = held.recv();
         Tried::NoDevice
     })
@@ -3940,8 +3940,9 @@ fn an_output_that_never_answers_leaves_the_player_on_the_silent_clock() {
 #[test]
 fn an_opening_thread_that_ends_without_an_answer_leaves_nothing_pending() {
     let session = Arc::new(Session::default());
-    let player =
-        Player::open_within(Arc::clone(&session), std::time::Duration::from_secs(5), || panic!("the audio system gave way (expected in this test)"));
+    let player = Player::open_within(Arc::clone(&session), std::time::Duration::from_secs(5), &Default::default(), || {
+        panic!("the audio system gave way (expected in this test)")
+    });
     assert!(player.silent && !player.output_pending() && !player.output_answered());
     assert!(player.late_output(session, &Default::default()).is_none());
 }
@@ -3951,7 +3952,8 @@ fn an_output_that_answers_in_time_is_the_players_device() {
     let session = Arc::new(Session::default());
     let closed = Arc::new(AtomicBool::new(false));
     let (tried, _rx, _gtx) = opened_output(&closed);
-    let player = Player::open_within(Arc::clone(&session), std::time::Duration::from_secs(5), move || tried).started(session, &Default::default());
+    let player = Player::open_within(Arc::clone(&session), std::time::Duration::from_secs(5), &Default::default(), move || tried)
+        .started(session, &Default::default());
     assert!(!player.silent && !player.output_pending());
     assert_eq!(
         (player.device_name.as_str(), player.device_rate, player.device_channels, player.device_buffer_running),
@@ -3968,7 +3970,7 @@ fn an_output_that_answers_late_is_taken_up_then() {
     let closed = Arc::new(AtomicBool::new(false));
     let (tried, _rx, _gtx) = opened_output(&closed);
     let (release, held) = channel::<()>();
-    let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, move || {
+    let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, &Default::default(), move || {
         let _ = held.recv();
         tried
     })
@@ -3991,7 +3993,7 @@ fn an_output_that_answers_after_its_player_was_replaced_is_closed() {
     let closed = Arc::new(AtomicBool::new(false));
     let (tried, _rx, _gtx) = opened_output(&closed);
     let (release, held) = channel::<()>();
-    let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, move || {
+    let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, &Default::default(), move || {
         let _ = held.recv();
         tried
     });
@@ -4033,7 +4035,7 @@ fn the_audio_state_of_an_opened_output_goes_with_its_player() {
         if !late {
             release.send(()).unwrap();
         }
-        let mut player = Player::open_within(Arc::clone(&session), limit, move || {
+        let mut player = Player::open_within(Arc::clone(&session), limit, &Default::default(), move || {
             let _ = held.recv();
             Tried::Opened(output)
         });
@@ -4047,4 +4049,58 @@ fn the_audio_state_of_an_opened_output_goes_with_its_player() {
         drop(player);
         assert!(to_state.send(Cmd::Stop).is_err(), "late: {late}: the state went with the player, which waited for it");
     }
+}
+
+/// Each retry against a stuck audio system leaves its open running: only so many are left, and the
+/// next one is not started until one of them ends.
+#[test]
+fn stuck_output_opens_are_bounded_and_the_next_starts_when_one_ends() {
+    let session = Arc::new(Session::default());
+    let stuck = StuckOpens::default();
+    // Holds an open until `release` is dropped. `running` hears when it starts, and is
+    // disconnected once the open is gone.
+    let held_open = |tried: Tried| {
+        let (release, held) = channel::<()>();
+        let (alive, running) = channel::<()>();
+        let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, &stuck, move || {
+            let _ = alive.send(());
+            let _ = held.recv();
+            tried
+        });
+        (player, release, running)
+    };
+    let gone = |running: &Receiver<()>| running.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected);
+
+    // Every retry up to the bound starts its open, beside the ones already stuck.
+    let mut releases = Vec::new();
+    for _ in 0..MAX_STUCK_OPENS {
+        let (_, release, running) = held_open(Tried::NoDevice);
+        assert!(running.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "the open did not start");
+        releases.push(release);
+    }
+    assert!(!stuck.has_room());
+
+    // One more, replaced before there is room: it never starts, and keeps nothing.
+    let (player, _release, running) = held_open(Tried::NoDevice);
+    assert!(player.silent && player.output_pending() && !player.output_answered());
+    assert!(!gone(&running), "the open waits with its player");
+    drop(player);
+    assert!(gone(&running), "and goes with it");
+
+    // One more, kept: it starts when a stuck open ends, and counts while it runs.
+    let closed = Arc::new(AtomicBool::new(false));
+    let (tried, _rx, _gtx) = opened_output(&closed);
+    let (player, release, running) = held_open(tried);
+    assert!(player.output_pending() && !player.output_answered());
+    assert_eq!(running.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty), "it starts before there is room");
+    releases.pop();
+    let started = within_five_seconds(|| {
+        assert!(!player.output_answered(), "its own open is still held");
+        running.try_recv().ok()
+    });
+    assert!(started.is_some() && !stuck.has_room(), "started when there was room, and counted");
+    drop(release);
+    let late = within_five_seconds(|| player.late_output(Arc::clone(&session), &Default::default()));
+    assert_eq!(late.expect("the device that answered is handed over").device_name, "Slow Interface");
+    assert!(within_five_seconds(|| stuck.has_room().then_some(())).is_some(), "the open that ended still counts");
 }
