@@ -788,7 +788,11 @@ mod tests {
             recorder.arm(plan, files).unwrap();
             let input: Vec<f32> = (0..FRAMES).flat_map(|frame| (0..inputs).map(move |i| sound(i, frame))).collect();
             let mut owed = 0;
-            input.chunks(inputs * 441).for_each(|block| shared.capture(block, &mut owed));
+            // Blocks that end inside a frame, as when the ring is full, with time for the writer to take each one.
+            for block in input.chunks(inputs * 441 - 1) {
+                std::thread::sleep(Duration::from_millis(12));
+                shared.capture(block, &mut owed);
+            }
             let (done, problem) = recorder.finish();
             assert_eq!(problem, None);
             let recording = io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes };
