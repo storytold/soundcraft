@@ -86,6 +86,22 @@ impl SoundApp {
         failed
     }
 
+    /// As [`Self::capture_plugin_states`], for `slots` only, with the edits made in their editors
+    /// that the next poll would have stored.
+    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)]) {
+        if slots.is_empty() {
+            return;
+        }
+        self.editor_poll_due = true;
+        self.apply_editor_edits();
+        if let Some(p) = &self.player {
+            let states = p.capture_states_of(slots);
+            let _ = self.store_plugin_states(states);
+        }
+        let queued: Vec<TrackId> = slots.iter().filter(|(_, slot)| *slot == soundcraft_mix::INSTRUMENT_SLOT).map(|(t, _)| *t).collect();
+        self.persist_queued_instrument_params(&queued);
+    }
+
     /// Stores states read from live instances, returning the slots whose state couldn't be stored.
     pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) -> Vec<(TrackId, usize)> {
         let mut failed = Vec::new();
@@ -247,8 +263,17 @@ impl SoundApp {
     /// plugin's own editor, once the audio engine has the instance the command just run gave the
     /// slot; dropped if the slot is given another first (see [`crate::DeferredOpen`]).
     pub(crate) fn defer_open(&mut self, key: (TrackId, usize), window: bool, kept: bool) {
+        self.pending_open = Some(self.deferred(key, window, kept));
+    }
+
+    pub(crate) fn deferred(&self, key: (TrackId, usize), window: bool, kept: bool) -> crate::DeferredOpen {
         let (epoch, generation) = (self.doc_epoch, self.engine.state_generation(key.0, key.1));
-        self.pending_open = Some(crate::DeferredOpen { key, window, kept, epoch, generation });
+        crate::DeferredOpen { key, window, kept, epoch, generation }
+    }
+
+    /// Whether the slot still has the instance `d` was queued for.
+    pub(crate) fn still_holds(&self, d: &crate::DeferredOpen) -> bool {
+        (d.epoch, d.generation) == (self.doc_epoch, self.engine.state_generation(d.key.0, d.key.1))
     }
 
     /// Opens the insert just picked from its menu in the reusable plugin window, and a hosted
@@ -257,8 +282,9 @@ impl SoundApp {
     /// windows shown before the player had the session open first.
     pub(crate) fn open_inserted(&mut self) {
         self.open_pending_editors();
+        self.reopen_editors();
         let Some(d) = self.pending_open.take() else { return };
-        if (d.epoch, d.generation) != (self.doc_epoch, self.engine.state_generation(d.key.0, d.key.1)) {
+        if !self.still_holds(&d) {
             return;
         }
         let ((track, slot), keep) = (d.key, d.kept);

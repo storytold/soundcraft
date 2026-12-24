@@ -1158,6 +1158,9 @@ fn group_selector(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
     y
 }
 
+/// The start of the undo key of a surround panner.
+const PANNER_KEY: &str = "span:";
+
 /// Pan: a surround panner when the output is multichannel, else the stereo knobs.
 fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, id, x0, inner_w, .. } = *cx;
@@ -1175,13 +1178,24 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
         c.spacing_mut().item_spacing.y = 1.0;
         let speakers = panner_speakers(out_fmt);
         let z = out_fmt.has_height().then_some(sp.z);
-        if let Some(edit) = surround_panner(&mut c, size, &speakers, (sp.x, sp.y), sp.divergence, z) {
-            let params = match edit {
-                PannerEdit::Position(x, y) => json!({"track": id.0, "x": x, "y": y}),
-                PannerEdit::Divergence(d) => json!({"track": id.0, "divergence": d}),
-                PannerEdit::Height(h) => json!({"track": id.0, "z": h}),
-            };
-            let _ = app.engine.execute_merged("mix.surround_pan", &params, &format!("span:{}", id.0));
+        let merge = format!("{PANNER_KEY}{}", id.0);
+        let (edit, gesture) = surround_panner(&mut c, size, &speakers, (sp.x, sp.y), sp.divergence, z, &track.name);
+        // The arrow keys pressed while a control keeps the focus are one undo step, and so are each drag and each click.
+        if gesture.boundary && app.engine.merge_key() == Some(merge.as_str()) {
+            app.engine.end_merge();
+        }
+        if edit != PannerEdit::default() {
+            let mut params = json!({"track": id.0});
+            let (x, y) = edit.position.unzip();
+            for (key, value) in [("x", x), ("y", y), ("divergence", edit.divergence), ("z", edit.height)] {
+                if let Some(value) = value {
+                    params[key] = json!(value);
+                }
+            }
+            let _ = app.engine.execute_merged("mix.surround_pan", &params, &merge);
+        }
+        if gesture.clicked && app.engine.merge_key() == Some(merge.as_str()) {
+            app.engine.end_merge();
         }
         y += size + rows * 11.0 + 6.0;
     } else if !track.mixer.pan.is_empty() && track.kind != TrackKind::Vca {
