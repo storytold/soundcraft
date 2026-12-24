@@ -394,8 +394,14 @@ impl Recorder {
         (frames as u64).saturating_mul(1000) / u64::from(self.sample_rate.max(1))
     }
 
-    pub fn finish(&mut self) -> Takes {
+    /// Stops taking in input from now on, without ending the take: the writer finishes what was
+    /// already captured and [`Self::finish`] returns the files. Harmless when not recording.
+    pub fn stop_capture(&self) {
         self.shared.armed.store(false, Ordering::Release);
+    }
+
+    pub fn finish(&mut self) -> Takes {
+        self.stop_capture();
         let (takes, problem) = self.writer.take().and_then(|(w, _)| w.join().ok()).unwrap_or_default();
         let lost = self.shared.dropped.swap(0, Ordering::Relaxed) / self.channels.max(1);
         let slow =
@@ -704,6 +710,18 @@ mod tests {
             writer: None,
             seen: (0, Instant::now()),
         }
+    }
+
+    /// Stopping the capture disarms the input at once; the take is still finished afterwards.
+    #[test]
+    fn stop_capture_disarms_the_input_before_the_take_is_finished() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(64)));
+        let mut r = recorder(&shared);
+        shared.armed.store(true, Ordering::Release);
+        r.stop_capture();
+        assert!(!shared.armed.load(Ordering::Acquire));
+        r.stop_capture();
+        assert_eq!(r.finish().0.len(), 0);
     }
 
     /// A stalled armed input, a panicking callback and a lost device all surface as `Trouble`; a quiet input that is

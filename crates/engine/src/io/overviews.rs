@@ -16,8 +16,8 @@ use soundcraft_mix::BuiltOverview;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, TryLockError};
+use std::time::{Duration, Instant};
 
 /// The folder of the peak files, in the session's folder.
 pub(super) const FOLDER: &str = "Waveform Cache";
@@ -28,21 +28,62 @@ const ABANDONED: Duration = Duration::from_secs(60 * 60);
 const MAX_WAITING: usize = 64 << 20;
 /// The most files with work waiting.
 const MAX_FILES: usize = 4096;
+/// The longest a change of the Media Folders waits for the overview being written.
+const ACTIVATION_WAIT: Duration = Duration::from_secs(2);
 
 /// The Media Folders as they are now, shared with the thread that writes: they can change between
 /// opening a session and writing its last overview.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct MediaFolders(Arc<RwLock<super::managed::Settings>>);
+pub(crate) struct MediaFolders(Arc<Shared>);
+
+#[derive(Debug, Default)]
+struct Shared {
+    folders: RwLock<super::managed::Settings>,
+    /// Read-locked by the writer while it works on files, so that a change of the folders can wait
+    /// until the work that was under way is done.
+    working: RwLock<()>,
+}
 
 impl MediaFolders {
+    /// Uses `settings` from the next job on, without waiting for one under way.
     pub(crate) fn set(&self, settings: &super::managed::Settings) {
-        self.0.write().unwrap_or_else(PoisonError::into_inner).clone_from(settings);
+        self.0.folders.write().unwrap_or_else(PoisonError::into_inner).clone_from(settings);
+    }
+
+    /// [`MediaFolders::set`], and when the folders change, waits for the job under way, for no
+    /// longer than [`ACTIVATION_WAIT`] so a drive that hangs can't hold the caller up: a scan that
+    /// follows then does not meet a file that job writes. Whether it was done. A job that starts
+    /// later already sees the new folders.
+    pub(crate) fn activate(&self, settings: &super::managed::Settings) -> bool {
+        self.activate_within(settings, ACTIVATION_WAIT)
+    }
+
+    fn activate_within(&self, settings: &super::managed::Settings, within: Duration) -> bool {
+        let changed = *self.0.folders.read().unwrap_or_else(PoisonError::into_inner) != *settings;
+        self.set(settings);
+        if !changed {
+            return true;
+        }
+        let until = Instant::now() + within;
+        loop {
+            match self.0.working.try_write() {
+                Ok(_) => return true,
+                Err(TryLockError::Poisoned(_)) => return true,
+                Err(TryLockError::WouldBlock) if Instant::now() >= until => return false,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    }
+
+    /// Held while files are worked on.
+    fn working(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.0.working.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the peak file at `path` would be in one.
     fn hold(&self, path: &Path) -> bool {
         // The folder itself: it may be a link, or a Media Folder of its own, made or not.
-        let settings = self.0.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let settings = self.0.folders.read().unwrap_or_else(PoisonError::into_inner).clone();
         path.parent().is_some_and(|folder| settings.would_hold(folder))
     }
 }
@@ -212,14 +253,18 @@ fn run(jobs: Receiver<Job>) {
     for job in jobs {
         match job {
             Job::Write { file, built, roots, place } => {
+                let working = file.media.working();
                 if let Err(why) = file_access::confine(roots.as_ref(), || write(&file, &built)) {
                     not_saved(&why);
                 }
+                drop(working);
                 drop(built);
                 drop(place);
             }
             Job::CleanUp { file, roots, place } => {
+                let working = file.media.working();
                 file_access::confine(roots.as_ref(), || clean_up(&file));
+                drop(working);
                 drop(place);
             }
             Job::Settle(done) => drop(done.send(())),
@@ -297,6 +342,44 @@ mod tests {
         fn save(&self, built: BuiltOverview) {
             self.writer.write(&self.file, built);
         }
+    }
+
+    #[test]
+    fn turning_on_a_media_folder_waits_for_the_write_under_way_but_not_forever() {
+        let folders = MediaFolders::default();
+        let on = super::super::managed::Settings { enabled: true, folders: vec![std::env::temp_dir()], ..Default::default() };
+        let (short, long) = (Duration::from_millis(50), Duration::from_secs(30));
+        // A write is under way: a change is not complete, and the next job sees it.
+        let working = folders.working();
+        let before = Instant::now();
+        assert!(!folders.activate_within(&on, short));
+        assert!(before.elapsed() >= short);
+        assert_eq!(*folders.0.folders.read().unwrap(), on);
+        drop(working);
+        // Nothing is under way, or the folders stay as they are: no wait.
+        let off = super::super::managed::Settings::default();
+        assert!(folders.activate_within(&off, long));
+        // The write ends while the change waits for it.
+        let ends = std::thread::scope(|scope| {
+            let (started, running) = channel();
+            let shared = &folders;
+            scope.spawn(move || {
+                let working = shared.working();
+                started.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                drop(working);
+            });
+            running.recv().unwrap();
+            let before = Instant::now();
+            let done = folders.activate_within(&on, long);
+            assert!(before.elapsed() >= Duration::from_millis(50), "it waited for the write");
+            done
+        });
+        assert!(ends);
+        // The same folders again wait for nothing.
+        let working = folders.working();
+        assert!(folders.activate_within(&on, short));
+        drop(working);
     }
 
     #[test]
