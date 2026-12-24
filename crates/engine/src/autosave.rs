@@ -1,10 +1,10 @@
 //! Crash-recovery copies of open sessions, one folder each, written in the background, and the
 //! recovery of the ones left behind with unsaved work.
 
-use crate::io::{Recording, followed_from, name_part, open_session_linked, sanitize_name, take_file, take_header, take_part};
+use crate::io::{Recording, followed_from, name_part, open_session_linked, sanitize_name, take_file, take_header, take_name, take_part};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
-use soundcraft_model::{Session, SourceAudio, SourceId};
+use soundcraft_model::{Session, Source, SourceAudio, SourceId};
 use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -659,7 +659,8 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 /// taken, in order, up to the first that holds nothing. A file already in `s` (Stop placed it
 /// before a later one couldn't be read) isn't repaired; when a later file of its take is taken,
 /// so is it, and it is returned with the files already placed: it only holds its place in the
-/// take, for the files after it to go where they were recorded. A take file the plan names that
+/// take, for the files after it to go where they were recorded. So does one after the last file taken,
+/// for the take's length. A take file the plan names that
 /// isn't a take SoundCraft recorded, in a folder it records into (for `e`, in its Media
 /// Folders), is left untouched and added to `skipped`, and ends its take there. So does a Media
 /// Folder that isn't available while its take's next part is looked for ([`next_part`]). For a
@@ -673,7 +674,7 @@ fn unfinished_takes(
     s: &Session,
     skipped: &mut Vec<String>,
     keep_plan: &mut Option<PlanKept>,
-) -> Option<(Recording, Vec<(soundcraft_model::TrackId, PathBuf)>, Vec<PathBuf>)> {
+) -> Option<(Recording, Vec<(soundcraft_model::TrackId, PathBuf)>, Vec<(PathBuf, i64)>)> {
     let plan = unfinished_plan(left)?;
     // A start off the timeline is a damaged plan: placing the takes at the nearest end instead
     // would overwrite what is there, so they are left where they are and reported.
@@ -685,29 +686,40 @@ fn unfinished_takes(
         }
         return None;
     }
+    // How long a source with audio in the session is: of a file that was cut off since, as long as it was,
+    // so that the rest of the take goes where it was recorded.
+    let len = |src: &Source| s.pool.get(src.id).map(|audio| i64::try_from(crate::io::frames_to_save(src, audio)).unwrap_or(i64::MAX));
     // A path still relative is from the session file the recovery opened it by.
-    let known: Vec<PathBuf> = s
-        .sources
-        .iter()
-        .filter(|src| s.pool.get(src.id).is_some())
-        .filter_map(|src| std::fs::canonicalize(crate::io::stored_path(&src.path, links).unwrap_or_else(|_| PathBuf::from(&src.path))).ok())
-        .collect();
+    let file = |src: &Source| std::fs::canonicalize(crate::io::stored_path(&src.path, links).unwrap_or_else(|_| PathBuf::from(&src.path))).ok();
+    let known: Vec<(PathBuf, i64)> = s.sources.iter().filter_map(|src| len(src).zip(file(src))).map(|(len, file)| (file, len)).collect();
     let (folders, media) = (take_folders(left), media_folders(e));
+    // How long the part of a take recorded at `path` is, if Stop placed it, unless that was undone or
+    // the session has no audio for it. Its source may play from another file by now. After an Undo the
+    // id can be another source's, even one of the same name: an import, say. A part that isn't at
+    // `path` any more got its name in a Media Folder, so its source plays that recording.
+    let stopped = |path: &Path| {
+        plan.placed.iter().filter(|(done, _)| done == path).find_map(|(_, id)| {
+            let source = s.sources.iter().find(|src| src.id == *id && src.name == take_name(path))?;
+            (take_file(path).0 == path || crate::io::plays_take(source, path)).then(|| len(source)).flatten()
+        })
+    };
     let (mut takes, mut placed) = (Vec::new(), Vec::new());
     for t in &plan.takes {
         let mut path = t.path.clone();
         // This take's files already in `s`, since the last one taken.
         let mut known_run = Vec::new();
+        let first = takes.len();
         for n in 2.. {
             let (file, in_media) = take_file(&path);
-            if std::fs::canonicalize(&file).is_ok_and(|p| known.contains(&p)) {
-                known_run.push(path.clone());
+            let here = || std::fs::canonicalize(&file).ok().and_then(|file| known.iter().find(|(known, _)| *known == file).map(|(_, len)| *len));
+            if let Some(len) = stopped(&path).or_else(here) {
+                known_run.push((path.clone(), len));
             } else {
                 let folders = if in_media { &media } else { &folders };
                 match repair_take(&path, &file, folders, t.channels, plan.rate) {
                     Ok(frames) if frames > 0 => {
                         for done in known_run.drain(..) {
-                            takes.push((t.track, done.clone()));
+                            takes.push((t.track, done.0.clone()));
                             placed.push(done);
                         }
                         takes.push((t.track, path.clone()));
@@ -724,7 +736,9 @@ fn unfinished_takes(
                 }
             }
             let next = take_part(&t.path, n);
-            match next_part(&next, &path, in_media) {
+            // A part Stop placed is known, also when its file and the one before it are gone.
+            let found = if stopped(&next).is_some() { Ok(true) } else { next_part(&next, &path, in_media) };
+            match found {
                 Ok(true) => path = next,
                 Ok(false) => break,
                 // The rest of a take in a Media Folder that went away is recovered again from the plan.
@@ -734,6 +748,13 @@ fn unfinished_takes(
                     skipped.push(format!("{}: {err}", next.display()));
                     break;
                 }
+            }
+        }
+        // The take is as long as with those after the last one taken: a loop's last pass is kept by it.
+        if takes.len() > first {
+            for done in known_run {
+                takes.push((t.track, done.0.clone()));
+                placed.push(done);
             }
         }
     }
@@ -1636,7 +1657,14 @@ mod tests {
             let file = dir.join("AUX/Audio Files/Vox_01.wav");
             let audio: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
             std::fs::write(&file, [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), audio].concat()).unwrap();
-            let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: file, channels: 1 }] };
+            let plan = Recording {
+                start: 48_000,
+                pass: None,
+                punch: None,
+                rate: 48_000,
+                takes: vec![Take { track, path: file, channels: 1 }],
+                placed: Vec::new(),
+            };
             let root = dir.join("Plan");
             let mut a = Autosave::create(&root, "Vox").unwrap();
             a.write(t.session(), Some(&song), Some(&plan)).unwrap();
@@ -1819,7 +1847,14 @@ mod tests {
         std::fs::create_dir_all(take.parent().unwrap()).unwrap();
         let audio: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
         std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), audio].concat()).unwrap();
-        let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let plan = Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+            placed: Vec::new(),
+        };
         let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
@@ -1855,7 +1890,7 @@ mod tests {
         std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 480).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
         let takes = vec![crate::io::Take { track, path: take, channels: 1 }];
         let w = Autosaver::new(root.clone());
-        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes }));
+        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes, placed: Vec::new() }));
         drop(w);
         let mut r = Engine::default();
         recover(&mut r, &leftovers(&root)[0]).unwrap();
@@ -1880,7 +1915,14 @@ mod tests {
             let take = take_folder(&root, &e.session().name, origin.as_deref()).join("Vox_01.wav");
             std::fs::create_dir_all(take.parent().unwrap()).unwrap();
             std::fs::write(&take, [take_header(1, 48_000, 100).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
-            let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+            let plan = Recording {
+                start: 48_000,
+                pass: None,
+                punch: None,
+                rate: 48_000,
+                takes: vec![Take { track, path: take, channels: 1 }],
+                placed: Vec::new(),
+            };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), origin, Some(plan.clone()));
             for to in ["Second", "Third"] {
@@ -1914,7 +1956,7 @@ mod tests {
             let path = dir.0.join(folder).join("Audio Files/Vox_01.wav");
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, [take_header(1, 48_000, 100).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
-            Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] }
+            Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }], placed: Vec::new() }
         };
         let first = plan("First");
         let w = Autosaver::new(root.clone());
@@ -1949,6 +1991,7 @@ mod tests {
             punch: None,
             rate: 48_000,
             takes: vec![Take { track, path: dir.0.join(folder).join("Audio Files/Vox_01.wav"), channels: 1 }],
+            placed: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), Some(file("First")), Some(plan("First")));
@@ -1981,7 +2024,7 @@ mod tests {
             let path = dir.0.join(folder).join("Audio Files/Vox_01.wav");
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, [take_header(1, 48_000, 100).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
-            Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] }
+            Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }], placed: Vec::new() }
         };
         let w = Autosaver::new(root.clone());
         // An earlier recording leaves its list behind.
@@ -2009,7 +2052,7 @@ mod tests {
         let root = dir.0.join("Autosave");
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Vox"})).unwrap();
-        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() };
+        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new(), placed: Vec::new() };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
         w.flush().unwrap();
@@ -2032,7 +2075,7 @@ mod tests {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Vox"})).unwrap();
         let w = Autosaver::new(root.clone());
-        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() }));
+        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new(), placed: Vec::new() }));
         w.flush().unwrap();
         drop(w);
         let mut r = Engine::default();
@@ -2056,7 +2099,14 @@ mod tests {
         std::fs::write(&take, [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
         std::fs::write(take_part(&take, 2), [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
         std::fs::write(take_part(&take, 3), [take_header(1, 48_000, 100).unwrap(), audio(250)].concat()).unwrap();
-        let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let plan = Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+            placed: Vec::new(),
+        };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
@@ -2090,6 +2140,7 @@ mod tests {
             punch: Some(soundcraft_time::Range::new(48_400, 48_550)),
             rate: 48_000,
             takes: vec![Take { track, path: take.clone(), channels: 1 }],
+            placed: Vec::new(),
         };
         // The autosave as the pass was under way, with its plan.
         let w = Autosaver::new(root.clone());
@@ -2127,7 +2178,8 @@ mod tests {
         // The last second of the take isn't in its header yet.
         let header = crate::io::take_header(&take, 48_000, 1, 400).unwrap();
         std::fs::write(&take, [header, audio.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
-        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let plan =
+            Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }], placed: Vec::new() };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
@@ -2185,7 +2237,8 @@ mod tests {
             let header = crate::io::take_header(&path, 48_000, 1, part.len() as u64).unwrap();
             std::fs::write(&path, [header, part.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
         }
-        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let plan =
+            Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }], placed: Vec::new() };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
@@ -2263,6 +2316,7 @@ mod tests {
             punch: None,
             rate: 48_000,
             takes: vec![Take { track: vox, path: vox_take.clone(), channels: 1 }, Take { track: gtr, path: gtr_take.clone(), channels: 1 }],
+            placed: Vec::new(),
         };
         let clips = |e: &Engine, t| e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
 
@@ -2273,7 +2327,8 @@ mod tests {
         std::fs::rename(&aside, &part).unwrap();
         assert_eq!(placed.clips.len(), 2);
         assert_eq!((clips(&e, vox), clips(&e, gtr)), (vec![(120, 1_200)], vec![(120, 500)]));
-        assert_eq!(kept, Some(Recording { takes: vec![plan.takes[0].clone()], ..plan.clone() }), "only the take Stop couldn't finish");
+        let kept_plan = kept.as_ref().unwrap();
+        assert_eq!((&kept_plan.takes[..], kept_plan.start), (&plan.takes[..1], 120), "only the take Stop couldn't finish");
 
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, kept);
@@ -2293,6 +2348,181 @@ mod tests {
         assert!(waves.len() == 3 && waves.iter().all(|f| !f.starts_with('.')), "each part published once: {files:?}");
     }
 
+    /// A take of several files recorded into a Media Folder, stopped as the drive goes away before
+    /// its second file is read. What Stop placed stays as it is, and recovering the plan it keeps
+    /// places the rest, once: also when the first file couldn't get its name in the folder (its
+    /// audio is kept with the session, not linked), and when loop recording split it into passes,
+    /// wherever in a pass that file ended, and once that file itself is gone while its audio is
+    /// still kept with the session.
+    #[test]
+    fn a_take_stop_placed_part_of_is_recovered_from_where_it_ended() {
+        use crate::io::{REFUSE_PUBLICATION, Take};
+        for (refused, gone, pass, first, starts) in [
+            (true, false, None, 1_200, vec![120, 1_320]),
+            (true, true, None, 1_200, vec![120, 1_320]),
+            (false, false, Some(800), 1_200, vec![120, 120, 520, 120]),
+            (true, false, Some(800), 1_200, vec![120, 120, 520, 120]),
+            (true, true, Some(800), 1_200, vec![120, 120, 520, 120]),
+            // A pass that has only just begun is kept too, and the first pass can be the one cut.
+            (true, false, Some(800), 1_650, vec![120, 120, 120, 170]),
+            (true, false, Some(2_400), 1_200, vec![120, 1_320]),
+        ] {
+            let dir = folder(&format!("autosave-managed-stop-part-{refused}-{gone}-{pass:?}-{first}").replace(['(', ')'], "-"));
+            let _gone = Gone(dir.clone());
+            let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+            std::fs::create_dir_all(&media).unwrap();
+            let engine = || {
+                let mut e = Engine::default();
+                e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+                e
+            };
+            let mut e = engine();
+            let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+            let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+            let audio: Vec<f32> = (0..2_400).map(|i| (i + 1) as f32 / 2_400.0).collect();
+            let take = managed_take(&media, "Vox 1.5_01.wav", &audio, &[first, 2_400 - first]);
+            let takes = vec![Take { track, path: take.clone(), channels: 1 }];
+            let plan = Recording { start: 120, pass, punch: None, rate: 48_000, takes, placed: Vec::new() };
+
+            let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
+            std::fs::rename(&part, &aside).unwrap();
+            REFUSE_PUBLICATION.set(refused);
+            let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, take.clone()), (track, part.clone())]);
+            REFUSE_PUBLICATION.set(false);
+            std::fs::rename(&aside, &part).unwrap();
+            assert!(!placed.clips.is_empty());
+            // What each clip on any playlist plays, and where.
+            let heard = |e: &Engine| {
+                let s = e.session();
+                let clips = s.track(track).unwrap().playlists.iter().flat_map(|p| &p.clips);
+                let mut heard: Vec<(i64, Vec<f32>)> = clips
+                    .map(|c| {
+                        let from = c.source_offset() as usize;
+                        let source = &s.pool.get(c.source().unwrap()).unwrap().buffer.channels[0];
+                        (c.start, source[from..from + c.length as usize].to_vec())
+                    })
+                    .collect();
+                heard.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+                heard
+            };
+            let before = heard(&e);
+
+            let w = Autosaver::new(root.clone());
+            w.write(e.session_arc(), None, kept);
+            drop(w);
+            if gone {
+                std::fs::remove_file(&take).unwrap();
+            }
+            let left = leftovers(&root).remove(0);
+            assert!(left.recording, "refused {refused}, pass {pass:?}: the plan of the rest is kept");
+            let mut r = engine();
+            assert_eq!(recover_with_status(&mut r, &left).unwrap(), (Vec::<String>::new(), None));
+            let after = heard(&r);
+            assert_eq!(after[..before.len()], before[..], "what Stop placed isn't placed again");
+            assert_eq!(after.iter().flat_map(|(_, a)| a.clone()).collect::<Vec<_>>(), audio, "the whole take, once");
+            // Each file's clips are where the take put them: one after another, or from the start of the loop.
+            assert_eq!(after.iter().map(|(at, _)| *at).collect::<Vec<_>>(), starts);
+            let playlists = r.session().track(track).unwrap().playlists.iter().map(|p| p.clips.len()).collect::<Vec<_>>();
+            assert_eq!(playlists, if pass.is_some() { vec![1; starts.len()] } else { vec![2] }, "passes stay apart, with no empty playlist");
+        }
+    }
+
+    /// What Stop placed is only left alone while the session still has it: undone, or with its
+    /// audio lost from the autosave, it is recovered with the rest.
+    #[test]
+    fn a_placed_part_the_session_no_longer_has_is_recovered_too() {
+        use crate::io::{REFUSE_PUBLICATION, Take};
+        for undone in [true, false] {
+            let dir = folder(&format!("autosave-managed-stop-part-gone-{undone}"));
+            let _gone = Gone(dir.clone());
+            let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+            std::fs::create_dir_all(&media).unwrap();
+            let engine = || {
+                let mut e = Engine::default();
+                e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+                e
+            };
+            let mut e = engine();
+            let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+            let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+            let audio: Vec<f32> = (0..2_400).map(|i| (i + 1) as f32 / 2_400.0).collect();
+            let take = managed_take(&media, "Vox_01.wav", &audio, &[1_200, 1_200]);
+            let takes = vec![Take { track, path: take.clone(), channels: 1 }];
+            let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes, placed: Vec::new() };
+            let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
+            std::fs::rename(&part, &aside).unwrap();
+            REFUSE_PUBLICATION.set(true);
+            let (_, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, take), (track, part.clone())]);
+            REFUSE_PUBLICATION.set(false);
+            std::fs::rename(&aside, &part).unwrap();
+            if undone {
+                // Another file can get the ids the undone recording had.
+                e.execute("edit.undo", &json!({})).unwrap();
+                let other = dir.join("Other.wav");
+                std::fs::write(&other, take_header(1, 48_000, 500).unwrap()).unwrap();
+                std::fs::OpenOptions::new().append(true).open(&other).unwrap().write_all(&[0; 2_000]).unwrap();
+                e.execute("file.import_audio", &json!({"path": other})).unwrap();
+            }
+            let w = Autosaver::new(root.clone());
+            w.write(e.session_arc(), None, kept);
+            drop(w);
+            let left = leftovers(&root).remove(0);
+            if !undone {
+                std::fs::remove_dir_all(left.dir.join("Audio Files")).unwrap();
+            }
+            let mut r = engine();
+            let (missing, keep) = recover_with_status(&mut r, &left).unwrap();
+            assert_eq!((missing.len(), keep), (usize::from(!undone), None));
+            let s = r.session();
+            let heard: Vec<(i64, f32)> = s
+                .track(track)
+                .unwrap()
+                .clips()
+                .iter()
+                .map(|c| (c.start, s.pool.get(c.source().unwrap()).unwrap().buffer.channels[0][c.source_offset() as usize]))
+                .collect();
+            assert_eq!(heard, [(120, audio[0]), (1_320, audio[1_200])], "undone: {undone}");
+        }
+    }
+
+    /// The part of a loop take Stop placed was undone and something else recorded there: the take
+    /// comes back whole beside it.
+    #[test]
+    fn a_recovered_loop_take_leaves_what_replaced_its_undone_part() {
+        use crate::io::Take;
+        let dir = folder("autosave-managed-stop-part-replaced");
+        let _gone = Gone(dir.clone());
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        let engine = || {
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            e
+        };
+        let mut e = engine();
+        let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+        let audio = vec![0.5; 2_400];
+        let take = managed_take(&media, "Vox_01.wav", &audio, &[1_200, 1_200]);
+        let takes = vec![Take { track, path: take.clone(), channels: 1 }];
+        let plan = Recording { start: 120, pass: Some(2_400), punch: None, rate: 48_000, takes, placed: Vec::new() };
+        let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
+        std::fs::rename(&part, &aside).unwrap();
+        let (_, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, take), (track, part.clone())]);
+        std::fs::rename(&aside, &part).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        let other = managed_take(&media, "Other_01.wav", &[0.25; 600], &[600]);
+        crate::io::add_recording(&mut e, 300, vec![(track, other)], None);
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, kept);
+        drop(w);
+        let mut r = engine();
+        recover(&mut r, &leftovers(&root).remove(0)).unwrap();
+        let playlists = &r.session().track(track).unwrap().playlists;
+        let clips = playlists.iter().map(|p| p.clips.iter().map(|c| (c.start, c.length)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(clips, [vec![(300, 600)], vec![(120, 1_200), (1_320, 1_200)]]);
+    }
+
     /// A take in a Media Folder a punch keeps nothing of isn't one Stop couldn't read: its plan
     /// isn't kept and its file is removed, as is a healthy take's plan.
     #[test]
@@ -2309,7 +2539,14 @@ mod tests {
         let audio: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
         for punch in [Some(soundcraft_time::Range::new(5_000, 6_000)), None] {
             let take = managed_take(&media, "Vox_01.wav", &audio, &[1_000]);
-            let plan = Recording { start: 120, pass: None, punch, rate: 48_000, takes: vec![Take { track: vox, path: take.clone(), channels: 1 }] };
+            let plan = Recording {
+                start: 120,
+                pass: None,
+                punch,
+                rate: 48_000,
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+                placed: Vec::new(),
+            };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())]);
             assert_eq!((placed.clips.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
             assert!(!take.exists(), "{punch:?}: removed or published");
@@ -2335,7 +2572,14 @@ mod tests {
             soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let audio: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
         let take = managed_take(&media, "Vox_01.wav", &audio, &[1_000]);
-        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take.clone(), channels: 1 }] };
+        let plan = Recording {
+            start: 120,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![Take { track, path: take.clone(), channels: 1 }],
+            placed: Vec::new(),
+        };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
@@ -2375,7 +2619,14 @@ mod tests {
             std::fs::write(&take, [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
             std::fs::write(take_part(&take, 2), &second).unwrap();
             std::fs::write(take_part(&take, 3), [take_header(1, 48_000, 200).unwrap(), audio(200)].concat()).unwrap();
-            let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+            let plan = Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                rate: 48_000,
+                takes: vec![Take { track, path: take, channels: 1 }],
+                placed: Vec::new(),
+            };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan));
             drop(w);
@@ -2427,6 +2678,7 @@ mod tests {
             punch: None,
             rate: 48_000,
             takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1 }).collect(),
+            placed: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -2590,6 +2842,243 @@ mod tests {
         Autosave::create(&root, "Song").unwrap().discard();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The undone part of a take has its name in the Media Folder; another file imported since got the
+    /// name and the id its source had. The take is still recovered whole.
+    #[test]
+    fn an_undone_part_is_recovered_though_another_file_has_its_name() {
+        let dir = folder("autosave-managed-same-name");
+        let _gone = Gone(dir.clone());
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        let engine = || {
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            e
+        };
+        let mut e = engine();
+        let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+        let audio: Vec<f32> = (0..2_400).map(|i| (i + 1) as f32 / 2_400.0).collect();
+        let take = managed_take(&media, "Vox_01.wav", &audio, &[1_200, 1_200]);
+        let plan = json!({"start": 120, "pass": null, "punch": null, "rate": 48_000, "takes": [{"track": track, "path": take, "channels": 1}]});
+        let plan: Recording = serde_json::from_value(plan).unwrap();
+        let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
+        std::fs::rename(&part, &aside).unwrap();
+        let (_, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, take.clone()), (track, part.clone())]);
+        std::fs::rename(&aside, &part).unwrap();
+        assert!(kept.is_some() && !take.exists(), "published, and the plan of the rest is kept");
+        e.execute("edit.undo", &json!({})).unwrap();
+        let other = dir.join("Vox_01.wav");
+        std::fs::write(&other, [take_header(1, 48_000, 500).unwrap(), vec![0; 2_000]].concat()).unwrap();
+        e.execute("file.import_audio", &json!({"path": other})).unwrap();
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, kept);
+        drop(w);
+        let mut r = engine();
+        recover(&mut r, &leftovers(&root).remove(0)).unwrap();
+        let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+        assert_eq!(clips, [(120, 1_200), (1_320, 1_200)]);
+    }
+
+    /// Stop places two files of a take that couldn't get their names in the Media Folder, and can't
+    /// read the third. The third is recovered also when the files of the others are gone.
+    #[test]
+    fn a_take_goes_on_after_every_part_kept_with_the_session() {
+        use crate::io::{REFUSE_PUBLICATION, Take};
+        for gone in [&[0][..], &[1], &[0, 1]] {
+            let dir = folder(&format!("autosave-managed-three-parts-{}", gone.iter().sum::<usize>() + gone.len()));
+            let _gone = Gone(dir.clone());
+            let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+            std::fs::create_dir_all(&media).unwrap();
+            let engine = || {
+                let mut e = Engine::default();
+                e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+                e
+            };
+            let mut e = engine();
+            let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+            let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+            let take = managed_take(&media, "Vox_01.wav", &[0.5; 3_000], &[1_000; 3]);
+            let files = [take.clone(), take_part(&take, 2), take_part(&take, 3)];
+            let takes = vec![Take { track, path: take, channels: 1 }];
+            let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes, placed: Vec::new() };
+            let aside = dir.join("aside.wav");
+            std::fs::rename(&files[2], &aside).unwrap();
+            REFUSE_PUBLICATION.set(true);
+            let (_, kept) = crate::io::finish_recording_keeping(&mut e, &plan, files.iter().map(|f| (track, f.clone())).collect());
+            REFUSE_PUBLICATION.set(false);
+            std::fs::rename(&aside, &files[2]).unwrap();
+            let w = Autosaver::new(root.clone());
+            w.write(e.session_arc(), None, kept);
+            drop(w);
+            gone.iter().for_each(|n| std::fs::remove_file(&files[*n]).unwrap());
+            let mut r = engine();
+            let status = recover_with_status(&mut r, &leftovers(&root).remove(0)).unwrap();
+            let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+            assert_eq!((clips, status), (vec![(120, 1_000), (1_120, 1_000), (2_120, 1_000)], (Vec::new(), None)), "gone: {gone:?}");
+        }
+    }
+
+    /// The copy an autosave kept of a placed part was cut off, and the file it came from is gone: the
+    /// rest of the take still goes where it was recorded.
+    #[test]
+    fn the_rest_of_a_take_stays_in_time_after_a_part_that_was_cut_off() {
+        use crate::io::{REFUSE_PUBLICATION, Take};
+        let dir = folder("autosave-managed-part-cut-off");
+        let _gone = Gone(dir.clone());
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        let engine = || {
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            e
+        };
+        let mut e = engine();
+        let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+        let take = managed_take(&media, "Vox_01.wav", &[0.5; 2_400], &[1_200, 1_200]);
+        let takes = vec![Take { track, path: take.clone(), channels: 1 }];
+        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes, placed: Vec::new() };
+        let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
+        std::fs::rename(&part, &aside).unwrap();
+        REFUSE_PUBLICATION.set(true);
+        let (_, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, take.clone()), (track, part.clone())]);
+        REFUSE_PUBLICATION.set(false);
+        std::fs::rename(&aside, &part).unwrap();
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, kept);
+        drop(w);
+        std::fs::remove_file(&take).unwrap();
+        let left = leftovers(&root).remove(0);
+        let copy = std::fs::read_dir(left.dir.join("Audio Files")).unwrap().next().unwrap().unwrap().path();
+        let whole = std::fs::read(&copy).unwrap();
+        std::fs::write(&copy, &whole[..whole.len() - 600 * 4]).unwrap();
+        let mut r = engine();
+        let (missing, _) = recover_with_status(&mut r, &left).unwrap();
+        assert!(missing.len() == 1 && missing[0].contains("shorter"), "{missing:?}");
+        let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+        assert_eq!(clips, [(120, 1_200), (1_320, 1_200)]);
+    }
+
+    /// Of a loop take only the second file is still in the session. The first comes back with every
+    /// pass in it, also the one that goes on in the second file and has only a short part here.
+    #[test]
+    fn a_loop_take_followed_by_a_known_part_keeps_its_last_pass() {
+        use crate::io::Take;
+        let dir = folder("autosave-managed-known-after");
+        let _gone = Gone(dir.clone());
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        let engine = || {
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            e
+        };
+        let mut e = engine();
+        let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+        let take = managed_take(&media, "Vox_01.wav", &[0.5; 2_400], &[1_200, 1_200]);
+        let takes = vec![Take { track, path: take.clone(), channels: 1 }];
+        let plan = Recording { start: 120, pass: Some(800), punch: None, rate: 48_000, takes, placed: Vec::new() };
+        crate::io::finish_recording(&mut e, &plan, vec![(track, take.clone()), (track, take_part(&take, 2))]);
+        let s = e.session_mut();
+        let gone = s.sources.remove(0).id;
+        for p in &mut s.track_mut(track).unwrap().playlists {
+            p.clips.retain(|c| c.source() != Some(gone));
+        }
+        let known: Vec<_> = s.sources.iter().map(|src| src.id).collect();
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(plan));
+        drop(w);
+        let mut r = engine();
+        assert_eq!(recover_with_status(&mut r, &leftovers(&root).remove(0)).unwrap(), (Vec::<String>::new(), None));
+        let playlists = &r.session().track(track).unwrap().playlists;
+        let back = playlists.iter().flat_map(|p| &p.clips).filter(|c| c.source().is_some_and(|id| !known.contains(&id)));
+        assert_eq!(back.map(|c| c.length).sum::<i64>(), 1_200);
+    }
+
+    /// The file of a placed part was cut off, and the copy an autosave kept of it is whole: the rest of the take
+    /// goes where it was recorded.
+    #[test]
+    fn the_rest_of_a_take_stays_in_time_after_a_file_that_was_cut_off() {
+        use crate::io::{REFUSE_PUBLICATION, Take};
+        let dir = folder("autosave-managed-file-cut-off");
+        let _gone = Gone(dir.clone());
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        let engine = || {
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            e
+        };
+        let mut e = engine();
+        let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+        let take = managed_take(&media, "Vox_01.wav", &[0.5; 2_400], &[1_200, 1_200]);
+        let takes = vec![Take { track, path: take.clone(), channels: 1 }];
+        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes, placed: Vec::new() };
+        let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
+        std::fs::rename(&part, &aside).unwrap();
+        REFUSE_PUBLICATION.set(true);
+        let (_, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, take.clone()), (track, part.clone())]);
+        REFUSE_PUBLICATION.set(false);
+        std::fs::rename(&aside, &part).unwrap();
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, kept);
+        drop(w);
+        let whole = std::fs::read(&take).unwrap();
+        std::fs::write(&take, &whole[..whole.len() - 600 * 4]).unwrap();
+        let left = leftovers(&root).remove(0);
+        let mut r = engine();
+        let st = recover_with_status(&mut r, &left).unwrap();
+        let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+        assert_eq!((clips, st), (vec![(120, 1_200), (1_320, 1_200)], (Vec::new(), None)));
+    }
+
+    /// The same after importing a linked file of that name from another folder: only the take's own recording
+    /// counts as its part.
+    #[test]
+    fn an_undone_part_is_recovered_though_a_linked_file_has_its_name() {
+        let dir = folder("autosave-managed-same-name-linked");
+        let _gone = Gone(dir.clone());
+        let (media, root, second) = (dir.join("Stage"), dir.join("Autosave"), dir.join("Second"));
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::create_dir_all(&media).unwrap();
+        let engine = || {
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media, second], "record_to": media})).unwrap();
+            e
+        };
+        let mut e = engine();
+        let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+        let audio: Vec<f32> = (0..2_400).map(|i| (i + 1) as f32 / 2_400.0).collect();
+        let take = managed_take(&media, "Vox_01.wav", &audio, &[1_200, 1_200]);
+        let plan = json!({"start": 120, "pass": null, "punch": null, "rate": 48_000, "takes": [{"track": track, "path": take, "channels": 1}]});
+        let plan: Recording = serde_json::from_value(plan).unwrap();
+        let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
+        std::fs::rename(&part, &aside).unwrap();
+        let (_, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, take.clone()), (track, part.clone())]);
+        std::fs::rename(&aside, &part).unwrap();
+        assert!(kept.is_some() && !take.exists(), "published, and the plan of the rest is kept");
+        e.execute("edit.undo", &json!({})).unwrap();
+        let other = second.join("Vox_01.wav");
+        std::fs::write(
+            &other,
+            craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 500]] }, &EncodeOptions::default())
+                .unwrap(),
+        )
+        .unwrap();
+        e.execute("file.import_audio", &json!({"path": other, "link": true})).unwrap();
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, kept);
+        drop(w);
+        let mut r = engine();
+        recover(&mut r, &leftovers(&root).remove(0)).unwrap();
+        let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+        assert_eq!(clips, [(120, 1_200), (1_320, 1_200)]);
     }
 
     /// A take recorded after that Undo is a file in the new folder, and one of the same name is in the old one.

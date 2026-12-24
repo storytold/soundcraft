@@ -53,7 +53,7 @@ pub use record::{
     PlacedRecording, Recording, Take, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder,
     take_file_samples, take_header, take_into, take_part,
 };
-pub(crate) use record::{place_recording_reporting, take_file, take_names};
+pub(crate) use record::{place_recording_reporting, plays_take, take_file, take_name, take_names};
 pub use render::{commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 pub(crate) use render::{refuse_missing_audio, refuse_missing_clip, render_track_checked};
 #[cfg(test)]
