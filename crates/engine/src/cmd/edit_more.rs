@@ -879,16 +879,22 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
         let fader = tr.mixer.volume_db;
         let mut times: Vec<Samples> = lane.as_ref().map(|l| l.points.iter().map(|pt| pt.at).collect()).unwrap_or_default();
         for c in &audio {
-            times.push(c.start);
-            // In a crossfade the level goes from this clip's to the next one's by the end of the overlap.
-            let crossfaded = audio.iter().any(|o| (c.muted || !o.muted) && o.start < c.end() && o.end() > c.end());
-            times.push(if crossfaded { c.end() } else { c.end() - 1 });
+            times.extend([c.start, c.end() - 1]);
+            // Where another clip goes on past one of its ends, that one's level is needed there too.
+            times.extend([c.start - 1, c.end()].into_iter().filter(|&at| audio.iter().any(|o| o.range().contains(at))));
             times.extend(c.gain_env.iter().map(|x| c.start + x.0));
         }
         times.sort_unstable();
         times.dedup();
         // Where clips overlap, the one that sounds counts, not a muted one.
-        let gain_at = |at: Samples| audio.iter().filter(|c| c.range().contains(at)).min_by_key(|c| c.muted).map_or(0.0, |c| clip_db(c, at - c.start));
+        let gain_at = |at: Samples| {
+            let here = || audio.iter().filter(|c| c.range().contains(at));
+            let Some(a) = here().min_by_key(|c| c.muted) else { return 0.0 };
+            let db = clip_db(a, at - a.start);
+            // In a crossfade the level goes from this clip's to the next one's over the overlap, at every point in it.
+            let next = here().find(|b| b.muted == a.muted && b.start > a.start && b.end() > a.end());
+            next.map_or(db, |b| db + (clip_db(b, at - b.start) - db) * ((at - b.start) as f32 / (a.end() - b.start) as f32))
+        };
         let pts: Vec<(Samples, f32)> = times.iter().map(|&at| (at, volume_at(lane.as_ref(), fader, at) + gain_at(at))).collect();
         let l = tr.lane_mut(&AutoParam::Volume);
         l.points.clear();
@@ -1230,6 +1236,46 @@ mod tests {
         let tr = e.session().track(t).unwrap();
         let level = volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, 10_000);
         assert!((level - tr.mixer.volume_db).abs() < 1e-3, "{level}");
+    }
+
+    #[test]
+    fn coalesce_clip_gain_moves_through_a_crossfade_with_points_on_the_volume_line() {
+        // The clips overlap from 3000 to 4096. The volume line has a point every 100 samples, all at the fader's level.
+        let (mut e, t, ids) = session_with_clips(&[(0, 4096), (10_000, 4096)]);
+        let tr = e.session_mut().track_mut(t).unwrap();
+        for at in (0..8000).step_by(100) {
+            tr.lane_mut(&AutoParam::Volume).set_point(at, 0.0);
+        }
+        for c in &mut tr.playlist_mut().unwrap().clips {
+            if c.id == ids[1] {
+                (c.start, c.gain_db) = (3000, 6.0);
+            }
+        }
+        e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let level = |at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at);
+        for (at, want) in [(2999, 0.0), (3000, 0.0), (3274, 1.5), (3548, 3.0), (3822, 4.5), (4096, 6.0), (7095, 6.0)] {
+            assert!((level(at) - want).abs() < 0.02, "at {at}: {} instead of {want}", level(at));
+        }
+    }
+
+    #[test]
+    fn coalesce_clip_gain_keeps_a_muted_clips_level_up_to_a_clip_that_plays() {
+        // The muted clip has 0..3000 for itself, the other one plays from 3000.
+        let (mut e, t, ids) = session_with_clips(&[(0, 4096), (10_000, 4096)]);
+        for c in &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips {
+            if c.id == ids[1] {
+                c.start = 3000;
+            } else {
+                (c.gain_db, c.muted) = (6.0, true);
+            }
+        }
+        e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let level = |at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at) - tr.mixer.volume_db;
+        for (at, want) in [(0, 6.0), (1500, 6.0), (2999, 6.0), (3000, 0.0), (7095, 0.0)] {
+            assert!((level(at) - want).abs() < 1e-3, "at {at}: {} instead of {want}", level(at));
+        }
     }
 
     #[test]
