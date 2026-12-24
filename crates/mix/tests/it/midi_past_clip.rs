@@ -530,3 +530,20 @@ fn a_note_that_is_taken_over_ends_before_the_controllers_of_a_crowded_sample() {
     assert!(ended < ctrl, "the old note ends before the controller: {ended}, {ctrl}");
     assert_eq!(heard[ended].0, heard[ctrl].0);
 }
+
+#[test]
+fn a_pedal_waits_for_a_note_that_another_ones_note_off_ends_on_its_crowded_sample() {
+    // Playback starts on the sample where the short note ends. The long one of its pitch sounds since before, and
+    // that note-off ends it too.
+    for others in [10, 600] {
+        let mut notes: Vec<_> = (0..others).map(|i| (61 + (i % 60) as u8, 960, 4800)).collect();
+        notes.extend([(60, 0, 960), (60, 480, 4800)]);
+        let mut rig = Rig::new(&[(0, 8 * Q, &notes)]);
+        if let soundcraft_model::ClipContent::Midi { sequence } = &mut rig.clips()[0].content {
+            sequence.ctrls = vec![soundcraft_midi::CtrlEvent { channel: 0, tick: 960, kind: soundcraft_midi::CtrlKind::Cc(64), value: 127 }];
+        }
+        let heard = rig.play(Q, 2 * Q);
+        let last = |what| heard.iter().rposition(|h| (h.1, h.2) == what).unwrap();
+        assert!(last((60, false)) < last((PEDAL, true)), "with {others} other notes the pedal comes first and holds the long note");
+    }
+}

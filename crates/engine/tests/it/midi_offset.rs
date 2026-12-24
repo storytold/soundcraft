@@ -324,6 +324,22 @@ fn deleting_a_range_ends_a_held_note_only_when_later_clips_move_up() {
 }
 
 #[test]
+fn an_edit_keeps_a_note_that_is_too_short_to_end_at_it_and_undo_brings_its_length_back() {
+    // At 1000% duration two stored ticks play as 20, so the note 20 ticks before the edit ends there. The one
+    // four ticks before it gets as short as a note can be, and stays.
+    for command in ["edit.clear", "event.cut_time"] {
+        let mut e = Engine::default();
+        let track = track_with(&mut e, 192_000, &[(60, 1900, 5), (62, 1916, 5)]);
+        e.session_mut().edit.values.insert(format!("rtp.{track}.duration"), 1000.0);
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        e.execute(command, &json!({"tracks": [track], "start": 48_000, "end": 96_000})).unwrap();
+        assert_eq!(exported(&e), [(60, 1900, 2), (62, 1916, 1)], "{command}");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(exported(&e), [(60, 1900, 5), (62, 1916, 5)], "{command}, undone");
+    }
+}
+
+#[test]
 fn a_part_promoted_from_another_playlist_and_what_is_around_it_ring_into_neither() {
     let mut e = Engine::default();
     let track = track_with(&mut e, 192_000, &HELD);
