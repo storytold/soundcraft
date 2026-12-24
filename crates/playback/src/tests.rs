@@ -385,7 +385,7 @@ fn a_take_without_new_blocks_still_drops_deleted_tracks() {
     source.accumulate(&StripMeter::default(), &HashMap::from([(gone, StripMeter::default())]));
     let mut ui = MeterSnapshot::default();
     take_meter_snapshot(&mut source, &mut ui);
-    source.forget(&[gone]);
+    source.forget(&[gone], &mut Vec::new());
     take_meter_snapshot(&mut source, &mut ui);
     assert!(ui.tracks.is_empty());
 }
@@ -4231,4 +4231,122 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
     st.fill(&mut [0.0; 256], 2);
     side.collect_garbage();
     assert_eq!(old.strong_count(), 0, "idle collection owns reclamation");
+}
+
+/// Edits that change the session's structure while it plays bring along what the audio thread needs for them, so that
+/// it makes no strip, plugin, bus or processing order itself, and what it no longer needs goes back.
+#[test]
+fn structural_edits_during_playback_use_parts_made_ahead() {
+    use soundcraft_model::{ChannelFormat, Insert, Route, SendSlot, TrackKind};
+    type Edit = (&'static str, fn(&mut Session));
+    clap_fixture::fixture_dir();
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+    let mut s = Session::default();
+    for _ in 0..2 {
+        s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    }
+    let edits: [Edit; 10] = [
+        ("open", |_| {}),
+        ("a plugin", |s| s.tracks[0].mixer.inserts[1] = Some(Insert::new("compressor"))),
+        ("another plugin in its place", |s| s.tracks[0].mixer.inserts[1] = Some(Insert::new("eq_7band"))),
+        ("a hosted plugin", |s| s.tracks[1].mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"))),
+        ("no plugins", |s| s.tracks.iter_mut().for_each(|t| t.mixer.inserts.iter_mut().for_each(|i| *i = None))),
+        ("a bus, a send and an aux", |s| {
+            let bus = s.add_bus("fx", ChannelFormat::Stereo);
+            s.tracks[0].mixer.sends[0] = Some(SendSlot::new(Route::Bus(bus)));
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+            s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        }),
+        ("a wider bus", |s| s.busses[0].format = ChannelFormat::Surround51),
+        ("an instrument", |s| {
+            let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+            s.track_mut(t).unwrap().instrument = Some(Insert::new("subtractive_synth"));
+        }),
+        ("more tracks than there was room for", |s| {
+            for _ in 0..100 {
+                s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+            }
+        }),
+        ("most tracks and the bus gone", |s| {
+            s.tracks.truncate(1);
+            s.busses.clear();
+        }),
+    ];
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    for (what, edit) in edits {
+        edit(&mut s);
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        st.fill(&mut [0.0; 2048], 2);
+        assert_eq!(st.mix.parts_made_here(), 0, "{what}");
+        assert_eq!(st.shared.meters.lock().unwrap().tracks.len(), s.tracks.len(), "{what}: a meter for each track");
+    }
+    // Several edits the callback finds at once.
+    for i in 0..5 {
+        s.tracks[0].mixer.inserts[i] = Some(Insert::new("compressor"));
+        s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    }
+    st.fill(&mut [0.0; 2048], 2);
+    assert_eq!(st.mix.parts_made_here(), 0, "edits in a row");
+    // Another sample rate: a new engine, and parts for it.
+    s.sample_rate = soundcraft_time::SampleRate::HZ_44100;
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    st.fill(&mut [0.0; 2048], 2);
+    assert_eq!(st.mix.parts_made_here(), 0, "another sample rate");
+}
+
+/// The UI reads the meters while a track comes and another goes: the snapshot gets what was made ahead for it a little
+/// later, not a copy made on the audio thread.
+#[test]
+fn meters_the_ui_holds_get_the_entries_made_ahead_later() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let shared = test_shared();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(Session::default()), 48_000.0, gtx);
+    let mut s = Session::default();
+    let gone = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    st.fill(&mut [0.0; 2048], 2);
+    s.tracks.clear();
+    let new = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    let held = shared.meters.lock().unwrap();
+    st.fill(&mut [0.0; 2048], 2);
+    assert!(held.tracks.contains_key(&gone) && !held.tracks.contains_key(&new));
+    drop(held);
+    st.forget_meters();
+    let shown = shared.meters.lock().unwrap();
+    assert!(!shown.tracks.contains_key(&gone) && shown.tracks.contains_key(&new));
+}
+
+/// Two edits in one callback: the last one's slot has room for every plugin that goes, also those the first took out.
+#[test]
+fn the_last_of_two_edits_has_room_for_the_plugins_of_both() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+    let mut s = Session::default();
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut send = |s: &Session| {
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        side.publications.last().cloned().unwrap()
+    };
+    s.tracks[0].mixer.inserts.iter_mut().for_each(|i| *i = Some(Insert::new("compressor")));
+    send(&s);
+    st.fill(&mut [0.0; 2048], 2);
+    s.tracks[0].mixer.inserts.iter_mut().for_each(|i| *i = None);
+    send(&s);
+    s.tracks[0].mixer.inserts[0] = Some(Insert::new("eq_7band"));
+    let last = send(&s);
+    let room = last.lock().unwrap().synced_retired.capacity();
+    st.fill(&mut [0.0; 2048], 2);
+    let went = last.lock().unwrap().synced_retired.len();
+    assert!(went > 1 && went <= room, "{went} plugins in a list for {room}");
 }

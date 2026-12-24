@@ -1,12 +1,12 @@
 use super::{
     Arc, AtomicBool, AtomicU32, Auditions, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, Ordering, OutputTrouble,
     Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared, StateGenerations,
-    TrackId, devices, itu_stereo_fold, line, main_channels, midi, record,
+    StripMeter, TrackId, devices, itu_stereo_fold, line, main_channels, midi, record,
 };
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
 use soundcraft_dsp::offline::LiveKernel;
-use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
+use soundcraft_mix::{LiveMidi, Parts, PartsMaker, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
 use std::sync::{Mutex, TryLockError, Weak};
 
@@ -151,7 +151,14 @@ pub(crate) struct Publication {
     old_pending: Option<Vec<Vec<f32>>>,
     old_line: Option<line::Line>,
     retired: Vec<Box<dyn Plugin>>,
-    synced_retired: Vec<Box<dyn Plugin>>,
+    pub(crate) synced_retired: Vec<Box<dyn Plugin>>,
+    /// What the audio thread would otherwise make itself; back here when the engine has no room for it.
+    parts: Option<Parts>,
+    /// The parts it took, with what they replaced.
+    synced_parts: Vec<Parts>,
+    /// Empty meters for the new tracks, for `unsent` and for the snapshot the UI reads.
+    meters: [HashMap<TrackId, StripMeter>; 2],
+    old_meters: Vec<StripMeter>,
 }
 
 impl Publication {
@@ -161,21 +168,40 @@ impl Publication {
         failed: Vec<(TrackId, usize)>,
         gone: Vec<TrackId>,
         auditions: Option<Auditions>,
+        ahead: Ahead,
     ) -> Self {
+        let (parts, meters, slots) = ahead;
         Self {
             session: Some(session),
             instances,
             failed,
             auditions,
-            gone,
             old_session: None,
             old_mix: None,
             old_pending: None,
             old_line: None,
-            retired: Vec::new(),
-            synced_retired: Vec::new(),
+            old_meters: Vec::with_capacity(gone.len().saturating_mul(2)),
+            gone,
+            retired: Vec::with_capacity(slots),
+            synced_retired: Vec::with_capacity(slots),
+            synced_parts: soundcraft_mix::offers(),
+            parts,
+            meters,
         }
     }
+}
+
+/// Parts, meters of the new tracks, and how many plugins can go.
+type Ahead = (Option<Parts>, [HashMap<TrackId, StripMeter>; 2], usize);
+
+/// Empty meters for the tracks of `s` that are not in `known`, in maps with room for every track.
+fn new_meters(s: &Session, known: &HashSet<TrackId>, maker: &PartsMaker) -> [HashMap<TrackId, StripMeter>; 2] {
+    let new = || s.tracks.iter().filter(|t| !known.contains(&t.id));
+    [(); 2].map(|()| {
+        let mut meters = HashMap::with_capacity(if new().next().is_some() { s.tracks.len().saturating_mul(2) } else { 0 });
+        meters.extend(new().map(|t| (t.id, StripMeter { peaks: vec![0.0; maker.channels(t.id)], ..Default::default() })));
+        meters
+    })
 }
 
 /// State owned by the audio callback.
@@ -296,6 +322,8 @@ pub(crate) struct AudioState {
     pub(crate) unsent: MeterSnapshot,
     /// Deleted tracks still to drop from the shared snapshot (it was locked when they went).
     forget_shared: Vec<TrackId>,
+    /// The UI held the snapshot when `sync_publication` was installed: its tracks still have to go in and out of it.
+    meters_due: bool,
 }
 
 /// Live MIDI events the engine is handed in one block, within what every instrument's own event
@@ -380,6 +408,7 @@ impl AudioState {
             before_capture: None,
             unsent: MeterSnapshot::default(),
             forget_shared: Vec::new(),
+            meters_due: false,
         }
     }
 
@@ -414,7 +443,7 @@ impl AudioState {
                 Cmd::Publish(slot) => self.pending_publication = Some(slot),
                 #[cfg(test)]
                 Cmd::Forget(gone) => {
-                    self.unsent.forget(&gone);
+                    self.unsent.forget(&gone, &mut Vec::new());
                     if self.forget_shared.is_empty() {
                         self.forget_shared = gone;
                     } else {
@@ -557,6 +586,13 @@ impl AudioState {
             Ok(p) => p,
             Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => return false,
         };
+        // The one before still waits for the meters: this one can't wait with it.
+        if std::mem::take(&mut self.meters_due)
+            && let Some(earlier) = &self.sync_publication
+            && let Ok(earlier) = earlier.try_lock()
+        {
+            self.forget_shared.extend_from_slice(&earlier.gone);
+        }
         self.install_publication(&mut publication);
         drop(publication);
         self.sync_publication = Some(slot);
@@ -581,6 +617,11 @@ impl AudioState {
             self.mix.midi_ports = self.midi.as_ref().map(|f| Arc::clone(f.ports()));
             self.drop_waiting();
         }
+        if let Some(parts) = publication.parts.take() {
+            publication.parts = self.mix.offer(parts);
+        }
+        // `adopt_from` and `sync` each need room for the plugins they retire, and each hand theirs back.
+        self.mix.swap_retired(&mut publication.synced_retired);
         self.mix.adopt_from(&mut publication.instances);
         self.mix.unload_from(&publication.failed);
         let nch = main_channels(&self.session);
@@ -593,10 +634,16 @@ impl AudioState {
         if let Some(a) = publication.auditions.take() {
             self.mix.set_auditions(a);
         }
-        publication.retired = self.mix.take_retired();
-        self.unsent.forget(&publication.gone);
-        self.forget_shared.extend_from_slice(&publication.gone);
-        self.forget_meters();
+        self.mix.swap_retired(&mut publication.retired);
+        let Publication { gone, meters: [unsent, shown], old_meters, .. } = publication;
+        self.unsent.forget(gone, old_meters);
+        self.unsent.expect(unsent);
+        if let Ok(mut m) = self.shared.meters.try_lock() {
+            m.forget(gone, old_meters);
+            m.expect(shown);
+        } else {
+            self.meters_due = true;
+        }
     }
 
     /// As on main, only synchronize the final installed document. Confirm a MIDI
@@ -612,15 +659,23 @@ impl AudioState {
         // The UI can briefly hold this slot while discovering it was consumed.
         // Leave retirement storage with the mix and keep the slot owned until next time.
         if let Ok(mut publication) = slot.try_lock() {
-            publication.synced_retired = self.mix.take_retired();
+            self.mix.swap_retired(&mut publication.synced_retired);
+            self.mix.take_offered(&mut publication.synced_parts);
             drop(publication);
-            self.sync_publication = None;
+            self.forget_meters();
+            if !self.meters_due {
+                self.sync_publication = None;
+            }
         }
     }
 
     #[cfg(test)]
     fn send_garbage(&mut self) {
-        let g = self.mix.take_retired();
+        if self.sync_publication.is_some() {
+            return; // It takes them itself.
+        }
+        let mut g = Vec::new();
+        self.mix.swap_retired(&mut g);
         if !g.is_empty() {
             let _ = self.garbage.send(g);
         }
@@ -1063,11 +1118,21 @@ impl AudioState {
     }
 
     /// Drop deleted tracks' meters from the shared snapshot, unless the UI holds it right now.
-    fn forget_meters(&mut self) {
+    pub(crate) fn forget_meters(&mut self) {
+        if self.meters_due
+            && let Some(slot) = &self.sync_publication
+            && let Ok(mut publication) = slot.try_lock()
+            && let Ok(mut m) = self.shared.meters.try_lock()
+        {
+            let Publication { gone, meters: [_, shown], old_meters, .. } = &mut *publication;
+            m.forget(gone, old_meters);
+            m.expect(shown);
+            self.meters_due = false;
+        }
         if !self.forget_shared.is_empty()
             && let Ok(mut m) = self.shared.meters.try_lock()
         {
-            m.forget(&self.forget_shared);
+            m.forget(&self.forget_shared, &mut Vec::new());
             self.forget_shared.clear();
         }
     }
@@ -1526,12 +1591,17 @@ pub(crate) struct Side {
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     #[cfg(test)]
     old_sessions: Option<Receiver<Arc<Session>>>,
-    publications: Vec<Arc<PublicationSlot>>,
+    pub(crate) publications: Vec<Arc<PublicationSlot>>,
     /// Only plain edits may coalesce into this still-pending publication. Commands
     /// and plugin/shape changes make new boundaries.
     coalescible: Option<Weak<PublicationSlot>>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
+    /// What the engine holds after that session, to make ahead what the next one needs.
+    maker: PartsMaker,
+    /// How many plugins the engine can retire at its next synchronization: what it held at the last one, and every
+    /// instance sent since.
+    may_retire: usize,
     /// Slots `prepare` was to give a new instance of the plugin they already run but could not:
     /// the audio thread must stop playing the old one (see [`Side::take_failed`]).
     #[cfg(test)]
@@ -1554,6 +1624,8 @@ impl Side {
             publications: Vec::new(),
             coalescible: None,
             tracks: HashSet::new(),
+            maker: PartsMaker::default(),
+            may_retire: 0,
             #[cfg(test)]
             failed: Vec::new(),
         }
@@ -1735,7 +1807,8 @@ impl Side {
         let gone: Vec<_> = self.tracks.difference(&tracks).copied().collect();
         // Keep only a plain edit in the most recent pending slot. A rate change, new
         // instance, removed/replaced slot, or failure carries its own ordered envelope.
-        let plain = plan.handles.is_empty() && plan.keep.len() == self.shadow.len() && plan.rate == self.rate;
+        let ahead = self.maker.parts(&session, plan.rate, BLOCK, &plan.instances, &plan.failed);
+        let plain = ahead.is_none() && plan.handles.is_empty() && plan.keep.len() == self.shadow.len() && plan.rate == self.rate;
         if plain
             && let Some(slot) = self.coalescible.as_ref().and_then(Weak::upgrade)
             && let Ok(mut pending) = slot.try_lock()
@@ -1756,14 +1829,23 @@ impl Side {
             return true;
         }
         // If the previous slot had already been consumed, it cannot be replaced.
-        let slot =
-            Arc::new(Mutex::new(Publication::new(session, std::mem::take(&mut plan.instances), std::mem::take(&mut plan.failed), gone, auditions)));
+        let (parts, maker) = ahead.unzip();
+        if self.publications.is_empty() {
+            self.may_retire = 0;
+        }
+        self.may_retire = self.may_retire.max(self.maker.plugins()).saturating_add(plan.instances.len());
+        let ahead = (parts, new_meters(&session, &self.tracks, maker.as_ref().unwrap_or(&self.maker)), self.may_retire);
+        let slot = Publication::new(session, std::mem::take(&mut plan.instances), std::mem::take(&mut plan.failed), gone, auditions, ahead);
+        let slot = Arc::new(Mutex::new(slot));
         if tx.send(Cmd::Publish(Arc::clone(&slot))).is_err() {
             drop(plan);
             drop(slot);
             return false;
         }
         self.install_shadow(plan);
+        if let Some(maker) = maker {
+            self.maker = maker;
+        }
         self.tracks = tracks;
         self.coalescible = Some(Arc::downgrade(&slot));
         self.publications.push(slot);
