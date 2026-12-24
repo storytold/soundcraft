@@ -752,6 +752,33 @@ fn a_later_command_wins_over_a_queued_editor_value() {
     assert!(app.editor_instrument_params.is_empty());
 }
 
+/// An edit still waiting in a plugin's editor (not yet taken by the throttled poll) is in the
+/// exported session too, not an older queued value.
+#[test]
+fn exporting_tracks_as_a_session_takes_an_edit_the_editor_had_not_yet_handed_over() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+    push_queued_param(&mut app, keys, "cutoff", 440.0);
+    let reports = Rc::new(RefCell::new(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, "cutoff".to_string(), 660.0)]));
+    let (latest, polls, captures) = (Rc::new(Cell::new(1u8)), Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
+    app.editor_poll_fixture = Some(poll_fixture(&reports, &latest, &polls, &captures));
+    app.editor_poll_due = false;
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-export-tracks-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("Part.scraft");
+    app.run("file.export_selected_tracks_as_session", json!({"path": path, "tracks": [keys.0]})).unwrap();
+    assert_eq!(polls.get(), 1, "the export polled the editors before storing");
+    let mut part = soundcraft_engine::Engine::default();
+    soundcraft_engine::io::open_session(&mut part, &path).unwrap();
+    let cutoff = soundcraft_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).unwrap();
+    let stored = part.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
+    assert_eq!(stored, Some(660.0f32.clamp(cutoff.min, cutoff.max)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A hosted instrument whose `save_state` returns `None` (VST3 `getState` refused) still
 /// stores the parameters the session holds. The stored state blob is left as it was.
 #[test]
@@ -1473,10 +1500,15 @@ fn app_for_keys() -> (egui::Context, SoundApp) {
 
 /// A host press of `key` and then two host auto-repeats of it, each in its own pass, as holding the key gives.
 fn hold_key(ctx: &egui::Context, app: &mut SoundApp, key: egui::Key, modifiers: egui::Modifiers) {
+    hold_layout_key(ctx, app, key, key, modifiers);
+}
+
+/// [`hold_key`] for the key in US `physical`'s place that types `key` on this layout.
+fn hold_layout_key(ctx: &egui::Context, app: &mut SoundApp, key: egui::Key, physical: egui::Key, modifiers: egui::Modifiers) {
     for repeat in [false, true, true] {
-        key_pass(ctx, app, vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers }]);
+        key_pass(ctx, app, vec![egui::Event::Key { key, physical_key: Some(physical), pressed: true, repeat, modifiers }]);
     }
-    key_pass(ctx, app, vec![egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers }]);
+    key_pass(ctx, app, vec![egui::Event::Key { key, physical_key: Some(physical), pressed: false, repeat: false, modifiers }]);
 }
 
 /// #1377: holding a zoom key keeps zooming, one step per auto-repeat.
@@ -1503,6 +1535,23 @@ fn holding_a_zoom_chord_keeps_zooming() {
     let waveform = app.engine.session().edit.zoom.waveform_zoom;
     hold_key(&ctx, &mut app, egui::Key::CloseBracket, egui::Modifiers { alt: true, ..cmd });
     assert_eq!(app.engine.session().edit.zoom.waveform_zoom, waveform * 8.0, "Cmd+Alt+] and two repeats raise the waveform three steps");
+}
+
+/// #1441: on German, Spanish and Italian keyboards the key in US ]'s place types +, so egui reports
+/// Cmd/Ctrl++ there. It zooms in like Cmd+], one step per press or repeat, and Cmd+Alt on it steps
+/// the waveform zoom. A + from elsewhere (the numeric keypad) doesn't.
+#[test]
+fn the_zoom_keys_work_where_the_bracket_key_types_plus() {
+    let (ctx, mut app) = app_for_keys();
+    let cmd = egui::Modifiers { command: true, ..egui::Modifiers::NONE };
+    let start = app.engine.session().edit.zoom.samples_per_px;
+    hold_layout_key(&ctx, &mut app, egui::Key::Plus, egui::Key::CloseBracket, cmd);
+    assert_eq!(app.engine.session().edit.zoom.samples_per_px, start / 8.0, "Cmd++ and two repeats zoom in three steps");
+    let waveform = app.engine.session().edit.zoom.waveform_zoom;
+    hold_layout_key(&ctx, &mut app, egui::Key::Plus, egui::Key::CloseBracket, egui::Modifiers { alt: true, ..cmd });
+    assert_eq!(app.engine.session().edit.zoom.waveform_zoom, waveform * 8.0, "Cmd+Alt++ and two repeats raise the waveform three steps");
+    hold_layout_key(&ctx, &mut app, egui::Key::Plus, egui::Key::Plus, cmd);
+    assert_eq!(app.engine.session().edit.zoom.samples_per_px, start / 8.0);
 }
 
 /// Only the zoom commands repeat: a held registry chord (Cmd+Z) still undoes once, and a held
@@ -3786,6 +3835,18 @@ fn an_idle_main_window_keeps_a_bypass_gesture_one_undo_step() {
 }
 
 #[test]
+fn an_idle_main_window_keeps_a_surround_panner_drag_one_undo_step() {
+    let mut app = bypass_app();
+    app.ui.mix_separate = true;
+    let steps = app.engine.undo_history().len();
+    for x in [0.1, 0.2] {
+        app.engine.execute_merged("mix.surround_pan", &json!({"track": "One", "x": x}), "span:1").unwrap();
+        let _ = egui::Context::default().run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+    }
+    assert_eq!(app.engine.undo_history().len(), steps + 1);
+}
+
+#[test]
 fn closing_the_separate_mix_window_ends_its_bypass_gestures_undo_step() {
     let mut app = bypass_app();
     app.ui.mix_separate = true;
@@ -3853,4 +3914,23 @@ fn assert_held_parameter_undo(app: &SoundApp, held: &[String], undo: usize, jour
     assert_eq!(app.engine.undo_history(), held, "a held parameter is one undo step with the state");
     assert_eq!(app.engine.undo_history().len(), undo);
     assert_eq!(&app.engine.journal, journal, "plugin-state blobs are not journaled");
+}
+
+/// An export of tracks as a session holds what was last set in a plugin's own window, as a save does.
+#[test]
+fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+    push_queued_param(&mut app, keys, "cutoff", 440.0);
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-export-tracks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("Part.scraft");
+    app.run("file.export_selected_tracks_as_session", json!({"path": path, "tracks": [keys.0]})).unwrap();
+    let mut part = soundcraft_engine::Engine::default();
+    soundcraft_engine::io::open_session(&mut part, &path).unwrap();
+    let cutoff =
+        |e: &soundcraft_engine::Engine| e.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
+    assert_eq!(cutoff(&part), Some(440.0));
+    let _ = std::fs::remove_dir_all(&dir);
 }
