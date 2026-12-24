@@ -172,7 +172,9 @@ impl SoundApp {
                 edit.timeline_selection = edit.selection;
             }
         }
-        if after_playback {
+        // A button held on the timeline drags something, and a scroll would take it along.
+        let dragging = self.pointer_down && self.edit_layout.press_at.is_some();
+        if after_playback && !dragging {
             // After Playback never scrolls while playing, so bring the stopped
             // position into view now (only if it is off-screen); every other
             // mode keeps its view.

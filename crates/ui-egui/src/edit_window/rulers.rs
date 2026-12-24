@@ -155,10 +155,11 @@ fn tempo_drag(
     let key = ui.scope_id().with("tempo_drag");
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-        && let Some(start) = flag_at(origin)
+        && let place = app.edit_layout.pressed_place(s, tl, origin)
+        && let Some(start) = flag_at(place)
         && let Some(bpm) = tempo_change_at(s, start)
     {
-        let grab = TempoGrab { bpm, start, from: sample_at(s, tl, origin.x), origin_x: origin.x, slid: false, at: start };
+        let grab = TempoGrab { bpm, start, from: sample_at(s, tl, place.x), origin_x: origin.x, slid: false, at: start };
         ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
         app.drag_origin = Some((app.doc_epoch, TEMPO_DRAG.into()));
     }
@@ -221,10 +222,11 @@ fn marker_drag(app: &mut SoundApp, ui: &mut Ui, s: &Session, shown: &MarkerRow, 
     let key = ui.scope_id().with(("marker_drag", ruler));
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-        && let Some(m) = shown.label_at(origin)
+        && let place = app.edit_layout.pressed_place(s, tl, origin)
+        && let Some(m) = shown.label_at(place)
         && shown.stops.iter().position(|stop| stop.markers.iter().any(|l| l.id == m.id)).is_some_and(|i| shown.pins[i].is_some())
     {
-        let grab = MarkerGrab { id: m.id.0, start: m.start, from: sample_at(s, tl, origin.x), origin_x: origin.x, slid: false, at: m.start };
+        let grab = MarkerGrab { id: m.id.0, start: m.start, from: sample_at(s, tl, place.x), origin_x: origin.x, slid: false, at: m.start };
         ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
     }
     let Some(mut grab) = ui.ctx().memory(|mem| mem.data.get_temp::<MarkerGrab>(key)) else { return };
@@ -275,7 +277,8 @@ fn locate_or_select(app: &mut SoundApp, ui: &Ui, s: &Session, tl: Rect, resp: &e
     if resp.drag_started_by(primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
     {
-        let drag = RulerDrag { document: app.doc_epoch, from: sample_at(s, tl, origin.x).max(0), origin_x: origin.x, slid: false };
+        let from = sample_at(s, tl, app.edit_layout.pressed_place(s, tl, origin).x).max(0);
+        let drag = RulerDrag { document: app.doc_epoch, from, origin_x: origin.x, slid: false };
         ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, drag));
     }
     let drag = ui.ctx().memory(|mem| mem.data.get_temp::<RulerDrag>(key));

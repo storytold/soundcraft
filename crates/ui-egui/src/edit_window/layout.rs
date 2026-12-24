@@ -1,4 +1,4 @@
-use super::{Rect, Samples, Session, Track, TrackId, pos2};
+use super::{Pos2, Rect, Samples, Session, Track, TrackId, Ui, pos2};
 use soundcraft_engine::Engine;
 
 pub const HEADER_W: f32 = 136.0;
@@ -96,6 +96,9 @@ pub struct EditLayout {
     /// Also suppress lane gestures on the release or cancellation frame.
     #[serde(skip)]
     pub(super) middle_pan_frame: bool,
+    /// The song position a button held on the timeline went down on, and `scroll_y` at that time.
+    #[serde(skip)]
+    pub(crate) press_at: Option<(Samples, f32)>,
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
@@ -108,6 +111,28 @@ impl EditLayout {
     pub(crate) fn cancel_middle_pan(&mut self) {
         self.middle_pan = None;
         self.middle_pan_frame = false;
+    }
+
+    pub(super) fn note_press(&mut self, ui: &Ui, s: &Session, tl: Rect, area: Rect) {
+        // The frame of the release counts too: a click on a ruler moves the playhead only in the next one.
+        let held = ui.input(|i| (i.pointer.any_down() || i.pointer.any_released()) && !crate::app::starts_gesture(i));
+        if !held {
+            self.press_at = None;
+        }
+        let pressed = ui.input(|i| i.pointer.press_origin().filter(|_| i.pointer.any_pressed()));
+        let on_top = |p: Pos2| ui.clip_rect().contains(p) && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id());
+        if let Some(p) = pressed.filter(|p| area.contains(*p) && on_top(*p)) {
+            self.press_at = Some((sample_at(s, tl, p.x), self.scroll_y));
+        }
+    }
+
+    /// Where what was pressed at `p` is now: the view may have scrolled before the drag began.
+    pub(super) fn pressed_place(&self, s: &Session, tl: Rect, p: Pos2) -> Pos2 {
+        let Some((at, scroll_y)) = self.press_at else { return p };
+        let x = if sample_at(s, tl, p.x) == at { p.x } else { x_of(s, tl, at) };
+        let on_ruler = p.y < tl.min.y;
+        let y = if on_ruler { p.y } else { p.y + scroll_y - self.scroll_y };
+        pos2(x, y)
     }
 
     pub(super) fn max_scroll_y(&self, view_h: f32) -> f32 {

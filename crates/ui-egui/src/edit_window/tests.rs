@@ -1005,6 +1005,18 @@ fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
             let (h, _, [a, b], _) = breakpoints_over_a_clip("pencil");
             (h, a + vec2(20.0, 0.0), b + vec2(20.0, -15.0))
         }
+        "a range on a ruler" => {
+            let h = harness_with_ruler("min_secs", &[("edit.mode", json!({"mode": "grid"}))]);
+            let from = ruler_point(&h, 110.0);
+            (h, from, from + vec2(180.0, 0.0))
+        }
+        "a marker" | "a tempo change" => {
+            let marker = what == "a marker";
+            let add = if marker { ("markers.add", json!({"at": 96_000})) } else { ("event.tempo", json!({"at": 96_000, "bpm": 90.0})) };
+            let h = harness_with_ruler(if marker { "markers" } else { "tempo" }, &[("edit.mode", json!({"mode": "grid"})), add]);
+            let from = pos2(clip_x(&h, 96_000) + 1.0, ruler_point(&h, 0.0).y);
+            (h, from, from + vec2(120.0, 0.0))
+        }
         _ => {
             let h = smart_demo();
             let tl = timeline(&h);
@@ -1103,6 +1115,101 @@ fn a_drag_from_a_press_in_the_frame_that_ends_another_is_an_undo_step_of_its_own
     assert_ne!(h.state().engine.session().tracks, first, "the second drag does something");
     assert!(h.state_mut().engine.undo());
     assert_eq!(h.state().engine.session().tracks, first);
+}
+
+/// The view may scroll after the press and before the pointer has gone far enough for a drag.
+#[test]
+fn a_drag_is_of_what_was_pressed_when_the_view_scrolls_before_it_begins() {
+    let lanes = ["a selection", "a zoom", "a breakpoint", "a clip's start", "a clip's end", "a clip", "a clip's gain"];
+    let rulers = ["a range on a ruler", "a marker", "a tempo change"];
+    let scrolled = |what: &str, by: egui::Vec2| {
+        let (mut h, from, to) = drag_for(what);
+        let made = |h: &Harness<SoundApp>| {
+            let s = h.state().engine.session();
+            (s.tracks.clone(), s.markers.clone(), s.tempo.clone(), s.edit.selection, s.edit.zoom.samples_per_px)
+        };
+        let before = made(&h);
+        h.hover_at(from);
+        h.drag_at(from);
+        h.step();
+        h.state_mut().edit_layout.scroll_y += by.y;
+        scroll_by(&mut h, by.x);
+        assert_eq!(h.state().edit_layout.scroll_y, by.y);
+        // The same place in the song.
+        let to = to - vec2(by.x, 0.0);
+        h.hover_at(from.lerp(to, 0.5));
+        h.hover_at(to);
+        h.drop_at(to);
+        h.run_steps(2);
+        let after = made(&h);
+        assert!(by != egui::Vec2::ZERO || after != before, "{what} does nothing");
+        after
+    };
+    let mut wrong = Vec::new();
+    for (by, drags) in [(vec2(40.0, 0.0), [&lanes[..], &rulers].concat()), (vec2(0.0, 24.0), vec!["a fade", "a clip's gain"])] {
+        wrong.extend(drags.into_iter().filter(|what| scrolled(what, by) != scrolled(what, egui::Vec2::ZERO)).map(|what| (what, by)));
+    }
+    assert!(wrong.is_empty(), "these took something else: {wrong:?}");
+}
+
+/// What a held button drags would land a page further on.
+#[test]
+fn playback_scrolls_the_view_only_once_no_button_is_held_on_the_timeline() {
+    let expected = dragged("a clip", straight, false).tracks.clone();
+    let (mut h, from, to) = drag_for("a clip");
+    let scroll = |h: &Harness<SoundApp>| h.state().engine.session().edit.zoom.scroll;
+    let play_out_of_view = |h: &mut Harness<SoundApp>| {
+        let beyond = sample_at(h.state().engine.session(), timeline(h), timeline(h).max.x + 5.0);
+        let transport = &mut h.state_mut().engine.transport;
+        (transport.playing, transport.position) = (true, beyond);
+        h.run_steps(3);
+    };
+    h.hover_at(from);
+    h.drag_at(from);
+    h.step();
+    play_out_of_view(&mut h);
+    assert_eq!(scroll(&h), 0, "pressed");
+    h.hover_at(from.lerp(to, 0.5));
+    h.run_steps(3);
+    assert_eq!(scroll(&h), 0, "dragged");
+    let beside = timeline(&h).min + vec2(-20.0, 10.0);
+    let other = |h: &mut Harness<SoundApp>, pos, pressed| {
+        h.event(button(pos, egui::PointerButton::Secondary, pressed));
+        h.run_steps(2);
+    };
+    other(&mut h, beside, true);
+    assert_eq!(scroll(&h), 0, "another button pressed beside the timeline");
+    let follows = std::mem::replace(&mut h.state_mut().engine.session_mut().edit.scrolling, "after_playback".into());
+    h.state_mut().stop_play();
+    assert_eq!(scroll(&h), 0, "stopped, After Playback");
+    h.state_mut().engine.session_mut().edit.scrolling = follows;
+    play_out_of_view(&mut h);
+    h.hover_at(to);
+    h.drop_at(to);
+    other(&mut h, to, false);
+    assert_eq!(h.state().engine.session().tracks, expected);
+    let page = scroll(&h);
+    assert!(page > 0, "let go, it follows the playhead");
+    h.hover_at(beside);
+    h.drag_at(beside);
+    h.step();
+    play_out_of_view(&mut h);
+    assert!(scroll(&h) > page, "held beside the timeline");
+    h.drop_at(beside);
+    start_drag(&mut h, from);
+    let page = scroll(&h);
+    h.input_mut().events.extend([release(from), button(beside, egui::PointerButton::Primary, true)]);
+    h.step();
+    play_out_of_view(&mut h);
+    assert!(scroll(&h) > page, "let go and pressed beside the timeline at once");
+    let (mut h, ruler, _) = drag_for("a range on a ruler");
+    h.hover_at(ruler);
+    h.drag_at(ruler);
+    h.step();
+    play_out_of_view(&mut h);
+    h.drop_at(ruler);
+    h.run_steps(3);
+    assert_eq!(scroll(&h), 0, "a click on a ruler takes the playhead to a place in view");
 }
 
 /// Where a clip drag or trim gesture would put the edge it moves, and whether that lands on the grid.
