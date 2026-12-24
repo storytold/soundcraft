@@ -165,6 +165,11 @@ impl Writer {
         let Some((session, origin, recording)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            // Recovery discovers snapshots through the lock. If the folder was deleted,
+            // start a new locked one before writing any audio or recording plan.
+            if self.folder.as_ref().is_some_and(|a| !a.dir.join(LOCK).is_file()) {
+                self.folder = None;
+            }
             if self.folder.is_none() {
                 self.folder = Some(Autosave::create(&self.root, &session.name)?);
             }
@@ -1225,6 +1230,30 @@ mod tests {
         assert_eq!(paths, [(true, false), (false, true)]);
         assert_eq!(levels(&r), [0.5, -0.25]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deleted_autosave_directory_is_discoverable_after_the_next_write() {
+        let dir = Gone(folder("autosave-folder-gone"));
+        let root = dir.0.join("Autosave");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        let saver = Autosaver::new(root.clone());
+        saver.write(e.session_arc(), None, None);
+        saver.flush().unwrap();
+        let active = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        std::fs::remove_dir_all(active).unwrap();
+        e.session_mut().comments = "after deletion".into();
+        saver.write(e.session_arc(), None, None);
+        saver.flush().unwrap();
+        assert!(leftovers(&root).is_empty());
+        drop(saver);
+        let left = leftovers(&root);
+        assert_eq!(left.len(), 1);
+        let mut recovered = Engine::default();
+        assert!(recover(&mut recovered, &left[0]).unwrap().is_empty());
+        assert_eq!(levels(&recovered), [0.5]);
+        assert_eq!(recovered.session().comments, "after deletion");
     }
 
     /// If a recovery WAV disappears or is replaced before the next autosave, that write must
