@@ -91,9 +91,12 @@ selection and MIDI Grabber merging require a separate policy.
 ## Bounds and verification
 
 Planning limits include 4,096 tracks/targets, 100,000 clips/playlists, 1,000,000 aggregate
-automation/MIDI/envelope events, 65,536 metadata entries, 128 MiB of estimated document payload (MIDI SysEx payloads included),
-and two million clip/metadata comparisons per planning phase. Repeated deep data and destination
-fragments count toward the limits. Timeline placement, IDs and reservations use checked arithmetic.
+automation/MIDI/envelope events, 65,536 metadata entries added by the copies, 128 MiB of estimated
+document payload (MIDI SysEx payloads included).
+Each clip's metadata is looked up by its clip ID prefix, so the work grows with the clip's own entries and not with the
+session's. Metadata entries the session already holds count toward neither the metadata nor the payload
+limit. Repeated deep data and destination fragments count toward the limits. Timeline placement, IDs and
+reservations use checked arithmetic.
 These limits bound the proposed document plan; they do not bound total process memory, the
 original session or the engine's copy-on-write snapshot.
 
