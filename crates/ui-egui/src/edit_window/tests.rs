@@ -1014,7 +1014,7 @@ fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
             let marker = what == "a marker";
             let add = if marker { ("markers.add", json!({"at": 96_000})) } else { ("event.tempo", json!({"at": 96_000, "bpm": 90.0})) };
             let h = harness_with_ruler(if marker { "markers" } else { "tempo" }, &[("edit.mode", json!({"mode": "grid"})), add]);
-            let from = pos2(clip_x(&h, 96_000) + 1.0, ruler_point(&h, 0.0).y);
+            let from = pos2(clip_x(&h, 96_000) + if marker { 1.0 } else { 20.0 }, ruler_point(&h, 0.0).y);
             (h, from, from + vec2(120.0, 0.0))
         }
         "a marker by its name at the view's edge" => {
@@ -1132,38 +1132,57 @@ fn a_drag_from_a_press_in_the_frame_that_ends_another_is_an_undo_step_of_its_own
     assert_eq!(h.state().engine.session().tracks, first);
 }
 
-/// The view may scroll after the press and before the pointer has gone far enough for a drag.
+fn wheel(right: f32) -> egui::Event {
+    let (unit, delta, phase) = (egui::MouseWheelUnit::Point, vec2(-right, 0.0), egui::TouchPhase::Move);
+    egui::Event::MouseWheel { unit, delta, phase, source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE }
+}
+
+/// The view may change with the press or before the pointer has gone far enough for a drag.
 #[test]
-fn a_drag_is_of_what_was_pressed_when_the_view_scrolls_before_it_begins() {
+fn a_drag_is_of_what_was_pressed_when_the_view_changes_before_it_begins() {
     let lanes = ["a selection", "a zoom", "a breakpoint", "a clip's start", "a clip's end", "a clip", "a clip's gain"];
     let rulers = ["a range on a ruler", "a marker", "a tempo change"];
     let at_the_edge = ["the gain of a clip cut off at the view's edge", "a marker by its name at the view's edge"];
-    let scrolled = |what: &str, by: egui::Vec2| {
+    let changed = |what: &str, view: &str| {
         let (mut h, from, to) = drag_for(what);
         let made = |h: &Harness<SoundApp>| {
             let s = h.state().engine.session();
-            (s.tracks.clone(), s.markers.clone(), s.tempo.clone(), s.edit.selection, s.edit.zoom.samples_per_px)
+            let zoomed = (what == "a zoom").then_some(s.edit.zoom.samples_per_px);
+            (s.tracks.clone(), s.markers.clone(), s.tempo.clone(), s.edit.selection, zoomed)
         };
         let before = made(&h);
+        let end = sample_at(h.state().engine.session(), timeline(&h), to.x);
         h.hover_at(from);
-        h.drag_at(from);
         h.step();
-        h.state_mut().edit_layout.scroll_y += by.y;
-        scroll_by(&mut h, by.x);
-        assert_eq!(h.state().edit_layout.scroll_y, by.y);
-        // The same place in the song.
-        let to = to - vec2(by.x, 0.0);
+        h.input_mut().events.extend((view == "scrolled with the press").then(|| wheel(60.0)));
+        h.input_mut().events.push(button(from, egui::PointerButton::Primary, true));
+        h.step();
+        match view {
+            "scrolled" => scroll_by(&mut h, 40.0),
+            "scrolled down" => h.state_mut().edit_layout.scroll_y += 24.0,
+            "zoomed in" => h.state_mut().engine.session_mut().edit.zoom.samples_per_px /= 2.0,
+            _ => {}
+        }
+        h.step();
+        assert_eq!(h.state().edit_layout.scroll_y > 0.0, view == "scrolled down");
+        let to = pos2(clip_x(&h, end), to.y);
         h.hover_at(from.lerp(to, 0.5));
         h.hover_at(to);
         h.drop_at(to);
         h.run_steps(2);
         let after = made(&h);
-        assert!(by != egui::Vec2::ZERO || after != before, "{what} does nothing");
+        assert!(view != "as it was" || after != before, "{what} does nothing");
         after
     };
+    let views = [
+        ("scrolled", [&lanes[..], &rulers, &at_the_edge].concat()),
+        ("scrolled down", vec!["a fade", "a clip's gain"]),
+        ("scrolled with the press", vec!["a marker by its name at the view's edge"]),
+        ("zoomed in", vec!["a clip's gain", "a tempo change"]),
+    ];
     let mut wrong = Vec::new();
-    for (by, drags) in [(vec2(40.0, 0.0), [&lanes[..], &rulers, &at_the_edge].concat()), (vec2(0.0, 24.0), vec!["a fade", "a clip's gain"])] {
-        wrong.extend(drags.into_iter().filter(|what| scrolled(what, by) != scrolled(what, egui::Vec2::ZERO)).map(|what| (what, by)));
+    for (view, drags) in views {
+        wrong.extend(drags.into_iter().filter(|what| changed(what, view) != changed(what, "as it was")).map(|what| (what, view)));
     }
     assert!(wrong.is_empty(), "these took something else: {wrong:?}");
 }
@@ -1239,19 +1258,32 @@ fn after_playback_shows_where_it_stopped_once_no_button_is_held_on_the_timeline(
             h.drag_at(from);
         }
         h.state_mut().stop_play();
+        if !pressed {
+            h.event(wheel(40.0));
+        }
         h.step();
         (h, from)
     };
-    assert!(scroll(&stopped(false).0) > 0, "no button held");
-    for (own_scroll, shown) in [(0.0, true), (40.0, false)] {
+    let shown = |h: &Harness<SoundApp>| scroll(h) > 48_000 * 500;
+    assert!(shown(&stopped(false).0), "no button held, the wheel still turning");
+    let shown_after = |meanwhile: &&str| {
         let (mut h, from) = stopped(true);
         assert_eq!(scroll(&h), 0, "held");
-        scroll_by(&mut h, own_scroll);
-        let held = scroll(&h);
-        h.drop_at(from);
+        match *meanwhile {
+            "a scroll" => scroll_by(&mut h, 40.0),
+            "a scroll there and back" => [40.0, -40.0].into_iter().for_each(|px| scroll_by(&mut h, px)),
+            "another mode" => h.state_mut().engine.session_mut().edit.scrolling = "none".into(),
+            _ => {}
+        }
+        h.event(release(from));
+        if *meanwhile == "the wheel right after" {
+            h.event(wheel(40.0));
+        }
         h.run_steps(3);
-        assert_eq!(scroll(&h) != held, shown, "let go after a scroll by {own_scroll}");
-    }
+        shown(&h)
+    };
+    let all = ["nothing", "a scroll", "a scroll there and back", "another mode", "the wheel right after"];
+    assert_eq!(all.into_iter().filter(shown_after).collect::<Vec<_>>(), ["nothing"]);
 }
 
 /// Playback stops during the click, and the click ends in the very frame of the next press.

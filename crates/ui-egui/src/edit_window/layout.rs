@@ -1,4 +1,4 @@
-use super::{Pos2, Rect, Samples, Session, Track, TrackId, Ui, pos2, vec2};
+use super::{Arc, Pos2, Rect, Samples, Session, Track, TrackId, Ui, pos2};
 use soundcraft_engine::Engine;
 use soundcraft_model::ZoomState;
 
@@ -130,12 +130,14 @@ impl EditLayout {
         }
     }
 
-    /// How far what was pressed at `p` has moved since: the view may scroll before the drag begins.
-    pub(super) fn moved_since_press(&self, s: &Session, tl: Rect, p: Pos2) -> egui::Vec2 {
-        let Some((then, scroll_y)) = self.press_view else { return egui::Vec2::ZERO };
-        let now = s.edit.zoom;
-        let samples = (then.scroll - now.scroll) as f64 + f64::from(p.x - tl.min.x) * (then.samples_per_px - now.samples_per_px);
-        vec2((samples / now.samples_per_px.max(0.01)) as f32, scroll_y - self.scroll_y)
+    /// The session in the view of the press, and how far the tracks have gone up since: the view may change before the drag begins.
+    pub(super) fn at_press(&self, engine: &Engine) -> (Arc<Session>, f32) {
+        let mut s = engine.session_arc();
+        let Some((zoom, scroll_y)) = self.press_view else { return (s, 0.0) };
+        if zoom != s.edit.zoom {
+            Arc::make_mut(&mut s).edit.zoom = zoom;
+        }
+        (s, self.scroll_y - scroll_y)
     }
 
     pub(super) fn max_scroll_y(&self, view_h: f32) -> f32 {

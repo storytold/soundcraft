@@ -109,7 +109,9 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         swipe += delta.abs();
     }
     app.edit_layout.swipe = swipe;
-    let Some(p) = pointer.filter(|_| tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
+    // The view stands still in the frame of a press, so what was seen under the pointer is what gets pressed.
+    let still = ui.input(|i| i.pointer.any_pressed());
+    let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
     if zoom != 1.0 {
         let _ = app.engine.execute("view.zoom_by", &json!({"factor": zoom, "x": p.x.clamp(tl.min.x, tl.max.x) - tl.min.x}));
     }
@@ -234,12 +236,13 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
 /// After Playback never scrolls while playing: once stopped, this brings the playhead into view (only if it is off-screen),
 /// when no button is held on the timeline and unless the view has moved meanwhile. Every other mode keeps its view.
 pub(super) fn show_stopped(app: &mut SoundApp, ui: &Ui, tl: Rect) {
-    if app.edit_layout.press_view.is_some() || ui.input(|i| i.pointer.any_released()) {
+    let (s, at) = (app.engine.session(), app.engine.transport.position.max(0));
+    let due = app.edit_layout.stopped == Some(s.edit.zoom.scroll) && s.edit.scrolling == "after_playback" && !app.is_playing();
+    if due && (app.edit_layout.press_view.is_some() || ui.input(|i| i.pointer.any_released())) {
         return;
     }
-    let Some(scroll) = app.edit_layout.stopped.take() else { return };
-    let (s, at) = (app.engine.session(), app.engine.transport.position.max(0));
-    if scroll == s.edit.zoom.scroll && !app.is_playing() && !tl.x_range().contains(x_of(s, tl, at)) {
+    app.edit_layout.stopped = None;
+    if due && !tl.x_range().contains(x_of(s, tl, at)) {
         let _ = app.engine.execute("view.scroll", &json!({"to": at}));
     }
 }

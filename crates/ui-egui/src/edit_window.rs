@@ -250,9 +250,14 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     app.edit_layout.timeline = [tl.min.x, tl.min.y, tl.max.x, tl.max.y];
     follow_zoom_toggle(app);
     ui.painter().rect_filled(full, 0.0, t.window_bg);
+    let held = app.edit_layout.press_view.is_some();
     app.edit_layout.note_press(ui, app.engine.session(), Rect::from_min_max(pos2(tl.min.x, rulers_rect.min.y), tl.max));
-    scroll::show_stopped(app, ui, tl);
+    if !held {
+        scroll::show_stopped(app, ui, tl);
+    }
     scroll_and_zoom(app, ui, full, tl);
+    // What waited for a release is dropped by a wheel that turns right after it.
+    scroll::show_stopped(app, ui, tl);
     draw_rulers(app, ui, rulers_rect, tl, &rulers);
     views_button(app, ui, rulers_rect);
     column_titles(ui, app.engine.session(), rulers_rect, &cols);
