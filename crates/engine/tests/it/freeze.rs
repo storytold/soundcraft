@@ -436,7 +436,7 @@ fn a_session_opened_over_another_with_a_frozen_track_opens_frozen() {
         assert!(apart(&saved, &mix(e)) < 1e-4, "it plays the render it was saved with");
     };
     edit_and_freeze(&mut e);
-    e.execute("session.open", &json!({"path": path})).unwrap();
+    e.execute("session.open", &json!({"path": path, "replace": true})).unwrap();
     is_as_saved(&e);
     edit_and_freeze(&mut e);
     e.execute("session.revert", &json!({})).unwrap();

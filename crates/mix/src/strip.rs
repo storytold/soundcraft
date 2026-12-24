@@ -1,4 +1,4 @@
-use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, volume_level};
+use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
@@ -797,12 +797,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
 /// The levels a strip's fader applies: its volume and its VCA master's, and the trim automation (an
 /// offset on top of the volume curve). True when the VCA master mutes the strip.
 fn fader_levels<'a>(s: &'a Session, t: &'a Track) -> ([Level<'a>; 2], Level<'a>, bool) {
-    let trim = t
-        .automation
-        .iter()
-        .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
-        .filter(|l| !l.points.is_empty())
-        .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0));
+    let trim = trim_level(t);
     // An active VCA master: its fader offsets the member's, and its mute mutes the member.
     let vca = t.mixer.vca.and_then(|vid| s.tracks.iter().find(|x| x.id.0 == vid && x.kind == TrackKind::Vca && !x.inactive));
     ([volume_level(t), vca.map_or(Level::Fixed(0.0), volume_level)], trim, vca.is_some_and(|v| v.mixer.mute))
