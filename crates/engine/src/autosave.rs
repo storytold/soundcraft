@@ -168,13 +168,19 @@ impl Writer {
             }
             let Some(a) = &mut self.folder else { return Ok(()) };
             // Before the plan, so a crash in between never leaves a plan without its folders.
-            if recording.is_some() {
+            if let Some(r) = &recording {
                 // (JSON holds no name that isn't UTF-8: a folder left out costs its takes, not the autosave)
                 let folders: Vec<&PathBuf> = self.take_folders.iter().filter(|d| d.to_str().is_some()).collect();
                 let folders = serde_json::to_string(&folders).map_err(|err| EngineError::Io(err.to_string()))?;
-                // A failed list is reported but doesn't stop the plan: a take in a Media Folder
-                // is found without it, and the plan must not wait on a file it doesn't use.
                 if let Err(err) = write_atomically(&a.dir.join(TAKE_FOLDERS), folders.as_bytes()) {
+                    // With a take that only the new list would lead recovery to, the last
+                    // autosave stays as it is: it can still place that take. Otherwise the
+                    // failure is only reported, as the plan must not wait on a list it doesn't
+                    // use (a take in a Media Folder is found without one).
+                    let found = named_take_folders(&a.dir, &session.name, origin.as_deref());
+                    if r.takes.iter().any(|t| !take_file(&t.path).1 && !t.path.parent().is_some_and(|d| found.iter().any(|f| f == d))) {
+                        return Err(err);
+                    }
                     report(&self.failure, err.to_string());
                 }
             }
@@ -657,18 +663,25 @@ fn take_folder(root: &Path, name: &str, origin: Option<&str>) -> PathBuf {
     origin.and_then(|o| Path::new(o).parent()).map_or_else(|| root.join(sanitize_name(name)), Path::to_path_buf).join("Audio Files")
 }
 
+/// The folders the autosave folder `dir`, of the session called `name` saved at `origin`, leads
+/// recovery to for the takes of a recording: where that session would record now, and those its
+/// list ([`TAKE_FOLDERS`]) names.
+fn named_take_folders(dir: &Path, name: &str, origin: Option<&str>) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> =
+        std::fs::read_to_string(dir.join(TAKE_FOLDERS)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    // Takes only ever go into a folder of this name: a damaged list opens no other to recovery.
+    folders.retain(|d| d.file_name().is_some_and(|name| name == "Audio Files"));
+    if let Some(root) = dir.parent() {
+        folders.push(take_folder(root, name, None));
+        folders.push(take_folder(root, name, origin));
+    }
+    folders
+}
+
 /// The folders the takes of `left`'s recording can be in: where its session would record now, and
 /// everywhere it has recorded into since that recording started.
 fn take_folders(left: &Leftover) -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> =
-        std::fs::read_to_string(left.dir.join(TAKE_FOLDERS)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-    // Takes only ever go into a folder of this name: a damaged list opens no other to recovery.
-    folders.retain(|d| d.file_name().is_some_and(|name| name == "Audio Files"));
-    if let Some(root) = left.dir.parent() {
-        folders.push(take_folder(root, &left.name, None));
-        folders.push(take_folder(root, &left.name, left.origin.as_deref()));
-    }
-    folders.into_iter().filter_map(|d| std::fs::canonicalize(d).ok()).collect()
+    named_take_folders(&left.dir, &left.name, left.origin.as_deref()).into_iter().filter_map(|d| std::fs::canonicalize(d).ok()).collect()
 }
 
 /// Make the header of the take recorded at `path`, which is at `file` now, cover all the audio in
@@ -1342,6 +1355,41 @@ mod tests {
         drop(w);
         let listed: Vec<PathBuf> = serde_json::from_str(&std::fs::read_to_string(folder.join(TAKE_FOLDERS)).unwrap()).unwrap();
         assert!(listed.contains(&dir.0.join("First").join("Audio Files")), "{listed:?}");
+    }
+
+    /// With a list that can't be written, the plan goes on to disk only while recovery finds its
+    /// take without it: saved somewhere else, the autosave stays as it was.
+    #[test]
+    fn a_folder_list_that_cant_be_written_keeps_the_autosave_that_finds_the_take() {
+        use crate::io::Take;
+        let dir = Gone(folder("autosave-take-list-stale"));
+        let root = dir.0.join("Autosave");
+        let file = |folder: &str| dir.0.join(folder).join("Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        let track =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let plan = |folder: &str| {
+            let path = dir.0.join(folder).join("Audio Files/Vox_01.wav");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, [take_header(1, 48_000, 100).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
+            Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] }
+        };
+        let w = Autosaver::new(root.clone());
+        // An earlier recording leaves its list behind.
+        w.write(e.session_arc(), Some(file("First")), Some(plan("First")));
+        w.write(e.session_arc(), Some(file("First")), None);
+        w.flush().unwrap();
+        let folder = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        std::fs::create_dir(folder.join(TAKE_FOLDERS).with_extension("tmp")).unwrap();
+        let second = plan("Second");
+        w.write(e.session_arc(), Some(file("Second")), Some(second.clone()));
+        w.flush().unwrap();
+        w.write(e.session_arc(), Some(file("Third")), Some(second));
+        assert!(w.flush().is_err());
+        drop(w);
+        let mut r = Engine::default();
+        let skipped = recover(&mut r, &leftovers(&root)[0]).unwrap();
+        assert_eq!(r.session().track(track).unwrap().clips().len(), 1, "{skipped:?}");
     }
 
     /// The folder list is no use to a take in a Media Folder, so a list that can't be written
