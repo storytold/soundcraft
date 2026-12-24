@@ -929,6 +929,19 @@ mod save_tests {
         confine(inside.as_ref(), || open_session(&mut e, &path)).unwrap();
         assert_eq!(loaded(&e), [false]);
         assert_eq!(peak_files(&song), Vec::<PathBuf>::new());
+
+        // Set the way the desktop's `ui.set` sets them, not by a command, they count as well.
+        let mut e = Engine::default();
+        let waiting = super::Overviews::of_session(Path::new(&path), &e).unwrap().file_of(&song.join("Take.wav"));
+        assert!(!waiting.in_media_folder());
+        e.set_media_catalog(serde_json::from_value(json!({"enabled": true, "folders": [dir.0]})).unwrap());
+        assert!(waiting.in_media_folder());
+
+        // The cache folder isn't there, and the Media Folder named for it is written in another case.
+        std::fs::remove_dir_all(song.join(super::super::overviews::FOLDER)).unwrap();
+        let other = song.join(super::super::overviews::FOLDER.to_lowercase());
+        e.set_media_catalog(serde_json::from_value(json!({"enabled": true, "folders": [other]})).unwrap());
+        assert!(waiting.in_media_folder());
     }
 
     #[test]

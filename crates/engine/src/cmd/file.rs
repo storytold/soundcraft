@@ -513,8 +513,7 @@ fn template_session(path: &str, rate: Option<SampleRate>) -> Result<Session> {
 fn configure_media(e: &mut Engine, params: &Value) -> Result<Value> {
     let settings: crate::managed::Settings = serde_json::from_value(params.clone()).map_err(|err| bad("media.configure", err.to_string()))?;
     settings.validate()?;
-    e.media_folders.set(&settings);
-    e.media_catalog = settings;
+    e.set_media_catalog(settings);
     Ok(json!(&e.media_catalog))
 }
 

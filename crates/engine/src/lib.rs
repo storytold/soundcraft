@@ -1153,6 +1153,15 @@ impl Engine {
         self.undo.iter().chain(&self.redo).chain(displaced).map(|h| h.doc.as_ref()).chain(std::iter::once(self.saved.as_ref()))
     }
 
+    /// Uses `settings` as this computer's Media Folders, for the thread that writes waveform
+    /// overviews too: every way of changing them comes here, so that thread never works from
+    /// older ones.
+    #[cfg(any(unix, windows))]
+    pub fn set_media_catalog(&mut self, settings: managed::Settings) {
+        self.media_folders.set(&settings);
+        self.media_catalog = settings;
+    }
+
     /// Bound Undo and Redo together, dropping farthest redo entries before oldest undo entries.
     pub fn set_history_limit(&mut self, limit: usize) {
         let limit = limit.max(1);

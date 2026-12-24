@@ -77,11 +77,23 @@ impl Settings {
     /// [`Settings::holds`], also for a folder that isn't there yet, and for a Media Folder that
     /// isn't: each is then placed in the folder it would be made in. A Media Folder that automation
     /// may not look at counts as holding it, as it might; one on a drive that isn't there doesn't.
+    /// A Media Folder that isn't there counts when its last name differs only in case, as on a
+    /// file system that ignores it it would be the same folder.
     pub(crate) fn would_hold(&self, folder: &Path) -> bool {
         let place = |p: &Path| super::canonical_path(p).ok().or_else(|| Some(super::canonical_path(p.parent()?).ok()?.join(p.file_name()?)));
-        self.enabled
-            && place(folder)
-                .is_some_and(|at| self.folders.iter().any(|f| file_access::check_read(f).is_err() || place(f).is_some_and(|f| at.starts_with(f))))
+        // A folder that isn't there has the case it was written in, and where names don't differ by
+        // case it may be another spelling of the one asked about: it counts then too.
+        let within = |at: &Path, f: &Path| {
+            if super::canonical_path(f).is_ok() {
+                return place(f).is_some_and(|f| at.starts_with(f));
+            }
+            place(f).is_some_and(|f| {
+                let (Some(parent), Some(name)) = (f.parent(), f.file_name()) else { return at.starts_with(&f) };
+                let same = |a: &std::ffi::OsStr| a == name || a.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase();
+                at.strip_prefix(parent).ok().and_then(|rest| rest.components().next()).is_some_and(|first| same(first.as_os_str()))
+            })
+        };
+        self.enabled && place(folder).is_some_and(|at| self.folders.iter().any(|f| file_access::check_read(f).is_err() || within(&at, f)))
     }
 
     /// [`Settings::holds`] for a path that is already real (links followed): it isn't checked
