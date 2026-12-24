@@ -1152,7 +1152,11 @@ fn a_scripted_drag_lasts_until_its_release_where_the_system_reports_no_button_do
 
     let (req, reply) = ControlRequest::new("ui.drag", params);
     assert!(handle(&mut a, &ctx, &req).is_none());
-    while gesture_pending(&a) {
+    // Bounded like `deliver_gestures`: the frozen clock never expires a gesture that stays pending.
+    for _ in 0..MAX_SYNTHETIC_EVENTS + 16 {
+        if !gesture_pending(&a) {
+            break;
+        }
         app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
     }
     assert_eq!(reply.try_recv().unwrap()["ok"], true);
