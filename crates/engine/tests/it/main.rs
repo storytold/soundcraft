@@ -5,6 +5,7 @@ mod automation_follows_slip;
 mod bounce;
 mod clap_e2e;
 mod cleanq_solo;
+mod commit_mix;
 mod commit_multichannel;
 mod consolidate_selection;
 mod crossfade_handles;

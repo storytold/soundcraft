@@ -99,7 +99,7 @@ pub use meter::{Late, Loudness, StripMeter};
 pub use midi::{delayed_tick, rtp_delay};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
-    MAX_RENDER_SAMPLES, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range, render_track_pre_fader,
+    MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range, render_track_pre_fader,
     source_channels,
 };
 pub use pan::itu_stereo_fold;
