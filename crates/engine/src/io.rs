@@ -59,7 +59,7 @@ pub(crate) use render::{refuse_missing_audio, refuse_missing_clip, render_track_
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::save_session_copy_to;
-pub(crate) use session::{SourceReader, cut_short, frames_to_save, linked, open_session_linked};
+pub(crate) use session::{SourceReader, cut_short, followed_from, frames_to_save, linked, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
@@ -447,6 +447,25 @@ pub(crate) fn check_folder(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The folder the file system holding `folder` is mounted at; `None` when that is the root of the
+/// disk, and on Windows, where a folder on a drive that is away can't be opened.
+/// A path rather than the drive's number or name: those can change each time it is mounted, and a
+/// network share may have none. Nothing is read but which file system the folders are on, for a
+/// Media Folder that was checked and the folders above it, which can be outside the read root.
+#[cfg(unix)]
+pub(crate) fn mount_of(folder: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let device = |dir: &Path| std::fs::metadata(dir).map(|m| m.dev()).ok();
+    let folder = std::fs::canonicalize(folder).ok()?;
+    let on = device(&folder)?;
+    folder.ancestors().find(|dir| dir.parent().and_then(device).is_some_and(|above| above != on)).map(Path::to_owned)
+}
+
+#[cfg(windows)]
+pub(crate) fn mount_of(_: &Path) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// A file [`open_read`] or [`create_new_file`] opened.
 pub(crate) type OpenFile = std::fs::File;
@@ -713,6 +732,10 @@ pub struct Bounce {
     /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
     /// missing the block that failed.
     failed: Option<EngineError>,
+    #[cfg(not(target_arch = "wasm32"))]
+    background_publication: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    publication: Option<std::thread::JoinHandle<Result<Bounced>>>,
 }
 
 /// The Broadcast Wave stamp of timeline position `at`: the session's timecode start plus `at`, in
@@ -878,6 +901,10 @@ impl Bounce {
             integer: opts.bit_depth != craft_audio::BitDepth::Float32,
             reads,
             failed: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            background_publication: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            publication: None,
         })
     }
 
@@ -922,17 +949,39 @@ impl Bounce {
     /// Renders blocks until `more` returns false (at least one per call). Returns the finished
     /// bounce once its file is complete. After an error every later call returns that error.
     pub fn step(&mut self, more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+        self.step_inner(more, None)
+    }
+
+    /// The desktop passes the live document at the publication boundary, not just the render
+    /// snapshot. The host must keep media adoption and competing writes out until publication ends.
+    pub fn step_for_live_session(&mut self, more: impl FnMut() -> bool, live: &Engine) -> Result<Option<Bounced>> {
+        self.step_inner(more, Some(live))
+    }
+
+    fn step_inner(&mut self, more: impl FnMut() -> bool, live: Option<&Engine>) -> Result<Option<Bounced>> {
         if let Some(err) = &self.failed {
             return Err(err.clone());
         }
-        let out = self.render_blocks(more);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.is_publishing() {
+            return if self.publication.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+                let out = self.wait_for_publication();
+                if let Err(err) = &out {
+                    self.failed = Some(err.clone());
+                }
+                out
+            } else {
+                Ok(None)
+            };
+        }
+        let out = self.render_blocks(more, live);
         if let Err(err) = &out {
             self.failed = Some(err.clone());
         }
         out
     }
 
-    fn render_blocks(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+    fn render_blocks(&mut self, mut more: impl FnMut() -> bool, live: Option<&Engine>) -> Result<Option<Bounced>> {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
@@ -959,7 +1008,7 @@ impl Bounce {
                         }
                     }
                     if !self.measuring {
-                        return self.finish().map(Some);
+                        return self.finish(live);
                     }
                     self.gain = match self.loudness {
                         Some(t) => self.loudness_gain(t),
@@ -1045,6 +1094,11 @@ impl Bounce {
             if let Some(done) = self.step(|| true)? {
                 return Ok(done);
             }
+            if self.is_publishing()
+                && let Some(done) = self.wait_for_publication()?
+            {
+                return Ok(done);
+            }
         }
     }
 
@@ -1073,7 +1127,53 @@ impl Bounce {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<Bounced> {
+    /// Keep publication (including the FAT fallback copy and file sync) off the GUI thread.
+    /// Rendering remains sliced on the calling thread. Headless callers retain synchronous finish.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_background_publication(mut self) -> Self {
+        self.background_publication = true;
+        self
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_background_publication(self) -> Self {
+        self
+    }
+
+    /// Once the completed output is being published, cancellation cannot safely undo it.
+    pub fn is_publishing(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.publication.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// Wait only on shutdown, not during normal frame polling. An in-progress publication must
+    /// not be detached from the app and outlive its owner.
+    pub fn wait_for_publication(&mut self) -> Result<Option<Bounced>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let result = self
+                .publication
+                .take()
+                .map(|worker| worker.join().map_err(|_| bounce_error("bounce publication worker failed")).and_then(|result| result))
+                .transpose();
+            if let Err(err) = &result {
+                self.failed = Some(err.clone());
+            }
+            result
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(None)
+        }
+    }
+
+    fn finish(&mut self, live: Option<&Engine>) -> Result<Option<Bounced>> {
         // The second pass measures what was written: check it before calling the target reached.
         self.meter.flush_true_peak();
         let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
@@ -1089,29 +1189,70 @@ impl Bounce {
         {
             self.outcome = Some(LoudnessOutcome::CeilingExceeded);
         }
-        let bytes = match self.enc.take() {
-            Some(enc) => {
-                crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
-                crate::file_access::confine(self.write_roots.as_ref(), || {
-                    crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
-                    if self.replace && bounce_targets_media(&self.session, &self.destination, None, true) {
-                        return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
-                    }
-                    enc.finish()
-                        .map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))?
-                        .complete(&self.destination, self.replace)
-                })?
-            }
-            None => 0,
-        };
-        Ok(Bounced {
-            bytes,
+        let mut done = Bounced {
+            bytes: 0,
             peak_db: soundcraft_dsp::gain_to_db(self.peak),
             lufs,
             true_peak_db: true_peak,
             gain_db: self.gain_db,
             loudness: self.outcome,
-        })
+        };
+        let Some(enc) = self.enc.take() else { return Ok(Some(done)) };
+        crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
+        let staged = crate::file_access::confine(self.write_roots.as_ref(), || {
+            crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
+            if let Some(live) = live {
+                if live.transport.recording {
+                    return Err(EngineError::Disabled("file.bounce_mix".into(), "stop recording first".into()));
+                }
+                preflight_bounce_destination(live, &self.destination, self.replace)?;
+            }
+            if self.replace && bounce_targets_media(&self.session, &self.destination, None, true) {
+                return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+            }
+            enc.finish().map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))
+        })?;
+        let destination = self.destination.clone();
+        let replace = self.replace;
+        let roots = self.write_roots.clone().or_else(crate::file_access::current);
+        let session = Arc::clone(&self.session);
+        let publish = move || {
+            let complete = || {
+                crate::file_access::check_write(&destination).map_err(EngineError::Io)?;
+                // Recheck the media guard after handing off, rather than relying on the
+                // result from before the worker was scheduled.
+                if replace && bounce_targets_media(&session, &destination, None, true) {
+                    return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+                }
+                done.bytes = staged.complete(&destination, replace)?;
+                Ok(done)
+            };
+            // Carry the effective file-access scope explicitly to the new thread, including a
+            // GUI caller's unconfined scope on an otherwise confined process.
+            match roots {
+                Some(roots) => crate::file_access::confine(Some(&roots), complete),
+                None => crate::file_access::unconfined(complete),
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.background_publication {
+            self.publication = Some(
+                std::thread::Builder::new()
+                    .name("bounce-publication".into())
+                    .spawn(publish)
+                    .map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))?,
+            );
+            return Ok(None);
+        }
+        publish().map(Some)
+    }
+}
+
+impl Drop for Bounce {
+    fn drop(&mut self) {
+        if let Err(err) = self.wait_for_publication() {
+            log::warn!("bounce publication on close: {err}");
+        }
     }
 }
 
@@ -1147,6 +1288,12 @@ pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: boo
         }
     }
     Ok(())
+}
+
+/// Whether a bounce replacing `destination` could change the file at `media`, compared as the
+/// session-media guard compares them. For a host's files that aren't in the session yet.
+pub fn same_bounce_file(destination: &Path, media: &Path) -> bool {
+    bounce_media_matches(destination, media, true)
 }
 
 // Compare the existing target, or its parent and leaf when the leaf is missing.
@@ -1327,6 +1474,78 @@ mod bounce_publication_tests {
         copy_new_bounce(&mut bytes.as_slice(), &path, bytes.len() as u64).unwrap();
         assert!(copy_new_bounce(&mut &b"second"[..], &path, 6).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn step_polls_a_blocked_publication_without_waiting_for_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let mut job =
+            Bounce::new(Arc::new(crate::Engine::default().session().clone()), &path, Range::new(0, 1024), &opts, None, false, false).unwrap();
+        // Keep a real exclusive copy blocked until step returns. A broken blocking poll would
+        // time out with an error rather than hanging the suite indefinitely.
+        let (release, gate) = std::sync::mpsc::channel();
+        let output = path.clone();
+        job.publication = Some(std::thread::spawn(move || {
+            gate.recv_timeout(std::time::Duration::from_secs(5)).map_err(|err| bounce_error(&err.to_string()))?;
+            copy_new_bounce(&mut &b"completed mix"[..], &output, 13).map_err(|err| EngineError::Io(err.to_string()))?;
+            Ok(Bounced { bytes: 13, peak_db: 0.0, lufs: 0.0, true_peak_db: 0.0, gain_db: 0.0, loudness: None })
+        }));
+        assert!(job.step(|| false).unwrap().is_none());
+        assert!(job.is_publishing());
+        assert!(!path.exists());
+        release.send(()).unwrap();
+        assert_eq!(job.wait_for_publication().unwrap().unwrap().bytes, 13);
+        assert_eq!(std::fs::read(path).unwrap(), b"completed mix");
+    }
+
+    #[test]
+    fn background_publication_error_is_returned_and_leaves_existing_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let mut job = Bounce::new(Arc::new(crate::Engine::default().session().clone()), &path, Range::new(0, 1024), &opts, None, false, false)
+            .unwrap()
+            .with_background_publication();
+        std::fs::write(&path, b"other writer").unwrap();
+        // Rendering can finish while publication remains in flight, not report a false success.
+        assert!(job.step(|| true).unwrap().is_none());
+        assert!(job.is_publishing());
+        while job.publication.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            std::thread::yield_now();
+        }
+        let err = job.step(|| true).unwrap_err();
+        assert_eq!(job.step(|| true).unwrap_err().to_string(), err.to_string());
+        assert_eq!(std::fs::read(path).unwrap(), b"other writer");
+    }
+
+    #[test]
+    fn explicit_wait_preserves_publication_failure_for_later_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let mut job = Bounce::new(Arc::new(crate::Engine::default().session().clone()), &path, Range::new(0, 1024), &opts, None, false, false)
+            .unwrap()
+            .with_background_publication();
+        std::fs::write(&path, b"other writer").unwrap();
+        assert!(job.step(|| true).unwrap().is_none());
+        let err = job.wait_for_publication().unwrap_err();
+        assert_eq!(job.step(|| true).unwrap_err().to_string(), err.to_string());
+        assert_eq!(std::fs::read(path).unwrap(), b"other writer");
+    }
+
+    #[test]
+    fn run_with_background_publication_waits_for_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let job = Bounce::new(Arc::new(crate::Engine::default().session().clone()), &path, Range::new(0, 1024), &opts, None, false, false)
+            .unwrap()
+            .with_background_publication();
+        let done = job.run().unwrap();
+        assert!(done.bytes > 0);
+        assert_eq!(done.bytes, std::fs::metadata(path).unwrap().len());
     }
 
     #[test]

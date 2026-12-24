@@ -10,7 +10,7 @@ const FREEZE: &str = "track.freeze";
 /// Freezes or unfreezes what `track.freeze` would for `params` (`tracks`, or the selected ones).
 /// Unfreezing is done at once; a render is started here and done by [`step`].
 pub(crate) fn start(app: &mut SoundApp, params: Value) {
-    if app.freeze.is_some() || app.bounce.is_some() {
+    if crate::bounce::refuses_session_switch(app) {
         return;
     }
     // What was asked for goes by what the snowflake shows now, not after the states are read.

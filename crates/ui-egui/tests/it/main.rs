@@ -88,6 +88,7 @@ mod name_plates;
 mod new_midi_clip;
 mod new_tracks;
 mod open_on_insert;
+mod output_pending;
 mod palette;
 mod plugin_browser;
 mod plugin_default_reset;

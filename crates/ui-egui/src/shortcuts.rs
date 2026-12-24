@@ -218,7 +218,7 @@ fn covered(app: &SoundApp, ctx: &egui::Context) -> bool {
 
 /// Whether an open dialog holds back every shortcut: one that does not float, Preferences, or Keyboard Shortcuts, where
 /// keys pressed are keys to give.
-fn shortcuts_held(app: &SoundApp) -> bool {
+pub(crate) fn shortcuts_held(app: &SoundApp) -> bool {
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_shortcuts
 }
 

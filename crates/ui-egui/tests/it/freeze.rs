@@ -97,6 +97,60 @@ fn cancelling_a_freeze_leaves_the_session_as_it_was() {
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().engine.session_arc()));
 }
 
+/// No command runs while a finished mix is being written, so a freeze that ended in that moment
+/// would be lost: a bounce waits for the freeze, and a freeze, Unfreeze and Undo for the bounce.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_freeze_and_a_bounce_wait_for_each_other() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-freeze-beside-bounce-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mix = json!({"path": dir.join("Mix.wav"), "start": 0, "end": 1024});
+    let mut h = harness();
+    freeze_from_menu(&mut h);
+    let app = h.state_mut();
+    assert!(!soundcraft_ui_egui::bounce::start(app, &mix), "the Bounce dialog stays open");
+    assert!(app.bounce.is_none() && app.ui.status.contains("freeze"), "{}", app.ui.status);
+    finish(&mut h);
+    assert_eq!(frozen(&h).len(), 2, "{}", h.state().ui.status);
+
+    let app = h.state_mut();
+    assert!(soundcraft_ui_egui::bounce::start(app, &mix));
+    let before = app.engine.session_arc();
+    // While it renders, the menu says what the freeze waits for.
+    invoke_menu(app, "track.freeze", "Track > Freeze");
+    assert!(app.ui.status.contains("bounce"), "{}", app.ui.status);
+    let ctx = egui::Context::default();
+    let mut frames = 0;
+    while !app.bounce.as_ref().expect("the bounce goes on").is_publishing() {
+        soundcraft_ui_egui::bounce::step(app, &ctx);
+        frames += 1;
+        assert!(frames < MAX_FRAMES, "the bounce did not reach its file");
+    }
+    for (id, params) in [
+        ("track.freeze", json!({"tracks": ["Snare"], "value": true})),
+        ("track.freeze", json!({"tracks": ["Kick"], "value": false})),
+        ("edit.undo", json!({})),
+    ] {
+        let refused = app.run(id, params).unwrap_err();
+        assert!(refused.contains("bounce"), "{id}: {refused}");
+    }
+    invoke_menu(app, "track.freeze", "Track > Freeze");
+    assert!(std::sync::Arc::ptr_eq(&before, &app.engine.session_arc()), "nothing changed meanwhile");
+    while h.state().bounce.is_some() {
+        h.step();
+        frames += 1;
+        assert!(frames < MAX_FRAMES, "the bounce did not finish");
+    }
+    assert!(dir.join("Mix.wav").exists(), "{}", h.state().ui.status);
+    // The refused ones left nothing behind: one Undo takes the freeze back, and Redo returns it.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(frozen(&h).is_empty());
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    assert_eq!(frozen(&h).len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_edit_that_unfreezes_a_track_says_which() {
     let mut h = harness();
