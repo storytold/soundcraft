@@ -153,7 +153,8 @@ impl StreamedAudio {
         &self.overview.peaks
     }
 
-    /// Whether the overview was loaded from a file ([`OverviewStore`]) instead of built by reading
+    /// Whether the overview was loaded from a file ([`OverviewStore`]) or summed up while the take
+    /// was recorded ([`RecordedOverview`](crate::RecordedOverview)), instead of built by reading
     /// the whole take.
     pub fn overview_loaded(&self) -> bool {
         self.overview_loaded
@@ -822,7 +823,7 @@ fn open_streamed_file(
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
     let source: Arc<dyn craft_audio::ByteSource + Send + Sync> = Arc::clone(&file) as _;
     let keep = store.map(|store| Keep { audio: &file, store });
-    open_streamed_audio_until(path, rate, min_samples, source, ext, dec, Scan { stop, keep })
+    open_streamed_audio_until(path, rate, min_samples, source, ext, dec, Scan { stop, keep, recorded: Some(&file) })
 }
 
 /// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
@@ -836,7 +837,7 @@ pub fn open_streamed_audio(
     dec: Decoder<'static>,
     keep: Option<Keep<'_>>,
 ) -> Result<Option<Arc<SourceAudio>>, String> {
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, Scan { stop: &|| false, keep })
+    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, Scan { stop: &|| false, keep, recorded: None })
 }
 
 /// How a take's overview is made.
@@ -845,6 +846,8 @@ struct Scan<'a> {
     /// Asked between blocks whether to give up.
     stop: &'a dyn Fn() -> bool,
     keep: Option<Keep<'a>>,
+    /// The take's file, when it may be one just recorded ([`overview::take_recorded`]).
+    recorded: Option<&'a std::fs::File>,
 }
 
 /// [`open_streamed_audio`], giving up as [`open_streamed_until`] does.
@@ -875,7 +878,7 @@ pub fn open_streamed_mono(
     read: impl Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync + 'static,
     keep: Option<Keep<'_>>,
 ) -> Result<Arc<SourceAudio>, String> {
-    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop: &|| false, keep })?
+    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop: &|| false, keep, recorded: None })?
         .ok_or_else(|| "could not start playback from disk".to_string())
 }
 
@@ -935,7 +938,8 @@ fn register(
         return Ok(None);
     }
     let kept = scan.keep.and_then(|keep| Kept::new(keep, rate, channels, length));
-    let loaded = kept.as_ref().and_then(Kept::load);
+    let recorded = || overview::take_recorded(path, scan.recorded?, rate, channels, length);
+    let loaded = kept.as_ref().and_then(Kept::load).or_else(recorded);
     let overview_loaded = loaded.is_some();
     let (overview, frames) = match loaded {
         Some(overview) => (overview, length),

@@ -105,7 +105,7 @@ pub use offline::{
     source_channels,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use overview::{BuiltOverview, Keep, OverviewStore};
+pub use overview::{BuiltOverview, Keep, OverviewStore, RecordedOverview, forget_recorded};
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 use routing::{processing_order, solo_muted_tracks, structure_fingerprint};
@@ -118,6 +118,8 @@ pub use stream::{
     read_failures_by_source, read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures,
     whole,
 };
+#[cfg(target_arch = "wasm32")]
+pub use stream::{RecordedOverview, forget_recorded};
 use strip::{
     ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
     strip_format,

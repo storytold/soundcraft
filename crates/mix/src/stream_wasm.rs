@@ -1,6 +1,6 @@
 use soundcraft_model::SourceAudio;
 use std::convert::Infallible;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const STREAM_BLOCK: usize = 1 << 15;
@@ -43,6 +43,24 @@ impl StreamedAudio {
         match self.0 {}
     }
 }
+
+pub struct RecordedOverview(Infallible);
+
+impl RecordedOverview {
+    pub fn new(_: usize) -> Option<RecordedOverview> {
+        None
+    }
+
+    pub fn push(self, _: &[f32]) -> Option<RecordedOverview> {
+        match self.0 {}
+    }
+
+    pub fn keep(self, _: &Path, _: u32) {
+        match self.0 {}
+    }
+}
+
+pub fn forget_recorded(_: &[PathBuf]) {}
 
 pub fn streamed(_: &SourceAudio) -> Option<Arc<StreamedAudio>> {
     None
