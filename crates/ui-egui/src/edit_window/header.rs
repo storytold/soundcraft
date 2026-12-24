@@ -3,8 +3,8 @@ use super::tracks::{
     FOLDER_TAB_LIGHTEN, click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu,
 };
 use super::{
-    Align2, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold,
-    groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
+    Align2, Color32, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold, groove, json,
+    level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
 
 /// Draw one track header: resize edge, selection and context menu, options control, automation-lane toggle,
@@ -856,7 +856,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let pannable = has_pan && !crate::mix_window::surround_panned(app, track);
         let vol_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 1.5..=vr.min.y + 14.0).shrink2(vec2(1.5, 0.0));
         let pan_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 15.0..=vr.max.y - 1.5).shrink2(vec2(1.5, 0.0));
-        let vol_text = crate::widgets::db_text(m.volume_db);
+        let display_db = crate::mix_window::mixer_display_volume_db(app, track, id);
+        let vol_text = crate::widgets::db_text(display_db);
         let vol = readout_button(
             &ui,
             vol_row,
@@ -876,9 +877,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             )
         });
         let alt = ui.input(|i| i.modifiers.alt);
-        if vol.clicked() && alt && m.volume_db.abs() > f32::EPSILON {
-            // Merged, so a reset during an automation pass joins the pass's undo step; the merge ends by itself on the next frame.
-            let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": 0.0}), &format!("fader:{}", id.0));
+        if vol.clicked() && alt && (display_db.abs() > f32::EPSILON || m.volume_db.abs() > f32::EPSILON) {
+            crate::mix_window::commit_volume(app, id, 0.0);
         }
         if let Some(resp) = &pan_resp
             && resp.clicked()
@@ -959,12 +959,11 @@ fn reset_pan(app: &mut SoundApp, track: &Track) {
 }
 
 /// The volume popup: a fader like the Mix window's, over a readout that takes a typed value.
-/// A drag is one undo step and goes through [`Gesture::Fader`], so Touch and Latch automation write it.
+/// A drag is one undo step and goes through [`crate::Gesture::Fader`], so Touch and Latch automation write it.
 fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     let t = Tokens::current();
     let id = track.id;
-    let db = track.mixer.volume_db;
-    let key = format!("fader:{}", id.0);
+    let db = crate::mix_window::mixer_display_volume_db(app, track, id);
     let (well, _) = ui.allocate_exact_size(vec2(56.0, 16.0), Sense::hover());
     crate::widgets::inset(ui.painter(), well, t.counter_bg);
     let readout_id = ui.scope_id().with(("io-vol", id.0));
@@ -981,14 +980,13 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
         },
     );
     if let Some(db) = typed {
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &key);
+        crate::mix_window::commit_volume(app, id, db);
     }
     ui.add_space(4.0);
     // ponytail: the fader is drawn, not focusable, so the keyboard sets the volume in the readout above it. Upgrade: arrow keys in `widgets::fader`.
     let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
     if let Some(moved) = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name)) {
-        app.gesture = Some(Gesture::Fader { track: id, start_db: db });
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": moved}), &key);
+        crate::mix_window::move_track_fader(app, id, db, moved);
     }
 }
 

@@ -13,6 +13,7 @@ mod fader_merge_full_history;
 mod float_source_preservation;
 mod folder_moves;
 mod freeze;
+mod groups_menu;
 mod heal_safety;
 mod hostile_files;
 mod hostile_params;
