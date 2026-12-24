@@ -565,6 +565,24 @@ fn import_surround_creates_a_matching_track() {
 }
 
 #[test]
+fn an_imported_file_gets_a_track_with_the_speakers_it_names() {
+    let imported = |mask: u32, channels: usize| {
+        let layout = craft_audio::ChannelLayout::from_mask_and_channels(mask, u16::try_from(channels).unwrap());
+        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 32]; channels] };
+        let bytes = craft_audio::encode(&buf, &EncodeOptions::default().with_layout(layout)).unwrap();
+        let mut e = Engine::default();
+        crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, None, 0).unwrap();
+        e.session().tracks[0].format
+    };
+    // A WAV file names one speaker per channel, except those of Ambisonics and the .6 beds.
+    for format in ChannelFormat::ALL.into_iter().filter(|f| f.channel_mask().count_ones() as usize == f.channels()) {
+        assert_eq!(imported(format.channel_mask(), format.channels()), format, "as a bounce in this format is written");
+    }
+    // 5.1 with its surrounds named as sides is no format of its own.
+    assert_eq!(imported(0x60F, 6), ChannelFormat::Surround51);
+}
+
+#[test]
 fn a_file_placed_on_a_new_track_gets_the_format_an_import_gives_it() {
     for channel_count in [1, 2, 6, 12] {
         let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 32]; channel_count] };

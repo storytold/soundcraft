@@ -199,8 +199,8 @@ pub(crate) fn stamp_at_rate(stamp: u64, file_rate: u32, session_rate: u32) -> u6
 pub struct DecodedImport {
     pub(crate) key: PathBuf,
     pub(crate) rate: u32,
-    /// The file's format and its time stamp at `rate`.
-    metadata: (FileFormat, u64),
+    /// The file's format, its time stamp at `rate`, and the format of a new track made for it.
+    metadata: (FileFormat, u64, ChannelFormat),
     pub(crate) audio: Arc<SourceAudio>,
     /// The file the session plays from instead of holding its audio: the imported file itself
     /// ([`decode_link`]), or its copy in a Media Folder ([`decode_into`]).
@@ -450,7 +450,7 @@ pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, fo
         Decoded::Failed(e) => e,
     })?;
     drop(bytes);
-    let time_reference = metadata(&info, rate).1;
+    let (_, time_reference, track_format) = metadata(&info, rate);
     let mut bwf = info.bwf.unwrap_or_default();
     bwf.time_reference = time_reference;
     let wave = craft_media_catalog::ManagedWave::new(file.file_stem().and_then(OsStr::to_str).unwrap_or("Audio"));
@@ -459,7 +459,7 @@ pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, fo
     Ok(DecodedImport {
         key: file_key(file),
         rate,
-        metadata: (FileFormat::Wav, time_reference),
+        metadata: (FileFormat::Wav, time_reference, track_format),
         audio,
         link: Some(link),
         copy: Some((folder.to_owned(), Arc::new(std::sync::Mutex::new(Some(copy))))),
@@ -491,8 +491,9 @@ pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) ->
     })
 }
 
-pub(super) fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat, u64) {
-    (FileFormat::of(info), info.bwf.as_ref().map_or(0, |b| stamp_at_rate(b.time_reference, info.sample_rate, rate)))
+pub(super) fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat, u64, ChannelFormat) {
+    let stamp = info.bwf.as_ref().map_or(0, |b| stamp_at_rate(b.time_reference, info.sample_rate, rate));
+    (FileFormat::of(info), stamp, file_track_format(info))
 }
 
 fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
@@ -830,10 +831,18 @@ pub(crate) fn new_track_format(channels: usize) -> ChannelFormat {
     }
 }
 
+/// The format of a new audio track made for a file: the one with exactly the speakers the file
+/// names, so that each channel plays on its own speaker, else the usual one for its channel count.
+fn file_track_format(info: &craft_audio::AudioInfo) -> ChannelFormat {
+    let channels = usize::from(info.channels);
+    let named = info.layout.mask().and_then(|mask| ChannelFormat::ALL.iter().find(|f| f.channels() == channels && f.channel_mask() == mask));
+    named.copied().unwrap_or_else(|| new_track_format(channels))
+}
+
 fn place_import(
     e: &mut Engine,
     name: &str,
-    metadata: (FileFormat, u64),
+    (format, time_reference, track_format): (FileFormat, u64, ChannelFormat),
     audio: Arc<SourceAudio>,
     path: Option<&str>,
     target: Option<TrackId>,
@@ -848,16 +857,16 @@ fn place_import(
     {
         return Err(EngineError::BadParams("file.import_audio".into(), "audio files go on audio tracks".into()));
     }
-    let src = add_source_audio(s, name, audio, path, metadata.0);
+    let src = add_source_audio(s, name, audio, path, format);
     if let Some(sx) = s.sources.last_mut() {
-        sx.time_reference = metadata.1;
+        sx.time_reference = time_reference;
     }
     let frames = s.source(src).map_or(0, |x| i64::try_from(x.frames).unwrap_or(0));
     let track = match target {
         Some(t) => t,
         None => {
             let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or("Audio").to_string();
-            let t = s.add_track(TrackKind::Audio, new_track_format(channels), Some(&stem));
+            let t = s.add_track(TrackKind::Audio, track_format, Some(&stem));
             crate::no_input::assign_first_input(s, t)
         }
     };
