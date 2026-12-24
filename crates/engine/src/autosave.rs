@@ -363,7 +363,8 @@ fn saved_name(file: &Path) -> Option<String> {
 }
 
 /// Open `left` as an unsaved version of the session it came from, with the takes of a recording
-/// that never finished placed as Stop would have. Save writes it back to the session's file only
+/// that never finished placed with every loop pass they reached (by the Stop's rule for a plan a
+/// Stop kept). Save writes it back to the session's file only
 /// when that file is strictly older than the autosave and still the length recorded with it; when
 /// it may have been saved since (or its length can't be told), the recovery has no file and Save
 /// asks where. Returns the media that couldn't be loaded.
