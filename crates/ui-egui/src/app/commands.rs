@@ -36,6 +36,13 @@ impl SoundApp {
     /// remembers its string for every caller, panel or automation alike (the parameter counts
     /// strings from 1, high E; the store from 0).
     fn note_fingering(&mut self, id: &str, params: &Value, v: &Value) {
+        if matches!(id, "midi.notes_paste" | "midi.notes_duplicate") {
+            let added = v["indices"].as_array().into_iter().flatten().filter_map(Value::as_u64);
+            if let Some(clip) = params["clip"].as_u64() {
+                self.midi.fingering.notes_added(self.engine.session(), soundcraft_model::ClipId(clip), added);
+            }
+            return;
+        }
         if !matches!(id, "midi.note_add" | "midi.fret_write") {
             return;
         }
@@ -257,6 +264,21 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
+        // The note and range edits (from their view or an agent) don't say where every note went: the selection then
+        // stays on the notes it can still tell by value. The roll's own edits then select what the command returns.
+        let by_value = matches!(
+            id,
+            "midi.notes_cut"
+                | "midi.notes_paste"
+                | "midi.notes_duplicate"
+                | "midi.notes_split"
+                | "midi.notes_join"
+                | "midi.notes_fix_overlaps"
+                | "midi.notes_set"
+                | "midi.range_cut"
+                | "midi.range_delete"
+                | "midi.range_insert"
+        );
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
@@ -308,7 +330,11 @@ impl SoundApp {
                     self.midi.band = None;
                 }
                 if let Some((clip, before)) = notes_before {
-                    midi_editor::follow_notes(self, clip, before.as_deref(), &v);
+                    if by_value {
+                        midi_editor::follow_notes_by_value(self, clip, before.as_deref());
+                    } else {
+                        midi_editor::follow_notes(self, clip, before.as_deref(), &v);
+                    }
                 }
                 self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {
