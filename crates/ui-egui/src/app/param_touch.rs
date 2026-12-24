@@ -801,4 +801,48 @@ mod tests {
         hand.lock().unwrap().open = false;
         assert_eq!(poll(&mut app).map(|p| p.0), Some(false), "closed in the middle of a move");
     }
+
+    /// Swapped with the plugin in front, a late plugin changes the delay before the slot, and one write may see both.
+    #[test]
+    fn swapped_inserts_keep_their_own_curves_when_the_delay_changes_too() {
+        for mode in ["touch", "latch", "write"] {
+            for (first, then) in [(0, 8), (8, 0), (4, 8), (8, 4)] {
+                let (mut app, kick, sec) = playing(mode);
+                let delay = |app: &mut SoundApp, d| {
+                    app.meter_snapshot.tracks.entry(kick).or_default().late.inserts[1] = if d == 0 { 0 } else { sec / d };
+                };
+                for i in 1..160 {
+                    app.run("automation.set_point", json!({"track": kick.0, "param": THRESHOLD, "at": i * sec / 10, "value": OLD})).unwrap();
+                }
+                app.run("mix.insert", json!({"track": kick.0, "slot": 0, "plugin": "compressor"})).unwrap();
+                app.run("automation.set_point", json!({"track": kick.0, "param": "plugin:a:threshold", "at": 12 * sec, "value": -5.0})).unwrap();
+                delay(&mut app, first);
+                turn(&mut app, kick, -20.0, true);
+                frames(&mut app, 20);
+                app.run("mix.insert_move", json!({"track": kick.0, "from": 0, "to": 1})).unwrap();
+                let own = lane(&app, kick, THRESHOLD);
+                delay(&mut app, then);
+                frames(&mut app, 4);
+                stop(&mut app);
+                assert_eq!(lane(&app, kick, THRESHOLD), own, "{mode}, {first} to {then}");
+            }
+        }
+    }
+
+    /// The delay grows by more than the ride has lasted: the old curve plays up to where the ride begins now.
+    #[test]
+    fn a_ride_moved_back_over_its_start_leaves_the_curve_before_it() {
+        for mode in ["touch", "latch", "write"] {
+            let (mut app, kick, sec) = playing(mode);
+            let grabbed = app.engine.transport.position;
+            turn(&mut app, kick, -20.0, true);
+            frames(&mut app, 2);
+            app.meter_snapshot.tracks.entry(kick).or_default().late.inserts[1] = sec / 4;
+            frames(&mut app, 10);
+            stop(&mut app);
+            for before in [sec / 5, sec / 2, sec] {
+                assert_eq!(at(&app, kick, grabbed - sec / 4 - before), OLD, "{mode}, {before}");
+            }
+        }
+    }
 }

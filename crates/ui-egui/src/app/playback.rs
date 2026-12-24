@@ -842,7 +842,8 @@ impl SoundApp {
             let Some(last) = self.write_pass.last.get(&key).copied() else { continue };
             let (t, param) = &key;
             let now = self.heard(*t, param, from);
-            if now == last {
+            // Another plugin came into the slot with its own lane.
+            if now == last || self.write_pass.lanes_moved.get(&key) != Some(&self.lanes_moved(*t, param)) {
                 continue;
             }
             let Some(p) = soundcraft_model::parse_auto_param(param) else { continue };
@@ -852,6 +853,15 @@ impl SoundApp {
             } else {
                 let clear = serde_json::json!({"track": t.0, "param": param, "start": now, "end": last.saturating_add(1)});
                 let _ = self.engine.execute_merged("automation.clear", &clear, PASS);
+                // Back over the ride's start: its pin to the old curve went with the rest.
+                if self.write_pass.began.get(&key).is_some_and(|began| now < *began) {
+                    if now > 0
+                        && let Some(curve) = self.curve_before(*t, param, now - 1)
+                    {
+                        self.put_point(*t, param, now - 1, curve, i64::MIN);
+                    }
+                    self.write_pass.began.insert(key.clone(), now);
+                }
                 self.put_point(*t, param, now, held, i64::MIN);
                 let old = self.write_pass.writing.get(&key).map(|l| l.points.clone()).unwrap_or_default();
                 for pt in old.iter().filter(|pt| pt.at > now && pt.at <= last) {
