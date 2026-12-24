@@ -1378,7 +1378,7 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
 /// its group whose automation is written along move from the level they play too.
 pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
     let levels: Vec<_> = if app.is_playing() {
-        ridden_members(app, id).map(|t| json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id)})).collect()
+        ridden_members(app, id).map(|t| json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})).collect()
     } else {
         Vec::new()
     };
