@@ -165,6 +165,23 @@ impl SoundApp {
         self.open_editor_now(at);
     }
 
+    /// A loaded preset gives its slots new instances, whose editors start closed: those open now open again.
+    pub(crate) fn reopen_loaded_editors(&mut self, id: &str, params: &Value) {
+        for at in self.engine.plugin_slots_moved(id, params) {
+            if self.player.as_ref().is_some_and(|p| p.editor_open(at.0, at.1)) {
+                self.reopening.push(self.deferred(at, false, false));
+            }
+        }
+    }
+
+    pub(crate) fn reopen_editors(&mut self) {
+        for d in std::mem::take(&mut self.reopening) {
+            if self.still_holds(&d) {
+                self.open_editor_now(d.key);
+            }
+        }
+    }
+
     /// Opens the editors that waited for the player to take the session, each only if its slot
     /// still has a window.
     pub(crate) fn open_pending_editors(&mut self) {
@@ -286,6 +303,7 @@ impl SoundApp {
     /// `at` no longer has a window: forget where it was opened from, and close the plugin's own
     /// editor, which belongs to that window.
     fn slot_left_window(&mut self, at: Slot) {
+        self.reopening.retain(|d| d.key != at);
         let focus = &mut self.ui.plugin_window_focus;
         focus.openers.retain(|(s, _)| *s != at);
         if focus.announce.as_ref().is_some_and(|(s, ..)| *s == at) {
