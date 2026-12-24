@@ -737,7 +737,7 @@ fn shuffle_room_keeps_gap_points_out_of_a_locked_clip() {
     };
     let points = |s: &Session, t: TrackId| s.track(t).unwrap().automation[0].points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>();
     let (mut s, t, _, d) = setup();
-    assert_eq!(shuffle_clips(&mut s, &[d], -4000, &[]), Ok(1));
+    assert_eq!(shuffle_clips(&mut s, &[d], -4000, &[]), Ok((1, 0)));
     assert_eq!(clips(&s, t)[2..], [(3000, 500, 0), (5000, 1000, 3000)]);
     assert_eq!(points(&s, t), [(5000, 0.9), (5500, 0.9)], "a move in from past the lock");
     let (mut s, t, b, _) = setup();
