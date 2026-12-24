@@ -65,7 +65,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | Plugin delay compensation | ✅ | ✅ | Bounces of a bus that an aux returns onto are compensated like the main mix (#246). |
 | Disk streaming of long sources | ✅ | 🟡 | Long PCM WAV and AIFF files at the session's rate play from disk, from the import on (`soundcraft_mix::StreamedAudio`). Compressed files and files at another rate are decoded whole into the `SourcePool` until the saved session is opened again |
 | Track count (Ultimate: 2,048 voices) | ✅ | unmeasured | No benchmark exists; add `cargo xtask bench` |
-| Real-time audio thread discipline | ✅ | ✅ | No blocking/allocation in steady state, audio-thread-aware logger |
+| Real-time audio thread discipline | ✅ | ✅ | No blocking/allocation in steady state, audio-thread-aware logger. On Windows (WASAPI) the audio threads ask for real-time priority |
 | Freeze / commit to save CPU | ✅ | 🟡 | `track.commit` renders; `track.freeze` only sets a flag (no CPU saved) |
 | GPU-accelerated UI | — | ✅ (wgpu/glow via eframe) | llvmpipe X11 issue #107 |
 
@@ -74,6 +74,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-23 | minor | Disk streaming of long sources: long WAV and AIFF files play from disk, imports included; compressed and converted files remain |
+| 2026-12-23 | minor | Windows (WASAPI): the audio threads ask for real-time priority, so a busy computer causes fewer dropouts (#3144) |
 | 2026-12-11 | minor | MIDI input devices can be switched off with `setup.midi_input_devices` as in Setup › Playback Engine (#1753) |
 | 2026-12-08 | minor | Latency reporting: the Playback Engine, `ui.audio_device` and `setup.playback_engine` show the input and output latency cpal reports; record offset compensation remains |
 | 2026-11-25 | minor | Choosing the playback and input device verified on macOS; the Playback Engine shows a choice made by command; buffer sizes 16–2048 verified on Core Audio; a size the driver does not take is reported with its range (#1757) |
