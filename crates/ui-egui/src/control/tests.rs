@@ -15,6 +15,8 @@ fn agent_ui_state_mutations_are_refused_at_every_command_entry_point() {
         ("engine.execute", json!({"command": "ui.set", "params": {"show_about": true}})),
         ("command", json!({"command": "ui.set", "params": {"show_about": true}})),
         ("ui.menu.invoke", json!({"id": "ui.set"})),
+        ("engine.execute", json!({"command": "ui.shortcut", "params": {"command": "session.save", "shortcut": null}})),
+        ("ui.menu.invoke", json!({"id": "ui.shortcut"})),
     ];
     for (method, params) in requests {
         let error = agent_refuses(method, &params, &scope).expect_err(method);
@@ -36,12 +38,46 @@ fn direct_agent_ui_set_is_refused_before_mutation() {
     assert_eq!(app.ui.show_about, show_about_before, "the denied patch does not alter local UI state");
 }
 
+/// A changed key is easy to miss, and the next press would run another command as the person's own.
+#[test]
+fn an_agent_cannot_change_the_persons_shortcuts() {
+    let mut app = app();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let params = json!({"command": "ui.shortcut", "params": {"command": "session.save", "shortcut": "Cmd+Alt+K"}});
+    let mut ask = |scope: Option<&Arc<AgentScope>>| {
+        let (reply, _receiver) = channel();
+        let req = match scope {
+            Some(scope) => ControlRequest::for_agent("engine.execute".into(), params.clone(), reply, Arc::clone(scope)),
+            None => ControlRequest::new("engine.execute", params.clone()).0,
+        };
+        let result = handle(&mut app, &egui::Context::default(), &req).expect("the method replies immediately");
+        (result["ok"].clone(), app.ui.shortcuts.is_changed("session.save"))
+    };
+    assert_eq!(ask(Some(&scope)), (json!(false), false));
+    assert_eq!(ask(None), (json!(true), true), "the person's own channel can");
+}
+
 #[test]
 fn local_ui_state_command_remains_available() {
     let mut app = app();
     let result = crate::menus::run_ui_command(&mut app, "ui.set", &json!({"show_about": true}));
     assert!(result.is_some_and(|result| result.is_ok()));
     assert!(app.ui.show_about);
+}
+
+#[test]
+fn inspecting_the_ui_tells_an_agent_nothing_of_where_drives_are_mounted() {
+    let mut app = app();
+    app.ui.media_catalog.mounts.insert(PathBuf::from("/media/drive/audio"), PathBuf::from("/media/drive"));
+    let ctx = egui::Context::default();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (reply, _receiver) = channel();
+    let agent = ControlRequest::for_agent("ui.inspect".into(), json!({}), reply, scope);
+    let seen = handle(&mut app, &ctx, &agent).expect("replies at once");
+    assert!(seen["result"]["ui"]["media_catalog"].get("mounts").is_none(), "{seen}");
+    let (own, _receiver) = ControlRequest::new("ui.inspect", json!({}));
+    let seen = handle(&mut app, &ctx, &own).expect("replies at once");
+    assert!(seen["result"]["ui"]["media_catalog"].get("mounts").is_some(), "the person's own channel sees it: {seen}");
 }
 
 /// A host frame with the given logical size and texture limit, native scale 1.0 and no events.
@@ -146,6 +182,36 @@ fn a_screenshot_completes_once_and_writes_one_file() {
     assert!(reply.try_recv().is_err(), "a late callback must not produce a second reply");
     assert_eq!(pending_shot_count(&a), 0);
     let _ = std::fs::remove_file(&path);
+}
+
+/// A capture taken before a bounce publishes is written when its file is not the one published, also for a
+/// client that may write only its own folder and read nothing: it can't be asked for again.
+#[test]
+fn a_capture_for_another_file_is_written_while_a_bounce_publishes() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    warm(&mut a, &ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let shot = dir.path().join("shot.png");
+    let reply = request(&mut a, Some(&shot));
+    let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let callback = take_callback(&out).expect("the request is issued from the UI pass");
+    let roots = AutomationRoots::new(&[], &[dir.path()]).unwrap().unwrap();
+    for pending in &mut a.pending_shots {
+        pending.roots = Some(roots.clone());
+    }
+    let mix = tempfile::tempdir().unwrap().keep().join("Mix.wav");
+    crate::bounce::start(&mut a, &json!({"path": mix, "start": 0, "end": 1024}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !a.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
+        assert!(a.bounce.is_some() && std::time::Instant::now() < deadline, "{}", a.ui.status);
+        crate::bounce::step(&mut a, &ctx);
+    }
+    callback.complete(Arc::new(ColorImage::filled([800, 600], Color32::RED)));
+    drain_screenshots(&mut a, &ctx);
+    let v = reply.try_recv().expect("one reply");
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(shot.exists());
 }
 
 /// A callback after the deadline sends a timeout and must not create the requested file.
