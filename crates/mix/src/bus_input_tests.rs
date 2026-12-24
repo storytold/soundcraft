@@ -231,3 +231,23 @@ fn committing_a_track_that_hears_a_bus_renders_its_clips() {
     assert!(committed.iter().flatten().any(|x| x.abs() > 0.05));
     assert_eq!(committed, render_track_pre_fader(&s, rec, ALL).audio);
 }
+
+/// A bounce names the plugins that dropped out of what is heard in it. A track that plays a bus lets hear what goes into it.
+#[test]
+fn a_plugin_that_drops_out_is_named_when_a_track_plays_its_bus() {
+    let Setup { mut s, rec, source, .. } = setup();
+    // More than a float can hold.
+    let loud = AudioBuffer { sample_rate: 48_000, channels: vec![vec![3e38; FRAMES]; 2] };
+    s.pool.insert(SourceId(900 + source.0), Arc::new(SourceAudio::new(loud)));
+    let mut gain = Insert::new("gain");
+    gain.params.insert("gain".into(), 24.0);
+    s.track_mut(source).unwrap().mixer.inserts[0] = Some(gain);
+    let named = |s: &Session| {
+        let mut render = RangeRender::new(s, None, ALL, 512);
+        while render.next_block(s).is_some() {}
+        render.failed_plugins(s)
+    };
+    assert_eq!(named(&s), [(source, 0)]);
+    s.track_mut(rec).unwrap().mixer.input_monitor = false;
+    assert_eq!(named(&s), [], "the track plays its clips");
+}
