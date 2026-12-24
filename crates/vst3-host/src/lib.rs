@@ -60,11 +60,13 @@ mod ffi;
 pub mod isolated;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin;
+mod preset;
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use plugin::Vst3Plugin;
+pub use preset::{PRESET_HEAD, preset_dirs, preset_is_for, preset_state};
 
 use soundcraft_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
@@ -182,6 +184,9 @@ mod api {
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
     }
+    pub fn set_system_folders(on: bool) {
+        registry::set_system_folders(on);
+    }
     pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
         registry::scan_paths(dirs)
     }
@@ -193,6 +198,9 @@ mod api {
     }
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
+    }
+    pub fn mono_to_stereo(id: &str) -> bool {
+        registry::mono_to_stereo(id)
     }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
@@ -252,6 +260,7 @@ mod api {
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
     }
+    pub fn set_system_folders(_on: bool) {}
     pub fn scan_paths(_dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
         Vec::new()
     }
@@ -263,6 +272,9 @@ mod api {
     }
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
         None
+    }
+    pub fn mono_to_stereo(_id: &str) -> bool {
+        false
     }
     pub fn shutdown() {}
 }
@@ -379,10 +391,18 @@ pub fn is_scanned() -> bool {
     api::is_scanned()
 }
 
-/// Adds a folder to the search path and merges its plugins into the cache. Returns how many plugins the files read
-/// hold (a file that changed while its code is loaded isn't read again, and isn't counted).
+/// Adds a folder to the search path and returns how many plugins the files read hold (a file that changed while its
+/// code is loaded isn't read again, and isn't counted). A cached scan takes the folder's plugins now; with none
+/// cached, every root is scanned now, this folder's files kept as just read.
 pub fn add_search_dir(dir: &Path) -> usize {
     api::add_search_dir(dir)
+}
+
+/// Whether scans read the machine's standard plugin folders (on by default). A test harness
+/// turns them off, so tests load only fixtures and the `..._PATH` folders, never the installed
+/// plugins; changing it forgets the cached scan.
+pub fn set_system_folders(on: bool) {
+    api::set_system_folders(on);
 }
 
 /// Scans the given folders without touching the cache.
@@ -449,6 +469,12 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
 }
 
+/// Whether a `vst3:<class id>` plugin turns a mono input into a stereo output. Learned with its
+/// [`plugin_info`]; false for one that can't be loaded.
+pub fn mono_to_stereo(id: &str) -> bool {
+    api::mono_to_stereo(id)
+}
+
 /// Whether this thread may ask a VST3 plugin to turn text into a value. The plugin's parser is
 /// main-thread only (`IEditController::getParamValueByString`), so elsewhere the answer is always "no value".
 pub fn param_text_on_this_thread() -> bool {
@@ -496,6 +522,8 @@ mod tests {
 
     #[test]
     fn garbage_files_are_errors_not_crashes() {
+        // The unknown ids below are looked up by a scan: of the test folders only.
+        set_system_folders(false);
         let d = std::env::temp_dir().join(format!("soundcraft-vst3-garbage-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let arch = if cfg!(target_os = "macos") {

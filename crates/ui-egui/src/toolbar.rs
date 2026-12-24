@@ -23,27 +23,20 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, t.toolbar_bg);
-    ui.add_space(4.0);
-    // Solid bar: it takes its own strip under the groups instead of floating over their bottom row.
-    // ponytail: HEIGHT (4 + 64 + the 10 pt bar) is sized for it by hand; taller groups would clip it.
-    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-    egui::ScrollArea::horizontal()
-        .id_salt("edit_toolbar_scroll")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                edit_modes(app, ui);
-                zoom_group(app, ui);
-                tools(app, ui);
-                counters(app, ui);
-                grid_nudge(app, ui);
-                transport(app, ui);
-                tempo_meter(app, ui);
-                output_meter(app, ui);
-            });
-        });
+    // craft-ui's tool bar: the toolbar role and name, and a row too long for the window scrolls under an overlay bar.
+    use craft_ui::bars::{Bar, BarKind};
+    use craft_ui::contract::ShowContainer as _;
+    Bar::new(crate::localization::text("Edit toolbar"), BarKind::Tool).show(ui, |ui, _| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        edit_modes(app, ui);
+        zoom_group(app, ui);
+        tools(app, ui);
+        counters(app, ui);
+        grid_nudge(app, ui);
+        transport(app, ui);
+        tempo_meter(app, ui);
+        output_meter(app, ui);
+    });
 }
 
 struct ModeCellState {
@@ -772,6 +765,10 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
     });
 }
 
+/// How far beside a small key a press still counts: craft-ui's bar takes it there, where egui alone would give a near miss
+/// to the key.
+const NEAR: f32 = 4.0;
+
 /// Count-off, meter and tempo readouts; the tempo value edits the event at or before the playhead.
 fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
@@ -784,7 +781,7 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(150.0, 64.0), Sense::hover());
     ui.painter().rect(r, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
     let co = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 6.0), vec2(64.0, 15.0));
-    let resp = ui.interact(co, ui.scope_id().with("countoff"), Sense::click());
+    let resp = ui.interact(co.expand(NEAR), ui.scope_id().with("countoff"), Sense::click());
     key(ui.painter(), co, &resp, if countoff { t.mode_on } else { t.counter_off });
     ui.painter().text(
         co.center(),
@@ -811,7 +808,7 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
     tap_key(app, ui, Rect::from_min_size(pos2(r.min.x + 76.0, r.min.y + 25.0), vec2(28.0, 13.0)));
     let clk = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 40.0), vec2(18.0, 18.0));
     icons::draw(ui.painter(), clk, "click", if click { t.counter_text } else { t.text_dim });
-    if ui.interact(clk, ui.scope_id().with("click"), Sense::click()).on_hover_text(crate::localization::text("Click")).clicked() {
+    if ui.interact(clk.expand(NEAR), ui.scope_id().with("click"), Sense::click()).on_hover_text(crate::localization::text("Click")).clicked() {
         let _ = app.run("options.click", json!({}));
     }
 }
@@ -821,7 +818,9 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
 fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     let t = Tokens::current();
     let w = ui.painter().layout_no_wrap(format!("{bpm:.4}"), mono(11.0), t.counter_text).size().x;
-    let rect = Rect::from_min_max(pos2(right - w - 4.0, y - 8.0), pos2(right + 4.0, y + 8.0));
+    // Up to the group's edge: craft-ui's bar takes a press just beside a field, which egui alone would give to the field,
+    // and a selection often starts right of the last digit.
+    let rect = Rect::from_min_max(pos2(right - w - 8.0, y - 10.0), pos2(right + 8.0, y + 10.0));
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     c.style_mut().override_font_id = Some(mono(11.0));
     let v = c.visuals_mut();
@@ -851,7 +850,9 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
 /// clicks (`event.tap_tempo`).
 fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     let t = Tokens::current();
-    let resp = ui.interact(rect, ui.scope_id().with("tap_tempo"), Sense::click());
+    // Not further down: the tempo field starts right below, and a press there is no tap.
+    let hit = Rect::from_min_max(rect.min - vec2(NEAR, 3.0), rect.max + vec2(NEAR, 0.0));
+    let resp = ui.interact(hit, ui.scope_id().with("tap_tempo"), Sense::click());
     key(ui.painter(), rect, &resp, t.counter_off);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::localization::text("Tap"), bold(10.0), t.mode_off_text);
     // Keyboard users see which control Enter will activate, as on the other toolbar keys.
