@@ -228,6 +228,11 @@ impl PartsMaker {
         self.slots.len()
     }
 
+    /// The engine may not have taken the last parts' larger tables: the next ones bring them again.
+    pub fn forget_room(&mut self) {
+        self.room = Room::default();
+    }
+
     /// What an engine at `sample_rate` and blocks of `max_block` needs to go on to `s`, with the plugins the host made
     /// for it, and this maker once `s` was sent. `None` when the structure stays the same, there are no such plugins,
     /// and none is to be taken out of service ([`MixEngine::unload`]).

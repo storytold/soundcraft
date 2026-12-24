@@ -148,12 +148,18 @@ impl MeterSnapshot {
     }
 
     /// Take in the empty entries of new tracks, made ahead in a map with room for every track. `new` is left with the
-    /// map it replaced.
+    /// map it replaced, and with the entries of tracks that had one already.
     fn expect(&mut self, new: &mut HashMap<TrackId, StripMeter>) {
         if new.capacity() > self.tracks.capacity() {
             std::mem::swap(&mut self.tracks, new);
         }
-        self.tracks.extend(new.drain());
+        new.retain(|id, m| {
+            let known = self.tracks.contains_key(id);
+            if !known {
+                self.tracks.insert(*id, std::mem::take(m));
+            }
+            known
+        });
     }
 }
 
@@ -345,9 +351,8 @@ impl Player {
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
         let side_rate = session.sample_rate.as_f64() as f32;
         let new_side = |garbage: Receiver<Vec<Box<dyn Plugin>>>| {
-            let mut side = Side::new(side_rate, garbage);
-            side.gone_tracks(&session);
-            Arc::new(Mutex::new(side))
+            // It learns of the opening session, its tracks included, when `with_generations` publishes it.
+            Arc::new(Mutex::new(Side::new(side_rate, garbage)))
         };
         match open_device(want, want_ch, cfg) {
             Ok((device, config, format, name, buffer_range, host_name)) => {

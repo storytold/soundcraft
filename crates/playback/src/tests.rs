@@ -4350,3 +4350,119 @@ fn the_last_of_two_edits_has_room_for_the_plugins_of_both() {
     let went = last.lock().unwrap().synced_retired.len();
     assert!(went > 1 && went <= room, "{went} plugins in a list for {room}");
 }
+
+/// The meters of the opening session's tracks are made ahead too, not at the first block that plays.
+#[test]
+fn a_new_player_has_meters_for_the_opening_session() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let p = Player::new(Arc::new(s));
+    let has_it = || p.shared.meters.lock().unwrap().tracks.contains_key(&track);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !has_it() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(has_it());
+}
+
+/// Two edits while the UI reads the meters: the second waits, and the tracks of both get the entries made for them.
+#[test]
+fn meters_of_two_edits_all_arrive_once_the_ui_lets_go() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let shared = test_shared();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(Session::default()), 48_000.0, gtx);
+    let mut s = Session::default();
+    let gone = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut [0.0; 2048], 2);
+    s.tracks.clear();
+    let first = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    let waiting = side.last_publication().unwrap();
+    let held = shared.meters.lock().unwrap();
+    st.fill(&mut [0.0; 2048], 2);
+    let second = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    st.fill(&mut [0.0; 2048], 2);
+    drop(held);
+    {
+        // The entries are in a slot that is in use just now: none are made here in the meantime.
+        let _slot = waiting.lock().unwrap();
+        st.fill(&mut [0.0; 2048], 2);
+        assert!(!shared.meters.lock().unwrap().tracks.contains_key(&first));
+    }
+    let made = waiting.lock().unwrap().meters[1][&first].peaks.as_ptr();
+    st.fill(&mut [0.0; 2048], 2);
+    let shown = shared.meters.lock().unwrap();
+    assert!(!shown.tracks.contains_key(&gone) && shown.tracks.contains_key(&second));
+    assert_eq!(shown.tracks[&first].peaks.as_ptr(), made, "the entry made ahead, not a copy");
+}
+
+/// A track that has an entry already keeps one, and the other goes back instead of being freed here.
+#[test]
+fn a_meter_entry_there_already_is_handed_back() {
+    let (id, entry) = (TrackId(7), || HashMap::from([(TrackId(7), Default::default())]));
+    let mut shown = MeterSnapshot { tracks: entry(), ..Default::default() };
+    let mut new = entry();
+    shown.expect(&mut new);
+    assert!(shown.tracks.contains_key(&id) && new.contains_key(&id));
+}
+
+/// The engine refuses offers beyond those it keeps, with their larger tables: the next edit brings them again.
+#[test]
+fn larger_tables_of_a_refused_offer_come_again() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+    let mut s = Session::default();
+    let mut add = |tracks: usize| {
+        for _ in 0..tracks {
+            s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        }
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        s.tracks.len()
+    };
+    for _ in 0..soundcraft_mix::MAX_OFFERS {
+        add(1);
+    }
+    add(100);
+    st.fill(&mut [0.0; 2048], 2);
+    let tracks = add(1);
+    st.fill(&mut [0.0; 2048], 2);
+    assert!(st.mix.meters.capacity() >= 2 * tracks, "{} for {tracks} tracks", st.mix.meters.capacity());
+}
+
+/// The slot is in use just when the retired plugins should go back in it: the next edit takes them, and its own too.
+#[test]
+fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+    let mut s = Session::default();
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.tracks[0].mixer.inserts[0] = Some(Insert::new("compressor"));
+    s.tracks[0].mixer.inserts[1] = Some(Insert::new("eq_7band"));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    st.fill(&mut [0.0; 2048], 2);
+    s.tracks[0].mixer.inserts[0] = None;
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    let busy = side.last_publication().unwrap();
+    st.before_publication_sync = Some(Box::new(move || std::mem::forget(busy.lock())));
+    st.fill(&mut [0.0; 2048], 2);
+    st.before_publication_sync = None;
+    s.tracks[0].mixer.inserts[1] = None;
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    st.fill(&mut [0.0; 2048], 2);
+    let last = side.last_publication().unwrap();
+    let last = last.lock().unwrap();
+    assert_eq!((last.left_retired.len(), last.synced_retired.len()), (1, 1));
+}
