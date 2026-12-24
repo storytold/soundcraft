@@ -1323,10 +1323,10 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.move_to_new_folder", p)?;
     let name = str_param(p, "name").map(str::to_string);
     let s = e.session_mut();
-    // A folder keeps its own members, also when some of them are selected with it.
-    let roots = root_tracks(s, tracks.clone());
-    // Folders that hold each other, from a damaged session, have no root: they all move.
-    let tracks = if roots.is_empty() { tracks } else { roots };
+    // A folder keeps its own members, also when some of them are selected with it. Folders that hold each other, from a
+    // damaged session, are inside one another, so neither one carries the other: all the selected ones move.
+    let tracks: Vec<TrackId> =
+        tracks.iter().copied().filter(|track| !tracks.iter().any(|root| in_folder(s, *track, *root) && !in_folder(s, *root, *track))).collect();
     let first_idx = tracks.iter().filter_map(|t| s.track_index(*t)).min().unwrap_or(0);
     // Surround tracks keep their channels on the way through: the folder has their format, or the main output's when it
     // differs between the tracks. The mix goes there anyway, while one of the others may lack a channel.

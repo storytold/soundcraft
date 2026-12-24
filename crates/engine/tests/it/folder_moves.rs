@@ -238,6 +238,19 @@ fn moving_one_folder_of_a_cycle_leaves_the_other_folders_members_in_it() {
 }
 
 #[test]
+fn folders_that_hold_each_other_all_move_into_a_new_folder_with_the_rest() {
+    let mut e = session();
+    let mut cyclic = e.session().clone();
+    let (f1, f2) = (id(&e, "Folder 1"), id(&e, "Folder 2"));
+    cyclic.track_mut(f1).unwrap().folder = Some(f2);
+    cyclic.track_mut(f2).unwrap().folder = Some(f1);
+    e.replace_session(cyclic);
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["Folder 1", "Folder 2", "T1", "T3"], "name": "New"})).unwrap();
+    assert_eq!(["Folder 1", "Folder 2", "T1", "T3"].map(|t| parent(&e, t).unwrap()), ["New", "New", "Folder 1", "New"]);
+    assert_blocks_whole(&e);
+}
+
+#[test]
 fn a_duplicated_folder_lands_after_its_members() {
     let mut e = session();
     e.execute("track.duplicate", &json!({"tracks": ["Folder 1"]})).unwrap();
