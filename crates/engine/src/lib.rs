@@ -84,6 +84,13 @@ const MAX_JOURNAL_ENTRIES: usize = 10_000;
 /// control channel cannot keep a huge blob alive for the life of the process.
 const MAX_JOURNAL_ENTRY_BYTES: usize = 64 * 1024; // 64 KiB
 
+/// Registers the calling thread as the UI thread for third-party plugin callbacks. Call it at
+/// the start of `main`, before plugins are scanned or instantiated; offline renders driven on
+/// that thread can then deliver UI-thread plugin messages between blocks.
+pub fn register_plugin_ui_thread() {
+    soundcraft_vst3_host::register_ui_thread();
+}
+
 /// Shuts the third-party plugin hosts down, running the module exit of every plugin binary they
 /// loaded. Call it at the end of `main`, once every plugin instance (mixer, player) is gone: a
 /// plugin that has been used can crash when its module exit only runs from an exit handler. It also
@@ -189,6 +196,11 @@ pub struct Clipboard {
     /// whereas merging materializes only its selected MIDI events, even after a tempo change.
     pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
     pub automation: Vec<Vec<soundcraft_model::AutomationLane>>,
+    /// Per track, the curve of each lane with breakpoints as it played over the copied range, its
+    /// edge values included (Cut and Copy only). Automation Follows Edit pastes it outside Shuffle;
+    /// Shuffle pastes and the other automation pastes use `automation`, which holds only the
+    /// breakpoints inside the range.
+    pub automation_curves: Vec<Vec<soundcraft_model::AutomationLane>>,
     /// Copy Special › Clip Gain: per track, (offset from the copied range start, dB) breakpoints.
     pub clip_gain: Vec<Vec<(Samples, f32)>>,
     /// Copy Special › Clip Effects: clip-effect settings (`param` → value) of the first copied clip.
@@ -483,6 +495,8 @@ struct MergeStart {
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
 const MAX_OFFERED_IMPORTS: usize = 4;
 
+pub use cmd::midi_clipboard::NoteClipboard;
+
 /// Where send slot 0 sits in [`StateGenerations`]: past every plugin slot, below `soundcraft_mix::INSTRUMENT_SLOT`.
 const SEND_GENERATION_BASE: usize = 1 << 20;
 
@@ -507,6 +521,7 @@ pub struct Engine {
     next_state_gen: u64,
     pub history_limit: usize,
     pub clipboard: Clipboard,
+    pub note_clipboard: NoteClipboard,
     pub transport_requests: Vec<TransportRequest>,
     pub transport: TransportStatus,
     /// The host plays live notes on an audio output: a window with an open device, not the silent
@@ -525,6 +540,8 @@ pub struct Engine {
     dirty: bool,
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
+    /// Whether the session's file no longer holds `saved`: a command replaced it with something else.
+    file_replaced: bool,
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
@@ -653,13 +670,22 @@ impl ZoomFit {
 /// fitted height goes back; one the user set by hand while the toggle was on stays.
 fn open_with_zoom_toggle_off(s: &mut Session) {
     let Some(back) = s.edit.zoom_toggle.take() else { return };
-    s.edit.zoom.samples_per_px = back.samples_per_px.clamp(0.25, 1_000_000.0);
-    s.edit.zoom.scroll = back.scroll.clamp(0, soundcraft_time::MAX_POSITION);
+    // [`open_with_view_in_range`] runs next, so these need no limits of their own.
+    (s.edit.zoom.samples_per_px, s.edit.zoom.scroll) = (back.samples_per_px, back.scroll);
     for (id, h) in back.heights {
         if let Some(t) = s.track_mut(id).filter(|t| matches!(t.height, TrackHeight::Fit(_))) {
             t.height = h;
         }
     }
+}
+
+/// A session opens at a zoom and scroll the view commands could have set. A damaged file can hold
+/// others: far zoomed out, every clip falls on the same pixel, and at no height waveforms are flat.
+fn open_with_view_in_range(s: &mut Session) {
+    let z = &mut s.edit.zoom;
+    z.samples_per_px = z.samples_per_px.clamp(cmd::view::MIN_SPP, cmd::view::MAX_SPP);
+    z.waveform_zoom = z.waveform_zoom.clamp(cmd::view::MIN_WAVEFORM_ZOOM, cmd::view::MAX_WAVEFORM_ZOOM);
+    z.scroll = z.scroll.clamp(0, soundcraft_time::MAX_POSITION);
 }
 
 /// Options > Monitor Input on Record-Enabled Tracks always starts off: a saved "on" is ignored,
@@ -696,6 +722,7 @@ impl Engine {
         no_input::upgrade_legacy_inputs(&mut session);
         folders::normalize_folder_order(&mut session);
         open_with_zoom_toggle_off(&mut session);
+        open_with_view_in_range(&mut session);
         open_with_armed_input_monitoring_off(&mut session);
         let doc = Arc::new(session);
         Engine {
@@ -713,6 +740,7 @@ impl Engine {
             next_state_gen: 1,
             history_limit: 200,
             clipboard: Clipboard::default(),
+            note_clipboard: NoteClipboard::default(),
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
             live_audio: false,
@@ -721,6 +749,7 @@ impl Engine {
             path: None,
             revision: 1,
             dirty: false,
+            file_replaced: false,
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
@@ -886,6 +915,13 @@ impl Engine {
         Arc::make_mut(&mut self.doc)
     }
 
+    /// The versions of the session Undo and Redo can bring back.
+    pub(crate) fn past_sessions(&mut self) -> impl Iterator<Item = &mut Arc<Session>> {
+        let displaced =
+            self.merge_start.iter_mut().flat_map(|m| m.redo.iter_mut().chain(&mut m.evicted).chain(m.undo_before_zoom_cancel.iter_mut().flatten()));
+        self.undo.iter_mut().chain(&mut self.redo).chain(displaced).map(|entry| &mut entry.doc)
+    }
+
     /// Changes what media is online, in the session and in every version of it Undo, Redo and the
     /// saved state hold: a recording found after the fact is not an edit, and undoing one must not
     /// lose it again.
@@ -899,10 +935,8 @@ impl Engine {
             true
         };
         let clean = Arc::ptr_eq(&self.saved, &self.doc);
-        let displaced =
-            self.merge_start.iter_mut().flat_map(|m| m.redo.iter_mut().chain(&mut m.evicted).chain(m.undo_before_zoom_cancel.iter_mut().flatten()));
-        for entry in self.undo.iter_mut().chain(&mut self.redo).chain(displaced) {
-            update(&mut entry.doc);
+        for doc in self.past_sessions() {
+            update(doc);
         }
         let changed = update(&mut self.doc);
         if clean {
@@ -930,6 +964,7 @@ impl Engine {
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
+        open_with_view_in_range(&mut s);
         open_with_armed_input_monitoring_off(&mut s);
         if s.edit.link_timeline_edit {
             s.edit.timeline_selection = s.edit.selection;
@@ -955,6 +990,7 @@ impl Engine {
         self.file_audio.borrow_mut().clear();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
+        self.file_replaced = false;
         self.serial = next_session_serial();
     }
 
@@ -979,8 +1015,12 @@ impl Engine {
     }
 
     /// Whether the document changed since it was opened or saved. Selecting, locating and zooming
-    /// don't count, and undoing back to the saved state makes it clean again.
+    /// don't count, and undoing back to the saved state makes it clean again, unless its file was
+    /// replaced since ([`Self::wrote_other_session`]).
     pub fn is_dirty(&self) -> bool {
+        if self.file_replaced {
+            return true;
+        }
         if !self.dirty {
             return false;
         }
@@ -992,8 +1032,19 @@ impl Engine {
         self.dirty_at.set((self.revision, dirty));
         dirty
     }
+    /// Call after writing something other than this whole session to `file`. If that is the file
+    /// this session was opened from or saved to, only a save brings the rest back.
+    /// In the browser a save is a download, which replaces nothing.
+    pub(crate) fn wrote_other_session(&mut self, file: &std::path::Path) {
+        if !cfg!(target_arch = "wasm32") && self.path.as_ref().is_some_and(|own| io::same_path(std::path::Path::new(own), file)) {
+            self.file_replaced = true;
+            // (the app autosaves on a new revision)
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
     pub fn mark_clean(&mut self) {
         self.dirty = false;
+        self.file_replaced = false;
         self.saved = Arc::clone(&self.doc);
     }
 
@@ -1091,6 +1142,13 @@ impl Engine {
     /// command itself would refuse.
     pub fn plugin_slots_moved(&self, id: &str, params: &serde_json::Value) -> Vec<(TrackId, usize)> {
         cmd::plugin_slots_moved(self, id, params)
+    }
+
+    /// The plugin slots whose plugins command `id` would copy, replace or remove with `params`
+    /// without moving them, so a host can store their live state first: a copy is made from it, and
+    /// Undo brings a replaced or removed plugin back with it. Empty for any other command.
+    pub fn plugin_slots_taken(&self, id: &str, params: &serde_json::Value) -> Vec<(TrackId, usize)> {
+        cmd::plugin_slots_taken(self, id, params)
     }
 
     /// The documents other than the live one that can still come back: those Undo and Redo hold
@@ -1346,6 +1404,14 @@ impl Engine {
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
         let messages_total = self.messages_total;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
+        // Asking for the document copies it, so a command that then finds nothing to do leaves an equal copy. That is no
+        // change: its step would undo nothing, and making it would drop Redo. A plug-in given its state anew is one.
+        // A drag that goes on drops the step of each tick itself, so its many ticks are spared the comparison. A new
+        // selection is found first, before the tracks of a long session are gone through.
+        let copied = !Arc::ptr_eq(&before, &self.doc);
+        if copied && !self.merge_continuing && Arc::ptr_eq(&gens, &self.state_gens) && before.edit == self.doc.edit && before == self.doc {
+            self.doc = Arc::clone(&before);
+        }
         let result = match result {
             Ok(r) => r,
             Err(p) => {
@@ -1367,8 +1433,9 @@ impl Engine {
                 .transport_requests
                 .get(side_effects.2.len()..)
                 .is_some_and(|new| new.iter().any(|r| matches!(r, TransportRequest::Locate(_) | TransportRequest::ReturnToZero)));
-        if !Arc::ptr_eq(&before, &self.doc) && !locates {
-            // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends.
+        if copied && !locates {
+            // Only a command that asks for the document ends a gesture, so Stop doesn't split the pass it ends. One that
+            // left it equal does too: it is in the journal, and a cancel must not go back to before it.
             self.merge_key = None;
             self.merge_start = None;
         }
@@ -2041,6 +2108,39 @@ mod merge_tests {
         assert_eq!(e.journal, journal, "the cancelled ticks are still journaled");
     }
 
+    /// Another command between two ticks ends the gesture, also when it sets what is set already: a cancel goes back to
+    /// that command, and so does a replay of the journal.
+    #[test]
+    fn a_command_that_changes_nothing_still_ends_a_gesture() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        e.execute("mix.volume", &json!({"track": t.0, "db": -2.0})).unwrap();
+        let journal = e.journal.clone();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        assert!(e.cancel_merge("fader"));
+        assert_eq!((volume(&e, t), &e.journal), (-2.0, &journal));
+    }
+
+    /// A tick that sets what is set already is no step of its own: not as the first one of a drag, which leaves Redo
+    /// alone, nor later, where the drag goes on and its cancel still goes back to the start.
+    #[test]
+    fn a_tick_that_changes_nothing_is_no_step() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.volume", &json!({"track": t.0, "db": -1.0})).unwrap();
+        e.execute("mix.mute", &json!({"track": t.0})).unwrap();
+        assert!(e.undo());
+        let steps = e.undo_history();
+        let mut tick = |db: f64| {
+            e.execute_merged("mix.volume", &json!({"track": t.0, "db": db}), "fader").unwrap();
+            (e.undo_history().len() - steps.len(), e.can_redo())
+        };
+        assert_eq!([-1.0, -2.0, -2.0, -3.0].map(&mut tick), [(0, true), (1, false), (1, false), (1, false)]);
+        assert!(e.cancel_merge("fader"));
+        assert_eq!((volume(&e, t), e.undo_history(), e.can_redo()), (-1.0, steps, true));
+    }
+
     /// A gesture whose ticks run different commands leaves none of them in the journal when it
     /// is cancelled.
     #[test]
@@ -2195,6 +2295,33 @@ mod dirty_tests {
                 assert!(e.undo.len() + e.redo.len() <= limit);
             }
             assert!(!e.redo());
+        }
+    }
+
+    /// A command that finds nothing to do, or sets what is set already, is no step: Undo would undo nothing, and
+    /// what Redo could bring back would be gone.
+    #[test]
+    fn a_command_that_changes_nothing_leaves_undo_and_redo_alone() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("edit.select", &json!({"tracks": ["Kick"], "start": 0, "end": 48_000})).unwrap();
+        e.execute("mix.volume", &json!({"track": "Kick", "db": -3.0})).unwrap();
+        e.execute("mix.mute", &json!({"track": "Kick"})).unwrap();
+        assert!(e.undo());
+        let steps = e.undo_history();
+        for (id, params) in [
+            ("clip.ungroup_all", json!({})),
+            ("edit.clear_clip_gain", json!({})),
+            ("edit.clear_all_automation", json!({})),
+            ("event.remove_duplicate_notes", json!({})),
+            ("mix.clear_mutes", json!({})),
+            ("mix.volume", json!({"track": "Kick", "db": -3.0})),
+            ("track.remove_from_folder", json!({})),
+        ] {
+            let before = e.session_arc();
+            e.execute(id, &params).unwrap();
+            assert_eq!(e.session_arc(), before, "{id} changed the session");
+            assert_eq!(e.undo_history(), steps, "{id} left a step");
+            assert!(e.can_redo(), "{id} dropped Redo");
         }
     }
 
