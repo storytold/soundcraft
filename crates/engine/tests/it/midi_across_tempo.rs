@@ -371,3 +371,24 @@ fn a_midi_clip_nudged_in_shuffle_keeps_its_notes_at_a_slower_tempo() {
     let there = clips(&e, SLOW);
     assert_eq!((there.len(), heard(&e, &there)), (1, 4));
 }
+
+/// Copies that reach a locked clip or end before it leave its volume alone, and bring along the ride that goes over both of them.
+#[test]
+fn two_copies_before_a_locked_clip_keep_their_ride_and_its_volume() {
+    for held in [3, 4, 6].map(|second| SLOW + second * SECOND) {
+        let (mut e, both) = two_bars(false);
+        e.execute("event.tempo", &json!({"bpm": 120, "at": SLOW})).unwrap();
+        e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+        for (at, db) in [(0, -12.0), (4 * SECOND - 1, -4.0), (4 * SECOND, -20.0)] {
+            e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+        }
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": held, "length": SECOND})).unwrap();
+        e.execute("clip.edit_lock", &json!({"clips": [clips(&e, held)[0].id]})).unwrap();
+        e.execute("edit.move_clips", &json!({"clips": both, "by": SLOW, "copy": true})).unwrap();
+        let track = e.session().track_by_name("Keys").unwrap();
+        let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+        let at = |second: i64| volume.value_at(SLOW + second * SECOND, 0.0).round();
+        assert_eq!([at(0), at(1), at(2)], [-12.0, -10.0, -8.0], "locked at {held}: the copies");
+        assert_eq!([held, held + SECOND - 1].map(|at| volume.value_at(at, 0.0).round()), [-20.0; 2], "locked at {held}: the locked clip");
+    }
+}

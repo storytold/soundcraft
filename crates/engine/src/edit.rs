@@ -1717,8 +1717,12 @@ pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return (Vec::new(), 0);
     }
+    // On a track with a locked clip each copy gets its curve with the edges, as after a move: what the locked clip plays at
+    // stays, also behind the copies.
+    let held: HashSet<TrackId> = s.tracks.iter().filter(|t| t.clips().iter().any(locked)).map(|t| t.id).collect();
     // Read every point before any lands, so one copy's automation never picks up another's.
-    let mut points: Vec<Vec<(AutoParam, AutomationPoint)>> = placed.iter().map(|(t, _, c)| copy_automation(s, *t, c.range())).collect();
+    let mut points: Vec<Vec<(AutoParam, AutomationPoint)>> =
+        placed.iter().map(|(t, d, c)| if held.contains(d) { copy_curves(s, *t, c.range()) } else { copy_automation(s, *t, c.range()) }).collect();
     let mut out = Vec::with_capacity(placed.len());
     for ((_, d, c), points) in placed.iter_mut().zip(&mut points) {
         c.id = crate::clip_effects::id_for_copy(s, c.id);
@@ -1732,9 +1736,7 @@ pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     let mut left_out = LeftOut::new();
     for ((t, d, c), pts) in placed.iter().zip(&mut points) {
         leave_out(s, (*t, *d), pts, &mut left_out);
-        // Beside a locked clip each part of the copy gets its curve with the edges, as after a move: what the locked clip
-        // plays at stays.
-        if unlocked_spans(s, *d, c.start, c.end()) != [(c.start, c.end())] {
+        if held.contains(d) {
             for lane in pts.chunk_by(|a, b| a.0 == b.0) {
                 let curve: Vec<_> = lane.iter().map(|(_, p)| *p).collect();
                 write_curve_unlocked(s, *d, &lane[0].0, c.start, c.length, &curve, &HashSet::new());
@@ -1751,6 +1753,14 @@ pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     }
     put_clips(s, placed.into_iter().map(|(_, d, c)| (d, c)).collect());
     (out, left_out.len())
+}
+
+/// [`copy_automation`] with the values the same lanes have at the edges of `range`.
+fn copy_curves(s: &Session, track: TrackId, range: Range) -> Vec<(AutoParam, AutomationPoint)> {
+    let points = copy_automation(s, track, range);
+    let lanes = s.track(track).map(|t| t.automation.as_slice()).unwrap_or_default();
+    let curves = lanes.iter().filter(|l| points.iter().any(|(param, _)| *param == l.param));
+    curves.flat_map(|l| curve_over(l, range.start, range.end).into_iter().map(|p| (l.param.clone(), p))).collect()
 }
 
 /// With Automation Follows Edit, the points under `range` on a track, timed from its start, left
