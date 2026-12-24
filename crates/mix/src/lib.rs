@@ -74,6 +74,8 @@ mod live_midi;
 mod meter;
 mod midi;
 mod offline;
+#[cfg(not(target_arch = "wasm32"))]
+mod overview;
 mod pan;
 mod routing;
 mod send_automation;
@@ -99,16 +101,18 @@ pub use meter::{Late, Loudness, StripMeter};
 pub use midi::{delayed_tick, rtp_delay};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
-    MAX_RENDER_SAMPLES, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range, render_track_pre_fader,
+    MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range, render_track_pre_fader,
     source_channels,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use overview::{BuiltOverview, Keep, OverviewStore};
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 use routing::{processing_order, solo_muted_tracks, structure_fingerprint};
 pub use routing::{reads_bus, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
-pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_mono};
+pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
 pub use stream::{
     OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, StreamedAudio, cue_streams, open_streamed, open_streamed_until, read_failures,
     read_failures_by_source, read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures,
@@ -193,6 +197,10 @@ pub struct MixEngine {
     /// Snapshot key of the session the strips/order were synced to.
     synced: (usize, usize, usize),
     order: Vec<usize>,
+    /// Snapshot key of the session `order` was worked out for. Every edit sent to playback re-syncs
+    /// (see [`MixEngine::adopt`]), on the audio thread: one that leaves the session's structure
+    /// alone (a fader or a knob) keeps the order it has instead of allocating a new one.
+    ordered: (usize, usize, usize),
     /// Whether the solo mutes each track of the session in this block.
     solo_muted: Vec<bool>,
     /// Current total compensation delay (samples) of the main mix: the slowest track and aux
@@ -291,6 +299,7 @@ impl MixEngine {
             moved_to: 0,
             synced: (0, 0, 0),
             order: Vec::new(),
+            ordered: (usize::MAX, usize::MAX, usize::MAX),
             solo_muted: Vec::new(),
             latency: 0,
             track_latency: 0,
@@ -468,7 +477,7 @@ impl MixEngine {
 
     /// Rendering pauses (stopped, nothing monitored): drop the live input still in the delay
     /// compensation of the tracks that were hearing it, so monitoring that starts again does not
-    /// replay it. Only those tracks: the rest keep their state. Zeroed in place, no allocation.
+    /// replay it. Only those tracks: the rest keep their state. No allocation.
     pub fn forget_live_input(&mut self) {
         for s in self.strips.values_mut().filter(|s| s.listening) {
             s.forget_delay();
@@ -593,6 +602,23 @@ impl MixEngine {
             } else if lfe_hz > 0.0 {
                 strip.lfe.prepare(t.mixer.sends.len(), mb);
             }
+            // Room for the delays that line this strip up with the others, before a plugin asks for
+            // any: the session's latency can then change in a playing block without allocating, and
+            // so can delay compensation and a send's pre-fader switch. A track that is left out of
+            // the blocks forgets what it played before.
+            if !is_live(t) {
+                strip.forget_delay();
+            } else {
+                strip.align.reserve(ch);
+                strip.pre.resize_with(ch, || Vec::with_capacity(mb));
+                // Made with the track, needed yet or not: the first aux, or a send added to every
+                // track at once, would otherwise make them for the whole session in one block.
+                if !is_aux(t) {
+                    strip.align_pre.reserve(ch);
+                    strip.out_extra.reserve(ch);
+                    strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
+                }
+            }
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();
                 cx.retire(p);
@@ -684,7 +710,10 @@ impl MixEngine {
         let key = (structure_fingerprint(s), s.tracks.len(), s.busses.len());
         if key != self.synced {
             self.sync(s);
-            self.order = processing_order(s);
+            if key != self.ordered {
+                self.order = processing_order(s);
+                self.ordered = key;
+            }
             self.synced = key;
         }
     }
@@ -882,6 +911,9 @@ impl MixEngine {
                 st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
                 st.align_pre.process(&mut st.pre, frames);
                 st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
+            } else {
+                // Nothing goes in: what it holds is no longer the audio just before.
+                st.align_pre.clear();
             }
             let waits = match &t.mixer.output {
                 Route::Main => true,
@@ -1136,7 +1168,8 @@ impl MixEngine {
         let src: &[Vec<f32>] = match &t.mixer.output {
             Route::Main | Route::Bus(_) if strip.out_extra.len > 0 => {
                 if strip.outbuf.len() != strip.buf.len() {
-                    strip.outbuf = vec![Vec::new(); strip.buf.len()];
+                    strip.outbuf.clear();
+                    strip.outbuf.resize_with(strip.buf.len(), || Vec::with_capacity(self.max_block));
                 }
                 for (d, src) in strip.outbuf.iter_mut().zip(strip.buf.iter()) {
                     d.clear();
@@ -1145,7 +1178,14 @@ impl MixEngine {
                 strip.out_extra.process(&mut strip.outbuf, frames);
                 &strip.outbuf
             }
-            _ => &strip.buf,
+            Route::Main | Route::Bus(_) => {
+                strip.out_extra.pass(&strip.buf, frames);
+                &strip.buf
+            }
+            _ => {
+                strip.out_extra.clear();
+                &strip.buf
+            }
         };
         // Where the output's LFE feed goes: the main mix, or the number that stands for its bus
         // (never 2: those are odd).

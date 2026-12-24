@@ -972,7 +972,7 @@ fn a_long_import_gets_another_name_than_a_missing_file() {
         let large = large.or_else(|| crate::io::LargeImport::for_session(&e, None));
         e.offer_import(crate::io::decode_import_into(&flac, 48_000, large.as_ref()).unwrap());
         e.execute("file.import_audio", &json!({"path": flac})).unwrap();
-        crate::io::save_session_copy(&e, &path).unwrap();
+        crate::io::save_session(&mut e, &path).unwrap();
         assert!(!missing.exists());
     }
     drop(_limit);

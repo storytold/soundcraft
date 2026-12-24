@@ -6,6 +6,7 @@
 mod common;
 
 fn main() {
+    soundcraft_vst3_host::register_ui_thread();
     // nextest lists custom-harness tests with `--list`; each binary here is one test.
     if std::env::args().any(|a| a == "--list") {
         println!("editor_main_thread: test");

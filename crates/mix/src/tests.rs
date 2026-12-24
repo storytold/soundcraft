@@ -2480,6 +2480,113 @@ fn strip_workspace_keeps_its_allocation_between_blocks() {
     assert_eq!(eng.work.capacity(), capacity);
 }
 
+/// The place of the buffers the engine and its strips, busses and meters render with.
+fn places(eng: &MixEngine) -> Vec<(usize, usize)> {
+    use crate::strip::place;
+    let mut strips: Vec<_> = eng.strips.iter().collect();
+    strips.sort_by_key(|(id, _)| **id);
+    let mut busses: Vec<_> = eng.busses.iter().collect();
+    busses.sort_by_key(|(id, _)| **id);
+    let mut meters: Vec<_> = eng.meters.iter().collect();
+    meters.sort_by_key(|(id, _)| **id);
+    let mut out = vec![place(&eng.work), place(&eng.order), place(&eng.aux_fed), place(&eng.main), place(&eng.main_meter.peaks)];
+    out.extend(eng.main.iter().map(place));
+    out.extend(strips.iter().flat_map(|(_, st)| st.places()));
+    out.extend(busses.iter().flat_map(|(_, b)| b.buf.iter().map(place)));
+    out.extend(meters.iter().map(|(_, m)| place(&m.peaks)));
+    out
+}
+
+/// Tracks, sends, an aux and a master with delay compensation, automation, a clip effect and an
+/// instrument whose first notes come well into playback: once the first blocks are over, short ones
+/// included, longer blocks, notes, a fader move and a reset leave the render buffers where they are.
+#[test]
+fn playback_keeps_its_render_buffers_where_they_are() {
+    use soundcraft_midi::{Note, Sequence};
+    let mut s = Session::default();
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 96_000]] })));
+    for i in 0..3 {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let cid = s.new_clip_id();
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(cid, "x", SourceId(903), 0, 0, 96_000));
+        let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+        send.pre_fader = i == 1;
+        tr.mixer.sends[0] = Some(send);
+        let lane = tr.lane_mut(&AutoParam::Volume);
+        lane.set_point(0, 0.0);
+        lane.set_point(48_000, -12.0);
+        s.edit.values.insert(format!("clip_fx.{}.gain", cid.0), -6.0);
+    }
+    let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let cid = s.new_clip_id();
+    let notes = (0..12).map(|i| Note { start: 960 + i, length: 480, pitch: 48 + i as u8, velocity: 100, channel: 0, release_velocity: 64 }).collect();
+    let tr = s.track_mut(inst).unwrap();
+    tr.instrument = Some(Insert::new("subtractive_synth"));
+    tr.playlist_mut().unwrap().clips.push(Clip::midi(cid, "n", 0, 96_000, Sequence { notes, ..Default::default() }));
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    for t in [s.tracks[0].id, aux, master] {
+        let mut c = Insert::new("compressor");
+        c.params.insert("lookahead".into(), 5.0);
+        let tr = s.track_mut(t).unwrap();
+        tr.mixer.inserts[0] = Some(c);
+        tr.lane_mut(&AutoParam::Plugin { slot: 0, param: "threshold".into() }).set_point(0, -30.0);
+    }
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.metronome = true;
+    let mut out = vec![vec![0.0; 512]; 2];
+    for b in 0..4 {
+        eng.render(&s, b * 128, 128, &mut out);
+    }
+    let before = places(&eng);
+    let mut most_held = 0;
+    for b in 1..150 {
+        if b == 20 {
+            s.track_mut(master).unwrap().mixer.volume_db = -6.0;
+            eng.adopt(Vec::new());
+        }
+        if b == 100 {
+            eng.reset();
+            assert_eq!(places(&eng), before, "a reset clears in place");
+        }
+        eng.render(&s, b * 512, 512, &mut out);
+        most_held = most_held.max(eng.strips[&inst].held.len());
+        assert_eq!(places(&eng), before, "block {b}");
+    }
+    assert_eq!(most_held, 12, "the notes sounded after the first blocks");
+}
+
+/// Every edit is followed by a re-sync on the audio thread: a fader move keeps the processing
+/// order the engine has, and a new routing gets a new one.
+#[test]
+fn a_fader_move_keeps_the_processing_order_and_a_new_routing_does_not() {
+    let mut s = Session::default();
+    let busses = [s.add_bus("a", ChannelFormat::Stereo), s.add_bus("b", ChannelFormat::Stereo)];
+    let auxes = busses.map(|b| {
+        let t = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().mixer.input = Route::Bus(b);
+        t
+    });
+    s.track_mut(auxes[0]).unwrap().mixer.output = Route::Bus(busses[1]);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.ensure_synced(&s);
+    assert_eq!(eng.order, [0, 1]);
+    let place = eng.order.as_ptr();
+    s.track_mut(auxes[0]).unwrap().mixer.volume_db = -6.0;
+    eng.adopt(Vec::new());
+    eng.ensure_synced(&s);
+    assert_eq!(eng.order.as_ptr(), place, "a fader move keeps the order");
+    // The other way round: the second aux feeds the first.
+    s.track_mut(auxes[0]).unwrap().mixer.output = Route::Main;
+    s.track_mut(auxes[1]).unwrap().mixer.output = Route::Bus(busses[0]);
+    eng.adopt(Vec::new());
+    eng.ensure_synced(&s);
+    assert_eq!(eng.order, [1, 0]);
+}
+
 #[test]
 fn stopped_monitoring_does_not_click() {
     let mut s = Session::default();
@@ -2912,6 +3019,215 @@ fn offline_renders_follow_a_latency_reported_after_the_first_block() {
         s.track_mut(tracks[1]).unwrap().mixer.phase_invert = true;
         let out = render(&s);
         assert!(out.iter().flatten().all(|x| x.abs() < 1e-6), "{kind:?}: the tracks line up");
+    }
+}
+
+/// A delay whose length changes while it plays, as `latency` says: like a look-ahead being turned.
+struct MovingDelay {
+    inner: Box<dyn Plugin>,
+    latency: Arc<std::sync::atomic::AtomicUsize>,
+    past: Vec<Vec<f32>>,
+}
+
+impl Plugin for MovingDelay {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, ch: usize) {
+        self.past = vec![Vec::new(); ch];
+    }
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _: &str, _: f32) -> bool {
+        false
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        None
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let latency = self.latency();
+        for (c, past) in io.iter_mut().zip(&mut self.past) {
+            for x in c.iter_mut().take(frames) {
+                past.push(*x);
+                *x = past.len().checked_sub(1 + latency).map_or(0.0, |i| past[i]);
+            }
+        }
+    }
+    fn latency(&self) -> usize {
+        self.latency.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// A plugin's latency goes up from nothing, down and up again while it plays, on a track or on an
+/// aux: the flipped copy without the plugin cancels it in every block, the ones of the changes
+/// too, and no delay line or buffer for one is made anew on the audio thread. Neither is it when
+/// delay compensation and the pre-fader switch are only turned on during playback.
+#[test]
+fn a_latency_that_changes_while_playing_stays_lined_up() {
+    for (on_aux, pre_fader) in [(false, false), (true, false), (true, true)] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = false;
+        let n = 48_000;
+        let noise: Vec<f32> = (0..n).map(|i| ((i * 7919) % 1000) as f32 / 4000.0 + 0.01).collect();
+        s.pool.insert(SourceId(904), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![noise.clone(), noise] })));
+        let tracks: Vec<TrackId> = (0..2)
+            .map(|_| {
+                let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+                let cid = s.new_clip_id();
+                s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "noise", SourceId(904), 0, 0, n as i64));
+                t
+            })
+            .collect();
+        s.track_mut(tracks[1]).unwrap().mixer.phase_invert = true;
+        let target = if on_aux {
+            let bus = s.add_bus("fx", ChannelFormat::Stereo);
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+            s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+            let feed = &mut s.track_mut(tracks[0]).unwrap().mixer;
+            if pre_fader {
+                let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+                send.pre_fader = false;
+                send.level_db = 0.0;
+                feed.sends[0] = Some(send);
+                feed.output = Route::None;
+            } else {
+                feed.output = Route::Bus(bus);
+            }
+            aux
+        } else {
+            tracks[0]
+        };
+        s.track_mut(target).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.moving"));
+        let latency = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut plugin = MovingDelay { inner: soundcraft_dsp::create("gain").unwrap(), latency: Arc::clone(&latency), past: Vec::new() };
+        plugin.prepare(48_000.0, 512, 2);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: target, slot: 0, id: "clap:test.moving".into(), ch: 2, plugin: Box::new(plugin) }]);
+        let rings = |eng: &MixEngine| -> Vec<*const f32> {
+            tracks
+                .iter()
+                .chain([&target])
+                .flat_map(|t| {
+                    let st = &eng.strips[t];
+                    let lines = [&st.align, &st.align_pre, &st.out_extra].map(|d| &d.bufs);
+                    lines.into_iter().chain([&st.outbuf, &st.pre]).flatten().map(|b| b.as_ptr()).collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut before = Vec::new();
+        for b in 0..80usize {
+            match b {
+                10 => {
+                    s.edit.delay_compensation = true;
+                    if let Some(send) = &mut s.track_mut(tracks[0]).unwrap().mixer.sends[0] {
+                        send.pre_fader = true;
+                    }
+                }
+                20 => latency.store(240, std::sync::atomic::Ordering::Relaxed),
+                35 => latency.store(4000, std::sync::atomic::Ordering::Relaxed),
+                50 => latency.store(16, std::sync::atomic::Ordering::Relaxed),
+                65 => latency.store(300, std::sync::atomic::Ordering::Relaxed),
+                _ => {}
+            }
+            eng.render(&s, (b * 512) as i64, 512, &mut out);
+            let left = out.iter().flatten().fold(0.0f32, |p, x| p.max(x.abs()));
+            assert!(left < 1e-5, "aux {on_aux}, pre-fader {pre_fader}, block {b}: {left} is left of the two copies");
+            if b == 0 {
+                before = rings(&eng);
+            }
+        }
+        assert!(eng.track_latency + eng.aux_latency > 0, "the latency was followed");
+        assert_eq!(rings(&eng), before, "aux {on_aux}, pre-fader {pre_fader}: a delay line or its buffer was made anew");
+    }
+}
+
+/// The first aux of a session, or a pre-fader send added to every track, makes no delay buffer on
+/// the tracks that were there: a big session would make hundreds in one playing block.
+#[test]
+fn the_first_aux_makes_no_delay_buffers_on_the_other_tracks() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let tracks: Vec<TrackId> = (0..3).map(|_| s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None)).collect();
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let buffers = |eng: &MixEngine| -> Vec<(*const f32, usize)> {
+        let of = |t: &TrackId| {
+            let st = &eng.strips[t];
+            [&st.align.bufs, &st.align_pre.bufs, &st.out_extra.bufs, &st.outbuf, &st.pre]
+                .into_iter()
+                .flatten()
+                .map(|b| (b.as_ptr(), b.capacity()))
+                .collect()
+        };
+        tracks.iter().flat_map(|t| -> Vec<_> { of(t) }).collect()
+    };
+    eng.render(&s, 0, 512, &mut out);
+    let before = buffers(&eng);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    for &t in &tracks {
+        let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+        send.pre_fader = true;
+        s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+    }
+    eng.render(&s, 512, 512, &mut out);
+    assert_eq!(buffers(&eng), before);
+}
+
+/// A track that was left out for a while (inactive, without an output, its pre-fader send off)
+/// comes back just as a delay comes up: nothing it played before is heard again.
+#[test]
+fn a_delay_that_comes_up_does_not_replay_audio_from_before_a_break() {
+    for way in ["inactive", "no output", "send off"] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        let mut tone = vec![0.25f32; 1536];
+        tone.resize(8192, 0.0);
+        s.pool.insert(SourceId(905), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone(), tone] })));
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let other = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let bus = s.add_bus("fx", ChannelFormat::Stereo);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "tone", SourceId(905), 0, 0, 8192));
+        if way == "send off" {
+            let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+            send.level_db = 0.0;
+            let m = &mut s.track_mut(t).unwrap().mixer;
+            m.sends[0] = Some(send);
+            m.output = Route::None;
+        }
+        // The output's own line waits for the auxes, the others for the slowest track.
+        let slow = if way == "no output" { aux } else { other };
+        s.track_mut(slow).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.moving"));
+        let latency = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut plugin = MovingDelay { inner: soundcraft_dsp::create("gain").unwrap(), latency: Arc::clone(&latency), past: Vec::new() };
+        plugin.prepare(48_000.0, 512, 2);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: slow, slot: 0, id: "clap:test.moving".into(), ch: 2, plugin: Box::new(plugin) }]);
+        let take_part = |s: &mut Session, on: bool| {
+            let track = s.track_mut(t).unwrap();
+            match way {
+                "inactive" => track.inactive = !on,
+                "no output" => track.mixer.output = if on { Route::Main } else { Route::None },
+                _ => track.mixer.sends[0].as_mut().unwrap().pre_fader = on,
+            }
+        };
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        for b in 0..8usize {
+            take_part(&mut s, !(3..6).contains(&b));
+            if b == 6 {
+                latency.store(240, std::sync::atomic::Ordering::Relaxed);
+            }
+            eng.render(&s, (b * 512) as i64, 512, &mut out);
+            let peak = out.iter().flatten().fold(0.0f32, |p, x| p.max(x.abs()));
+            assert_eq!(peak > 0.0, b < 3, "{way}, block {b}: {peak}");
+        }
+        assert!(eng.track_latency + eng.aux_latency > 0, "{way}: the delay came up");
     }
 }
 
@@ -3368,6 +3684,154 @@ fn consolidate_many_tiny_effect_clips_stays_fast() {
     assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
     assert!((out[0][1000] - 0.5 * db_to_gain(-6.0)).abs() < 1e-6);
     assert_eq!(out[0][1001], 0.0);
+}
+
+/// A plugin that counts its per-block servicing calls (a VST3 delivers queued
+/// component↔controller messages in `idle` — #1358).
+struct Serviced {
+    inner: Box<dyn Plugin>,
+    calls: Arc<std::sync::Mutex<usize>>,
+}
+
+impl Plugin for Serviced {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.inner.process(io, frames);
+    }
+    fn idle(&mut self) {
+        *self.calls.lock().unwrap() += 1;
+    }
+}
+
+#[test]
+fn idle_plugins_services_inserts_and_instruments() {
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.serviced"));
+    let vi = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(vi).unwrap().instrument = Some(Insert::new("clap:test.serviced"));
+    let ins_calls = Arc::new(std::sync::Mutex::new(0));
+    let vi_calls = Arc::new(std::sync::Mutex::new(0));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![
+        PreparedInstance {
+            track: t,
+            slot: 0,
+            id: "clap:test.serviced".into(),
+            ch: 1,
+            plugin: Box::new(Serviced { inner: soundcraft_dsp::create("gain").unwrap(), calls: Arc::clone(&ins_calls) }),
+        },
+        PreparedInstance {
+            track: vi,
+            slot: INSTRUMENT_SLOT,
+            id: "clap:test.serviced".into(),
+            ch: 2,
+            plugin: Box::new(Serviced { inner: soundcraft_dsp::create("gain").unwrap(), calls: Arc::clone(&vi_calls) }),
+        },
+    ]);
+    render_block(&mut eng, &s, 0);
+    eng.idle_plugins();
+    eng.idle_plugins();
+    assert_eq!(*ins_calls.lock().unwrap(), 2, "insert never serviced");
+    assert_eq!(*vi_calls.lock().unwrap(), 2, "instrument never serviced");
+}
+
+/// A plugin that records whether its first offline servicing or processing came first.
+struct RenderOrder {
+    inner: Box<dyn Plugin>,
+    events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl Plugin for RenderOrder {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn idle(&mut self) {
+        self.events.lock().unwrap().push("idle");
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.events.lock().unwrap().push("process");
+        self.inner.process(io, frames);
+    }
+}
+
+#[test]
+fn a_fresh_offline_render_services_a_new_plugin_before_its_first_process() {
+    let (mut s, t) = session_with_dc(0.5, 512);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("test.render-order"));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    instances::register_test_plugin("test.render-order", move || {
+        Box::new(RenderOrder { inner: soundcraft_dsp::create("gain").unwrap(), events: Arc::clone(&factory_events) })
+    });
+    let _out = render_range(&s, Range::new(0, 512), 512);
+    instances::unregister_test_plugin("test.render-order");
+    let events = events.lock().unwrap();
+    let idle = events.iter().position(|&e| e == "idle");
+    let process = events.iter().position(|&e| e == "process");
+    assert!(idle.is_some_and(|i| process.is_some_and(|p| i < p)), "events: {events:?}");
+}
+
+#[test]
+fn an_offline_render_services_an_instrument_between_its_warm_up_and_first_block() {
+    let mut s = Session::default();
+    let vi = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(vi).unwrap().instrument = Some(Insert::new("clap:test.warm-order"));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    instances::register_test_plugin("clap:test.warm-order", move || {
+        Box::new(RenderOrder { inner: soundcraft_dsp::create("gain").unwrap(), events: Arc::clone(&factory_events) })
+    });
+    let _out = render_range(&s, Range::new(0, 512), 512);
+    instances::unregister_test_plugin("clap:test.warm-order");
+    let events = events.lock().unwrap();
+    // The range is one block, so the last `process` is that block and the ones before it warm-up.
+    let first_block = events.iter().rposition(|&e| e == "process").expect("the block was processed");
+    assert!(events[..first_block].contains(&"process"), "no warm-up: {events:?}");
+    assert_eq!(events[first_block - 1], "idle", "events: {events:?}");
+}
+
+#[test]
+fn an_offline_render_services_a_plugin_after_its_final_process() {
+    let (mut s, t) = session_with_dc(0.5, 512);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("test.render-order"));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    instances::register_test_plugin("test.render-order", move || {
+        Box::new(RenderOrder { inner: soundcraft_dsp::create("gain").unwrap(), events: Arc::clone(&factory_events) })
+    });
+    let _out = render_range(&s, Range::new(0, 512), 512);
+    instances::unregister_test_plugin("test.render-order");
+    let events = events.lock().unwrap();
+    let final_idle = events.iter().rposition(|&e| e == "idle");
+    let final_process = events.iter().rposition(|&e| e == "process");
+    assert!(final_idle.is_some_and(|i| final_process.is_some_and(|p| i > p)), "events: {events:?}");
 }
 
 #[test]
