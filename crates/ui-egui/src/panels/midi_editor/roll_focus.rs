@@ -50,7 +50,7 @@ impl MidiEditorState {
     }
 
     /// The notes a key edits: the selected ones, or the one the keyboard is on when none is selected.
-    fn edited_notes(&mut self, notes: usize) -> Vec<usize> {
+    pub(super) fn edited_notes(&mut self, notes: usize) -> Vec<usize> {
         let current = self.current_note(notes);
         let mut edited = if self.selected.is_empty() { current.into_iter().collect() } else { self.selected.clone() };
         edited.sort_unstable();

@@ -201,7 +201,9 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         run(app, g, cid, Action::Paste(paste_tick(g, p.x)));
         return;
     }
-    if app.midi.selected.is_empty() {
+    // With none selected, the keys of the focused roll edit the note the focus is on.
+    let on_focused = app.midi.selected.is_empty();
+    if on_focused && !super::roll_focus::has_keyboard(ui.ctx()) {
         return;
     }
     // Alt+Left/Right moves the notes' ends by a grid step, with Shift their starts; +/- move the
@@ -247,6 +249,9 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     } else {
         return;
     };
+    if on_focused {
+        app.midi.selected = app.midi.edited_notes(g.sequence.notes.len());
+    }
     run(app, g, cid, action);
 }
 

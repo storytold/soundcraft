@@ -353,8 +353,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         let named = rebound_key(key, physical, mods, mac);
         let history = (note_grid || panner) && history_key(named, mods, mac);
         let chord = passes_focus(key, mods);
-        // Cmd+A in the piano roll selects its notes, not the session's clips.
-        let own = roll && key == Key::A && mods.command;
+        // Cmd+A in the piano roll selects its notes, not the session's clips, and the note edits act on them.
+        let own =
+            roll && (key == Key::A && mods.command || rebound_for(named, mods, mac).is_none() && focused_roll_edits(app, key, mods, windows, mac));
         let starts_edit = !chord && !(note_grid && note_grid_key(key));
         let passes = chord && chords && !own && !covered(app, ctx) || transport && transport_key(named, mods, mac, text) || history;
         // Space aside, a key given to play, stop or record counts here even without Cmd, Ctrl or Alt: it could be text.
@@ -1147,6 +1148,17 @@ fn notes_take_clipboard(app: &SoundApp, key: Key, m: Modifiers, windows: bool, m
             Some(Clip::Paste) => roll_has_pointer(app) && !app.engine.note_clipboard.is_empty(),
             None => false,
         }
+}
+
+/// Whether a chord edits notes while the piano roll has the keyboard. Copy, Cut, Duplicate and Join need no selection
+/// there: they take the focused note. Split and Paste go by the pointer, so without it on the roll they are the session's.
+fn focused_roll_edits(app: &SoundApp, key: Key, m: Modifiers, windows: bool, mac: bool) -> bool {
+    match note_clipboard_chord(key, m, windows, mac) {
+        Some(Clip::Copy | Clip::Cut) => true,
+        Some(Clip::Paste) => notes_take_clipboard(app, key, m, windows, mac),
+        None if !mods_match(Modifiers::COMMAND, m, mac) => false,
+        None => matches!(key, Key::D | Key::H) || key == Key::E && roll_has_pointer(app),
+    }
 }
 
 /// Whether the pointer is on the piano roll itself, not the keys, header or velocity lane.

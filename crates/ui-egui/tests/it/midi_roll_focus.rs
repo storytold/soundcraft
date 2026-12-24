@@ -319,6 +319,52 @@ fn a_focused_note_scrolled_out_of_the_roll_has_no_place_on_screen() {
     assert!(!placed(&h));
 }
 
+/// Copy, Cut and Duplicate are the notes' while the roll has the focus, also with the pointer elsewhere.
+#[test]
+fn the_edit_keys_act_on_the_notes_from_a_focused_note() {
+    let (mut h, clip) = harness(&[60, 64, 67]);
+    // How many notes a paste brings, taken back again.
+    let copied = |h: &mut Harness<'_, SoundApp>| {
+        let before = notes(h, clip).len();
+        h.state_mut().run("midi.notes_paste", json!({"clip": clip, "at_ticks": STEP * 4})).unwrap();
+        let brought = notes(h, clip).len() - before;
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(2);
+        brought
+    };
+    focus_roll(&mut h);
+    press_with(&mut h, Key::C, Modifiers::COMMAND);
+    assert_eq!(copied(&mut h), 1, "with none selected, Copy takes the focused note");
+    press_with(&mut h, Key::A, Modifiers::COMMAND);
+    press_with(&mut h, Key::C, Modifiers::COMMAND);
+    assert_eq!(copied(&mut h), 3);
+    press_with(&mut h, Key::A, Modifiers::COMMAND);
+    press_with(&mut h, Key::D, Modifiers::COMMAND);
+    assert_eq!(notes(&h, clip).len(), 6, "Duplicate adds a copy of each");
+}
+
+/// With no note selected, Cut takes the focused note, not the clip it is in.
+#[test]
+fn cut_from_a_focused_note_leaves_the_clip() {
+    let (mut h, clip) = harness(&[60, 64, 67]);
+    focus_roll(&mut h);
+    press_with(&mut h, Key::X, Modifiers::COMMAND);
+    let left: Vec<u8> = notes(&h, clip).iter().map(|n| n.pitch).collect();
+    assert_eq!(left, [64, 67]);
+    assert!(focused(&h).is_some(), "the focus goes to a note that is left");
+}
+
+/// A key given to a command runs that command from the roll, too.
+#[test]
+fn a_key_given_to_a_command_is_not_the_notes() {
+    let (mut h, clip) = harness(&[60, 64]);
+    h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "Cmd+D"})).unwrap();
+    focus_roll(&mut h);
+    press_with(&mut h, Key::D, Modifiers::COMMAND);
+    assert_eq!(notes(&h, clip).len(), 2);
+    assert!(h.state().ui.show_shortcuts, "the command ran");
+}
+
 #[test]
 fn an_edit_by_key_is_announced() {
     let (mut h, _) = harness(&[60, 64]);
