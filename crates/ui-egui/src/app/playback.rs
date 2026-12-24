@@ -1445,7 +1445,16 @@ mod tests {
         let left = soundcraft_engine::autosave::leftovers(&root);
         assert_eq!(left.len(), 1, "{left:?}");
         let gone = soundcraft_engine::autosave::Leftover { dir: dir.path().join("Gone"), ..left[0].clone() };
-        for (what, leftover, own) in [("recovered", &left[0], "Recovered "), ("failed", &gone, "Couldn't recover ")] {
+        let damaged = soundcraft_engine::autosave::Leftover { dir: dir.path().join("Damaged"), ..left[0].clone() };
+        std::fs::create_dir(&damaged.dir).unwrap();
+        std::fs::write(damaged.dir.join("lock"), "").unwrap();
+        std::fs::write(damaged.dir.join("session.scraft"), "not a session").unwrap();
+        // Work that is gone is refused before the waiting take is given up.
+        for (what, leftover, own, waits) in [
+            ("recovered", &left[0], "Recovered ", false),
+            ("damaged", &damaged, "Couldn't recover ", false),
+            ("gone", &gone, "Couldn't recover ", true),
+        ] {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.autosave_dir = None;
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
@@ -1453,7 +1462,9 @@ mod tests {
             let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
             app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
             app.recover(leftover);
-            assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
+            assert!(app.ui.status.starts_with(own), "{what}: {}", app.ui.status);
+            assert_eq!(app.ui.status.contains("won't be placed"), !waits, "{what}: {}", app.ui.status);
+            assert_eq!(app.take_plan.is_some(), waits, "{what}: the take waits");
         }
     }
 

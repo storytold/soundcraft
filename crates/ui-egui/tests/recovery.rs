@@ -44,6 +44,16 @@ fn launch(root: &Path) -> SoundApp {
     app
 }
 
+fn window(root: &Path) -> Harness<'static, SoundApp> {
+    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        launch(root),
+    )
+}
+
 #[test]
 fn an_exit_without_quit_offers_unsaved_changes_at_the_next_launch() {
     let _one = one_at_a_time();
@@ -124,6 +134,29 @@ fn recovering_keeps_the_unsaved_work_it_replaces() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An agent recovers and discards in the window what the question at launch offers.
+#[test]
+fn the_recovery_commands_do_what_the_question_does() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-commands");
+    let root = dir.join("Autosave");
+    for name in ["Vocal", "Bass"] {
+        let mut app = launch(&root);
+        app.run("track.new", json!({"name": name})).unwrap();
+        app.close_autosave();
+    }
+    let mut app = launch(&root);
+    app.engine.recovery.folder = Some(root.clone());
+    let found = app.run("session.recovery.list", json!({})).unwrap()["found"].clone();
+    assert_eq!((found.as_array().unwrap().len(), app.leftovers.len()), (2, 2));
+    let opened = app.run("session.recovery.open", json!({"dir": found[0]["dir"]})).unwrap();
+    assert!(opened["removed"] == true && app.engine.is_dirty() && app.engine.session().tracks.len() == 1, "{opened}");
+    assert_eq!(app.leftovers.len(), 1);
+    app.run("session.recovery.discard", json!({"dir": found[1]["dir"]})).unwrap();
+    assert!(app.leftovers.is_empty() && leftovers(&root).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn closing_the_session_or_quitting_drops_its_autosave() {
     let _one = one_at_a_time();
@@ -178,5 +211,89 @@ fn a_panic_in_a_frame_autosaves_and_the_app_carries_on() {
     let mut next = launch(&root);
     next.recover(&left[0]);
     assert!(next.engine.session().track_by_name("Vocal").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two copies of SoundCraft started after a crash both offer the same work. What one of them
+/// recovers or discards, the other no longer offers, and it goes on with the next one.
+#[test]
+fn work_another_copy_took_is_no_longer_offered() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-two-copies");
+    let root = dir.join("Autosave");
+    for name in ["Vocal", "Bass", "Drums"] {
+        let mut crashed = launch(&root);
+        crashed.run("track.new", json!({"name": name})).unwrap();
+        crashed.close_autosave();
+    }
+    let mut other = launch(&root);
+    let mut h = window(&root);
+    h.run_steps(3);
+    let offered = h.state().leftovers.clone();
+    assert_eq!(offered.len(), 3);
+    other.recover(&offered[0]);
+    assert!(soundcraft_engine::autosave::discard(&offered[1]));
+    let before = h.state().ui.status.clone();
+    h.run_steps(3);
+    assert_eq!((h.state().leftovers.as_slice(), &h.state().ui.status), (&offered[2..], &before));
+    h.get_by_label("Recover").click();
+    h.run_steps(3);
+    assert!(h.state().engine.is_dirty() && h.query_by_label("Recover").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Work another copy is still recovering stays on offer, so it isn't lost when that copy crashes
+/// halfway.
+#[test]
+fn work_another_copy_only_started_to_recover_is_still_offered() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-halfway");
+    let root = dir.join("Autosave");
+    let mut crashed = launch(&root);
+    crashed.run("track.new", json!({"name": "Vocal"})).unwrap();
+    crashed.close_autosave();
+    let mut h = window(&root);
+    h.run_steps(3);
+    let left = h.state().leftovers[0].clone();
+    let other = soundcraft_engine::autosave::claim(&left).unwrap();
+    for button in ["Recover", "Discard"] {
+        h.state_mut().ui.status.clear();
+        h.get_by_label(button).click();
+        h.run_steps(3);
+        assert!(h.state().ui.status.contains("Another SoundCraft") && !h.state().engine.is_dirty(), "{button}");
+        assert_eq!(h.state().leftovers, std::slice::from_ref(&left), "{button}");
+    }
+    // A crash lets go of the work and leaves it as it was.
+    drop(other);
+    h.get_by_label("Recover").click();
+    h.run_steps(3);
+    assert!(h.state().engine.session().track_by_name("Vocal").is_some() && h.state().leftovers.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Discard is pressed while the window still shows the first session, which another copy just recovered.
+#[test]
+fn discard_deletes_only_the_work_it_was_clicked_on() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-discard-swapped");
+    let root = dir.join("Autosave");
+    for name in ["Vocal", "Bass"] {
+        let mut crashed = launch(&root);
+        crashed.run("track.new", json!({"name": name})).unwrap();
+        crashed.close_autosave();
+    }
+    let mut other = launch(&root);
+    let mut h = window(&root);
+    h.run_steps(3);
+    let offered = h.state().leftovers.clone();
+    let pos = h.get_by_label("Discard").rect().center();
+    h.hover_at(pos);
+    h.run_steps(3);
+    other.recover(&offered[0]);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+    }
+    h.run_steps(1);
+    assert!(offered[1].dir.join("session.scraft").is_file(), "work the window never showed was deleted");
     let _ = std::fs::remove_dir_all(&dir);
 }

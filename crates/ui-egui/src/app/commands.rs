@@ -231,10 +231,12 @@ impl SoundApp {
             return result;
         }
         self.add_timeline_width(id, &mut params);
-        if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
+        if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open")
+            && bounce::refuses_session_switch(self)
+        {
             return Err(self.ui.status.clone());
         }
-        if let Some(r) = menus::run_ui_command(self, id, &params) {
+        if let Some(r) = self.run_recovery(id, &params).or_else(|| menus::run_ui_command(self, id, &params)) {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
                 self.document_command_status = None;
             }

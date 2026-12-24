@@ -184,13 +184,57 @@ impl SoundApp {
         };
     }
 
-    /// Replace the open session with unsaved work an earlier run left behind.
+    /// `session.recovery.open` and `.discard` in the window: what the recovery question's buttons
+    /// do, for the unsaved work `params` names, which the question then no longer offers.
+    pub(super) fn run_recovery(&mut self, id: &str, params: &serde_json::Value) -> Option<Result<serde_json::Value, String>> {
+        if !matches!(id, "session.recovery.open" | "session.recovery.discard") {
+            return None;
+        }
+        let left = soundcraft_engine::recovery::target(&self.engine, id, params);
+        let done = left.map_err(|e| e.to_string()).and_then(|left| {
+            let done = if id == "session.recovery.open" {
+                self.try_recover(&left, true)?
+            } else {
+                self.engine.execute(id, params).map_err(|e| e.to_string())?
+            };
+            self.leftovers.retain(|l| *l != left);
+            Ok(done)
+        });
+        if let Err(e) = &done {
+            self.ui.status = crate::localization::error_text(e);
+        }
+        Some(done)
+    }
+
+    /// Replace the open session with unsaved work an earlier run left behind; the status line says
+    /// how it went.
     pub fn recover(&mut self, left: &soundcraft_engine::autosave::Leftover) {
+        let _ = self.try_recover(left, false);
+    }
+
+    /// [`Self::recover`], returning what `session.recovery.open` answers. `keep_partial`: the
+    /// recovery folder stays when some of its audio is missing.
+    fn try_recover(&mut self, left: &soundcraft_engine::autosave::Leftover, keep_partial: bool) -> Result<serde_json::Value, String> {
+        let claim = soundcraft_engine::autosave::claim(left).map_err(|e| {
+            self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
+            self.ui.status.clone()
+        })?;
+        self.recover_claimed(left, claim, keep_partial)
+    }
+
+    /// Recover `left`, which `claim` holds until it is recovered and autosaved again, so no other
+    /// SoundCraft opens it meanwhile.
+    pub(crate) fn recover_claimed(
+        &mut self,
+        left: &soundcraft_engine::autosave::Leftover,
+        claim: soundcraft_engine::autosave::Claim,
+        keep_partial: bool,
+    ) -> Result<serde_json::Value, String> {
         if self.engine.transport.recording {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
-            return;
+            return Err(self.ui.status.clone());
         }
-        let Ok((keep_current_take, take_note)) = self.preserve_unplaced_take() else { return };
+        let (keep_current_take, take_note) = self.preserve_unplaced_take()?;
         if !keep_current_take {
             self.close_autosave();
         }
@@ -201,9 +245,8 @@ impl SoundApp {
                 }
                 self.document_replaced();
                 // One with a take on a drive that isn't connected is kept to be recovered again.
-                if self.write_autosave() && keep_plan.is_none() {
-                    soundcraft_engine::autosave::discard(left);
-                }
+                let removed = self.write_autosave() && keep_plan.is_none() && !(keep_partial && !missing.is_empty()) && claim.discard();
+                let answer = soundcraft_engine::recovery::opened(&self.engine, left, &missing, keep_plan, removed);
                 let mut status = match missing.len() {
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
                     n => crate::localized_format!(
@@ -241,6 +284,7 @@ impl SoundApp {
                     status = format!("{status} {note}");
                 }
                 self.ui.status = status;
+                Ok(answer)
             }
             Err(e) => {
                 let mut status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
@@ -248,7 +292,8 @@ impl SoundApp {
                 if let Some(note) = take_note {
                     status = format!("{status} {note}");
                 }
-                self.ui.status = status;
+                self.ui.status.clone_from(&status);
+                Err(status)
             }
         }
     }
