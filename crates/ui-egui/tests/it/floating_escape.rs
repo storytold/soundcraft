@@ -180,3 +180,37 @@ fn every_tool_window_closes_before_the_one_behind_it() {
     }
     assert!(wrong.is_empty(), "{wrong:?}");
 }
+
+/// The key's auto-repeats are not presses of their own: Escape held a moment longer closes one window, or only ends the drag.
+#[test]
+fn a_held_escape_acts_once() {
+    let hold = |h: &mut AppHarness| {
+        for n in 0..6 {
+            h.event(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: n < 5,
+                repeat: (1..5).contains(&n),
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_steps(1);
+        }
+    };
+    let mut h = harness();
+    open_two(&mut h);
+    hold(&mut h);
+    let left = [shown(&h, "Transport"), shown(&h, "Big Counter")];
+    let mut h = harness();
+    open_two(&mut h);
+    let rect = h.get_by_role_and_label(Role::Window, "Transport").rect();
+    let grab = egui::pos2(rect.center().x, rect.top() + 8.0);
+    h.event(egui::Event::PointerMoved(grab));
+    h.event(egui::Event::PointerButton { pos: grab, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.run_steps(1);
+    h.event(egui::Event::PointerMoved(grab + vec2(60.0, 40.0)));
+    h.run_steps(2);
+    assert!(h.ctx.dragged_id().is_some(), "the window is being dragged");
+    hold(&mut h);
+    let after_drag = [shown(&h, "Transport"), shown(&h, "Big Counter")];
+    assert_eq!((left.iter().filter(|w| **w).count(), after_drag), (1, [true, true]), "windows left after a hold, and after a hold that ends a drag");
+}
