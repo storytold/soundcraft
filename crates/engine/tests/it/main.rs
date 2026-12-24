@@ -27,6 +27,7 @@ mod min_secs_with_timecode_counter;
 mod missing_audio_names;
 mod mix_required_params;
 mod muted_clip_audio;
+mod muted_midi_export;
 mod new_track_rows;
 mod paste_tracks;
 mod plugin_presets;
