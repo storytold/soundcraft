@@ -93,12 +93,14 @@ impl SoundApp {
     }
 
     /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
-    /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
+    /// kept when `keep`), or of one a save made unneeded, unless a take Stop couldn't read
     /// still waits in its plan.
-    fn release_autosave_after(&mut self, id: &str, replacing: bool, keep_take: bool) {
+    fn release_autosave_after(&mut self, id: &str, replacing: bool, keep: bool) {
         if replacing {
-            self.release_autosave(keep_take);
+            self.recovered_by_command = false;
+            self.release_autosave(keep);
         } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
+            self.recovered_by_command = false;
             self.release_autosave(false);
         }
     }
@@ -194,6 +196,7 @@ impl SoundApp {
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         let (keep_take, take_note) = replacing.then(|| self.preserve_unplaced_take()).transpose()?.unwrap_or_default();
+        let keep_recovered = replacing && self.keep_recovered();
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
             "edit.undo" => Some("undone"),
@@ -255,7 +258,7 @@ impl SoundApp {
                 {
                     midi_editor::reconcile_note_history(self, &before);
                 }
-                self.release_autosave_after(id, replacing, keep_take);
+                self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 if id == "app.quit" {
                     self.quit_requested = true;
                 }

@@ -133,6 +133,17 @@ impl SoundApp {
         Err(message)
     }
 
+    /// Before the session is replaced: whether it is work a command recovered and nobody saved. Its
+    /// autosave is the only copy, so it is brought up to date and stays.
+    pub(super) fn keep_recovered(&mut self) -> bool {
+        let keep = self.recovered_by_command && self.has_unsaved_changes();
+        if keep {
+            self.capture_plugin_states();
+            self.write_autosave();
+        }
+        keep
+    }
+
     /// Done with this session's autosave folder: keep it for the next launch, or delete it.
     pub(crate) fn release_autosave(&mut self, keep: bool) {
         if let Some(w) = &self.autosaver {
@@ -229,6 +240,7 @@ impl SoundApp {
                     self.release_autosave(true);
                 }
                 self.document_replaced();
+                self.recovered_by_command = keep_partial;
                 // One with a take on a drive that isn't connected is kept to be recovered again.
                 let autosaved = self.autosave_dir.clone().map(|root| self.autosave_to(&root));
                 let removed = autosaved == Some(Ok(())) && keep_plan.is_none() && !(keep_partial && !missing.is_empty()) && claim.discard();

@@ -253,3 +253,26 @@ fn a_panic_in_a_frame_autosaves_and_the_app_carries_on() {
     assert!(next.engine.session().track_by_name("Vocal").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What `docs/mcp.md` says: until the recovered work is saved, replacing it keeps its autosave.
+#[test]
+fn work_recovered_by_a_command_in_the_window_can_be_recovered_again() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-again");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    drop(first);
+    let mut app = launch(&root);
+    app.engine.recovery.folder = Some(root.clone());
+    app.engine.recovery.keeper = soundcraft_engine::recovery::Keeper::Window;
+    let left = leftovers(&root);
+    let opened = app.run("session.recovery.open", json!({"dir": left[0].dir})).unwrap();
+    assert!(opened["removed"] == true && app.engine.is_dirty(), "{opened}");
+    app.run("session.new", json!({})).unwrap();
+    app.close_autosave();
+    let found = app.run("session.recovery.list", json!({})).unwrap()["found"].clone();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+}
