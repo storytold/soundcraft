@@ -1510,10 +1510,13 @@ pub(crate) fn paste_curve(
         let curve = curve_for_clip(s, &lane.points, (from, *origin), now);
         return write_curve_unlocked(s, track, param, at, now.len(), &curve, placed);
     }
-    // What the paste reaches: the clips as they lie now and the rest behind the last one. Past that the lane keeps its curve.
+    // The clips as they lie now, and right after the last one the rest behind it with its own curve. Past that the lane
+    // keeps its curve.
     let end = |clips: &[Clip]| clips.iter().map(Clip::end).max().unwrap_or(0);
-    let reach = end(pasted).saturating_add((cb.length - end(copied)).max(0));
-    write_curve_unlocked(s, track, param, at, cb.length.min(reach), &lane.points, placed);
+    let (was_end, now_end) = (end(copied), end(pasted));
+    write_curve_unlocked(s, track, param, at, now_end, &curve_over(lane, 0, now_end), placed);
+    let rest = curve_over(lane, was_end, cb.length);
+    write_curve_unlocked(s, track, param, at.saturating_add(now_end), cb.length.saturating_sub(was_end), &rest, placed);
     for (was, now) in copied.iter().zip(pasted).filter(|(c, _)| midi(c)) {
         let there = shifted(now.range(), at);
         let old = curve_over(lane, was.start, was.end());
@@ -1522,7 +1525,7 @@ pub(crate) fn paste_curve(
             continue;
         }
         // A clip that got shorter leaves none of its old curve behind it.
-        let len = there.len().max(was.length.min(reach - now.start));
+        let len = there.len().max(was.length.min(now_end - now.start));
         if let Some(value) = curve.last().map(|p| p.value).filter(|_| len > there.len()) {
             curve.push(AutomationPoint { at: len - 1, value });
         }
@@ -1729,17 +1732,21 @@ pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     let mut left_out = LeftOut::new();
     for ((t, d, c), pts) in placed.iter().zip(&mut points) {
         leave_out(s, (*t, *d), pts, &mut left_out);
-        // A locked clip that the copy lands over stays, and so does its automation.
-        let free = spans_off_locked_clips(s, *d, c.start, c.end());
+        // Beside a locked clip each part of the copy gets its curve with the edges, as after a move: what the locked clip
+        // plays at stays.
+        if unlocked_spans(s, *d, c.start, c.end()) != [(c.start, c.end())] {
+            for lane in pts.chunk_by(|a, b| a.0 == b.0) {
+                let curve: Vec<_> = lane.iter().map(|(_, p)| *p).collect();
+                write_curve_unlocked(s, *d, &lane[0].0, c.start, c.length, &curve, &HashSet::new());
+            }
+            continue;
+        }
         if let Some(t) = s.track_mut(*d).filter(|_| !pts.is_empty()) {
             let params: HashSet<&AutoParam> = pts.iter().map(|(param, _)| param).collect();
             for param in params {
-                for (from, to) in &free {
-                    t.lane_mut(param).clear_range(*from, *to);
-                }
+                t.lane_mut(param).clear_range(c.start, c.end());
             }
         }
-        pts.retain(|(_, p)| free.iter().any(|(from, to)| (*from..*to).contains(&c.start.saturating_add(p.at))));
         put_automation(s, *d, c.start, pts);
     }
     put_clips(s, placed.into_iter().map(|(_, d, c)| (d, c)).collect());

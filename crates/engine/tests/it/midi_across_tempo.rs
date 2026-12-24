@@ -307,6 +307,61 @@ fn a_copy_that_reaches_a_locked_clip_leaves_that_clips_automation() {
     }
 }
 
+/// What lies behind the pasted range keeps its volume, and the rest copied with the clip brings its own along.
+#[test]
+fn a_clip_behind_a_paste_at_another_tempo_keeps_its_volume() {
+    for ticks in [false, true] {
+        for bpm in [30, 60, 240] {
+            for rest in [0, SECOND] {
+                let (mut e, [_, second]) = two_bars(ticks);
+                e.execute("edit.move_clips", &json!({"clips": [second], "to": 5 * SECOND})).unwrap();
+                e.execute("event.tempo", &json!({"bpm": bpm, "at": SLOW})).unwrap();
+                e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+                let points = [(0, -5.0), (2 * SECOND - 1, -5.0), (2 * SECOND, -12.0), (3 * SECOND - 1, -12.0), (3 * SECOND, -20.0)];
+                for (at, db) in points {
+                    e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+                }
+                e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 2 * SECOND + rest})).unwrap();
+                e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+                let (clip, selection) = (clips(&e, SLOW)[0].range(), e.session().edit.selection);
+                let track = e.session().track_by_name("Keys").unwrap();
+                let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+                let at = |at: i64| volume.value_at(at, 0.0).round();
+                let case = format!("ticks: {ticks}, {bpm} bpm, rest: {rest}");
+                assert_eq!([at(clip.start), at(clip.end - 10)], [-5.0; 2], "{case}: the clip");
+                if rest > 0 {
+                    assert_eq!([at(clip.end + 10), at(selection.end - 1)], [-12.0; 2], "{case}: the rest");
+                }
+                assert_eq!([at(SLOW - 1), at(selection.end), at(selection.end + 2 * SECOND)], [-20.0; 3], "{case}: around it");
+            }
+        }
+    }
+}
+
+/// A copy that reaches a locked clip plays its own ride up to it, and the locked clip plays as before, also without a point of its own.
+#[test]
+fn a_copy_beside_a_locked_clip_changes_only_its_own_volume() {
+    for bpm in [60, 120] {
+        let (mut e, [first, _]) = two_bars(false);
+        e.execute("event.tempo", &json!({"bpm": bpm, "at": SLOW})).unwrap();
+        e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+        for (at, db) in [(0, -12.0), (2 * SECOND - 1, -3.0), (2 * SECOND, -20.0)] {
+            e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+        }
+        let held = SLOW + SECOND;
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": held, "length": SECOND})).unwrap();
+        e.execute("clip.edit_lock", &json!({"clips": [clips(&e, held)[0].id]})).unwrap();
+        e.execute("edit.move_clips", &json!({"clips": [first], "to": SLOW, "copy": true})).unwrap();
+        let track = e.session().track_by_name("Keys").unwrap();
+        let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+        let at = |at: i64| volume.value_at(at, 0.0).round();
+        // A second into the copy the ride is halfway up at 120 bpm, a quarter at 60.
+        let there = if bpm == 60 { -10.0 } else { -8.0 };
+        assert_eq!([at(SLOW), at(held - 1)], [-12.0, there], "{bpm} bpm: the copy, up to the locked clip");
+        assert_eq!([at(held), at(held + SECOND - 1)], [-20.0; 2], "{bpm} bpm: the locked clip");
+    }
+}
+
 /// Nudge doesn't close gaps, in Shuffle either, so the clip fits the tempo there as in the other modes.
 #[test]
 fn a_midi_clip_nudged_in_shuffle_keeps_its_notes_at_a_slower_tempo() {
