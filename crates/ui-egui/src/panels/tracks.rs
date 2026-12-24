@@ -53,7 +53,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     let t = Tokens::current();
     let full = ui.max_rect();
     let gutter = full.with_min_x(full.max.x - GUTTER_W);
-    ui.painter().rect_filled(gutter, 0.0, t.panel_bg.lerp_to_gamma(t.text_dim, 0.15));
+    ui.painter().rect_filled(gutter, 0.0, t.list_gutter());
     ui.painter().vline(gutter.min.x + 0.5, full.y_range(), Stroke::new(1.0, t.border));
     ui.painter().vline(gutter.max.x - 0.5, full.y_range(), Stroke::new(1.0, t.border));
     let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(full.with_max_x(gutter.min.x)));
@@ -63,7 +63,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     let plus = Rect::from_center_size(pos2(header.max.x - 13.0, header.center().y), vec2(18.0, 18.0));
     let tip = crate::localized_format!("New Tracks… ({})", crate::shortcuts::display_shortcut("Cmd+Shift+N", ui.ctx().os().is_mac()));
     if crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip).clicked() {
-        let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+        let _ = crate::dialogs::open_or_refuse(app, "track.new");
     }
     // One row per track in session order, less the members of a closed folder at any level: the
     // same folder state the Edit and Mix windows follow, so the three views stay in step. A
@@ -172,8 +172,37 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     }
     ui.add_space(4.0);
     let header = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 22.0));
-    panel_header(ui, "GROUPS");
+    let display = {
+        let e = &app.engine.session().edit;
+        if e.flag("groups_display_edit") {
+            "edit"
+        } else if e.flag("groups_display_mix") {
+            "mix"
+        } else {
+            "all"
+        }
+    };
+    // A list that leaves groups out says so in its title.
+    panel_header(
+        ui,
+        match display {
+            "edit" => "EDIT GROUPS",
+            "mix" => "MIX GROUPS",
+            _ => "GROUPS",
+        },
+    );
     let plus = Rect::from_center_size(pos2(header.max.x - 13.0, header.center().y), vec2(18.0, 18.0));
+    // Drawn before the New Group button, which it sits left of, so Tab follows the same order.
+    let menu = Rect::from_center_size(plus.center() - vec2(20.0, 0.0), plus.size());
+    let menu = crate::widgets::icon_button(
+        &mut ui.new_child(egui::UiBuilder::new().max_rect(menu)),
+        menu.size(),
+        "triangle_down",
+        false,
+        crate::localization::text("Groups Menu"),
+    );
+    menu.ctx.accesskit_node_builder(menu.id, |node| node.set_has_popup(egui::accesskit::HasPopup::Menu));
+    crate::widgets::button_menu(&menu, app.dialogs.open.is_none(), |ui| groups_menu(app, ui, display, menu.id));
     let tip = crate::localized_format!("New Group… ({})", crate::shortcuts::display_shortcut("Cmd+G", ui.ctx().os().is_mac()));
     let new_group = crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip);
     if new_group.clicked() {
@@ -182,7 +211,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         app.dialogs.return_focus_to(new_group.id);
     }
     let groups: Vec<(u64, char, String, bool, [u8; 3])> =
-        app.engine.session().groups.iter().map(|g| (g.id.0, g.letter, g.name.clone(), g.active, g.color)).collect();
+        app.engine.session().groups.iter().filter(|g| shown_in(display, g)).map(|g| (g.id.0, g.letter, g.name.clone(), g.active, g.color)).collect();
     let groups_area = with_pending_offset(egui::ScrollArea::vertical().id_salt("groups_scroll"), ui, "groups_scroll");
     let out = groups_area.auto_shrink([false, false]).scroll_bar_visibility(hidden).show(ui, |ui| {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
@@ -268,6 +297,76 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     gutter_scroll(ui, gutter, &out);
 }
 
+/// Whether the Groups list shows `g` under the Display choice `display` (all, edit or mix).
+fn shown_in(display: &str, g: &soundcraft_model::Group) -> bool {
+    display == "all" || if display == "edit" { g.edit } else { g.mix }
+}
+
+/// The Groups list's own menu, for actions on no one group. An action that would change nothing is disabled.
+fn groups_menu(app: &mut SoundApp, ui: &mut Ui, display: &str, button: egui::Id) {
+    use crate::localization::text;
+    let run_item = |app: &mut SoundApp, ui: &mut Ui, label: &'static str, id: &str| {
+        let on = soundcraft_engine::cmd::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_ok());
+        if ui.add_enabled(on, egui::Button::new(text(label))).clicked() {
+            let _ = app.run(id, json!({}));
+            ui.close();
+        }
+    };
+    let has_tracks = !app.engine.session().tracks.is_empty();
+    if ui.add_enabled(has_tracks, egui::Button::new(text("New Group…"))).clicked() {
+        let selected = app.engine.session().edit.selected_tracks.clone();
+        app.dialogs.open_group(&app.engine, &selected);
+        app.dialogs.return_focus_to(button);
+        ui.close();
+    }
+    let groups: Vec<(soundcraft_model::GroupId, String)> =
+        app.engine.session().groups.iter().map(|g| (g.id, format!("{} {}", g.letter, g.name))).collect();
+    ui.add_enabled_ui(!groups.is_empty(), |ui| {
+        ui.menu_button(text("Modify Group"), |ui| {
+            for (id, name) in groups {
+                if ui.button(name).clicked() {
+                    if app.dialogs.open_modify_group(&app.engine, id) {
+                        app.dialogs.return_focus_to(button);
+                    }
+                    ui.close();
+                }
+            }
+        });
+    });
+    let id = "track.groups_delete_active";
+    let on = soundcraft_engine::cmd::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_ok());
+    if ui.add_enabled(on, egui::Button::new(text("Delete Active Groups"))).clicked() {
+        // The command deletes every active group, so say how many went and how many of them the list was not showing.
+        let unseen = app.engine.session().groups.iter().filter(|g| g.active && !shown_in(display, g)).count();
+        if let Ok(done) = app.run(id, json!({})) {
+            let n = done["deleted"].as_u64().unwrap_or(0);
+            let message = match (n, unseen) {
+                (0, _) => None,
+                (1, 0) => Some(crate::localized_format!("Deleted 1 active group")),
+                (_, 0) => Some(crate::localized_format!("Deleted {n} active groups", n = n)),
+                (1, _) => Some(crate::localized_format!("Deleted 1 active group, which this list was not showing")),
+                (_, _) => {
+                    Some(crate::localized_format!("Deleted {n} active groups, {unseen} of them not shown in this list", n = n, unseen = unseen))
+                }
+            };
+            if let Some(message) = message {
+                app.ui.say(message);
+            }
+        }
+        ui.close();
+    }
+    ui.separator();
+    ui.menu_button(text("Display"), |ui| {
+        for (show, label) in [("all", "All Groups"), ("edit", "Edit Groups"), ("mix", "Mix Groups")] {
+            if ui.radio(display == show, text(label)).clicked() {
+                let _ = app.run("view.groups_display", json!({"show": show}));
+                ui.close();
+            }
+        }
+    });
+    run_item(app, ui, "Restore Previously Shown Tracks", "track.restore_shown");
+}
+
 /// A group's right-click actions beyond select, enable, modify and delete: each runs an engine
 /// command, and is disabled when it would change nothing (Show Only also when it would show none
 /// of the group's tracks).
@@ -277,7 +376,9 @@ fn group_menu_actions(app: &mut SoundApp, ui: &mut Ui, id: u64, members: &[u64],
     let member_tracks: Vec<(u64, String)> = s.tracks.iter().filter(|t| members.contains(&t.id.0)).map(|t| (t.id.0, t.name.clone())).collect();
     let all_hidden = s.tracks.iter().filter(|t| members.contains(&t.id.0)).all(|t| t.hidden);
     let show_only = soundcraft_engine::cmd::group_show_only_available(s, soundcraft_model::GroupId(id));
-    let any_hidden = s.tracks.iter().any(|t| t.hidden);
+    // With every track shown, it can still have an earlier view to forget.
+    let any_hidden =
+        s.tracks.iter().any(|t| t.hidden) || soundcraft_engine::find_command("track.restore_shown").is_some_and(|c| (c.enabled)(&app.engine).is_ok());
     if ui.add_enabled(free_letter, egui::Button::new(crate::localization::text("Duplicate…"))).clicked() {
         // The dialog comes up filled in from this group; the copy is made only on its OK.
         if app.dialogs.open_duplicate_group(&app.engine, soundcraft_model::GroupId(id)) {
