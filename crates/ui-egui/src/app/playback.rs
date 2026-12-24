@@ -697,6 +697,8 @@ impl SoundApp {
         let late = match soundcraft_model::AutoParam::parse(param) {
             Some(soundcraft_model::AutoParam::Volume) => self.fader_late(t),
             Some(soundcraft_model::AutoParam::SendLevel(slot)) => self.send_late(t, slot.into()),
+            // An instrument plays at the playhead: only the inserts can be behind it.
+            Some(soundcraft_model::AutoParam::Plugin { slot, .. }) => self.late(t).inserts.get(usize::from(slot)).copied().unwrap_or(0),
             _ => 0,
         };
         if at == i64::MIN { at } else { at.saturating_sub(late).max(self.write_start.min(at)) }
@@ -762,10 +764,11 @@ impl SoundApp {
         true
     }
 
-    /// Stops writing a lane at `at`: the curve it had before the pass plays from there, also when it
+    /// Stops writing a lane with the playhead at `at`: the curve it had before the pass plays from there, also when it
     /// was gliding back to it. A lane that came with another plugin meanwhile is left as it is.
     pub(crate) fn end_lane(&mut self, key: &(TrackId, String), at: Samples) {
         let (t, param) = key;
+        let at = self.heard(*t, param, at);
         let last = self.write_pass.last.get(key).copied();
         let lane = soundcraft_model::parse_auto_param(param).and_then(|p| self.engine.session().track(*t)?.lane(&p));
         let ours = self.write_pass.lanes_moved.get(key) == Some(&self.lanes_moved(*t, param))
@@ -901,12 +904,13 @@ impl SoundApp {
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
         self.forget_replaced_sends();
         let end = round.end;
-        self.drop_replaced_params(end);
-        let keys: Vec<(TrackId, String, Samples)> =
+        let mut keys: Vec<(TrackId, String, Samples)> =
             self.write_pass.writing.keys().map(|(t, param)| (*t, param.clone(), self.heard(*t, param, from))).collect();
         // What was still on its way to a fader at the wrap is heard after it, so this round goes on
         // to the loop's end, and the next one begins at its start.
         self.write_start = end;
+        self.drop_replaced_params(end);
+        keys.retain(|(t, param, _)| self.write_pass.writing.contains_key(&(*t, param.clone())));
         self.cut_glides(end);
         self.write_start = round.start;
         for (t, param, from) in keys {

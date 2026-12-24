@@ -288,6 +288,45 @@ mod tests {
         assert_eq!(app.engine.undo_history().len(), steps + 1, "the pass and the turn driving it are one step");
     }
 
+    /// The engine reads an insert's lane at the time of the sound the insert gets, which the plugins
+    /// before it can make late.
+    #[test]
+    fn a_knob_behind_a_late_plugin_is_written_where_its_sound_is() {
+        for mode in ["touch", "latch", "write"] {
+            let (mut app, kick, sec) = playing(mode);
+            let late = sec / 4;
+            app.meter_snapshot.tracks.entry(kick).or_default().late.inserts[1] = late;
+            let grabbed = app.engine.transport.position;
+            turn(&mut app, kick, -20.0, true);
+            frames(&mut app, 20);
+            let end = stop(&mut app);
+            let step = sec / 10;
+            assert_eq!(at(&app, kick, grabbed - late - 1), OLD, "{mode}");
+            assert_eq!(at(&app, kick, grabbed - late + step), -20.0, "{mode}: from the sound heard at the grab");
+            assert_eq!(at(&app, kick, end - late), -20.0, "{mode}");
+            // A Write lane has no step back at Stop.
+            if mode != "write" {
+                assert_eq!(at(&app, kick, end - late + step), OLD, "{mode}: the sound after the stop keeps its curve");
+            }
+        }
+    }
+
+    /// The replaced plugin's ride ends where the sound is, and the loop's end still gets the old curve.
+    #[test]
+    fn a_plugin_replaced_behind_a_late_one_ends_its_ride_where_its_sound_is() {
+        let (mut app, kick, sec) = playing("latch");
+        let late = sec / 4;
+        app.meter_snapshot.tracks.entry(kick).or_default().late.inserts[1] = late;
+        turn(&mut app, kick, -20.0, true);
+        frames(&mut app, 10);
+        app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor", "params": {"threshold": -3.0}})).unwrap();
+        let replaced = app.engine.transport.position;
+        frames(&mut app, 20);
+        stop(&mut app);
+        assert_eq!(at(&app, kick, replaced - late - sec / 20), -20.0, "the ride up to there stays");
+        assert_eq!(at(&app, kick, replaced - late + sec / 10), OLD, "nobody touched the new plugin");
+    }
+
     #[test]
     fn latch_and_write_go_on_from_the_first_move() {
         for mode in ["latch", "write"] {

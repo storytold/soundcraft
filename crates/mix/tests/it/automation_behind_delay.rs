@@ -298,4 +298,10 @@ fn the_meters_tell_how_late_the_sound_is_at_the_fader_and_at_the_sends() {
     assert_eq!(late(dry), [0, 1, 1]);
     assert_eq!(late(m.aux)[0], 2);
     assert_eq!(late(m.master)[0], 3);
+    // An insert gets the sound the plugins before it made late; its own delay comes after its knobs.
+    let inserts = |id| eng.meters[&id].late.inserts.map(|x| x / LATE as i64)[..2].to_vec();
+    assert_eq!(inserts(m.vox), [0, 1]);
+    assert_eq!(inserts(dry), [0, 0]);
+    assert_eq!(inserts(m.aux), [1, 2]);
+    assert_eq!(inserts(m.master), [2, 3]);
 }
