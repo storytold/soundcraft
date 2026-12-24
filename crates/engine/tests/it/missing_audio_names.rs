@@ -134,6 +134,23 @@ fn a_missing_file_keeps_its_name_when_undo_has_the_folder_as_a_relative_path() {
     assert!(large.named.contains("vox.wav"), "{:?}", large.named);
 }
 
+/// A stored path that ends in `.`, `..` or a separator names a folder, not a file in `Audio Files`:
+/// it must not keep the missing file beside it, in the same folder spelling, from holding its name.
+#[test]
+fn a_path_naming_a_folder_does_not_free_the_name_of_a_missing_file() {
+    let dir = Folder::new("missing-name-folder-path");
+    let mut e = with_a_missing_file(&dir.0.join("Song.scraft"), "Vox");
+    let missing = e.session().sources[0].clone();
+    for odd in ["Audio Files/.", "Audio Files/..", "Audio Files/", r"Audio Files\.", r"Audio Files\..", r"Audio Files\"] {
+        let mut src = missing.clone();
+        src.path = odd.into();
+        e.session_mut().sources.push(src);
+    }
+    for _ in 0..4 {
+        assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
+    }
+}
+
 /// Files that go away while the session is open are written again by Save. Undo then goes back to the
 /// names they had, which must still hold their own audio.
 #[test]
