@@ -257,7 +257,8 @@ cannot be hosted (#109): Avid's AAX SDK licence and PACE signing; owner decision
 
 Only `freebsd.yml` and `windows-arm64.yml` run on pull requests, and only for manifest paths;
 nothing runs `cargo xtask ci` on PRs. Windows and Linux have startup and rendering reports
-(#41, #45, #107, #142). ≈ 20–40 h (a PR CI matrix plus runtime smoke tests on three OSes).
+(#41, #45, #107, #142). `smoke.yml` starts a release build on Linux, Windows and macOS every night,
+and checks that it draws and bounces the demo song. ≈ 20–40 h (mostly a PR CI matrix on three OSes).
 
 ### G-15. Elastic Audio depth
 
