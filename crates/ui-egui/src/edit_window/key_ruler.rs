@@ -188,8 +188,9 @@ fn controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[Stop], place:
             app.dialogs.open_key_change(&app.engine, stop.at);
             app.dialogs.return_focus_to(control.id);
         }
-        // The next key in view, or else the one before, which then shows at the left edge if it was out of view.
-        let before = || stops.iter().rev().find(|other| other.at < stop.at);
+        // The next key in view, or else the one before, which then shows at the left edge if it was out of view. A file can
+        // hold two at one place: then the other one there.
+        let before = || stops.iter().rev().filter(|other| other.at <= stop.at).nth(1);
         let beside = shown.get(n + 1).map(|(next, _)| *next).or_else(before).map(|stop| control_id(stop.at));
         let delete_key = |i: &mut egui::InputState| {
             i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)

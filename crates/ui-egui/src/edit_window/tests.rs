@@ -8399,3 +8399,23 @@ fn a_second_delete_far_from_the_start_takes_the_next_key_and_no_clips() {
     let left = h.state().engine.session().all_clips().count();
     assert!(focused && left == clips && keys(&h).is_empty(), "focus on F# minor: {focused}; clips {clips} -> {left}; keys {:?}", keys(&h));
 }
+
+/// A session file can hold two changes at one place. Far from the start, deleting the one shown leaves the other there,
+/// with the focus, so a second Delete takes that one and not the selected clips.
+#[test]
+fn a_second_delete_where_a_file_holds_two_keys_takes_the_other_and_no_clips() {
+    let (mut h, [first, _]) = harness_with_keys();
+    h.state_mut().engine.session_mut().key_signatures = vec![(first, "F# minor".to_owned()), (first, "D major".to_owned())];
+    let far = sample_at(h.state().engine.session(), timeline(&h), ruler_point(&h, 600.0).x);
+    h.state_mut().run("view.scroll", json!({"to": far})).unwrap();
+    h.state_mut().run("edit.select_all", json!({})).unwrap();
+    h.run_steps(5);
+    let clips = h.state().engine.session().all_clips().count();
+    key_control(&h, "D major").focus();
+    h.run_steps(2);
+    for left in [1, 0] {
+        h.key_press(egui::Key::Delete);
+        h.run_steps(3);
+        assert_eq!((keys(&h).len(), h.state().engine.session().all_clips().count()), (left, clips));
+    }
+}
