@@ -25,7 +25,7 @@ fn float_bounce_preserves_headroom_and_reports_the_written_levels() {
     let dir = scratch("bounce-float-headroom");
     for extension in ["wav", "aiff"] {
         for normalize in [false, true] {
-            let path = dir.join(format!("Mix.{extension}"));
+            let path = dir.join(format!("Mix-{normalize}.{extension}"));
             let result = e
                 .execute(
                     "file.bounce_mix",
@@ -66,6 +66,18 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+// macOS creates AppleDouble sidecars for files and directories on FAT volumes.
+// Count the actual bounce output and staging entries, not filesystem metadata sidecars.
+fn bounce_entries(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|entry| {
+            let entry = entry.as_ref().unwrap();
+            !cfg!(target_os = "macos") || !entry.file_name().to_string_lossy().starts_with("._")
+        })
+        .count()
+}
+
 #[test]
 fn an_integer_bounce_reports_the_levels_of_the_clipped_file() {
     let mut e = soundcraft_engine::Engine::default();
@@ -104,7 +116,6 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
     let e = soundcraft_engine::demo::demo_engine();
     let s = e.session();
     let dir = scratch("bounce-exact");
-    let path = dir.join("Mix.wav");
     let r = Range::new(s.sample_rate.samples(10.0) + 7, s.sample_rate.samples(13.0));
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
     let verb = s.bus_by_name("Verb").unwrap().id;
@@ -115,6 +126,7 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
         };
         assert!(mix.iter().flatten().any(|v| v.abs() > 1e-3), "{bus:?}");
         for normalize in [false, true] {
+            let path = dir.join(format!("Mix-{}-{normalize}.wav", bus.is_some()));
             let mut bounce = Bounce::new(e.session_arc(), &path, r, &opts, bus, normalize, false).unwrap();
             let mut progress = vec![bounce.progress()];
             let done = loop {
@@ -137,7 +149,7 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
             assert_eq!((done.bytes, (done.peak_db, done.lufs, done.true_peak_db)), (bytes.len() as u64, levels));
         }
     }
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(bounce_entries(&dir), 4);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -185,8 +197,89 @@ fn wav_bounces_carry_their_timecode_position_as_a_bwf_time_reference() {
     }
     // A session that starts at zero still says where the bounce starts.
     e.session_mut().timecode_start = 0;
-    e.execute("file.bounce_mix", &serde_json::json!({"path": mix, "start": start, "end": end})).unwrap();
+    e.execute("file.bounce_mix", &serde_json::json!({"path": mix, "start": start, "end": end, "replace": true})).unwrap();
     assert_eq!(stamp(&mix), Some(start));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stems_can_be_exported_again_to_the_same_folder() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-stems-refresh");
+    let args = serde_json::json!({"dir": dir, "start": 0, "end": 1024});
+    let first = e.execute("file.bounce_stems", &args).unwrap();
+    let files = first["files"].as_array().unwrap();
+    assert!(!files.is_empty());
+    let first_path = files[0].as_str().unwrap();
+    std::fs::write(first_path, b"old stem").unwrap();
+    let second = e.execute("file.bounce_stems", &args).unwrap();
+    assert_eq!(first["files"], second["files"]);
+    assert_ne!(std::fs::read(first_path).unwrap(), b"old stem");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn bounce_mix_preserves_original_media_named_by_a_saved_file_url() {
+    use soundcraft_engine::io::{add_source, open_session};
+
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path();
+    let media = dir.join("Source Take.wav");
+    let mut e = soundcraft_engine::Engine::default();
+    let args = |path: &std::path::Path| serde_json::json!({"path": path, "start": 0, "end": 1024, "replace": true});
+    e.execute("file.bounce_mix", &args(&media)).unwrap();
+    let original = std::fs::read(&media).unwrap();
+    let (_, audio) = craft_audio::decode(&original, Some("wav")).unwrap();
+
+    let document = dir.join("Session.scraft");
+    let stored = format!("file://{}/Source%20Take.wav", dir.display());
+    add_source(e.session_mut(), "Source Take", audio, Some(&stored), FileFormat::Wav);
+    std::fs::write(&document, e.session().to_json().unwrap()).unwrap();
+    let mut opened = soundcraft_engine::Engine::default();
+    assert!(open_session(&mut opened, &document).unwrap().is_empty());
+    let error = opened.execute("file.bounce_mix", &args(&media)).unwrap_err();
+    assert!(error.to_string().contains("destination not used by session media"), "{error}");
+    assert_eq!(std::fs::read(&media).unwrap(), original);
+    opened.execute("file.bounce_mix", &args(&dir.join("New Mix.wav"))).unwrap();
+}
+
+#[test]
+fn bounce_mix_preserves_a_relinked_source_at_its_current_location() {
+    let folder = tempfile::tempdir().unwrap();
+    let media = folder.path().join("Relinked.wav");
+    let mut e = soundcraft_engine::Engine::default();
+    let args = serde_json::json!({"path": media, "start": 0, "end": 1024, "replace": true});
+    e.execute("file.bounce_mix", &args).unwrap();
+    let original = std::fs::read(&media).unwrap();
+    let (_, audio) = craft_audio::decode(&original, Some("wav")).unwrap();
+    let session = e.session_mut();
+    session.folder = Some(folder.path().to_path_buf());
+    soundcraft_engine::io::add_source(session, "Take", audio, Some("Original.wav"), FileFormat::Wav);
+    let source = session.sources.last_mut().unwrap();
+    source.reference.external = true;
+    source.reference.location = Some(Ok(media.clone()));
+
+    let error = e.execute("file.bounce_mix", &args).unwrap_err();
+    assert!(error.to_string().contains("destination not used by session media"), "{error}");
+    assert_eq!(std::fs::read(&media).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bounced_mix_has_the_normal_file_creation_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-output-mode");
+    let control = dir.join("normal-file");
+    let mix = dir.join("mix.wav");
+    std::fs::write(&control, b"control").unwrap();
+    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    e.execute("file.bounce_mix", &serde_json::json!({"path": mix, "start": 0, "end": 1024})).unwrap();
+    assert_eq!(mode(&mix), mode(&control), "new mix");
+    e.execute("file.bounce_mix", &serde_json::json!({"path": mix, "start": 0, "end": 1024, "replace": true})).unwrap();
+    assert_eq!(mode(&mix), mode(&control), "replaced mix");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -225,6 +318,44 @@ fn a_silent_tracks_stem_stays_silent_when_another_track_sends_pre_fader_to_a_sha
     };
     assert!(peak_of("Drums") > 0.01, "the Drums stem has its audio");
     assert_eq!(peak_of("Vocal"), 0.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Solo Safe keeps a track playing while another is soloed. In stems it has a file of its own, so it stays out of
+/// the others, in a folder or not.
+#[test]
+fn a_solo_safe_track_stays_out_of_the_other_stems() {
+    let mut e = soundcraft_engine::Engine::default();
+    let sr = e.session().sample_rate.hz();
+    let frames = sr as usize / 4;
+    let samples: Vec<f32> = (0..frames).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()).collect();
+    let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
+    let s = e.session_mut();
+    let folder = s.add_track(soundcraft_model::TrackKind::Folder, soundcraft_model::ChannelFormat::Stereo, Some("Group"));
+    let group = s.add_bus("Group", soundcraft_model::ChannelFormat::Stereo);
+    s.track_mut(folder).unwrap().mixer.input = soundcraft_model::Route::Bus(group);
+    s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Quiet"));
+    let source = soundcraft_engine::io::add_source(s, "tone", audio, None, FileFormat::Wav);
+    for name in ["Loose", "Grouped"] {
+        let id = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, frames as i64);
+        soundcraft_engine::edit::place_clip(s, id, clip);
+        let t = s.track_mut(id).unwrap();
+        t.mixer.solo_safe = true;
+        if name == "Grouped" {
+            t.folder = Some(folder);
+            t.mixer.output = soundcraft_model::Route::Bus(group);
+        }
+    }
+    let dir = scratch("bounce-stems-solo-safe");
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    let files = bounce_stems(&e, &dir.to_string_lossy(), Range::new(0, frames as i64), &opts).unwrap();
+    let peak_of = |name: &str| {
+        let path = files.iter().find(|f| f.ends_with(&format!("{name}.wav"))).unwrap();
+        craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.peak()
+    };
+    assert_eq!(peak_of("Quiet"), 0.0);
+    assert!(peak_of("Loose") > 0.01 && peak_of("Grouped") > 0.01);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -272,6 +403,34 @@ fn a_stem_does_not_pick_up_the_pre_fader_send_of_a_solo_muted_aux() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Names that give the same file name, or two names for one file on a disk that ignores case or how a letter is
+/// composed, still give every track a stem of its own. A second bounce replaces the files of the first.
+#[test]
+fn every_track_gets_a_stem_of_its_own_whatever_the_names_are() {
+    let mut e = soundcraft_engine::Engine::default();
+    let sr = e.session().sample_rate.hz();
+    // The last one has the name the second one's file gets.
+    let names = ["Vox?", "Vox*", "Vox:", "Kick", "kick", "\u{ac00}", "\u{1100}\u{1161}", "Vox_-2"];
+    let s = e.session_mut();
+    for (i, name) in names.into_iter().enumerate() {
+        let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![vec![0.1 * (i + 1) as f32; 480]; 2] };
+        let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+        let source = soundcraft_engine::io::add_source(s, name, audio, None, FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 480);
+        soundcraft_engine::edit::place_clip(s, track, clip);
+    }
+    let dir = scratch("bounce-stems-names");
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    let bounce = || bounce_stems(&e, &dir.to_string_lossy(), Range::new(0, 480), &opts).unwrap();
+    let files = bounce();
+    let peaks: Vec<f32> = files.iter().map(|f| craft_audio::decode(&std::fs::read(f).unwrap(), None).unwrap().1.peak()).collect();
+    assert_eq!(peaks.len(), names.len());
+    assert!(peaks.is_sorted_by(|a, b| a < b), "each file holds its own track, louder than the one before: {files:?} {peaks:?}");
+    assert_eq!(bounce(), files, "the same tracks go to the same files again");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn dropping_an_unfinished_bounce_cancels_it_and_keeps_the_old_file() {
     let e = soundcraft_engine::demo::demo_engine();
@@ -280,10 +439,72 @@ fn dropping_an_unfinished_bounce_cancels_it_and_keeps_the_old_file() {
     std::fs::write(&path, b"old").unwrap();
     let mut bounce = Bounce::new(e.session_arc(), &path, Range::new(0, 48_000), &EncodeOptions::default(), None, false, false).unwrap();
     assert_eq!(bounce.step(|| false).unwrap(), None);
-    assert!(dir.join("Mix.wav.part").exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     drop(bounce);
     assert_eq!(std::fs::read(&path).unwrap(), b"old");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn an_existing_mix_is_refused_before_render_staging() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Mix.wav");
+    std::fs::write(&path, b"old mix").unwrap();
+    let params = serde_json::json!({"path": path, "start": 0, "end": 1024});
+    assert!(soundcraft_engine::cmd::bounce_job(&e, &params).is_err());
+    assert_eq!(bounce_entries(dir.path()), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"old mix");
+}
+
+#[test]
+fn bounce_preserves_a_file_published_by_another_job() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-publish");
+    let path = dir.join("Mix.wav");
+    let job = || Bounce::new(e.session_arc(), &path, Range::new(0, 1024), &EncodeOptions::default(), None, false, false).unwrap();
+    let first = job();
+    let second = job();
+    assert_eq!(bounce_entries(&dir), 2);
+    first.run().unwrap();
+    let delivered = std::fs::read(&path).unwrap();
+    assert!(second.run().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), delivered);
+    assert_eq!(bounce_entries(&dir), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bounce_leaves_a_session_media_destination_reserved() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-reserved");
+    let path = dir.join("Original.wav");
+    let session = e.session_mut();
+    session.folder = Some(dir.clone());
+    session.sources[0].path = "Original.wav".into();
+    let args = serde_json::json!({"path": path, "start": 0, "end": 1024, "replace": true});
+    let error = e.execute("file.bounce_mix", &args).unwrap_err();
+    assert!(error.to_string().contains("used by session media"), "{error}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bounce_reserves_missing_media_case_variants() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-reserved-case");
+    let session = e.session_mut();
+    session.folder = Some(dir.clone());
+    session.sources[0].path = "Original.wav".into();
+    let path = dir.join("original.wav");
+    for replace in [false, true] {
+        let args = serde_json::json!({"path": path, "start": 0, "end": 1024, "replace": replace});
+        let error = e.execute("file.bounce_mix", &args).unwrap_err();
+        assert!(error.to_string().contains("used by session media"), "{error}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -681,6 +902,35 @@ fn bounce_delivery_rate_leaves_default_and_session_unchanged() {
 }
 
 #[test]
+fn converted_bounce_only_replaces_when_requested_and_keeps_delivery_position() {
+    let mut e = soundcraft_engine::Engine::default();
+    let rate = e.session().sample_rate.hz();
+    let delivery = if rate == 44_100 { 48_000 } else { 44_100 };
+    e.session_mut().timecode_start = i64::from(rate) * 60;
+    let from = 101i64;
+    let to = 4101i64;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Mix.wav");
+    let old = b"previous mix";
+    std::fs::write(&path, old).unwrap();
+    let mut params = serde_json::json!({
+        "path": path, "sample_rate": delivery, "start": from, "end": to, "bit_depth": "32f", "dither": false,
+    });
+    assert!(e.execute("file.bounce_mix", &params).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    params["replace"] = serde_json::json!(true);
+    e.execute("file.bounce_mix", &params).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let (_, decoded) = craft_audio::decode(&bytes, Some("wav")).unwrap();
+    let info = craft_audio::probe(&bytes, Some("wav")).unwrap();
+    let scale = |count: i64| u64::try_from((count * i64::from(delivery) + i64::from(rate / 2)) / i64::from(rate)).unwrap();
+    assert_eq!(decoded.sample_rate, delivery);
+    assert_eq!(decoded.frames() as u64, scale(to - from));
+    assert_eq!(info.bwf.unwrap().time_reference, scale(i64::from(rate) * 60 + from));
+    assert_eq!(e.session().sample_rate.hz(), rate);
+}
+
+#[test]
 fn converted_bounce_preserves_channels_output_meter_and_timecode() {
     use soundcraft_model::{ChannelFormat, Clip, TrackKind};
     let rate = 48_000u32;
@@ -777,6 +1027,54 @@ fn malformed_render_windows_leave_existing_output_and_directory_untouched() {
     }
 }
 
+/// A session of four seconds, silent but for a note in the last one, whose edit selection, from 1 s to 3 s, no bounce
+/// with a `start` of its own may use.
+fn four_seconds() -> soundcraft_engine::Engine {
+    let mut e = soundcraft_engine::Engine::default();
+    for (id, p) in [
+        ("track.new", serde_json::json!({"kind": "instrument", "name": "Keys"})),
+        ("mix.instrument", serde_json::json!({"track": "Keys", "plugin": "subtractive_synth"})),
+        ("midi.new_clip", serde_json::json!({"track": "Keys", "start": 0, "end": {"seconds": 4}})),
+        ("edit.select", serde_json::json!({"start": {"seconds": 1}, "end": {"seconds": 3}})),
+    ] {
+        e.execute(id, &p).unwrap();
+    }
+    let clip = e.session().track_by_name("Keys").unwrap().clips()[0].id.0;
+    // 120 beats a minute, 960 ticks a beat.
+    e.execute("midi.note_add", &serde_json::json!({"clip": clip, "pitch": 60, "start_ticks": 5760, "length_ticks": 960})).unwrap();
+    e
+}
+
+#[test]
+fn a_bounce_with_only_a_start_goes_on_to_the_end_of_the_session() {
+    let mut e = four_seconds();
+    let dir = scratch("bounce-start-only");
+    let start = serde_json::json!({"seconds": 3});
+    let mix = e.execute("file.bounce_mix", &serde_json::json!({"path": dir.join("Mix.wav"), "start": start})).unwrap();
+    assert_eq!(mix["seconds"], 1.0);
+    let stems = e.execute("file.bounce_stems", &serde_json::json!({"dir": dir.join("Stems"), "start": start})).unwrap();
+    for file in [dir.join("Mix.wav"), stems["files"][0].as_str().unwrap().into()] {
+        let (_, audio) = craft_audio::decode(&std::fs::read(&file).unwrap(), None).unwrap();
+        assert_eq!(audio.frames(), e.session().sample_rate.hz() as usize, "{}", file.display());
+        assert!(audio.channels.iter().flatten().any(|x| x.abs() > 0.01), "{}: the second with the note", file.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bounce_that_would_start_where_the_session_ends_is_refused() {
+    let mut e = four_seconds();
+    let dir = scratch("bounce-start-late");
+    for (id, key, name) in [("file.bounce_mix", "path", "Mix.wav"), ("file.bounce_stems", "dir", "Stems")] {
+        let mut params = serde_json::json!({"start": {"seconds": 4}});
+        params[key] = serde_json::json!(dir.join(name));
+        let err = e.execute(id, &params).unwrap_err().to_string();
+        assert!(err.contains("`start` is at or after the end of the session"), "{id}: {err}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing is written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn long_converted_bounce_can_start_without_allocating_the_whole_mix() {
     let e = soundcraft_engine::demo::demo_engine();
@@ -791,4 +1089,108 @@ fn long_converted_bounce_can_start_without_allocating_the_whole_mix() {
     assert!(bounce.step(|| false).unwrap().is_none());
     drop(bounce);
     assert_eq!(folder.path().read_dir().unwrap().count(), 0);
+}
+
+/// Adds to `e` a stereo track `name` with two quiet seconds, a click as loud as a float can hold
+/// after the first, and a Gain that turns it up by 24 dB: past what a float can hold.
+fn add_overflowing_track(e: &mut soundcraft_engine::Engine, name: &str) -> soundcraft_model::TrackId {
+    let mut samples = vec![0.01_f32; 96_000];
+    samples[48_000..48_010].fill(3e38);
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![samples.clone(), samples] };
+    let s = e.session_mut();
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+    let source = soundcraft_engine::io::add_source(s, name, audio, None, FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 96_000);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    e.execute("mix.insert", &serde_json::json!({"track": track.0, "slot": 0, "plugin": "gain", "params": {"gain": 24.0}})).unwrap();
+    track
+}
+
+/// #3150: a plugin that drops out of a render is named, and the render is finished without it.
+#[test]
+fn a_render_names_the_plugins_that_dropped_out_of_it() {
+    use serde_json::{Value, json};
+    let dir = scratch("bounce-failed-plugins");
+    let mut e = soundcraft_engine::Engine::default();
+    let vox = add_overflowing_track(&mut e, "Vox");
+    let path = dir.join("Mix.wav");
+    let one = json!([{"plugin": "Gain", "track": "Vox"}]);
+    let says = "Gain on Vox put out invalid audio, so the rest was rendered without it";
+
+    let fine = e.execute("file.bounce_mix", &json!({"path": path, "start": 0, "end": 40_000})).unwrap();
+    assert!(fine.get("warning").is_none() && fine.get("failed_plugins").is_none(), "{fine}");
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "bit_depth": "32f", "dither": false})).unwrap();
+    assert_eq!((&r["failed_plugins"], r["warning"].as_str()), (&one, Some(says)));
+    let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+    let (before, after) = (file.channels[0][30_000], file.channels[0][90_000]);
+    assert!(after > 0.0 && (before / after - soundcraft_dsp::db_to_gain(24.0)).abs() < 0.01, "{before} and {after}");
+
+    // Found in the pass that measures, and once; the other warning stays in front.
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "target_lufs": -10, "true_peak_ceiling_db": -20})).unwrap();
+    assert_eq!(r["failed_plugins"], one);
+    let warning = r["warning"].as_str().unwrap();
+    assert!(warning.contains("LUFS") && warning.ends_with(&format!("; {says}")), "{warning}");
+
+    let bass = add_overflowing_track(&mut e, "Bass");
+    let stems = json!({"dir": dir.join("stems")});
+    let r = e.execute("file.bounce_stems", &stems).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2));
+    let file = |of: &str| format!("{} - {of}.wav", e.session().name);
+    let (in_vox, in_bass) = (file("Vox"), file("Bass"));
+    let both = json!([{"plugin": "Gain", "track": "Vox", "files": [in_vox]}, {"plugin": "Gain", "track": "Bass", "files": [in_bass]}]);
+    assert_eq!(r["failed_plugins"], both);
+    let named = format!("Gain on Vox (in {in_vox}), Gain on Bass (in {in_bass})");
+    assert_eq!(r["warning"], format!("2 plugins put out invalid audio, so the rest was rendered without them: {named}"));
+
+    // A bus has only what reaches it, and two tracks of one name are two.
+    let bus = e.session_mut().add_bus("Stem", soundcraft_model::ChannelFormat::Stereo);
+    e.session_mut().track_mut(bass).unwrap().mixer.output = soundcraft_model::Route::Bus(bus);
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "source": "Stem"})).unwrap();
+    assert_eq!(r["failed_plugins"], json!([{"plugin": "Gain", "track": "Bass"}]));
+    e.session_mut().track_mut(bass).unwrap().mixer.output = soundcraft_model::Route::Main;
+    e.session_mut().track_mut(bass).unwrap().name = "Vox".into();
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true})).unwrap();
+    assert_eq!(r["failed_plugins"].as_array().map(Vec::len), Some(2));
+
+    // What nobody hears isn't missing.
+    e.session_mut().track_mut(bass).unwrap().mixer.mute = true;
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true})).unwrap();
+    assert_eq!(r["failed_plugins"], one);
+    assert_eq!(e.execute("file.bounce_stems", &stems).unwrap()["failed_plugins"][0]["files"], json!([in_vox]));
+
+    // Commit leaves the VCA out, however low it is.
+    let s = e.session_mut();
+    let vca = s.add_track(soundcraft_model::TrackKind::Vca, soundcraft_model::ChannelFormat::Stereo, None);
+    s.track_mut(vca).unwrap().mixer.volume_db = -144.0;
+    s.track_mut(vox).unwrap().mixer.vca = Some(vca.0);
+    let r = e.execute("track.commit", &json!({"tracks": [vox.0]})).unwrap();
+    assert_eq!((&r["failed_plugins"], r["warning"].as_str()), (&one, Some(says)));
+    let quiet = e.execute("track.commit", &json!({"tracks": r["tracks"]})).unwrap();
+    assert_eq!(quiet.get("warning"), None::<&Value>, "{quiet}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin on an aux that two stems go through may drop out of only one of them.
+#[test]
+fn a_plugin_shared_by_stems_is_named_with_the_stems_it_is_missing_from() {
+    use serde_json::json;
+    let dir = scratch("stems-failed-plugins");
+    let mut e = soundcraft_engine::Engine::default();
+    let (loud, calm) = (add_overflowing_track(&mut e, "Loud"), add_overflowing_track(&mut e, "Calm"));
+    let s = e.session_mut();
+    let bus = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
+    let aux = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.input = soundcraft_model::Route::Bus(bus);
+    for t in [loud, calm] {
+        let mixer = &mut s.track_mut(t).unwrap().mixer;
+        mixer.output = soundcraft_model::Route::Bus(bus);
+        mixer.inserts[0] = None;
+    }
+    s.track_mut(calm).unwrap().mixer.volume_db = -60.0;
+    e.execute("mix.insert", &json!({"track": aux.0, "slot": 0, "plugin": "gain", "params": {"gain": 24.0}})).unwrap();
+    let r = e.execute("file.bounce_stems", &json!({"dir": dir})).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2));
+    let file = format!("{} - Loud.wav", e.session().name);
+    assert_eq!(r["failed_plugins"], json!([{"plugin": "Gain", "track": "Verb", "files": [file]}]));
+    let _ = std::fs::remove_dir_all(&dir);
 }
