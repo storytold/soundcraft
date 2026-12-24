@@ -94,6 +94,12 @@ pub(crate) struct PluginSlot {
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
     /// so the audio thread reuses its allocation.
     lanes: Vec<usize>,
+    /// The band an audition holds soloed on this instance, over the stored `solo` (see
+    /// [`crate::Audition`]).
+    pub(crate) audition: Option<f32>,
+    /// The `solo` value last sent to the plugin, by any path, so a change to what it should play
+    /// is sent even when the stored map no longer holds `solo` (an older session, or Undo).
+    solo_sent: Option<f32>,
     /// Unstored parameters currently under automation, at most one per parameter. Reserved for
     /// every parameter when the slot is made, so the audio thread never grows it: a hold is
     /// pushed only for a parameter that has none, so the length never passes the parameter count.
@@ -130,6 +136,8 @@ impl PluginSlot {
             lanes: Vec::with_capacity(params.len()),
             holds: Vec::with_capacity(params.len()),
             by_id: by_id.into_boxed_slice(),
+            audition: None,
+            solo_sent: None,
             failed: false,
             retried: false,
             impulse: None,
@@ -923,6 +931,7 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
             return;
         }
     };
+    let audition = slot.audition;
     let lanes = &t.automation;
     let name = |j: usize| match lanes.get(j).map(|l| &l.param) {
         Some(AutoParam::Plugin { param, .. }) => param.as_str(),
@@ -982,6 +991,11 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     // Parameters the insert stores go through `apply_values`.
     let mut next = order.iter().copied().peekable();
     let keys_changed = apply_values(slot, ins, |k, val| {
+        if let Some(band) = audition
+            && k == crate::AUDITION_PARAM
+        {
+            return (band, true);
+        }
         while next.next_if(|&j| name(j) < k).is_some() {}
         if let Some(l) = next.peek().filter(|&&j| name(j) == k).and_then(|&j| active(j)) {
             return (l.value_at(pos, val), true);
@@ -990,19 +1004,41 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     });
     // The rest live in the plugin (a hosted plug-in's state blob) and are tracked in
     // `slot.holds`. Same merge: a lane whose name the parameter map lacks is unstored.
+    // A built-in's `solo` lane waits for the audition below, which plays over it.
+    let built_in = !crate::is_third_party(&slot.id);
+    let mut solo_lane = None;
     let mut keys = ins.params.keys().map(String::as_str).peekable();
     for &j in &order {
         let Some(lane) = active(j) else { continue };
         let n = name(j);
         while keys.next_if(|k| *k < n).is_some() {}
         if keys.peek() != Some(&n) {
-            drive_unstored_lane(slot, n, lane, pos);
+            if n == crate::AUDITION_PARAM && built_in {
+                solo_lane = Some(lane);
+            } else {
+                drive_unstored_lane(slot, n, lane, pos);
+            }
         }
     }
     slot.lanes = order;
     // After the lanes, so a parameter that went from a stored value to a lane is not given back.
     if keys_changed {
         give_back_undriven(slot, ins);
+    }
+    // An insert stored without `solo` plays its audition, its lane or the plugin's default, whatever was
+    // last sent (the stored-values pass never visits a key the map lacks).
+    // Built-ins only: a third-party plugin's baseline is its saved state, not its defaults.
+    if built_in && !ins.params.contains_key(crate::AUDITION_PARAM) {
+        let v = audition.or_else(|| {
+            let default = slot.plugin.info().params.iter().find(|p| p.id == crate::AUDITION_PARAM)?.default;
+            Some(solo_lane.map_or(default, |l| l.value_at(pos, default)))
+        });
+        if let Some(v) = v
+            && slot.solo_sent.map(f32::to_bits) != Some(v.to_bits())
+        {
+            slot.plugin.set_param(crate::AUDITION_PARAM, v);
+            slot.solo_sent = Some(v);
+        }
     }
 }
 
@@ -1038,6 +1074,9 @@ fn give_back(slot: &mut PluginSlot, param: usize) {
     state.own = Own::Untouched;
     if let Some(id) = plugin_param_id(slot, param) {
         slot.plugin.set_param(id, own);
+        if id == crate::AUDITION_PARAM {
+            slot.solo_sent = Some(own);
+        }
     }
 }
 
@@ -1144,6 +1183,15 @@ fn forget_removed(slot: &mut PluginSlot) {
     }
 }
 
+/// Whether the values last pushed were for the keys the insert stores now.
+fn same_keys(slot: &PluginSlot, ins: &soundcraft_model::Insert) -> bool {
+    slot.applied.len() == ins.params.len()
+        && ins.params.keys().zip(&slot.applied).all(|(k, &(param, _))| match param {
+            UNLISTED => plugin_param_index(slot, k).is_none(),
+            _ => plugin_param_id(slot, param) == Some(k.as_str()),
+        })
+}
+
 /// A stored value a MIDI controller replaced is not what the plugin's state holds from the next
 /// block on. Called before that block is processed.
 fn forget_moved(slot: &mut PluginSlot) {
@@ -1157,6 +1205,8 @@ fn forget_moved(slot: &mut PluginSlot) {
 /// Sends each stored param to the plugin when it changed since last time. `value` maps the stored
 /// value to the one to send, and says whether an automation lane drives it. A value the plugin's
 /// saved state holds is not sent (see [`crate::settled`]) until it changes or a lane drives it.
+/// When the stored keys changed, another insert's map may be on this instance now: a built-in
+/// plugin is sent every value afresh. An audition counts as a lane.
 ///
 /// True when the stored keys are not the ones of last time.
 fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> (f32, bool)) -> bool {
@@ -1164,6 +1214,9 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value
     let played = slot.untold && !slot.unplayed;
     slot.untold &= !played;
     let mut keys_changed = slot.applied.len() > ins.params.len();
+    if !is_third_party(&slot.id) && !same_keys(slot, ins) {
+        slot.applied.iter_mut().for_each(|(_, last)| *last = f32::NAN);
+    }
     slot.applied.truncate(ins.params.len());
     for (i, (k, v)) in ins.params.iter().enumerate() {
         let (param, last) = match slot.applied.get(i) {
@@ -1198,6 +1251,9 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value
             }
             note_own(slot, param);
             slot.plugin.set_param(k, val);
+            if k == crate::AUDITION_PARAM {
+                slot.solo_sent = Some(val);
+            }
             if let Some(place) = slot.applied.get_mut(i) {
                 *place = (param, val);
             }
@@ -1261,8 +1317,8 @@ mod apply_params_tests {
 
     fn recorder_of(info: &'static soundcraft_dsp::PluginInfo) -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
-        let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), info, sets: Arc::clone(&sets), moved: false });
-        (PluginSlot::new("gain".into(), 2, plugin), sets)
+        let plugin = Box::new(Recorder { inner: soundcraft_dsp::create(info.id).unwrap(), info, sets: Arc::clone(&sets), moved: false });
+        (PluginSlot::new(info.id.into(), 2, plugin), sets)
     }
 
     /// A plugin description with these parameters.
@@ -1817,6 +1873,163 @@ mod apply_params_tests {
         assert_eq!(first, n, "every lane is played once");
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert_eq!(sets.lock().unwrap().len(), first, "an unchanged block sends nothing again");
+    }
+
+    #[test]
+    fn an_audition_plays_over_the_stored_solo_and_its_lane_until_cleared() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        tr.automation = vec![lane(0, crate::AUDITION_PARAM, Some(4.0))];
+        let mut ins = Insert::new("gain");
+        ins.params.insert(crate::AUDITION_PARAM.into(), 0.0);
+        let (mut slot, sets) = recorder();
+        let last = |sets: &Arc<Mutex<Vec<(String, f32)>>>| sets.lock().unwrap().last().cloned().map(|(_, v)| v);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(last(&sets), Some(4.0), "the lane plays");
+        slot.audition = Some(2.0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(last(&sets), Some(2.0), "the audition plays over it");
+        slot.audition = None;
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(last(&sets), Some(4.0), "cleared, the lane plays again");
+        assert_eq!(ins.params[crate::AUDITION_PARAM], 0.0, "the session is untouched");
+    }
+
+    #[test]
+    fn an_audition_plays_on_an_insert_stored_without_solo() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("cleanq");
+        ins.params.insert("output_gain".into(), 0.0);
+        let (mut slot, sets) = recorder_of(soundcraft_dsp::plugin_info("cleanq").unwrap());
+        let solo = |sets: &Arc<Mutex<Vec<(String, f32)>>>| {
+            sets.lock().unwrap().iter().filter(|(k, _)| k == crate::AUDITION_PARAM).map(|(_, v)| *v).collect::<Vec<_>>()
+        };
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(solo(&sets), [0.0], "nothing held: the default, once");
+        slot.audition = Some(3.0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(solo(&sets), [0.0, 3.0], "sent once");
+        slot.audition = None;
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(solo(&sets), [0.0, 3.0, 0.0], "ended: the plugin's default");
+    }
+
+    #[test]
+    fn an_audition_plays_over_a_solo_lane_the_insert_does_not_store() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        tr.automation = vec![lane(0, crate::AUDITION_PARAM, Some(4.0))];
+        let ins = Insert::new("cleanq");
+        // The real plugin: the lane compares what it sent with the value the plugin reports.
+        let mut slot = PluginSlot::new("cleanq".into(), 2, soundcraft_dsp::create("cleanq").unwrap());
+        // Several blocks each: the lane must not take the band back while the audition holds it.
+        let mut play = |audition: Option<f32>, tr: &Track| {
+            slot.audition = audition;
+            for _ in 0..3 {
+                apply_params(&mut slot, &ins, tr, 0, 0);
+                assert_eq!(slot.plugin.param(crate::AUDITION_PARAM), Some(audition.unwrap_or(if tr.automation.is_empty() { 0.0 } else { 4.0 })));
+            }
+        };
+        play(None, tr);
+        play(Some(2.0), tr);
+        play(None, tr);
+        tr.automation.clear();
+        play(None, tr);
+    }
+
+    #[test]
+    fn another_inserts_map_on_a_reused_instance_is_sent_by_name() {
+        // Two CleanQs with equal-sized maps swapped onto one instance: one stores output gain 1,
+        // the other solo 1. The solo must reach the plugin, not pass for the old output gain.
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut a = Insert::new("cleanq");
+        a.params.insert("b01_on".into(), 2.0);
+        a.params.insert("output_gain".into(), 1.0);
+        let mut b = Insert::new("cleanq");
+        b.params.insert("b01_on".into(), 2.0);
+        b.params.insert(crate::AUDITION_PARAM.into(), 1.0);
+        let (mut slot, sets) = recorder_of(soundcraft_dsp::plugin_info("cleanq").unwrap());
+        apply_params(&mut slot, &a, tr, 0, 0);
+        sets.lock().unwrap().clear();
+        apply_params(&mut slot, &b, tr, 0, 0);
+        let sent = sets.lock().unwrap().clone();
+        assert!(sent.contains(&(crate::AUDITION_PARAM.to_string(), 1.0)), "{sent:?}");
+        assert!(sent.contains(&("b01_on".to_string(), 2.0)), "every value afresh: {sent:?}");
+    }
+
+    #[test]
+    fn a_parameter_the_incoming_map_lacks_goes_back_to_its_default() {
+        // Swapped onto one instance: +12 dB output gain stored, then a map without output gain.
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut a = Insert::new("cleanq");
+        a.params.insert("b01_on".into(), 2.0);
+        a.params.insert("output_gain".into(), 12.0);
+        let mut b = Insert::new("cleanq");
+        b.params.insert("b01_on".into(), 2.0);
+        b.params.insert(crate::AUDITION_PARAM.into(), 0.0);
+        let (mut slot, sets) = recorder_of(soundcraft_dsp::plugin_info("cleanq").unwrap());
+        apply_params(&mut slot, &a, tr, 0, 0);
+        sets.lock().unwrap().clear();
+        apply_params(&mut slot, &b, tr, 0, 0);
+        let gain = sets.lock().unwrap().iter().filter(|(k, _)| k == "output_gain").map(|(_, v)| *v).next_back();
+        assert_eq!(gain, Some(0.0), "the +12 dB trim does not survive the swap");
+        sets.lock().unwrap().clear();
+        apply_params(&mut slot, &b, tr, 0, 0);
+        let after = sets.lock().unwrap().clone();
+        assert!(after.is_empty(), "then nothing more: {after:?}");
+    }
+
+    #[test]
+    fn a_third_party_plugin_gets_its_own_value_back_when_its_map_drops_it() {
+        // A CLAP insert whose map drops `gain` (Undo of an edit the saved state didn't hold): its
+        // baseline is what it had from its saved state, so no factory default is sent.
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut edited = Insert::new("clap:fixture.gain");
+        edited.params.insert("gain".into(), 12.0);
+        let saved = Insert::new("clap:fixture.gain");
+        let (own, sets) = (0.8f32, Arc::new(Mutex::new(Vec::new())));
+        let mut slot = PluginSlot::test_instance("clap:fixture.gain".into(), 2, Box::new(OwnValue { value: own, sets: Arc::clone(&sets) }));
+        apply_params(&mut slot, &edited, tr, 0, 0);
+        sets.lock().unwrap().clear();
+        apply_params(&mut slot, &saved, tr, 0, 0);
+        assert_eq!(slot.plugin.param("gain"), Some(own));
+        assert_eq!(sets.lock().unwrap().len(), 1, "sent once, and no factory default");
+    }
+
+    #[test]
+    fn a_solo_that_leaves_the_stored_params_goes_back_to_the_default() {
+        // An older insert without `solo`; an edit stores it; an audition plays band 2; Undo takes
+        // the edit (and its key) away and ends the audition.
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut legacy = Insert::new("cleanq");
+        legacy.params.insert("output_gain".into(), 0.0);
+        let mut edited = legacy.clone();
+        edited.params.insert(crate::AUDITION_PARAM.into(), 0.0);
+        let (mut slot, sets) = recorder_of(soundcraft_dsp::plugin_info("cleanq").unwrap());
+        let solo = |sets: &Arc<Mutex<Vec<(String, f32)>>>| {
+            sets.lock().unwrap().iter().filter(|(k, _)| k == crate::AUDITION_PARAM).map(|(_, v)| *v).next_back()
+        };
+        apply_params(&mut slot, &legacy, tr, 0, 0);
+        apply_params(&mut slot, &edited, tr, 0, 0);
+        slot.audition = Some(2.0);
+        apply_params(&mut slot, &edited, tr, 0, 0);
+        assert_eq!(solo(&sets), Some(2.0));
+        slot.audition = None;
+        apply_params(&mut slot, &legacy, tr, 0, 0);
+        assert_eq!(solo(&sets), Some(0.0), "the plugin no longer plays band 2");
     }
 
     #[test]
