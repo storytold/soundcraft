@@ -352,6 +352,17 @@ impl MixEngine {
         self.synced = (usize::MAX, usize::MAX, usize::MAX);
     }
 
+    /// Sends a plugin its own value of a parameter the session no longer stores. A plugin whose
+    /// window shares its values with this instance can have one that was set and undone before the
+    /// next block, so no session this engine rendered held it. Does not allocate.
+    pub fn give_own(&mut self, track: TrackId, slot: usize, id: &str) {
+        let Some(strip) = self.strips.get_mut(&track) else { return };
+        let live = if slot == INSTRUMENT_SLOT { strip.instrument.as_mut() } else { strip.plugins.get_mut(slot).and_then(Option::as_mut) };
+        if let Some(live) = live {
+            strip::give_own(live, id);
+        }
+    }
+
     /// Instances taken out of service since the last call (drop them off the audio thread).
     /// Does not allocate.
     pub fn take_retired(&mut self) -> Vec<Box<dyn Plugin>> {

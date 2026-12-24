@@ -187,6 +187,8 @@ enum Cmd {
     ResetLoudness,
     /// Slots given a new state whose new instance could not be made: their old one goes.
     Unload(Vec<(TrackId, usize)>),
+    /// The session no longer stores this parameter: its plugin gets its own value again.
+    GiveOwn(TrackId, usize, &'static str),
 }
 
 struct Shared {
@@ -689,6 +691,13 @@ impl Player {
     /// it doesn't count as an edit, unless its window is open.
     pub fn editor_restore_param(&self, track: TrackId, slot: usize, id: &str, value: f32) {
         self.side().editor_restore_param((track, slot), id, value);
+    }
+
+    /// Gives the plugin in this slot its own value of a parameter back, once Undo or Redo took the
+    /// stored one out of the session: the plugin may have it from its window or our sliders already,
+    /// while the audio thread never saw it stored.
+    pub fn give_own_param(&self, track: TrackId, slot: usize, id: &'static str) {
+        let _ = self.tx.send(Cmd::GiveOwn(track, slot, id));
     }
 
     /// Tells the player that a value of the plugin in this slot was just set in SoundCraft's own panel,

@@ -1080,6 +1080,21 @@ fn give_back(slot: &mut PluginSlot, param: usize) {
     }
 }
 
+/// Sends the plugin its own value of `id` again, unless a lane drives it: something other than the
+/// audio thread may have changed it (see [`crate::MixEngine::give_own`]). A value the plugin did not
+/// report is not made up.
+pub(crate) fn give_own(slot: &mut PluginSlot, id: &str) {
+    let Some(state) = plugin_param_index(slot, id).and_then(|p| slot.params.get(p)).filter(|p| p.hold.is_none()) else { return };
+    let own = match state.own {
+        Own::Value(v) => Some(v),
+        Own::Untouched => slot.plugin.param(id).filter(|v| v.is_finite()),
+        Own::Unknown => None,
+    };
+    if let Some(v) = own {
+        slot.plugin.set_param(id, v);
+    }
+}
+
 /// [`give_back`] for every parameter that is neither stored nor held by a lane. Goes over all of
 /// them, so only when the stored keys changed.
 fn give_back_undriven(slot: &mut PluginSlot, ins: &soundcraft_model::Insert) {
@@ -1435,6 +1450,49 @@ mod apply_params_tests {
         assert_eq!(last.0, "gain");
         assert!((last.1 - own).abs() < 1e-5, "last send {last:?}");
         assert!(log.iter().all(|(_, v)| (*v - reported).abs() > 0.1), "reported default was sent: {log:?}");
+    }
+
+    /// A plugin whose window shares its values with the audio thread has a moved value at once. Undone
+    /// before the next block, the move never came by here, so the plugin is sent its own value on
+    /// request; a value it did not report is not made up, and a lane keeps driving.
+    #[test]
+    fn a_value_moved_and_undone_between_two_blocks_goes_back_on_request() {
+        /// Reports the value it started with, or none, as the hosts do for one they did not set.
+        struct Shared {
+            own: Option<f32>,
+            has: Arc<Mutex<f32>>,
+        }
+        impl Plugin for Shared {
+            fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+                soundcraft_dsp::plugin_info("gain").unwrap()
+            }
+            fn prepare(&mut self, _sr: f32, _mb: usize, _ch: usize) {}
+            fn reset(&mut self) {}
+            fn set_param(&mut self, _id: &str, v: f32) -> bool {
+                *self.has.lock().unwrap() = v;
+                self.own = Some(v);
+                true
+            }
+            fn param(&self, _id: &str) -> Option<f32> {
+                self.own
+            }
+            fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {}
+        }
+        let (own, moved, driven) = (0.8, -7.0, -3.0);
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let ins = Insert::new("gain");
+        for (reported, automated, want) in [(Some(own), false, own), (None, false, moved), (Some(own), true, moved)] {
+            let has = Arc::new(Mutex::new(own));
+            let plugin = Shared { own: reported, has: Arc::clone(&has) };
+            let mut slot = PluginSlot::test_instance("gain".into(), 2, Box::new(plugin));
+            let tr = s.track_mut(t).unwrap();
+            tr.automation = if automated { vec![lane(0, "gain", Some(driven))] } else { Vec::new() };
+            apply_params(&mut slot, &ins, tr, 0, 0);
+            *has.lock().unwrap() = moved;
+            give_own(&mut slot, "gain");
+            assert_eq!(*has.lock().unwrap(), want, "reported {reported:?}, automated {automated}");
+        }
     }
 
     /// A parameter the plugin cannot read is not given a made-up value when the override leaves.

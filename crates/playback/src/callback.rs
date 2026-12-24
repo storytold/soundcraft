@@ -342,6 +342,7 @@ impl AudioState {
                     self.audition_from = self.audition_from.wrapping_add(k);
                 }
                 Cmd::Unload(slots) => self.mix.unload(slots),
+                Cmd::GiveOwn(track, slot, id) => self.mix.give_own(track, slot, id),
                 Cmd::Forget(gone) => {
                     self.unsent.forget(&gone);
                     if self.forget_shared.is_empty() {

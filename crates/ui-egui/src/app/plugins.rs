@@ -440,8 +440,9 @@ impl SoundApp {
     /// Undo and Redo change what the session holds. A plugin whose editor and processor share their
     /// values has the one from before already, while the mixer believes it has the one that is back
     /// and doesn't send it. So every stored value that differs from `before` goes to the plugin's editor.
+    /// For one that is no longer stored, the first move of a knob, the plugin gets its own value again.
     pub(crate) fn show_restored_values(&mut self, before: &soundcraft_model::Session) {
-        let mut restored = Vec::new();
+        let (mut restored, mut gone) = (Vec::new(), Vec::new());
         for track in &self.engine.session().tracks {
             let Some(old) = before.track(track.id) else { continue };
             let inserts = track.mixer.inserts.iter().zip(&old.mixer.inserts).enumerate();
@@ -451,7 +452,18 @@ impl SoundApp {
                 if now.plugin == old.plugin {
                     let changed = now.params.iter().filter(|&(id, v)| old.params.get(id) != Some(v));
                     restored.extend(changed.map(|(id, v)| (track.id, slot, id.clone(), *v)));
+                    let info = old.params.keys().any(|id| !now.params.contains_key(id)).then(|| mix_window::plugin_info(&now.plugin)).flatten();
+                    let params = info.map_or(&[][..], |i| i.params).iter().map(|p| p.id);
+                    let dropped = params.filter(|&id| old.params.contains_key(id) && !now.params.contains_key(id));
+                    gone.extend(dropped.map(|id| (track.id, slot, id)));
                 }
+            }
+        }
+        for (track, slot, id) in gone {
+            #[cfg(test)]
+            self.given_own.push((track, slot, id));
+            if let Some(p) = &self.player {
+                p.give_own_param(track, slot, id);
             }
         }
         for (track, slot, param, held) in restored {
@@ -750,6 +762,27 @@ mod tests {
             app.run(command, json!({})).unwrap();
             assert_eq!(app.editor_corrections.as_deref(), Some(&[(track, slot, param.to_string(), back)][..]), "{command}: only {param}");
         }
+    }
+
+    /// Undo of the first move of a knob leaves no value to show: the plugin is given its own again, and
+    /// only for that parameter.
+    #[test]
+    fn undo_of_a_first_move_gives_the_plugin_its_own_value() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "A"})).unwrap();
+        app.run("mix.insert", json!({"track": "A", "slot": 0, "plugin": "gain"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let stored = |app: &crate::SoundApp| app.engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params.contains_key("gain");
+        // A built-in plugin stores all its values from the start; one of someone else's stores none.
+        app.engine.session_mut().tracks[0].mixer.inserts[0].as_mut().unwrap().params.clear();
+        app.edit_insert_param(track, 0, "gain", -9.0, "drag", true).unwrap();
+        app.engine.end_merge();
+        assert!(stored(&app) && app.given_own.is_empty());
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(!stored(&app));
+        assert_eq!(app.given_own, [(track, 0, "gain")]);
+        app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(app.given_own.len(), 1, "Redo has a value to show");
     }
 
     /// An instrument whose editor reports back the value Undo gave it (rounded, maybe) made no edit:
