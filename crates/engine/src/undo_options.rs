@@ -1,4 +1,4 @@
-//! The Options settings, the MIDI input, beat clock and click settings, and the tracks' MIDI settings
+//! The Options settings, the settings of the Setup menu, and the tracks' MIDI settings
 //! an undo step keeps from each of its ends, so Undo and Redo move only the settings the step itself
 //! changed.
 
@@ -116,13 +116,28 @@ enum Named {
 }
 
 /// The session's MIDI Input Quantize, Input Filter, Input Devices, Beat Clock and MIDI Studio
-/// settings and its click sound (`setup.*` and `event.input_quantize`), by their names in the edit
-/// flags and values.
+/// settings, its click sound, its video, timecode and feet+frames positions, and its hardware, disk,
+/// peripherals and transcription settings (`setup.*` and `event.input_quantize`), by their names in
+/// the edit flags and values.
 #[derive(Debug, Clone, PartialEq)]
 struct Setup(BTreeMap<String, Named>);
 
 impl Setup {
-    const PREFIXES: [&str; 6] = ["click.", "midi.beat_clock", "midi.filter.", "midi.input.", "midi.input_quantize", "midi.studio."];
+    const PREFIXES: [&str; 13] = [
+        "click.",
+        "disk.",
+        "engine.",
+        soundcraft_model::FEET_FRAMES_START,
+        "midi.beat_clock",
+        "midi.filter.",
+        "midi.input.",
+        "midi.input_quantize",
+        "midi.studio.",
+        "peripherals.",
+        "sync.external_offset",
+        "transcription.",
+        "video.sync_offset",
+    ];
 
     fn holds(name: &str) -> bool {
         Self::PREFIXES.iter().any(|prefix| name.starts_with(prefix))
@@ -149,17 +164,30 @@ impl Setup {
         }
     }
 
-    /// As [`Options::across`].
-    fn across(&self, from: &Self, now: &Self) -> Self {
-        let names: BTreeSet<&String> = [self, from, now].into_iter().flat_map(|m| m.0.keys()).collect();
-        let value = |name: &String| pick(&self.0.get(name), &from.0.get(name), &now.0.get(name)).cloned();
+    /// The track whose record folder `name` holds.
+    fn track(name: &str) -> Option<TrackId> {
+        name.strip_prefix("disk.track.")?.parse().ok().map(TrackId)
+    }
+
+    /// As [`Options::across`], but a track that is not in both `left` and `doc` gets the record folder
+    /// `doc` holds for it, as [`TrackMidi::across`] does.
+    fn across(&self, from: &Self, now: &Self, left: &Session, doc: &Session) -> Self {
+        let held = Self::of(&doc.edit);
+        let names: BTreeSet<&String> = [self, from, now, &held].into_iter().flat_map(|m| m.0.keys()).collect();
+        let value = |name: &String| {
+            if Self::track(name).is_none_or(|t| left.track(t).is_some() && doc.track(t).is_some()) {
+                pick(&self.0.get(name), &from.0.get(name), &now.0.get(name)).cloned()
+            } else {
+                held.0.get(name).cloned()
+            }
+        };
         Setup(names.into_iter().filter_map(|name| Some((name.clone(), value(name)?))).collect())
     }
 }
 
 macro_rules! options {
     ($($field:ident: $ty:ty),* $(,)?) => {
-        /// The settings the `options.*` commands change, the MIDI and click setup, and the tracks' MIDI settings.
+        /// The settings the `options.*` commands change, the settings of the Setup menu, and the tracks' MIDI settings.
         #[derive(Debug, Clone, PartialEq)]
         pub(crate) struct Options {
             $($field: $ty,)*
@@ -190,7 +218,7 @@ macro_rules! options {
                 Options {
                     $($field: pick(&self.$field, &from.$field, &now.$field).clone(),)*
                     flags: std::array::from_fn(|i| *pick(&self.flags[i], &from.flags[i], &now.flags[i])),
-                    setup: self.setup.across(&from.setup, &now.setup),
+                    setup: self.setup.across(&from.setup, &now.setup, left, doc),
                     track_midi: self.track_midi.across(&from.track_midi, &now.track_midi, midi_moved, left, doc),
                 }
             }
