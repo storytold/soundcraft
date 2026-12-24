@@ -8,6 +8,7 @@ impl SoundApp {
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
+        self.export_edits.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
@@ -23,6 +24,7 @@ impl SoundApp {
         self.pending_editors.clear();
         self.dialogs.session_replaced(self.doc_epoch);
         self.ops.clear_beat_analysis_range();
+        self.ops.forget_offset_drag();
         // A plan kept from a Stop that couldn't read a take is the old session's.
         self.take_plan = None;
         self.file_drops.forget_times();
@@ -267,5 +269,29 @@ impl SoundApp {
             }
         }
         best.map(|(_, p)| p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A template saved over the open session's own file leaves the whole session only in the
+    /// autosave, so one is written with the next frame.
+    #[test]
+    fn a_session_whose_file_was_replaced_is_autosaved_at_once() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-replaced-autosave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.autosave_dir = Some(dir.join("Autosave"));
+        let path = dir.join("Song").join("Song.scraft");
+        app.run("session.save_as", serde_json::json!({"path": path})).unwrap();
+        app.autosave_changes();
+        assert!(app.latest_autosave().is_none());
+        app.run("session.save_template", serde_json::json!({"path": path, "replace": true})).unwrap();
+        app.autosave_changes();
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        assert!(app.latest_autosave().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
