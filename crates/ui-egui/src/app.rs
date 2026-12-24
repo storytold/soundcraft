@@ -84,6 +84,9 @@ impl SoundApp {
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
             stopped_volume_overrides: HashSet::new(),
+            volume_trim: HashMap::new(),
+            trim_dirty: false,
+            trim_coalesce: Default::default(),
             edit_layout: edit_window::EditLayout::default(),
             midi: midi_editor::MidiEditorState::default(),
             ops: ops_windows::OpsState::default(),
@@ -359,6 +362,9 @@ impl SoundApp {
         }
         let keep_merge = std::mem::take(&mut self.keep_merge);
         if !self.pointer_down {
+            if matches!(self.gesture, Some(Gesture::Fader {track,..}) if self.volume_trim.contains_key(&track)) {
+                self.trim_dirty = true;
+            }
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
@@ -372,14 +378,15 @@ impl SoundApp {
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
         // A state given again unchanged moves only the generations, which the player must have too.
-        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
+        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count || self.trim_dirty {
+            self.trim_dirty = false;
             self.last_rev = self.engine.revision;
             self.last_gen_count = self.engine.state_generation_count();
             // Auditions that changed with the session (an insert moved while auditioned) go in the
             // same message, so playback never pairs the new session with the old slots.
             let auditions = self.audition_changes();
             if let Some(p) = &self.player {
-                p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
+                p.update_session_with(self.trim_playback_session(), self.engine.state_generations(), auditions);
             }
         }
         // After the player has the session as it is now: the plugin states a late output takes
@@ -767,4 +774,120 @@ pub(crate) fn status_live_region(ui: &egui::Ui, state: &crate::UiState, in_separ
         node.set_live(egui::accesskit::Live::Polite);
         node.set_label(announcement.to_string());
     });
+}
+
+pub(crate) use soundcraft_engine::cmd::trim_param as volume_trim_param;
+
+fn pass_param(param: &str) -> Option<soundcraft_model::AutoParam> {
+    if param == "volume_trim" { Some(volume_trim_param()) } else { soundcraft_model::AutoParam::parse(param) }
+}
+
+pub(crate) fn supports_trim(track: &soundcraft_model::Track) -> bool {
+    use soundcraft_model::{AutomationMode as M, TrackKind as K};
+    matches!(track.kind, K::Audio | K::Aux | K::Instrument) && track.mixer.automation_mode != M::Trim
+}
+
+impl SoundApp {
+    pub(crate) fn volume_trim_active(&self, track: &soundcraft_model::Track) -> bool {
+        self.volume_trim.contains_key(&track.id) && supports_trim(track)
+    }
+
+    pub(crate) fn trim_lit(&self, track: &soundcraft_model::Track) -> bool {
+        self.volume_trim_active(track) && track.mixer.automation_mode != soundcraft_model::AutomationMode::Off
+    }
+
+    pub(crate) fn trim_writing(&self, id: TrackId) -> bool {
+        self.is_playing() && self.write_pass.writing.contains_key(&(id, "volume_trim".to_owned()))
+    }
+
+    pub(crate) fn trim_locked(&self, id: TrackId) -> bool {
+        self.is_playing() && self.write_pass.writing.keys().any(|(track, _)| *track == id)
+    }
+
+    /// Read audition belongs only to the player. Write Trim must still read the base ride.
+    pub(crate) fn trim_playback_session(&self) -> std::sync::Arc<soundcraft_model::Session> {
+        use soundcraft_model::AutomationMode as M;
+        let mut session = self.engine.session_arc();
+        for (&id, &db) in &self.volume_trim {
+            let Some(track) = self.engine.session().track(id).filter(|t| supports_trim(t)) else { continue };
+            let mode = track.mixer.automation_mode;
+            if mode == M::Write {
+                if let Some(copy) = std::sync::Arc::make_mut(&mut session).track_mut(id) {
+                    copy.mixer.automation_mode = M::Read;
+                }
+                continue;
+            }
+            let param = volume_trim_param();
+            let recorded = track.lane(&param).is_some_and(|lane| !lane.points.is_empty());
+            let held = matches!(self.gesture, Some(Gesture::Fader { track, .. }) if track == id);
+            if (mode == M::Read && (held || (!recorded && db != 0.0))) || (mode == M::Off && recorded) {
+                let Some(copy) = std::sync::Arc::make_mut(&mut session).track_mut(id) else { continue };
+                let lane = copy.lane_mut(&param);
+                lane.points.clear();
+                if mode == M::Read {
+                    lane.set_point(0, db);
+                }
+            }
+        }
+        session
+    }
+
+    pub(crate) fn set_volume_trim(&mut self, id: TrackId, enabled: bool) {
+        if self.trim_locked(id) {
+            return;
+        }
+        self.trim_dirty = true;
+        self.touched.remove(&id);
+        if enabled && self.engine.session().track(id).is_some_and(supports_trim) {
+            self.volume_trim.insert(id, 0.0);
+        } else {
+            if self.volume_trim.contains_key(&id)
+                && self.trim_coalesce == crate::preferences::TrimCoalesce::Exit
+                && self.engine.session().track(id).and_then(|t| t.lane(&volume_trim_param())).is_some_and(|l| !l.points.is_empty())
+                && self.run("track.coalesce_trim", serde_json::json!({"tracks":[id.0]})).is_err()
+            {
+                return;
+            }
+            self.volume_trim.remove(&id);
+        }
+    }
+
+    fn reset_trim_pass(&mut self) {
+        let session = self.engine.session();
+        self.volume_trim.retain(|id, _| session.track(*id).is_some_and(supports_trim));
+    }
+
+    pub(crate) fn trim_display_db(&self, track: &soundcraft_model::Track) -> Option<f32> {
+        use soundcraft_model::AutomationMode as M;
+        if !self.volume_trim_active(track) {
+            return None;
+        }
+        let held = matches!(self.gesture, Some(Gesture::Fader { track: id, .. }) if id == track.id);
+        let mode = track.mixer.automation_mode;
+        if mode == M::Off {
+            return Some(0.0);
+        }
+        let latched = mode == M::Latch && self.touched.contains(&track.id);
+        let audition = mode == M::Read && (held || track.lane(&volume_trim_param()).is_none_or(|lane| lane.points.is_empty()));
+        if audition || mode == M::Write || (self.is_playing() && (held || latched)) {
+            return self.volume_trim.get(&track.id).copied();
+        }
+        Some(track.lane(&volume_trim_param()).map_or(0.0, |lane| lane.value_at(self.position(), 0.0)))
+    }
+
+    pub(crate) fn adjust_volume_trim(&mut self, id: TrackId, db: f32) -> bool {
+        use soundcraft_model::AutomationMode as M;
+        let Some(track) = self.engine.session().track(id).filter(|track| self.volume_trim_active(track)) else { return false };
+        let mode = track.mixer.automation_mode;
+        if mode == M::Off {
+            return true;
+        }
+        self.trim_dirty = true;
+        if !self.is_playing() && !matches!(mode, M::Read | M::Write) {
+            self.ui.status = crate::localization::text("Start playback to write volume trim").into();
+        } else if db.is_finite() {
+            self.volume_trim.insert(id, db.clamp(-144.0, 12.0));
+        }
+        true
+    }
 }

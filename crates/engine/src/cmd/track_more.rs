@@ -10,8 +10,7 @@ use soundcraft_midi::CtrlKind;
 use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, Track, TrackId, TrackKind};
 use soundcraft_time::Samples;
 
-/// Trim automation lives in a lane addressed past the last insert slot, so the mixer ignores it
-/// until it is coalesced into the volume lane.
+/// The mixer adds this reserved offset lane to volume in dB until it is cleared or coalesced.
 pub fn trim_param() -> AutoParam {
     AutoParam::Plugin { slot: u8::MAX, param: "trim".into() }
 }

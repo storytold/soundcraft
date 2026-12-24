@@ -3290,3 +3290,26 @@ fn live_toggles_can_leave_mix_groups_out() {
         }
     }
 }
+
+#[test]
+fn trim_points_offset_a_ride_and_coalescing_preserves_audio() {
+    let (mut e, t) = tone_session(&[(0, -10.0), (3500, -6.0), (8192, -8.0)]);
+    e.execute("track.view", &json!({"tracks":[t.0],"view":"plugin:255:trim"})).unwrap();
+    assert_eq!(soundcraft_model::parse_auto_param(&e.session().track(t).unwrap().view), Some(crate::cmd::trim_param()));
+    let before = rendered(e.session());
+    for (at, value) in [(0, 2.0), (4096, 2.0), (6144, -1.0), (8192, -1.0)] {
+        e.execute("automation.set_point", &json!({"track":t.0, "param":"volume_trim", "at":at, "value":value})).unwrap();
+    }
+    let trimmed = rendered(e.session());
+    assert!((rms_db(&before[..4096], &trimmed[..4096]) - 2.0).abs() < 0.02);
+    assert!((rms_db(&before[6144..], &trimmed[6144..]) + 1.0).abs() < 0.02);
+    let tr = e.session().track(t).unwrap();
+    assert_eq!(tr.lane(&AutoParam::Volume).unwrap().value_at(3500, 0.0), -6.0);
+    e.execute("track.coalesce_trim", &json!({"tracks":[t.0]})).unwrap();
+    let after = rendered(e.session());
+    assert!(e.session().track(t).unwrap().lane(&crate::cmd::trim_param()).is_none());
+    assert!(after.iter().zip(&trimmed).all(|(a, b)| (a - b).abs() < 1e-5));
+    e.undo();
+    e.execute("automation.clear", &json!({"track":t.0,"param":"volume_trim","start":0,"end":8193})).unwrap();
+    assert_eq!(before, rendered(e.session()));
+}

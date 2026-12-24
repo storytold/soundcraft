@@ -223,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Automation Breakpoint",
             [],
             None,
-            "{track?, param: volume|pan|pan2 (a stereo track's right panner)|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param: volume|volume_trim|pan|pan2 (a stereo track's right panner)|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             set_point
         ),
@@ -232,7 +232,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Write Automation",
             [],
             None,
-            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, value}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param: volume|volume_trim|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, value}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             write_range
         ),
@@ -241,7 +241,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Automation",
             [],
             None,
-            "{track?, param?: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param?: volume|volume_trim|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             clear_lane
         ),
@@ -2100,6 +2100,9 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn parsed_lane(p: &Value, cmd: &str) -> Result<AutoParam> {
+    if str_param(p, "param") == Some("volume_trim") {
+        return Ok(super::trim_param());
+    }
     str_param(p, "param")
         .map_or(Ok(AutoParam::Volume), |s| soundcraft_model::parse_auto_param(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
@@ -2139,6 +2142,9 @@ pub(super) fn stored_view(tr: &soundcraft_model::Track, view: &str, cmd: &str) -
         Err(_) if tr.lane(&param).is_some() => param,
         resolved => resolved?,
     };
+    if lane == super::trim_param() {
+        return Ok("plugin:255:trim".into());
+    }
     Ok(match lane {
         AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param } => format!("plugin:instrument:{param}"),
         AutoParam::Plugin { slot, param } => format!("plugin:{}:{param}", char::from(b'a'.saturating_add(slot))),
@@ -2226,6 +2232,9 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// The static (non-automated) value of a parameter on a track.
 pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
+    if *param == super::trim_param() {
+        return 0.0;
+    }
     match param {
         AutoParam::Volume => tr.mixer.volume_db,
         AutoParam::Pan(i) => tr.mixer.pan.get(usize::from(*i)).copied().unwrap_or(0.0),

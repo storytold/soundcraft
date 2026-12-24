@@ -4,7 +4,7 @@
 use super::routing::route_name;
 use super::sends::{Readout, editable_readout, parse_db, parse_pan};
 use super::{
-    SoundApp, Tokens, TrackId, TrackKind, db_text, fader, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2,
+    SoundApp, Tokens, TrackId, TrackKind, db_text, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2,
 };
 
 /// Open the Output window on `track`, or close it when it already shows that track.
@@ -30,7 +30,8 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     // never reaches a track of the new one with the same id.
     let doc = app.doc_epoch;
     let mut open = true;
-    let shown = egui::Window::new(format!("{name} · Output"))
+    let title = if app.volume_trim_active(&track) { crate::localized_format!("{} · Output · Trim", name) } else { format!("{name} · Output") };
+    let shown = egui::Window::new(title)
         .id(egui::Id::unique("output_window"))
         .open(&mut open)
         .auto_sized()
@@ -40,6 +41,15 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
             ui.set_width(150.0);
             ui.vertical_centered(|ui| {
                 ui.label(egui::RichText::new(route_name(app, &track.mixer.output)).color(t.counter_text));
+                let mode = track.mixer.automation_mode;
+                let label = crate::localized_format!("auto {}", crate::localization::text(mode.label()));
+                let mut button = egui::Button::new(label.as_str());
+                if app.trim_lit(&track) {
+                    button = if app.trim_writing(id) { button.fill(t.auto_write) } else { button.fill(Tokens::DARK.meter_yellow) };
+                }
+                let selector = ui.add_sized(vec2(112.0, 19.0), button);
+                super::trim_outline(app, ui, selector.rect, &track);
+                egui::Popup::menu(&selector).show(|ui| super::automation_menu(app, ui, &track));
                 if track.kind != TrackKind::Master {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -103,25 +113,33 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 let display_db = mixer_display_volume_db(app, &track, id);
                 // Distinct from the strip's "<track> level", so a label query while the Mix window
                 // is open still picks one node.
-                if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &format!("{name} output level")) {
+                let trimming = app.volume_trim_active(&track);
+                let label = if trimming { crate::localized_format!("{} output trim level", name) } else { format!("{name} output level") };
+                if let Some(db) = crate::widgets::volume_fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &label, app.trim_lit(&track))
+                    && (!trimming || ui.input(|i| i.pointer.primary_down()))
+                {
                     super::move_track_fader(app, id, display_db, db);
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), egui::Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
-                let (_, typed) = editable_readout(
-                    ui,
-                    rr,
-                    ui.scope_id().with(("output_volume_value", doc, id.0)),
-                    Readout {
-                        name: &format!("{name} output volume"),
-                        display: &db_text(display_db),
-                        edit_initial: &format!("{display_db:.1}"),
-                        parse: parse_db,
-                        reset: 0.0,
-                    },
-                );
-                if let Some(db) = typed {
-                    super::commit_volume(app, id, db);
+                if trimming {
+                    super::trim_readout(ui, rr, display_db);
+                } else {
+                    let (_, typed) = editable_readout(
+                        ui,
+                        rr,
+                        ui.scope_id().with(("output_volume_value", doc, id.0)),
+                        Readout {
+                            name: &format!("{name} output volume"),
+                            display: &db_text(display_db),
+                            edit_initial: &format!("{display_db:.1}"),
+                            parse: parse_db,
+                            reset: 0.0,
+                        },
+                    );
+                    if let Some(db) = typed {
+                        super::commit_volume(app, id, db);
+                    }
                 }
             });
         });

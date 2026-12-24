@@ -179,9 +179,18 @@ impl PreferencesPage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TrimCoalesce {
+    Pass,
+    Exit,
+    #[default]
+    Manual,
+}
+
 /// Values edited in the window before the user applies or cancels them.
 #[derive(Debug, Clone, Copy)]
 struct PreferencesDraft {
+    coalesce: TrimCoalesce,
     theme: ThemeMode,
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
@@ -196,6 +205,7 @@ impl PreferencesDraft {
     /// Starts a clean draft from the current live, per-machine settings.
     fn from_live(app: &SoundApp) -> Self {
         Self {
+            coalesce: app.trim_coalesce,
             theme: app.ui.theme,
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
@@ -931,6 +941,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             app.preferences.search = search;
         }
         Some(Action::Apply) => {
+            app.trim_coalesce = draft.coalesce;
             let _ = app.run("ui.theme", json!({"mode": draft.theme.id()}));
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
@@ -1226,6 +1237,14 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         Control::Button(text) => {
             ui.add_enabled(false, egui::Button::new(label(text)))
                 .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
+        }
+        Control::Radios(text @ "Coalesce Trim Automation", values) => {
+            ui.label(label(text));
+            ui.indent(id, |ui| {
+                for (choice, caption) in [TrimCoalesce::Pass, TrimCoalesce::Exit, TrimCoalesce::Manual].into_iter().zip(values) {
+                    ui.radio_value(&mut draft.coalesce, choice, crate::localization::text(caption));
+                }
+            });
         }
         Control::Radios(text, values) => {
             ui.add_enabled_ui(false, |ui| {

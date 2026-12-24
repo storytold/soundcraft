@@ -2,7 +2,7 @@ use super::layout::{sample_at, x_of};
 use super::{Align2, AutoParam, Color32, Pos2, Rect, Samples, Session, Shape, Stroke, Tokens, Track, TrackKind, pos2, regular};
 use soundcraft_model::TrackPlugins;
 
-pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect) {
+pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect, writing_trim: bool) {
     let t = Tokens::current();
     let range = lane_range(track, p);
     let def = set_value(track, p);
@@ -24,20 +24,55 @@ pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Trac
         _ => vec![(lane.min.x, yv(def)), (lane.max.x, yv(def))],
     };
     let line: Vec<Pos2> = pts.iter().map(|(x, y)| pos2(*x, *y)).collect();
-    painter.add(Shape::line(line, Stroke::new(1.5, t.automation_line)));
+    let trim_param = crate::app::volume_trim_param();
+    let gold = Color32::from_rgb(235, 179, 45);
+    let overlay = track.lane(&trim_param).filter(|l| *p == AutoParam::Volume && !l.points.is_empty());
+    let ink = if *p == trim_param {
+        gold
+    } else if overlay.is_some() {
+        Color32::BLACK
+    } else {
+        t.automation_line
+    };
+    if let Some(trim) = overlay {
+        // Sample both curves at the same times. Bound drawing work by the visible width.
+        let width = lane.width().ceil().clamp(1.0, 8192.0) as usize;
+        let mut offsets = Vec::with_capacity(width + 1);
+        let mut result = Vec::with_capacity(width + 1);
+        for i in 0..=width {
+            let x = lane.left() + lane.width() * i as f32 / width as f32;
+            let at = sample_at(s, tl, x);
+            let delta = trim.value_at(at, 0.0);
+            let base = lanes.map_or(def, |l| l.value_at(at, def));
+            offsets.push(pos2(x, yv(delta)));
+            result.push(pos2(x, yv(base + delta)));
+        }
+        painter.add(Shape::line(result, Stroke::new(1.5, Color32::from_rgb(56, 146, 235))));
+        painter.add(Shape::line(offsets, Stroke::new(1.5, if writing_trim { Color32::RED } else { gold })));
+    }
+    painter.add(Shape::line(line, Stroke::new(1.5, ink)));
     if let Some(l) = lanes {
         for pt in &l.points {
             let x = x_of(s, tl, pt.at);
             if x > lane.min.x - 4.0 && x < lane.max.x + 4.0 {
-                painter.circle(pos2(x, yv(pt.value)), 3.0, Color32::from_rgb(40, 40, 40), Stroke::new(1.5, t.automation_line));
+                painter.circle(pos2(x, yv(pt.value)), 3.0, Color32::from_rgb(40, 40, 40), Stroke::new(1.5, ink));
             }
         }
     }
-    painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, soundcraft_model::auto_param_label(p), regular(10.0), t.text_dim);
+    painter.text(
+        pos2(lane.min.x + 6.0, lane.min.y + 9.0),
+        Align2::LEFT_CENTER,
+        if *p == trim_param { crate::localization::text("Volume Trim").to_string() } else { soundcraft_model::auto_param_label(p) },
+        regular(10.0),
+        t.text_dim,
+    );
 }
 
 /// What a control is set to: a lane without automation runs there.
 fn set_value(track: &Track, p: &AutoParam) -> f32 {
+    if *p == crate::app::volume_trim_param() {
+        return 0.0;
+    }
     let m = &track.mixer;
     let send = |i: u8| m.sends.get(usize::from(i)).and_then(Option::as_ref);
     let switch = |on: bool| f32::from(u8::from(on));
@@ -99,6 +134,9 @@ pub(super) fn breakpoint_at(s: &Session, tl: Rect, lane: Rect, track: &Track, p:
 }
 
 pub(super) fn plugin_range(track: &Track, p: &AutoParam) -> (f32, f32) {
+    if *p == crate::app::volume_trim_param() {
+        return (-60.0, 12.0);
+    }
     if let AutoParam::Plugin { slot, param } = p
         && let Some(ins) = track.plugin_at(*slot)
         && let Some(info) = crate::mix_window::plugin_info(&ins.plugin)

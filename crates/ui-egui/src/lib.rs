@@ -664,6 +664,10 @@ pub struct SoundApp {
     /// Tracks whose static fader value should remain visible while stopped. Playback clears
     /// these so Read automation takes control again.
     pub(crate) stopped_volume_overrides: HashSet<TrackId>,
+    /// Tracks armed for relative rides, with the held offset in dB.
+    pub(crate) volume_trim: HashMap<TrackId, f32>,
+    trim_dirty: bool,
+    pub(crate) trim_coalesce: preferences::TrimCoalesce,
     pub edit_layout: edit_window::EditLayout,
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,

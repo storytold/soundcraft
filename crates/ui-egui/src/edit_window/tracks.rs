@@ -6,8 +6,8 @@ use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
 use super::track_markers::{marker_lane, marker_lane_height};
 use super::{
-    Align2, AutoParam, Clip, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops,
-    pos2, regular, rgb, vec2,
+    Align2, Clip, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops, pos2, regular,
+    rgb, vec2,
 };
 
 /// How see-through a clip drag draws the clips it carries, so the lane under them still shows.
@@ -439,12 +439,8 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     if s.edit.grid_lines {
         grid.draw(&painter, lane);
     }
-    if let Some(p) = &auto_view {
-        draw_automation(&painter, &s, track, p, tl, lane);
-    }
-    if track.kind == TrackKind::Master || track.kind == TrackKind::Aux || track.kind == TrackKind::Vca {
-        let p = auto_view.clone().unwrap_or(AutoParam::Volume);
-        draw_automation(&painter, &s, track, &p, tl, lane);
+    if let Some(p) = super::automation::shown_automation(track) {
+        draw_automation(&painter, &s, track, &p, tl, lane, app.trim_writing(track.id));
     }
     // The time selection's edge on this track, over the clips (see `draw_clip` for their colours).
     if let Some(span) = selection_span(&s, track, tl, lane) {
@@ -609,6 +605,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
 
 pub(super) fn view_label(v: &str) -> String {
     match soundcraft_model::parse_auto_param(v) {
+        Some(p) if p == crate::app::volume_trim_param() => "Volume Trim".into(),
         Some(p) => soundcraft_model::auto_param_label(&p),
         None => v.to_string(),
     }
@@ -622,7 +619,12 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     } else if track.kind.has_playlist() {
         opts.extend(["waveform", "blocks", "clip_gain", "playlists"]);
     }
-    opts.extend(["volume", "pan"]);
+    opts.push("volume");
+    let trim_view = super::automation::automation_id(&crate::app::volume_trim_param());
+    if crate::app::supports_trim(track) {
+        opts.push(&trim_view);
+    }
+    opts.push("pan");
     // A stereo track has a panner for each channel: `pan` is the left one's lane, `pan2` the right one's. The mix
     // doesn't pan a master fader or a VCA.
     if track.mixer.pan.len() > 1 && soundcraft_mix::has_pan_and_sends(track.kind) {
@@ -744,6 +746,22 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
                 }
             } else {
                 let _ = app.run(cmd, json!({"tracks": selection}));
+            }
+        }
+    }
+    let has_trim = !app.is_playing()
+        && selection.iter().any(|&tid| {
+            app.engine.session().track(TrackId(tid)).and_then(|t| t.lane(&crate::app::volume_trim_param())).is_some_and(|l| !l.points.is_empty())
+        });
+    if has_trim {
+        ui.separator();
+        for (label, cmd) in [("Coalesce Trim Automation", "track.coalesce_trim"), ("Clear Trim Automation", "track.clear_trim_automation")] {
+            if ui.button(crate::localization::text(label)).clicked() && app.run(cmd, json!({"tracks": selection})).is_ok() {
+                for &tid in &selection {
+                    if let Some(db) = app.volume_trim.get_mut(&TrackId(tid)) {
+                        *db = 0.0;
+                    }
+                }
             }
         }
     }

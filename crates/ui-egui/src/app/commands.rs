@@ -10,6 +10,12 @@ fn stores_plugin_settings(id: &str) -> bool {
 }
 
 impl SoundApp {
+    fn refresh_trim_after_command(&mut self, id: &str) {
+        if !self.volume_trim.is_empty() && matches!(id, "mix.automation_mode" | "edit.undo" | "edit.redo" | "track.delete") {
+            self.reset_trim_pass();
+        }
+    }
+
     /// Say on the status line, and through its live region, how many clips a move or copy
     /// placed, so a drop away from focus is heard, and how much automation didn't come along.
     fn announce_clip_move(&mut self, v: &Value) {
@@ -307,6 +313,7 @@ impl SoundApp {
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.hand_off_audition(id, &mut v);
+                self.refresh_trim_after_command(id);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {
