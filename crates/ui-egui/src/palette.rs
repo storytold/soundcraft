@@ -26,11 +26,17 @@ struct Command {
     label: &'static str,
     path: Vec<&'static str>,
     shortcut: Option<&'static str>,
+    /// A UI command (`menus::UI_COMMANDS`), not an engine one.
+    ui: bool,
 }
 
 impl Command {
-    /// The path of its menu item. A UI command's path ends in the item, an engine command's in the menu that holds it.
+    /// The path of its menu item. A UI command's path is the item's own, empty when it has no menu item; an engine
+    /// command's ends in the menu that holds it.
     fn menu_item(&self) -> String {
+        if self.ui {
+            return self.path.iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" > ");
+        }
         let label = (self.path.last() != Some(&self.label)).then_some(&self.label);
         self.path.iter().chain(label).copied().collect::<Vec<_>>().join(" > ")
     }
@@ -40,8 +46,20 @@ impl Command {
 /// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`) are left out.
 fn commands() -> Vec<Command> {
     let mut seen: std::collections::HashSet<&str> = crate::menus::NOT_IMPLEMENTED.iter().map(|(id, _)| *id).collect();
-    let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), shortcut: c.shortcut });
-    let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, shortcut)| Command { id, label, path: path.split(" > ").collect(), shortcut });
+    let engine = soundcraft_engine::command_specs().iter().map(|c| Command {
+        id: c.id,
+        label: c.label,
+        path: c.menu.to_vec(),
+        shortcut: c.shortcut,
+        ui: false,
+    });
+    let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, shortcut)| Command {
+        id,
+        label,
+        path: path.split(" > ").collect(),
+        shortcut,
+        ui: true,
+    });
     engine.chain(ui).filter(|c| seen.insert(c.id)).collect()
 }
 

@@ -597,13 +597,21 @@ fn midi_offset_row(
     let dragged = app.ops.offset_drag.filter(|(track, _)| *track == id).map(|(_, value)| value);
     let mut value = dragged.unwrap_or(offset);
     let limit = rate.samples(MIDI_OFFSET_SECONDS);
-    // A drag moves 1 ms in 4 points; an arrow key or a screen reader's step moves one sample.
-    let speed = if ui.ctx().dragged_id().is_some() { rate.samples(0.001) as f64 / 4.0 } else { 1.0 };
     let field = ui
         .push_id(id.0, |ui| {
-            // An offset from a session file can lie outside the range: only one entered here is held to it.
-            let field = egui::DragValue::new(&mut value).range(-limit..=limit).clamp_existing_to_range(false);
-            ui.add_sized(vec2(90.0, ui.spacing().interact_size.y), field.speed(speed).update_while_editing(false))
+            let size = vec2(90.0, ui.spacing().interact_size.y);
+            // The same layout as `add_sized`, so the field is the first widget of its own `Ui` and its id is known here.
+            let layout = egui::Layout::centered_and_justified(ui.layout().main_dir());
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                // A drag of this field moves 1 ms in 4 points; an arrow key or a screen reader's step (which also
+                // use the speed) moves one sample, even while another widget is being dragged.
+                let own_drag = ui.ctx().is_being_dragged(ui.next_auto_id());
+                let speed = if own_drag { rate.samples(0.001) as f64 / 4.0 } else { 1.0 };
+                // An offset from a session file can lie outside the range: only one entered here is held to it.
+                let field = egui::DragValue::new(&mut value).range(-limit..=limit).clamp_existing_to_range(false);
+                ui.add(field.speed(speed).update_while_editing(false))
+            })
+            .inner
         })
         .inner
         .accessible_name(crate::localized_format!("Offset in samples: {track}", track = name));

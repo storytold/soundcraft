@@ -775,7 +775,8 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
-    if let Some((_, w)) = MENU_WINDOWS.iter().find(|(p, _)| *p == path)
+    // A window's own id opens it too, whatever path the caller has (Search hands none for the UI rows): an open window stays open.
+    if let Some((_, w)) = MENU_WINDOWS.iter().find(|(p, _)| *p == path).or_else(|| MENU_WINDOWS.iter().find(|(_, w)| *w == id))
         && w.starts_with("window.")
     {
         let _ = app.run(w, json!({"value": true}));

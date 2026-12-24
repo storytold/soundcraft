@@ -148,6 +148,18 @@ fn arrow_keys_step_a_focused_offset() {
     assert_eq!(offset(&h, synth), 3.0, "one sample a press");
 }
 
+/// A step of the field is one sample whatever else is being dragged: only a drag of the field itself is fast.
+#[test]
+fn another_widgets_drag_does_not_speed_up_a_step() {
+    let (mut h, synth, _) = window();
+    h.get_by_label("Offset in samples: Synth").click();
+    h.run_steps(2);
+    h.ctx.set_dragged_id(egui::Id::unique("another widget"));
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(2);
+    assert_eq!(offset(&h, synth), 1.0, "one sample a press");
+}
+
 /// Reset All pressed and let go within one frame while a field is being typed in.
 #[test]
 fn reset_wins_over_a_field_still_being_typed_in() {
@@ -171,6 +183,17 @@ fn hide_all_floating_windows_closes_it() {
     h.state_mut().run("window.hide_floating", json!({})).unwrap();
     h.run_steps(2);
     assert!(h.query_by_label("Reset All").is_none());
+}
+
+/// Search's row for the window itself has no menu path: picking it opens the window and never closes an open one.
+#[test]
+fn the_windows_own_row_opens_it_without_a_menu_path() {
+    let (mut h, ..) = window();
+    h.state_mut().ui.show_midi_offsets = false;
+    for _ in 0..2 {
+        menus::invoke_menu(h.state_mut(), "window.midi_track_offsets", "");
+        assert!(h.state().ui.show_midi_offsets);
+    }
 }
 
 #[test]
