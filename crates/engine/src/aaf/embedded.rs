@@ -5,7 +5,7 @@ mod level;
 use crate::Result;
 use craft_aaf::{
     aaf::preview::{Pcm, Preview},
-    model::{CClip, CItem, CKind, CMarker, CTrack, Composition, Document, Gain, ticks_to_units},
+    model::{CClip, CItem, CKind, CMarker, CTrack, CTransition, Composition, Document, Gain, ticks_to_units},
     time::Tick,
 };
 use level::{Kept, Level, Levels};
@@ -205,13 +205,20 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
 /// that name no other curve become equal-power fades, and of several gain lines on one edit only
 /// the outermost is kept. Pan and plugins are effects, which the reader already reports.
 fn approximations<'a>(media: &Media, tracks: impl IntoIterator<Item = &'a CTrack>, warnings: &mut Vec<String>) {
-    let (mut transitions, mut lines) = (0usize, 0usize);
-    for item in tracks.into_iter().flat_map(|t| &t.items) {
-        match item {
-            CItem::Transition(t) if media.fade_shape(&t.effect) == FadeShape::EqualPower => transitions += 1,
-            CItem::Clip(c) if several_lines(media.document(), c) => lines += 1,
-            _ => {}
+    let (mut transitions, mut lines, mut cuts) = (0usize, 0usize, 0usize);
+    for track in tracks {
+        let hard = hard_cuts(&track.items);
+        cuts += hard.len();
+        for (i, item) in track.items.iter().enumerate() {
+            match item {
+                CItem::Transition(t) if !hard.contains(&i) && media.fade_shape(&t.effect) == FadeShape::EqualPower => transitions += 1,
+                CItem::Clip(c) if several_lines(media.document(), c) => lines += 1,
+                _ => {}
+            }
         }
+    }
+    if cuts > 0 {
+        warnings.push(format!("Fades that don't fit in their clip beside its other fade become hard cuts ({cuts} occurrences)"));
     }
     if transitions > 0 {
         warnings.push(format!("Sound transitions become equal-power fades ({transitions} occurrences)"));
@@ -494,6 +501,37 @@ impl LineNotes {
     }
 }
 
+/// The transitions that don't fit in a clip, or not beside its other one, by their place in a track's items. A
+/// clip's two fades can't overlap in the session, so the later one becomes a cut at its cut point.
+fn hard_cuts(items: &[CItem]) -> HashSet<usize> {
+    let mut hard = HashSet::new();
+    let transition = |i: Option<usize>| match i.and_then(|i| items.get(i)) {
+        Some(CItem::Transition(t)) => Some(t),
+        _ => None,
+    };
+    for i in 0..items.len() {
+        let Some(t) = transition(Some(i)) else { continue };
+        let before = i.checked_sub(2);
+        // What the fade before takes of the clip between them, and the least that the one after takes of the next.
+        let taken = transition(before).map_or(0, |b| if before.is_some_and(|b| hard.contains(&b)) { trims(b).1 } else { b.len.0 });
+        let left = transition(i.checked_add(2)).map_or(0, |after| trims(after).0);
+        let room = |at: Option<usize>, taken: i64| match at.and_then(|at| items.get(at)) {
+            Some(CItem::Clip(c)) => t.len.0 <= c.len.0.saturating_sub(taken),
+            _ => true,
+        };
+        if !room(i.checked_sub(1), taken) || !room(i.checked_add(1), left) {
+            hard.insert(i);
+        }
+    }
+    hard
+}
+
+/// What a transition that becomes a cut takes of the clip before it and of the one after it.
+fn trims(t: &CTransition) -> (i64, i64) {
+    let cut = t.cut.0.clamp(0, t.len.0.max(0));
+    (t.len.0.max(0) - cut, cut)
+}
+
 struct Leaf<'a> {
     index: usize,
     first: i64,
@@ -506,6 +544,19 @@ struct Leaf<'a> {
 }
 fn samples(t: Tick, rate: u32) -> i64 {
     ticks_to_units(t, i64::from(rate), 1).0
+}
+
+impl Leaf<'_> {
+    /// Begins this much later.
+    fn skip(&mut self, by: i64, rate: u32) -> Result<()> {
+        let later = |t: Tick| t.0.checked_add(by).map(Tick).ok_or_else(|| bad("source offset overflow"));
+        self.start = later(self.start)?;
+        self.first = samples(self.start, rate);
+        if let Some(line) = &mut self.line {
+            line.begins = later(line.begins)?;
+        }
+        Ok(())
+    }
 }
 
 fn leaf<'a>(doc: &'a Document, outer: &'a CClip, rate: u32) -> Result<Leaf<'a>> {
@@ -632,16 +683,32 @@ fn check_track<'a>(reader: &'a Media, sr: u32, t: &'a CTrack) -> Result<CheckedT
     let mut levels = Levels::default();
     // Each source's full decoded size, counted once however many of the track's edits use it.
     let mut full_sources: HashMap<usize, u64> = HashMap::new();
+    let hard = hard_cuts(&t.items);
     for (i, item) in t.items.iter().enumerate() {
         let delta = if matches!(item, CItem::Transition(_)) { -item.len().0 } else { item.len().0 };
         let end = Tick(pos.0.checked_add(delta).ok_or_else(|| bad("timeline overflow"))?);
-        let start = samples(pos, sr);
-        let stop = samples(end, sr);
-        if !(0..=MAX_POSITION).contains(&stop) {
+        if !(0..=MAX_POSITION).contains(&samples(end, sr)) {
             return Err(bad("timeline outside supported range"));
         }
         if let CItem::Clip(c) = item {
             let mut l = leaf(doc, c, sr)?;
+            // A cut in the place of a transition takes a part of the clips on both sides.
+            let cut = |at: Option<usize>| match at.filter(|at| hard.contains(at)).and_then(|at| t.items.get(at)) {
+                Some(CItem::Transition(t)) => trims(t),
+                _ => (0, 0),
+            };
+            let (head, tail) = (cut(i.checked_sub(1)).1, cut(i.checked_add(1)).0);
+            let exact = Tick(c.len.0.saturating_sub(head).saturating_sub(tail));
+            if exact.0 < 0 {
+                return Err(bad("transition exceeds clip duration"));
+            }
+            let overflow = || bad("timeline overflow");
+            let begins = pos.0.checked_add(head).ok_or_else(overflow)?;
+            let ends = end.0.checked_sub(tail).ok_or_else(overflow)?;
+            let (start, stop) = (samples(Tick(begins), sr), samples(Tick(ends), sr));
+            if head > 0 {
+                l.skip(head, sr)?;
+            }
             let src = &doc.sources[l.index];
             let mut len = stop - start;
             let this = match src.channels {
@@ -652,20 +719,20 @@ fn check_track<'a>(reader: &'a Media, sr: u32, t: &'a CTrack) -> Result<CheckedT
             if layout.replace(this).is_some_and(|old| old != this) {
                 return Err(bad("mixed channel layouts on track"));
             }
-            let frames = source_window(reader, sr, &mut l, &mut len, c.len)?;
-            let level = levels.level(l.gain, l.line.as_ref(), c.len, len, sr)?;
+            let frames = source_window(reader, sr, &mut l, &mut len, exact)?;
+            let level = levels.level(l.gain, l.line.as_ref(), exact, len, sr)?;
             // A fade spans the clip's own rounded edge and the rounded edge of its neighbour,
             // so two fades that meet share one boundary sample.
-            let transition = |at: Option<&CItem>| match at {
+            let transition = |at: Option<usize>| match at.filter(|at| !hard.contains(at)).and_then(|at| t.items.get(at)) {
                 Some(CItem::Transition(tr)) => (tr.len.0, reader.fade_shape(&tr.effect)),
                 _ => (0, FadeShape::default()),
             };
-            let (len_in, shape_in) = transition(i.checked_sub(1).and_then(|n| t.items.get(n)));
-            let (len_out, shape_out) = transition(t.items.get(i + 1));
+            let (len_in, shape_in) = transition(i.checked_sub(1));
+            let (len_out, shape_out) = transition(i.checked_add(1));
             let edge = |t: Option<i64>| t.map(|t| samples(Tick(t), sr)).ok_or_else(|| bad("timeline overflow"));
-            let fade_in = edge(pos.0.checked_add(len_in))? - start;
+            let fade_in = edge(begins.checked_add(len_in))? - start;
             // An edit shortened to its source's end can end before a fade-out of no length would start.
-            let fade_out = (start + len - edge(end.0.checked_sub(len_out))?).max(0);
+            let fade_out = (start + len - edge(ends.checked_sub(len_out))?).max(0);
             // A transition as long as the edit spans all of its rounded timeline edges, however the
             // edit was shortened.
             if fade_in > stop - start || fade_out > len {
