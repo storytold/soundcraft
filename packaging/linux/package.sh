@@ -100,6 +100,9 @@ sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$SOUNDCRAFT_BUILD_DATE/g" \
   "$HERE/$APP_ID.metainfo.xml.in" >"$STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
 mkdir -p "$STAGE/usr/share/icons"
 cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/usr/share/icons/"
+# The compile-time embedded nightly icon lives in assets/app-icon/hicolor for include_bytes!;
+# exclude it from staged FHS icons so stable and nightly packages never collide on it.
+rm -f "$STAGE/usr/share/icons/hicolor/256x256/apps/$APP_ID-nightly.png"
 mkdir -p "$STAGE/usr/share/doc/soundcraft"
 copy_docs "$STAGE/usr/share/doc/soundcraft"
 # soundcraft-cli's man pages and shell completions, from its clap definition, written by the
@@ -312,7 +315,7 @@ APPRUN
     cp "$NIGHTLY_ICON" "$APPDIR/$APPIMAGE_ID.png"
     ln -s "$APPIMAGE_ID.png" "$APPDIR/.DirIcon"
   else
-    ln -s usr/bin/soundcraft "$APPDIR/AppRun"
+    install -Dm755 "$HERE/stable-apprun.sh" "$APPDIR/AppRun"
     cp "$HERE/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
     cp "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APP_ID.png"
     ln -s "$APP_ID.png" "$APPDIR/.DirIcon"

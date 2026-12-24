@@ -29,7 +29,7 @@ use vst3::Steinberg::Vst::{
 };
 use vst3::Steinberg::{self as sb};
 use vst3::Steinberg::{FUnknown, IBStreamTrait, IPlugFrameTrait, IPlugViewTrait, IPluginBaseTrait, IPluginFactory2Trait, IPluginFactoryTrait};
-use vst3::{Class, ComPtr, ComWrapper, Interface};
+use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
 mod editor;
 mod host;
@@ -42,13 +42,16 @@ mod process;
 /// link's `idle`, once per UI frame (the UI repaints at least every 30 ms while an editor is open).
 #[cfg(all(unix, not(target_os = "macos")))]
 mod run_loop;
+/// Negotiates host-window resizes with the plugin view.
+mod sizer;
 
 pub(crate) use editor::EditorLink;
 pub(crate) use host::HostContext;
-pub(crate) use instance::{Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam};
+pub(crate) use instance::{Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam};
 #[cfg(test)]
 use instance::{apply_transport, split_state};
 pub(crate) use module::{Bundle, exit_modules, hex};
+use process::QUEUE_POINTS;
 pub(crate) use process::{BusBuffers, NoteEvent};
 #[cfg(test)]
 pub(crate) use process::{EventList, MemoryStream, ParamChanges};
@@ -64,15 +67,16 @@ const MAX_BUSES: i32 = 64;
 const MAX_BUS_CHANNELS: u32 = 64;
 /// Capacity of the per-block event lists (preallocated: `process` never allocates).
 pub(crate) const EVENT_CAP: usize = 1024;
-/// Most parameter queues per block (preallocated).
-pub(crate) const PARAM_QUEUE_CAP: usize = 1024;
+/// Most parameter queues per block (preallocated; the host's side is sized to the plugin, see
+/// `Instance::size_param_queues`). Matches [`MAX_PARAMS`] so `requeue_all_values`
+/// (used by `prepare` and `reactivate`) can never drop an exposed parameter.
+pub(crate) const PARAM_QUEUE_CAP: usize = MAX_PARAMS as usize;
+const _: () = assert!(PARAM_QUEUE_CAP >= MAX_PARAMS as usize);
 /// Largest plugin state we buffer (component or controller state).
 const MAX_STATE_BYTES: usize = 64 << 20;
 /// Most editor parameter edits buffered between two UI frames.
 const EDIT_CAP: usize = 256;
-/// Magic of SoundCraft's state container: `SCV3` + u32 LE component length + component state +
-/// u32 LE controller length + controller state.
-const STATE_MAGIC: &[u8; 4] = b"SCV3";
+use crate::preset::STATE_MAGIC;
 
 // ---- strings -------------------------------------------------------------------------------
 
@@ -89,7 +93,7 @@ fn read_c16(buf: &[u16]) -> String {
 }
 
 /// Writes `s` into a UTF-16 buffer, truncated and always NUL-terminated.
-fn write_c16(s: &str, dst: &mut [u16]) {
+pub(crate) fn write_c16(s: &str, dst: &mut [u16]) {
     let Some(room) = dst.len().checked_sub(1) else { return };
     let mut n = 0;
     for (d, u) in dst.iter_mut().zip(s.encode_utf16().take(room)) {
@@ -101,8 +105,66 @@ fn write_c16(s: &str, dst: &mut [u16]) {
     }
 }
 
+/// Whether `text` fits a VST3 `String128`: no embedded NUL, and at most 127 UTF-16 units so the
+/// 128th can be the terminator. A string that does not fit is refused whole. [`write_c16`] would
+/// otherwise pass a truncated prefix to the plugin.
+pub(crate) fn param_text_fits(text: &str) -> bool {
+    !text.contains('\0') && text.encode_utf16().take(128).count() <= 127
+}
+
 fn ok(r: sb::tresult) -> bool {
     r == sb::kResultOk
+}
+
+/// The host-declared UI thread. Windows and the other non-macOS platforms have no OS-level
+/// "main thread" predicate, so embedding applications register the thread that may run UI-thread
+/// plugin callbacks. The first registration is authoritative for the process.
+static UI_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
+
+pub(crate) fn register_ui_thread() {
+    UI_THREAD.get_or_init(|| std::thread::current().id());
+}
+
+/// Unit tests stand in for the registered UI thread. The guard serializes them: a process has
+/// only one UI thread, while libtest runs window tests beside one another.
+#[cfg(test)]
+pub(crate) struct TestUiThread {
+    _serial: std::sync::MutexGuard<'static, ()>,
+    previous: Option<std::thread::ThreadId>,
+}
+
+#[cfg(test)]
+static TEST_UI_THREAD: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static TEST_UI_THREAD_ID: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+#[cfg(test)]
+fn test_ui_thread_id() -> std::sync::MutexGuard<'static, Option<std::thread::ThreadId>> {
+    TEST_UI_THREAD_ID.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+pub(crate) fn claim_test_ui_thread() -> TestUiThread {
+    let serial = TEST_UI_THREAD.lock().unwrap_or_else(PoisonError::into_inner);
+    let previous = test_ui_thread_id().replace(std::thread::current().id());
+    TestUiThread { _serial: serial, previous }
+}
+
+#[cfg(test)]
+impl Drop for TestUiThread {
+    fn drop(&mut self) {
+        *test_ui_thread_id() = self.previous;
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn on_registered_ui_thread() -> bool {
+    let current = std::thread::current().id();
+    #[cfg(test)]
+    if test_ui_thread_id().as_ref().is_some_and(|id| *id == current) {
+        return true;
+    }
+    UI_THREAD.get().is_some_and(|id| *id == current)
 }
 
 /// VST3's numbers for the MIDI controllers that aren't CCs.
@@ -135,6 +197,9 @@ mod window;
 #[cfg(not(any(target_os = "macos", windows, unix)))]
 #[path = "ffi/window/other.rs"]
 mod window;
+
+/// Whether this is the thread the controller's text calls are allowed on (see [`window`]).
+pub(crate) use window::on_main_thread;
 
 #[cfg(test)]
 mod tests {
@@ -248,13 +313,67 @@ mod tests {
         write_c16("x", &mut []);
     }
 
+    /// `getParamValueByString` takes a `String128`. Anything that would be cut, or hide a tail
+    /// behind an embedded NUL, is refused rather than passed on.
+    #[test]
+    fn param_text_is_refused_whole_when_it_does_not_fit_a_string128() {
+        assert!(param_text_fits(""));
+        assert!(param_text_fits(&"a".repeat(127)));
+        assert!(!param_text_fits(&"a".repeat(128)), "128 units would drop the last character");
+        assert!(!param_text_fits("cut\0here"), "an embedded NUL would end the string early");
+        assert!(!param_text_fits("\0"));
+        // U+1F600 encodes as two UTF-16 units: 63 fit (126), 64 do not (128, no room for the NUL).
+        assert!(param_text_fits(&"😀".repeat(63)));
+        assert!(!param_text_fits(&"😀".repeat(64)));
+        assert!(param_text_fits(&format!("{}a", "😀".repeat(63))), "126 units plus one BMP character is 127");
+    }
+
+    #[test]
+    fn param_queues_keep_points_in_offset_order_and_the_later_call_at_one_offset() {
+        let points = |pc: &ParamChanges, queue: usize| {
+            let q = pc.queues[queue].as_com_ref::<sv::IParamValueQueue>().unwrap();
+            // SAFETY: test calls through our own implementation.
+            let n = unsafe { q.getPointCount() };
+            (0..n)
+                .map(|i| {
+                    let (mut o, mut v) = (0, 0.0);
+                    // SAFETY: as above.
+                    assert_eq!(unsafe { q.getPoint(i, &mut o, &mut v) }, sb::kResultOk);
+                    (o, v)
+                })
+                .collect::<Vec<_>>()
+        };
+        let pc = ParamChanges::new(2, QUEUE_POINTS);
+        pc.set(5, 40, 0.4, 3);
+        pc.set(6, 7, 0.7, 5);
+        pc.set(5, 0, 0.1, 2);
+        pc.set(5, 0, 0.9, 1);
+        pc.set(5, 63, 0.6, 4);
+        assert_eq!(points(&pc, 0), [(0, 0.1), (40, 0.4), (63, 0.6)], "the earlier call at offset 0 lost");
+        assert_eq!(points(&pc, 1), [(7, 0.7)], "each queue has its own part of the storage");
+        // Full: a new point takes the place of the one just before it; an earliest one is dropped.
+        pc.clear();
+        pc.set(5, 0, 0.0, 0);
+        pc.clear();
+        for i in 0..QUEUE_POINTS {
+            pc.set(5, 10 + i as i32, i as f64, i as u64);
+        }
+        pc.set(6, 1, 0.5, 0);
+        pc.set(5, 1000, 0.5, 100);
+        pc.set(5, 0, 0.25, 101);
+        let mut want: Vec<(i32, f64)> = (0..QUEUE_POINTS).map(|i| (10 + i as i32, i as f64)).collect();
+        want[QUEUE_POINTS - 1] = (1000, 0.5);
+        assert_eq!(points(&pc, 0), want);
+        assert_eq!(points(&pc, 1), [(1, 0.5)], "a full queue leaves its neighbour alone");
+    }
+
     #[test]
     fn host_objects_behave() {
-        let pc = ParamChanges::new(2);
-        pc.set(5, 0, 0.25);
-        pc.set(5, 0, 0.5);
-        pc.set(6, 0, 1.0);
-        pc.set(7, 0, 1.0);
+        let pc = ParamChanges::new(2, 1);
+        pc.set(5, 0, 0.25, 1);
+        pc.set(5, 0, 0.5, 2);
+        pc.set(6, 0, 1.0, 3);
+        pc.set(7, 0, 1.0, 4);
         // SAFETY: test calls through our own implementation.
         unsafe {
             assert_eq!(pc.getParameterCount(), 2, "full pool drops extra params");
@@ -306,5 +425,163 @@ mod tests {
         assert_eq!(read_c16(&name), "SoundCraft");
         assert!(h.latency_changed.load(Ordering::Relaxed));
         assert_eq!(hex(&[0xAB; 16]), "AB".repeat(16));
+    }
+
+    /// An `IConnectionPoint` that records the ids of the messages it receives.
+    #[derive(Default)]
+    struct Recorder {
+        got: Mutex<Vec<String>>,
+    }
+
+    impl Class for Recorder {
+        type Interfaces = (sv::IConnectionPoint,);
+    }
+
+    impl IConnectionPointTrait for Recorder {
+        unsafe fn connect(&self, _other: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn disconnect(&self, _other: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn notify(&self, message: *mut sv::IMessage) -> sb::tresult {
+            // SAFETY: `message` is a live IMessage for the call (test provides it).
+            let id = unsafe { ComRef::from_raw(message) }
+                .and_then(|m| unsafe { std::ffi::CStr::from_ptr(m.getMessageID()) }.to_str().ok().map(str::to_string));
+            self.got.lock().unwrap_or_else(PoisonError::into_inner).push(id.unwrap_or_default());
+            sb::kResultOk
+        }
+    }
+
+    /// An `IConnectionPoint` that answers every message with a second one, as a component
+    /// replying to its controller does.
+    #[derive(Default)]
+    struct Replier {
+        got: Mutex<Vec<String>>,
+        reply_to: Mutex<Option<ComPtr<sv::IConnectionPoint>>>,
+        reply: Mutex<Option<ComPtr<sv::IMessage>>>,
+    }
+
+    impl Class for Replier {
+        type Interfaces = (sv::IConnectionPoint,);
+    }
+
+    impl IConnectionPointTrait for Replier {
+        unsafe fn connect(&self, _other: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn disconnect(&self, _other: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn notify(&self, message: *mut sv::IMessage) -> sb::tresult {
+            // SAFETY: `message` is a live IMessage for the call (test provides it).
+            let id = unsafe { ComRef::from_raw(message) }
+                .and_then(|m| unsafe { std::ffi::CStr::from_ptr(m.getMessageID()) }.to_str().ok().map(str::to_string));
+            self.got.lock().unwrap_or_else(PoisonError::into_inner).push(id.unwrap_or_default());
+            let to = self.reply_to.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let reply = self.reply.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let (Some(to), Some(reply)) = (to, reply) {
+                // SAFETY: both connection points and the message live for the rest of the test.
+                unsafe { to.notify(reply.as_ptr()) };
+            }
+            sb::kResultOk
+        }
+    }
+
+    #[test]
+    fn connection_proxies_deliver_on_the_main_thread() {
+        use host::ConnProxy;
+        // A notify through the proxy must not reach the peer on the caller's thread — that is
+        // what pinned NI plugins' database work onto the audio thread (#1358).
+        let proxy = ComWrapper::new(ConnProxy::default());
+        let peer = ComWrapper::new(Recorder::default());
+        let host = ComWrapper::new(HostContext::default());
+        let msg = create::<sv::IMessage>(&host, sv::IMessage::IID).expect("IMessage");
+        // SAFETY: valid message; the id is a static C string.
+        unsafe { msg.setMessageID(c"BrowserQuery".as_ptr()) };
+        let p = proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy cp");
+        let r = peer.as_com_ref::<sv::IConnectionPoint>().expect("peer cp");
+        // SAFETY: both connection points are valid for the rest of the test.
+        unsafe {
+            assert_eq!(p.connect(r.as_ptr()), sb::kResultOk);
+            assert_eq!(p.notify(msg.as_ptr()), sb::kResultOk);
+        }
+        assert!(peer.got.lock().unwrap_or_else(PoisonError::into_inner).is_empty(), "notify ran synchronously");
+        proxy.deliver();
+        assert_eq!(peer.got.lock().unwrap_or_else(PoisonError::into_inner).as_slice(), ["BrowserQuery"]);
+        // SAFETY: as above.
+        unsafe { p.disconnect(r.as_ptr()) };
+    }
+
+    #[test]
+    fn a_component_reply_is_carried_back_in_the_same_delivery_round() {
+        use host::ConnProxy;
+        // `deliver_conn` drains controller-bound messages, then component-bound ones, then the
+        // controller-bound side once more: an answer posted while the component is delivered must
+        // not wait a frame (or disappear after an offline render's final block).
+        let (to_ctrl, to_comp) = (ComWrapper::new(ConnProxy::default()), ComWrapper::new(ConnProxy::default()));
+        let (ctrl, comp) = (ComWrapper::new(Recorder::default()), ComWrapper::new(Replier::default()));
+        let host = ComWrapper::new(HostContext::default());
+        let query = create::<sv::IMessage>(&host, sv::IMessage::IID).expect("query");
+        let answer = create::<sv::IMessage>(&host, sv::IMessage::IID).expect("answer");
+        // SAFETY: valid messages; the ids are static C strings.
+        unsafe {
+            query.setMessageID(c"Query".as_ptr());
+            answer.setMessageID(c"Answer".as_ptr());
+        }
+        let (ptc, ppc) =
+            (to_ctrl.as_com_ref::<sv::IConnectionPoint>().expect("to ctrl"), to_comp.as_com_ref::<sv::IConnectionPoint>().expect("to comp"));
+        let (rc, rp) = (ctrl.as_com_ref::<sv::IConnectionPoint>().expect("ctrl"), comp.as_com_ref::<sv::IConnectionPoint>().expect("comp"));
+        // SAFETY: every endpoint lives for the rest of the test.
+        unsafe {
+            assert_eq!(ptc.connect(rc.as_ptr()), sb::kResultOk);
+            assert_eq!(ppc.connect(rp.as_ptr()), sb::kResultOk);
+        }
+        *comp.reply_to.lock().unwrap_or_else(PoisonError::into_inner) = to_ctrl.to_com_ptr::<sv::IConnectionPoint>();
+        *comp.reply.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+        // SAFETY: `query` stays alive for the test; `notify` is the interface under test.
+        assert_eq!(unsafe { ppc.notify(query.as_ptr()) }, sb::kResultOk);
+        editor::EditorLink::deliver_conn_pair(&to_ctrl, &to_comp);
+        assert_eq!(comp.got.lock().unwrap_or_else(PoisonError::into_inner).as_slice(), ["Query"]);
+        assert_eq!(ctrl.got.lock().unwrap_or_else(PoisonError::into_inner).as_slice(), ["Answer"]);
+        // SAFETY: as above.
+        unsafe {
+            ptc.disconnect(rc.as_ptr());
+            ppc.disconnect(rp.as_ptr());
+        }
+    }
+
+    #[test]
+    fn a_full_connection_queue_fails_instead_of_dropping() {
+        use host::{CONN_CAP, ConnProxy};
+        // The bound protects the audio path; a message the sender believes delivered is worse
+        // than a failure it can see.
+        let proxy = ComWrapper::new(ConnProxy::default());
+        let host = ComWrapper::new(HostContext::default());
+        let msg = create::<sv::IMessage>(&host, sv::IMessage::IID).expect("IMessage");
+        // SAFETY: valid message; the id is a static C string.
+        unsafe { msg.setMessageID(c"x".as_ptr()) };
+        let p = proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy cp");
+        // SAFETY: `msg` stays alive for the test; `notify` is the interface under test.
+        unsafe {
+            for _ in 0..CONN_CAP {
+                assert_eq!(p.notify(msg.as_ptr()), sb::kResultOk);
+            }
+            assert_eq!(p.notify(msg.as_ptr()), sb::kOutOfMemory);
+        }
+    }
+
+    #[test]
+    fn param_queue_cap_holds_max_params() {
+        let pc = ParamChanges::new(PARAM_QUEUE_CAP, 1);
+        for id in 0..MAX_PARAMS as u32 {
+            pc.set(id, 0, f64::from(id) / f64::from(MAX_PARAMS), 0);
+        }
+        // SAFETY: test calls through our own implementation.
+        unsafe {
+            assert_eq!(pc.getParameterCount(), MAX_PARAMS);
+            let last = pc.queues[(MAX_PARAMS - 1) as usize].as_com_ref::<sv::IParamValueQueue>().unwrap();
+            assert_eq!(last.getParameterId(), (MAX_PARAMS - 1) as u32);
+        }
     }
 }

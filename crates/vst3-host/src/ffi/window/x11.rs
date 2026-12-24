@@ -13,9 +13,10 @@ use x11rb::wrapper::ConnectionExt as _;
 
 pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeX11EmbedWindowID);
 
-/// Rust names the process's first thread "main"; the app runs its UI (and event loop) there.
+/// The thread the host registered as its UI thread. A thread name is not identity: any worker
+/// can be called "main", while plugin callbacks documented as UI-thread calls must not follow it.
 pub fn on_main_thread() -> bool {
-    std::thread::current().name() == Some("main")
+    super::on_registered_ui_thread()
 }
 
 struct X {
@@ -128,6 +129,11 @@ impl HostWindow {
         self.id as usize as *mut c_void
     }
 
+    /// X11 windows keep the size the plugin asks for (fixed size hints): user resizes are not
+    /// negotiated here yet, so the window takes no sizer and no resize handle.
+    pub fn set_sizer(&mut self, _sizer: &std::sync::Arc<super::sizer::ViewSizer>) {}
+    pub fn set_resizable(&self, _resizable: bool) {}
+
     /// The X11 window id the plugin view embeds into (`kPlatformTypeX11EmbedWindowID`).
     pub fn parent(&self) -> *mut c_void {
         self.raw()
@@ -141,6 +147,13 @@ impl HostWindow {
         let _ = x.conn.flush();
         self.shown.store(true, Ordering::Relaxed);
     }
+
+    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
+    pub fn service(&self) {}
+
+    /// The window manager puts the window behind SoundCraft's when that is clicked, so it covers no
+    /// question asked there.
+    pub fn set_aside(&self, _aside: bool) {}
 
     pub fn is_visible(&self) -> bool {
         let Some(x) = x().filter(|_| on_main_thread()) else { return false };

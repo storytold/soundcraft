@@ -5,11 +5,13 @@
 use craft_audio::AudioBuffer;
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+use soundcraft_model::{AutoParam, ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
 use soundcraft_time::Range;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
+
+#[path = "../../../clap-host/tests/common/install.rs"]
+mod install;
 
 fn install_fixture() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -17,18 +19,11 @@ fn install_fixture() {
 }
 
 fn install_fixture_now() {
+    // The scans read only the fixture folder, never the machine's installed plugins.
+    soundcraft_clap_host::set_system_folders(false);
+    soundcraft_vst3_host::set_system_folders(false);
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clap-host/tests/fixture/Cargo.toml");
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clap-fixture-target");
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let st = Command::new(cargo)
-        .args(["build", "--quiet", "--manifest-path"])
-        .arg(&manifest)
-        .arg("--target-dir")
-        .arg(&target)
-        .env_remove("RUSTFLAGS")
-        .status()
-        .unwrap();
-    assert!(st.success());
     let lib = if cfg!(target_os = "macos") {
         "libclap_fixture.dylib"
     } else if cfg!(windows) {
@@ -39,8 +34,8 @@ fn install_fixture_now() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("engine-clap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(target.join("debug").join(lib), dir.join("Fixture.clap")).unwrap();
-    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 5);
+    install::build_and_copy(&manifest, &target, lib, &dir.join("Fixture.clap"));
+    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 8);
 }
 
 #[test]
@@ -66,7 +61,223 @@ fn clap_insert_renders_through_the_mix() {
     e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "7", "value": 0.5})).unwrap();
     let half = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512)[0][2000];
     assert!((half - 0.5 * dry).abs() < 1e-4, "dry {dry} half {half}");
-    assert!(e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "Gain", "value": 1.0})).is_err());
+    // The parameter's name resolves to its id. The session stores "7", not "Gain".
+    let by_name = e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "Gain", "value": 1.0})).unwrap();
+    assert_eq!(by_name["id"], "7");
+    let stored = e.session().track(t).and_then(|tr| tr.mixer.inserts[0].as_ref()).and_then(|ins| ins.params.get("7").copied());
+    assert_eq!(stored, Some(1.0));
+    assert!(e.session().track(t).and_then(|tr| tr.mixer.inserts[0].as_ref()).is_some_and(|ins| !ins.params.contains_key("Gain")));
+    let unity = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512)[0][2000];
+    assert!((unity - dry).abs() < 1e-4, "dry {dry} unity {unity}");
+}
+
+#[test]
+fn non_automatable_clap_params_are_not_automation_targets() {
+    install_fixture();
+    let gain = "clap:org.soundcraft.test.gain";
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    e.execute("mix.insert", &json!({"track": t.0, "plugin": gain})).unwrap();
+
+    e.execute("track.view", &json!({"track": t.0, "view": "plugin:a:7"})).unwrap();
+    e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:a:7", "at": 0, "value": 1.5})).unwrap();
+    assert_eq!(e.session().track(t).unwrap().view, "plugin:a:7");
+    assert!(e.session().track(t).unwrap().lane(&AutoParam::Plugin { slot: 0, param: "7".into() }).is_some());
+
+    let err = e.execute("track.view", &json!({"track": t.0, "view": "plugin:a:3"})).unwrap_err();
+    assert!(err.to_string().contains("not automatable"), "{err}");
+    let err = e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:a:3", "at": 0, "value": 1.0})).unwrap_err();
+    assert!(err.to_string().contains("not automatable"), "{err}");
+    let err = e.execute("automation.write_range", &json!({"track": t.0, "param": "plugin:a:3", "start": 0, "end": 100, "value": 1.0})).unwrap_err();
+    assert!(err.to_string().contains("not automatable"), "{err}");
+
+    let tr = e.session().track(t).unwrap();
+    assert_eq!(tr.view, "plugin:a:7");
+    assert!(tr.lane(&AutoParam::Plugin { slot: 0, param: "3".into() }).is_none());
+}
+
+#[test]
+fn non_automatable_clap_params_are_not_written_by_the_other_lane_commands() {
+    install_fixture();
+    let gain = "clap:org.soundcraft.test.gain";
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    e.execute("mix.insert", &json!({"track": t.0, "plugin": gain})).unwrap();
+    e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 100, "value": -6.0})).unwrap();
+    e.execute("edit.copy_all_automation", &json!({"tracks": [t.0], "start": 0, "end": 1000})).unwrap();
+    let mode = AutoParam::Plugin { slot: 0, param: "3".into() };
+
+    // A forced parameter the plugin doesn't allow automating is refused; an automatable one is not.
+    let err = e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 2000, "param": "plugin:a:3"})).unwrap_err();
+    assert!(err.to_string().contains("not automatable"), "{err}");
+    assert!(e.session().track(t).unwrap().lane(&mode).is_none());
+    e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 2000, "param": "plugin:a:7"})).unwrap();
+    assert!(!e.session().track(t).unwrap().lane(&AutoParam::Plugin { slot: 0, param: "7".into() }).unwrap().points.is_empty());
+
+    // The track's own view (here left on a parameter by an earlier state) is checked the same way.
+    e.session_mut().track_mut(t).unwrap().view = "plugin:a:3".into();
+    let err = e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 2000})).unwrap_err();
+    assert!(err.to_string().contains("not automatable"), "{err}");
+    e.execute("edit.select", &json!({"tracks": [t.0], "start": 0, "end": 500})).unwrap();
+    let err = e.execute("automation.write_to_current", &json!({"tracks": [t.0]})).unwrap_err();
+    assert!(err.to_string().contains("not automatable"), "{err}");
+    assert!(e.session().track(t).unwrap().lane(&mode).is_none());
+}
+
+/// Two audio tracks with Automation Follows Edit on. The first has a clip from 0 to 1000 and automation for the parameters
+/// 3 and 7 of a plugin in slot A that isn't there; the second holds the fixture, which automates 7 (Gain) but not 3 (Mode).
+fn a_clip_with_plugin_automation_beside_the_fixture() -> (Engine, [soundcraft_model::TrackId; 2], soundcraft_model::ClipId) {
+    install_fixture();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let [from, to] = [0; 2].map(|_| s.add_track(TrackKind::Audio, ChannelFormat::Mono, None));
+    let clip = s.new_clip_id();
+    s.track_mut(from).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "dc", SourceId(77), 0, 0, 1000));
+    e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+    e.execute("mix.insert", &json!({"track": to.0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    for param in ["plugin:a:3", "plugin:a:7"] {
+        e.execute("automation.set_point", &json!({"track": from.0, "param": param, "at": 500, "value": 1.0})).unwrap();
+    }
+    (e, [from, to], clip)
+}
+
+/// How many breakpoints the parameters 3 and 7 of the plugin in `slot` have.
+fn mode_and_gain_points(e: &Engine, track: soundcraft_model::TrackId, slot: u8) -> [Option<usize>; 2] {
+    ["3", "7"].map(|id| e.session().track(track).unwrap().lane(&AutoParam::Plugin { slot, param: id.into() }).map(|l| l.points.len()))
+}
+
+/// Gain has points on `track` and Mode has none. How many depends on the edit: outside Shuffle a curve also gets its edges.
+fn assert_only_gain_came_along(e: &Engine, track: soundcraft_model::TrackId, slot: u8, what: &str) {
+    let [mode, gain] = mode_and_gain_points(e, track, slot);
+    assert!(mode.is_none() && gain > Some(0), "{what}: {mode:?}, {gain:?}");
+}
+
+#[test]
+fn a_paste_leaves_out_automation_of_a_parameter_the_plugin_there_does_not_automate() {
+    let (mut e, [from, to], _) = a_clip_with_plugin_automation_beside_the_fixture();
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 1000})).unwrap();
+    let r = e.execute("edit.paste", &json!({"tracks": [to.0], "at": 2000})).unwrap();
+    assert_only_gain_came_along(&e, to, 0, "paste");
+    assert_eq!(r, json!({"pasted": 1, "skipped_lanes": 1}));
+}
+
+/// A lane with breakpoints only away from the clip has nothing of the clip's to leave out, in a move or a paste.
+#[test]
+fn a_lane_with_no_breakpoint_under_the_clip_is_not_reported_as_left_out() {
+    let (mut e, [from, to], _) = a_clip_with_plugin_automation_beside_the_fixture();
+    let s = e.session_mut();
+    let later = s.new_clip_id();
+    s.track_mut(from).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(later, "dc", SourceId(77), 0, 2000, 1000));
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 2000, "end": 3000})).unwrap();
+    let r = e.execute("edit.paste", &json!({"tracks": [to.0], "at": 5000})).unwrap();
+    assert_eq!(r, json!({"pasted": 1, "skipped_lanes": 0}));
+    let r = e.execute("edit.move_clips", &json!({"clips": [later.0], "track": to.0, "by": 0})).unwrap();
+    assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(0)));
+    // What the plugin can't take stays on the track the clip left.
+    assert_eq!(mode_and_gain_points(&e, from, 0)[0], Some(1));
+}
+
+/// The fixture's own instrument automates all it has, so the gain stands in for one here.
+#[test]
+fn a_paste_leaves_out_automation_of_a_parameter_the_instrument_there_does_not_automate() {
+    let (mut e, [from, to], _) = a_clip_with_plugin_automation_beside_the_fixture();
+    let s = e.session_mut();
+    s.track_mut(to).unwrap().instrument = s.track_mut(to).unwrap().mixer.inserts[0].take();
+    for lane in &mut s.track_mut(from).unwrap().automation {
+        let AutoParam::Plugin { slot, .. } = &mut lane.param else { continue };
+        *slot = soundcraft_model::INSTRUMENT_AUTO_SLOT;
+    }
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 1000})).unwrap();
+    let r = e.execute("edit.paste", &json!({"tracks": [to.0], "at": 2000})).unwrap();
+    assert_only_gain_came_along(&e, to, soundcraft_model::INSTRUMENT_AUTO_SLOT, "paste");
+    assert_eq!(r["skipped_lanes"], 1);
+}
+
+#[test]
+fn clips_moved_to_another_track_bring_no_automation_of_a_parameter_the_plugin_there_does_not_automate() {
+    for (mode, copy) in [("slip", true), ("slip", false), ("shuffle", true), ("shuffle", false)] {
+        let (mut e, [_, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+        e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        let r = e.execute("edit.move_clips", &json!({"clips": [clip.0], "track": to.0, "by": 0, "copy": copy})).unwrap();
+        assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(1)), "{mode}, copy: {copy}");
+        assert_only_gain_came_along(&e, to, 0, &format!("{mode}, copy: {copy}"));
+    }
+}
+
+/// What the other track can't take stays on the old one, unless later clips close up over its time.
+#[test]
+fn a_clip_shuffled_to_another_track_leaves_behind_what_the_plugin_there_does_not_automate() {
+    for (closes, left) in [(false, Some(1)), (true, Some(0))] {
+        let (mut e, [from, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+        if closes {
+            let s = e.session_mut();
+            let next = s.new_clip_id();
+            s.track_mut(from).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(next, "dc", SourceId(77), 0, 1000, 1000));
+        }
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        let r = e.execute("edit.move_clips", &json!({"clips": [clip.0], "track": to.0, "by": 0})).unwrap();
+        assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(1)), "closes up: {closes}");
+        assert_eq!(mode_and_gain_points(&e, to, 0), [None, Some(1)], "closes up: {closes}");
+        assert_eq!(mode_and_gain_points(&e, from, 0), [left, Some(0)], "closes up: {closes}");
+    }
+}
+
+/// Move to Track Below, in every Edit mode: the clip keeps its time, what the plugin there can't take stays behind.
+#[test]
+fn a_clip_moved_to_the_track_below_leaves_behind_what_the_plugin_there_does_not_automate() {
+    for mode in ["slip", "grid", "shuffle"] {
+        let (mut e, [from, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+        e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        let r = e.execute("edit.move_clips_down", &json!({"clips": [clip.0]})).unwrap();
+        assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(1)), "{mode}");
+        assert_only_gain_came_along(&e, to, 0, mode);
+        assert_eq!(mode_and_gain_points(&e, from, 0)[0], Some(1), "{mode}");
+    }
+}
+
+/// Two clips move down a row at once, so the middle track is left by one and reached by the other. What the bottom track
+/// can't take stays on the middle one, unless the clip that lands there brings a curve for the same parameter.
+#[test]
+fn a_track_that_is_left_and_reached_at_once_keeps_what_its_clip_could_not_take_along() {
+    for (brings, left) in [(false, (250, 0.0)), (true, (500, 1.0))] {
+        let (mut e, [top, middle], upper) = a_clip_with_plugin_automation_beside_the_fixture();
+        let s = e.session_mut();
+        let bottom = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(bottom).unwrap().mixer.inserts = std::mem::take(&mut s.track_mut(middle).unwrap().mixer.inserts);
+        let lower = s.new_clip_id();
+        s.track_mut(middle).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(lower, "dc", SourceId(77), 0, 0, 1000));
+        e.execute("automation.set_point", &json!({"track": middle.0, "param": "plugin:a:3", "at": 250, "value": 0.0})).unwrap();
+        let mode = AutoParam::Plugin { slot: 0, param: "3".into() };
+        if !brings {
+            e.session_mut().track_mut(top).unwrap().automation.retain(|l| l.param != mode);
+        }
+        let r = e.execute("edit.move_clips_down", &json!({"clips": [upper.0, lower.0]})).unwrap();
+        assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(2), &json!(1)), "brings: {brings}");
+        let points = &e.session().track(middle).unwrap().lane(&mode).unwrap().points;
+        let under: Vec<_> = points.iter().map(|p| (p.at, p.value)).filter(|(at, _)| *at < 1000).collect();
+        assert!(under.contains(&left) && under.iter().all(|(_, value)| *value == left.1), "brings: {brings}: {under:?}");
+        assert_eq!(mode_and_gain_points(&e, bottom, 0)[0], None, "brings: {brings}");
+    }
+}
+
+/// Such automation can be there from before the plugin was, and it stays with the clip it is under.
+#[test]
+fn a_clip_shuffled_along_its_track_keeps_automation_of_a_parameter_the_plugin_there_does_not_automate() {
+    let (mut e, [track, _], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+    let s = e.session_mut();
+    let next = s.new_clip_id();
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(next, "dc", SourceId(77), 0, 1000, 1000));
+    e.execute("mix.insert", &json!({"track": track.0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    let r = e.execute("edit.move_clips", &json!({"clips": [clip.0], "by": 1000})).unwrap();
+    assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(0)));
+    assert_eq!(e.session().find_clip(clip).unwrap().1.start, 1000);
+    let track = e.session().track(track).unwrap();
+    for id in ["3", "7"] {
+        let points = &track.lane(&AutoParam::Plugin { slot: 0, param: id.into() }).unwrap().points;
+        assert_eq!(points.iter().map(|p| p.at).collect::<Vec<_>>(), [1500], "parameter {id}");
+    }
 }
 
 #[test]
@@ -126,4 +337,224 @@ fn clap_state_is_captured_stored_and_restored_before_the_first_block() {
     e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "7", "value": 0.5})).unwrap();
     let half = gain_of(e.session());
     assert!((half - reference / 3.0).abs() < 1e-5, "{half} vs {}", reference / 3.0);
+}
+
+/// Automation into a hosted plugin through the commands a user runs: a lane addressed by the
+/// parameter's name drives the plugin at its breakpoint in any block size, and clearing the lane
+/// gives the parameter back.
+#[test]
+fn a_lane_by_name_automates_a_hosted_insert() {
+    install_fixture();
+    const LEN: i64 = 9600;
+    const HALF: i64 = LEN / 2;
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(78), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; LEN as usize]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(78), 0, 0, LEN));
+    e.execute("mix.insert", &json!({"track": t.0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    let at = |s: &soundcraft_model::Session, block: usize, i: i64| soundcraft_mix::render_range(s, Range::new(0, LEN), block)[0][i as usize];
+    let unity = at(e.session(), 512, HALF);
+    assert!(unity.abs() > 0.01);
+
+    // "Gain" resolves to the plugin's id "7"; values are the parameter's own units (linear gain).
+    for (at_frame, value) in [(0, 0.5), (HALF - 1, 0.5), (HALF, 2.0)] {
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:a:Gain", "at": at_frame, "value": value})).unwrap();
+    }
+    let lanes: Vec<String> = e.session().track(t).unwrap().automation.iter().map(|l| soundcraft_model::auto_param_label(&l.param)).collect();
+    assert_eq!(lanes.len(), 1, "one lane, whatever the key: {lanes:?}");
+
+    for block in [64, 512, 1000] {
+        let (low, high) = (at(e.session(), block, HALF / 2), at(e.session(), block, HALF + HALF / 2));
+        assert!((low - 0.5 * unity).abs() < 1e-4, "block {block}: first half at 0.5: {low} vs {unity}");
+        assert!((high - 2.0 * unity).abs() < 1e-4, "block {block}: second half at 2.0: {high} vs {unity}");
+    }
+
+    e.execute("automation.clear", &json!({"track": t.0, "param": "plugin:a:Gain", "start": 0, "end": LEN})).unwrap();
+    let after = at(e.session(), 512, HALF + HALF / 2);
+    assert!((after - unity).abs() < 1e-4, "with the lane cleared the plugin is back at its own value: {after} vs {unity}");
+}
+
+/// The same through a hosted instrument: `mix.instrument` loads the CLAP synth, and a
+/// `plugin:instrument:<name>` lane drives its Volume while a MIDI note plays.
+#[test]
+fn a_lane_by_name_automates_a_hosted_instrument() {
+    use soundcraft_midi::{Note, Sequence};
+    install_fixture();
+    const LEN: i64 = 9600;
+    const HALF: i64 = LEN / 2;
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+    let t = e.session().tracks[0].id;
+    e.execute("mix.instrument", &json!({"track": t.0, "plugin": "clap:org.soundcraft.test.synth"})).unwrap();
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 * 16 });
+    let s = e.session_mut();
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "n", 0, LEN, seq));
+    let at = |s: &soundcraft_model::Session, block: usize, i: i64| soundcraft_mix::render_range(s, Range::new(0, LEN), block)[0][i as usize];
+    let unity = at(e.session(), 512, HALF);
+    assert!(unity.abs() > 0.01, "the note sounds through the hosted synth: {unity}");
+
+    for (at_frame, value) in [(0, 0.5), (HALF - 1, 0.5), (HALF, 2.0)] {
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "plugin:instrument:Volume", "at": at_frame, "value": value})).unwrap();
+    }
+    for block in [64, 512, 1000] {
+        let (low, high) = (at(e.session(), block, HALF / 2), at(e.session(), block, HALF + HALF / 2));
+        assert!((low - 0.5 * unity).abs() < 1e-4, "block {block}: first half at 0.5: {low} vs {unity}");
+        assert!((high - 2.0 * unity).abs() < 1e-4, "block {block}: second half at 2.0: {high} vs {unity}");
+    }
+    e.execute("automation.clear", &json!({"track": t.0, "param": "plugin:instrument:Volume", "start": 0, "end": LEN})).unwrap();
+    let after = at(e.session(), 512, HALF + HALF / 2);
+    assert!((after - unity).abs() < 1e-4, "with the lane cleared the synth is back at its own value: {after} vs {unity}");
+}
+
+/// Held by the tests here that empty the list of plugins, look in it without waiting for a scan, or set the saved
+/// folders: the process shares them, and a scan of every file empties the list until it ends.
+fn own_catalog() -> std::sync::MutexGuard<'static, ()> {
+    static CATALOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A test that failed holding it leaves nothing the next one needs.
+    CATALOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[test]
+fn rescanning_one_plugin_of_a_format_switched_off_is_refused() {
+    let _catalog = own_catalog();
+    install_fixture();
+    let dir = std::env::temp_dir().join(format!("sc-clap-off-rescan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = Engine::default();
+    e.set_settings_dir(&dir);
+    e.execute("plugins.set_format", &json!({"format": "clap", "on": false})).unwrap();
+    let err = e.execute("plugins.scan", &json!({"plugin": "clap:org.soundcraft.test.gain"})).unwrap_err();
+    assert!(err.to_string().contains("off"), "{err}");
+    // A call whose roots leave the settings out still can't rescan it, and isn't told the switch it can't read.
+    let elsewhere = std::env::temp_dir().join(format!("sc-clap-off-rescan-roots-{}", std::process::id()));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let roots = soundcraft_engine::file_access::AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
+    let err =
+        soundcraft_engine::file_access::confine(Some(&roots), || e.execute("plugins.scan", &json!({"plugin": "clap:org.soundcraft.test.gain"})))
+            .unwrap_err()
+            .to_string();
+    assert!(!err.contains("off") && err.contains("isn't available"), "{err}");
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    e.execute("plugins.set_format", &json!({"format": "clap", "on": true})).unwrap();
+    let v = e.execute("plugins.scan", &json!({"plugin": "clap:org.soundcraft.test.gain"})).expect("with the format on it scans");
+    assert!(v["scanned"].as_u64().unwrap_or(0) > 0 && v["failures"] == 0, "and reads the fixture: {v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder that is scanned holds `junk.clap` (no plugin), so a scan that walks it reports that file as a failure.
+fn folder_with_junk(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sc-clap-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("junk.clap"), b"not a plugin").unwrap();
+    dir
+}
+
+fn walked(dir: &Path) -> bool {
+    soundcraft_clap_host::scan_failures().iter().any(|(p, _)| p.starts_with(dir))
+}
+
+/// Reading or setting marks never scans: a folder the settings name (saved by another window) is only read by the
+/// next scan, so commands that promise not to load plugins don't.
+#[test]
+fn marks_and_settings_commands_never_scan_the_saved_folders() {
+    let _catalog = own_catalog();
+    install_fixture();
+    soundcraft_clap_host::scan();
+    let settings = std::env::temp_dir().join(format!("sc-clap-no-scan-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&settings);
+    std::fs::create_dir_all(&settings).unwrap();
+    let saved = folder_with_junk("no-scan");
+    let mut other = Engine::default();
+    other.set_settings_dir(&settings);
+    other.execute("plugins.set_format", &json!({"format": "clap", "on": false})).unwrap();
+    other.execute("plugins.add_folder", &json!({"format": "clap", "path": saved.display().to_string()})).unwrap();
+    other.execute("plugins.set_format", &json!({"format": "clap", "on": true})).unwrap();
+    let mut e = Engine::default();
+    e.set_settings_dir(&settings);
+    e.execute("plugins.settings", &json!({})).unwrap();
+    e.execute("plugins.set_favorite", &json!({"plugin": "clap:org.soundcraft.test.gain", "value": true})).unwrap();
+    assert!(!walked(&saved), "the saved folder isn't scanned by reading the marks");
+    let _ = std::fs::remove_dir_all(&saved);
+    let _ = std::fs::remove_dir_all(&settings);
+}
+
+/// Adding or removing a folder reads no plugin file, even with the format on and scanned: an added folder is read by
+/// the next scan, and a removed one's plugins leave the list without one.
+#[test]
+fn folder_settings_read_no_plugin_file() {
+    let _catalog = own_catalog();
+    install_fixture();
+    soundcraft_clap_host::scan();
+    let settings = std::env::temp_dir().join(format!("sc-clap-folder-no-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&settings);
+    std::fs::create_dir_all(&settings).unwrap();
+    let (kept, dropped) = (folder_with_junk("folder-kept"), folder_with_junk("folder-dropped"));
+    let mut e = Engine::default();
+    e.set_settings_dir(&settings);
+    for folder in [&kept, &dropped] {
+        e.execute("plugins.add_folder", &json!({"format": "clap", "path": folder.display().to_string()})).unwrap();
+    }
+    let added = walked(&kept) || walked(&dropped);
+    e.execute("plugins.remove_folder", &json!({"format": "clap", "path": dropped.display().to_string()})).unwrap();
+    let removed = walked(&kept);
+    let _ = std::fs::remove_dir_all(&kept);
+    let _ = std::fs::remove_dir_all(&dropped);
+    let _ = std::fs::remove_dir_all(&settings);
+    assert!(!added, "adding a folder reads nothing");
+    assert!(!removed, "removing one reads nothing in the others");
+}
+
+/// An agent's scan doesn't walk a saved folder outside its roots, though the settings it may read name it.
+#[test]
+fn an_agents_scan_skips_saved_folders_outside_its_roots() {
+    let _catalog = own_catalog();
+    install_fixture();
+    soundcraft_clap_host::scan();
+    let settings = std::env::temp_dir().join(format!("sc-clap-roots-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&settings);
+    std::fs::create_dir_all(&settings).unwrap();
+    let outside = folder_with_junk("outside-roots");
+    let mut e = Engine::default();
+    e.set_settings_dir(&settings);
+    e.execute("plugins.set_format", &json!({"format": "clap", "on": false})).unwrap();
+    e.execute("plugins.add_folder", &json!({"format": "clap", "path": outside.display().to_string()})).unwrap();
+    e.execute("plugins.set_format", &json!({"format": "clap", "on": true})).unwrap();
+    let roots = soundcraft_engine::file_access::AutomationRoots::new(&[settings.as_path()], &[settings.as_path()]).unwrap().unwrap();
+    soundcraft_engine::file_access::confine(Some(&roots), || e.execute("plugins.scan", &json!({"mode": "all"}))).unwrap();
+    assert!(!walked(&outside), "the folder outside the roots isn't walked");
+    let _ = std::fs::remove_dir_all(&outside);
+    let _ = std::fs::remove_dir_all(&settings);
+}
+
+/// A hosted plugin with a mono input and a stereo output makes a mono aux stereo, in the undo step of its insert, and
+/// still hears both sides of a stereo bus (#1977).
+#[test]
+fn a_mono_in_clap_plugin_makes_a_mono_aux_stereo_and_hears_both_sides() {
+    use soundcraft_model::Route;
+    install_fixture();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let source = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.pool.insert(SourceId(78), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 4800], vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    let tr = s.track_mut(source).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "right", SourceId(78), 0, 0, 4800));
+    tr.mixer.output = Route::Bus(bus);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+
+    let r = e.execute("mix.insert", &json!({"track": aux.0, "plugin": "clap:org.soundcraft.test.mono_in"})).unwrap();
+    assert_eq!(r["widened"], true);
+    assert_eq!(e.session().track(aux).unwrap().format, ChannelFormat::Stereo);
+    let out = soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512);
+    assert!(out[0][2000].abs() > 0.01 && out[1][2000].abs() > 0.01, "the right side of the bus is heard: {} {}", out[0][2000], out[1][2000]);
+    assert!(e.undo());
+    assert_eq!(e.session().track(aux).unwrap().format, ChannelFormat::Mono);
 }
