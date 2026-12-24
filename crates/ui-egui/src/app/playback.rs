@@ -1050,6 +1050,22 @@ impl SoundApp {
         ended
     }
 
+    /// End a running record pass before the transport starts over from another place (Play Edit,
+    /// Half-Speed, Play from a position), as at a locate: the takes run to this moment, and what
+    /// plays next is not recorded.
+    fn end_pass_before_starting_over(&mut self) {
+        if !self.engine.transport.recording {
+            return;
+        }
+        // The automation pass's lanes end here, in an undo step of their own.
+        self.leave_pass(self.engine.transport.position);
+        self.engine.end_merge();
+        let midi_pass = self.end_capture();
+        self.finish_recording_at_locate(midi_pass);
+        // A selection made during the pass is where the transport may go now, not after Stop.
+        self.selection_cued = false;
+    }
+
     /// [`Self::locate`], then stop the transport there when that ended a record pass: any pass,
     /// or only one that was going round a loop when `loop_only`. `cue_after` is whether a `Cue`
     /// follows in the same batch: the selection its command set came after the stop, so the stop
@@ -1209,8 +1225,12 @@ impl SoundApp {
                     }
                 }
                 // Also while playing: the range's end or loop replaces the earlier one, as a restart from it does.
-                TransportRequest::PlayRange(range) => self.play_range(range),
+                TransportRequest::PlayRange(range) => {
+                    self.end_pass_before_starting_over();
+                    self.play_range(range);
+                }
                 TransportRequest::PlayFrom(at) => {
+                    self.end_pass_before_starting_over();
                     if self.is_playing() {
                         // The pass's lanes end where the playhead leaves, as at a locate.
                         self.leave_pass(self.engine.transport.position);
@@ -1270,6 +1290,7 @@ impl SoundApp {
                 // its pass by now.
                 TransportRequest::ReturnToZero => self.return_to_zero(cue_after),
                 TransportRequest::PlaySelection => {
+                    self.end_pass_before_starting_over();
                     // A range plays once and stops at its end; an insertion point plays on from
                     // there, as Play does.
                     let sel = self.engine.session().edit.selection;
@@ -1277,6 +1298,8 @@ impl SoundApp {
                     self.start_play(sel.start, end, None);
                 }
                 TransportRequest::HalfSpeed => {
+                    // The take ends before the speed changes: it was played at the earlier one.
+                    self.end_pass_before_starting_over();
                     if let Some(p) = &self.player {
                         p.set_speed(0.5);
                     }
@@ -1802,6 +1825,80 @@ mod tests {
         let clips = app.engine.session().track(track).unwrap().clips().to_vec();
         assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(0, pressed)], "the take ends at the locate");
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// The requests that start playback over from another place while it plays.
+    fn starting_over() -> [(&'static str, serde_json::Value); 3] {
+        [("transport.play_selection", json!({})), ("transport.half_speed", json!({})), ("transport.play", json!({"from": 48_000}))]
+    }
+
+    /// Play Edit, Half-Speed and Play from a position start the transport over: during a record
+    /// pass (in a line, into a selection, round a loop) each ends the take at the press, with
+    /// every note played up to there, and plays on without recording. A locate after it leaves
+    /// that take alone.
+    #[test]
+    fn starting_playback_over_during_a_record_pass_ends_the_take_there() {
+        for (command, params) in starting_over() {
+            for pass in ["line", "punch", "loop"] {
+                let mut app = match pass {
+                    "line" => midi_pass(),
+                    "punch" => midi_punch_pass(),
+                    _ => midi_loop_pass(),
+                };
+                let pressed = app.engine.transport.position;
+                play_note(&mut app, pressed - 4_800);
+                app.run(command, params.clone()).unwrap();
+                app.handle_transport(1.0 / 60.0);
+                assert!(!app.engine.transport.recording && app.is_playing(), "{command}, {pass}: the pass ends and the transport plays on");
+                assert!(app.engine.transport.position < pressed, "{command}, {pass}: from its own place");
+                // (a loop take covers its loop, as at Stop)
+                let end = if pass == "loop" { 384_000 } else { pressed };
+                assert_eq!(takes(&app), [(192_000, end, 2)], "{command}, {pass}: one take, with both notes");
+                app.run("transport.locate", json!({"at": 480_000})).unwrap();
+                app.handle_transport(0.1);
+                app.run("transport.stop", json!({})).unwrap();
+                app.handle_transport(1.0 / 60.0);
+                assert_eq!(takes(&app), [(192_000, end, 2)], "{command}, {pass}: and it stays as it is");
+            }
+        }
+    }
+
+    /// The same for an audio take: it is placed to the press and its file stays, also when
+    /// playback starts over from before the recording began and a locate follows.
+    #[test]
+    fn starting_playback_over_during_a_record_pass_keeps_the_audio_take() {
+        for (command, params) in starting_over() {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            app.run("transport.locate", json!({"at": 96_000})).unwrap();
+            app.handle_transport(0.0);
+            let take = std::env::temp_dir().join(format!("soundcraft-started-over-take-{}.wav", std::process::id()));
+            let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 62_400]] };
+            std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+            app.record_start = 96_000;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 96_000,
+                pass: None,
+                punch: None,
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+            });
+            app.start_play(96_000, None, None);
+            app.engine.transport.recording = true;
+            app.handle_transport(1.0);
+            let pressed = app.engine.transport.position;
+            app.run(command, params).unwrap();
+            app.handle_transport(0.3);
+            app.run("transport.locate", json!({"at": 480_000})).unwrap();
+            app.handle_transport(0.0);
+            let kept = take.exists();
+            let _ = std::fs::remove_file(&take);
+            let clips = app.engine.session().track(track).unwrap().clips();
+            assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(96_000, pressed)], "{command}: the take to the press");
+            assert!(kept, "{command}: its file stays");
+        }
     }
 
     /// Record and Return to Zero handled in one go: the pass Record starts is ended by the
