@@ -124,6 +124,29 @@ fn recovering_keeps_the_unsaved_work_it_replaces() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file that is only shorter than the session expects still plays as far as it goes: it isn't called missing (#3413).
+#[test]
+fn recovering_says_that_a_file_may_be_cut_off() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-cut-off");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.engine = soundcraft_engine::demo::demo_engine();
+    let path = dir.join("Song").join("Song.scraft");
+    first.run("session.save_as", json!({"path": path})).unwrap();
+    // The autosave must be newer than the session file, also with coarse timestamps (#579).
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(then).unwrap();
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    let audio = dir.join("Song").join(&first.engine.session().sources[0].path);
+    std::fs::File::options().write(true).open(&audio).unwrap().set_len(1_000).unwrap();
+    let mut next = launch(&root);
+    next.recover(&leftovers(&root)[0]);
+    assert!(next.ui.status.contains("but 1 audio file(s) are missing or cut off."), "{}", next.ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn closing_the_session_or_quitting_drops_its_autosave() {
     let _one = one_at_a_time();
