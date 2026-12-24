@@ -1,0 +1,122 @@
+//! A MIDI clip moved, copied or pasted to where the song has another tempo still plays all of its notes: the notes
+//! follow the tempo there, and so does the clip around them.
+
+use serde_json::{Value, json};
+use soundcraft_engine::Engine;
+use soundcraft_model::{Clip, ClipContent};
+
+const SECOND: i64 = 48_000;
+/// Where the slow part starts.
+const SLOW: i64 = 8 * SECOND;
+
+/// Two bars at 120 bpm, a clip of four quarter notes each, on track Keys. From [`SLOW`] on the tempo is 60.
+fn two_bars(ticks: bool) -> (Engine, [Value; 2]) {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Keys", "format": "stereo"})).unwrap();
+    e.execute("track.timebase", &json!({"tracks": ["Keys"], "ticks": ticks})).unwrap();
+    e.execute("event.tempo", &json!({"bpm": 60, "at": SLOW})).unwrap();
+    let clips = [0, 1].map(|bar| {
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": bar * 2 * SECOND, "length": 2 * SECOND})).unwrap();
+        let clip = json!(e.session().track_by_name("Keys").unwrap().clips().last().unwrap().id);
+        for beat in 0..4 {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60 + beat, "start_ticks": beat * 960, "length_ticks": 900})).unwrap();
+        }
+        clip
+    });
+    (e, clips)
+}
+
+/// The clips on Keys that start at `from` or later.
+fn clips(e: &Engine, from: i64) -> Vec<Clip> {
+    e.session().track_by_name("Keys").unwrap().clips().iter().filter(|c| c.start >= from).cloned().collect()
+}
+
+/// The notes of `clips` that sound: those that start before their clip ends.
+fn heard(e: &Engine, clips: &[Clip]) -> usize {
+    let s = e.session();
+    let notes = |c: &Clip| {
+        let ClipContent::Midi { sequence } = &c.content else { return 0 };
+        let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+        sequence.notes.iter().filter(|n| s.tempo.tick_to_samples(base + n.start, s.sample_rate) < c.end()).count()
+    };
+    clips.iter().map(notes).sum()
+}
+
+#[test]
+fn a_moved_or_copied_midi_clip_keeps_its_notes_at_a_slower_tempo() {
+    for copy in [false, true] {
+        let (mut e, [first, _]) = two_bars(false);
+        let before = e.session().find_clip(serde_json::from_value(first.clone()).unwrap()).unwrap().1.clone();
+        e.execute("edit.move_clips", &json!({"clips": [first], "to": SLOW, "copy": copy})).unwrap();
+        let moved = clips(&e, SLOW);
+        assert_eq!(heard(&e, &moved), 4, "copy: {copy}");
+        assert!(moved[0].length > before.length);
+        if !copy {
+            // And back: the clip is as it was.
+            e.execute("edit.move_clips", &json!({"clips": [first], "to": 0})).unwrap();
+            assert_eq!(clips(&e, 0)[0], before);
+        }
+    }
+}
+
+#[test]
+fn a_pasted_midi_clip_keeps_its_notes_at_a_slower_tempo() {
+    let (mut e, _) = two_bars(false);
+    e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 2 * SECOND})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+    let pasted = clips(&e, SLOW);
+    assert_eq!(heard(&e, &pasted), 4);
+    // The selection covers what was pasted, so a second paste at its end comes after it.
+    assert!(e.session().edit.selection.end >= pasted[0].end());
+}
+
+/// On a track that counts in bars and beats the second bar comes a bar after the first, at any tempo.
+#[test]
+fn bars_moved_or_pasted_together_stay_one_after_the_other_on_a_ticks_track() {
+    for paste in [false, true] {
+        let (mut e, ids) = two_bars(true);
+        if paste {
+            e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 4 * SECOND})).unwrap();
+            e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+        } else {
+            e.execute("edit.move_clips", &json!({"clips": ids, "to": SLOW})).unwrap();
+        }
+        let there = clips(&e, SLOW);
+        assert_eq!((there.len(), heard(&e, &there)), (2, 8), "paste: {paste}");
+        assert_eq!(there[1].start, there[0].end(), "paste: {paste}");
+    }
+}
+
+/// Nudging goes on from the selection, so that has to cover the clip at its new length: the next nudge would cut it in
+/// two otherwise.
+#[test]
+fn a_midi_clip_nudged_over_a_tempo_change_and_back_stays_whole() {
+    for by_clip in [false, true] {
+        let (mut e, [_, second]) = two_bars(true);
+        let before = clips(&e, 0);
+        let select = if by_clip { json!({"clips": [second]}) } else { json!({"tracks": ["Keys"], "start": 2 * SECOND, "end": 4 * SECOND}) };
+        e.execute("edit.select", &select).unwrap();
+        for direction in [1, 1, -1, -1] {
+            e.execute("edit.nudge", &json!({"count": 5, "direction": direction})).unwrap();
+            let (all, selection) = (clips(&e, 0), e.session().edit.selection);
+            assert_eq!((all.len(), heard(&e, &all)), (2, 8), "by clip: {by_clip}");
+            assert_eq!(selection, all[1].range(), "by clip: {by_clip}");
+        }
+        assert_eq!(clips(&e, 0), before);
+        // Stopped at 0, the selection is still on the clip.
+        e.execute("edit.nudge", &json!({"count": 9, "direction": -1})).unwrap();
+        assert_eq!(e.session().edit.selection, clips(&e, 0)[0].range(), "by clip: {by_clip}");
+    }
+}
+
+/// The end of the clip meets the next one: it doesn't cover it with the length it gets at the slower tempo.
+#[test]
+fn a_midi_clip_snapped_to_the_next_one_at_a_slower_tempo_leaves_that_alone() {
+    let (mut e, [_, second]) = two_bars(true);
+    e.execute("midi.new_clip", &json!({"track": "Keys", "start": SLOW + 6 * SECOND, "length": SECOND})).unwrap();
+    let next = clips(&e, SLOW);
+    e.execute("edit.snap_next", &json!({"clips": [second]})).unwrap();
+    let there = clips(&e, SLOW);
+    assert_eq!(there.get(1), next.first());
+    assert_eq!((heard(&e, &there), there[0].end()), (4, there[1].start));
+}
