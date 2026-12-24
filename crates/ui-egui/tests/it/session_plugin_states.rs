@@ -271,6 +271,55 @@ fn a_plugin_that_refuses_its_own_settings_at_another_width_goes_back_to_the_stor
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Another width change since doesn't lose the settings the plugin takes, as far back as Undo goes.
+#[test]
+fn undo_past_two_width_changes_goes_back_to_the_settings_the_plugin_takes() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-refused-twice-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+    h.run_steps(2);
+    let vox = h.state().engine.session().tracks[0].id;
+    for (format, reads) in [("mono", vec![0xff; 16]), ("stereo", gain_state(1.5))] {
+        let app = h.state_mut();
+        app.player().unwrap().set_state_reader(vox, 0, Box::new(move || Some(reads.clone())));
+        app.run("track.change_width", json!({"tracks": ["Vox"], "format": format})).unwrap();
+        h.run_steps(2);
+    }
+    assert_eq!(live(h.state()), gain_state(1.5));
+    for undone in [gain_state(1.5), gain_state(0.5)] {
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(2);
+        assert_eq!(live(h.state()), undone);
+    }
+    h.state_mut().run("session.save", json!({})).unwrap();
+    assert_eq!(stored(h.state()), Some(gain_state(0.5)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A width change that was refused because of one plugin has already stored the settings of another.
+#[test]
+fn a_width_change_tried_again_still_goes_back_to_the_settings_the_plugin_takes() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-again-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    app.run("mix.insert", json!({"track": "Vox", "slot": "b", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+    h.run_steps(2);
+    let app = h.state_mut();
+    let vox = app.engine.session().tracks[0].id;
+    let player = app.player().unwrap();
+    player.set_state_reader(vox, 0, Box::new(|| Some(vec![0xff; 16])));
+    player.set_state_reader(vox, 1, Box::new(|| Some(vec![0; b64::MAX_DECODED_BYTES + 3])));
+    assert!(app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).is_err());
+    app.player().unwrap().set_state_reader(vox, 1, Box::new(|| Some(gain_state(1.5))));
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    h.run_steps(2);
+    let states = h.state().player().unwrap().capture_states();
+    assert_eq!(states.into_iter().map(|(_, slot, state)| (slot, state)).collect::<Vec<_>>(), [(0, gain_state(0.5)), (1, gain_state(1.5))]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_width_change_waits_for_plugin_settings_that_can_be_stored() {
     let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-large-{}", std::process::id()));

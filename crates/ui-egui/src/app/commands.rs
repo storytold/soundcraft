@@ -231,12 +231,13 @@ impl SoundApp {
         let rewidens = matches!(id, "track.change_width" | "setup.main_format");
         let before = if rewidens { self.plugin_states_in(&slots) } else { Default::default() };
         let unstored = self.capture_plugin_states_of(&slots);
+        // Also when the change is refused below: what was stored is then what the next try finds.
+        self.keep_replaced_states(before);
         if rewidens && !unstored.is_empty() {
             let why = "couldn't store the plugins' current settings, so the width wasn't changed";
             self.ui.status = crate::localization::text(why).to_string();
             return Err(why.to_string());
         }
-        self.keep_replaced_states(before);
         Ok(())
     }
 
