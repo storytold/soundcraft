@@ -302,11 +302,69 @@ fn the_meters_tell_how_late_the_sound_is_at_the_fader_and_at_the_sends() {
             let delay = LATE as i64;
             assert_eq!(late(m.vox), [delay; 3]);
             assert_eq!(late(dry), if fallback { [0, delay, delay] } else { [0; 3] });
-            // Before any sound reaches the return, the path clock knows only
-            // its own insert. The first arriving block also carries Vox's delay.
-            let upstream = if fallback || block * BLOCK >= LATE { delay } else { 0 };
-            assert_eq!(late(m.aux)[0], upstream + delay);
+            // The return follows its bus plus its own insert even during preroll.
+            assert_eq!(late(m.aux)[0], 2 * delay);
             assert_eq!(late(m.master)[0], 3 * delay);
         }
+    }
+}
+
+#[test]
+fn return_tails_and_their_folder_follow_the_drawn_cut() {
+    const ECHO: usize = 12_000;
+    const CUT: usize = 18_000;
+    let mut s = Session::default();
+    s.edit.click = false;
+    let input = s.add_bus("Echo input", ChannelFormat::Stereo);
+    let group = s.add_bus("Group", ChannelFormat::Stereo);
+    let [source, other, voice] = ["Source", "Latency", "Voice"].map(|name| s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some(name)));
+    for (id, key, ch, len) in [(source, SourceId(901), 0, ECHO), (voice, SourceId(902), 1, 2 * ECHO)] {
+        let mut channels = vec![vec![0.; len]; 2];
+        channels[ch].fill(0.25);
+        s.pool.insert(key, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels })));
+        let clip = s.new_clip_id();
+        s.track_mut(id).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "steady", key, 0, 0, len as i64));
+    }
+    for id in [source, other] {
+        let mixer = &mut s.track_mut(id).unwrap().mixer;
+        mixer.output = Route::None;
+        mixer.sends[0] = Some(SendSlot { level_db: 0., ..SendSlot::new(Route::Bus(input)) });
+    }
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Echo"));
+    let mut echo = Insert::new("mod_delay");
+    echo.params.insert("feedback".into(), 90.);
+    let mixer = &mut s.track_mut(aux).unwrap().mixer;
+    mixer.input = Route::Bus(input);
+    mixer.inserts[0] = Some(echo);
+    // The left channel carries only the echo after frame 12,000. The right
+    // carries a steady voice whose clock must survive a join with that tail.
+    for (folder, param, count, pdc) in [
+        (false, AutoParam::Mute, 0, true),
+        (false, AutoParam::Mute, 1, false),
+        (false, AutoParam::Mute, 1, true),
+        (false, AutoParam::Volume, 5, true),
+        (true, AutoParam::Mute, 1, true),
+    ] {
+        let mut doc = s.clone();
+        doc.edit.delay_compensation = pdc;
+        for slot in &mut doc.track_mut(other).unwrap().mixer.inserts[..count] {
+            *slot = Some(delay(480));
+        }
+        let target = if folder {
+            for id in [aux, voice] {
+                doc.track_mut(id).unwrap().mixer.output = Route::Bus(group);
+            }
+            let id = doc.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Group"));
+            doc.track_mut(id).unwrap().mixer.input = Route::Bus(group);
+            id
+        } else {
+            aux
+        };
+        let lane = doc.track_mut(target).unwrap().lane_mut(&param);
+        lane.set_point(CUT as i64 - 1, 0.);
+        lane.set_point(CUT as i64, if param == AutoParam::Mute { 1. } else { -90. });
+        let out = render_range(&doc, Range::new(0, 2 * ECHO as i64), BLOCK);
+        let ends = [0, 1].map(|ch| out[ch].iter().rposition(|x| x.abs() > 0.02));
+        assert_eq!(ends, [Some(CUT - 1), Some(if folder { CUT - 1 } else { 2 * ECHO - 1 })], "{folder} {param:?} {count} {pdc}");
     }
 }

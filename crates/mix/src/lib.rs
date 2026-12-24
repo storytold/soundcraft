@@ -1084,6 +1084,15 @@ impl MixEngine {
             if self.lfe_lowpass_hz > 0.0 {
                 st.lfe.prepare(t.mixer.sends.len(), self.max_block);
             }
+            // An effect tail still follows the bus clock when no samples arrive.
+            // Only fill in a missing age after all upstream feeds have run.
+            if let (Some(path), Route::Bus(id)) = (plan.as_deref(), &t.mixer.input)
+                && let Some(bus) = self.busses.get_mut(id)
+                && bus.age == send_automation::SignalAge::Empty
+                && let Some(delay) = path.bus(*id)
+            {
+                bus.age = send_automation::SignalAge::Known(0).delayed(delay);
+            }
             let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
