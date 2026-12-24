@@ -154,6 +154,8 @@ pub enum EngineError {
     Unsupported(String),
     #[error("internal error in `{0}`: {1}")]
     Internal(String, String),
+    #[error("{0}")]
+    MissingInput(io::MissingInput),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;

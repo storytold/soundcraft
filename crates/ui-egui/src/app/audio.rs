@@ -653,6 +653,20 @@ pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
     s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm))
 }
 
+/// Why a record-enabled track can't record on the input `device`: its input names channels the device lacks.
+pub(super) fn missing_input_text(m: &soundcraft_engine::io::MissingInput, device: &str) -> String {
+    // The channels of one track follow each other.
+    let (first, last) = (m.missing.first().map_or(1, |i| i + 1), m.missing.last().map_or(1, |i| i + 1));
+    let inputs = if first == last { first.to_string() } else { format!("{first}-{last}") };
+    crate::localized_format!(
+        "“{track}” records {inputs}, but “{device}” has {n} input channel(s). Choose another input for the track.",
+        track = m.track,
+        inputs = crate::localized_format!("In {}", inputs),
+        device = device,
+        n = m.available
+    )
+}
+
 #[cfg(test)]
 mod reopen_tests {
     use super::reopen;
@@ -754,6 +768,14 @@ mod unread_settings_tests {
 mod audio_input_tests {
     use super::wants_audio_input;
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
+
+    /// A track on a channel the input lacks is refused with the reason.
+    #[test]
+    fn a_track_on_a_missing_channel_is_refused_with_the_reason() {
+        let m = soundcraft_engine::io::MissingInput { track: "Gtr".into(), missing: vec![2, 3], available: 2 };
+        let text = super::missing_input_text(&m, "UFX");
+        assert!(text.starts_with("“Gtr” records In 3-4, but “UFX” has 2 input channel(s)."), "{text}");
+    }
 
     #[test]
     fn only_audio_tracks_ask_for_the_audio_input() {

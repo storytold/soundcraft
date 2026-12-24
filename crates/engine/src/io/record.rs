@@ -716,14 +716,13 @@ mod record_tests {
     }
 
     /// A replacement input (a fallback) must be refused for a track on a channel it does not have,
-    /// which `plan_takes` would wrap into the device's range (a mono input records its one channel
-    /// for a track on "In 3").
+    /// and so does `plan_takes` for any other input.
     #[test]
     fn a_track_on_a_channel_the_input_lacks_is_found() {
         let mut e = Engine::default();
         assert_eq!(track_beyond_input(&e, 1), None, "no track is armed");
         let vox = armed(&mut e, "Vox", "mono", "In 3");
-        assert_eq!(plan_takes(&e, &std::env::temp_dir(), 1).unwrap()[0].1, vec![0], "wrapped onto the one channel");
+        assert!(plan_takes(&e, &std::env::temp_dir(), 1).is_err(), "refused, not recorded from another channel");
         assert_eq!(track_beyond_input(&e, 1), Some(("Vox".to_string(), 3)));
         assert_eq!(track_beyond_input(&e, 2), Some(("Vox".to_string(), 3)));
         assert_eq!(track_beyond_input(&e, 3), None, "exactly the channels it needs");
@@ -750,7 +749,13 @@ mod record_tests {
         write_take(&dir.join("Audio Files/Vox_01.wav"), 10);
         let plan = plan_takes(&e, &dir, 4).unwrap();
         assert_eq!(plan, vec![(vox, vec![1], dir.join("Audio Files/Vox_02.wav")), (gtr, vec![2, 3], dir.join("Audio Files/Gtr_01.wav"))]);
-        assert_eq!(plan_takes(&e, &dir, 2).unwrap()[1].1, vec![0, 1]);
+        // In 3-4 on a 2-channel input is refused: it never records In 1-2 again (#1942).
+        let refused = |channels| match plan_takes(&e, &dir, channels) {
+            Err(crate::EngineError::MissingInput(m)) => (m.track, m.missing, m.available),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(2), ("Gtr".into(), vec![2, 3], 2));
+        assert_eq!(refused(3).1, vec![3], "only the channel beyond the input");
 
         let session = dir.join("Song.scraft").to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": session})).unwrap();

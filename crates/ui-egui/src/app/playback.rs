@@ -356,7 +356,7 @@ impl SoundApp {
         let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
         // A replacement input is not what the tracks' input routes were set for: a track on a channel
         // it does not have would record another one, wrapped into its range, and the take could not be
-        // put right afterwards. (An input the user chose, or the default, keeps that wrapping.)
+        // put right afterwards. (On an input the user chose, or the default, `plan_takes` refuses it below.)
         if r.fell_back
             && let Some((track, needed)) = soundcraft_engine::io::track_beyond_input(&self.engine, r.channels)
         {
@@ -367,7 +367,10 @@ impl SoundApp {
                 needed = needed
             ));
         }
-        let mut plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels).map_err(|e| e.to_string())?;
+        let mut plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels).map_err(|e| match e {
+            soundcraft_engine::EngineError::MissingInput(m) => super::audio::missing_input_text(&m, &r.device_name),
+            e => e.to_string(),
+        })?;
         if plan.is_empty() {
             return Err(crate::localization::text("no audio track is record-enabled").into());
         }
