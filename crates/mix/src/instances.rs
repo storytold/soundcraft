@@ -1,7 +1,7 @@
 use super::settled::{LiveValues, insert, settled_values};
 use super::strip::strip_channels;
 use super::{Plugin, SampleSource, Session, TrackId, main_channels};
-use soundcraft_model::{Insert, SourceId};
+use soundcraft_model::{AutoParam, INSTRUMENT_AUTO_SLOT, Insert, SourceId};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -136,11 +136,20 @@ impl NewInstance {
 
     /// Notes the plugin's own values, which it gets back when the session no longer stores one. For a
     /// parameter this slot of `s` stores, its own is the one the instance it replaces had (`before`):
-    /// the state this one was made from can hold the stored value.
-    pub fn keep_own(&mut self, s: &Session, track: TrackId, slot: usize, before: Option<&LiveValues>) {
-        let Some(ins) = s.track(track).and_then(|t| insert(t, slot)) else { return };
+    /// the state this one was made from can hold the stored value. So it is for one a lane drives. Those
+    /// `owed` that nothing stores now are sent to the plugin.
+    pub fn keep_own(&mut self, s: &Session, track: TrackId, slot: usize, before: Option<&LiveValues>, owed: impl Iterator<Item = &'static str>) {
+        let Some((t, ins)) = s.track(track).and_then(|t| Some((t, insert(t, slot)?))) else { return };
+        for id in owed.filter(|id| !ins.params.contains_key(*id)) {
+            if let Some(v) = before.and_then(|b| b.own(id)) {
+                self.plugin.set_param(id, v);
+            }
+        }
+        let lane_slot = if slot == INSTRUMENT_SLOT { Some(INSTRUMENT_AUTO_SLOT) } else { u8::try_from(slot).ok() };
+        let driven =
+            |id: &str| t.automation.iter().any(|l| matches!(&l.param, AutoParam::Plugin { slot, param } if Some(*slot) == lane_slot && param == id));
         if let Some(values) = Arc::get_mut(&mut self.values) {
-            values.note_own(self.plugin.as_ref(), ins, before);
+            values.note_own(self.plugin.as_ref(), |id| ins.params.contains_key(id) || driven(id), before);
         }
     }
 

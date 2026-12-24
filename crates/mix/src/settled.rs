@@ -94,14 +94,19 @@ impl LiveValues {
         }
     }
 
-    /// Notes the own values of `plugin`, just made for `ins` in place of the instance `before` is of.
-    pub(crate) fn note_own(&mut self, plugin: &dyn Plugin, ins: &Insert, before: Option<&LiveValues>) {
+    /// Notes the own values of `plugin`, just made in place of the instance `before` is of. Its state can hold
+    /// another value for each parameter that is `given` one, stored or by a lane.
+    pub(crate) fn note_own(&mut self, plugin: &dyn Plugin, given: impl Fn(&str) -> bool, before: Option<&LiveValues>) {
         let finite = |v: &f32| v.is_finite();
         self.own = self.params.iter().filter_map(|p| Some((p.id, plugin.param(p.id).filter(finite)?))).collect();
         let Some(before) = before else { return };
-        let stored = self.params.iter().filter(|p| ins.params.contains_key(p.id));
+        let stored = self.params.iter().filter(|p| given(p.id));
         self.own_before = stored.filter_map(|p| Some((p.id, *before.own.get(p.id)?))).collect();
         self.own.extend(self.own_before.iter().copied());
+    }
+
+    pub(crate) fn own(&self, id: &str) -> Option<f32> {
+        self.own.get(id).copied()
     }
 
     /// The stored values the instance has played with. Ask before reading its state: the state

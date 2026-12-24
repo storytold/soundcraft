@@ -403,7 +403,7 @@ impl Player {
         self.side().before = before;
         // Hand the initial session's third-party plugins over.
         self.update_session(session, gens);
-        self.side().before = OwnValues::default();
+        self.side().before.owed.clear();
         self
     }
 
@@ -965,7 +965,13 @@ impl Player {
     /// stored one out of the session: the plugin may have it from its window or our sliders already,
     /// while the audio thread never saw it stored.
     pub fn give_own_param(&self, track: TrackId, slot: usize, id: &'static str) {
+        let gone = self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed);
         let mut side = self.side();
+        if gone && let Some(generation) = side.generation((track, slot)) {
+            // Nothing takes it any more: the plugin of the next player gets it.
+            side.before.owed.push((track, slot, generation, id));
+            return;
+        }
         side.seal_publication();
         let _ = self.tx.send(Cmd::GiveOwn(track, slot, id));
     }

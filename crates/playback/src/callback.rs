@@ -1518,7 +1518,7 @@ pub(crate) struct Side {
     /// audio itself, since another session can have other audio under the same source id.
     impulses: HashMap<(TrackId, usize), std::sync::Weak<soundcraft_model::SourceAudio>>,
     /// The state generation each slot's instance was made for (see [`StateGenerations`]).
-    made_for: HashMap<(TrackId, usize), u64>,
+    pub(crate) made_for: HashMap<(TrackId, usize), u64>,
     /// Session sample rate the instances were prepared for.
     rate: f32,
     /// Editor handles of the live instances.
@@ -1537,7 +1537,7 @@ pub(crate) struct Side {
     /// The values of instances that went, until the audio thread let go of them too: it must not
     /// be the one to free them.
     old_values: Vec<Arc<soundcraft_mix::LiveValues>>,
-    /// While the first session is handed over: what the player before this one knew.
+    /// The own values of the instances that went, here and in the player before this one: Undo can bring a slot back.
     pub(crate) before: OwnValues,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     #[cfg(test)]
@@ -1573,17 +1573,60 @@ pub(crate) struct Heard {
     closed_unread: bool,
 }
 
+type OwnKey = (TrackId, usize, u64);
+
+/// Instances that went whose own values are kept, more than Undo has steps by default: a player lives
+/// through many songs.
+const MAX_GONE: usize = 1024;
+
 /// The own values of a player's plugins, for the player that replaces it: see [`super::Player::own_values`].
-#[derive(Default)]
-pub struct OwnValues(HashMap<(TrackId, usize), (String, u64, Arc<soundcraft_mix::LiveValues>)>);
+/// By slot and the state generation its instance was made for.
+#[derive(Default, Clone)]
+pub struct OwnValues {
+    of: HashMap<OwnKey, (String, Arc<soundcraft_mix::LiveValues>)>,
+    /// Those of `of`, the one that went last at the end.
+    order: std::collections::VecDeque<OwnKey>,
+    /// Asked for while the output was gone, so no plugin got them (see [`super::Player::give_own_param`]).
+    pub(crate) owed: Vec<(TrackId, usize, u64, &'static str)>,
+}
+
+impl OwnValues {
+    fn keep(&mut self, (key, values): (OwnKey, (String, Arc<soundcraft_mix::LiveValues>))) {
+        if self.of.insert(key, values).is_some() {
+            self.order.retain(|k| *k != key);
+        }
+        self.order.push_back(key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has(&self, key: OwnKey) -> bool {
+        self.of.contains_key(&key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.of.len().max(self.order.len())
+    }
+
+    fn drop_oldest(&mut self) {
+        while self.order.len() > MAX_GONE
+            && let Some(key) = self.order.pop_front()
+        {
+            self.of.remove(&key);
+        }
+    }
+}
 
 impl Side {
     pub(crate) fn own_values(&self) -> OwnValues {
-        let of = |(key, v): (&(TrackId, usize), &Arc<soundcraft_mix::LiveValues>)| {
-            let (id, ..) = self.shadow.get(key)?;
-            Some((*key, (id.clone(), self.made_for.get(key).copied().unwrap_or(0), Arc::clone(v))))
-        };
-        OwnValues(self.values.iter().filter_map(of).collect())
+        let mut all = self.before.clone();
+        self.values.keys().filter_map(|&key| self.own_of(key)).for_each(|own| all.keep(own));
+        all
+    }
+
+    fn own_of(&self, key: (TrackId, usize)) -> Option<(OwnKey, (String, Arc<soundcraft_mix::LiveValues>))> {
+        let ((id, ..), v) = (self.shadow.get(&key)?, self.values.get(&key)?);
+        Some(((key.0, key.1, self.made_for.get(&key).copied().unwrap_or(0)), (id.clone(), Arc::clone(v))))
     }
 
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
@@ -1646,6 +1689,10 @@ impl Side {
     }
 
     pub(crate) fn forget(&mut self, key: (TrackId, usize)) {
+        if let Some(own) = self.own_of(key) {
+            self.before.keep(own);
+            self.before.drop_oldest();
+        }
         self.shadow.remove(&key);
         self.impulses.remove(&key);
         self.made_for.remove(&key);
@@ -1988,9 +2035,10 @@ impl Side {
                 let here = self.shadow.get(&key).filter(|(had, ..)| had == id && self.made_for.get(&key).copied().unwrap_or(0) == was);
                 let before = match here {
                     Some(_) => self.values.get(&key),
-                    None => self.before.0.get(&key).filter(|(had, made_for, _)| had == id && *made_for == was).map(|(.., v)| v),
+                    None => self.before.of.get(&(key.0, key.1, was)).filter(|(had, _)| had == id).map(|(_, v)| v),
                 };
-                m.keep_own(s, spec.track, spec.slot, before.map(Arc::as_ref));
+                let owed = self.before.owed.iter().filter(|(t, k, g, _)| (*t, *k, *g) == (key.0, key.1, was)).map(|(.., id)| *id);
+                m.keep_own(s, spec.track, spec.slot, before.map(Arc::as_ref), owed);
             }
             let mut slot = PreparedSlot {
                 key,
