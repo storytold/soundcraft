@@ -17,6 +17,8 @@ const SESSION: &str = "session.scraft";
 const ORIGIN: &str = "origin";
 /// The length of the session file `ORIGIN` names, as it was when the folder was written.
 const ORIGIN_LEN: &str = "origin-length";
+/// The [`Anchor`]s of the snapshot in the folder and the one written before it.
+const LINKS: &str = "links";
 const LOCK: &str = "lock";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
@@ -167,6 +169,87 @@ fn report(failure: &Mutex<Option<String>>, e: String) {
     *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
 }
 
+/// The session file the relative media paths of a snapshot are taken from (`None`: the snapshot
+/// holds none), with the length and hash of the snapshot it was written for. The snapshot and the
+/// origin are replaced one after the other, and a crash between them leaves one beside the other's
+/// generation: the folder keeps the anchor of the snapshot before the newest too, and recovery
+/// takes the one that matches the snapshot it finds.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Anchor {
+    len: u64,
+    hash: u64,
+    from: Option<String>,
+}
+
+/// The length and FNV-1a hash of bytes given in pieces: what tells one snapshot from another.
+struct Stamp {
+    len: u64,
+    hash: u64,
+}
+
+impl Stamp {
+    fn new() -> Self {
+        Stamp { len: 0, hash: 0xcbf2_9ce4_8422_2325 }
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash = (self.hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        self.len = self.len.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    }
+
+    /// The stamp of the session file `file`, read a block at a time up to the size limit; `None`
+    /// when it can't be read.
+    fn of_file(file: &Path) -> Option<Stamp> {
+        use std::io::Read as _;
+        let mut read = std::fs::File::open(file).ok()?.take(crate::io::session_limit());
+        let (mut stamp, mut block) = (Stamp::new(), vec![0; 1 << 16]);
+        loop {
+            match read.read(&mut block) {
+                Ok(0) => return Some(stamp),
+                Ok(n) => stamp.add(block.get(..n)?),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn anchor(self, from: Option<String>) -> Anchor {
+        Anchor { len: self.len, hash: self.hash, from }
+    }
+}
+
+/// The session file the relative paths of the snapshot in `dir` are taken from: the one its
+/// [`Anchor`] names, or none for a snapshot holding none (or one whose anchor is missing or
+/// unreadable, so its paths are never taken from another snapshot's folder). A folder written
+/// before anchors had a file of their own names the session it came from.
+fn snapshot_links(dir: &Path, origin: Option<&str>) -> Option<PathBuf> {
+    let anchors = match std::fs::read_to_string(dir.join(LINKS)) {
+        Ok(anchors) => anchors,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return origin.map(PathBuf::from),
+        Err(_) => return None,
+    };
+    let stamp = Stamp::of_file(&dir.join(SESSION))?;
+    let anchors: Vec<Anchor> = serde_json::from_str(&anchors).ok()?;
+    let anchor = anchors.into_iter().find(|a| (a.len, a.hash) == (stamp.len, stamp.hash))?;
+    anchor.from.map(PathBuf::from)
+}
+
+/// The path to store for an audio file that stays where it is: its full path `file` when that
+/// opens (and is valid Unicode, so it names the file). A folder above the file can have a name that
+/// a stored path may not (`AUX`); then the path from `base`, the session's folder, is kept when it
+/// opens, as stored (`stored`) or worked out from `file`: it is how the song's own files are named.
+/// `None` when there is none, and the audio has to be copied.
+fn reference_path(stored: &str, file: &Path, base: Option<&Path>, opens: impl Fn(&str) -> bool) -> Option<String> {
+    if let Some(full) = file.to_str().filter(|full| opens(full)) {
+        return Some(full.to_owned());
+    }
+    let short =
+        base.and_then(|b| file.strip_prefix(b).ok()).and_then(|rest| rest.components().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>());
+    [Some(stored.to_owned()), short.map(|parts| parts.join("/"))].into_iter().flatten().find(|path| opens(path))
+}
+
 /// An open session's autosave folder, locked while the session is open so a later launch can tell
 /// it from one a crash left behind.
 struct Autosave {
@@ -176,6 +259,8 @@ struct Autosave {
     next: u64,
     /// A recording's plan is in the folder.
     recording: bool,
+    /// The anchor of the snapshot in the folder.
+    anchor: Option<Anchor>,
 }
 
 impl Autosave {
@@ -204,16 +289,25 @@ impl Autosave {
         }
         let lock = std::fs::File::create(dir.join(LOCK)).map_err(|err| io_error(&dir, err))?;
         lock.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
-        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false })
+        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false, anchor: None })
     }
 
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
     /// running in it. Audio saved with it is referenced where it is; audio that exists only in
     /// memory is copied, once per recording or render.
     fn write(&mut self, session: &Session, origin: Option<&str>, recording: Option<&Recording>) -> Result<()> {
-        let base = origin.and_then(|p| Path::new(p).parent()).and_then(|p| std::path::absolute(p).ok());
+        // Relative paths are taken from the session file the session came from: `origin`, or with
+        // none (a recovery that got no file) the folder the session still holds.
+        // The anchor is text: a folder whose name isn't valid Unicode can't be named by it, so
+        // nothing is kept relative to it and the audio is copied.
+        let links = origin.map(PathBuf::from).or_else(|| session.folder.as_ref().and_then(|f| std::path::absolute(f.join(SESSION)).ok()));
+        let links = links.filter(|l| l.to_str().is_some());
+        let base = links.as_deref().and_then(Path::parent).and_then(|p| std::path::absolute(p).ok());
         let audio_dir = self.dir.join("Audio Files");
         let mut s = session.clone();
+        // Recovery opens the stored paths from the session file the autosave came from.
+        let home = links.clone().unwrap_or_else(|| self.dir.join(SESSION));
+        let opens = |path: &str| crate::io::stored_path(path, &home).is_ok();
         let mut copies = BTreeMap::new();
         // Copies made in this write, by the audio they hold: sources sharing one decoded buffer
         // (a session may name one file under many ids) share one file.
@@ -226,8 +320,18 @@ impl Autosave {
             if let Some(f) = &file
                 && (crate::io::linked(src) || audio.is_none() || !src.unsaved && f.is_file())
             {
-                src.path = f.to_string_lossy().into_owned();
-                continue;
+                if let Some(path) = reference_path(&src.path, f, base.as_deref(), opens) {
+                    src.path = path;
+                    continue;
+                }
+                // Nothing to copy, or no path that opens: the path is kept for the report of the
+                // media that can't be found.
+                if crate::io::linked(src) || audio.is_none() {
+                    if let Some(path) = f.to_str() {
+                        src.path = path.to_owned();
+                    }
+                    continue;
+                }
             }
             let Some(audio) = audio.filter(|_| !crate::io::linked(src)) else { continue };
             let name = match self.copies.get(&src.id) {
@@ -267,9 +371,19 @@ impl Autosave {
         }
         self.next = next;
         let origin_len = origin.and_then(|o| std::fs::metadata(o).ok()).map(|m| m.len().to_string()).unwrap_or_default();
+        // The anchor of this snapshot goes down before it, beside that of the one it replaces: a
+        // crash from here on leaves a snapshot with an anchor either way.
+        let mut stamp = Stamp::new();
+        stamp.add(text.as_bytes());
+        let anchor = stamp.anchor(links.and_then(|l| l.into_os_string().into_string().ok()));
+        // (A snapshot of the same bytes as the one before it is that snapshot under the new anchor.)
+        let anchors: Vec<_> = self.anchor.iter().filter(|a| (a.len, a.hash) != (anchor.len, anchor.hash)).chain([&anchor]).collect();
+        let anchors = serde_json::to_string(&anchors).map_err(|err| EngineError::Io(err.to_string()))?;
+        write_atomically(&self.dir.join(LINKS), anchors.as_bytes())?;
         write_atomically(&self.dir.join(ORIGIN_LEN), origin_len.as_bytes())?;
         write_atomically(&self.dir.join(ORIGIN), origin.unwrap_or_default().as_bytes())?;
         write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
+        self.anchor = Some(anchor);
         for (_, name) in std::mem::replace(&mut self.copies, copies).into_values() {
             if !self.copies.values().any(|(_, kept)| *kept == name) {
                 let _ = std::fs::remove_file(audio_dir.join(name));
@@ -287,6 +401,9 @@ impl Autosave {
 
     /// Delete the folder: the session closed with nothing left to recover.
     fn discard(mut self) {
+        // The session first: killed halfway, a folder that lost only its origin would be offered
+        // as unsaved work without a file.
+        let _ = std::fs::remove_file(self.dir.join(SESSION));
         self.lock = None;
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -382,11 +499,13 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
         r.defer_catalog = e.defer_catalog;
     }
     let session = left.dir.join(SESSION);
-    let links = left.origin.as_deref().map_or(session.as_path(), Path::new);
-    let mut missing = open_session_linked(&mut r, &session, links)?;
+    // The snapshot's own anchor, not the origin: a crash between replacing the two can leave the
+    // origin of a later write beside this snapshot.
+    let links = snapshot_links(&left.dir, left.origin.as_deref());
+    let mut missing = open_session_linked(&mut r, &session, links.as_deref().unwrap_or(&session))?;
     let mut s = r.session().clone();
     let mut keep_plan = None;
-    let unfinished = unfinished_takes(e, left, &s, &mut missing, &mut keep_plan);
+    let unfinished = unfinished_takes(e, left, links.as_deref().unwrap_or(&session), &s, &mut missing, &mut keep_plan);
     // A session file saved since this autosave (one kept to place a take again) holds newer work:
     // the recovery gets no file, so saving it asks where instead of replacing that work.
     let origin_len = std::fs::read_to_string(left.dir.join(ORIGIN_LEN)).ok().and_then(|l| l.trim().parse().ok());
@@ -397,6 +516,11 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
                 src.path = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
             }
         }
+    }
+    // The paths still relative now are from the folder of the session file they were stored for:
+    // saving takes them from there, not from the autosave's folder.
+    if let Some(home) = links.as_deref().and_then(Path::parent) {
+        s.folder = Some(home.to_path_buf());
     }
     e.replace_session(Session::default());
     *e.session_mut() = s;
@@ -426,7 +550,8 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
     !meta.modified().is_ok_and(|m| m < time) || len != Some(meta.len())
 }
 
-/// The takes of the recording `left` holds the plan of, repaired, minus those already in `s`.
+/// The takes of the recording `left` holds the plan of, repaired, minus those already in `s`
+/// (a relative path in `s` is from `links`, the session file it was opened by).
 /// A take that filled its first file goes on in the next ones ([`take_part`]): all of them are
 /// taken, in order, up to the first that holds nothing. A file already in `s` (Stop placed it
 /// before a later one couldn't be read) isn't repaired; when a later file of its take is taken,
@@ -441,6 +566,7 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 fn unfinished_takes(
     e: &Engine,
     left: &Leftover,
+    links: &Path,
     s: &Session,
     skipped: &mut Vec<String>,
     keep_plan: &mut Option<PlanKept>,
@@ -456,8 +582,13 @@ fn unfinished_takes(
         }
         return None;
     }
-    let known: Vec<PathBuf> =
-        s.sources.iter().filter(|src| s.pool.get(src.id).is_some()).filter_map(|src| std::fs::canonicalize(&src.path).ok()).collect();
+    // A path still relative is from the session file the recovery opened it by.
+    let known: Vec<PathBuf> = s
+        .sources
+        .iter()
+        .filter(|src| s.pool.get(src.id).is_some())
+        .filter_map(|src| std::fs::canonicalize(crate::io::stored_path(&src.path, links).unwrap_or_else(|_| PathBuf::from(&src.path))).ok())
+        .collect();
     let (folders, media) = (take_folders(left), media_folders(e));
     let (mut takes, mut placed) = (Vec::new(), Vec::new());
     for t in &plan.takes {
@@ -1074,6 +1205,170 @@ mod tests {
         recover(&mut r, &leftovers(&dir)[0]).unwrap();
         assert_eq!(levels(&r), [-0.25]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows can't make a folder with a device's name; elsewhere a song may be in one.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_session_in_a_folder_named_like_a_device_is_recovered_with_its_audio() {
+        let dir = folder("autosave-device-folder");
+        let root = dir.join("Autosave");
+        std::fs::create_dir_all(dir.join("AUX")).unwrap();
+        let path = dir.join("AUX/Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path).unwrap();
+        backdate(Path::new(&path));
+        e.session_mut().name = "Changed".into();
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), Some(&path), None).unwrap();
+        drop(a);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&r), [0.5]);
+        // A take placed since the last save has its full path: it is kept by its path from the
+        // song's folder, not copied, as it is already in the song's `Audio Files`.
+        let take = dir.join("AUX/Audio Files").join(Path::new(&e.session().sources[0].path).file_name().unwrap());
+        e.session_mut().sources[0].path = take.to_string_lossy().into_owned();
+        let root = dir.join("Placed");
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), Some(&path), None).unwrap();
+        assert!(!a.dir.join("Audio Files").exists(), "no copy of audio the song holds");
+        drop(a);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&r), [0.5]);
+        // Never saved, playing a file there: nothing to be relative to.
+        e.session_mut().folder = None;
+        let root = dir.join("Unsaved");
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), None, None).unwrap();
+        drop(a);
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&r), [0.5]);
+        // A song in a folder whose name isn't valid Unicode (where the file system takes one), with
+        // no session file: no anchor can name the folder, so its audio is copied, not kept relative.
+        let odd = dir.join(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(b"odd-\xff".to_vec()));
+        if std::fs::create_dir_all(odd.join("Audio Files")).is_ok() {
+            let name = take.file_name().unwrap();
+            std::fs::copy(&take, odd.join("Audio Files").join(name)).unwrap();
+            e.session_mut().sources[0].path = Path::new("Audio Files").join(name).to_string_lossy().into_owned();
+            e.session_mut().folder = Some(odd);
+            let root = dir.join("Odd");
+            let mut a = Autosave::create(&root, "Song").unwrap();
+            a.write(e.session(), None, None).unwrap();
+            assert!(a.dir.join("Audio Files").is_dir(), "the audio is copied");
+            drop(a);
+            let mut r = Engine::default();
+            assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
+            assert_eq!(levels(&r), [0.5]);
+        }
+        // A take the recovery placed from a kept plan, in the song's own folder: it is autosaved
+        // by its path from the song's folder, which still tells the plan it is placed.
+        {
+            use crate::io::Take;
+            let mut t = Engine::default();
+            let track =
+                soundcraft_model::TrackId(t.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+            let song = dir.join("AUX/Vox.scraft").to_string_lossy().into_owned();
+            crate::io::save_session(&mut t, &song).unwrap();
+            backdate(Path::new(&song));
+            let file = dir.join("AUX/Audio Files/Vox_01.wav");
+            let audio: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
+            std::fs::write(&file, [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), audio].concat()).unwrap();
+            let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: file, channels: 1 }] };
+            let root = dir.join("Plan");
+            let mut a = Autosave::create(&root, "Vox").unwrap();
+            a.write(t.session(), Some(&song), Some(&plan)).unwrap();
+            drop(a);
+            let mut placed = Engine::default();
+            recover(&mut placed, &leftovers(&root)[0]).unwrap();
+            assert_eq!(placed.session().sources.len(), 1);
+            let root = dir.join("PlanAgain");
+            let mut a = Autosave::create(&root, "Vox").unwrap();
+            a.write(placed.session(), placed.path.as_deref(), Some(&plan)).unwrap();
+            drop(a);
+            let mut again = Engine::default();
+            recover(&mut again, &leftovers(&root)[0]).unwrap();
+            assert_eq!(again.session().sources.len(), 1, "placed once");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link in such a folder is autosaved as it was stored, relative to the session: saving the
+    /// recovered session must not take it from the autosave's folder. Nor must a second autosave
+    /// of a recovery that got no file, or one whose origin was replaced and snapshot not.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_link_beside_a_session_in_a_folder_named_like_a_device_survives_recovery_and_save() {
+        let dir = Gone(folder("autosave-device-link"));
+        let home = dir.0.join("AUX");
+        std::fs::create_dir_all(home.join("Audio Files")).unwrap();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4_800]] };
+        let take = dir.0.join("Take.wav");
+        std::fs::write(&take, craft_audio::encode(&audio, &EncodeOptions::default()).unwrap()).unwrap();
+        std::fs::copy(&take, home.join("Audio Files/Take.wav")).unwrap();
+        let song = home.join("Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"path": take, "link": true})).unwrap();
+        // As a session moved into the folder keeps it: linking a file there is refused.
+        e.session_mut().sources[0].path = "Audio Files/Take.wav".into();
+        e.session_mut().folder = Some(home.clone());
+        e.execute("session.save", &json!({"path": song})).unwrap();
+        backdate(Path::new(&song));
+        let root = dir.0.join("Autosave");
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), Some(&song), None).unwrap();
+        drop(a);
+        let mut r = Engine::default();
+        assert!(recover(&mut r, &leftovers(&root)[0]).unwrap().is_empty());
+        r.execute("session.save", &json!({})).unwrap();
+        let mut opened = Engine::default();
+        assert_eq!(opened.execute("session.open", &json!({"path": song})).unwrap()["missing"], json!([]));
+        assert_eq!(opened.session().sources[0].path, "Audio Files/Take.wav");
+
+        // When the session file was saved again before Recover, the recovery has no file; the
+        // autosave written right after it must still find the link from the folder it came from.
+        backdate(Path::new(&song));
+        let mut a = Autosave::create(&dir.0.join("First"), "Song").unwrap();
+        a.write(e.session(), Some(&song), None).unwrap();
+        drop(a);
+        let left = leftovers(&dir.0.join("First")).remove(0);
+        std::fs::File::options().write(true).open(&song).unwrap().set_modified(left.saved + Duration::from_secs(2)).unwrap();
+        let mut first = Engine::default();
+        assert!(recover(&mut first, &left).unwrap().is_empty());
+        assert_eq!(first.path, None);
+        let mut a = Autosave::create(&dir.0.join("Second"), "Song").unwrap();
+        a.write(first.session(), first.path.as_deref(), None).unwrap();
+        drop(a);
+        let mut second = Engine::default();
+        assert!(recover(&mut second, &leftovers(&dir.0.join("Second")).remove(0)).unwrap().is_empty());
+        assert!(second.session().pool.get(second.session().sources[0].id).is_some());
+
+        // Replacing the origin and the snapshot are two writes: a crash between them leaves the
+        // new origin beside the old snapshot, whose relative paths are from the old one.
+        backdate(Path::new(&song));
+        let mut a = Autosave::create(&dir.0.join("Interrupted"), "Song").unwrap();
+        a.write(e.session(), Some(&song), None).unwrap();
+        let snapshot = std::fs::read(a.dir.join(SESSION)).unwrap();
+        let elsewhere = dir.0.join("Elsewhere/Song.scraft").to_string_lossy().into_owned();
+        a.write(e.session(), Some(&elsewhere), None).unwrap();
+        assert_ne!(std::fs::read(a.dir.join(SESSION)).unwrap(), snapshot);
+        std::fs::write(a.dir.join(SESSION), &snapshot).unwrap();
+        drop(a);
+        let mut third = Engine::default();
+        assert!(recover(&mut third, &leftovers(&dir.0.join("Interrupted")).remove(0)).unwrap().is_empty());
+        assert!(third.session().pool.get(third.session().sources[0].id).is_some());
+
+        // A folder written before anchors had a file of their own names its session as the origin.
+        let mut a = Autosave::create(&dir.0.join("Older"), "Song").unwrap();
+        a.write(e.session(), Some(&song), None).unwrap();
+        std::fs::remove_file(a.dir.join(LINKS)).unwrap();
+        drop(a);
+        let mut older = Engine::default();
+        assert!(recover(&mut older, &leftovers(&dir.0.join("Older")).remove(0)).unwrap().is_empty());
+        assert!(older.session().pool.get(older.session().sources[0].id).is_some());
     }
 
     #[test]

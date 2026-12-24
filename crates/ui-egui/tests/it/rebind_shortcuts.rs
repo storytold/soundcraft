@@ -669,6 +669,34 @@ fn holding_shifted_punctuation_given_to_a_zoom_repeats_it() {
     }
 }
 
+/// German, Spanish and Italian keyboards type + in the place of ], and Cmd+] is meant there (#1441). The key runs the
+/// command that has Cmd+] now, but one that was given Cmd++ itself comes first.
+#[test]
+fn the_bracket_key_that_types_plus_runs_the_command_that_has_it() {
+    // Pressed and held: the loops it turned on or off, and whether it zoomed.
+    let hold = |command: &str, shortcut: &str| {
+        let ctx = egui::Context::default();
+        let mut app = demo();
+        app.run("ui.shortcut", json!({"command": command, "shortcut": shortcut})).unwrap();
+        let state = |app: &SoundApp| (app.engine.session().edit.loop_playback, app.engine.session().edit.zoom.samples_per_px);
+        let before = state(&app);
+        for _ in ["first", "repeated"] {
+            let modifiers = Modifiers::COMMAND;
+            let key = egui::Event::Key { key: Key::Plus, physical_key: Some(Key::CloseBracket), pressed: true, repeat: false, modifiers };
+            let events = vec![egui::Event::ModifiersChanged(modifiers), key];
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| soundcraft_ui_egui::shortcuts::handle(&mut app, ui.ctx()))
+                .textures_delta
+                .clear();
+        }
+        let after = state(&app);
+        (before.0 != after.0, before.1 / after.1)
+    };
+    assert_eq!(hold("options.loop_playback", "Cmd+Alt+J"), (false, 4.0), "Zoom In has the key and repeats");
+    assert_eq!(hold("options.loop_playback", "Cmd+]"), (true, 1.0), "given to another command");
+    assert_eq!(hold("options.loop_playback", "Cmd+Plus"), (true, 1.0), "Cmd++ itself given to another command");
+    assert_eq!(hold("view.zoom_in", "Cmd+Alt+J"), (false, 1.0), "let go by Zoom In");
+}
+
 /// Delete is more than Clear's second key: over the piano roll it deletes the notes. It stays when Clear gets other keys.
 #[test]
 fn delete_still_clears_when_clear_has_other_keys() {

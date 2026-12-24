@@ -341,8 +341,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             kept.push((key, mods));
             continue;
         }
+        let bracket = bracket_typing_plus(key, physical, mods, mac);
         let ran = if repeat {
-            repeating_command(named, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+            repeating_command(bracket.unwrap_or(named), mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else if rebound(app, named, mods, mac) {
             // A shortcut the person set comes before the keys with a meaning of their own, the older clipboard
             // chords among them.
@@ -356,6 +357,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             (!released(key, mods, mac) && fixed(app, key, mods, mac))
                 || registered(app, key, mods, mac)
                 || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
+                || bracket.is_some_and(|key| !released(key, mods, mac) && fixed(app, key, mods, mac) || registered(app, key, mods, mac))
         };
         // The focused control keeps the focus, but not a key that ran a shortcut: it must not act
         // on it too (Space must not also press a focused button). A key no shortcut uses stays
@@ -522,10 +524,15 @@ fn rebound_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
 }
 
 /// The key by which a shortcut the person set names this press: the one reported or, for a shifted character, the one it
-/// is typed with ([`shifted_symbol_base`]). The key reported when neither was given to a command.
+/// is typed with ([`shifted_symbol_base`]), or the bracket key whose place types + ([`bracket_typing_plus`]). The key
+/// reported when none of them was given to a command.
 fn rebound_key(key: Key, physical: Option<Key>, mods: Modifiers, mac: bool) -> Key {
     let given = |key: &Key| rebound_for(*key, mods, mac).is_some();
-    if given(&key) { key } else { shifted_symbol_base(key, physical, mods).filter(given).unwrap_or(key) }
+    if given(&key) {
+        return key;
+    }
+    let base = shifted_symbol_base(key, physical, mods).filter(given);
+    base.or_else(|| bracket_typing_plus(key, physical, mods, mac).filter(given)).unwrap_or(key)
 }
 
 /// The commands whose keys reach the session from a plugin window or the Step Sequencer.
@@ -604,6 +611,17 @@ pub(crate) fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifie
                     | Key::Backtick
             )
     })
+}
+
+/// The bracket key a Cmd or Ctrl chord is meant for on a layout that types + in its place (#1441).
+/// egui names a key by the character it types when it has a [`Key`] for it, else by its place on a
+/// US keyboard. On German, Spanish and Italian keyboards the key in ]'s place types +, so Cmd+]
+/// (Zoom In) never fired there, while ü, è or a dead key in ['s place already arrives as [. A
+/// command of Cmd++'s own comes first.
+fn bracket_typing_plus(key: Key, physical: Option<Key>, mods: Modifiers, mac: bool) -> Option<Key> {
+    physical
+        .filter(|p| key == Key::Plus && mods.command && matches!(p, Key::OpenBracket | Key::CloseBracket))
+        .filter(|_| rebound_for(key, mods, mac).is_none() && command_for(key, mods, mac).is_none() && ui_command_for(key, mods, mac).is_none())
 }
 
 /// The command a host auto-repeat of this chord runs: whatever [`zoom_key`] gives, else a registry
