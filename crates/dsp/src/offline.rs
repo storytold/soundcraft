@@ -256,8 +256,8 @@ const MAX_POLYPHASE_WEIGHTS: usize = 1 << 22;
 /// Output samples a [`Polyphase`] bank computes at once.
 const LANES: usize = 16;
 
-/// Most weights a bank may hold for computing [`LANES`] outputs at once (4 MiB of f32): the common
-/// rates need well under a quarter of it.
+/// Most weights a bank may hold for computing [`LANES`] outputs at once (4 MiB of f32). Of the
+/// common rates, 192 to 44.1 kHz needs the most, about four fifths of it.
 const MAX_LANE_WEIGHTS: usize = 1 << 20;
 
 /// The windowed-sinc kernel of [`resample_channel`] precomputed for every phase of a rational
@@ -1167,6 +1167,8 @@ mod tests {
             for base in [0, 1, 777] {
                 let part = &x[base as usize..];
                 let out = 0..resampled_len(x.len(), from, to) as u64;
+                let runs = (0..out.end / LANES as u64).filter(|r| b.run_of(part, base, r * LANES as u64).is_some());
+                assert!(runs.count() > 0, "{from}->{to} from {base}: none computed together");
                 let together = b.fill(part, base, out.clone());
                 let alone = out.map(|n| b.one(part, base, n));
                 assert!(together.iter().map(|v| v.to_bits()).eq(alone.map(f32::to_bits)), "{from}->{to} from {base}");
