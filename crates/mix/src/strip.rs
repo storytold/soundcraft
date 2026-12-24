@@ -574,7 +574,8 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
         apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
         return input_age;
     }
-    SignalAge::Known(0)
+    // Its input was taken away: it still plays what went in before.
+    strip.input_age
 }
 
 /// Render the track's instrument into the strip.

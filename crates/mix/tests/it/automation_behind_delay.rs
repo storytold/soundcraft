@@ -138,6 +138,31 @@ fn a_curve_of_a_return_acts_where_it_is_drawn_when_nothing_goes_into_it_any_more
     assert_eq!(differs(&want, &got), None);
 }
 
+/// The same after its input is taken away while it plays.
+#[test]
+fn a_curve_of_a_return_acts_where_it_is_drawn_after_its_input_is_taken_away() {
+    let mut m = mix();
+    let aux = m.session.track_mut(m.aux).unwrap();
+    aux.mixer.inserts[0] = Some(delay(LATE));
+    let volume = aux.lane_mut(&AutoParam::Volume);
+    volume.set_point(JUMP as i64 - 1, -60.0);
+    volume.set_point(JUMP as i64, 0.0);
+    let [want, got] = [0, LATE].map(|by| {
+        let mut s = m.session.clone();
+        if by > 0 {
+            s.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(by));
+        }
+        let heard = play(s, |at, s| {
+            if at == JUMP + 2 * BLOCK + by {
+                s.track_mut(m.aux).unwrap().mixer.input = Route::None;
+            }
+        });
+        heard.iter().map(|c| c[LATE + by..LEN - LATE + by].to_vec()).collect::<Vec<_>>()
+    });
+    assert!(want[0][JUMP] > want[0][JUMP - 1] + 0.05, "the jump is heard");
+    assert_eq!(differs(&want, &got), None);
+}
+
 /// Stopping empties the return, too. What it plays then with nothing going into it, a tone of its own, is not late.
 #[test]
 fn a_curve_of_a_return_acts_where_it_is_drawn_when_nothing_went_into_it_since_a_stop() {
