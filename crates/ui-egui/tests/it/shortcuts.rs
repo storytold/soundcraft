@@ -411,3 +411,53 @@ fn pro_tools_shift_keys_bypass_inserts_and_mute_sends() {
         assert_eq!(after_dyn[0], after_eq[0], "{os:?}: Shift+C leaves the EQ");
     }
 }
+
+/// #1991: Cmd+Shift+G (Ctrl+Shift+G off macOS) suspends every group, and a second press brings back the ones
+/// that were active.
+#[test]
+fn cmd_shift_g_suspends_all_groups_and_a_second_press_resumes_them() {
+    let pc_ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let mac_cmd = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
+    for (os, cmd) in [(OperatingSystem::Mac, mac_cmd), (OperatingSystem::Windows, pc_ctrl), (OperatingSystem::Nix, pc_ctrl)] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let drums = app.run("track.group", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].clone();
+        app.run("track.group", json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        app.run("track.group", json!({"tracks": ["Hats"], "name": "Hats"})).unwrap();
+        app.run("track.group_toggle", json!({"group": drums})).unwrap();
+        let ctx = egui::Context::default();
+        soundcraft_ui_egui::framework::install_headless(&ctx);
+        ctx.set_os(os);
+        for _ in 0..3 {
+            type_in_app(&ctx, &mut app, &[]);
+        }
+        let active = |app: &SoundApp| app.engine.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        assert_eq!(active(&app), [false, true, true], "{os:?}");
+        let chord = Modifiers { shift: true, ..cmd };
+        let said = app.ui.announcements;
+        type_in_app(&ctx, &mut app, &[(Key::G, chord)]);
+        assert_eq!(active(&app), [false, false, false], "{os:?}: {}", app.ui.status);
+        // Each press is announced to screen readers, wherever the focus is.
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("Groups suspended", said + 1), "{os:?}");
+        assert_eq!(app.ui.status, app.ui.announcement);
+        type_in_app(&ctx, &mut app, &[(Key::G, chord)]);
+        assert_eq!(active(&app), [false, true, true], "{os:?}: {}", app.ui.status);
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("Groups resumed", said + 2), "{os:?}");
+    }
+}
+
+/// Undo and Redo of a group suspension say the state they restore; undoing another edit says nothing of the groups.
+#[test]
+fn undo_and_redo_of_a_group_suspension_announce_the_restored_state() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("track.group", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+    app.run("track.group_suspend_all", json!({})).unwrap();
+    for (id, says) in [("edit.undo", "Groups resumed"), ("edit.redo", "Groups suspended")] {
+        let said = app.ui.announcements;
+        app.run(id, json!({})).unwrap();
+        assert_eq!((app.ui.status.as_str(), app.ui.announcement.as_str(), app.ui.announcements), (says, says, said + 1), "{id}");
+    }
+    app.run("track.new", json!({"name": "Extra"})).unwrap();
+    let said = app.ui.announcements;
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.ui.announcements, said, "the groups are still suspended: {}", app.ui.status);
+}

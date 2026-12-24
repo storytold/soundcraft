@@ -6,6 +6,7 @@ use super::more_util::{activate_playlist, target_playlist, track_key};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::Category;
+use soundcraft_midi::CtrlKind;
 use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, Track, TrackId, TrackKind};
 use soundcraft_time::Samples;
 
@@ -326,6 +327,7 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     });
     let text = serde_json::to_string_pretty(&preset).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_file(&path, text.as_bytes())?;
+    e.wrote_other_session(std::path::Path::new(&path));
     if incomplete.is_empty() {
         return Ok(json!({"path": path, "track": first}));
     }
@@ -400,12 +402,26 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // Each plugin slot the preset gives other contents (another plugin, settings or state): its
     // live instance must take them, as for any plugin given to a slot on purpose.
     let mut replaced = Vec::new();
+    // The send slots the preset empties: a send that comes into one later is another send.
+    let mut emptied_sends = Vec::new();
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             let slots = tr.mixer.inserts.len().max(mixer.inserts.len());
             let at = |m: &soundcraft_model::Mixer, i: usize| m.inserts.get(i).cloned().flatten();
             replaced.extend((0..slots).filter(|&i| at(&tr.mixer, i) != at(&mixer, i)).map(|i| (*t, i)));
+            // What the preset takes out of a slot takes its automation along, as when it is removed or replaced there.
+            for i in 0..slots {
+                if at(&tr.mixer, i).is_some_and(|old| at(&mixer, i).is_none_or(|new| new.plugin != old.plugin)) {
+                    super::mix::empty_insert_slot(tr, i);
+                }
+            }
+            for i in 0..tr.mixer.sends.len() {
+                let used = |m: &soundcraft_model::Mixer| m.sends.get(i).is_some_and(Option::is_some);
+                if used(&tr.mixer) && !used(&mixer) && super::mix::empty_send_slot(tr, i) {
+                    emptied_sends.push((*t, i));
+                }
+            }
             // Routing and live input state are track-specific: a preset must not replace them.
             let keep =
                 (tr.mixer.input.clone(), tr.mixer.output.clone(), tr.mixer.vca, tr.mixer.record_arm, tr.mixer.input_monitor, tr.mixer.pan.clone());
@@ -423,12 +439,15 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
                 if tr.instrument != instrument {
                     replaced.push((*t, soundcraft_mix::INSTRUMENT_SLOT));
                 }
-                tr.instrument = instrument.clone();
+                super::instrument::fill_slot(tr, instrument.clone());
             }
         }
     }
     for (t, slot) in replaced {
         e.replace_plugin_state(t, slot);
+    }
+    for (t, slot) in emptied_sends {
+        e.replace_send(t, slot);
     }
     if missing.is_empty() {
         return Ok(json!({"tracks": tracks}));
@@ -653,19 +672,27 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut notes = 0;
     for t in &tracks {
         let r = rtp_of(s, *t);
-        let Some(pl) = s.track_mut(*t).and_then(Track::playlist_mut) else { continue };
-        for c in &mut pl.clips {
+        let Some(tr) = s.track_mut(*t) else { continue };
+        let transposed = |key: u8| (i64::from(key) + r.transpose).clamp(0, 127) as u8;
+        // The settings are the track's: they go away for all its playlists, so all get them written.
+        for c in tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips) {
             let ClipContent::Midi { sequence } = &mut c.content else { continue };
             for n in &mut sequence.notes {
                 n.velocity = (i64::from(n.velocity) + r.velocity).clamp(1, 127) as u8;
-                n.pitch = (i64::from(n.pitch) + r.transpose).clamp(0, 127) as u8;
-                n.length = ((n.length as f64 * r.duration_pct / 100.0).round() as i64).max(1);
+                n.pitch = transposed(n.pitch);
+                // Cut off, not rounded, as the note was played.
+                n.length = ((n.length as f64 * (r.duration_pct / 100.0)) as i64).max(1);
                 n.start = n.start.saturating_add(r.delay_ticks).max(0);
                 notes += 1;
             }
-            // Playback delays controller events too, but ignores those before tick 0 (hidden by a start trim).
-            for c in sequence.ctrls.iter_mut().filter(|c| c.tick >= 0) {
-                c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
+            for c in &mut sequence.ctrls {
+                if let CtrlKind::PolyPressure(key) = &mut c.kind {
+                    *key = transposed(*key);
+                }
+                // Playback delays controller events too, but ignores those before tick 0 (hidden by a start trim).
+                if c.tick >= 0 {
+                    c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
+                }
             }
             sequence.sort();
         }
@@ -966,6 +993,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A preset's plugins and sends play as the preset sets them, not along the curves of those that were there before.
+    #[test]
+    fn a_preset_takes_away_the_automation_of_the_plugins_and_sends_it_takes_out() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-lanes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("strip.json").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+        let strip = |e: &mut Engine, name: &str, plugins: &[&str], sends: &[&str]| {
+            e.execute("track.new", &json!({"name": name})).unwrap();
+            for (slot, plugin) in ["a", "b", "c"].iter().zip(plugins) {
+                e.execute("mix.insert", &json!({"track": name, "slot": slot, "plugin": plugin})).unwrap();
+            }
+            for slot in sends {
+                e.execute("mix.send", &json!({"track": name, "slot": slot, "bus": "Verb"})).unwrap();
+            }
+        };
+        strip(&mut e, "Vox", &["compressor", "compressor"], &["b"]);
+        strip(&mut e, "Gtr", &["compressor", "expander_gate", "gain"], &["a", "b"]);
+        for param in ["plugin:a:threshold", "plugin:b:threshold", "plugin:c:gain", "send_a_level", "send_b_level", "volume"] {
+            e.execute("automation.set_point", &json!({"track": "Gtr", "param": param, "at": 100, "value": -3.0})).unwrap();
+        }
+        e.execute("track.save_preset", &json!({"path": path, "track": "Vox"})).unwrap();
+        let gtr = e.session().track_by_name("Gtr").unwrap().id;
+        e.execute("track.load_preset", &json!({"path": path, "tracks": [gtr.0]})).unwrap();
+        let lanes: Vec<_> = e.session().track(gtr).unwrap().automation.iter().map(|l| l.param.label()).collect();
+        assert_eq!(lanes, ["insert A threshold", "send B level", "volume"], "the same plugin, the send that stays, and the fader");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A MIDI track's instrument travels in its preset, as an instrument track's does.
     #[test]
     fn preset_carries_a_midi_tracks_instrument() {
@@ -984,6 +1041,32 @@ mod tests {
         e.execute("track.load_preset", &json!({"path": path, "tracks": [fresh.0]})).unwrap();
         let got = e.session().track(fresh).unwrap().instrument.as_ref().map(|i| i.plugin.clone());
         assert_eq!(got.as_deref(), Some("subtractive_synth"), "the fresh MIDI track gets the preset's instrument");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A preset's instrument plays as the preset sets it, not along the curves of the one that was there before.
+    #[test]
+    fn a_preset_takes_away_the_automation_of_the_instrument_it_takes_out() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-instrument-lanes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::default();
+        for (name, plugin) in
+            [("Empty", None), ("Drums", Some("drum_synth")), ("Synth", Some("subtractive_synth")), ("Seq", Some("subtractive_synth"))]
+        {
+            e.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap();
+            if let Some(plugin) = plugin {
+                e.execute("mix.instrument", &json!({"track": name, "plugin": plugin})).unwrap();
+            }
+        }
+        e.execute("automation.set_point", &json!({"track": "Seq", "param": "plugin:instrument:level", "at": 100, "value": -30.0})).unwrap();
+        let seq = e.session().track_by_name("Seq").unwrap().id;
+        for (from, left) in [("Synth", 1), ("Drums", 0), ("Empty", 0)] {
+            let path = dir.join(format!("{from}.json")).to_string_lossy().into_owned();
+            e.execute("track.save_preset", &json!({"path": path, "track": from})).unwrap();
+            e.execute("track.load_preset", &json!({"path": path, "tracks": [seq.0]})).unwrap();
+            assert_eq!(e.session().track(seq).unwrap().automation.len(), left, "the preset of {from}");
+            assert!(e.undo());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1135,9 +1218,52 @@ mod tests {
         assert!(!e.session().edit.values.keys().any(|k| k.starts_with(&format!("rtp.{}.", keys.0))));
     }
 
+    /// Playback applies them to whichever playlist is shown. The notes last 920 ticks, at 38 % that is 349.6: it plays 349.
+    #[test]
+    fn written_real_time_properties_leave_every_playlist_sounding_as_before() {
+        let mut e = crate::demo::demo_engine();
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        let start = e.session().track(keys).unwrap().clips()[0].start;
+        e.execute("edit.select", &json!({"tracks": [keys.0]})).unwrap();
+        e.execute("track.playlist_duplicate", &json!({})).unwrap();
+        let sound = |e: &Engine, playlist: usize| {
+            let mut s = e.session().clone();
+            s.track_mut(keys).unwrap().active_playlist = playlist;
+            soundcraft_mix::render_range(&s, soundcraft_time::Range::new(start, start + 96_000), 512)
+        };
+        let plain = sound(&e, 0);
+        e.execute("event.midi_rtp", &json!({"transpose": 7, "velocity": -20, "duration": 38, "delay": 100})).unwrap();
+        let before = [sound(&e, 0), sound(&e, 1)];
+        assert!(before[0] != plain && before[0] == before[1], "the properties are heard, in both playlists");
+        e.execute("track.write_midi_rtp", &json!({})).unwrap();
+        assert!([sound(&e, 0), sound(&e, 1)] == before);
+    }
+
+    /// Playback transposes the pressure of a key along with the note.
+    #[test]
+    fn a_written_transposition_moves_the_pressure_of_a_key_with_its_note() {
+        let mut e = crate::demo::demo_engine();
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        let pressure = |tick, key| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: CtrlKind::PolyPressure(key), value: 90 };
+        let clip = &mut e.session_mut().track_mut(keys).unwrap().playlist_mut().unwrap().clips[0];
+        let ClipContent::Midi { sequence } = &mut clip.content else { panic!() };
+        // One that a start trim has hidden is there too: its note may come back.
+        sequence.ctrls = vec![pressure(-30, 64), pressure(100, 60), pressure(200, 126)];
+        // A copy of the playlist keeps its own pressure events: the other playlists are written too.
+        e.execute("track.playlist_duplicate", &json!({"track": keys})).unwrap();
+        e.execute("event.midi_rtp", &json!({"tracks": [keys], "transpose": 7})).unwrap();
+        e.execute("track.write_midi_rtp", &json!({"tracks": [keys]})).unwrap();
+        let playlists = &e.session().track(keys).unwrap().playlists;
+        assert_eq!(playlists.len(), 2);
+        for playlist in playlists {
+            let ClipContent::Midi { sequence } = &playlist.clips[0].content else { panic!() };
+            assert_eq!(sequence.ctrls, [pressure(-30, 71), pressure(100, 67), pressure(200, 127)]);
+        }
+    }
+
     #[test]
     fn rtp_delay_shifts_controller_events() {
-        use soundcraft_midi::{CtrlEvent, CtrlKind};
+        use soundcraft_midi::CtrlEvent;
         let mut e = crate::demo::demo_engine();
         let keys = e.session().track_by_name("Keys").unwrap().id;
         let s = e.session_mut();

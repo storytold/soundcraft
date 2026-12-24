@@ -357,6 +357,36 @@ fn session_open_reports_missing_media() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Missing audio is named by its old folder in the saved copy. A folder whose name isn't Unicode can't be
+/// written as text without naming another file, so that save is refused and nothing is written.
+#[test]
+fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
+    #[cfg(unix)]
+    let name: std::ffi::OsString = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"old-\xff").to_os_string();
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x6F, 0xD800]);
+    #[cfg(not(any(unix, windows)))]
+    return;
+    let root = std::env::temp_dir().join(format!("soundcraft-save-non-unicode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mut e, _) = tone_engine();
+    e.execute("session.save_as", &json!({"path": root.join("old").join("S.scraft").to_string_lossy()})).unwrap();
+    let old = root.join(name);
+    if std::fs::rename(root.join("old"), &old).is_err() {
+        // The file system takes no such name here.
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    remove_media(&old);
+    let mut r = Engine::default();
+    crate::io::open_session(&mut r, old.join("S.scraft")).unwrap();
+    let copy = root.join("new").join("S.scraft");
+    let err = crate::io::save_session_copy(&r, &copy.to_string_lossy()).unwrap_err();
+    assert!(err.to_string().contains("not valid Unicode"), "{err}");
+    assert!(!copy.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn saving_a_session_without_audio_creates_its_folder() {
     let dir = std::env::temp_dir().join(format!("soundcraft-new-folder-{}", std::process::id()));
@@ -399,6 +429,57 @@ fn same_named_clips_export_as_separate_files() {
     wavs.sort();
     assert_eq!(wavs, vec!["Take-2.wav".to_string(), "Take.wav".to_string()]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tone raised over full scale as clip `Hot`, and the same tone as it was on a track of `width`.
+fn hot_and_quiet(width: &str) -> (Engine, serde_json::Value) {
+    let (mut e, _) = tone_engine();
+    let clip = e.session().tracks[0].clips()[0].clone();
+    e.execute("clip.gain", &json!({"clips": [clip.id.0], "db": 12.0})).unwrap();
+    e.session_mut().find_clip_mut(clip.id).unwrap().name = "Hot".into();
+    e.execute("track.new", &json!({"count": 1, "name": "Wide", "format": width})).unwrap();
+    let track = e.session().tracks.iter().find(|t| t.name == "Wide").unwrap().id;
+    let id = e.session_mut().new_clip_id();
+    crate::edit::place_clip(e.session_mut(), track, soundcraft_model::Clip::audio(id, "Quiet", clip.source().unwrap(), 0, 0, 4_800));
+    (e, json!([clip.id.0, id.0]))
+}
+
+#[test]
+fn a_clip_over_full_scale_is_kept_in_float_and_counted_when_cut_off() {
+    let (mut e, clips) = hot_and_quiet("stereo");
+    let tmp = tempfile::tempdir().unwrap();
+    for (format, depth, clipped) in [("wav", "24", 1), ("flac", "16", 1), ("wav", "32f", 0), ("aiff", "32f", 0)] {
+        let dir = tmp.path().join(format!("{format}{depth}"));
+        let mut p = json!({"dir": dir.to_string_lossy(), "clips": clips, "format": format, "bit_depth": depth});
+        if (format, depth) == ("wav", "24") {
+            p = json!({"dir": dir.to_string_lossy(), "clips": clips, "format": null, "bit_depth": null});
+        }
+        let r = e.execute("file.export_clips", &p).unwrap();
+        assert_eq!((&r["written"], &r["clipped"]), (&json!(2), &json!(clipped)), "{format} {depth}");
+        let ext = craft_audio::encode_format_for(format).unwrap().extension();
+        let bytes = std::fs::read(dir.join(format!("Hot.{ext}"))).unwrap();
+        assert!(bytes.starts_with(match format {
+            "wav" => b"RIFF",
+            "aiff" => b"FORM",
+            _ => b"fLaC",
+        }));
+        let (_, audio) = craft_audio::decode(&bytes, None).unwrap();
+        let peak = audio.channels[0].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert_eq!(peak > 1.0, clipped == 0, "{format} {depth}: {peak}");
+    }
+}
+
+#[test]
+fn a_clip_export_the_format_cannot_hold_writes_nothing() {
+    let (mut e, clips) = hot_and_quiet("7.1.4");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("clips");
+    for extra in [json!({"format": "nope"}), json!({"bit_depth": 20}), json!({"format": "flac", "bit_depth": "32f"}), json!({"format": "flac"})] {
+        let mut p = json!({"dir": dir.to_string_lossy(), "clips": clips});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(e.execute("file.export_clips", &p).is_err(), "{extra}");
+        assert!(!dir.exists(), "{extra}");
+    }
 }
 
 #[test]
@@ -666,7 +747,7 @@ fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_di
     let flac = tone_flac(&dir, "long.flac");
     let rate = 48_000;
     let whole = crate::io::decode_import(&flac, rate).unwrap();
-    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() };
     let _limit = crate::io::ImportLimit::set(whole.frames() * 2 / 4);
     // Refused as before when there is nowhere to convert it to.
     assert!(crate::io::decode_import(&flac, rate).is_err());
@@ -699,7 +780,7 @@ fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_di
 fn a_short_compressed_import_stays_in_memory() {
     let dir = fresh_dir("import-short");
     let flac = tone_flac(&dir, "short.flac");
-    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() };
     let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
     assert!(!large.dir.exists());
     assert!(soundcraft_mix::streamed(&d.audio).is_none());
@@ -746,7 +827,7 @@ fn unknown_length_flac(dir: &std::path::Path, name: &str) -> String {
 }
 
 fn large_in(dir: &std::path::Path) -> crate::io::LargeImport {
-    crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() }
+    crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() }
 }
 
 fn same_samples(a: &AudioBuffer, b: &AudioBuffer) -> bool {
@@ -866,6 +947,35 @@ fn saving_a_long_import_elsewhere_copies_its_file_without_decoding_it_whole() {
     assert!(copy.path().starts_with(song.join("Audio Files")), "{}", copy.path().display());
     assert!(same_samples(&soundcraft_mix::whole(audio).unwrap().buffer, &held.audio.buffer), "the copy holds the imported audio");
     drop((_threshold, _limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A long import, converted into the session's folder or copied there by Save, doesn't take the name
+/// of a file the session is missing: the missing file's clips would play the import.
+#[test]
+fn a_long_import_gets_another_name_than_a_missing_file() {
+    let dir = fresh_dir("import-missing-name");
+    let flac = tone_flac(&dir, "long.flac");
+    let path = dir.join("Song/Song.scraft").to_string_lossy().into_owned();
+    let mut e = Engine::default();
+    let short = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
+    crate::io::add_source(e.session_mut(), "long", short, None, soundcraft_model::FileFormat::Wav);
+    crate::io::save_session(&mut e, &path).unwrap();
+    let missing = dir.join("Song/Audio Files/long.wav");
+    std::fs::remove_file(&missing).unwrap();
+
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let elsewhere = crate::io::LargeImport::for_session(&Engine::default(), Some(&dir.join("unsaved"))).unwrap();
+    for large in [None, Some(elsewhere)] {
+        let mut e = Engine::default();
+        assert_eq!(crate::io::open_session(&mut e, &path).unwrap().len(), 1);
+        let large = large.or_else(|| crate::io::LargeImport::for_session(&e, None));
+        e.offer_import(crate::io::decode_import_into(&flac, 48_000, large.as_ref()).unwrap());
+        e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+        crate::io::save_session_copy(&e, &path).unwrap();
+        assert!(!missing.exists());
+    }
+    drop(_limit);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1418,6 +1528,64 @@ fn a_template_carries_no_midi_performances_or_selected_clips() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A session of some of the tracks brings all the audio those tracks can play, and no more.
+#[test]
+fn selected_tracks_as_new_session_leaves_out_the_audio_of_other_tracks() {
+    let mut e = crate::demo::demo_engine();
+    let id = |e: &Engine, name: &str| e.session().track_by_name(name).unwrap().id;
+    let (kick, keys) = (id(&e, "Kick"), id(&e, "Keys"));
+    let kick_file = e.session().track(kick).unwrap().clips()[0].source().unwrap();
+    // Kick's clips are only on the playlist that isn't shown, and Keys plays another file.
+    let sample = e.session().sources.iter().map(|s| s.id).find(|s| *s != kick_file).unwrap();
+    e.execute("track.playlist_new", &json!({"track": kick.0})).unwrap();
+    assert!(e.session().track(kick).unwrap().clips().is_empty());
+    e.session_mut().track_mut(keys).unwrap().instrument.as_mut().unwrap().sample = Some(sample);
+    e.session_mut().room_tone = Some(soundcraft_model::RoomTone { source: sample, offset: 0, length: 100, gain_db: 0.0 });
+    let all = e.session().sources.len();
+    for (tracks, used, tone) in [(vec![kick], vec![kick_file], false), (vec![kick, keys], vec![kick_file, sample], true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Part.scraft");
+        e.execute("file.export_selected_tracks_as_session", &json!({"path": path, "tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()}))
+            .unwrap();
+        let mut part = Engine::default();
+        assert!(crate::io::open_session(&mut part, &path).unwrap().is_empty(), "no audio is missing");
+        let mut ids: Vec<_> = part.session().sources.iter().map(|s| s.id).collect();
+        ids.sort();
+        let mut used = used;
+        used.sort();
+        assert_eq!(ids, used);
+        assert_eq!(files_in(&dir.path().join("Audio Files")), used.len());
+        assert_eq!(part.session().room_tone.is_some(), tone, "the room tone goes with its file");
+    }
+    assert_eq!(e.session().sources.len(), all, "the open session keeps every file");
+}
+
+/// Its clips can still be put back as they were: a warped one unwarped, a quantized one restored.
+#[test]
+fn selected_tracks_as_new_session_keeps_what_their_clips_go_back_to() {
+    let mut e = crate::demo::demo_engine();
+    let id = |e: &Engine, name: &str| e.session().track_by_name(name).unwrap().id;
+    let (pad, keys, bass) = (id(&e, "Pad"), id(&e, "Keys"), id(&e, "Bass"));
+    let first = |e: &Engine, t| e.session().track(t).unwrap().clips()[0].clone();
+    let before = first(&e, pad);
+    e.execute("track.elastic", &json!({"track": pad.0, "algorithm": "polyphonic"})).unwrap();
+    e.execute("clip.elastic_properties", &json!({"clips": [before.id.0], "ratio": 1.5})).unwrap();
+    let notes = first(&e, keys).id;
+    let soundcraft_model::ClipContent::Midi { sequence } = first(&e, keys).content else { panic!() };
+    for clip in [notes, first(&e, bass).id] {
+        e.session_mut().midi_originals.insert(clip.0, sequence.clone());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Part.scraft");
+    e.execute("file.export_selected_tracks_as_session", &json!({"path": path, "tracks": [pad.0, keys.0]})).unwrap();
+    let mut part = Engine::default();
+    crate::io::open_session(&mut part, &path).unwrap();
+    assert_eq!(part.session().midi_originals.keys().copied().collect::<Vec<_>>(), [notes.0]);
+    part.execute("clip.remove_warp", &json!({"clips": [before.id.0]})).unwrap();
+    let back = first(&part, pad);
+    assert_eq!((back.source(), back.length), (before.source(), before.length));
+}
+
 /// Copying a file too long for memory into a Media Folder is refused with a message that offers
 /// the session import instead, and leaves nothing in the folder.
 #[test]
@@ -1434,6 +1602,74 @@ fn a_file_too_long_to_hold_in_memory_is_refused_up_front_for_a_media_folder_copy
     assert_eq!(files_in(&media), 0);
     drop(_limit);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Replacing the open session's own file with some of its tracks leaves the open session unsaved.
+#[test]
+fn an_export_over_the_open_session_leaves_it_with_unsaved_changes() {
+    let mut e = crate::demo::demo_engine();
+    let kick = e.session().track_by_name("Kick").unwrap().id;
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("Song.scraft");
+    e.execute("session.save_as", &json!({"path": own})).unwrap();
+    let export = |e: &mut Engine, params: serde_json::Value| e.execute("file.export_selected_tracks_as_session", &params);
+    let err = export(&mut e, json!({"path": own, "tracks": [kick.0]})).unwrap_err().to_string();
+    assert!(err.contains("already exists"), "{err}");
+    export(&mut e, json!({"path": dir.path().join("Part.scraft"), "tracks": [kick.0]})).unwrap();
+    assert!(!e.is_dirty(), "a file of its own changes nothing here");
+    export(&mut e, json!({"path": own, "tracks": [kick.0], "replace": true})).unwrap();
+    assert!(e.is_dirty(), "its file lacks the other tracks now");
+    e.execute("session.save", &json!({})).unwrap();
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &own).unwrap().is_empty());
+    assert_eq!(back.session().tracks.len(), e.session().tracks.len());
+}
+
+/// So does a template saved over it, which holds no clips or audio at all.
+#[test]
+fn a_template_over_the_open_session_leaves_it_with_unsaved_changes() {
+    let mut e = crate::demo::demo_engine();
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("Song.scraft");
+    e.execute("session.save_as", &json!({"path": own})).unwrap();
+    e.execute("session.save_template", &json!({"path": dir.path().join("Start.scraft")})).unwrap();
+    assert!(!e.is_dirty(), "a file of its own changes nothing here");
+    e.execute("session.save_template", &json!({"path": own, "replace": true})).unwrap();
+    assert!(e.is_dirty(), "its file has no clips now");
+    e.execute("session.save", &json!({})).unwrap();
+    assert!(!e.is_dirty(), "a save writes the whole session again");
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &own).unwrap().is_empty());
+    assert_eq!(back.session().all_clips().count(), e.session().all_clips().count());
+}
+
+/// Every other export, and a track preset, that is given the open session's own file does the same.
+#[test]
+fn a_midi_text_score_clip_or_preset_file_over_the_open_session_leaves_it_with_unsaved_changes() {
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+    e.execute("edit.select", &json!({"tracks": ["Kick"], "clips": [clip.0]})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("Song.scraft");
+    e.execute("session.save_as", &json!({"path": own})).unwrap();
+    for id in [
+        "file.export_midi",
+        "file.export_session_text",
+        "file.export_sibelius",
+        "file.send_to_sibelius",
+        "file.print_score",
+        "file.export_clip_groups",
+        "track.save_preset",
+    ] {
+        e.execute(id, &json!({"path": dir.path().join(format!("{id}.out"))})).unwrap();
+        assert!(!e.is_dirty(), "{id}: a file of its own changes nothing here");
+        e.execute(id, &json!({"path": own, "replace": true})).unwrap();
+        assert!(e.is_dirty(), "{id}: its file is not the session now");
+        e.execute("session.save", &json!({})).unwrap();
+        assert!(!e.is_dirty(), "{id}: a save writes the whole session again");
+        let mut back = Engine::default();
+        assert!(crate::io::open_session(&mut back, &own).unwrap().is_empty(), "{id}");
+    }
 }
 
 #[test]
@@ -1457,4 +1693,151 @@ fn selected_tracks_as_new_session_drops_the_markers_of_tracks_it_leaves_out() {
     assert!(markers.iter().all(|m| m.name != "Left"), "a left-out track's marker is dropped");
     assert!(markers.iter().any(|m| m.name == "Kept" && m.track == Some(kept)), "a kept track's marker stays on it");
     assert!(markers.iter().any(|m| m.name == "Song" && m.track.is_none()), "ruler markers stay");
+}
+
+fn ltc_wav(dir: &std::path::Path, name: &str, rate: soundcraft_time::FrameRate, seconds: f64) -> String {
+    let sample_rate = soundcraft_time::SampleRate::HZ_48000;
+    let mut encoder = soundcraft_ltc::Encoder::new(sample_rate, rate, -20.0).unwrap();
+    encoder.start(soundcraft_time::Timecode::parse("01:00:00:00").unwrap()).unwrap();
+    let mut samples = vec![0.0; (sample_rate.as_f64() * seconds) as usize];
+    encoder.fill(&mut samples);
+    let buffer = AudioBuffer { sample_rate: sample_rate.hz(), channels: vec![samples] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    let path = dir.join(name);
+    std::fs::write(&path, craft_audio::encode(&buffer, &options).unwrap()).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn read_ltc_reads_a_generated_file() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 1.0);
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav, "rate": "30"})).unwrap();
+    assert!(read["frames_seen"].as_u64().unwrap() >= 25, "{read}");
+    assert_eq!(read["rate"], "30");
+    assert_eq!(read["parity_errors"], 0);
+    assert_eq!(read["directions"], json!(["forward"]));
+    assert!(read["first"].as_str().unwrap().starts_with("01:00:00:"), "{read}");
+    assert!(!read["frames"].as_array().unwrap().is_empty());
+    assert_eq!(read["truncated"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_auto_detects_the_rate() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-auto-rate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc25.wav", soundcraft_time::FrameRate::Fps25, 2.0);
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav})).unwrap();
+    assert_eq!(read["rate"], "25", "{read}");
+    assert_eq!(read["parity_errors"], 0, "{read}");
+    assert!(read["frames_seen"].as_u64().unwrap() >= 40, "{read}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_auto_detects_the_rate_of_a_short_file() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-auto-short-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc25.wav", soundcraft_time::FrameRate::Fps25, 0.2);
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav})).unwrap();
+    assert_eq!(read["rate"], "25", "{read}");
+    assert_eq!(read["parity_errors"], 0, "{read}");
+    assert!(read["frames_seen"].as_u64().unwrap() >= 3, "{read}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_rejects_an_invalid_channel() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-channel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 1.0);
+    let mut e = Engine::default();
+    for channel in [json!(-1), json!(1.5), json!("0")] {
+        let err = e.execute("file.read_ltc", &json!({"path": wav, "channel": channel})).unwrap_err();
+        assert!(format!("{err}").contains("channel"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_rejects_an_invalid_speed() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-speed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 1.0);
+    let mut e = Engine::default();
+    for speed in [json!("2"), json!(null)] {
+        let err = e.execute("file.read_ltc", &json!({"path": wav, "speed": speed})).unwrap_err();
+        assert!(format!("{err}").contains("speed"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_checks_its_parameters_before_reading_the_file() {
+    let mut e = Engine::default();
+    let missing = std::env::temp_dir().join(format!("sc-ltc-missing-{}.wav", std::process::id())).to_string_lossy().into_owned();
+    for (key, value) in [("channel", json!(-1)), ("speed", json!("2")), ("rate", json!("12"))] {
+        let err = e.execute("file.read_ltc", &json!({"path": missing, key: value})).unwrap_err();
+        assert!(format!("{err}").contains(key), "{err}");
+    }
+}
+
+#[test]
+fn read_ltc_bytes_refuses_a_file_past_the_byte_limit() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("data.bin");
+    std::fs::write(&file, [0u8; 16]).unwrap();
+    let path = file.to_string_lossy().into_owned();
+    assert_eq!(super::read_ltc_bytes(&path, 16).unwrap().len(), 16, "a file of exactly the limit is read");
+    assert_eq!(super::read_ltc_bytes(&path, 17).unwrap().len(), 16);
+    let err = super::read_ltc_bytes(&path, 15).unwrap_err();
+    assert!(format!("{err}").contains("too large"), "{err}");
+    assert!(super::read_ltc_bytes(&dir.join("missing.wav").to_string_lossy(), 16).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_finds_no_frames_in_plain_audio() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-tone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = tone_wav(&dir, "tone.wav");
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav, "rate": "30"})).unwrap();
+    assert_eq!(read["frames_seen"], 0, "{read}");
+    assert!(read["first"].is_null());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_reports_reverse_direction() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-reverse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 2.0);
+    let bytes = std::fs::read(&path).unwrap();
+    let (info, buffer) = craft_audio::decode(&bytes, Some("wav")).unwrap();
+    let mut samples = buffer.channels.first().cloned().unwrap_or_default();
+    samples.reverse();
+    let reversed_buffer = AudioBuffer { sample_rate: info.sample_rate, channels: vec![samples] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    let reversed = dir.join("reversed.wav");
+    std::fs::write(&reversed, craft_audio::encode(&reversed_buffer, &options).unwrap()).unwrap();
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": reversed.to_string_lossy(), "rate": "30"})).unwrap();
+    assert!(read["frames_seen"].as_u64().unwrap() > 20, "{read}");
+    assert!(read["directions"].as_array().unwrap().iter().any(|value| value == "reverse"), "{read}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
