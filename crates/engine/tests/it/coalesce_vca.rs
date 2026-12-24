@@ -81,3 +81,49 @@ fn a_member_that_cannot_follow_refuses() {
     e.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(e.session().tracks, before);
 }
+
+/// Select All, then Assign to VCA, takes the Master along, and the mixer doesn't move it.
+#[test]
+fn a_master_on_the_vca_keeps_its_level() {
+    for mode in [AutomationMode::Read, AutomationMode::Off] {
+        let (mut e, _, vca) = session(AutomationMode::Read, mode);
+        e.session_mut().add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        e.execute("edit.select_all", &json!({})).unwrap();
+        e.execute("track.vca", &json!({"vca": vca.0})).unwrap();
+        let change = coalesce(&mut e, vca);
+        assert!(change < 1e-4, "VCA in {mode:?}: the level changes by {change}");
+    }
+}
+
+/// A fader and automation hold only so much. Rather than cut a ride flat, the command says so and does nothing.
+#[test]
+fn a_level_over_the_top_refuses_and_changes_nothing() {
+    let refuses = |e: &mut Engine, id: &str, tracks: TrackId, name: &str| {
+        e.session_mut().tracks.iter_mut().for_each(|t| t.name = format!("{:?}", t.kind));
+        let before = e.session().tracks.clone();
+        let refused = e.execute(id, &json!({"tracks": [tracks.0]})).unwrap_err().to_string();
+        assert!(refused.contains(name) && refused.contains("dB"), "{refused}");
+        assert_eq!(e.session().tracks, before);
+    };
+    // The VCA is off, with a low fader and a ride well above it.
+    let (mut e, _, vca) = session(AutomationMode::Read, AutomationMode::Off);
+    e.session_mut().track_mut(vca).unwrap().mixer.volume_db = -18.0;
+    refuses(&mut e, "track.coalesce_vca", vca, "Vca");
+    // The track's own automation has no room for the VCA's level, whether it plays or not.
+    for member in [AutomationMode::Read, AutomationMode::Off] {
+        let (mut e, track, vca) = session(member, AutomationMode::Off);
+        e.session_mut().track_mut(vca).unwrap().mixer.volume_db = 6.0;
+        e.session_mut().track_mut(track).unwrap().lane_mut(&AutoParam::Volume).set_point(1_000, 10.0);
+        refuses(&mut e, "track.coalesce_vca", vca, "Audio");
+    }
+    // The trim turns the track down again, so its fader over the top would be heard.
+    {
+        let (mut e, track, vca) = session(AutomationMode::Off, AutomationMode::Off);
+        e.session_mut().tracks.iter_mut().for_each(|t| t.automation.clear());
+        e.session_mut().track_mut(vca).unwrap().mixer.volume_db = 5.0;
+        e.session_mut().track_mut(track).unwrap().mixer.volume_db = 10.0;
+        let write = json!({"tracks": [track.0], "start": 0, "end": 4_096, "db": -5.0});
+        e.execute("track.trim_automation_write", &write).unwrap();
+        refuses(&mut e, "track.coalesce_vca", vca, "Audio");
+    }
+}

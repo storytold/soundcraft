@@ -168,7 +168,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Coalesce Trim Automation",
             ["Track"],
             None,
-            "{tracks?} — adds trim automation into volume automation and removes the trim",
+            "{tracks?} — adds trim automation into the volume automation, or into the fader where that is what plays, and removes the trim; refused when a fader would have to follow a trim that moves, or the volume would go over 12 dB",
             has_selection,
             coalesce_trim
         ),
@@ -177,7 +177,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Coalesce VCA Controller Automation",
             ["Track"],
             None,
-            "{tracks?} — for selected VCA masters: folds VCA level/automation into every member's volume automation, then resets the VCA",
+            "{tracks?} — for selected VCA masters: folds what plays on the VCA, its volume automation or its fader, into every member's volume, then resets the VCA fader; automation that is off stays on the VCA; refused when a member in Off or Write would have to follow automation that moves, or a volume would go over 12 dB",
             has_tracks,
             coalesce_vca
         ),
@@ -732,6 +732,33 @@ fn can_take(tr: &Track, offset: &AutomationLane) -> bool {
     reads_volume(tr) || offset.points.windows(2).all(|p| p[0].value == p[1].value)
 }
 
+/// The most a fader or a point of volume automation holds, in dB. The mixer adds the fader, the trim and the VCA before it
+/// stops at this level, so one that would go higher can't hold what is heard.
+fn volume_top() -> f32 {
+    AutoParam::Volume.range().1
+}
+
+/// Whether the track's volume with `offset` added stays within what its fader and automation can hold, also the
+/// automation that doesn't play now. `lowered`: something else turns the track down, so a fader over the top is heard.
+fn has_room(tr: &Track, offset: &AutomationLane, offset_default: f32, lowered: bool) -> bool {
+    let fader = tr.mixer.volume_db;
+    let vol = tr.lane(&AutoParam::Volume).filter(|l| !l.points.is_empty());
+    let start = offset.points.first().map_or(offset_default, |p| p.value);
+    let fader_plays = !reads_volume(tr) || (vol.is_none() && offset.points.is_empty());
+    let points = offset.points.iter().chain(vol.iter().flat_map(|l| &l.points));
+    !(fader_plays && lowered && fader + start > volume_top())
+        && points.map(|p| vol.map_or(fader, |l| l.value_at(p.at, fader)) + offset.value_at(p.at, offset_default)).all(|level| level <= volume_top())
+}
+
+/// Whether the lane turns anything down.
+fn lowers(lane: &AutomationLane) -> bool {
+    lane.points.iter().any(|p| p.value < 0.0)
+}
+
+fn no_room(t: &Track, what: &str) -> String {
+    format!("with {what} `{}` would go over {} dB, the most its volume can hold: turn it down first", t.name, volume_top())
+}
+
 /// Add an offset curve (dB) to a track's volume automation (creating it from the fader level). See [`can_take`].
 fn add_to_volume(tr: &mut Track, offset: &AutomationLane, offset_default: f32) {
     let fader = tr.mixer.volume_db;
@@ -768,6 +795,14 @@ fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
             id,
             format!("the volume automation of `{}` is not playing, so it cannot take in the trim: set the track to Read first", t.name),
         ));
+    }
+    let s = e.session();
+    for t in tracks.iter().filter_map(|t| s.track(*t)) {
+        let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
+        let lowered = vca.is_some_and(|v| v.mixer.volume_db < 0.0 || v.lane(&AutoParam::Volume).is_some_and(lowers));
+        if t.lane(&trim_param()).is_some_and(|trim| !trim.points.is_empty() && !has_room(t, trim, 0.0, lowered)) {
+            return Err(bad(id, no_room(t, "the trim")));
+        }
     }
     let s = e.session_mut();
     let mut n = 0;
@@ -817,8 +852,8 @@ fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     // What moves the members: the automation where it plays, else nothing but the fader.
     let playing = |vca: &Track| vca.lane(&AutoParam::Volume).filter(|l| reads_volume(vca) && !l.points.is_empty()).cloned();
-    // A VCA Master on another one isn't moved by it.
-    let member_of = |t: &Track, v: TrackId| t.mixer.vca == Some(v.0) && t.kind != TrackKind::Vca;
+    // The mixer moves neither a VCA Master nor a Master with the VCA it is on.
+    let member_of = |t: &Track, v: TrackId| t.mixer.vca == Some(v.0) && !matches!(t.kind, TrackKind::Vca | TrackKind::Master);
     let s = e.session();
     for vca in vcas.iter().filter_map(|v| s.track(*v)) {
         if let Some(lane) = playing(vca)
@@ -828,6 +863,25 @@ fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
                 id,
                 format!("the volume automation of `{}` is not playing, so it cannot take in `{}`'s: set the track to Read first", t.name, vca.name),
             ));
+        }
+        let level = vca.mixer.volume_db;
+        // Automation that is off goes on without the fader's level, which can take it over the top.
+        if playing(vca).is_none() && vca.lane(&AutoParam::Volume).is_some_and(|l| l.points.iter().any(|p| p.value - level > volume_top())) {
+            return Err(bad(
+                id,
+                format!(
+                    "the volume automation of `{}` is not playing, and without its fader's level it would go over {} dB: set it to Read first",
+                    vca.name,
+                    volume_top()
+                ),
+            ));
+        }
+        let lane = playing(vca).unwrap_or_else(|| AutomationLane::new(AutoParam::Volume));
+        // The VCA's automation that is off turns the track down too, once it is on again.
+        let later = playing(vca).is_none() && vca.lane(&AutoParam::Volume).is_some_and(|l| l.points.iter().any(|p| p.value < level));
+        let lowered = |t: &Track| later || t.lane(&trim_param()).is_some_and(lowers);
+        if let Some(t) = s.tracks.iter().find(|t| member_of(t, vca.id) && !has_room(t, &lane, level, lowered(t))) {
+            return Err(bad(id, no_room(t, &format!("the level of `{}`", vca.name))));
         }
     }
     let s = e.session_mut();
@@ -849,7 +903,7 @@ fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
                 tr.automation.retain(|l| l.param != AutoParam::Volume);
             } else if let Some(kept) = tr.automation.iter_mut().find(|l| l.param == AutoParam::Volume) {
                 // Automation that is off stays. The members have the fader's level now, so it goes without it.
-                kept.points.iter_mut().for_each(|p| p.value = (p.value - level).clamp(-144.0, 12.0));
+                kept.points.iter_mut().for_each(|p| p.value = (p.value - level).max(-144.0));
             }
             tr.mixer.volume_db = 0.0;
         }
