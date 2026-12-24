@@ -4282,3 +4282,32 @@ fn a_group_ride_with_a_vca_master_and_a_member_in_write_keeps_the_balance() {
         app.engine.end_merge();
     }
 }
+
+/// A grouped fader held before Play is pressed starts the ride of every member from the level it shows.
+#[test]
+fn a_group_held_before_play_keeps_its_balance() {
+    for mode in ["touch", "latch"] {
+        let (mut app, kick, sec) = kick_ride(mode); // its curve plays -10 dB
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("automation.clear", json!({"track": "Snare", "param": "volume"})).unwrap();
+        app.run("mix.volume", json!({"tracks": ["Snare"], "db": 3.0})).unwrap();
+        app.run("automation.set_point", json!({"track": "Snare", "at": 0, "value": -20.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": ["Snare"], "mode": mode})).unwrap();
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["volume"]})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        // Moved once and let go, then moved again and held into Play.
+        for (from, to) in [(-10.0, -12.0), (-12.0, -15.0)] {
+            let_go(&mut app);
+            app.pointer_down = true;
+            crate::mix_window::move_track_fader(&mut app, kick, from, to);
+        }
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40);
+        let ridden = app.engine.transport.position - sec / 10;
+        let_go(&mut app);
+        stop_pass(&mut app);
+        let volume = soundcraft_model::AutoParam::Volume;
+        let plays = [kick, snare].map(|t| app.engine.session().track(t).unwrap().lane(&volume).unwrap().value_at(ridden, 0.0));
+        assert_eq!(plays.map(|db| db.round()), [-15.0, -25.0], "{mode}");
+    }
+}

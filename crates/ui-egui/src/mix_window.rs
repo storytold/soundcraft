@@ -1347,7 +1347,7 @@ fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool)
 
 fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
     let Some(crate::Gesture::Fader { track, .. }) = app.gesture else { return false };
-    track == id || app.is_playing() && ridden_members(app, track, None).any(|t| t.id == id)
+    track == id || ridden_members(app, track, None).any(|t| t.id == id)
 }
 
 /// The tracks in `lead`'s mix group whose faders (or, with `send`, whose sends in that slot) are written along when its
@@ -1377,15 +1377,16 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
     )
 }
 
-/// Sample the displayed level before grabbing the fader switches it to its stored value. While playing, the members of
-/// its group whose automation is written along move from the level they play too.
+/// Sample the displayed level before grabbing the fader switches it to its stored value. The members of its group whose
+/// automation is written along move from the level they show too, also before Play: the fader may still be held then.
 pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
-    let levels: Vec<_> = if app.is_playing() {
-        ridden_members(app, id, None).map(|t| json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})).collect()
-    } else {
-        Vec::new()
-    };
+    let (members, levels): (Vec<_>, Vec<_>) = ridden_members(app, id, None)
+        .map(|t| (t.id, json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})))
+        .unzip();
     commit_volume_with(app, id, db, levels);
+    if !app.is_playing() {
+        app.stopped_volume_overrides.extend(members);
+    }
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
 }
 
