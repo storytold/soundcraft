@@ -609,7 +609,9 @@ fn cutting_a_clip_by_id_keeps_the_automation_under_an_overlapping_clip() {
         let (mut e, t, ids) = long(mode, &[(0, 10_000, 0), (5_000, 10_000, 0)]);
         set_points(&mut e, t, &[2_000, 7_000, 12_000]);
         run(&mut e, "edit.cut", json!({"clips": [ids[1].0]}));
-        assert_eq!(points(&e, t), [2_000, 7_000], "{mode}");
+        // Outside Shuffle the gap stays, with a line between the values at its edges.
+        let left: &[i64] = if mode == "slip" { &[2_000, 7_000, 10_000, 15_000] } else { &[2_000, 7_000] };
+        assert_eq!(points(&e, t), left, "{mode}");
     }
 }
 
@@ -1877,7 +1879,8 @@ fn moving_to_the_next_track_takes_the_automation_only_with_automation_follows_ed
         set_points(&mut e, first, &[300, 1500]);
         set_points(&mut e, second, &[600, 1700]);
         run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0]}));
-        let expected = if follow { (vec![1500], vec![300, 1700]) } else { (vec![300, 1500], vec![600, 1700]) };
+        // The moved curve and the place it left are pinned at the clip's edges.
+        let expected = if follow { (vec![0, 1000, 1500], vec![0, 300, 999, 1000, 1700]) } else { (vec![300, 1500], vec![600, 1700]) };
         assert_eq!((points(&e, first), points(&e, second)), expected, "follow: {follow}");
     }
 }
@@ -1897,7 +1900,8 @@ fn moving_to_the_next_track_keeps_the_automation_under_a_locked_clip() {
     set_points(&mut e, second, &[200, 600, 1200]);
     run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0]}));
     assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
-    assert_eq!(points(&e, second), [300, 600, 1200]);
+    // 500 and 499 pin the curve where the locked clip begins.
+    assert_eq!(points(&e, second), [0, 300, 499, 500, 600, 1200]);
 }
 
 /// #1623: only the track changes, also for a clip a paste put partly before the session's start.
@@ -1936,7 +1940,7 @@ fn moving_to_the_next_track_leaves_the_automation_under_a_locked_clip_on_the_sou
     set_points(&mut e, first, &[300, 700]);
     run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0]}));
     assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
-    assert_eq!((points(&e, first), points(&e, second)), (vec![700], vec![300]));
+    assert_eq!((points(&e, first), points(&e, second)), (vec![0, 500, 700], vec![0, 300, 700, 999, 1000]));
 }
 
 /// #1623: with a locked clip left behind, a linked timeline selection follows the edit selection; a separate one stays.

@@ -371,26 +371,33 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
             clips.retain(|c| ids.contains(&c.id));
         }
         cb.push_clips(s, range.start, clips);
-        let lanes = e
-            .session()
-            .track(*t)
-            .map(|tr| {
-                tr.automation
-                    .iter()
-                    .map(|l| {
-                        let mut l2 = l.clone();
-                        l2.points = l
-                            .points
-                            .iter()
-                            .filter(|p| range.contains(p.at) && (named.is_none() || parts.iter().any(|(on, r)| on == t && r.contains(p.at))))
-                            .map(|p| soundcraft_model::AutomationPoint { at: p.at - range.start, value: p.value })
-                            .collect();
-                        l2
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        cb.automation.push(lanes);
+        let lanes = |f: &dyn Fn(&soundcraft_model::AutomationLane) -> Vec<soundcraft_model::AutomationPoint>| {
+            e.session()
+                .track(*t)
+                .map(|tr| {
+                    tr.automation
+                        .iter()
+                        .map(|l| {
+                            let mut l2 = l.clone();
+                            l2.points = f(l);
+                            l2
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        cb.automation.push(lanes(&|l| {
+            l.points
+                .iter()
+                .filter(|p| range.contains(p.at) && (named.is_none() || parts.iter().any(|(on, r)| on == t && r.contains(p.at))))
+                .map(|p| soundcraft_model::AutomationPoint { at: p.at - range.start, value: p.value })
+                .collect()
+        }));
+        // The curve as it plays over the range, edges included, so a paste outside Shuffle reproduces it. With named
+        // clips that is only so when each fills the range: between clips further apart there is a stretch that stays.
+        if parts.iter().all(|(_, r)| *r == range) {
+            cb.automation_curves.push(lanes(&|l| if l.points.is_empty() { Vec::new() } else { ops::curve_over(l, range.start, range.end) }));
+        }
     }
     cb.keep_auto_names(e.session());
     cb.keep_sources(e.session());
@@ -411,12 +418,19 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         let sh = shuffle(e.session());
         let s = e.session_mut();
         if let Some((ids, _)) = &named {
-            for (t, part) in parts.iter().filter(|_| follow) {
+            // Outside Shuffle `clear_clips` sees to the automation.
+            for (t, part) in parts.iter().filter(|_| follow && sh) {
                 // Under a clip that stays the automation stays too.
                 let stays: Vec<Range> =
                     s.track(*t).map_or(&[][..], |tr| tr.clips()).iter().filter(|c| !ids.contains(&c.id)).map(|c| c.range()).collect();
-                for bare in uncovered(*part, stays) {
-                    clear_lanes(s, *t, bare);
+                // As in `cut_track`: a gap that stays open keeps a line between its edge values.
+                let open = ops::holds_locked(s, *t, *part);
+                for bare in ops::uncovered(*part, stays) {
+                    if open {
+                        ops::flatten_automation(s, *t, bare.start, bare.end, &Default::default());
+                    } else {
+                        clear_lanes(s, *t, bare);
+                    }
                 }
             }
             ops::clear_clips(s, ids, Some(range), sh);
@@ -434,29 +448,18 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     Ok(json!({"clips": n, "length": range.len()}))
 }
 
-/// Remove `r` from a track, closing the gap in Shuffle mode; automation follows when `follow`.
+/// Remove `r` from a track, closing the gap in Shuffle mode; automation follows when `follow`. Outside
+/// Shuffle the range keeps a straight line between the curve's values at its edges. A locked clip
+/// stays where it is (see [`ops::clear_range`]), and so does the automation over it. A locked clip in
+/// the range also keeps Shuffle from closing the gap, so then the range is flattened as outside
+/// Shuffle: the parts it leaves keep their edge values and the curve into the clip plays as before.
 fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, follow: bool) {
-    if follow {
+    if follow && (!sh || ops::holds_locked(s, t, r)) {
+        ops::flatten_unlocked(s, t, r.start, r.end);
+    } else if follow {
         clear_lanes(s, t, r);
     }
     ops::clear_range(s, t, r, sh);
-}
-
-/// The parts of `r` that none of `covers` reaches.
-fn uncovered(r: Range, mut covers: Vec<Range>) -> Vec<Range> {
-    covers.sort_by_key(|c| c.start);
-    let mut out = Vec::new();
-    let mut from = r.start;
-    for c in covers {
-        if from < c.start.min(r.end) {
-            out.push(Range::new(from, c.start.min(r.end)));
-        }
-        from = from.max(c.end);
-    }
-    if from < r.end {
-        out.push(Range::new(from, r.end));
-    }
-    out
 }
 
 fn clear_lanes(s: &mut Session, t: TrackId, r: soundcraft_time::Range) {
@@ -515,19 +518,35 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some(r) = replace {
             cut_track(s, *t, r, true, follow);
         }
-        pasted += ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
-        if follow && let (Some(lanes), Some(tr)) = (cb.automation.get(i), s.track_mut(*t)) {
-            for l in lanes {
-                if super::not_automatable(tr, &l.param).is_some() {
-                    skipped_lanes += usize::from(!l.points.is_empty());
+        let placed: std::collections::HashSet<_> =
+            ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.into_iter().collect();
+        pasted += placed.len();
+        // Outside Shuffle, the curve over the copied range when Cut or Copy took one; every other
+        // automation paste writes the copied breakpoints as before.
+        let curve = !sh && !cb.automation_curves.is_empty();
+        let from = if curve { &cb.automation_curves } else { &cb.automation };
+        if follow && let Some(lanes) = from.get(i) {
+            for l in lanes.iter().filter(|l| !l.points.is_empty()) {
+                if s.track(*t).is_some_and(|tr| super::not_automatable(tr, &l.param).is_some()) {
+                    // A curve covers every lane with any breakpoint; only a lane with a breakpoint
+                    // inside the copied range had automation to leave out.
+                    let inside = cb.automation.get(i).is_some_and(|a| a.iter().any(|m| m.param == l.param && !m.points.is_empty()));
+                    if !curve || inside {
+                        skipped_lanes += 1;
+                    }
                     continue;
                 }
-                let dst = tr.lane_mut(&l.param);
-                if !l.points.is_empty() {
+                if !curve {
+                    let Some(tr) = s.track_mut(*t) else { continue };
+                    let dst = tr.lane_mut(&l.param);
                     dst.clear_range(at, at + cb.length);
-                }
-                for pt in &l.points {
-                    dst.set_point(pt.at + at, pt.value);
+                    for pt in &l.points {
+                        dst.set_point(pt.at + at, pt.value);
+                    }
+                } else {
+                    // The curve around the pasted range plays as it did, and a locked clip the paste
+                    // lands over keeps the curve it hears.
+                    ops::write_curve_unlocked(s, *t, &l.param, at, cb.length, &l.points, &placed);
                 }
             }
         }
@@ -578,7 +597,8 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some((ids, part)) = named_clips(e, p, "edit.clear")? {
         let sh = shuffle(e.session());
         let s = e.session_mut();
-        let n = ops::clear_clips(s, &ids, part, sh);
+        // Whole clips go as they do without a range, locked ones too; a range leaves locked clips whole.
+        let n = if part.is_none() { ops::remove_clips(s, &ids, sh) } else { ops::clear_clips(s, &ids, part, sh) };
         retain_existing_clip_selection(s);
         return Ok(json!({"removed": n}));
     }
@@ -592,6 +612,9 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
         n = ops::remove_clips(s, &ids, sh);
     } else {
         for t in &tracks {
+            if !sh {
+                ops::flatten_unlocked(s, *t, range.start, range.end);
+            }
             n += ops::clear_range(s, *t, range, sh).len();
         }
     }
@@ -891,9 +914,7 @@ fn separate_on_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let mut n = 0;
     for t in &tracks {
-        for at in &lines {
-            n += ops::separate_at(s, *t, *at);
-        }
+        n += ops::separate_at_each(s, *t, &lines);
     }
     Ok(json!({"separated": n}))
 }
@@ -907,9 +928,7 @@ fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut n = 0;
     for (t, hits) in tracks.iter().zip(hits) {
-        for at in hits {
-            n += ops::separate_at(s, *t, at);
-        }
+        n += ops::separate_at_each(s, *t, &hits);
     }
     Ok(json!({"separated": n}))
 }
@@ -1370,8 +1389,7 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     } else if effective_delta == 0 && stays {
         (0, 0)
     } else {
-        // Outside Shuffle a clip that is moved leaves the automation where it is.
-        (ops::move_clips(s, &ids, effective_delta, &dest), 0)
+        ops::move_clips_counted(s, &ids, effective_delta, &dest)
     };
     s.edit.selected_clips = ids;
     Ok(json!({"moved": n, "by": if mode == EditMode::Shuffle { delta } else { effective_delta }, "skipped_lanes": skipped_lanes}))
