@@ -2335,6 +2335,7 @@ fn a_pencil_stroke_that_goes_back_is_written_over_its_earlier_part_in_one_undo_s
     let [left, right] = [stroke[12], stroke[8]].map(|p| sample_at(h.state().engine.session(), tl, p.x));
     let (start, there) = drawn[0];
     assert!(start < left && there > -30.0, "{drawn:?}");
+    assert!(drawn.iter().any(|(at, _)| *at == left), "the way back goes to its end, {left}: {drawn:?}");
     assert!(drawn.iter().all(|(at, db)| (*db > there) == (left..right).contains(at)), "{left}..{right}: {drawn:?}");
     let around: Vec<_> = before.iter().filter(|(at, _)| *at < start || *at > right).copied().collect();
     assert_eq!(kept, around, "only what is under the stroke goes");
