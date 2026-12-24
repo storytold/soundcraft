@@ -502,7 +502,7 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     let mut missing = open_session_linked(&mut r, &session, links.as_deref().unwrap_or(&session))?;
     let mut s = r.session().clone();
     let mut keep_plan = None;
-    let unfinished = unfinished_takes(e, left, &s, &mut missing, &mut keep_plan);
+    let unfinished = unfinished_takes(e, left, links.as_deref().unwrap_or(&session), &s, &mut missing, &mut keep_plan);
     // A session file saved since this autosave (one kept to place a take again) holds newer work:
     // the recovery gets no file, so saving it asks where instead of replacing that work.
     let origin_len = std::fs::read_to_string(left.dir.join(ORIGIN_LEN)).ok().and_then(|l| l.trim().parse().ok());
@@ -547,7 +547,8 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
     !meta.modified().is_ok_and(|m| m < time) || len != Some(meta.len())
 }
 
-/// The takes of the recording `left` holds the plan of, repaired, minus those already in `s`.
+/// The takes of the recording `left` holds the plan of, repaired, minus those already in `s`
+/// (a relative path in `s` is from `links`, the session file it was opened by).
 /// A take that filled its first file goes on in the next ones ([`take_part`]): all of them are
 /// taken, in order, up to the first that holds nothing. A file already in `s` (Stop placed it
 /// before a later one couldn't be read) isn't repaired; when a later file of its take is taken,
@@ -562,6 +563,7 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 fn unfinished_takes(
     e: &Engine,
     left: &Leftover,
+    links: &Path,
     s: &Session,
     skipped: &mut Vec<String>,
     keep_plan: &mut Option<PlanKept>,
@@ -577,8 +579,13 @@ fn unfinished_takes(
         }
         return None;
     }
-    let known: Vec<PathBuf> =
-        s.sources.iter().filter(|src| s.pool.get(src.id).is_some()).filter_map(|src| std::fs::canonicalize(&src.path).ok()).collect();
+    // A path still relative is from the session file the recovery opened it by.
+    let known: Vec<PathBuf> = s
+        .sources
+        .iter()
+        .filter(|src| s.pool.get(src.id).is_some())
+        .filter_map(|src| std::fs::canonicalize(crate::io::stored_path(&src.path, links).unwrap_or_else(|_| PathBuf::from(&src.path))).ok())
+        .collect();
     let (folders, media) = (take_folders(left), media_folders(e));
     let (mut takes, mut placed) = (Vec::new(), Vec::new());
     for t in &plan.takes {
@@ -1253,6 +1260,35 @@ mod tests {
             let mut r = Engine::default();
             assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
             assert_eq!(levels(&r), [0.5]);
+        }
+        // A take the recovery placed from a kept plan, in the song's own folder: it is autosaved
+        // by its path from the song's folder, which still tells the plan it is placed.
+        {
+            use crate::io::Take;
+            let mut t = Engine::default();
+            let track =
+                soundcraft_model::TrackId(t.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+            let song = dir.join("AUX/Vox.scraft").to_string_lossy().into_owned();
+            crate::io::save_session(&mut t, &song).unwrap();
+            backdate(Path::new(&song));
+            let file = dir.join("AUX/Audio Files/Vox_01.wav");
+            let audio: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
+            std::fs::write(&file, [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), audio].concat()).unwrap();
+            let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: file, channels: 1 }] };
+            let root = dir.join("Plan");
+            let mut a = Autosave::create(&root, "Vox").unwrap();
+            a.write(t.session(), Some(&song), Some(&plan)).unwrap();
+            drop(a);
+            let mut placed = Engine::default();
+            recover(&mut placed, &leftovers(&root)[0]).unwrap();
+            assert_eq!(placed.session().sources.len(), 1);
+            let root = dir.join("PlanAgain");
+            let mut a = Autosave::create(&root, "Vox").unwrap();
+            a.write(placed.session(), placed.path.as_deref(), Some(&plan)).unwrap();
+            drop(a);
+            let mut again = Engine::default();
+            recover(&mut again, &leftovers(&root)[0]).unwrap();
+            assert_eq!(again.session().sources.len(), 1, "placed once");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
