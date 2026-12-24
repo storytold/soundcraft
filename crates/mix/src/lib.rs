@@ -906,18 +906,19 @@ impl MixEngine {
         // slowest track: delay compensation is suspended on record-enabled, TrackInput and
         // punched-in tracks automatically, with no option, so a latent plugin elsewhere does not
         // delay what the performer hears (#1754). Only while the track hears its input: an armed
-        // track that plays its clips, or that is silent, stays lined up with the others.
+        // track that plays its clips, or that is silent, stays lined up with the others. A block
+        // that a punch edge splits lines up all but its input frames.
         for (i, st) in work.iter_mut() {
             let Some(t) = s.tracks.get(*i) else { continue };
             let ch = st.buf.len();
-            let skip = st.listening;
+            let skip = st.heard_whole_block();
             let align = if skip { 0 } else { lmax_t.saturating_sub(st.latency) };
             st.align.set(align, ch);
-            st.align.process(&mut st.buf, frames);
+            st.align.process_around(&mut st.buf, frames, st.heard.clone());
             st.send_post_age = st.send_post_age.delayed(st.align.len);
             if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
                 st.align_pre.set(align, ch);
-                st.align_pre.process(&mut st.pre, frames);
+                st.align_pre.process_around(&mut st.pre, frames, st.heard.clone());
                 st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
             } else {
                 // Nothing goes in: what it holds is no longer the audio just before.
@@ -1126,7 +1127,7 @@ impl MixEngine {
                 continue;
             }
             // A monitored input did not wait, but the aux on its bus goes by the tracks that did.
-            let skipped = if strip.listening { self.track_latency.saturating_sub(strip.latency) } else { 0 };
+            let skipped = if strip.heard_whole_block() { self.track_latency.saturating_sub(strip.latency) } else { 0 };
             dst.age.include(age.delayed(skipped));
             let src = with_level(moving, clock, frames, tap, &mut self.send_buf);
             let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
@@ -1191,14 +1192,12 @@ impl MixEngine {
                     d.clear();
                     d.extend_from_slice(src.get(..frames).unwrap_or(&[]));
                 }
-                strip.out_extra.process(&mut strip.outbuf, frames);
+                strip.out_extra.process_around(&mut strip.outbuf, frames, strip.heard.clone());
                 &strip.outbuf
             }
             Route::Main | Route::Bus(_) => {
-                strip.out_extra.pass(&strip.buf, frames);
-                if strip.listening {
-                    strip.out_extra.clear();
-                }
+                // No delay: this only takes the block in, and forgets its input frames.
+                strip.out_extra.process_around(&mut strip.buf, frames, strip.heard.clone());
                 &strip.buf
             }
             _ => {
@@ -1216,7 +1215,7 @@ impl MixEngine {
             Route::Main => (&mut self.main, self.main_fmt),
             Route::Bus(b) => {
                 // As for the sends above.
-                let skipped = if strip.listening { self.bus_latency(*b).saturating_sub(strip.latency) } else { 0 };
+                let skipped = if strip.heard_whole_block() { self.bus_latency(*b).saturating_sub(strip.latency) } else { 0 };
                 let Some(d) = self.busses.get_mut(b) else { return };
                 d.age.include(strip.send_post_age.delayed(strip.out_extra.len + skipped));
                 (&mut d.buf, d.fmt)

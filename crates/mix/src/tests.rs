@@ -5137,6 +5137,93 @@ fn an_armed_track_waits_for_a_latent_track_until_it_hears_its_input() {
     assert_eq!(heard, [1000 + lat, 10 * 512 + 100], "the clip waits, the input does not");
 }
 
+/// A punch-out need not fall on a block edge. The input up to the punch-out sample plays as it
+/// comes in, with no wait, as the input before it in the punch did: the block it falls in does
+/// not hold that input back for the latent track. After the punch-out the track waits again, and
+/// none of that input plays a second time.
+#[test]
+fn an_input_heard_up_to_a_punch_out_inside_a_block_plays_without_a_wait() {
+    let lat = soundcraft_dsp::create("maximizer").unwrap().latency();
+    assert!(lat > 0, "test needs a latent plugin");
+    for latent_aux in [false, true] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        s.edit.click = false;
+        s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+        let latent = s.add_track(if latent_aux { TrackKind::Aux } else { TrackKind::Audio }, ChannelFormat::Mono, None);
+        s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+        let armed = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let t = s.track_mut(armed).unwrap();
+        t.mixer.input = Route::Hardware("In 1".into());
+        t.mixer.record_arm = true;
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.recording = true;
+        let out_at = 4 * 512 + 128;
+        eng.punch = Some(Range::new(0, out_at as i64));
+        let mut heard = Vec::new();
+        for b in 0..8 {
+            eng.input = vec![vec![0.5; 512]];
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            eng.render(&s, b * 512, 512, &mut out);
+            heard.extend_from_slice(&out[0]);
+        }
+        let level = heard[out_at - 129];
+        assert!(level > 0.05, "the input is heard inside the punch");
+        for (i, x) in heard.iter().enumerate().take(out_at).skip(4 * 512) {
+            assert!((x - level).abs() < 1e-6, "sample {i}, before the punch-out: {x}, want the input's {level} (latent aux: {latent_aux})");
+        }
+        let again: Vec<_> = heard.iter().enumerate().skip(out_at).filter(|(_, x)| x.abs() > 1e-6).map(|(i, _)| i).collect();
+        assert!(again.is_empty(), "after the punch-out the input plays again at {again:?} (latent aux: {latent_aux})");
+    }
+}
+
+/// A punch-in need not fall on a block edge either. Up to the punch-in sample the armed track plays
+/// its clip lined up with the latent track, as in the blocks before; from it, its input with no
+/// wait.
+#[test]
+fn a_punch_in_inside_a_block_keeps_the_clip_lined_up_until_the_input_starts() {
+    let lat = soundcraft_dsp::create("maximizer").unwrap().latency();
+    assert!(lat > 0, "test needs a latent plugin");
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    s.edit.click = false;
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    // A ramp, so a clip sample heard early or late shows.
+    let ramp: Vec<f32> = (0..48_000).map(|i| i as f32 / 48_000.0).collect();
+    s.pool.insert(SourceId(901), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![ramp.clone()] })));
+    let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+    let armed = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let cid = s.new_clip_id();
+    let t = s.track_mut(armed).unwrap();
+    t.playlist_mut().unwrap().clips.push(Clip::audio(cid, "ramp", SourceId(901), 0, 0, 48_000));
+    t.mixer.input = Route::Hardware("In 1".into());
+    t.mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.recording = true;
+    let in_at = 4 * 512 + 128;
+    eng.punch = Some(Range::new(in_at as i64, 8 * 512));
+    let mut heard = Vec::new();
+    for b in 0..8 {
+        eng.input = vec![vec![-0.5; 512]];
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        eng.render(&s, b * 512, 512, &mut out);
+        heard.extend_from_slice(&out[0]);
+    }
+    // The track's gain into the left side, from a clip sample before the punch.
+    let gain = heard[3 * 512] / ramp[3 * 512 - lat];
+    assert!(gain > 0.1, "the clip is heard before the punch");
+    for (i, x) in heard.iter().enumerate().take(in_at).skip(4 * 512) {
+        let want = gain * ramp[i - lat];
+        assert!((x - want).abs() < 1e-5, "sample {i}, before the punch-in: {x}, want the clip lined up, {want}");
+    }
+    let input = heard[in_at + 300];
+    assert!(input < -0.05, "the input is heard in the punch");
+    for (i, x) in heard.iter().enumerate().take(8 * 512).skip(in_at) {
+        assert!((x - input).abs() < 1e-6, "sample {i}, in the punch: {x}, want the input's {input} without a wait");
+    }
+}
+
 const fn unsorted_param(id: &'static str) -> soundcraft_dsp::ParamInfo {
     soundcraft_dsp::ParamInfo {
         id,
