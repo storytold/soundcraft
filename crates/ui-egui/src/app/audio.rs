@@ -44,7 +44,7 @@ impl SoundApp {
         self.recorder = None;
         self.recorder_failed = false;
         let player = self.reopen_player();
-        self.ui.audio = std::mem::take(&mut self.ui.audio).kept_with_its_system(before, &player.host_name);
+        self.ui.audio = std::mem::take(&mut self.ui.audio).kept_with_its_system(before, &player.host_name, &player.device_id);
         player.locate(at);
         self.set_player(Some(player));
         self.sync_live_audio();

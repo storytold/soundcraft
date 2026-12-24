@@ -107,15 +107,24 @@ impl AudioConfig {
 
     /// This choice as it is to be kept, when it replaces `before`: in a run whose audio system the
     /// command line named (`--audio-host`), together with that system (see [`Self::kept_with`]).
-    /// `opened` is the system the output opened on with this choice, empty for none.
+    /// `opened` is the system the output opened on with this choice and `device_id` its device
+    /// ([`DeviceInfo::id`]), both empty for none.
     #[must_use]
-    pub fn kept_with_its_system(self, before: &AudioConfig, opened: &str) -> AudioConfig {
-        use crate::host::{Direction, host_key, kept_device, pick};
+    pub fn kept_with_its_system(self, before: &AudioConfig, opened: &str, device_id: &str) -> AudioConfig {
+        use crate::host::{Direction, JACK_PORTS, host_key, kept_device, pick, system_of};
         let choice = self.clone();
         // Only what was chosen now: the name of the other direction may mean another interface by now.
         let device = |direction| {
             let chosen = choice.device_for(direction);
-            if chosen == before.device_for(direction) { chosen.map(str::to_string) } else { kept_device(direction, &choice) }
+            let named = chosen.is_some_and(|device| system_of(device).is_none());
+            if chosen == before.device_for(direction) {
+                chosen.map(str::to_string)
+            } else if named && direction == Direction::Output && device_id.starts_with(JACK_PORTS) {
+                // The interface the output was wired to: looked up again, its name could mean another.
+                Some(device_id.to_string())
+            } else {
+                kept_device(direction, &choice)
+            }
         };
         let by_id = |kept: AudioConfig| AudioConfig { output: device(Direction::Output), input: device(Direction::Input), ..kept };
         let Some(forced) = crate::host::forced_host() else { return by_id(self) };
@@ -967,6 +976,15 @@ mod tests {
 
     /// With ALSA saved and `--audio-host jack`, a JACK interface applied in the window was kept
     /// with ALSA: the next run opened the ALSA default and the choice was lost.
+    #[test]
+    fn a_jack_output_given_by_name_is_kept_as_the_interface_it_was_wired_to() {
+        let output = |device: &str| AudioConfig { output: Some(device.into()), ..AudioConfig::default() };
+        let (before, wired) = (AudioConfig::default(), "jack-ports:Scarlett 2i2 USB");
+        assert_eq!(output("Scarlett").kept_with_its_system(&before, "JACK", wired), output(wired));
+        let buffer = AudioConfig { buffer_size: Some(256), ..output("Scarlett") };
+        assert_eq!(buffer.clone().kept_with_its_system(&output("Scarlett"), "JACK", wired), buffer, "nobody chose a device");
+    }
+
     #[test]
     fn a_device_chosen_under_a_forced_host_is_kept_with_that_host() {
         let some = |s: &str| Some(s.to_string());
