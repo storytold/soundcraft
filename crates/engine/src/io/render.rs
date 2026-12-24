@@ -267,15 +267,75 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     Ok(Some(nt))
 }
 
+/// `n` as a file name's stem. A name Windows keeps for a device (`AUX`, `CON`, `Aux.L`) gets a `_` in
+/// front: a file called `AUX.wav` is refused when the session that names it is opened.
 pub fn sanitize_name(n: &str) -> String {
+    let s = name_part(n);
+    // No longer than any other name, so it stays as it is when it is cleaned again.
+    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { format!("_{s}").chars().take(MAX_NAME_PART).collect() } else { s }
+}
+
+/// The name, without its extension, of the file for `track`'s stem of `song`. `AUX - Vocal` is an ordinary one,
+/// `Aux.L - Vocal` is a device's: it gets the song in brackets, which no other song's stem has.
+pub(crate) fn stem_name(song: &str, track: &str) -> String {
+    let (song, track) = (name_part(song), name_part(track));
+    let s = format!("{song} - {track}");
+    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { format!("({song}) - {track}") } else { s }
+}
+
+/// The most characters [`name_part`] keeps of a name.
+const MAX_NAME_PART: usize = 100;
+
+/// `n` as a later part of a file name (`Song - AUX.wav`), where a device's name is an ordinary word.
+pub fn name_part(n: &str) -> String {
     let s: String = n.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.') { c } else { '_' }).collect();
-    let s = s.trim().trim_start_matches('.').to_string();
-    if s.is_empty() { "untitled".into() } else { s.chars().take(100).collect() }
+    let s: String = s.trim().trim_start_matches('.').chars().take(MAX_NAME_PART).collect();
+    if s.is_empty() { "untitled".into() } else { s }
 }
 
 #[cfg(test)]
 mod name_tests {
     use super::*;
+
+    /// Saving a preset again under the name it got updates it, also when that name is as long as one can be.
+    #[test]
+    fn a_long_name_like_a_devices_stays_as_it_is_when_cleaned_again() {
+        let name = sanitize_name(&format!("AUX.{}", "x".repeat(200)));
+        assert!(name.starts_with("_AUX."), "{name}");
+        assert_eq!(sanitize_name(&name), name);
+    }
+
+    /// Songs named `AUX` and `_AUX` bounced into one folder don't take each other's stems.
+    #[test]
+    fn stems_of_a_song_named_like_a_device_have_names_of_their_own() {
+        for song in ["AUX", "Aux.L"] {
+            assert_ne!(stem_name(song, "Vocal"), stem_name(&format!("_{song}"), "Vocal"));
+        }
+        for song in ["AUX", "Aux.L", "Song"] {
+            let file = format!("{}.wav", stem_name(song, "NUL"));
+            assert_ne!(craft_docpath::classify(&file), craft_docpath::PathKind::Device, "{file}");
+        }
+    }
+
+    /// A track named for what it is, an aux, keeps its bounced audio when the session is opened again.
+    #[test]
+    fn audio_of_a_track_named_like_a_device_opens_again() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-device-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Song.scraft");
+        let mut s = Session::default();
+        let names = ["AUX", "con", "Aux.L", "COM1", "Auxiliary"];
+        for name in names {
+            let audio = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.5; 480]] };
+            add_source(&mut s, name, audio, None, FileFormat::Wav);
+        }
+        let mut e = Engine::new(s);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let missing = crate::io::open_session(&mut Engine::default(), &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(missing, Vec::<String>::new());
+        assert_eq!(sanitize_name("Auxiliary"), "Auxiliary", "only the reserved names change");
+    }
 
     #[test]
     fn a_midi_track_name_is_cut_to_a_length_that_can_be_drawn() {
