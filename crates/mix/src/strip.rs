@@ -7,8 +7,8 @@ use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::parts::Offered;
 use super::send_automation::{Clock, SignalAge};
 use super::{
-    AutoParam, BusId, ChannelFormat, MAX_CHANNELS, PanLaw, Plugin, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, Transport,
-    db_to_gain,
+    AutoParam, BusId, ChannelFormat, MAX_CHANNELS, PanLaw, Plugin, Range, Route, SampleSource, Samples, Session, SourceAudio, Track, TrackId,
+    TrackKind, Transport, db_to_gain,
 };
 use soundcraft_dsp::ParamAdmission;
 use soundcraft_model::{AutomationLane, INSTRUMENT_AUTO_SLOT};
@@ -160,6 +160,8 @@ pub(crate) struct Strip {
     pub(crate) instrument: Option<PluginSlot>,
     /// The pool audio handed to the instrument with `set_sample` (sample-playing instruments).
     pub(crate) sample: Option<Arc<SourceAudio>>,
+    /// What the instrument plays it from, held here too so that it is not freed when the instrument lets go of it.
+    pub(crate) sample_source: Option<Arc<dyn SampleSource>>,
     /// MIDI notes currently sounding on the instrument (pitch), for note-offs at stops/seek. Room
     /// for [`HELD_NOTES`] from the start, so the audio thread never grows it.
     pub(crate) held: Vec<u8>,
@@ -373,6 +375,7 @@ impl Strip {
         self.align.move_to(&mut room.align);
         self.align_pre.move_to(&mut room.align_pre);
         self.out_extra.move_to(&mut room.out_extra);
+        self.lfe.move_to(&mut room.lfe);
     }
 
     pub(crate) fn new() -> Self {
@@ -383,6 +386,7 @@ impl Strip {
             plugins: Vec::new(),
             instrument: None,
             sample: None,
+            sample_source: None,
             held: Vec::with_capacity(HELD_NOTES),
             live: LiveNotes::default(),
             chase: true,

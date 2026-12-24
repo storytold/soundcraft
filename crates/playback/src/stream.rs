@@ -1,6 +1,6 @@
 use super::callback::{AudioState, Fault, guarded_block};
 use super::load::{LoadMeter, LoadWindow};
-use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
+use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread, mpsc};
 
 /// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
 /// treats it like a stream that failed to build and tries the next configuration.
@@ -37,11 +37,11 @@ pub(crate) struct Opened {
 /// sent back to the player, which drops it after closing the editors.
 pub(crate) struct ReturnedOnDrop {
     state: Option<AudioState>,
-    back: Sender<AudioState>,
+    back: mpsc::Sender<AudioState>,
 }
 
 impl ReturnedOnDrop {
-    pub(crate) fn new(state: AudioState, back: Sender<AudioState>) -> ReturnedOnDrop {
+    pub(crate) fn new(state: AudioState, back: mpsc::Sender<AudioState>) -> ReturnedOnDrop {
         ReturnedOnDrop { state: Some(state), back }
     }
 

@@ -38,13 +38,14 @@ pub mod record;
 pub use devices::AudioConfig;
 pub use load::AudioLoad;
 
+use queue::{Sender, channel};
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
 use soundcraft_mix::{Auditions, Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
 use soundcraft_model::{LivePlugins, LiveSlot, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 #[cfg(test)]
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -63,6 +64,7 @@ pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 mod audition;
 mod callback;
 mod line;
+mod queue;
 mod stream;
 
 use callback::{AudioState, Fault, PublicationSlot, Side, take_meter_snapshot};
@@ -104,6 +106,11 @@ impl MeterSnapshot {
 }
 
 impl MeterSnapshot {
+    /// With room for a main mix in any format: the audio thread fills it in.
+    fn with_room() -> Self {
+        MeterSnapshot { main: StripMeter::with_channels(0), ..Default::default() }
+    }
+
     /// Fold one rendered block's meters in (max). Allocation-free once the tracks are known.
     fn accumulate(&mut self, main: &StripMeter, tracks: &HashMap<TrackId, StripMeter>) {
         self.main.accumulate(main);
@@ -228,7 +235,7 @@ impl Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
+            meters: Mutex::new(MeterSnapshot::with_room()),
             output_latency: latency::ReportedLatency::default(),
             audition: audition::AuditionQueue::default(),
         })
@@ -327,7 +334,7 @@ static STUCK_OPENS: std::sync::LazyLock<StuckOpens> = std::sync::LazyLock::new(S
 /// the thread does.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_open(open: impl FnOnce() -> Tried + Send + 'static) -> std::io::Result<(Receiver<Tried>, std::sync::Weak<()>)> {
-    let (answer, answered) = channel();
+    let (answer, answered) = mpsc::channel();
     let running = Arc::new(());
     let token = Arc::downgrade(&running);
     std::thread::Builder::new().name("soundcraft-audio-open".into()).spawn(move || {
@@ -535,7 +542,7 @@ impl Player {
             let (shared, fault, load) = (Shared::new(), Arc::default(), Arc::default());
             let (name, id) = ("Late device".to_string(), "late".to_string());
             // No callback has an audio state to hand back: the sender is gone already, so nobody waits for one.
-            let returned = channel().1;
+            let returned = mpsc::channel().1;
             Tried::Opened(Box::new(OpenOutput {
                 shared,
                 stream,
@@ -706,7 +713,7 @@ impl Player {
     ) -> Player {
         let rate = session.sample_rate.hz();
         // Handed back when the clock stops, like a stream's callback ([`ReturnedOnDrop`]).
-        let (back, returned) = channel();
+        let (back, returned) = mpsc::channel();
         let mut state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), session, f64::from(rate), gtx), back);
         let fault = Arc::new(Fault::default());
         let failed = Arc::clone(&fault);
@@ -780,7 +787,7 @@ impl Player {
             side,
             _stream: None,
             clock: None,
-            returned: channel().1,
+            returned: mpsc::channel().1,
             held: Mutex::new(None),
             device_name: "No audio device".into(),
             device_id: String::new(),
@@ -868,10 +875,17 @@ impl Player {
         self.side().capture_states_of(slots)
     }
 
+    /// Passes on the commands that found no room because the device stood still, as far as there is room now.
+    /// [`Player::idle`] does it too: this is for who waits for the callback's answer without calling that.
+    pub fn send_waiting(&self) {
+        self.tx.flush();
+    }
+
     /// Per-UI-frame housekeeping: drops retired instances and services hosted plugins and their
     /// editors (a CLAP plugin's new latency counts after the restart it gets here). Returns
     /// the parameter edits made in open editors since the last call.
     pub fn idle(&self) -> Vec<EditorEdit> {
+        self.send_waiting();
         let mut side = self.side();
         side.collect_garbage();
         let mut out = Vec::new();
@@ -1202,7 +1216,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
             let channels = usize::from(config.channels);
             let (tx, rx) = channel();
             let (gtx, grx) = channel();
-            let (back, returned) = channel();
+            let (back, returned) = mpsc::channel();
             let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(session), f64::from(rate), gtx), back);
             let fault = Arc::new(Fault::default());
             let load = Arc::new(load::LoadMeter::new(Some(host_name)));

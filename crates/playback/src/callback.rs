@@ -7,7 +7,7 @@ use super::{
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
 use soundcraft_dsp::offline::LiveKernel;
 use soundcraft_mix::{LiveMidi, Parts, PartsMaker, midi_port_bit, midi_thru};
-use soundcraft_model::TrackKind;
+use soundcraft_model::{ChannelFormat, TrackKind};
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
 /// How the audio output is doing, for the UI.
@@ -148,8 +148,8 @@ pub(crate) struct Publication {
     gone: Vec<TrackId>,
     old_session: Option<Arc<Session>>,
     old_mix: Option<MixEngine>,
-    old_pending: Option<Vec<Vec<f32>>>,
-    old_line: Option<line::Line>,
+    /// The callback's buffers for another main format, and what they replaced.
+    output: Option<(Vec<Vec<f32>>, line::Line)>,
     retired: Vec<Box<dyn Plugin>>,
     pub(crate) synced_retired: Vec<Box<dyn Plugin>>,
     /// What an earlier synchronization retired and could not hand back, because its slot was in use just then.
@@ -174,7 +174,7 @@ impl Publication {
         auditions: Option<Auditions>,
         ahead: Ahead,
     ) -> Self {
-        let Ahead { parts, mix, meters, slots } = ahead;
+        let Ahead { output, parts, mix, meters, slots } = ahead;
         Self {
             session: Some(session),
             instances,
@@ -182,8 +182,7 @@ impl Publication {
             auditions,
             old_session: None,
             old_mix: None,
-            old_pending: None,
-            old_line: None,
+            output,
             old_meters: Vec::with_capacity(gone.len().saturating_mul(2)),
             gone,
             retired: Vec::with_capacity(slots),
@@ -199,6 +198,8 @@ impl Publication {
 
 /// What is made ahead for the audio thread.
 struct Ahead {
+    /// When the main format changes.
+    output: Option<(Vec<Vec<f32>>, line::Line)>,
     parts: Option<Parts>,
     mix: Option<MixEngine>,
     /// Of the new tracks.
@@ -352,6 +353,10 @@ pub(crate) const MIDI_EVENTS: usize = 256;
 /// lost input for the ports concerned (see `capture_midi`).
 pub(crate) const MIDI_WAITING: usize = 2 * midi::INCOMING;
 
+fn new_output(channels: usize) -> (Vec<Vec<f32>>, line::Line) {
+    (vec![vec![0.0; BLOCK]; channels], line::Line::new(channels))
+}
+
 fn new_engine(sr: f32) -> MixEngine {
     let mut m = MixEngine::new(sr, BLOCK);
     m.midi = Vec::with_capacity(MIDI_EVENTS);
@@ -425,7 +430,7 @@ impl AudioState {
             before_commands: None,
             #[cfg(test)]
             before_capture: None,
-            unsent: MeterSnapshot::default(),
+            unsent: MeterSnapshot::with_room(),
             #[cfg(test)]
             forget_shared: Vec::new(),
             meters_due: Vec::with_capacity(soundcraft_mix::MAX_OFFERS),
@@ -657,8 +662,13 @@ impl AudioState {
         self.mix.unload_from(&publication.failed);
         let nch = main_channels(&self.session);
         if self.pending.len() != nch || layout_changed {
-            publication.old_pending = Some(std::mem::replace(&mut self.pending, vec![vec![0.0; BLOCK]; nch]));
-            publication.old_line = Some(std::mem::replace(&mut self.line, line::Line::new(nch)));
+            // The control thread made them, unless this state started with another format than it knew of.
+            let (pending, line) = publication.output.get_or_insert_with(|| new_output(nch));
+            if pending.len() != nch {
+                (*pending, *line) = new_output(nch);
+            }
+            std::mem::swap(&mut self.pending, pending);
+            std::mem::swap(&mut self.line, line);
             self.drop_waiting();
         }
         self.fold = fold_gains(&self.session);
@@ -1636,6 +1646,8 @@ pub(crate) struct Side {
     /// The maker and the tracks from before that one, which brought no hosted plugin. An edit that changes the
     /// structure takes its place with parts made from these, or they would pile up while no callback comes.
     before: Option<(PartsMaker, HashSet<TrackId>)>,
+    /// The main format of the session last sent.
+    sent_format: Option<ChannelFormat>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
     /// What the engine holds after that session, to make ahead what the next one needs.
@@ -1665,6 +1677,7 @@ impl Side {
             publications: Vec::new(),
             coalescible: None,
             before: None,
+            sent_format: None,
             tracks: HashSet::new(),
             maker: PartsMaker::default(),
             may_retire: 0,
@@ -1878,13 +1891,15 @@ impl Side {
         }
         // If the previous slot had already been consumed, it cannot be replaced.
         let (parts, mut maker) = ahead.unzip();
-        self.fit_room(maker.as_mut());
+        Self::fit_room(self.publications.len(), maker.as_mut());
         if self.publications.is_empty() {
             self.may_retire = 0;
         }
         self.may_retire = self.may_retire.max(self.maker.plugins()).saturating_add(plan.instances.len());
         let replaceable = plan.handles.is_empty() && plan.rate == self.rate;
+        let format = session.main_format();
         let ahead = Ahead {
+            output: (self.sent_format != Some(format)).then(|| new_output(main_channels(&session))),
             parts,
             mix: ((plan.rate - self.rate).abs() > 0.5).then(|| {
                 let mut mix = new_engine(plan.rate);
@@ -1905,14 +1920,16 @@ impl Side {
         let maker = maker.unwrap_or_else(|| self.maker.clone());
         let before = (std::mem::replace(&mut self.maker, maker), std::mem::replace(&mut self.tracks, tracks));
         self.before = replaceable.then_some(before);
+        self.sent_format = Some(format);
         self.coalescible = Some(Arc::downgrade(&slot));
         self.publications.push(slot);
         true
     }
 
     /// The engine may have as many offers waiting as it keeps, and refuse the next one with its larger tables.
-    fn fit_room(&self, maker: Option<&mut PartsMaker>) {
-        if self.publications.len() >= soundcraft_mix::MAX_OFFERS
+    /// `before` is how many publications go before the one the maker is for.
+    fn fit_room(before: usize, maker: Option<&mut PartsMaker>) {
+        if before >= soundcraft_mix::MAX_OFFERS
             && let Some(maker) = maker
         {
             maker.forget_room();
@@ -1929,15 +1946,16 @@ impl Side {
             return false;
         }
         let (parts, mut made) = maker.parts(session, self.rate, BLOCK, &[], &[]).unzip();
-        self.fit_room(made.as_mut());
+        Self::fit_room(self.publications.len().saturating_sub(1), made.as_mut());
         let made = made.unwrap_or_else(|| maker.clone());
         let gone = had.difference(tracks).copied().collect();
         let may_retire = self.may_retire.max(self.maker.plugins());
-        let ahead = Ahead { parts, mix: None, meters: new_meters(session, had, &made), slots: may_retire };
+        let ahead = Ahead { output: None, parts, mix: None, meters: new_meters(session, had, &made), slots: may_retire };
         let mut next = Publication::new(Arc::clone(session), Vec::new(), Vec::new(), gone, auditions, ahead);
         // What it replaces is dropped here, once the slot is free again.
         let Some(mut pending) = lock_if_free(&slot).filter(|p| same(p)) else { return false };
         next.auditions = next.auditions.or_else(|| pending.auditions.take());
+        next.output = pending.output.take();
         std::mem::swap(&mut *pending, &mut next);
         drop(pending);
         self.may_retire = may_retire;
