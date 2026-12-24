@@ -404,3 +404,27 @@ fn a_choice_in_the_plugins_window_comes_back_with_the_first_turn_of_a_knob() {
     assert_eq!(live(&app), [1.5f64, 1.0].into_iter().flat_map(f64::to_le_bytes).collect::<Vec<_>>());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// As above, with a fader moved after the knob and nothing saved: Redo brings the choice back, and the fader's step keeps it.
+#[test]
+fn a_choice_in_the_plugins_window_stays_with_the_steps_after_the_knob() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-plugin-window-steps-after-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    let vox = app.engine.session().tracks[0].id;
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    next_frame(&app);
+    window_at(&app, vox, 0.5, 1.0);
+    app.run("mix.insert_param", json!({"track": "Vox", "slot": "a", "param": "7", "value": 1.5})).unwrap();
+    next_frame(&app);
+    window_at(&app, vox, 1.5, 1.0);
+    app.run("mix.volume", json!({"track": "Vox", "db": -3.0})).unwrap();
+    next_frame(&app);
+    for id in ["edit.undo", "edit.undo", "edit.undo", "edit.redo", "edit.redo", "edit.redo"] {
+        app.run(id, json!({})).unwrap();
+        next_frame(&app);
+    }
+    assert_eq!(live(&app)[8..], 1.0f64.to_le_bytes());
+    let _ = std::fs::remove_dir_all(&dir);
+}
