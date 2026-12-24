@@ -1058,6 +1058,7 @@ impl WavSink {
             super::make_dir(&large.dir)?
         }
         let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or(name);
+        let taken: &dyn Fn(&str) -> bool = &|file| taken(file) || large.named.contains(&super::fold_case(file));
         let (path, f) = if large.owner_only {
             // In a folder of its own, which is removed once nothing needs it any more.
             let folder = super::unsaved::new_folder(&large.dir)?;
@@ -1178,7 +1179,7 @@ fn decode_streaming(
                     continue;
                 }
                 // Too long to hold: write what is held so far, and the rest after it.
-                let mut s = WavSink::create(large, name, from, rate, width, &|file| large.named.contains(&super::fold_case(file)))?;
+                let mut s = WavSink::create(large, name, from, rate, width, &|_| false)?;
                 let so_far = std::mem::take(&mut held);
                 let r = s.push_chunked(&so_far, &large.cancel);
                 drop(so_far);
