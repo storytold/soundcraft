@@ -216,8 +216,9 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
         return Ok(());
     }
     // Per-clip effect, elastic and saved-performance settings describe the whole clip,
-    // so a piece can't carry them.
-    if s.midi_originals.contains_key(&c.id.0) || s.edit.values.keys().chain(s.edit.flags.iter()).any(|key| metadata_suffix(key, c.id).is_some()) {
+    // so a piece can't carry them. The tempo of its audio is the same for every piece.
+    let whole_only = |key: &String| metadata_suffix(key, c.id).is_some_and(|key| !key.starts_with("clip.bpm."));
+    if s.midi_originals.contains_key(&c.id.0) || s.edit.values.keys().chain(s.edit.flags.iter()).any(whole_only) {
         return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be copied or split safely"));
     }
     Ok(())
@@ -599,7 +600,8 @@ fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget)
     let (points, bytes, metadata) = clip_cost(s, c)?;
     let touched = if shuffle { end > destination.start && c.start < limit } else { c.range().overlaps(&destination) };
     // The clip stays once; a touched one may be split into two pieces. Its metadata is already in
-    // the budget's starting count (a split piece carries none), so only the copies add metadata.
+    // the budget's starting count, so only the copies add metadata. (A split piece carries its
+    // tempo at most, which `map_metadata` counts.)
     let pieces = if touched { 2 } else { 1 };
     budget.charge(pieces, points.saturating_mul(pieces), bytes.saturating_mul(pieces), 0, 1)?;
     if let Some(piece) = c.range().intersect(&range) {
