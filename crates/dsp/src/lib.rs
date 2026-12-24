@@ -303,6 +303,10 @@ pub trait Plugin: Send {
     /// so it may allocate, block and re-activate the plugin, and it may change what `latency()`
     /// reports; callers read `latency()` again afterwards.
     fn idle(&mut self) {}
+    /// How many times [`Plugin::idle`] has restarted the plugin (CLAP). It starts anew each time.
+    fn restarts(&self) -> usize {
+        0
+    }
     /// How long the output keeps ringing after the input stops, in samples.
     fn tail_samples(&self) -> usize {
         0

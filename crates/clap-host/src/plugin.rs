@@ -49,6 +49,8 @@ pub struct ClapPlugin {
     latency: usize,
     /// What the last `prepare` was asked for, to restart the plugin the same way.
     prepared: Option<(f32, usize, usize)>,
+    /// How many times `idle` restarted it.
+    restarts: usize,
     steady: i64,
     transport: Option<Transport>,
 }
@@ -74,6 +76,7 @@ impl ClapPlugin {
             max_block: 0,
             latency: 0,
             prepared: None,
+            restarts: 0,
             steady: 0,
             transport: None,
         }
@@ -438,11 +441,16 @@ impl Plugin for ClapPlugin {
         if self.inst.state().restart.swap(false, Ordering::Relaxed) {
             if let Some((sr, mb, ch)) = self.prepared {
                 self.prepare(sr, mb, ch);
+                self.restarts = self.restarts.saturating_add(1);
             }
         } else if self.inst.is_active() && self.inst.state().latency_changed.swap(false, Ordering::Relaxed) {
             self.inst.refresh_latency();
             self.latency = self.inst.latency() as usize;
         }
+    }
+
+    fn restarts(&self) -> usize {
+        self.restarts
     }
 
     fn set_transport(&mut self, transport: &Transport) {
