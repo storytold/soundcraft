@@ -233,6 +233,7 @@ impl SoundApp {
         if !releasing_audition && let Some(result) = bounce::publication_command(self, id) {
             return result;
         }
+        self.finish_picks_for(id);
         // A command that names a plugin needs to know it, and answers with how it went: it waits for the plugin's try. The
         // window's own picks come here only after it (`pick_tried`).
         let _wait =

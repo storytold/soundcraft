@@ -1,5 +1,6 @@
 use super::strip::strip_channels;
 use super::{Plugin, SampleSource, Session, TrackId, main_channels};
+use soundcraft_dsp::load_turn;
 use soundcraft_model::{Insert, SourceId};
 use std::sync::Arc;
 
@@ -58,15 +59,31 @@ impl Drop for TryWaiting {
     }
 }
 
-/// Whether a helper process is trying hosted plugin `id` now, before its first use here.
+/// Whether a helper process is trying hosted plugin `id` now, before its first use here, or that went well and it waits
+/// for its turn to load ([`load_turn`]).
 pub fn plugin_trying(id: &str) -> bool {
-    is_third_party(id) && (soundcraft_clap_host::trying(id) || soundcraft_vst3_host::trying(id))
+    is_third_party(id) && (soundcraft_clap_host::trying(id) || soundcraft_vst3_host::trying(id) || load_turn::is_put_off(id))
 }
 
 /// How many hosted plugins are being tried now, and how many tries ended since the program started.
 pub fn plugin_tries() -> (usize, u64) {
     let (clap, vst3) = (soundcraft_clap_host::tries(), soundcraft_vst3_host::tries());
-    (clap.0 + vst3.0, clap.1 + vst3.1)
+    let turns = load_turn::counts();
+    (clap.0 + vst3.0 + turns.0, clap.1 + vst3.1 + turns.1)
+}
+
+/// Loads the next hosted plugin that waits for its turn, on the window's thread. Whether any still wait.
+pub fn load_put_off_plugin() -> bool {
+    while !load_turn::used_up()
+        && let Some(id) = load_turn::next()
+    {
+        if soundcraft_clap_host::plugin_info(&id).is_none() {
+            soundcraft_vst3_host::plugin_info(&id);
+        }
+        // Also when it is gone by now, or another thread loaded it.
+        load_turn::done(&id);
+    }
+    load_turn::next().is_some()
 }
 
 /// Whether a hosted plugin can parse parameter text on this thread. CLAP and VST3 parsers are

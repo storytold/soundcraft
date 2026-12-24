@@ -137,6 +137,7 @@ impl SoundApp {
             waiting_picks: Vec::new(),
             tries_ended: 0,
             player_due: false,
+            loading_plugins: None,
             reopening: Vec::new(),
             pending_editors: Vec::new(),
             drag_origin: None,
@@ -291,6 +292,7 @@ impl SoundApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         let _language = crate::localization::enter(self.ui.language);
         let _no_wait = soundcraft_mix::TryWaiting::set(false);
+        soundcraft_dsp::load_turn::begin();
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
@@ -390,6 +392,7 @@ impl SoundApp {
                 p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
             }
         }
+        self.note_loading_plugins(ctx);
         // After the player has the session as it is now: the plugin states a late output takes
         // over are read from the player's instances and stored by track and slot, so they must
         // be the instances of the plugins the session has there, not of ones just replaced.
@@ -461,6 +464,10 @@ impl SoundApp {
             }
         });
         self.release_agent_input();
+        // Drawing may have asked for a plugin that now waits for its turn.
+        if soundcraft_dsp::load_turn::next().is_some() {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn ui_pass(&mut self, ui: &mut egui::Ui) {

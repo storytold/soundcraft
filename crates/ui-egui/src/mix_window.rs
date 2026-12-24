@@ -41,10 +41,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // The Edit window's status line is not on screen here, so a status (a warning or an error) shows here too.
     // A long one (a long file name) wraps, so a narrow window shows it, up to three lines: the
     // strips stay in view, and all of it is on hover.
-    if !app.ui.status.is_empty() {
+    let status = app.status_shown();
+    if !status.is_empty() {
         let t = Tokens::current();
         let wrap = (ui.available_width() - 20.0).max(40.0);
-        let galley = crate::edit_window::status_galley(ui, &app.ui.status, wrap, 3);
+        let galley = crate::edit_window::status_galley(ui, &status, wrap, 3);
         let height = (galley.size().y + 8.0).max(22.0);
         egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
             let r = ui.max_rect();

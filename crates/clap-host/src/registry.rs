@@ -974,6 +974,12 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
         lock().fail(id, &desc.path, &e);
         return Err(e);
     }
+    // On a thread that must not stand still, one plugin's code runs per turn.
+    if !known && !crate::isolated::waits() && soundcraft_dsp::load_turn::used_up() {
+        soundcraft_dsp::load_turn::put_off(id);
+        return Err(ClapError::Trying(id.to_string()));
+    }
+    soundcraft_dsp::load_turn::take(id);
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
     let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(plugin_id));

@@ -63,7 +63,7 @@ pub fn hosted_plugin_name(id: &str) -> String {
 /// known.
 pub fn no_plugin(id: &str) -> String {
     if soundcraft_mix::plugin_trying(id) {
-        return format!("cannot use plugin `{id}` yet: it is being tried in a separate process before its first use");
+        return format!("cannot use plugin `{id}` yet: it is still being tried or loaded before its first use");
     }
     soundcraft_clap_host::failure_reason(id)
         .or_else(|| soundcraft_vst3_host::failure_reason(id))

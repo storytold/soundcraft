@@ -135,6 +135,18 @@ mod hostwin;
 #[path = "ffi/hostwin/other.rs"]
 mod hostwin;
 
+/// Ends this process at once. Not with `exit`: that would run the exit code of the plugin, which may hang.
+pub(crate) fn end_now() -> ! {
+    // `abort` counts as a crash on Windows, which then writes a report, and holds the process for as long as that takes.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: no pointers are passed, and the pseudo handle of this process is always valid and is not closed.
+        unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+    }
+    std::process::abort()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

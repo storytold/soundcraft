@@ -1311,6 +1311,43 @@ fn a_plugin_that_was_being_tried_is_made_the_next_time() {
     assert!(side.prepare(&s, &gens).is_empty(), "and then kept");
 }
 
+/// Opening a session full of plugins makes one of them per turn of the window's thread. What the user puts in or
+/// changes meanwhile isn't put off.
+#[test]
+fn a_session_full_of_plugins_is_loaded_one_plugin_per_turn() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let mut side = Side::new(48_000.0, channel().1);
+    (side.by_turns, side.replaced) = (true, true);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    for slot in 0..3 {
+        s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    }
+    let gens = StateGenerations::new();
+    let mut made = Vec::new();
+    for _ in 0..3 {
+        soundcraft_dsp::load_turn::begin();
+        made.push(side.prepare(&s, &gens).len());
+        assert!(side.prepare(&s, &gens).is_empty(), "not another one in the same turn");
+    }
+    assert_eq!((made, side.waiting.len()), (vec![1, 1, 1], 0));
+    for slot in 3..5 {
+        s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    }
+    soundcraft_dsp::load_turn::begin();
+    assert_eq!(side.prepare(&s, &gens).len(), 2, "new ones are made at once");
+    s.track_mut(t).unwrap().format = ChannelFormat::Stereo;
+    soundcraft_dsp::load_turn::begin();
+    assert_eq!(side.prepare(&s, &gens).len(), 5, "live ones are replaced at once");
+    // Another session with the same plugins in the same slots.
+    side.replaced = true;
+    let gens = (0..5).map(|slot| ((t, slot), 1)).collect();
+    soundcraft_dsp::load_turn::begin();
+    assert_eq!(side.prepare(&s, &gens).len(), 1);
+    assert_eq!(side.waiting.len(), 4);
+}
+
 /// A slot given a new state whose new instance can't be made: the audio thread, which still runs
 /// an instance of the same plugin there, is told to stop playing it.
 #[test]

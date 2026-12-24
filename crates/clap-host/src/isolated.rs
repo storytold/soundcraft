@@ -506,8 +506,7 @@ fn end_with_the_app() {
                 match wait_readable(&input, Duration::from_millis(500)) {
                     Ok(false) => {}
                     Ok(true) if matches!(input.read(&mut [0u8; 16]), Ok(n) if n > 0) => {}
-                    // Not `exit`: that would run the exit code of the plugin, which may hang.
-                    _ => std::process::abort(),
+                    _ => crate::ffi::end_now(),
                 }
             }
         };
@@ -678,6 +677,11 @@ thread_local! {
 /// Whether this thread waits for a plugin that is being tried; returns what it was. Every thread does until told otherwise.
 pub(crate) fn set_waiting(on: bool) -> bool {
     WAITS.replace(on)
+}
+
+/// Whether this thread waits ([`set_waiting`]).
+pub(crate) fn waits() -> bool {
+    WAITS.get()
 }
 
 /// Whether a helper is trying plugin `id` now.

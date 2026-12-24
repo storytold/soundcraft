@@ -576,6 +576,8 @@ pub(crate) struct WaitingPick {
     pub epoch: u64,
     /// The newest Undo step then ([`Engine::newest_step`]).
     pub step: Option<std::sync::Arc<soundcraft_model::Session>>,
+    /// Not a pick, but a render started after one, which waits for its plugin.
+    pub render: bool,
     pub run: Box<dyn FnOnce(&mut SoundApp)>,
 }
 
@@ -788,6 +790,8 @@ pub struct SoundApp {
     pub(crate) tries_ended: u64,
     /// The player gets the session again though it didn't change: a plugin it was missing can be made now.
     pub(crate) player_due: bool,
+    /// How many of the player's plugins are loaded and how many there are to load, while some aren't yet.
+    pub(crate) loading_plugins: Option<(usize, usize)>,
     /// Plugin editors a loaded preset closes, to open again.
     pub(crate) reopening: Vec<DeferredOpen>,
     /// Slots whose window was shown before the audio engine had their plugin's instance: the

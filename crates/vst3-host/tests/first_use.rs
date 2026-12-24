@@ -99,6 +99,22 @@ fn a_window_goes_on() {
     assert_eq!(host::failure_reason(&synth), None, "and what the last try said is gone");
 }
 
+/// A thread that takes turns loads one new plugin in each.
+fn a_window_takes_turns() {
+    let (gain, synth) = start();
+    host::rescan();
+    host::set_waiting(false);
+    soundcraft_dsp::load_turn::begin();
+    assert!(host::plugin_info(&gain).is_none() && host::plugin_info(&synth).is_none());
+    while host::trying(&gain) || host::trying(&synth) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(host::plugin_info(&gain).is_some());
+    assert!(host::plugin_info(&synth).is_none() && soundcraft_dsp::load_turn::is_put_off(&synth));
+    soundcraft_dsp::load_turn::begin();
+    assert!(host::plugin_info(&synth).is_some() && !soundcraft_dsp::load_turn::is_put_off(&synth));
+}
+
 /// Has a plugin tried that hangs, until this process is killed.
 fn a_plugin_hangs() {
     let (gain, _) = start();
@@ -133,7 +149,10 @@ fn a_killed_app_leaves_no_helper(dir: &Path, cache: &Path) {
 
 fn app(case: &str, dir: &Path, cache: &Path) -> Command {
     let mut app = Command::new(std::env::current_exe().expect("test binary"));
-    app.arg(case).env("FIXTURE_DIR", dir).env("CACHE", cache).env("PLUGIN_FIXTURE_LOG", cache.join("made.log")).env("PLUGIN_FIXTURE_CRASH", "1");
+    app.arg(case).env("FIXTURE_DIR", dir).env("CACHE", cache).env("PLUGIN_FIXTURE_LOG", cache.join("made.log"));
+    if case != "a-window-takes-turns" {
+        app.env("PLUGIN_FIXTURE_CRASH", "1");
+    }
     app
 }
 
@@ -181,6 +200,7 @@ fn main() {
         Some("third-launch") => third_launch(),
         Some("after-an-update") => after_an_update(),
         Some("a-window-goes-on") => a_window_goes_on(),
+        Some("a-window-takes-turns") => a_window_takes_turns(),
         Some("a-plugin-hangs") => a_plugin_hangs(),
         _ => {
             let cache = std::env::temp_dir().join(format!("soundcraft-vst3-first-use-{}", std::process::id()));
@@ -192,6 +212,7 @@ fn main() {
             touch(&dir);
             launch("after-an-update", &dir, &cache);
             launch("a-window-goes-on", &dir, &cache);
+            launch("a-window-takes-turns", &dir, &cache);
             touch(&dir);
             a_killed_app_leaves_no_helper(&dir, &cache);
             let _ = std::fs::remove_dir_all(&cache);

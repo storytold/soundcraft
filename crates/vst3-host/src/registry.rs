@@ -1045,6 +1045,12 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
         lock().fail(id, &desc.path, &e);
         return Err(e);
     }
+    // On a thread that must not stand still, one plugin's code runs per turn.
+    if !known && !crate::isolated::waits() && soundcraft_dsp::load_turn::used_up() {
+        soundcraft_dsp::load_turn::put_off(id);
+        return Err(Vst3Error::Trying(id.to_string()));
+    }
+    soundcraft_dsp::load_turn::take(id);
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
     let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
