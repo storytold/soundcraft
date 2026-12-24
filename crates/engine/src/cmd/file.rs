@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let path = str_param(p, "path").ok_or_else(|| bad("session.open", "`path` required"))?.to_string();
             // Root confinement first, so a path outside the read root is refused as such (craft-contrib automation roots).
             crate::file_access::check_read(&path).map_err(|err| bad("session.open", err))?;
-            if e.is_dirty() && !bool_or(p, "replace", false) {
+            if e.is_dirty() && !cmd::flag_param(p, "session.open", "replace")? {
                 return Err(bad("session.open", "the open session has unsaved changes: pass `replace: true` to discard them"));
             }
             let missing = crate::io::open_session(e, &path)?;
