@@ -542,8 +542,9 @@ pub fn save_ahead(
 ) -> Option<crate::io::SaveAhead> {
     let own = if id == "session.save" { e.path.as_deref() } else { None };
     let path = str_param(p, "path").or(own)?;
-    refuse_replacing(e, id, &crate::io::session_file(path), p).ok()?;
-    crate::io::SaveAhead::new(&e.session_arc(), path, id != "session.save_copy", at_least, skip)
+    let file = crate::io::session_file(path);
+    refuse_replacing(e, id, &file, p).ok()?;
+    crate::io::SaveAhead::new(&e.session_arc(), path, id != "session.save_copy", at_least, skip, &crate::io::named_files(e, &file))
 }
 
 /// Saves the session at `path`. `warning` says what could not be saved with it.

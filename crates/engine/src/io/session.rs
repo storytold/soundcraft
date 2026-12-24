@@ -86,18 +86,18 @@ fn past_sessions_beside<'a>(e: &'a mut Engine, file: &'a Path) -> impl Iterator<
     e.past_sessions().filter(|doc| doc.folder.as_deref().zip(file.parent()).is_some_and(|(a, b)| super::same_path(a, b)))
 }
 
-/// The audio files, by the path a session names them with, that Undo and Redo can bring back to the
-/// session file `file` and that aren't there any more: its folder was moved, say.
-fn gone_files(e: &mut Engine, file: &Path) -> std::collections::HashSet<String> {
-    let mut found = std::collections::HashMap::new();
-    for doc in past_sessions_beside(e, file) {
-        for src in doc.sources.iter().filter(|src| saved_here(src)) {
-            if !found.contains_key(&src.path) {
-                found.insert(src.path.clone(), file.parent().is_some_and(|dir| super::file_found(dir.join(&src.path))));
-            }
-        }
-    }
-    found.into_iter().filter(|(_, found)| !found).map(|(path, _)| path).collect()
+/// The audio files, by the path a session names them with, of the session file `file`: those of the open
+/// session and those Undo and Redo can bring back, on disk or not.
+pub(crate) fn named_files(e: &Engine, file: &Path) -> std::collections::HashSet<String> {
+    let beside = |s: &&Session| s.folder.as_deref().zip(file.parent()).is_some_and(|(a, b)| super::same_path(a, b));
+    let docs = std::iter::once(e.session()).chain(e.kept_docs()).filter(beside);
+    docs.flat_map(|s| s.sources.iter().filter(|src| saved_here(src)).map(|src| src.path.clone())).collect()
+}
+
+/// The [`named_files`] that aren't there any more: the session's folder was moved, say.
+fn gone_files(e: &Engine, file: &Path) -> std::collections::HashSet<String> {
+    let there = |path: &String| file.parent().is_some_and(|dir| super::file_found(dir.join(path)));
+    named_files(e, file).into_iter().filter(|path| !there(path)).collect()
 }
 
 /// The names of the files `gone` were free for the save at `file` to give to other audio, and one
@@ -674,6 +674,95 @@ mod save_tests {
         assert_eq!(levels(&e), [Some(0.25), Some(0.5)]);
         save_session(&mut e, &path).unwrap();
         assert_eq!(levels(&reopen(&path)), [Some(0.25), Some(0.5)]);
+    }
+
+    /// Three files of one name, the first one no longer used, in a session whose folder was moved: the names the
+    /// audio written ahead gets are not those the other clips have.
+    #[test]
+    fn a_save_written_ahead_into_a_moved_folder_keeps_each_clips_audio() {
+        let dir = Scratch::new("moved-ahead");
+        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        for level in [0.25f32, 0.5, 0.75] {
+            let s = e.session_mut();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 4_800]] };
+            let src = add_source(s, "Vox", audio, None, FileFormat::Wav);
+            let id = s.new_clip_id();
+            crate::edit::place_clip(s, t, Clip::audio(id, "Vox", src, 0, 0, 4_800));
+        }
+        save_session(&mut e, &path).unwrap();
+        let (track, source) = (e.session().tracks[0].id.0, e.session().sources[0].id.0);
+        e.execute("track.delete", &json!({"tracks": [track]})).unwrap();
+        e.execute("clip.clear", &json!({"sources": [source], "with_clips": true})).unwrap();
+        std::fs::rename(dir.0.join("Song"), dir.0.join("Moved")).unwrap();
+        let ahead = crate::cmd::save_ahead(&e, "session.save", &json!({}), 0, &[]).expect("there is audio to write ahead");
+        ahead.run().unwrap();
+        e.offer_saved(&ahead);
+        save_session(&mut e, &path).unwrap();
+        let back = reopen(&path);
+        let s = back.session();
+        let clips = s.tracks.iter().flat_map(|t| t.clips());
+        let levels: Vec<_> = clips.map(|c| s.pool.get(c.source().unwrap()).unwrap().buffer.channels[0][0]).collect();
+        assert_eq!(levels, [0.5, 0.75]);
+    }
+
+    /// The drive is away while the audio is written ahead: nothing was written, so nothing has to be written again.
+    #[test]
+    fn a_copy_ahead_that_wrote_nothing_leaves_the_audio_saved() {
+        let dir = Scratch::new("drive-away-ahead");
+        let (drive, away) = (dir.0.join("Drive"), dir.0.join("Away"));
+        let path = drive.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path).unwrap();
+        std::fs::rename(&drive, &away).unwrap();
+        std::fs::write(&drive, "no folder can be made here").unwrap();
+        let ahead = crate::cmd::save_ahead(&e, "session.save", &json!({}), 0, &[]).expect("there is audio to write ahead");
+        assert!(ahead.run().is_err());
+        std::fs::remove_file(&drive).unwrap();
+        std::fs::rename(&away, &drive).unwrap();
+        assert!(!e.session().sources[0].unsaved, "its file is back, and nothing took its name");
+    }
+
+    /// Three files of one name in a session whose folder was moved, the first one no longer used, and a save
+    /// that is cancelled once its audio is written. Gives the levels the clips have after the next save.
+    fn levels_after_a_cancelled_save(tag: &str, undo: bool) -> Vec<Option<f32>> {
+        let dir = Scratch::new(tag);
+        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        let mut tracks = Vec::new();
+        for level in [0.25f32, 0.5, 0.75] {
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 4_800]] };
+            let file = dir.0.join(format!("{level}/Vox.wav"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let options = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+            std::fs::write(&file, craft_audio::encode(&audio, &options).unwrap()).unwrap();
+            tracks.push(e.execute("file.import_audio", &json!({"path": file})).unwrap()["imported"][0]["track"].clone());
+        }
+        save_session(&mut e, &path).unwrap();
+        let source = e.session().sources[0].id;
+        e.execute("track.delete", &json!({"tracks": [tracks[0]]})).unwrap();
+        e.execute("clip.clear", &json!({"sources": [source.0], "with_clips": true})).unwrap();
+        std::fs::rename(dir.0.join("Song"), dir.0.join("Moved")).unwrap();
+        // Cancel: the audio is written, the save itself never runs.
+        let ahead = crate::cmd::save_ahead(&e, "session.save", &json!({}), 0, &[]).expect("there is audio to write ahead");
+        ahead.run().unwrap();
+        e.drop_offered_saves();
+        assert!(!undo || (e.undo() && e.undo()));
+        save_session(&mut e, &path).unwrap();
+        let back = reopen(&path);
+        let s = back.session();
+        s.tracks.iter().flat_map(|t| t.clips()).map(|c| Some(s.pool.get(c.source()?)?.buffer.channels[0][0])).collect()
+    }
+
+    #[test]
+    fn a_save_cancelled_in_a_moved_folder_keeps_each_clips_audio() {
+        assert_eq!(levels_after_a_cancelled_save("moved-cancel", false), [Some(0.5), Some(0.75)]);
+    }
+
+    #[test]
+    fn undo_after_a_save_cancelled_in_a_moved_folder_keeps_each_clips_audio() {
+        assert_eq!(levels_after_a_cancelled_save("moved-cancel-undo", true), [Some(0.25), Some(0.5), Some(0.75)]);
     }
 
     /// Two sources can share one file: neither has its audio written again after an Undo while the

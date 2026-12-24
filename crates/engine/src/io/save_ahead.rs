@@ -17,9 +17,16 @@ pub(crate) struct Follow {
     /// Frames of the files done, and of the one being written.
     done: AtomicU64,
     at: AtomicU64,
+    /// The files the session, Undo and Redo name ([`super::named_files`]), as [`super::fold_case`] gives them.
+    named: std::collections::HashSet<String>,
 }
 
 impl Follow {
+    /// Whether `name` stays with the audio that has it, also while its file is missing.
+    pub(super) fn keeps(&self, name: &str) -> bool {
+        self.named.contains(&super::fold_case(&format!("Audio Files/{name}")))
+    }
+
     pub(super) fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
@@ -72,8 +79,16 @@ pub struct SaveAhead {
 
 impl SaveAhead {
     /// The audio saving `session` to `path` writes, without `skip`. `None` when that is less than
-    /// `at_least` bytes, and when the session can't be saved there: the save says why.
-    pub(crate) fn new(session: &Arc<Session>, path: &str, plays: bool, at_least: u64, skip: &[Weak<SourceAudio>]) -> Option<SaveAhead> {
+    /// `at_least` bytes, and when the session can't be saved there: the save says why. No audio gets the name of
+    /// a missing file that is in `named`.
+    pub(crate) fn new(
+        session: &Arc<Session>,
+        path: &str,
+        plays: bool,
+        at_least: u64,
+        skip: &[Weak<SourceAudio>],
+        named: &std::collections::HashSet<String>,
+    ) -> Option<SaveAhead> {
         let plan = plan_save(session, path, false).ok()?;
         let rate = session.sample_rate.hz();
         let mut audio = plan.pending;
@@ -89,7 +104,7 @@ impl SaveAhead {
             plays,
             opened: Mutex::default(),
             frames: 0,
-            follow: Follow::default(),
+            follow: Follow { named: named.iter().map(|path| super::fold_case(path)).collect(), ..Follow::default() },
         };
         ahead.frames = ahead.audio.iter().fold(0u64, |n, (_, a, _)| {
             let frames = soundcraft_mix::source_frames(a) as u64;

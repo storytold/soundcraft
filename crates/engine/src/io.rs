@@ -52,13 +52,21 @@ pub use render::{commit_track, consolidate, merge_to_stereo, refuse_longer, rend
 use save_ahead::Follow;
 /// Nothing is written ahead of a save in the browser.
 #[cfg(target_arch = "wasm32")]
-enum Follow {}
+pub(crate) enum Follow {}
+#[cfg(target_arch = "wasm32")]
+impl Follow {
+    fn keeps(&self, _: &str) -> bool {
+        match *self {}
+    }
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub use save_ahead::{SaveAhead, SavedAudio};
 #[cfg(test)]
 pub(crate) use session::STREAMS_OPENED;
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use session::named_files;
 pub(crate) use session::{SourceReader, cut_short, frames_to_save, linked, open_session_linked, save_session_warned};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
@@ -1982,11 +1990,15 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// holds exactly these bytes, so saving never replaces audio; returns the name and whether it was
 /// written. Where the automation roots allow writing in `dir` but not reading (only a write root),
 /// an existing file is never compared, so each save writes a new numbered WAV.
-pub(crate) fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
+/// A name `follow` keeps isn't free when its file is missing.
+pub(crate) fn store_wav(dir: &Path, stem: &str, bytes: &[u8], follow: Option<&Follow>) -> Result<(String, bool)> {
     use std::io::Write;
     for k in 0..10_000u32 {
         let name = if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
         let path = dir.join(&name);
+        if follow.is_some_and(|f| f.keeps(&name)) && std::fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
                 if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
@@ -2072,7 +2084,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
     }
     for k in 0..10_000u32 {
         let path = dir.join(name(k));
-        if std::fs::symlink_metadata(&path).is_ok() {
+        if follow.is_some_and(|f| f.keeps(&name(k))) || std::fs::symlink_metadata(&path).is_ok() {
             continue;
         }
         let Some(f) = create_new_file(&path)? else { continue };
@@ -2449,7 +2461,7 @@ fn store_audio(
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
     let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
     let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-    store_wav(dir, stem, &bytes).map(Ok)
+    store_wav(dir, stem, &bytes, follow).map(Ok)
 }
 
 /// Writes `audio`, played from disk by the `sources` of `session`, into `dir`. It can be larger
