@@ -1193,6 +1193,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.workspace" | "window.workspace_presets" | "window.workspace_sounds" | "window.workspace_front" => {
             app.ui.show_workspace = true;
+            crate::panels::workspace::after_command(app);
             json!({"value": true})
         }
         "window.workspace_close" => {

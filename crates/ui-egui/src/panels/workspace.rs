@@ -122,6 +122,8 @@ pub(crate) fn after_command(app: &mut SoundApp) {
         app.stop_preview();
         follow(app);
     }
+    // (the next command may close the window before it was ever drawn)
+    app.workspace.open = app.ui.show_workspace;
 }
 
 fn stop(app: &mut SoundApp) {
