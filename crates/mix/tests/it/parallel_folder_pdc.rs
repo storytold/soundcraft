@@ -549,8 +549,7 @@ fn wrapping_and_unwrapping_a_late_return_keeps_main_on_time() {
     }
 }
 
-#[test]
-fn a_delayed_send_keeps_feeding_history_with_compensation_switched_off() {
+fn delayed_send_session() -> (Session, TrackId, Vec<f32>) {
     let mut s = Session::default();
     let bus = s.add_bus("Join", ChannelFormat::Stereo);
     let late = click(&mut s, "Lookahead", SourceId(902), 0);
@@ -563,6 +562,12 @@ fn a_delayed_send_keeps_feeding_history_with_compensation_switched_off() {
     s.track_mut(reference).unwrap().mixer.output = Route::None;
     send(&mut s, reference, bus, 0.);
     node(&mut s, TrackKind::Aux, "Return", bus, Route::Main);
+    (s, late, signal)
+}
+
+#[test]
+fn a_delayed_send_keeps_feeding_history_with_compensation_switched_off() {
+    let (mut s, _, signal) = delayed_send_session();
     let mut mix = MixEngine::new(48_000., 64);
     let mut out = vec![vec![0.; 64]; 2];
     for pos in (0..2048).step_by(64) {
@@ -575,4 +580,42 @@ fn a_delayed_send_keeps_feeding_history_with_compensation_switched_off() {
             assert!((x - expected).abs() < 1e-5, "frame {}: {x} vs {expected}", pos + i);
         }
     }
+}
+
+#[test]
+fn expanding_the_plan_preserves_an_existing_send_when_lookahead_grows() {
+    let (mut s, late, signal) = delayed_send_session();
+    // 1,027 stereo edges put the uniform history just below the 4,096-frame boundary.
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    for _ in 0..128 {
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        for slot in &mut s.track_mut(id).unwrap().mixer.sends[..7] {
+            let mut send = SendSlot::new(Route::Bus(unused));
+            send.mute = true;
+            *slot = Some(send);
+        }
+    }
+    let mut mix = MixEngine::new(48_000., 64);
+    let mut out = vec![vec![0.; 64]; 2];
+    let mut wrong = Vec::new();
+    for pos in (0..FRAMES).step_by(64) {
+        if pos == 3072 {
+            // Removing eight edges doubles the uniform room in the same edit
+            // that asks the unchanged send for 353 more frames than it used to hold.
+            s.tracks.pop();
+            for slot in &mut s.track_mut(late).unwrap().mixer.inserts[..5] {
+                *slot = Some(lookahead(10.));
+            }
+        }
+        mix.render(&s, pos as i64, 64, &mut out);
+        let delay = if pos < 3072 { 240 } else { 2400 };
+        assert_eq!(mix.latency, delay);
+        for (i, x) in out[1].iter().enumerate() {
+            let expected = (pos + i).checked_sub(delay).map_or(0., |at| signal[at]);
+            if !x.is_finite() || (x - expected).abs() >= 1e-5 {
+                wrong.push(pos + i);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} misplaced samples from {:?} to {:?}", wrong.len(), wrong.first(), wrong.last());
 }

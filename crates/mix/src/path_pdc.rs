@@ -184,6 +184,7 @@ pub struct PreparedPathPdc {
     key: usize,
     rate: u32,
     block: usize,
+    delay_capacity: usize,
     buses: HashMap<BusId, usize>,
     arrivals: Vec<usize>,
     nodes: Vec<Node>,
@@ -272,6 +273,22 @@ impl PreparedPathPdc {
             return None;
         }
         let capacity = 1usize << (usize::BITS - 1 - per_channel.leading_zeros());
+        // A routing edit can both enlarge the next plan and increase a return's
+        // delay. Use only power-of-two rounding slack to retain strip-sized
+        // history for feeds into live returns. Cover all such feeds together
+        // so track order cannot decide which side of a join survives the edit.
+        let mut returns = Vec::new();
+        if capacity < super::strip::DELAY_ROOM {
+            returns.resize(s.busses.len() + 1, false);
+            for bus in nodes.iter().filter_map(|n| n.input) {
+                returns[bus] = true;
+            }
+            let channels: usize = edge_meta.iter().filter(|(_, dest, _, _)| returns[*dest]).map(|(_, _, _, ch)| ch).sum();
+            let slack = budget - total_channels * capacity;
+            if channels > slack / (super::strip::DELAY_ROOM - capacity) {
+                returns.clear();
+            }
+        }
         let tracks: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (n.track, i)).collect();
         if tracks.len() != nodes.len() {
             return None;
@@ -282,6 +299,7 @@ impl PreparedPathPdc {
         let edges = edge_meta
             .into_iter()
             .map(|(key, dest, src, ch)| {
+                let capacity = if returns.get(dest) == Some(&true) { super::strip::DELAY_ROOM } else { capacity };
                 let mut ring = match spare.next() {
                     Some(e) if e.ring.capacity == capacity && e.key.format.channels() == ch => e.ring,
                     _ => Ring::new(ch, capacity),
@@ -294,6 +312,7 @@ impl PreparedPathPdc {
             key: structure_fingerprint(s),
             rate: s.sample_rate.hz(),
             block,
+            delay_capacity: capacity,
             tracks,
             edge_indices,
             histories,
@@ -344,7 +363,8 @@ impl PreparedPathPdc {
         }
         for e in &mut self.edges {
             e.delay = self.arrivals[e.dest] - self.nodes[e.src].arrival;
-            if e.delay >= e.ring.capacity {
+            // Extra retention is for future plans only. Keep the existing fallback boundary.
+            if e.delay >= self.delay_capacity {
                 return false;
             }
         }
@@ -440,7 +460,45 @@ impl PreparedPathPdc {
 
 #[cfg(test)]
 mod tests {
-    use super::Ring;
+    use super::{FLOAT_BUDGET, PreparedPathPdc, Ring};
+    use soundcraft_model::{ChannelFormat, Route, SendSlot, Session, TrackKind};
+
+    #[test]
+    fn extra_return_history_respects_the_plan_budget_and_delay_limit() {
+        let mut s = Session::default();
+        let bus = s.add_bus("Return", ChannelFormat::Stereo);
+        for _ in 0..128 {
+            let id = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+            let mixer = &mut s.track_mut(id).unwrap().mixer;
+            mixer.output = Route::Bus(bus);
+            for slot in &mut mixer.sends[..7] {
+                *slot = Some(SendSlot::new(Route::Bus(bus)));
+            }
+        }
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        // At 2,050 channels, doubling every bus feed would leave no room
+        // for Main and scratch. Moving two stereo outputs frees enough space.
+        let mut retired = None;
+        for expected in [2048, 4096] {
+            let mut plan = PreparedPathPdc::prepare_reusing(&s, 64, retired).unwrap();
+            let mut floats = plan.scratch.iter().map(Vec::len).sum::<usize>();
+            for edge in &plan.edges {
+                assert_eq!(edge.ring.capacity, if edge.dest == 0 { 2048 } else { expected });
+                floats += edge.ring.pages.iter().map(Vec::len).sum::<usize>();
+            }
+            assert!(floats <= FLOAT_BUDGET);
+            let late = s.tracks[2].id;
+            plan.set_latency(late, 2047);
+            assert!(plan.solve());
+            plan.set_latency(late, 2048);
+            assert!(!plan.solve());
+            retired = Some(plan);
+            for t in &mut s.tracks[..2] {
+                t.mixer.output = Route::Main;
+            }
+        }
+    }
 
     #[test]
     fn resized_history_keeps_wrapped_channels_and_monitor_resets() {
