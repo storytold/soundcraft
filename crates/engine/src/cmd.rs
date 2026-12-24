@@ -92,9 +92,10 @@ pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 
 pub(crate) use edit::remember_selection;
 pub(crate) use mix::current_value;
+pub use mix::{route_to_track_destinations, route_to_track_refusal};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
-pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes};
+pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -144,12 +145,15 @@ impl CommandSpec {
     }
 }
 
-/// `cmd!(id, label, [menu…], shortcut, params, enabled, run)`; `query`/`noundo`/`view` variants.
+/// `cmd!(id, label, [menu…], shortcut, params, enabled, run)`; `query`/`noundo`/`view`/`live`
+/// variants. A `live` command changes runtime state beside the document (an audition), so it is
+/// neither journaled nor undone.
 #[macro_export]
 macro_rules! cmd {
     (query $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
     (noundo $($t:tt)*) => { $crate::cmd!(@spec true, false, false; $($t)*) };
     (view $($t:tt)*) => { $crate::cmd!(@spec false, false, true; $($t)*) };
+    (live $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
     (@spec $journal:literal, $undoable:literal, $view:literal; $id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
         $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $run, journal: $journal, undoable: $undoable, view: $view }
     };
