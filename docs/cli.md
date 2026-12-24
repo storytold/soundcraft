@@ -204,8 +204,10 @@ Both steps run on the typical test project (#2880), which the runner builds itse
 `--tracks 100` builds the big one from the same parts, and `--session FILE` takes a session of your own.
 On Windows, ASIO4ALL and WASAPI can report 0 `xruns` while
 callbacks run late: read `late_callbacks`, not only `xruns`. Close other audio programs first and
-say which device ran in your report (`audio.health` names it). The runner kills only the app it
-started.
+say which device ran in your report (`audio.health` names it). Some devices run at one buffer size
+only, such as 480 samples: the run then does not count, so make another output the system's default.
+Without a graphics card, drawing can take all the CPU and cause dropouts of its own: set
+`LP_NUM_THREADS=1`. The runner kills only the app it started.
 
 ## Man pages and completions
 
