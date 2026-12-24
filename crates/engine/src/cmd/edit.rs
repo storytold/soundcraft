@@ -853,7 +853,7 @@ fn trim_to_file(e: &mut Engine, p: &Value, start: bool, end: bool) -> Result<Val
         {
             let (file_start, file_end) = file_span(c, frames);
             if start {
-                c.trim_start_to(file_start.max(lo));
+                ops::trim_start(c, file_start.max(lo));
             }
             if end {
                 c.trim_end_to(file_end.min(hi));
@@ -880,7 +880,7 @@ fn trim_to_fill(e: &mut Engine, p: &Value, cmd: &str, start: bool, end: bool) ->
             }
             let (file_start, file_end) = file_span(c, frames);
             if start {
-                c.trim_start_to(r.start.max(file_start).max(lo));
+                ops::trim_start(c, r.start.max(file_start).max(lo));
             }
             if end {
                 c.trim_end_to(r.end.min(file_end).min(hi));

@@ -83,3 +83,49 @@ fn insertion_trims_still_trim_unlocked_clips_beside_both_lock_kinds() {
         assert_eq!(engine.session(), &before, "{command} undo");
     }
 }
+
+/// The clip gain of the clip at 0, at every tenth sample of its first 1,000.
+fn gains(e: &Engine, clip: soundcraft_model::ClipId) -> Vec<f32> {
+    let c = e.session().find_clip(clip).unwrap().1;
+    (0..1_000).step_by(10).map(|at| c.env_db_at(at - c.start)).collect()
+}
+
+#[test]
+fn a_start_pulled_back_out_brings_its_clip_gain_back() {
+    let mut session = Session::default();
+    let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let audio = soundcraft_engine::io::add_source(
+        &mut session,
+        "a.wav",
+        craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 1_000]] },
+        None,
+        soundcraft_model::FileFormat::Wav,
+    );
+    let id = session.new_clip_id();
+    let mut clip = Clip::audio(id, "a", audio, 0, 0, 1_000);
+    clip.gain_env = vec![(0, 0.0), (200, -12.0), (600, 3.0), (1_000, -6.0)];
+    session.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip];
+    let whole = Engine::new(session);
+    let level = gains(&whole, id);
+    let clips = |e: &Engine| e.session().track(track).unwrap().clips().to_vec();
+
+    for (cmd, params) in [
+        ("edit.trim_clip", json!({"clip": id.0, "start": 400})),
+        ("edit.trim_start_to_insertion", json!({"tracks": [track.0], "at": 400})),
+        ("edit.trim_start_to_fill_selection", json!({"clips": [id.0], "start": 400, "end": 1_000})),
+        ("edit.separate", json!({"tracks": [track.0], "at": 400})),
+    ] {
+        let mut e = Engine::new(whole.session().clone());
+        e.execute(cmd, &params).unwrap();
+        let right = clips(&e).into_iter().find(|c| c.start == 400).unwrap();
+        assert_eq!(gains(&e, right.id)[40..], level[40..], "{cmd}: what still plays keeps its gain");
+        // A trimmed clip can still be duplicated.
+        let mut copy = Engine::new(e.session().clone());
+        copy.execute("edit.duplicate", &json!({"tracks": [track.0], "start": 400, "end": 1_000})).unwrap();
+        if right.id != id {
+            e.execute("edit.clear", &json!({"tracks": [track.0], "start": 0, "end": 400})).unwrap();
+        }
+        e.execute("edit.trim_clip", &json!({"clip": right.id.0, "start": 0})).unwrap();
+        assert_eq!(gains(&e, right.id), level, "{cmd}");
+    }
+}

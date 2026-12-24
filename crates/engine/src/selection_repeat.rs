@@ -176,8 +176,8 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
         || c.fade_out.len > c.length
         || !c.fade_out.curvature.is_finite()
         || !(-1.0..=1.0).contains(&c.fade_out.curvature)
-        // Points past the end stay where Separate or an end trim leaves them; a piece drops them.
-        || c.gain_env.iter().any(|(at, value)| *at < 0 || !value.is_finite())
+        // Points past either edge stay where Separate or a trim leaves them; a piece drops them.
+        || c.gain_env.iter().any(|(_, value)| !value.is_finite())
         || c.gain_env.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| a.0 >= b.0))
     {
         return Err(unsupported("clip has invalid timing or processing"));
