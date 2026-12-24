@@ -129,3 +129,46 @@ fn a_start_pulled_back_out_brings_its_clip_gain_back() {
         assert_eq!(gains(&e, right.id), level, "{cmd}");
     }
 }
+
+/// Commands that rebuild a clip's gain keep the points a trim has hidden, and give the volume none of them.
+#[test]
+fn hidden_clip_gain_survives_a_paste_and_a_coalesce() {
+    let build = || {
+        let mut session = Session::default();
+        let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let audio = soundcraft_engine::io::add_source(
+            &mut session,
+            "a.wav",
+            craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 1_000]] },
+            None,
+            soundcraft_model::FileFormat::Wav,
+        );
+        let id = session.new_clip_id();
+        let mut clip = Clip::audio(id, "a", audio, 0, 0, 1_000);
+        clip.gain_env = vec![(0, 0.0), (200, -12.0), (500, 3.0), (800, -12.0), (1_000, -6.0)];
+        session.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip];
+        (Engine::new(session), track, id)
+    };
+    let (whole, track, id) = build();
+    let level = gains(&whole, id);
+    for (cmd, params) in [
+        ("edit.paste_clip_gain", json!({"tracks": [track.0], "at": 400})),
+        ("edit.automation_coalesce_volume_to_clip_gain", json!({"tracks": [track.0]})),
+    ] {
+        let (mut e, ..) = build();
+        // The gain of a stretch in the middle, to paste where it came from: nothing in sight changes.
+        e.execute("edit.copy_clip_gain", &json!({"tracks": [track.0], "start": 400, "end": 600})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 400, "end": 600})).unwrap();
+        e.execute(cmd, &params).unwrap();
+        let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.1);
+        assert!(near(&gains(&e, id)[40..60], &level[40..60]), "{cmd}: what plays keeps its gain");
+        e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 0, "end": 1_000})).unwrap();
+        assert!(near(&gains(&e, id), &level), "{cmd}: {:?}", gains(&e, id));
+    }
+
+    let (mut e, ..) = build();
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 400})).unwrap();
+    e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({"tracks": [track.0]})).unwrap();
+    let lane = e.session().track(track).unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap();
+    assert!(lane.points.iter().all(|p| p.at >= 400), "{:?}", lane.points);
+}

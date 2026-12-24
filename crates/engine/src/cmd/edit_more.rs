@@ -878,7 +878,8 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
         for c in &clips {
             times.push(c.start);
             times.push(c.end() - 1);
-            times.extend(c.gain_env.iter().map(|x| c.start + x.0));
+            // Not the points a start trim has hidden: they lie before the clip.
+            times.extend(c.gain_env.iter().filter(|x| x.0 >= 0).map(|x| c.start + x.0));
         }
         times.sort_unstable();
         times.dedup();

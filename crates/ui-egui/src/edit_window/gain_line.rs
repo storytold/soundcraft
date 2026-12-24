@@ -36,13 +36,19 @@ fn db_per_point(body: Rect) -> f32 {
     2.0 * SHOWN_DB / (body.height() - 6.0).max(1.0)
 }
 
-/// The gain line as drawn over `body`: from the clip's left edge through each breakpoint to its right edge.
+/// The gain line as drawn over `body`: from the clip's left edge through each breakpoint in sight to its right edge.
+/// Those a trim has left past the edges only shape the levels there.
 /// Levels past the shown range sit at its edge, so a segment that crosses it bends there on screen.
 pub(super) fn line_points(s: &Session, tl: Rect, clip: &Clip, body: Rect) -> Vec<Pos2> {
     let y = |db: f32| gain_y(body, clip.gain_db + db);
     let mut pts = vec![pos2(body.min.x, y(clip.env_db_at(0)))];
-    pts.extend(clip.gain_env.iter().map(|&(at, db)| pos2(x_of(s, tl, clip.start.saturating_add(at)), y(db))));
-    pts.push(pos2(body.max.x, y(clip.gain_env.last().map_or(0.0, |p| p.1))));
+    pts.extend(
+        clip.gain_env
+            .iter()
+            .filter(|(at, _)| (0..=clip.length).contains(at))
+            .map(|&(at, db)| pos2(x_of(s, tl, clip.start.saturating_add(at)), y(db))),
+    );
+    pts.push(pos2(body.max.x, y(clip.env_db_at(clip.length))));
     pts
 }
 
@@ -328,5 +334,18 @@ mod tests {
         let body = super::clip_rect(&s, TL, LANE, c);
         let y = drawn_y(&line_points(&s, TL, c, body), body.min.x).unwrap();
         assert!((y - gain_y(body, -6.0)).abs() < 0.5, "{y}");
+
+        // A hidden level below the shown range doesn't lift the line just inside the edges.
+        let (s, _) = lane(|base| {
+            let mut a = clip(base, 901, 5_000, 10_000);
+            a.gain_env = vec![(-5_000, -100.0), (5_000, 0.0), (15_000, -100.0)];
+            vec![a]
+        });
+        let c = s.tracks.iter().flat_map(|t| t.clips()).find(|c| c.id == ClipId(901)).unwrap();
+        let pts = line_points(&s, TL, c, body);
+        assert_eq!(pts.len(), 3, "both edges and the point in sight");
+        for x in [body.min.x + 0.5, body.max.x - 0.5] {
+            assert!((drawn_y(&pts, x).unwrap() - gain_y(body, -50.0)).abs() < 2.0, "{pts:?}");
+        }
     }
 }
