@@ -59,7 +59,10 @@ impl Autosaver {
             folder: None,
             pending: None,
             take_folders: Vec::new(),
-            midi: None,
+            midi: Vec::new(),
+            midi_passes: 0,
+            midi_held: 0,
+            midi_stale: Vec::new(),
             last: None,
             written: Ok(()),
         };
@@ -141,8 +144,15 @@ struct Writer {
     pending: Option<(Arc<Session>, Option<String>, Option<Recording>)>,
     /// Where the takes of the recording still running can be (see [`TAKE_FOLDERS`]).
     take_folders: Vec<PathBuf>,
-    /// The MIDI of the running record pass.
-    midi: Option<MidiLog>,
+    /// The MIDI of the running record pass, after that of stopped ones whose clips are in no written
+    /// session yet.
+    midi: Vec<MidiLog>,
+    /// How many passes there were: each is known by its number.
+    midi_passes: u64,
+    /// The newest pass whose clips the session handed over last holds, with those of all before it.
+    midi_held: u64,
+    /// Passes the written session holds, whose files couldn't be removed yet.
+    midi_stale: Vec<u64>,
     last: Option<Instant>,
     /// How the newest write into the open folder went, for `Flush`.
     written: std::result::Result<(), String>,
@@ -165,32 +175,35 @@ impl Writer {
                         }
                     }
                     self.pending = Some((session, origin, recording));
-                    if let Some(m) = &mut self.midi {
-                        m.ended = m.placed;
+                    for m in self.midi.iter_mut().filter(|m| m.placed) {
+                        m.ended = true;
+                        self.midi_held = self.midi_held.max(m.number);
                     }
                 }
                 Ok(Job::MidiPass(plan)) => {
-                    // The clips of the pass before may still wait to be written: until they are,
-                    // its file is all a crash would leave of them, and this pass replaces it.
-                    if self.midi.is_some() {
+                    // The clips of the pass before may still wait to be written. If that fails its
+                    // file stays, beside the one of this pass: it is all a crash would leave of them.
+                    if !self.midi.is_empty() {
                         self.write_pending();
                     }
-                    self.midi = Some(MidiLog::new(*plan));
+                    self.midi_passes = self.midi_passes.saturating_add(1);
+                    self.midi.push(MidiLog::new(self.midi_passes, *plan));
                 }
                 Ok(Job::Midi(events, playhead)) => {
-                    if let Some(m) = &mut self.midi {
+                    if let Some(m) = self.midi.last_mut().filter(|m| !m.placed) {
                         m.add(&events, playhead);
                     }
                     self.write_midi();
                 }
                 Ok(Job::MidiPlaced) => {
-                    if let Some(m) = &mut self.midi {
+                    for m in &mut self.midi {
                         m.placed = true;
                     }
                 }
                 Ok(Job::Flush(reply)) => {
                     self.write_pending();
-                    let _ = reply.send(self.written.clone());
+                    let midi = self.midi.iter().find_map(|m| m.failed.clone()).map_or(Ok(()), Err);
+                    let _ = reply.send(self.written.clone().and(midi));
                 }
                 Ok(Job::Close(keep)) => {
                     if keep {
@@ -199,10 +212,9 @@ impl Writer {
                     self.pending = None;
                     self.take_folders.clear();
                     self.written = Ok(());
-                    match &mut self.midi {
-                        Some(m) if !m.placed => m.left_folder(),
-                        _ => self.midi = None,
-                    }
+                    self.midi_stale.clear();
+                    self.midi.retain(|m| !m.placed);
+                    self.midi.iter_mut().for_each(MidiLog::left_folder);
                     if let Some(a) = self.folder.take()
                         && !keep
                     {
@@ -243,6 +255,7 @@ impl Writer {
                     report(&self.failure, err.to_string());
                 }
             }
+            a.midi = self.midi_held;
             a.write(&session, origin.as_deref(), recording.as_ref())?;
             // Only now, and only when no plan is left on disk: until then it still needs them.
             if recording.is_none() && !a.recording {
@@ -256,23 +269,30 @@ impl Writer {
         };
         if let Err(e) = &self.written {
             report(&self.failure, e.clone());
-        } else if self.midi.as_ref().is_some_and(|m| m.ended) {
-            self.midi = None;
-            if let Some(a) = &self.folder {
-                midi_log::remove(&a.dir);
-            }
+        } else if let Some(a) = &self.folder {
+            self.midi_stale.extend(self.midi.iter().filter(|m| m.ended).map(|m| m.number));
+            self.midi.retain(|m| !m.ended);
+            // A file that can't be removed now is tried again after the next write. Until then
+            // recovery passes over it, as the snapshot says it holds that pass.
+            self.midi_stale.retain(|&number| match midi_log::remove(&a.dir, number) {
+                Err(err) => {
+                    log::warn!("{err}");
+                    true
+                }
+                Ok(()) => false,
+            });
         }
         self.write_midi();
     }
 
-    /// Bring the running pass's MIDI in the open folder up to date; without a folder yet it waits
-    /// for the first autosave to make one.
+    /// Bring the MIDI that is in no written session up to date in the open folder; without a folder
+    /// yet it waits for the first autosave to make one.
     fn write_midi(&mut self) {
-        if let (Some(m), Some(a)) = (&mut self.midi, &self.folder)
-            && !m.ended
-            && let Err(e) = m.write(&a.dir)
-        {
-            report(&self.failure, e.to_string());
+        let Some(a) = &self.folder else { return };
+        for m in &mut self.midi {
+            if let Err(e) = m.write(&a.dir) {
+                report(&self.failure, e.to_string());
+            }
         }
     }
 }
@@ -292,6 +312,10 @@ struct Anchor {
     len: u64,
     hash: u64,
     from: Option<String>,
+    /// The newest MIDI pass whose clips that snapshot holds, with those of all before it: what is
+    /// left of their files ([`midi_log`]) is not placed again.
+    #[serde(default)]
+    midi: u64,
 }
 
 /// The length and FNV-1a hash of bytes given in pieces: what tells one snapshot from another.
@@ -328,25 +352,27 @@ impl Stamp {
         }
     }
 
-    fn anchor(self, from: Option<String>) -> Anchor {
-        Anchor { len: self.len, hash: self.hash, from }
+    fn anchor(self, from: Option<String>, midi: u64) -> Anchor {
+        Anchor { len: self.len, hash: self.hash, from, midi }
     }
 }
 
 /// The session file the relative paths of the snapshot in `dir` are taken from: the one its
 /// [`Anchor`] names, or none for a snapshot holding none (or one whose anchor is missing or
 /// unreadable, so its paths are never taken from another snapshot's folder). A folder written
-/// before anchors had a file of their own names the session it came from.
-fn snapshot_links(dir: &Path, origin: Option<&str>) -> Option<PathBuf> {
+/// before anchors had a file of their own names the session it came from. With it, the newest MIDI
+/// pass whose clips the snapshot holds (0: none is known).
+fn snapshot_links(dir: &Path, origin: Option<&str>) -> (Option<PathBuf>, u64) {
     let anchors = match std::fs::read_to_string(dir.join(LINKS)) {
         Ok(anchors) => anchors,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return origin.map(PathBuf::from),
-        Err(_) => return None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (origin.map(PathBuf::from), 0),
+        Err(_) => return (None, 0),
     };
-    let stamp = Stamp::of_file(&dir.join(SESSION))?;
-    let anchors: Vec<Anchor> = serde_json::from_str(&anchors).ok()?;
-    let anchor = anchors.into_iter().find(|a| (a.len, a.hash) == (stamp.len, stamp.hash))?;
-    anchor.from.map(PathBuf::from)
+    let anchor = Stamp::of_file(&dir.join(SESSION)).and_then(|stamp| {
+        let anchors: Vec<Anchor> = serde_json::from_str(&anchors).ok()?;
+        anchors.into_iter().find(|a| (a.len, a.hash) == (stamp.len, stamp.hash))
+    });
+    anchor.map_or((None, 0), |a| (a.from.map(PathBuf::from), a.midi))
 }
 
 /// The path to store for an audio file that stays where it is: its full path `file` when that
@@ -374,6 +400,8 @@ struct Autosave {
     recording: bool,
     /// The anchor of the snapshot in the folder.
     anchor: Option<Anchor>,
+    /// The newest MIDI pass whose clips the session to write holds (see [`Anchor`]).
+    midi: u64,
 }
 
 impl Autosave {
@@ -402,7 +430,7 @@ impl Autosave {
         }
         let lock = std::fs::File::create(dir.join(LOCK)).map_err(|err| io_error(&dir, err))?;
         lock.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
-        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false, anchor: None })
+        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false, anchor: None, midi: 0 })
     }
 
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
@@ -488,7 +516,7 @@ impl Autosave {
         // crash from here on leaves a snapshot with an anchor either way.
         let mut stamp = Stamp::new();
         stamp.add(text.as_bytes());
-        let anchor = stamp.anchor(links.and_then(|l| l.into_os_string().into_string().ok()));
+        let anchor = stamp.anchor(links.and_then(|l| l.into_os_string().into_string().ok()), self.midi);
         // (A snapshot of the same bytes as the one before it is that snapshot under the new anchor.)
         let anchors: Vec<_> = self.anchor.iter().filter(|a| (a.len, a.hash) != (anchor.len, anchor.hash)).chain([&anchor]).collect();
         let anchors = serde_json::to_string(&anchors).map_err(|err| EngineError::Io(err.to_string()))?;
@@ -620,7 +648,7 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     let session = left.dir.join(SESSION);
     // The snapshot's own anchor, not the origin: a crash between replacing the two can leave the
     // origin of a later write beside this snapshot.
-    let links = snapshot_links(&left.dir, left.origin.as_deref());
+    let (links, midi_held) = snapshot_links(&left.dir, left.origin.as_deref());
     let mut missing = open_session_linked(&mut r, &session, links.as_deref().unwrap_or(&session))?;
     let mut s = r.session().clone();
     let mut keep_plan = None;
@@ -659,8 +687,10 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
             missing.push(unread.error);
         }
     }
-    if let Some((plan, events, playhead)) = midi_log::read(&left.dir) {
-        crate::io::place_midi_recording(e, &plan, &events, playhead, with_audio);
+    // Each pass goes over the ones before it, as it was recorded. The plan of the audio is as old as
+    // the snapshot, so its takes are of the oldest pass that is in neither.
+    for (plan, events, playhead) in midi_log::read(&left.dir, midi_held) {
+        crate::io::place_midi_recording(e, &plan, &events, playhead, std::mem::take(&mut with_audio));
     }
     Ok((missing, keep_plan))
 }
@@ -1027,18 +1057,26 @@ mod midi_log {
     //! One JSON value per line, appended as they come in: the [`MidiRecording`], then a
     //! `[at, device, status, data1, data2]` for each event and a bare number for the playhead. A
     //! crash can cut the last line short; everything before it still counts.
+    //!
+    //! Each pass has a file of its own, by its number, until a session with its clips is written.
 
     use super::{io_error, write_atomically};
     use crate::io::{MAX_MIDI_TAKE_EVENTS, MidiRecording, MidiTakeEvent};
     use crate::{EngineError, Result};
     use soundcraft_time::{MAX_POSITION, Samples};
     use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    const FILE: &str = "midi-recording.jsonl";
+    /// A pass's file is this, its number and [`FILE_END`].
+    const FILE: &str = "midi-recording-";
+    const FILE_END: &str = ".jsonl";
     /// While nothing is played, the playhead is written this often.
-    const PLAYHEAD: Duration = Duration::from_secs(1);
+    const PLAYHEAD: Duration = Duration::from_millis(100);
+    /// What was written reaches the disk itself, for a power cut, at most this often.
+    const SYNC: Duration = Duration::from_secs(1);
+    /// One more event than a take keeps: placing the take tells from it that it was cut.
+    const MOST: usize = MAX_MIDI_TAKE_EVENTS + 1;
     /// After a failed write, the next one is tried this much later.
     const RETRY: Duration = Duration::from_secs(1);
 
@@ -1050,8 +1088,13 @@ mod midi_log {
         Playhead(Samples),
     }
 
-    /// The MIDI of the pass being recorded, for the writer thread.
+    fn file(dir: &Path, number: u64) -> PathBuf {
+        dir.join(format!("{FILE}{number}{FILE_END}"))
+    }
+
+    /// The MIDI of a record pass, for the writer thread.
     pub(super) struct MidiLog {
+        pub(super) number: u64,
         plan: MidiRecording,
         events: Vec<MidiTakeEvent>,
         playhead: Samples,
@@ -1059,8 +1102,9 @@ mod midi_log {
         /// before the file is started there.
         written: Option<(usize, u64)>,
         last: Option<Instant>,
-        /// The last write failed.
-        failed: bool,
+        synced: Option<Instant>,
+        /// Why the last write failed.
+        pub(super) failed: Option<String>,
         /// The pass stopped and its clips are in the session.
         pub(super) placed: bool,
         /// The session with those clips is the next one to write: the file goes once it is.
@@ -1068,12 +1112,23 @@ mod midi_log {
     }
 
     impl MidiLog {
-        pub(super) fn new(plan: MidiRecording) -> MidiLog {
-            MidiLog { playhead: plan.start, plan, events: Vec::new(), written: None, last: None, failed: false, placed: false, ended: false }
+        pub(super) fn new(number: u64, plan: MidiRecording) -> MidiLog {
+            MidiLog {
+                number,
+                playhead: plan.start,
+                plan,
+                events: Vec::new(),
+                written: None,
+                last: None,
+                synced: None,
+                failed: None,
+                placed: false,
+                ended: false,
+            }
         }
 
         pub(super) fn add(&mut self, events: &[MidiTakeEvent], playhead: Samples) {
-            let room = MAX_MIDI_TAKE_EVENTS.saturating_sub(self.events.len());
+            let room = MOST.saturating_sub(self.events.len());
             self.events.extend(events.iter().take(room));
             self.playhead = playhead;
         }
@@ -1081,7 +1136,7 @@ mod midi_log {
         /// The folder it was written into is gone: the next one gets all of it.
         pub(super) fn left_folder(&mut self) {
             self.written = None;
-            self.failed = false;
+            self.failed = None;
         }
 
         /// Bring the file in `dir` up to date. After a failure (a full disk) it is tried again
@@ -1089,8 +1144,8 @@ mod midi_log {
         pub(super) fn write(&mut self, dir: &Path) -> Result<()> {
             let new = self.events.get(self.written.map_or(0, |(events, _)| events)..).unwrap_or_default();
             let since = self.last.map(|t| t.elapsed());
-            let idle = self.written.is_some() && new.is_empty() && since.is_some_and(|t| t < PLAYHEAD);
-            if idle || (self.failed && since.is_some_and(|t| t < RETRY)) {
+            let idle = self.written.is_some() && new.is_empty() && (self.placed || since.is_some_and(|t| t < PLAYHEAD));
+            if idle || (self.failed.is_some() && since.is_some_and(|t| t < RETRY)) {
                 return Ok(());
             }
             let mut text = String::new();
@@ -1105,19 +1160,22 @@ mod midi_log {
                 line(serde_json::to_string(&Line::Playhead(self.playhead)))
             };
             lines().map_err(|e| EngineError::Io(e.to_string()))?;
-            let path = dir.join(FILE);
+            let path = file(dir, self.number);
+            let sync = self.synced.is_none_or(|t| t.elapsed() >= SYNC);
             let written = match self.written {
-                Some((_, len)) => append(&path, len, text.as_bytes()).map_err(|e| {
+                Some((_, len)) => append(&path, len, text.as_bytes(), sync).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::NotFound {
                         self.written = None;
                     }
                     io_error(&path, e)
                 }),
-                // In place of the file of the pass before only once it is whole.
                 None => write_atomically(&path, text.as_bytes()),
             };
-            self.failed = written.is_err();
+            self.failed = written.as_ref().err().map(ToString::to_string);
             if written.is_ok() {
+                if sync || self.written.is_none() {
+                    self.synced = Some(Instant::now());
+                }
                 let len = self.written.map_or(0, |(_, len)| len);
                 self.written = Some((self.events.len(), len.saturating_add(text.len() as u64)));
             }
@@ -1127,22 +1185,35 @@ mod midi_log {
     }
 
     /// Add `text` to the file, of which the first `len` bytes are good: a write that failed may
-    /// have left half a line after them.
-    fn append(path: &Path, len: u64, text: &[u8]) -> std::io::Result<()> {
+    /// have left half a line after them. With `sync` all of it is on the disk before this returns.
+    fn append(path: &Path, len: u64, text: &[u8], sync: bool) -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
         f.set_len(len)?;
         f.seek(SeekFrom::Start(len))?;
-        f.write_all(text)
+        f.write_all(text)?;
+        if sync { f.sync_data() } else { Ok(()) }
     }
 
-    pub(super) fn remove(dir: &Path) {
-        let _ = std::fs::remove_file(dir.join(FILE));
+    /// Delete the file of the pass `number`, if there is one.
+    pub(super) fn remove(dir: &Path, number: u64) -> Result<()> {
+        let path = file(dir, number);
+        match std::fs::remove_file(&path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(io_error(&path, err)),
+            _ => Ok(()),
+        }
     }
 
-    /// The MIDI pass that never finished in the autosave folder `dir`: what it was recording, what
-    /// was played, and where the playhead got to.
-    pub(super) fn read(dir: &Path) -> Option<(MidiRecording, Vec<MidiTakeEvent>, Samples)> {
-        let mut file = BufReader::new(std::fs::File::open(dir.join(FILE)).ok()?);
+    /// The MIDI passes after the pass `held` in the autosave folder `dir`, oldest first: what each was
+    /// recording, what was played, and where the playhead got to.
+    pub(super) fn read(dir: &Path, held: u64) -> Vec<(MidiRecording, Vec<MidiTakeEvent>, Samples)> {
+        let number = |f: std::fs::DirEntry| f.file_name().to_str()?.strip_prefix(FILE)?.strip_suffix(FILE_END)?.parse::<u64>().ok();
+        let mut passes: Vec<u64> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(number).filter(|&n| n > held).collect();
+        passes.sort_unstable();
+        passes.into_iter().filter_map(|n| read_pass(&file(dir, n))).collect()
+    }
+
+    fn read_pass(path: &Path) -> Option<(MidiRecording, Vec<MidiTakeEvent>, Samples)> {
+        let mut file = BufReader::new(std::fs::File::open(path).ok()?);
         // A last line without its end was cut short, and may still read as a (wrong) number.
         let mut lines = std::iter::from_fn(|| {
             let mut line = String::new();
@@ -1156,13 +1227,17 @@ mod midi_log {
             .flatten()
             .all(on_timeline)
         {
-            log::warn!("recovery skipped the MIDI take in {}: it is outside the timeline", dir.display());
+            log::warn!("recovery skipped the MIDI take in {}: it is outside the timeline", path.display());
             return None;
         }
         let (mut events, mut playhead) = (Vec::new(), plan.start);
         for line in lines.map_while(|l| serde_json::from_str::<Line>(&l).ok()) {
             match line {
-                Line::Event(at, device, status, data1, data2) if on_timeline(&at) && events.len() < MAX_MIDI_TAKE_EVENTS => {
+                Line::Event(at, device, status, data1, data2) if on_timeline(&at) && events.len() < MOST => {
+                    // The next round: the playhead noted before it says nothing about this one.
+                    if let (MidiTakeEvent::WRAP, Some(l)) = (status, plan.looped) {
+                        playhead = l.start;
+                    }
                     events.push(MidiTakeEvent { at, device, status, data1, data2 });
                 }
                 Line::Playhead(at) if on_timeline(&at) => playhead = at,
@@ -1862,7 +1937,7 @@ mod tests {
         assert_eq!(notes(&r), [(1_000, 19_000, vec![60, 64])], "up to where the playhead was");
 
         // The crash cut the last line short.
-        let log = left[0].dir.join("midi-recording.jsonl");
+        let log = left[0].dir.join("midi-recording-1.jsonl");
         let whole = std::fs::read(&log).unwrap();
         let cut = whole.iter().take(whole.len() - 3).copied().collect::<Vec<_>>();
         std::fs::write(&log, cut).unwrap();
@@ -1936,38 +2011,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Notes already in the file survive a write that fails, and the file of the pass before stays
-    /// until the new one is whole.
+    /// Notes already in the file survive a write that fails, and so does the file of the pass before.
     #[test]
     fn a_failed_write_keeps_the_midi_already_saved() {
         let dir = folder("autosave-midi-failed");
         std::fs::create_dir_all(&dir).unwrap();
         let plan = |start| MidiRecording { start, punch: None, looped: None, devices: Vec::new(), inputs: Vec::new() };
         let note = |at| MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 };
-        let saved = || midi_log::read(&dir).map(|(plan, events, _)| (plan.start, events.iter().map(|e| e.at).collect::<Vec<_>>()));
-        let mut first = MidiLog::new(plan(1));
+        let saved = || -> Vec<_> {
+            midi_log::read(&dir, 0).iter().map(|(plan, events, _)| (plan.start, events.iter().map(|e| e.at).collect::<Vec<_>>())).collect()
+        };
+        let mut first = MidiLog::new(1, plan(1));
         first.add(&[note(10)], 20);
         first.write(&dir).unwrap();
         // The disk filled up in the middle of a line.
-        let log = dir.join("midi-recording.jsonl");
+        let log = dir.join("midi-recording-1.jsonl");
         std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"[30,0,14").unwrap();
         first.add(&[note(30)], 40);
         first.write(&dir).unwrap();
-        assert_eq!(saved(), Some((1, vec![10, 30])));
+        assert_eq!(saved(), [(1, vec![10, 30])]);
 
         // The next pass can't write its file: a folder is where it is made.
-        let blocked = log.with_extension("tmp");
+        let blocked = dir.join("midi-recording-2.tmp");
         std::fs::create_dir(&blocked).unwrap();
-        let mut second = MidiLog::new(plan(2));
+        let mut second = MidiLog::new(2, plan(2));
         second.add(&[note(50)], 60);
         assert!(second.write(&dir).is_err());
-        assert_eq!(saved(), Some((1, vec![10, 30])), "the pass before is still there");
+        assert_eq!(saved(), [(1, vec![10, 30])], "the pass before is still there");
         assert!(second.write(&dir).is_ok(), "not tried again at once");
         std::fs::remove_dir(&blocked).unwrap();
         std::thread::sleep(Duration::from_millis(1_100));
         second.write(&dir).unwrap();
-        assert_eq!(saved(), Some((2, vec![50])));
+        assert_eq!(saved(), [(1, vec![10, 30]), (2, vec![50])]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The MIDI of stopped passes comes back once, whatever becomes of its files: the pass before is
+    /// kept when a new one starts while its clips can't be saved, and a file that can't be removed
+    /// doesn't bring back a take the user has since deleted.
+    #[test]
+    fn stopped_midi_passes_are_recovered_only_while_their_clips_are_unsaved() {
+        let dir = Gone(folder("autosave-midi-passes"));
+        let root = dir.0.join("Autosave");
+        let mut e = Engine::default();
+        let track = e.execute("track.new", &json!({"name": "Keys", "kind": "instrument", "format": "stereo"})).unwrap()["tracks"][0].clone();
+        e.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+        let inputs = crate::io::midi_record_inputs(&e);
+        let pass = |start| MidiRecording { start, punch: None, looped: None, devices: vec!["Keys".into()], inputs: inputs.clone() };
+        let note = |at| vec![MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 }];
+        let plan = Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() };
+        let folder = || std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path();
+        let starts = || -> Vec<Samples> {
+            let left = Leftover { dir: folder(), name: "Song".into(), origin: None, saved: SystemTime::now(), recording: true };
+            let mut r = Engine::default();
+            recover(&mut r, &left).unwrap();
+            r.session().all_clips().map(|c| c.start).collect()
+        };
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(plan.clone()));
+        w.begin_midi(pass(1_000));
+        w.midi_played(note(2_000), 3_000);
+        w.flush().unwrap();
+
+        // Stop, but the session with the clips can't be saved: a folder is where it is made.
+        let session = folder().join(SESSION).with_extension("tmp");
+        std::fs::create_dir(&session).unwrap();
+        w.midi_placed();
+        e.session_mut().name = "With the clips".into();
+        w.write(e.session_arc(), None, Some(plan.clone()));
+        w.begin_midi(pass(50_000));
+        w.midi_played(note(51_000), 52_000);
+        assert!(w.flush().is_err());
+        assert_eq!(starts(), [1_000, 50_000], "the pass before is still there");
+
+        // It can be again, but the files of the passes can't be removed. (The session has no clips:
+        // the user deleted the takes.)
+        std::fs::remove_dir(&session).unwrap();
+        let first = folder().join("midi-recording-1.jsonl");
+        let text = std::fs::read(&first).unwrap();
+        std::fs::remove_file(&first).unwrap();
+        std::fs::create_dir_all(first.join("in the way")).unwrap();
+        w.midi_placed();
+        w.write(e.session_arc(), None, None);
+        w.flush().unwrap();
+        assert!(first.exists(), "it could not be removed");
+        std::fs::remove_dir_all(&first).unwrap();
+        std::fs::write(&first, text).unwrap();
+        assert!(starts().is_empty(), "the session has those passes");
+        e.session_mut().name = "Changed".into();
+        w.write(e.session_arc(), None, None);
+        w.flush().unwrap();
+        assert!(!first.exists(), "removed with the next write");
+        drop(w);
+    }
+
+    /// The loop went round and the crash cut off the playhead after it: the key still down ends with
+    /// the round it was heard in, not where the playhead was a round ago.
+    #[test]
+    fn a_playhead_of_the_round_before_does_not_end_a_held_key() {
+        let dir = Gone(folder("autosave-midi-round"));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let looped = Some(soundcraft_time::Range::new(48_000, 96_000));
+        let mut log = MidiLog::new(1, MidiRecording { start: 48_000, punch: None, looped, devices: Vec::new(), inputs: Vec::new() });
+        log.add(&[MidiTakeEvent { at: 90_000, device: 0, status: 0x90, data1: 60, data2: 100 }], 94_000);
+        log.write(&dir.0).unwrap();
+        log.add(&[MidiTakeEvent { at: 96_000, device: 255, status: MidiTakeEvent::WRAP, data1: 0, data2: 0 }], 54_000);
+        log.write(&dir.0).unwrap();
+        let playhead = || midi_log::read(&dir.0, 0)[0].2;
+        assert_eq!(playhead(), 54_000);
+        let file = dir.0.join("midi-recording-1.jsonl");
+        let text = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &text[..text.len() - 2]).unwrap();
+        assert_eq!(playhead(), 48_000, "no further than the start of the round");
     }
 
     /// Recording again right after Stop, before the autosave has the clips of the pass before.
@@ -1990,7 +2145,7 @@ mod tests {
         w.midi_played(Vec::new(), 10);
         let file = || std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path();
         let started = Instant::now();
-        while midi_log::read(&file()).is_none_or(|(plan, ..)| plan.start != 2) {
+        while !midi_log::read(&file(), 0).iter().any(|(plan, ..)| plan.start == 2) {
             assert!(started.elapsed() < Duration::from_secs(20), "the second pass was never written");
             std::thread::yield_now();
         }
@@ -2585,7 +2740,10 @@ mod tests {
                 folder: None,
                 pending,
                 take_folders: Vec::new(),
-                midi: None,
+                midi: Vec::new(),
+                midi_passes: 0,
+                midi_held: 0,
+                midi_stale: Vec::new(),
                 last: None,
                 written: Ok(()),
             };
