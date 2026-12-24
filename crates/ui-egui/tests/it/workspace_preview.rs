@@ -339,6 +339,20 @@ fn a_command_that_closes_the_window_ends_the_preview_also_while_the_app_is_hidde
     }
 }
 
+/// One script can open the window, ask for a preview and close the window again before anything is drawn.
+#[test]
+fn a_window_closed_before_it_was_drawn_leaves_no_preview_playing() {
+    let (mut h, dir) = workspace(60);
+    h.state_mut().run("window.workspace_close", serde_json::json!({})).unwrap();
+    h.run_steps(2);
+    let app = h.state_mut();
+    app.run("window.workspace", serde_json::json!({})).unwrap();
+    app.run("file.preview_audio", serde_json::json!({"path": dir.path().join("Bass.wav")})).unwrap();
+    app.run("window.workspace_close", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    assert!(!sounding(&h), "{}", h.state().ui.status);
+}
+
 /// Thousands of files don't slow the window: only the rows on screen are drawn, and the last one is reached all the same.
 #[test]
 fn a_folder_of_thousands_draws_only_what_shows() {
