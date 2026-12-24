@@ -656,6 +656,23 @@ fn in_place_replaces_the_input_and_other_files_are_still_replaced() {
     assert_eq!(next_track("other.scraft"), "track.new: {\"tracks\":[2]}\n");
 }
 
+/// The input's own name is known by its path, even in a folder that can be written but not listed.
+#[cfg(unix)]
+#[test]
+fn an_in_place_output_in_an_unreadable_folder_is_still_the_input() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = sandbox("in-place-unreadable");
+    let private = dir.join("private");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::rename(dir.join("in.wav"), private.join("in.wav")).unwrap();
+    std::fs::hard_link(private.join("in.wav"), dir.join("hard.wav")).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let got = invoke(&dir, &["convert", "private/in.wav", "private/in.wav", "--rate", "44100", "--in-place"]);
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(got.code, 0, "{}", got.stderr);
+    assert_eq!(rate_of(&dir, "private/in.wav"), 44_100);
+}
+
 /// A write that fails leaves the input as it was: the new bytes go to a new file first.
 #[cfg(unix)]
 #[test]

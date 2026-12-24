@@ -363,8 +363,12 @@ fn other_hard_link(input: &Path, output: &Path) -> bool {
 }
 
 /// Whether two canonical paths are one name in one folder. The folders are compared by identity,
-/// since a bind mount gives one folder two canonical paths.
+/// since a bind mount gives one folder two canonical paths. Equal paths need no such comparison, which
+/// opens the folders and so fails in one that can't be read.
 fn same_name(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
     let (Some(a_folder), Some(b_folder)) = (a.parent(), b.parent()) else { return false };
     a.file_name() == b.file_name() && same_file::is_same_file(a_folder, b_folder).unwrap_or(false)
 }
