@@ -1281,6 +1281,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         let (before, after) = self.keep_options(&cur, &h.before, &h.after);
+        self.keep_timeline_selection(&cur);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
@@ -1303,6 +1304,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         let (after, before) = self.keep_options(&cur, &h.after, &h.before);
+        self.keep_timeline_selection(&cur);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
@@ -1361,6 +1363,14 @@ impl Engine {
             want.apply(&mut Arc::make_mut(&mut self.doc).edit);
         }
         (want, current)
+    }
+
+    /// Unlinked, no edit moves the timeline selection, which Play and Record go by: Undo and Redo leave it as it is now.
+    fn keep_timeline_selection(&mut self, from: &Session) {
+        let (now, then) = (from.edit.timeline_selection, &self.doc.edit);
+        if !then.link_timeline_edit && then.timeline_selection != now {
+            Arc::make_mut(&mut self.doc).edit.timeline_selection = now;
+        }
     }
 
     /// Undo and Redo revert edits, not the view: the horizontal zoom, the scroll, Zoom Toggle (with

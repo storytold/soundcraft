@@ -66,16 +66,17 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
             }
             if expanded {
                 let e = s.edit.clone();
+                let range = soundcraft_engine::playback_range(s);
                 egui::Grid::new("tx_exp").num_columns(4).show(ui, |ui| {
                     ui.label(crate::localization::text("Start"));
-                    ui.label(egui::RichText::new(fmt(e.selection.start)).font(mono(11.0)));
+                    ui.label(egui::RichText::new(fmt(range.start)).font(mono(11.0)));
                     ui.label(crate::localization::text("Pre-roll"));
                     ui.label(
                         egui::RichText::new(crate::localized_format!("{seconds:.2} s", seconds = s.sample_rate.seconds(e.pre_roll))).font(mono(11.0)),
                     );
                     ui.end_row();
                     ui.label(crate::localization::text("End"));
-                    ui.label(egui::RichText::new(fmt(e.selection.end)).font(mono(11.0)));
+                    ui.label(egui::RichText::new(fmt(range.end)).font(mono(11.0)));
                     ui.label(crate::localization::text("Post-roll"));
                     ui.label(
                         egui::RichText::new(crate::localized_format!("{seconds:.2} s", seconds = s.sample_rate.seconds(e.post_roll)))
@@ -83,8 +84,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     );
                     ui.end_row();
                     ui.label(crate::localization::text("Length"));
-                    let length =
-                        soundcraft_time::format_length(e.selection.start, e.selection.len(), e.main_counter, s.sample_rate, &s.tempo, s.frame_rate);
+                    let length = soundcraft_time::format_length(range.start, range.len(), e.main_counter, s.sample_rate, &s.tempo, s.frame_rate);
                     ui.label(egui::RichText::new(length).font(mono(11.0)));
                     ui.end_row();
                 });
@@ -279,13 +279,13 @@ mod tests {
     }
 
     #[test]
-    fn expanded_transport_shows_edit_length_and_preserves_rolls() {
+    fn expanded_transport_shows_the_range_that_is_played_and_preserves_rolls() {
         let mut session = Session::new("Transport readouts", SampleRate::HZ_48000);
         session.tempo.set_tempo(0, 120.0).unwrap();
         session.tempo.set_tempo(4 * TICKS_PER_QUARTER, 60.0).unwrap();
-        let selection = Range::new(72_000, 192_000); // One beat at 120 BPM, then two at 60 BPM.
-        session.edit.selection = selection;
-        session.edit.timeline_selection = Range::new(30_000, 240_000);
+        let played = Range::new(72_000, 192_000); // One beat at 120 BPM, then two at 60 BPM.
+        session.edit.selection = Range::new(30_000, 240_000);
+        session.edit.timeline_selection = played;
         session.edit.link_timeline_edit = false;
         session.edit.main_counter = TimeFormat::Samples;
         session.edit.pre_roll = 24_000;
@@ -309,8 +309,8 @@ mod tests {
             h.state_mut().run("transport.fast_forward", json!({})).unwrap();
         }
         h.run_steps(3);
-        assert!(h.query_by_label("126000").is_some());
-        assert_eq!(h.state().position(), 30_000);
+        assert!(h.query_by_label("168000").is_some());
+        assert_eq!(h.state().position(), 72_000);
         assert_readout(&h, "Start", "72000");
         assert_readout(&h, "End", "192000");
         assert_readout(&h, "Length", "120000");
@@ -320,12 +320,12 @@ mod tests {
         h.run_steps(3);
         assert!(h.state().engine.session().edit.pre_post_roll);
 
-        h.state_mut().engine.session_mut().edit.selection = Range::point(selection.start);
+        h.state_mut().engine.session_mut().edit.timeline_selection = Range::point(played.start);
         h.run_steps(3);
         assert_readout(&h, "Length", "0");
 
         let edit = &mut h.state_mut().engine.session_mut().edit;
-        edit.selection = selection;
+        edit.timeline_selection = played;
         edit.main_counter = TimeFormat::BarsBeats;
         h.run_steps(3);
         assert_readout(&h, "Length", "0| 3| 000");
