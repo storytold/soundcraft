@@ -23,6 +23,16 @@ pub struct Seen {
     pub window: String,
 }
 
+impl Seen {
+    /// The app plays on without a plugin it couldn't load, and only says so when asked for its window.
+    fn not_loaded(&mut self) {
+        let missing = [" is not loaded", " is not installed"].iter().any(|why| self.window.contains(why));
+        if missing && self.plays.starts_with("yes") {
+            self.plays = format!("{FAILED}the plugin is not loaded");
+        }
+    }
+}
+
 impl App {
     /// Starts `exe` once without a plugin. An error is why the steps in the app have to be skipped.
     pub fn try_out(r: &Runner, exe: PathBuf, timeout: Duration) -> Result<Self, String> {
@@ -47,6 +57,12 @@ impl App {
 
     /// Opens the saved `session`, plays it and shows the window of `p`, which is on its first track.
     pub fn check(&self, r: &Runner, p: &Plugin, session: &str) -> Seen {
+        let mut seen = self.steps(r, p, session);
+        seen.not_loaded();
+        seen
+    }
+
+    fn steps(&self, r: &Runner, p: &Plugin, session: &str) -> Seen {
         let mut seen = Seen::default();
         let mut app = match Running::start(r, &self.exe, session, r.timeout) {
             Ok(app) => app,
@@ -263,8 +279,8 @@ fn played(health: &Value, status: &str) -> String {
     }
     let count = |key: &str| health["health"][key].as_u64().unwrap_or(0);
     let (blocks, late) = (count("callbacks"), count("late_callbacks").max(count("xruns")));
-    // One in a hundred is what a busy computer does by itself.
-    if late * 100 > blocks { format!("late: {late} of {blocks} blocks") } else { "yes".into() }
+    // One in a hundred is what a busy computer does by itself, and one alone where long blocks make fewer than that.
+    if late > 1 && late * 100 > blocks { format!("late: {late} of {blocks} blocks") } else { "yes".into() }
 }
 
 /// What became of the plugin's own window, from the answer of `window.plugin`.
@@ -296,9 +312,24 @@ mod tests {
         let health = |silent: bool, callbacks: u32, late: u32| json!({"silent": silent, "health": {"callbacks": callbacks, "late_callbacks": late, "xruns": 0}});
         assert_eq!(played(&health(false, 400, 1), "Opened one"), "yes");
         assert_eq!(played(&health(false, 400, 90), ""), "late: 90 of 400 blocks");
+        assert_eq!(played(&health(false, 40, 1), ""), "yes", "one hiccup in long blocks");
+        assert_eq!(played(&health(false, 40, 2), ""), "late: 2 of 40 blocks");
         assert_eq!(played(&health(true, 0, 0), ""), "yes, without a device");
         let broken = "Us on Audio 1 put out invalid audio, so it is bypassed until playback stops or starts again.";
         assert!(played(&health(true, 0, 0), broken).starts_with(FAILED));
+    }
+
+    /// The app plays on without a plugin it can't load.
+    #[test]
+    fn a_plugin_the_app_didnt_load_didnt_play() {
+        let after = |window: &str| {
+            let mut seen = Seen { plays: "yes".into(), window: window.into() };
+            seen.not_loaded();
+            seen.plays
+        };
+        assert_eq!(after("no: the plugin is not loaded"), "no: the plugin is not loaded");
+        assert_eq!(after("no: window.plugin: `clap:a.b` is not installed, so it has no window to show"), "no: the plugin is not loaded");
+        assert_eq!(after("no: it closed by itself"), "yes");
     }
 
     #[test]
