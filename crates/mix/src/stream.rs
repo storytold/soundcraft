@@ -539,6 +539,7 @@ impl StreamedAudio {
     /// Reads block `idx` into the cache for playback. False when it could not be read, which
     /// [`playback_error`](Self::playback_error) then tells.
     fn read_ahead(&self, idx: u64, room: Room<'_>) -> bool {
+        READING.store(true, Ordering::Relaxed);
         let Some(block) = self.read_block(idx) else {
             self.playback_error.store(true, Ordering::Relaxed);
             self.note_failed(idx);
@@ -1215,6 +1216,14 @@ fn cue(s: &soundcraft_model::Session, positions: &[soundcraft_time::Samples]) ->
     cued
 }
 
+/// The worker is reading blocks that playback needs soon.
+static READING: AtomicBool = AtomicBool::new(false);
+
+/// Playback is waiting for the disk: reads that can wait, such as for drawing, leave it alone.
+pub fn playback_reading() -> bool {
+    READING.load(Ordering::Relaxed)
+}
+
 fn worker_step() {
     reap(&STREAMS);
     read_waiting();
@@ -1265,6 +1274,7 @@ fn worker_step() {
             break;
         }
     }
+    READING.store(false, Ordering::Relaxed);
     drop(live);
 }
 
