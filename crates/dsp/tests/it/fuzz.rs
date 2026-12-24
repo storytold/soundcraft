@@ -33,6 +33,16 @@ proptest! {
         prop_assert!(io.iter().flatten().all(|v| v.is_finite()), "{} produced non-finite output", info.id);
     }
 
+    /// Any typed text reads as a finite value or as nothing, for any parameter.
+    #[test]
+    fn param_text_survives_any_input(which in 0usize..4096, text in ".{0,40}") {
+        let all: Vec<_> = plugins().iter().flat_map(|p| p.params).collect();
+        let p = all[which % all.len()];
+        if let Some(v) = p.parse(&text) {
+            prop_assert!(v.is_finite(), "{} read {text:?} as {v}", p.id);
+        }
+    }
+
     /// Offline helpers accept any arguments without panicking.
     #[test]
     fn offline_survives_random_args(
@@ -46,6 +56,9 @@ proptest! {
         let _ = offline::detect_transients(&ch, a, a);
         let _ = offline::time_stretch(&ch, r, a);
         let _ = offline::pitch_shift(&ch, a, a);
+        let change = if n % 2 == 0 { offline::SpeedRampChange::SpeedUp } else { offline::SpeedRampChange::SlowDown };
+        let selection = if n % 3 == 0 { offline::SpeedRampSelection::Extend } else { offline::SpeedRampSelection::FitTo };
+        let _ = offline::speed_ramp(&ch, change, selection, n % 5 == 0);
         let _ = offline::resample(&ch, n as u32, (n as u32).wrapping_mul(3) % 200_000);
         let mut m = ch.clone();
         offline::normalize(&mut m, a, n % 2 == 0);

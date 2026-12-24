@@ -67,6 +67,8 @@ fn kind_for(note: u8) -> Option<Kind> {
 /// Inharmonic partials (Hz) for the metallic cymbal/hat oscillator bank.
 const METAL: [f32; 6] = [263.0, 400.0, 421.0, 474.0, 587.0, 845.0];
 const VOICES: usize = 24;
+// `active_voices` holds one bit per voice slot.
+const _: () = assert!(VOICES <= u32::BITS as usize);
 const OFF: f32 = 1.0e-4;
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +126,7 @@ pub struct DrumSynth {
     sr: f32,
     ch: usize,
     voices: [DrumVoice; VOICES],
+    active_voices: u32,
     events: EventQueue,
     counter: u64,
     level: Smoother,
@@ -135,14 +138,81 @@ impl Default for DrumSynth {
     }
 }
 
+/// One output sample of a sounding voice of `kind`, advancing its envelopes.
+fn voice_sample(v: &mut DrumVoice, kind: Kind, sr: f32, clap_gap: usize) -> f32 {
+    match kind {
+        Kind::Kick | Kind::Tom(_) => {
+            v.pitch_env *= v.pitch_coef;
+            let f = v.f_end + (v.f_start - v.f_end) * v.pitch_env;
+            v.phase += f / sr;
+            v.phase -= v.phase.floor();
+            let tone = (v.phase * TAU).sin() * v.amp;
+            let click = v.filt.process_sample(v.rng.bipolar()) * v.noise_amp;
+            v.amp *= v.amp_coef;
+            v.noise_amp *= v.noise_coef;
+            tone + click
+        }
+        Kind::Snare => {
+            v.pitch_env *= v.pitch_coef;
+            let f = v.f_end + (v.f_start - v.f_end) * v.pitch_env;
+            v.phase += f / sr;
+            v.phase -= v.phase.floor();
+            let tone = (v.phase * TAU).sin() * v.amp * 0.6;
+            let n = v.filt2.process_sample(v.filt.process_sample(v.rng.bipolar())) * v.noise_amp * 0.7;
+            v.amp *= v.amp_coef;
+            v.noise_amp *= v.noise_coef;
+            tone + n
+        }
+        Kind::Clap => {
+            // Three quick bursts then a diffuse tail.
+            let burst = if v.t < clap_gap * 3 {
+                if v.t.is_multiple_of(clap_gap) {
+                    v.amp = 1.0;
+                }
+                v.amp
+            } else {
+                0.0
+            };
+            let env = burst.max(if v.t >= clap_gap * 2 { v.noise_amp * 0.6 } else { 0.0 });
+            let y = v.filt.process_sample(v.rng.bipolar()) * env * 2.0;
+            v.amp *= v.amp_coef;
+            if v.t >= clap_gap * 2 {
+                v.noise_amp *= v.noise_coef;
+            }
+            y
+        }
+        Kind::ClosedHat | Kind::OpenHat | Kind::Crash | Kind::Ride => {
+            let scale = if matches!(kind, Kind::Crash | Kind::Ride) { 1.0 } else { 1.9 };
+            let mut metal = 0.0;
+            for (m, f) in v.metal.iter_mut().zip(METAL) {
+                *m += f * scale / sr;
+                *m -= m.floor();
+                metal += if *m < 0.5 { 1.0 } else { -1.0 };
+            }
+            let raw = metal / 6.0 * (1.0 - v.noise_amp * 0.5) + v.rng.bipolar() * v.noise_amp;
+            let y = v.filt2.process_sample(v.filt.process_sample(raw)) * v.amp;
+            v.amp *= v.amp_coef;
+            y
+        }
+    }
+}
+
 impl DrumSynth {
     pub fn new() -> Self {
         let mut voices = [DrumVoice::new(1); VOICES];
         for (i, v) in voices.iter_mut().enumerate() {
             *v = DrumVoice::new(0xBEEF + i as u32 * 977);
         }
-        let mut d =
-            Self { p: Params::new(&DRUM_PARAMS), sr: 48_000.0, ch: 0, voices, events: EventQueue::new(), counter: 0, level: Smoother::new(0.5) };
+        let mut d = Self {
+            p: Params::new(&DRUM_PARAMS),
+            sr: 48_000.0,
+            ch: 0,
+            voices,
+            active_voices: 0,
+            events: EventQueue::new(),
+            counter: 0,
+            level: Smoother::new(0.5),
+        };
         d.update();
         d
     }
@@ -180,6 +250,7 @@ impl DrumSynth {
         let seed = dv.rng.next_u32();
         *dv = DrumVoice::new(seed);
         dv.kind = Some(kind);
+        self.active_voices |= 1 << idx;
         dv.vel = f32::from(vel.min(127)) / 127.0;
         dv.age = counter;
         dv.amp = 1.0;
@@ -244,63 +315,14 @@ impl DrumSynth {
         let sr = self.sr;
         let clap_gap = ms_to_samples(11.0, sr).max(1.0) as usize;
         let mut out = 0.0;
-        for v in &mut self.voices {
+        let mut sounding = self.active_voices;
+        // The lowest set bit preserves the original voice summation order.
+        while sounding != 0 {
+            let index = sounding.trailing_zeros() as usize;
+            sounding &= sounding - 1;
+            let Some(v) = self.voices.get_mut(index) else { continue };
             let Some(kind) = v.kind else { continue };
-            let y = match kind {
-                Kind::Kick | Kind::Tom(_) => {
-                    v.pitch_env *= v.pitch_coef;
-                    let f = v.f_end + (v.f_start - v.f_end) * v.pitch_env;
-                    v.phase += f / sr;
-                    v.phase -= v.phase.floor();
-                    let tone = (v.phase * TAU).sin() * v.amp;
-                    let click = v.filt.process_sample(v.rng.bipolar()) * v.noise_amp;
-                    v.amp *= v.amp_coef;
-                    v.noise_amp *= v.noise_coef;
-                    tone + click
-                }
-                Kind::Snare => {
-                    v.pitch_env *= v.pitch_coef;
-                    let f = v.f_end + (v.f_start - v.f_end) * v.pitch_env;
-                    v.phase += f / sr;
-                    v.phase -= v.phase.floor();
-                    let tone = (v.phase * TAU).sin() * v.amp * 0.6;
-                    let n = v.filt2.process_sample(v.filt.process_sample(v.rng.bipolar())) * v.noise_amp * 0.7;
-                    v.amp *= v.amp_coef;
-                    v.noise_amp *= v.noise_coef;
-                    tone + n
-                }
-                Kind::Clap => {
-                    // Three quick bursts then a diffuse tail.
-                    let burst = if v.t < clap_gap * 3 {
-                        if v.t % clap_gap == 0 {
-                            v.amp = 1.0;
-                        }
-                        v.amp
-                    } else {
-                        0.0
-                    };
-                    let env = burst.max(if v.t >= clap_gap * 2 { v.noise_amp * 0.6 } else { 0.0 });
-                    let y = v.filt.process_sample(v.rng.bipolar()) * env * 2.0;
-                    v.amp *= v.amp_coef;
-                    if v.t >= clap_gap * 2 {
-                        v.noise_amp *= v.noise_coef;
-                    }
-                    y
-                }
-                Kind::ClosedHat | Kind::OpenHat | Kind::Crash | Kind::Ride => {
-                    let scale = if matches!(kind, Kind::Crash | Kind::Ride) { 1.0 } else { 1.9 };
-                    let mut metal = 0.0;
-                    for (m, f) in v.metal.iter_mut().zip(METAL) {
-                        *m += f * scale / sr;
-                        *m -= m.floor();
-                        metal += if *m < 0.5 { 1.0 } else { -1.0 };
-                    }
-                    let raw = metal / 6.0 * (1.0 - v.noise_amp * 0.5) + v.rng.bipolar() * v.noise_amp;
-                    let y = v.filt2.process_sample(v.filt.process_sample(raw)) * v.amp;
-                    v.amp *= v.amp_coef;
-                    y
-                }
-            };
+            let y = voice_sample(v, kind, sr, clap_gap);
             v.t += 1;
             let alive = match kind {
                 Kind::Clap => v.t < clap_gap * 3 || v.noise_amp > OFF,
@@ -308,6 +330,7 @@ impl DrumSynth {
             };
             if !alive {
                 v.kind = None;
+                self.active_voices &= !(1 << index);
             }
             out += y * v.vel;
         }
@@ -330,6 +353,7 @@ impl Plugin for DrumSynth {
         for v in &mut self.voices {
             v.kind = None;
         }
+        self.active_voices = 0;
         self.events.clear();
         self.level.snap();
     }
@@ -396,5 +420,59 @@ impl DrumSynth {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_sample_against_full_scan(drum: &mut DrumSynth) {
+        let clap_gap = ms_to_samples(11.0, drum.sr).max(1.0) as usize;
+        let mut sample = 0.0;
+        for mut voice in drum.voices {
+            if let Some(kind) = voice.kind {
+                sample += voice_sample(&mut voice, kind, drum.sr, clap_gap) * voice.vel;
+            }
+        }
+        assert_eq!(drum.render().to_bits(), (sample * 0.5).to_bits());
+    }
+
+    #[test]
+    fn drum_tracks_active_slots_through_trigger_choke_steal_and_reset() {
+        let mut drum = DrumSynth::new();
+        drum.prepare(48_000.0, 64, 1);
+        let mut block = [vec![0.0; 64]];
+        drum.note_on(15, 46, 120);
+        drum.process(&mut block, 64);
+        assert!(block[0][..15].iter().all(|&sample| sample == 0.0));
+        assert!(block[0][15..].iter().any(|&sample| sample != 0.0));
+        assert_eq!(drum.active_voices, 1);
+
+        drum.trigger(42, 120);
+        drum.trigger(49, 120);
+        for _ in 0..96 {
+            check_sample_against_full_scan(&mut drum);
+        }
+        for _ in 0..96 {
+            drum.process(&mut block, 64);
+        }
+        assert_eq!(drum.active_voices & 1, 0, "the open hat stopped after the choke");
+        assert_ne!(drum.active_voices, 0, "the cymbal is still sounding");
+        check_sample_against_full_scan(&mut drum);
+
+        for (i, note) in [36, 38, 45, 50].into_iter().cycle().take(VOICES).enumerate() {
+            drum.trigger(note, 96 + i as u8);
+        }
+        assert_eq!(drum.active_voices.count_ones() as usize, VOICES);
+        assert_eq!(drum.voices[2].kind, Some(Kind::Tom(196.0)), "the final hit replaced the oldest cymbal voice");
+        for _ in 0..96 {
+            check_sample_against_full_scan(&mut drum);
+        }
+
+        drum.reset();
+        drum.process(&mut block, 64);
+        assert_eq!(drum.active_voices, 0);
+        assert!(block[0].iter().all(|&sample| sample == 0.0));
     }
 }

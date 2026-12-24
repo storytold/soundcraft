@@ -1,0 +1,95 @@
+use super::{SoundApp, Ui, json, mono};
+
+/// Id, number, name, location, length, kind and track of one memory location.
+type Row = (soundcraft_model::MarkerId, u32, String, String, String, String, String);
+
+/// One recallable memory-location row: number button, editable name, time, length, kind, the
+/// track a track marker belongs to, then Edit (the full memory-location dialog) and delete.
+fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
+    let (id, n, name, loc, len, kind, track) = (row.0, row.1, row.2.as_str(), row.3.as_str(), row.4.as_str(), row.5.as_str(), row.6.as_str());
+    // The recall button's name says which memory location it is, and the track a track marker is on.
+    let recall = ui.button(n.to_string());
+    let a11y = if track.is_empty() { format!("{n} {name}") } else { format!("{n} {name}, {track}") };
+    recall.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
+    if recall.on_hover_text(crate::localization::text("Recall")).clicked() {
+        let _ = app.run("markers.recall", json!({"number": n}));
+    }
+    let key = egui::Id::unique(("mem_name", n));
+    let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.to_string());
+    let r = crate::widgets::named_text_field(ui.add(egui::TextEdit::singleline(&mut edit).desired_width(140.0)), crate::localization::text("Name"));
+    if r.changed() {
+        ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
+    }
+    if r.lost_focus() {
+        if edit != name {
+            let _ = app.run("markers.edit", json!({"number": n, "rename": edit}));
+        }
+        // Drop the typed text even when it ended as it was, so a later rename shows here.
+        ui.ctx().memory_mut(|m| m.data.remove::<String>(key));
+    }
+    ui.label(egui::RichText::new(loc).font(mono(11.0)));
+    ui.label(egui::RichText::new(len).font(mono(11.0)));
+    ui.label(crate::localization::text(kind));
+    ui.label(track);
+    ui.horizontal(|ui| {
+        // Every field of the location, track markers included, from the keyboard.
+        let label = crate::localization::text("Edit");
+        let edit = ui.button(label);
+        let a11y = format!("{label} #{n} {name}");
+        edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
+        if edit.clicked() {
+            let _ = app.dialogs.open_edit_marker(&app.engine, id);
+        }
+        let delete = crate::widgets::close_button(ui, "Delete marker");
+        let a11y = format!("{} #{n} {name}", crate::localization::text("Delete marker"));
+        delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
+        if delete.clicked() {
+            let _ = app.run("markers.delete", json!({"number": n}));
+        }
+    });
+    ui.end_row();
+}
+
+pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        // Both open the memory-location dialog; the location is added on its OK.
+        if ui.button(crate::localization::text("+ Marker")).clicked() {
+            app.dialogs.open_new_marker(&app.engine, soundcraft_model::MarkerKind::Marker, None, 1);
+        }
+        if ui.button(crate::localization::text("+ Selection")).clicked() {
+            app.dialogs.open_new_marker(&app.engine, soundcraft_model::MarkerKind::Selection, None, 1);
+        }
+    });
+    let rows: Vec<Row> = {
+        let s = app.engine.session();
+        let f = |x: i64| s.format_position(x, s.edit.main_counter);
+        s.markers
+            .iter()
+            .map(|m| {
+                let kind = match m.kind {
+                    soundcraft_model::MarkerKind::Marker => "marker",
+                    soundcraft_model::MarkerKind::Selection => "selection",
+                    soundcraft_model::MarkerKind::None => "none",
+                };
+                let len = if m.kind == soundcraft_model::MarkerKind::Selection {
+                    soundcraft_time::format_length(m.start, m.end - m.start, s.edit.main_counter, s.sample_rate, &s.tempo, s.frame_rate)
+                } else {
+                    String::new()
+                };
+                let track = m.track.and_then(|t| s.track(t)).map_or_else(String::new, |t| t.name.clone());
+                (m.id, m.number, m.name.clone(), f(m.start), len, kind.to_string(), track)
+            })
+            .collect()
+    };
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Grid::new("mem_grid").striped(true).num_columns(7).show(ui, |ui| {
+            for h in ["#", "Name", "Location", "Length", "Type", "Track", ""] {
+                ui.label(egui::RichText::new(crate::localization::text(h)).strong());
+            }
+            ui.end_row();
+            for row in &rows {
+                memory_location_row(app, ui, row);
+            }
+        });
+    });
+}
