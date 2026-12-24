@@ -565,6 +565,16 @@ impl MidiFeed {
         (self.captured(pass) && self.stop_pass.load(Ordering::Acquire) == pass).then(|| self.stop_rendered.load(Ordering::Acquire))
     }
 
+    /// UI thread: whether the last pass, begun from stop ([`Self::begin_pass_from`]), was
+    /// confirmed as ended before the transport had moved for it: neither the render position nor
+    /// the heard one has left the start. A loop pass can stand there again after a round; the take
+    /// then holds a [`RecordedMidi::WRAP`].
+    pub fn stopped_at_its_start(&self) -> bool {
+        let pass = self.passes.load(Ordering::Acquire);
+        let start = self.pass_start();
+        pass > 0 && start.is_some() && self.stopped_at(pass) == start && self.stopped_rendered_at(pass) == start
+    }
+
     /// Whether the audio thread has seen the end of `pass` ([`Self::end_pass`]) and has written
     /// down all that was played up to it: collect the take ([`Self::take_recorded`]) once this
     /// is true.

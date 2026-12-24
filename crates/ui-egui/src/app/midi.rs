@@ -141,6 +141,10 @@ impl SoundApp {
             .map(|i| u8::try_from(i).ok().and_then(|i| feed.ports().name(i)).unwrap_or_default().to_string())
             .collect();
         let pass = pass_with_known_stop(pass, uncollected);
+        // Stopped before the audio engine had started the transport: there is no take, and the
+        // keys pressed meanwhile make no clip over what the range holds.
+        let never_ran = feed.stopped_at_its_start() && !events.iter().any(|e| e.status == MidiTakeEvent::WRAP);
+        let events = if never_ran { Vec::new() } else { events };
         let range = span_keeping_captured(range, pass, limit, &events);
         let inputs = std::mem::take(&mut self.midi_take_inputs);
         let take = soundcraft_engine::io::add_midi_recording_from(&mut self.engine, range, pass, &events, &devices, &inputs, with_audio);
