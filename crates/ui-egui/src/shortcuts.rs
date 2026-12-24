@@ -598,7 +598,7 @@ fn run_shortcut(app: &mut SoundApp, id: &str) {
     }
 }
 
-/// Select All, Clear and Cut with the pointer over a MIDI editor, or a Step Sequencer cell or fret focused, stay inside the clip it has open,
+/// Select All, Clear and Cut with the pointer over a MIDI editor, or a note, Step Sequencer cell or fret focused, stay inside the clip it has open,
 /// whatever else is selected: the other clips are out of sight there. With no clip open, Clear and Cut take
 /// nothing and say so. False when `id` is another command, or no editor is under the pointer.
 fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
@@ -609,7 +609,10 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
     // (the MIDI Event List can float over the docked editor)
     let listed = event_list_has_pointer(app);
     let on_screen = app.ui.mix_separate || app.ui.window == MainWindow::Edit;
-    let grid = app.docking_context.as_ref().is_some_and(|c| crate::panels::step_grid_has_keyboard(c) || crate::panels::fret_has_keyboard(c));
+    let grid = app
+        .docking_context
+        .as_ref()
+        .is_some_and(|c| crate::panels::step_grid_has_keyboard(c) || crate::panels::fret_has_keyboard(c) || crate::panels::roll_has_keyboard(c));
     let docked = !listed && on_screen && midi_dock_drawn(app) && (grid || midi_dock_has_pointer(app));
     if !docked && !listed {
         return false;

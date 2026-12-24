@@ -352,6 +352,41 @@ fn cut_from_a_focused_note_leaves_the_clip() {
     let left: Vec<u8> = notes(&h, clip).iter().map(|n| n.pitch).collect();
     assert_eq!(left, [64, 67]);
     assert!(focused(&h).is_some(), "the focus goes to a note that is left");
+    // Once the last note is gone there is nothing to cut, and the clip still isn't it.
+    for left in [1, 0, 0] {
+        press_with(&mut h, Key::X, Modifiers::COMMAND);
+        assert!(h.state().engine.session().find_clip(soundcraft_model::ClipId(clip)).is_some(), "Cut took the clip");
+        assert_eq!(notes(&h, clip).len(), left);
+    }
+    press_with(&mut h, Key::Z, Modifiers::COMMAND);
+    assert_eq!(notes(&h, clip).len(), 1, "one Undo brings one note back");
+}
+
+/// The menu opened by key is for the focused note when none is selected, and only for that one.
+#[test]
+fn the_note_menu_opened_by_key_is_for_the_focused_note() {
+    let (mut h, clip) = harness(&[60, 64, 67]);
+    focus_roll(&mut h);
+    press_with(&mut h, Key::F10, Modifiers::SHIFT);
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Delete").click();
+    h.run_steps(4);
+    let left: Vec<u8> = notes(&h, clip).iter().map(|n| n.pitch).collect();
+    assert_eq!(left, [64, 67]);
+}
+
+/// Clear from a focused note stays inside the open clip: other clips selected in the tracks are not what the user is on.
+#[test]
+fn clear_from_a_focused_note_leaves_the_other_selected_clips() {
+    let (mut h, clip) = harness(&[60, 64]);
+    let count = |h: &Harness<'_, SoundApp>| h.state().engine.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
+    let all: Vec<u64> = h.state().engine.session().tracks.iter().flat_map(|t| t.clips()).map(|c| c.id.0).filter(|id| *id != clip).collect();
+    h.state_mut().run("edit.select", json!({"clips": std::iter::once(clip).chain(all).collect::<Vec<_>>()})).unwrap();
+    h.run_steps(2);
+    let before = count(&h);
+    focus_roll(&mut h);
+    press_with(&mut h, Key::B, Modifiers::COMMAND);
+    assert!(count(&h) + 1 >= before, "{} of {before} clips are left", count(&h));
 }
 
 /// A key given to a command runs that command from the roll, too.
