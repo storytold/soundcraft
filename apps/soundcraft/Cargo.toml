@@ -16,6 +16,7 @@ asio = ["soundcraft-playback/asio"]
 
 [dependencies]
 soundcraft-engine.workspace = true
+craft-atomic.workspace = true
 craft-audio.workspace = true
 craft-nightly.workspace = true
 soundcraft-ui-egui.workspace = true
