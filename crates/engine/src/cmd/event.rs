@@ -407,11 +407,22 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
             m.end = r.start;
         }
     }
+    // The music after the cut keeps its key: the last change taken out goes to the cut, unless the music before it is
+    // in that key already or another change lands there.
+    let key_at = |s: &Session, at: i64| s.key_signatures.iter().filter(|(from, _)| *from < at).max_by_key(|(from, _)| *from).cloned();
+    let (before, last) = (key_at(s, r.start), key_at(s, r.end));
     s.key_signatures.retain(|(at, _)| !r.contains(*at));
     for (at, _) in &mut s.key_signatures {
         if *at >= r.end {
             *at -= r.len();
         }
+    }
+    if let Some((_, key)) = last
+        && before.is_none_or(|(_, was)| was != key)
+        && !s.key_signatures.iter().any(|(at, _)| *at == r.start)
+    {
+        s.key_signatures.push((r.start, key));
+        s.key_signatures.sort_by_key(|(at, _)| *at);
     }
     move_tempo_and_meter(s, r.start, r.end, r.start).map_err(|err| bad("event.cut_time", err.to_string()))?;
     Ok(json!({"removed": r.len()}))
