@@ -1847,6 +1847,7 @@ impl Side {
             }
             // On a rate change the whole old engine goes in the same envelope.
             let was_live = same_rate && same_slot && self.shadow.get(&key).is_some_and(|(_, _, made)| *made);
+            let (_, tries_ended) = soundcraft_mix::plugin_tries();
             let mut made = soundcraft_mix::create_spec_instance(&spec, s, rate, BLOCK);
             if made.as_ref().is_some_and(|m| m.refused_state)
                 && let Some(was) = stored.get(&key)
@@ -1866,7 +1867,10 @@ impl Side {
                 state: None,
                 refused: false,
                 active: made.is_some(),
-                waiting: made.is_none() && soundcraft_mix::plugin_trying(&spec.id),
+                // Its try may have ended just after there was no instance yet: then it is made the next time, too.
+                waiting: made.is_none()
+                    && soundcraft_mix::is_third_party(&spec.id)
+                    && (soundcraft_mix::plugin_trying(&spec.id) || soundcraft_mix::plugin_tries().1 != tries_ended),
             };
             if made.is_none() && was_live {
                 plan.failed.push(key);
