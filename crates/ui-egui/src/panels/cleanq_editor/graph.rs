@@ -211,7 +211,8 @@ pub(super) fn interact(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor
     // A run of the wheel that no node took scrolls the view, and may carry a node under the pointer.
     let now = ui.input(|i| i.time);
     let unclear = st.begun.is_some_and(|(way, at)| at == now && way.length() < CLEAR_WAY);
-    if st.wheel.is_none() && !unclear && wheel_moved(ui) != Vec2::ZERO {
+    // So does one that goes on beside the node whose Q it turned.
+    if st.wheel.is_none_or(|(_, at)| at < now) && !unclear && wheel_moved(ui) != Vec2::ZERO {
         st.scrolled = Some(now);
     }
     // Alt held on a node solos its band until the button comes up: whenever no button is down,
@@ -429,7 +430,8 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
     }
     // The wheel is the node's: the window under it does not scroll, nor in the passes that smooth a notch out, also when
     // the pointer has left the node by then.
-    if st.wheel.is_some_and(|(s, _)| s == slot) && (resp.hovered() || !turned) {
+    let beside = |at: f64| st.scrolled.is_some_and(|scrolled| scrolled > at);
+    if st.wheel.is_some_and(|(s, at)| s == slot && (resp.hovered() || !turned && !beside(at))) {
         ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
     }
     if resp.has_focus() {

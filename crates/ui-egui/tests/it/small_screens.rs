@@ -119,6 +119,29 @@ fn the_wheel_over_a_node_does_not_scroll_cleanq() {
     assert_eq!(node(&h), at, "the graph stays");
 }
 
+/// Off the node, the wheel scrolls all the way at once, also right after it turned the band's Q.
+#[test]
+fn the_wheel_scrolls_cleanq_right_after_it_turned_a_q() {
+    let scrolled = |turn_first: bool| {
+        let mut h = cleanq_with_a_band(-2.0);
+        let at = node(&h);
+        h.hover_at(at);
+        h.run_steps(1);
+        if turn_first {
+            wheel(&h, egui::MouseWheelUnit::Line, vec2(0.0, -1.0));
+            h.run_steps(20);
+        }
+        h.hover_at(pos2(at.x + 60.0, 250.0));
+        h.run_steps(2);
+        wheel(&h, egui::MouseWheelUnit::Line, vec2(0.0, -1.0));
+        h.run_steps(40);
+        at.y - node(&h).y
+    };
+    let plain = scrolled(false);
+    assert!(plain > 0.0);
+    assert_eq!(scrolled(true), plain);
+}
+
 /// Scrolling that carries a node under the pointer keeps scrolling: it doesn't turn the band's Q. After a rest, the
 /// wheel is the node's.
 #[test]
