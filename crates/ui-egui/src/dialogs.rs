@@ -914,7 +914,8 @@ fn import_folder(_: &mut SoundApp, _: &mut egui::Ui) -> Option<std::path::PathBu
 }
 
 fn bit_depth_combo(ui: &mut egui::Ui, bit_depth: &mut String) {
-    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
+    let selected = crate::localized_format!("{b}-bit", b = bit_depth);
+    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(selected).show_ui(ui, |ui| {
         for b in ["16", "24", "32f"] {
             ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
         }

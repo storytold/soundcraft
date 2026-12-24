@@ -452,7 +452,7 @@ fn a_clip_over_full_scale_is_kept_in_float_and_counted_when_cut_off() {
         let dir = tmp.path().join(format!("{format}{depth}"));
         let mut p = json!({"dir": dir.to_string_lossy(), "clips": clips, "format": format, "bit_depth": depth});
         if (format, depth) == ("wav", "24") {
-            p = json!({"dir": dir.to_string_lossy(), "clips": clips});
+            p = json!({"dir": dir.to_string_lossy(), "clips": clips, "format": null, "bit_depth": null});
         }
         let r = e.execute("file.export_clips", &p).unwrap();
         assert_eq!((&r["written"], &r["clipped"]), (&json!(2), &json!(clipped)), "{format} {depth}");
