@@ -41,6 +41,8 @@ const FADE: usize = 4096;
 const MAX_PREDELAY_MS: f32 = 250.0;
 /// A longer response is cut to this length.
 pub const MAX_IMPULSE_SECONDS: f32 = 30.0;
+/// In a session at a higher rate a response plays as loud as it does at this one.
+const LEVEL_RATE: f32 = 48_000.0;
 /// The per-sample mix and gain of a stretch of a block are worked out for all channels at once.
 const RAMP: usize = 256;
 
@@ -338,21 +340,35 @@ impl ConvolutionReverb {
         self.frames.min(ends.max().unwrap_or(0).max(BLOCK))
     }
 
-    /// The response at the session's rate, at most [`MAX_IMPULSE_SECONDS`] long, scaled so that the
-    /// louder of its channels has an energy of 1: noise comes out as loud as it went in, whatever
-    /// level the file was recorded at.
-    fn fitted(&self) -> Vec<Vec<f32>> {
-        let (from, to) = (self.impulse_sr.round() as u32, self.sr.round() as u32);
+    /// The response at `rate`, at most [`MAX_IMPULSE_SECONDS`] long, as loud as its file has it.
+    fn at_rate(&self, rate: f32) -> Vec<Vec<f32>> {
+        let (from, to) = (self.impulse_sr.round() as u32, rate.round() as u32);
         let mut taps = if from == to || self.impulse.is_empty() { self.impulse.clone() } else { crate::offline::resample(&self.impulse, from, to) };
-        let most = (MAX_IMPULSE_SECONDS * self.sr) as usize;
+        taps.iter_mut().for_each(|c| c.truncate((MAX_IMPULSE_SECONDS * rate) as usize));
+        taps
+    }
+
+    /// The response at the session's rate, scaled so that the louder of its channels has an energy
+    /// of 1: noise comes out as loud as it went in, whatever level the file was recorded at.
+    ///
+    /// At twice the rate the same response has twice the samples, so with an energy of 1 it would
+    /// play what people hear 3 dB louder. Above [`LEVEL_RATE`] it is scaled to the level it has
+    /// there instead, but never to an energy above 1: a response with hardly anything below 24 kHz
+    /// would be raised without limit.
+    fn fitted(&self) -> Vec<Vec<f32>> {
         let energy = |c: &Vec<f32>| c.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>();
-        taps.iter_mut().for_each(|c| c.truncate(most));
-        let loudest = taps.iter().map(energy).fold(0.0, f64::max);
-        if loudest <= 0.0 || !loudest.is_finite() {
+        let loudest = |taps: &[Vec<f32>]| taps.iter().map(energy).fold(0.0, f64::max);
+        let mut taps = self.at_rate(self.sr);
+        let all = loudest(&taps);
+        if all <= 0.0 || !all.is_finite() {
             return Vec::new();
         }
         // In double precision: the scale of a very quiet response is beyond what a single holds.
-        let scale = 1.0 / loudest.sqrt();
+        let mut scale = 1.0 / all.sqrt();
+        if self.sr > LEVEL_RATE {
+            let audible = loudest(&self.at_rate(LEVEL_RATE));
+            scale = scale.min(f64::from(LEVEL_RATE) / f64::from(self.sr) / audible.sqrt());
+        }
         taps.iter_mut().flatten().for_each(|v| *v = (f64::from(*v) * scale) as f32);
         taps
     }
@@ -662,6 +678,52 @@ mod tests {
         let peak = y.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
         assert!((4795..=4805).contains(&peak), "{peak}");
         assert!((9590..=9610).contains(&r.tail_samples()), "{}", r.tail_samples());
+    }
+
+    #[test]
+    fn a_response_is_as_loud_in_a_session_at_a_higher_rate() {
+        // A tenth of a second of a room in stereo, the right side quieter, recorded at `rate`.
+        let side = |seed: u32, rate: f32, level: f32| -> Vec<f32> {
+            let (mut low, steps) = (0.0, noise(seed, (0.1 * rate) as usize));
+            let mut fall = |i: usize, v: &f32| {
+                low += 0.2 * (v - low);
+                level * low * (-(i as f32) / (0.02 * rate)).exp()
+            };
+            steps.iter().enumerate().map(|(i, v)| fall(i, v)).collect()
+        };
+        // How loud a tone comes out on each channel once the whole response sounds, in dB.
+        let level = |impulse: &[Vec<f32>], rate: f32, channels: usize, session: f32| -> Vec<f32> {
+            let mut r = reverb(impulse.to_vec(), rate, channels);
+            r.prepare(session, 512, channels);
+            let tone: Vec<f32> = (0..(0.15 * session) as usize).map(|i| (std::f32::consts::TAU * 1000.0 * i as f32 / session).sin()).collect();
+            let from = (0.11 * session) as usize;
+            let rms = |c: &Vec<f32>| (c[from..].iter().map(|v| v * v).sum::<f32>() / (c.len() - from) as f32).sqrt();
+            run(&mut r, &vec![tone; channels], 512).iter().map(|c| crate::gain_to_db(rms(c))).collect()
+        };
+        for rate in [48_000.0, 96_000.0] {
+            let stereo = [side(30, rate, 0.2), side(31, rate, 0.1)];
+            for (impulse, channels) in [(&stereo[..1], 1), (&stereo[..], 1), (&stereo[..], 2)] {
+                let want = level(impulse, rate, channels, 48_000.0);
+                for session in [88_200.0, 96_000.0, 192_000.0] {
+                    let got = level(impulse, rate, channels, session);
+                    let same = got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.5);
+                    assert!(same, "a {rate} Hz response on {channels} channels: {got:?} dB at {session} Hz, {want:?} at 48 kHz");
+                }
+            }
+        }
+    }
+
+    /// Nearly all of it is above what a session at 48 kHz can hold: brought to the level it has
+    /// there, it would come out hundreds of times too loud.
+    #[test]
+    fn a_response_of_ultrasound_is_not_raised_above_the_track() {
+        let whistle = (0..9600).map(|i| (std::f32::consts::TAU * 40_000.0 * i as f32 / 96_000.0).sin()).collect();
+        let mut r = reverb(vec![whistle], 96_000.0, 1);
+        r.prepare(96_000.0, 512, 1);
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        let x = noise(32, 48_000);
+        let y = run(&mut r, std::slice::from_ref(&x), 512).remove(0);
+        assert!(rms(&y) < 2.0 * rms(&x), "{} from {}", rms(&y), rms(&x));
     }
 
     #[test]
