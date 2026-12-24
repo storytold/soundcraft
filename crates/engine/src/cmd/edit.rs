@@ -347,11 +347,20 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     let named = if cut { named_clips(e, p, id)? } else { None };
     // The parts of the named clips that go, by track; without named clips it is the whole range.
     let mut parts: Vec<(TrackId, Range)> = Vec::new();
+    // The named clips that go: a locked one, or one the range misses, stays like any other clip.
+    let mut going: std::collections::HashSet<ClipId> = std::collections::HashSet::new();
     let (tracks, range) = match &named {
         Some((ids, part)) => {
             let s = e.session();
-            let whole = ids.iter().filter_map(|c| s.find_clip(*c)).filter(|(_, c)| !ops::locked(c)).map(|(t, c)| (t, c.range()));
-            parts.extend(whole.filter_map(|(t, r)| Some((t, part.map_or(Some(r), |p| r.intersect(&p))?))));
+            let whole = ids.iter().filter_map(|c| s.find_clip(*c)).filter(|(_, c)| !ops::locked(c)).map(|(t, c)| (t, c.id, c.range()));
+            for (t, clip, r) in whole {
+                if let Some(r) = part.map_or(Some(r), |p| r.intersect(&p)) {
+                    if !r.is_empty() {
+                        going.insert(clip);
+                    }
+                    parts.push((t, r));
+                }
+            }
             let hull = parts.iter().map(|(_, r)| *r).reduce(|a, b| Range::new(a.start.min(b.start), a.end.max(b.end)));
             let hull = hull.ok_or_else(|| bad(id, "nothing to cut: no such clips there, or they are time- or edit-locked"))?;
             let tracks = s.tracks.iter().map(|t| t.id).filter(|t| parts.iter().any(|(on, _)| on == t)).collect();
@@ -362,13 +371,13 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     if range.is_empty() {
         return Err(bad(id, "selection is empty"));
     }
-    // The ranges of the clips that stay, for each track a named cut takes from: what is under one keeps its
-    // automation, so the clipboard doesn't carry it either. Built once, as no clip changes before the removal.
-    let named_ids: std::collections::HashSet<ClipId> = named.iter().flat_map(|(ids, _)| ids.iter().copied()).collect();
+    // The ranges of the clips that stay, for each track a named cut takes from, named locked clips among them: what
+    // is under one keeps its automation, so the clipboard doesn't carry it either. Built once, as no clip changes
+    // before the removal.
     let mut stays: std::collections::HashMap<TrackId, Vec<Range>> = std::collections::HashMap::new();
     for (t, _) in &parts {
         stays.entry(*t).or_insert_with(|| {
-            e.session().track(*t).map_or(&[][..], |tr| tr.clips()).iter().filter(|c| !named_ids.contains(&c.id)).map(|c| c.range()).collect()
+            e.session().track(*t).map_or(&[][..], |tr| tr.clips()).iter().filter(|c| !going.contains(&c.id)).map(|c| c.range()).collect()
         });
     }
     let under_stays = |t: &TrackId, at: Samples| stays.get(t).is_some_and(|v| v.iter().any(|r| r.contains(at)));
@@ -379,7 +388,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         let s = e.session();
         let mut clips = if cut { ops::take_range(s, *t, range) } else { ops::copy_range(s, *t, range) };
         if named.is_some() {
-            clips.retain(|c| named_ids.contains(&c.id));
+            clips.retain(|c| going.contains(&c.id));
         }
         cb.push_clips(s, range.start, clips);
         let lanes = |f: &dyn Fn(&soundcraft_model::AutomationLane) -> Vec<soundcraft_model::AutomationPoint>| {

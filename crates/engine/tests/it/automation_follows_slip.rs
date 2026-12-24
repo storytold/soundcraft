@@ -513,6 +513,27 @@ fn a_named_cut_carries_no_breakpoint_from_under_a_clip_that_stays() {
     }
 }
 
+/// A locked clip named in the cut stays like one that isn't: what is under it stays, and isn't carried either.
+#[test]
+fn a_named_cut_carries_no_breakpoint_from_under_a_named_locked_clip() {
+    for time in [true, false] {
+        for mode in ["slip", "shuffle"] {
+            let what = format!("{mode}, {} lock", if time { "time" } else { "edit" });
+            let (mut e, t, ids) = setup_pair([0, 1]);
+            lock(&mut e, ids[0], time);
+            run(&mut e, "edit.mode", json!({"mode": mode}));
+            let under = (PAIR[1].0, PAIR[0].1);
+            run(&mut e, "edit.cut", json!({"clips": [ids[0].0, ids[1].0]}));
+            assert!(e.session().find_clip(ids[0]).is_some(), "{what}: the locked clip stays");
+            assert!(points(&e, t).iter().any(|p| (under.0..under.1).contains(&p.0)), "{what}: the breakpoint under the locked clip stays");
+            let carried: Vec<i64> = e.clipboard.automation.iter().flatten().flat_map(|l| l.points.iter().map(|p| p.at + PAIR[1].0)).collect();
+            assert!(carried.iter().all(|at| !(under.0..under.1).contains(at)), "{what}: the clipboard carries {carried:?}");
+            assert!(carried.iter().any(|at| *at >= under.1), "{what}: the breakpoint past the locked clip is carried: {carried:?}");
+            assert!(e.clipboard.automation_curves.is_empty(), "{what}: no curve over the locked clip is carried");
+        }
+    }
+}
+
 #[test]
 fn a_move_over_a_locked_clip_leaves_the_curve_under_it_alone() {
     // A clip moved so that its tail lands on the start of a locked clip writes its curve only
