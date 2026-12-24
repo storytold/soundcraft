@@ -278,7 +278,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy to Send...",
             ["Edit", "Automation"],
             Some("Cmd+Alt+H"),
-            "{tracks?, send?: 0..9|a..j (absent: Send A)} — gives the level of that send the volume automation of its track, or a flat line at the volume without any; tracks without that send are left alone → {tracks, slot, skipped}",
+            "{tracks?, send?: 0..9|a..j (absent: Send A)} — gives the level of that send the volume automation of its track, or a flat line at the volume without any, always for the whole track, also with a time selection; tracks without that send are left alone → {tracks, slot, skipped}",
             has_selection,
             copy_to_send
         ),
