@@ -4702,3 +4702,52 @@ fn live_path_edits_preserve_pending_and_incoming_transients() {
         }
     }
 }
+
+#[test]
+fn a_muted_send_resizing_path_history_keeps_both_pending_pulses() {
+    use soundcraft_model::{ChannelFormat, Route, SendSlot, TrackKind};
+    let mut signal = vec![0.; 6 * BLOCK];
+    for n in [2, 4] {
+        signal[n * BLOCK - 32] = 0.125;
+        signal[n * BLOCK + 16] = 0.25;
+    }
+    let (mut s, _, reference, _) = pdc_session(signal);
+    s.tracks[2].mixer.inserts[0] = s.tracks[3].mixer.inserts[0].take();
+    let mut send = SendSlot::new(Route::Bus(s.busses[1].id));
+    send.level_db = -6.;
+    s.track_mut(reference).unwrap().mixer.sends[0] = Some(send);
+    // Five stereo outputs, one stereo send and 249 more stereo outputs.
+    // With scratch reserved, 510 channels fit 16,384 frames, 512 fit 8,192.
+    for _ in 0..249 {
+        s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    }
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let run = |edit| {
+        let (tx, rx) = channel();
+        let (gtx, grx) = channel();
+        let mut side = Side::new(48_000., grx);
+        let mut state = AudioState::new(rx, test_shared(), Arc::new(s.clone()), 48_000., gtx);
+        let mut session = s.clone();
+        let mut out = vec![0.0f32; 2 * BLOCK];
+        let mut peaks = Vec::new();
+        for n in 0..6 {
+            if n == 0 || (edit && matches!(n, 2 | 4)) {
+                let mut muted = SendSlot::new(Route::Bus(unused));
+                muted.mute = true;
+                session.tracks[5].mixer.sends[0] = (n == 2).then_some(muted);
+                assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+            }
+            if n == 0 {
+                tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            }
+            state.fill(&mut out, 2);
+            side.collect_garbage();
+            peaks.extend(out.as_chunks::<2>().0.iter().enumerate().filter_map(|(i, x)| (x[1].abs() > 1e-4).then_some((n * BLOCK + i, x[1]))));
+        }
+        peaks
+    };
+    let control = run(false);
+    let edited = run(true);
+    assert_eq!(control.len(), 4);
+    assert_eq!(edited, control);
+}

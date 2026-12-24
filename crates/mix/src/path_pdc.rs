@@ -20,18 +20,64 @@ struct Key {
 }
 
 struct Ring {
-    channels: Vec<Vec<f32>>,
+    // Each page stores consecutive frames for all channels, one channel at a
+    // time. Plans with different capacities can exchange the pages themselves.
+    pages: Vec<Vec<f32>>,
+    capacity: usize,
     next: usize,
     valid: usize,
     discard_input: bool,
 }
 impl Ring {
+    const PAGE: usize = 1024;
+
     fn new(n: usize, capacity: usize) -> Self {
-        Self { channels: vec![vec![0.; capacity]; n], next: 0, valid: 0, discard_input: false }
+        // Capacities are powers of two, so only a single-page ring can be short.
+        let pages = vec![vec![0.; n * capacity.min(Self::PAGE)]; capacity.div_ceil(Self::PAGE)];
+        Self { pages, capacity, next: 0, valid: 0, discard_input: false }
     }
-    fn capacity(&self) -> usize {
-        self.channels[0].len()
+
+    fn inherit(&mut self, old: &mut Self, delay: usize) {
+        if self.capacity == old.capacity {
+            std::mem::swap(self, old);
+            return;
+        }
+        self.next = old.next % self.capacity;
+        self.valid = old.valid.min(self.capacity - 1);
+        self.discard_input = old.discard_input;
+        // Keep the same position within a page. Swap complete pages, copying
+        // only the boundary fragments where the two rings wrap differently.
+        let src_width = old.capacity.min(Self::PAGE);
+        let dst_width = self.capacity.min(Self::PAGE);
+        // Keep all pending audio. Spare history that would split a page can
+        // stop at the previous page boundary instead of copying it at edit time.
+        let whole = if src_width == dst_width {
+            let smaller = old.capacity.min(self.capacity);
+            smaller - (Self::PAGE - old.next % Self::PAGE) % Self::PAGE
+        } else {
+            0
+        };
+        self.valid = self.valid.min(whole.max(delay));
+        let mut left = self.valid;
+        let split = left > whole;
+        while left > 0 {
+            let read = (old.next + old.capacity - left) % old.capacity;
+            let write = (self.next + self.capacity - left) % self.capacity;
+            let (r, w) = (read % Self::PAGE, write % Self::PAGE);
+            let n = left.min(src_width - r).min(dst_width - w);
+            let src = &mut old.pages[read / Self::PAGE];
+            let dst = &mut self.pages[write / Self::PAGE];
+            if !split || n == Self::PAGE {
+                std::mem::swap(src, dst);
+            } else {
+                for (from, to) in src.chunks_exact(src_width).zip(dst.chunks_exact_mut(dst_width)) {
+                    to[w..w + n].copy_from_slice(&from[r..r + n]);
+                }
+            }
+            left -= n;
+        }
     }
+
     fn add(&mut self, offset: usize, src: &[Vec<f32>], dst: &mut [Vec<f32>], frames: usize, warmed_on_edit: bool) -> (bool, bool) {
         fn mix(out: &mut [f32], input: &[f32]) -> bool {
             let mut heard = false;
@@ -41,33 +87,43 @@ impl Ring {
             }
             heard
         }
-        let capacity = self.capacity();
+        let capacity = self.capacity;
         // Read the delayed prefix before overwriting the ring. The rest comes
         // from this block, including the entire block for a zero-delay edge.
         let prefix = offset.min(frames);
         let cold = offset.saturating_sub(self.valid).min(prefix);
-        let read = (self.next + capacity - offset + cold) % capacity;
-        let tail = (prefix - cold).min(capacity - read);
-        let next = (self.next + frames) % capacity;
-        let saved = frames.min(capacity);
-        let write = if frames >= capacity { next } else { self.next };
-        let first = saved.min(capacity - write);
+        let mut read = (self.next + capacity - offset + cold) & (capacity - 1);
+        let width = capacity.min(Self::PAGE);
         let mut shifted = false;
         let mut direct_warmup = false;
-        for ((ring, source), target) in self.channels.iter_mut().zip(src).zip(dst) {
-            let input = &source[..frames];
-            let output = &mut target[..frames];
+        let mut at = cold;
+        while at < prefix {
+            let r = read % Self::PAGE;
+            let n = (prefix - at).min(width - r);
+            for (ch, target) in self.pages[read / Self::PAGE].chunks_exact(width).zip(&mut *dst) {
+                shifted |= mix(&mut target[at..at + n], &ch[r..r + n]);
+            }
+            at += n;
+            read = (read + n) & (capacity - 1);
+        }
+        for (input, output) in src.iter().zip(dst).take(self.pages[0].len() / width) {
             if warmed_on_edit && !self.discard_input {
                 direct_warmup |= mix(&mut output[..cold], input);
             }
-            shifted |= mix(&mut output[cold..cold + tail], &ring[read..]);
-            shifted |= mix(&mut output[cold + tail..prefix], ring);
-            shifted |= mix(&mut output[prefix..], input);
-            let (a, b) = input[frames - saved..].split_at(first);
-            ring[write..write + first].copy_from_slice(a);
-            ring[..b.len()].copy_from_slice(b);
+            shifted |= mix(&mut output[prefix..frames], input);
         }
-        self.next = next;
+        let mut at = frames.saturating_sub(capacity);
+        let mut write = (self.next + at) & (capacity - 1);
+        while at < frames {
+            let w = write % Self::PAGE;
+            let n = (frames - at).min(width - w);
+            for (ch, input) in self.pages[write / Self::PAGE].chunks_exact_mut(width).zip(src) {
+                ch[w..w + n].copy_from_slice(&input[at..at + n]);
+            }
+            at += n;
+            write = (write + n) & (capacity - 1);
+        }
+        self.next = write;
         self.valid = (self.valid + frames).min(capacity - 1);
         if self.valid == capacity - 1 {
             self.discard_input = false;
@@ -284,7 +340,7 @@ impl PreparedPathPdc {
         }
         for e in &mut self.edges {
             e.delay = self.arrivals[e.dest] - self.nodes[e.src].arrival;
-            if e.delay >= e.ring.capacity() {
+            if e.delay >= e.ring.capacity {
                 return false;
             }
         }
@@ -363,10 +419,9 @@ impl PreparedPathPdc {
             let key = &self.edges[j].key;
             let source =
                 old.histories.get(key).copied().or_else(|| if key.slot != 0 && self.sole_send(key) == Some(j) { old.sole_send(key) } else { None });
-            if let Some(i) = source
-                && self.edges[j].ring.capacity() == old.edges[i].ring.capacity()
-            {
-                std::mem::swap(&mut self.edges[j].ring, &mut old.edges[i].ring);
+            if let Some(i) = source {
+                let previous = &mut old.edges[i];
+                self.edges[j].ring.inherit(&mut previous.ring, previous.delay);
             }
         }
     }
@@ -375,6 +430,32 @@ impl PreparedPathPdc {
 #[cfg(test)]
 mod tests {
     use super::Ring;
+
+    #[test]
+    fn resized_history_keeps_wrapped_channels_and_monitor_resets() {
+        for (from, to) in [(4096, 2048), (2048, 4096), (512, 2048), (2048, 512)] {
+            let delay = from.min(to) - 1;
+            let n = from + 53;
+            let input: Vec<Vec<f32>> = [1., -1.].map(|sign| (1..=n).map(|i| sign * i as f32).collect()).into();
+            let mut old = Ring::new(2, from);
+            old.add(0, &input, &mut vec![vec![0.; n]; 2], n, false);
+            let mut resized = Ring::new(2, to);
+            resized.inherit(&mut old, delay);
+            let mut out = vec![vec![0.; delay]; 2];
+            resized.add(delay, &input, &mut out, delay, true);
+            for (actual, sent) in out.iter().zip(&input) {
+                assert_eq!(actual, &sent[n - delay..]);
+            }
+
+            resized.reset();
+            resized.discard_input = true;
+            let mut restored = Ring::new(2, from);
+            restored.inherit(&mut resized, delay);
+            let mut out = vec![vec![0.; delay]; 2];
+            restored.add(delay, &input, &mut out, delay, true);
+            assert!(out.iter().flatten().all(|&x| x == 0.));
+        }
+    }
 
     #[test]
     fn delayed_slices_keep_history_across_wraps_and_oversized_blocks() {
