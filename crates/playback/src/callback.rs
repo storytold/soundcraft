@@ -391,13 +391,14 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
-                Cmd::Session(s, instances) => {
+                Cmd::Session(s, instances, auditions) => {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
                         // Keep even an incompatible graph owned until the control-side return
                         // slot is available. Rate checks keep its histories out of the render.
                         self.mix.replace_path_pdc(old.replace_path_pdc(None));
+                        self.mix.set_auditions(old.auditions());
                         // The auditions taken for the next block go with it (both hold
                         // `AUDITIONS`: nothing is allocated).
                         self.mix.audition.append(&mut old.audition);
@@ -419,6 +420,9 @@ impl AudioState {
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
                     }
+                    if let Some(a) = auditions {
+                        self.mix.set_auditions(a);
+                    }
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
                 Cmd::Taken(count) => self.taken = Some(count),
@@ -434,6 +438,7 @@ impl AudioState {
                     self.drop_waiting();
                     self.mix.reset();
                 }
+                Cmd::Auditions(a) => self.mix.set_auditions(a),
                 Cmd::Stop => {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
