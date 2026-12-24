@@ -4,7 +4,6 @@ use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
-use super::routing::solo_muted;
 use super::send_automation::SignalAge;
 use super::{
     AutoParam, BusId, ChannelFormat, MAX_CHANNELS, PanLaw, Plugin, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, Transport,
@@ -409,12 +408,12 @@ impl ArmedInput {
     }
 }
 
-/// The block being rendered: where it starts, its length, and whether any track is soloed.
+/// The block being rendered: where it starts, its length, and whether the solo mutes the strip it is for.
 #[derive(Clone, Copy)]
 pub(crate) struct Block {
     pub(crate) pos: Samples,
     pub(crate) frames: usize,
-    pub(crate) any_solo: bool,
+    pub(crate) soloed_out: bool,
 }
 
 fn zero_buf(buf: &mut [Vec<f32>], frames: usize) {
@@ -890,8 +889,7 @@ pub(crate) fn refill_alignment(s: &Session, t: &Track, strip: &mut Strip, pos: S
 
 /// The end of [`process_strip`], the same for a frozen track: pre-fader copy, mute and fader.
 fn finish_strip(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
-    let Block { pos, frames, any_solo } = blk;
-    let soloed_out = solo_muted(s, t, any_solo);
+    let Block { pos, frames, soloed_out } = blk;
     strip.muted = t.mixer.mute || soloed_out;
     if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
         strip.pre.resize_with(strip.buf.len(), Vec::new);

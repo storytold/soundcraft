@@ -131,6 +131,7 @@ impl SoundApp {
             uptime: 0.0,
             last_rendered_tick: None,
             pending_open: None,
+            reopening: Vec::new(),
             pending_editors: Vec::new(),
             drag_origin: None,
             last_rev: 0,
@@ -534,6 +535,8 @@ impl SoundApp {
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
         }
+        // Here and not in the Edit window, which isn't drawn while the Mix window is shown.
+        crate::waveform::sweep(&ctx);
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
             self.edit_layout.cancel_middle_pan();
