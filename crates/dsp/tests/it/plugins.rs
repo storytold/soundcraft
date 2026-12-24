@@ -1099,3 +1099,28 @@ fn switches_do_not_click() {
         }
     }
 }
+
+/// The two modes of the Rectifier have different offsets: switching leaves no slow bump of it.
+#[test]
+fn a_rectifier_switch_does_not_thump() {
+    let mut p = create("rectifier").unwrap();
+    p.prepare(SR, 64, 1);
+    p.set_param("mode", 0.0);
+    p.reset();
+    // What is left below about 60 Hz.
+    let k = 1.0 - (-TAU * 60.0 / SR).exp();
+    let (mut a, mut b, mut bump) = (0.0f32, 0.0f32, 0.0f32);
+    for (i, block) in sine(1000.0, 0.5, 96_000).chunks(64).enumerate() {
+        if i == 750 {
+            p.set_param("mode", 1.0);
+        }
+        let mut io = vec![block.to_vec()];
+        p.process(&mut io, block.len());
+        for x in &io[0] {
+            a += (x - a) * k;
+            b += (a - b) * k;
+            bump = if i < 700 { 0.0 } else { bump.max(b.abs()) };
+        }
+    }
+    assert!(bump < 0.005, "the switch thumps by {bump}");
+}

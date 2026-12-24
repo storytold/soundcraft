@@ -260,7 +260,9 @@ pub static RECT_INFO: PluginInfo = PluginInfo {
 pub struct Rectifier {
     p: Params,
     sr: f32,
-    dc: Vec<DcBlocker>,
+    /// One for each mode, per channel: the modes have different offsets, so a fade before a shared
+    /// one would leave a slow bump.
+    dc: Vec<[DcBlocker; 2]>,
     mix: Smoother,
     out: Smoother,
     mode: Switch,
@@ -297,7 +299,7 @@ impl Plugin for Rectifier {
 
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
-        self.dc = vec![DcBlocker::new(10.0, self.sr); sane_channels(channels)];
+        self.dc = vec![[DcBlocker::new(10.0, self.sr); 2]; sane_channels(channels)];
         self.mode.prepare(self.sr);
         self.mix.set_time(20.0, self.sr);
         self.out.set_time(20.0, self.sr);
@@ -306,7 +308,7 @@ impl Plugin for Rectifier {
     }
 
     fn reset(&mut self) {
-        self.dc.iter_mut().for_each(DcBlocker::reset);
+        self.dc.iter_mut().flatten().for_each(DcBlocker::reset);
         self.mode.reset();
         self.mix.snap();
         self.out.snap();
@@ -316,21 +318,18 @@ impl Plugin for Rectifier {
         let ch = self.dc.len().min(io.len());
         let frames = frames_in(io, frames, ch);
         let mode = self.p.choice(0);
-        let rectify = |mode: usize, dry: f32| if mode == 1 { dry.abs() } else { dry.max(0.0) };
         for n in 0..frames {
             self.mode.follow(mode);
             let switch = self.mode;
             let m = self.mix.next();
             let o = self.out.next();
             for c in 0..ch {
-                let (Some(buf), Some(dc)) = (io.get_mut(c), self.dc.get_mut(c)) else { continue };
+                let (Some(buf), Some([half, full])) = (io.get_mut(c), self.dc.get_mut(c)) else { continue };
                 let Some(x) = buf.get_mut(n) else { continue };
                 let dry = if x.is_finite() { *x } else { 0.0 };
-                let mut r = rectify(switch.to, dry);
-                if switch.fading() {
-                    r = switch.mix(rectify(switch.from, dry), r);
-                }
-                let wet = dc.process(r);
+                let (half, full) = (half.process(dry.max(0.0)), full.process(dry.abs()));
+                let of = |mode: usize| if mode == 1 { full } else { half };
+                let wet = if switch.fading() { switch.mix(of(switch.from), of(switch.to)) } else { of(switch.to) };
                 *x = (dry * (1.0 - m) + wet * m) * o;
             }
         }
