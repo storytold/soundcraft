@@ -1,6 +1,7 @@
 //! `cargo xtask <ci|test|layers|assets|parity|wasm>` — repository gates.
 
 mod ico;
+mod plugins;
 mod unsafe_locations;
 mod version;
 
@@ -287,8 +288,9 @@ fn main() -> ExitCode {
         Some("parity") => parity(),
         Some("wasm") => wasm(),
         Some("version") => version::run(args.get(1..).unwrap_or(&[])),
+        Some("plugins") => plugins::run(args.get(1..).unwrap_or(&[])),
         Some("ico") => ico::run(args.get(1..).unwrap_or(&[])),
-        _ => Err("usage: cargo xtask <ci|test|layers|assets|parity|wasm|version>".into()),
+        _ => Err("usage: cargo xtask <ci|test|layers|assets|parity|wasm|version|plugins>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

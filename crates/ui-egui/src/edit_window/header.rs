@@ -1,3 +1,5 @@
+use egui::emath::GuiRounding as _;
+
 use super::layout::{HEADER_W, METER_W, meter_channels, meter_width};
 use super::tracks::{
     FOLDER_TAB_LIGHTEN, click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu,
@@ -895,7 +897,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
 
 /// Fit the compact route's text beside the selector arrow or Output window button.
 fn compact_route_label(p: &egui::Painter, rect: Rect, text: &str, color: Color32) {
-    let inner = rect.shrink(1.0);
+    let scale = p.pixels_per_point();
+    let inner = rect.shrink(1.0).round_to_pixels(scale);
     let layout = |size| {
         let mut job = egui::text::LayoutJob::simple(text.to_owned(), regular(size), color, inner.width() - 1.0);
         job.wrap.max_rows = 1;
@@ -911,8 +914,47 @@ fn compact_route_label(p: &egui::Painter, rect: Rect, text: &str, color: Color32
     } else {
         normal
     };
-    let pos = inner.center() - galley.size() * 0.5;
+    // Text is painted from a whole pixel, which can take a name that just fits over the edge: move it back inside.
+    let mut pos = (inner.center() - galley.size() * 0.5).round_to_pixels(scale);
+    let ink = galley.mesh_bounds.translate(pos.to_vec2());
+    if ink.width() <= inner.width() {
+        pos.x += (inner.left() - ink.left()).max(0.0) - (ink.right() - inner.right()).max(0.0);
+    }
     p.with_clip_rect(inner).galley(pos, galley, color);
+}
+
+#[cfg(test)]
+#[test]
+fn a_route_name_that_fits_its_box_is_painted_whole() {
+    for (system_fonts, scale) in [(false, 1.0), (false, 1.5), (true, 1.0), (true, 1.5)] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        crate::fonts::install(&ctx, system_fonts);
+        let draw = || {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                for name in ["In 1-2", "no input", "no output", "All MIDI", "Drum Bus"] {
+                    for w in 24..60 {
+                        compact_route_label(ui.painter(), Rect::from_min_size(pos2(10.0, 10.0), vec2(w as f32, 15.0)), name, Color32::WHITE);
+                    }
+                }
+            })
+        };
+        // The fonts and the scale apply from the second frame.
+        draw().textures_delta.clear();
+        let mut out = draw();
+        out.textures_delta.clear();
+        let mut whole = 0;
+        for shape in &out.shapes {
+            let egui::Shape::Text(text) = &shape.shape else { continue };
+            let (ink, clip) = (text.galley.mesh_bounds.translate(text.pos.round_to_pixels(scale).to_vec2()), shape.clip_rect.expand(0.01));
+            if text.galley.elided || ink.width() > clip.width() {
+                continue;
+            }
+            whole += 1;
+            assert!(clip.contains_rect(ink), "{} is cut at {scale}x: {ink:?} in {clip:?}", text.galley.text());
+        }
+        assert!(whole > 0, "a name fits somewhere");
+    }
 }
 
 /// A readout row of the I/O column as a button, named `name` (the track's, so two tracks showing the same value differ) and its value. It lights up under the pointer, with the keyboard focus or while its popup is open,
