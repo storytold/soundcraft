@@ -1031,6 +1031,9 @@ pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: boo
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     if !cfg!(target_arch = "wasm32") {
         let original_document = e.path.as_deref().map(Path::new);
+        if original_document.is_some_and(|open| bounce_media_matches(path, open, replace)) {
+            return Err(bounce_error("choose a destination other than the open session"));
+        }
         if bounce_targets_media(e.session(), path, original_document, replace) {
             return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
         }
@@ -1948,7 +1951,7 @@ pub(crate) fn same_save_destination(open: &Path, destination: &Path) -> bool {
     fn parent_and_leaf(path: &Path) -> Option<PathBuf> {
         let parent = path.parent()?;
         let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-        Some(parent.canonicalize().ok()?.join(path.file_name()?))
+        Some(parent.canonicalize().ok()?.join(path.file_name()?.to_ascii_lowercase()))
     }
 
     same_path(open, destination) || matches!((parent_and_leaf(open), parent_and_leaf(destination)), (Some(a), Some(b)) if a == b)

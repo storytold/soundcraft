@@ -407,3 +407,54 @@ fn save_copy_never_removes_the_open_session_as_a_staging_file() {
     assert!(!copy.exists());
     assert!(!app.engine.is_dirty());
 }
+
+#[test]
+fn direct_and_modal_bounce_refuse_to_replace_the_open_session() {
+    let dir = Folder::new();
+    let (mut app, _) = fixture();
+    let active = dir.path("Open.scraft");
+    app.run("session.save_as", json!({"path":active})).unwrap();
+    let bytes = std::fs::read(&active).unwrap();
+    let before = Before::new(&app);
+    let params = json!({"path":active,"format":"wav","start":0,"end":32,"replace":true});
+    assert!(app.run("file.bounce_mix", params.clone()).is_err());
+    assert_eq!(std::fs::read(&active).unwrap(), bytes);
+    crate::bounce::start(&mut app, &params);
+    assert!(app.bounce.is_none());
+    assert_eq!(std::fs::read(&active).unwrap(), bytes);
+    before.check(&app);
+}
+
+#[test]
+fn bounce_stems_refuses_the_open_session_even_with_an_audio_extension() {
+    let dir = Folder::new();
+    let (mut app, track) = fixture();
+    let s = app.engine.session();
+    let document_name = s.name.clone();
+    let name =
+        format!("{} - {}.wav", soundcraft_engine::io::sanitize_name(&s.name), soundcraft_engine::io::sanitize_name(&s.track(track).unwrap().name));
+    let active = dir.path(&name);
+    app.run("session.save_as", json!({"path":active})).unwrap();
+    assert_eq!(app.engine.path.as_deref(), active.to_str());
+    // Save As sets the session title to the filename. A subsequent document-title edit can
+    // produce a stem name that collides with that still-open path.
+    app.engine.session_mut().name = document_name;
+    let bytes = std::fs::read(&active).unwrap();
+    let before = Before::new(&app);
+    assert!(app.run(BOUNCE_STEMS_ID, json!({"dir":dir.0,"start":0,"end":32})).is_err());
+    assert_eq!(std::fs::read(&active).unwrap(), bytes);
+    before.check(&app);
+}
+
+#[test]
+fn save_copy_refuses_case_variant_of_missing_open_session() {
+    let dir = Folder::new();
+    let (mut app, _) = fixture();
+    let active = dir.path("Open.scraft");
+    app.run("session.save_as", json!({"path":active})).unwrap();
+    std::fs::remove_file(&active).unwrap();
+    let alias = dir.path("open.scraft");
+    assert!(app.run("session.save_copy", json!({"path":alias})).is_err());
+    assert!(!alias.exists());
+    assert!(!active.exists());
+}
