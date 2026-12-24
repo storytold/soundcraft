@@ -40,6 +40,8 @@ enum Action {
     Properties,
     /// Change every selected note's length by this many ticks.
     Lengthen(i64),
+    /// Move the start by that many ticks; the end stays.
+    MoveStart(i64),
     /// Move the selected notes by this many ticks.
     Move(i64),
 }
@@ -108,6 +110,7 @@ fn run(app: &mut SoundApp, g: &Roll<'_>, cid: ClipId, action: Action) {
         Action::VelocityRamp(from, to) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "velocity_ramp": [from, to]})),
         Action::Range(_) | Action::Properties => return,
         Action::Lengthen(by) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "length_add": by})),
+        Action::MoveStart(by) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "start_add": by})),
         Action::Move(by) => ("midi.notes_move", json!({"clip": clip, "indices": indices, "ticks": by})),
     };
     let Ok(result) = app.run(id, params) else { return };
@@ -132,7 +135,7 @@ fn nudge_ticks(app: &SoundApp, cid: ClipId) -> i64 {
 
 /// The note-editing keys. The Edit window's shortcuts yield these (see `shortcuts`).
 pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
-    if crate::framework::widget_has_keyboard(ui.ctx()) || super::note_drag_held(app, ui) {
+    if super::note_keys_held(app, ui) {
         return;
     }
     // The part of the roll on screen: a small editor scrolls it, and the shortcuts go by what shows.
@@ -201,7 +204,13 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     if app.midi.selected.is_empty() {
         return;
     }
-    // Alt+Left/Right shortens or lengthens by a grid step; +/- move by the Edit window's Nudge value.
+    // Alt+Left/Right moves the notes' ends by a grid step, with Shift their starts; +/- move the
+    // notes by the Edit window's Nudge value.
+    let (start_earlier, start_later) = ui.input(|i| {
+        let m = i.modifiers;
+        let both = m.alt && m.shift && !m.command && !m.ctrl;
+        (both && i.key_pressed(egui::Key::ArrowLeft), both && i.key_pressed(egui::Key::ArrowRight))
+    });
     let (shorter, longer, back, forward) = ui.input(|i| {
         let m = i.modifiers;
         let alt = m.alt && !m.command && !m.shift;
@@ -213,7 +222,11 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             plain && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
         )
     });
-    let action = if shorter {
+    let action = if start_earlier {
+        Action::MoveStart(-g.grid_ticks)
+    } else if start_later {
+        Action::MoveStart(g.grid_ticks)
+    } else if shorter {
         Action::Lengthen(-g.grid_ticks)
     } else if longer {
         Action::Lengthen(g.grid_ticks)
@@ -237,8 +250,10 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     run(app, g, cid, action);
 }
 
-/// The roll's right-click menu. A right-click on a note outside the selection selects it first.
+/// The roll's right-click menu. A right-click on a note outside the selection selects it first. Opened from the
+/// keyboard, its first enabled item takes the focus.
 pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid: ClipId) {
+    let focus_first = egui::Popup::default_response_id(resp).with("focus_first");
     if resp.secondary_clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
@@ -248,6 +263,8 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
             app.midi.selected = vec![i];
         }
         app.midi.menu_at = Some(p);
+        // A menu the pointer opens takes no focus, whatever an earlier one left pending.
+        resp.ctx.data_mut(|d| d.remove::<bool>(focus_first));
     }
     let Some(at) = app.midi.menu_at else { return };
     let selected = !app.midi.selected.is_empty();
@@ -257,8 +274,9 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
     let mut popup = egui::Popup::context_menu(resp);
     if std::mem::take(&mut app.midi.open_menu) {
         popup = popup.open_memory(Some(egui::SetOpenCommand::Bool(true)));
+        resp.ctx.data_mut(|d| d.insert_temp(focus_first, true));
     }
-    popup.at_position(at).show(|ui| {
+    let shown = popup.at_position(at).show(|ui| {
         let mut item = |ui: &mut Ui, enabled: bool, label: &str, key: &str, action: Action| {
             let mut button = egui::Button::new(label);
             if !key.is_empty() {
@@ -310,6 +328,10 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
         });
         item(ui, selected, crate::localization::text("Note Properties"), "", Action::Properties);
     });
+    match shown {
+        Some(shown) => crate::widgets::focus_first_item(&shown.response, focus_first),
+        None => resp.ctx.data_mut(|d| d.remove::<bool>(focus_first)),
+    }
     if let Some(action) = chosen {
         run(app, g, cid, action);
     }

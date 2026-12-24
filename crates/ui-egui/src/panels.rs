@@ -12,6 +12,7 @@ mod clips;
 mod color_palette;
 pub(crate) mod escape;
 mod history;
+pub(crate) mod keyboard_shortcuts;
 pub(crate) mod list_focus;
 mod memory;
 mod plugin_view;

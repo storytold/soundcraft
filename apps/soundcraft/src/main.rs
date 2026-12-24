@@ -125,6 +125,11 @@ impl eframe::App for App {
         self.0.guarded(|app| app.ui(ui));
     }
     fn on_exit(&mut self) {
+        if let Some(mut bounce) = self.0.bounce.take()
+            && let Err(error) = bounce.wait_for_publication()
+        {
+            log::warn!("bounce publication on exit: {error}");
+        }
         self.0.close_autosave();
         save_prefs(&self.2, &self.0.ui);
         if let Some(logger) = self.1 {
@@ -451,7 +456,7 @@ fn main() -> eframe::Result {
     let prefs = load_prefs(&env).unwrap_or_default();
     #[cfg(any(unix, windows))]
     {
-        engine.media_catalog = prefs.media_catalog.clone();
+        engine.set_media_catalog(prefs.media_catalog.clone());
         engine.catalog_index = env.config_dir.as_ref().map(|d| d.join("media-catalog.sqlite"));
     }
     let mut options = eframe::NativeOptions {
