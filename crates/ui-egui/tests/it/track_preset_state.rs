@@ -2,6 +2,7 @@
 //! the one the session last stored.
 
 use serde_json::{Value, json};
+use soundcraft_dsp::PluginEditor;
 use soundcraft_engine::Engine;
 use soundcraft_model::{ChannelFormat, Insert, TrackId, TrackKind, b64};
 use soundcraft_playback::Player;
@@ -103,13 +104,42 @@ fn a_track_duplicated_without_inserts_leaves_its_plugins_settings_alone() {
     assert_ne!(before, Some(live));
 }
 
-/// A plugin that gives a state it then refuses doesn't take the usable one the session held.
+/// An editor that says its plugin's state changed at every poll.
+struct ChangedEditor;
+
+impl PluginEditor for ChangedEditor {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn state_changed(&mut self) -> bool {
+        true
+    }
+}
+
+/// A plugin that gives a state it then refuses doesn't take what the session held: a usable state,
+/// or none. That holds too when its editor reports the change just as the device changes.
 #[test]
 fn a_new_audio_device_keeps_the_stored_state_a_plugin_refuses_the_settings_for() {
-    let (mut app, track, live) = app_with_a_plugin_ahead_of_the_session();
-    let before = stored(&app, track);
-    assert_ne!(before, Some(live));
-    app.player().unwrap().set_state_reader(track, 0, Box::new(|| Some(vec![0xff; 16])));
-    app.reconnect_audio();
-    assert_eq!(stored(&app, track), before);
+    for (has_state, editor) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (mut app, track, _) = app_with_a_plugin_ahead_of_the_session();
+        if !has_state {
+            app.engine.session_mut().track_mut(track).unwrap().mixer.inserts[0].as_mut().unwrap().state = None;
+        }
+        let before = stored(&app, track);
+        assert_eq!(before.is_some(), has_state);
+        let player = app.player().unwrap();
+        player.set_state_reader(track, 0, Box::new(|| Some(vec![0xff; 16])));
+        if editor {
+            player.set_editor(track, 0, Box::new(ChangedEditor));
+        }
+        app.reconnect_audio();
+        assert_eq!(stored(&app, track), before, "has_state: {has_state}, editor: {editor}");
+    }
 }

@@ -1465,12 +1465,12 @@ impl Side {
 
     /// `specs`, where a plugin to be made again only because its track has another width goes on from
     /// its settings of now, which the stored state can be behind. Also the stored states those
-    /// replace, for a plugin that refuses the settings of now.
+    /// replace (`None` for a slot with none), for a plugin that refuses the settings of now.
     fn with_live_settings(
         &mut self,
         mut specs: Vec<soundcraft_mix::InstanceSpec>,
         gens: &StateGenerations,
-    ) -> (Vec<soundcraft_mix::InstanceSpec>, HashMap<(TrackId, usize), Vec<u8>>) {
+    ) -> (Vec<soundcraft_mix::InstanceSpec>, HashMap<(TrackId, usize), Option<Vec<u8>>>) {
         let mut stored = HashMap::new();
         for spec in &mut specs {
             let key = (spec.track, spec.slot);
@@ -1479,9 +1479,8 @@ impl Side {
             if rewidened
                 && !self.refused.contains(&key)
                 && let Some(state) = self.states.get_mut(&key).and_then(|r| r.save_state())
-                && let Some(was) = spec.state.replace(state)
             {
-                stored.insert(key, was);
+                stored.insert(key, spec.state.replace(state));
             }
         }
         (specs, stored)
@@ -1530,8 +1529,9 @@ impl Side {
             if made.as_ref().is_some_and(|m| m.refused_state)
                 && let Some(was) = stored.get(&key)
             {
-                // The plugin refused its settings of now: it starts from the state the session holds.
-                let again = soundcraft_mix::InstanceSpec { state: Some(was.clone()), ..spec.clone() };
+                // The plugin refused its settings of now: it starts from what the session holds, that
+                // state or, with none, its defaults.
+                let again = soundcraft_mix::InstanceSpec { state: was.clone(), ..spec.clone() };
                 made = soundcraft_mix::create_spec_instance(&again, s, sr, BLOCK).or(made);
             }
             if let Some(impulse) = impulse {

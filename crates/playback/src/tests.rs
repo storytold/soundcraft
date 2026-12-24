@@ -1185,26 +1185,29 @@ fn a_plugin_made_again_at_another_width_keeps_the_settings_it_plays_with() {
 }
 
 /// The settings of now go to the plugin made again for another width; when it refuses them, it
-/// starts from the state the session holds, as it would have without them.
+/// starts from what the session holds, as it would have without them: that state, or its defaults.
 #[test]
 fn a_plugin_that_refuses_its_settings_of_now_at_another_width_starts_from_the_stored_state() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
     clap_fixture::fixture_dir();
-    let stored = gain_state(0.5);
-    let mut side = Side::new(48_000.0, channel().1);
-    let mut s = soundcraft_model::Session::default();
-    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-    let mut ins = Insert::new("clap:org.soundcraft.test.gain");
-    ins.set_state_bytes(&stored);
-    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
-    let gens = StateGenerations::from([((t, 0), 1)]);
-    side.prepare(&s, &gens);
-    side.states.insert((t, 0), Box::new(|| Some(vec![0xff; 16])));
-    s.track_mut(t).unwrap().format = ChannelFormat::Mono;
-    let made = side.prepare(&s, &gens);
-    assert_eq!(made.len(), 1, "it is made again for the new width");
-    assert!(!side.refused.contains(&(t, 0)), "the stored state was accepted");
-    assert_eq!(&side.capture_states(), &vec![(t, 0, stored)]);
+    for stored in [Some(gain_state(0.5)), None] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        ins.set_state_bytes(stored.as_deref().unwrap_or_default());
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let gens = StateGenerations::from([((t, 0), 1)]);
+        let _live = side.prepare(&s, &gens);
+        let started_with = side.capture_states();
+        assert_eq!(started_with.len(), 1, "the test plugin loads");
+        side.states.insert((t, 0), Box::new(|| Some(vec![0xff; 16])));
+        s.track_mut(t).unwrap().format = ChannelFormat::Mono;
+        let made = side.prepare(&s, &gens);
+        assert_eq!(made.len(), 1, "it is made again for the new width");
+        assert!(!side.refused.contains(&(t, 0)), "what the session holds was accepted: {stored:?}");
+        assert_eq!(side.capture_states(), started_with, "{stored:?}");
+    }
 }
 
 #[test]
