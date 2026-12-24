@@ -498,6 +498,11 @@ fn plugin_at(s: &Session, (track, slot): (TrackId, usize)) -> Option<&soundcraft
     if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }
 }
 
+fn plugin_at_mut(s: &mut Session, (track, slot): (TrackId, usize)) -> Option<&mut soundcraft_model::Insert> {
+    let t = s.track_mut(track)?;
+    if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_mut() } else { t.mixer.inserts.get_mut(slot)?.as_mut() }
+}
+
 /// Per plugin slot (track, insert index or `soundcraft_mix::INSTRUMENT_SLOT`), the generation of
 /// the plugin state the document holds for it. Absent means 0. A send slot has an entry too, past any
 /// plugin slot (see [`Engine::send_generation`]).
@@ -1290,6 +1295,23 @@ impl Engine {
                 if generation != made {
                     Arc::make_mut(&mut h.gens).insert(at, generation);
                 }
+            }
+        }
+    }
+
+    /// A state read from the live instance of a slot is also what that instance held in the steps taken back since with
+    /// the same parameters. They get it too, or Redo would make the plugin again from what they had stored before.
+    pub(crate) fn store_state_in_undone_steps(&mut self, at: (TrackId, usize), state: Option<&[u8]>) {
+        let doc = Arc::clone(&self.doc);
+        let Some(now) = plugin_at(&doc, at) else { return };
+        let state = state.filter(|b| !b.is_empty()).map(soundcraft_model::b64::encode);
+        let steps = self.undone_with(at, self.state_generation(at.0, at.1));
+        let steps = steps.take_while(|h| plugin_at(&h.doc, at).is_some_and(|i| i.plugin == now.plugin && i.params == now.params)).count();
+        for h in self.redo.iter_mut().rev().take(steps) {
+            if plugin_at(&h.doc, at).is_some_and(|i| i.state != state)
+                && let Some(ins) = plugin_at_mut(Arc::make_mut(&mut h.doc), at)
+            {
+                ins.state.clone_from(&state);
             }
         }
     }
