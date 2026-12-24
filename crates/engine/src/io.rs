@@ -1564,12 +1564,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     for (i, (src, before)) in s.sources.iter().zip(&session.sources).enumerate().filter(|(_, (src, _))| !linked(src)) {
         // A file that went away while the session is open is written again below. Undo can go back to
         // the name it had, so only its own source gets that name.
-        let (src, here) = if to_write.contains(&i) {
-            (before, same_dir && !before.unsaved)
-        } else {
-            let path = Path::new(&src.path);
-            (src, path.is_relative() || path.parent().is_some_and(|d| same_path(d, &audio_dir)))
-        };
+        let (src, here) = if to_write.contains(&i) { (before, same_dir && !before.unsaved) } else { (src, in_audio_files(&dir, &src.path)) };
         if let Some(name) = file_name(src).filter(|_| here) {
             names.entry(name).or_default().push(i);
         }
@@ -3058,10 +3053,32 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
 /// file of that name there would play in its place. A source whose file is in another folder (a
 /// missing one still looked for in the folder the session was saved from) keeps no name here.
 fn named_files(s: &Session, dir: &Path) -> std::collections::HashSet<String> {
-    let audio_dir = dir.join("Audio Files");
-    let here = |src: &Source| dir.join(&src.path).parent().is_some_and(|d| same_path(d, &audio_dir));
-    let own = s.sources.iter().filter(|src| !linked(src) && here(src));
+    let own = s.sources.iter().filter(|src| !linked(src) && in_audio_files(dir, &src.path));
     own.filter_map(file_name).collect()
+}
+
+/// Whether `file`, a path a session stores (a relative one is taken from `dir`, the session's
+/// folder), is directly in the `Audio Files` folder of `dir`. Only the text of the paths is
+/// compared, as [`fold_case`] gives it, after resolving `.` and `..`: the folder may be gone, and
+/// a stored path is not looked up before [`stored_path`] has allowed it.
+fn in_audio_files(dir: &Path, file: &str) -> bool {
+    let normal = |path: &Path| {
+        let full = std::path::absolute(Path::new(".").join(path)).unwrap_or_else(|_| path.to_path_buf());
+        let mut out = PathBuf::new();
+        for part in full.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                part => out.push(part),
+            }
+        }
+        fold_case(&out.to_string_lossy())
+    };
+    let file = normal(&dir.join(file));
+    let audio_dir = normal(&dir.join("Audio Files"));
+    Path::new(&file).parent() == Some(Path::new(&audio_dir))
 }
 
 /// The name of the file `src` plays, as [`fold_case`] gives it.

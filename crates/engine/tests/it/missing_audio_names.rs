@@ -149,3 +149,27 @@ fn a_take_and_a_long_import_keep_off_only_the_missing_names_of_their_own_folder(
     let large = io::LargeImport::for_session(&again, None).unwrap();
     assert!(large.named.contains("vox_02.wav"));
 }
+
+/// A missing file in another folder of the session's own keeps no name in `Audio Files`.
+#[test]
+fn a_missing_file_in_a_sibling_folder_keeps_no_name_in_audio_files() {
+    let dir = Folder::new("missing-name-sibling");
+    let path = dir.0.join("Song.scraft");
+    let mut e = with_a_missing_file(&path, "Vox");
+    e.session_mut().sources[0].path = "Samples/Vox.wav".into();
+    add(&mut e, "Vox", -0.25);
+    save(&mut e, &path);
+    assert!(dir.0.join("Audio Files/Vox.wav").is_file());
+}
+
+/// The folder a missing file's name is kept in can be gone, and the session's path can be spelled
+/// another way than the file's.
+#[test]
+fn a_missing_file_keeps_its_name_when_its_folder_is_gone() {
+    let dir = Folder::new("missing-name-gone");
+    let mut e = with_a_missing_file(&dir.0.join("Song.scraft"), "Vox");
+    e.session_mut().sources[0].path = dir.0.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
+    std::fs::remove_dir_all(dir.0.join("Audio Files")).unwrap();
+    e.path = Some(dir.0.join("Sub/../Song.scraft").to_string_lossy().into_owned());
+    assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
+}
