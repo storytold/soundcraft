@@ -865,6 +865,12 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
+    // The amount is chosen in the MIDI Operations window.
+    if id == "event.change_velocity" {
+        app.ops.midi_op = "change velocity".into();
+        app.ui.show_midi_ops = true;
+        return;
+    }
     if id == "track.playlist_delete_unused" {
         crate::dialogs::delete_playlists::say_none(app);
         return;

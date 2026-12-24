@@ -604,6 +604,33 @@ mod tests {
         assert_eq!(p["end_bpm"], 140.0);
     }
 
+    /// The menu item opens the window on Change Velocity, and only Apply changes the notes.
+    #[test]
+    fn change_velocity_from_the_menu_opens_the_window() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"kind": "instrument"})).unwrap();
+        let t = app.engine.session().tracks.last().unwrap().id;
+        app.run("event.retrospective_record", json!({"track": t.0, "notes": [{"pitch": 60, "start_ticks": 0, "velocity": 50}]})).unwrap();
+        let clip = app.engine.session().track(t).unwrap().clips()[0].clone();
+        app.run("edit.select", json!({"tracks": [t.0], "start": clip.start, "end": clip.end(), "clips": [clip.id.0]})).unwrap();
+        let before = app.engine.undo_history().len();
+        let path = "Event > MIDI Operations > Change Velocity...";
+        let id = crate::menus::command_for_path(path, &crate::menus::ui_aliases()).unwrap();
+        crate::menus::invoke_menu(&mut app, &id, path);
+        assert!(app.ui.show_midi_ops);
+        assert_eq!(app.engine.undo_history().len(), before, "nothing changes before Apply");
+        app.ops.velocity_add = 20;
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_ui_state(|ui, app: &mut SoundApp| midi_ops(app, ui.ctx()), app);
+        h.run_steps(2);
+        h.get_by_label("Apply").click();
+        h.run_steps(2);
+        let soundcraft_model::ClipContent::Midi { sequence } = &h.state().engine.session().track(t).unwrap().clips()[0].content else { panic!() };
+        assert_eq!(sequence.notes[0].velocity, 70);
+    }
+
     /// Scale works on the edit selection, as the window says. Without one it changes the whole session, and the window
     /// says that too.
     #[test]
