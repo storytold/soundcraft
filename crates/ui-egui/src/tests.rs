@@ -75,7 +75,10 @@ fn copy_to_send_says_how_many_tracks_it_left_out() {
         let before = app.ui.announcements;
         let _ = app.run("automation.copy_to_send", json!({"tracks": tracks}));
         assert!(app.ui.status.ends_with(said) && app.ui.status.is_empty() == said.is_empty(), "{said:?}: {}", app.ui.status);
-        assert_eq!(app.ui.announcements > before && app.ui.announcement == app.ui.status, !said.is_empty(), "{said:?} is heard");
+        assert_eq!(app.ui.announcements > before, !said.is_empty(), "{said:?}: heard when there is something to say");
+        if !said.is_empty() {
+            assert_eq!(app.ui.announcement, app.ui.status);
+        }
     }
 }
 
