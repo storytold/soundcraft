@@ -556,7 +556,7 @@ fn place_take(
         if index > 0
             && let Some(t) = s.track_mut(tid)
         {
-            t.playlists.push(soundcraft_model::Playlist::new(format!("{}.{:02}", t.name, t.playlists.len() + 1)));
+            t.playlists.push(soundcraft_model::Playlist::new(crate::cmd::more_util::new_playlist_name(t)));
             let last = t.playlists.len() - 1;
             crate::cmd::more_util::activate_playlist(s, tid, last);
         }

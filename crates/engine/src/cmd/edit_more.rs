@@ -4,7 +4,7 @@ use super::{
     CommandSpec, always, bad, clip_ids_param, has_clipboard, has_range, has_selection, position_param, range_param, str_param, tracks_required,
 };
 
-use super::more_util::{clip_db, render_stretched, replace_clip, set_clip_env, target_playlist};
+use super::more_util::{clip_db, new_playlist_name, render_stretched, replace_clip, set_clip_env, target_playlist};
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, TransportRequest, cmd};
 use serde_json::{Value, json};
@@ -758,7 +758,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
                     c.id = s.new_clip_id();
                 }
                 let Some(tr) = s.track_mut(*t) else { continue };
-                let name = format!("{}.{:02}", tr.name, tr.playlists.len() + 1);
+                let name = new_playlist_name(tr);
                 tr.playlists.push(Playlist { name, clips });
                 tr.playlists.len() - 1
             }
