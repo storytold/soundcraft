@@ -150,16 +150,29 @@ fn a_take_and_a_long_import_keep_off_only_the_missing_names_of_their_own_folder(
     assert!(large.named.contains("vox_02.wav"));
 }
 
-/// A missing file in another folder of the session's own keeps no name in `Audio Files`.
+/// A missing file in another folder of the session's own keeps no name in `Audio Files`, whether
+/// its audio was never loaded or it went away while open, so that Save writes it again.
 #[test]
 fn a_missing_file_in_a_sibling_folder_keeps_no_name_in_audio_files() {
-    let dir = Folder::new("missing-name-sibling");
-    let path = dir.0.join("Song.scraft");
-    let mut e = with_a_missing_file(&path, "Vox");
-    e.session_mut().sources[0].path = "Samples/Vox.wav".into();
-    add(&mut e, "Vox", -0.25);
-    save(&mut e, &path);
-    assert!(dir.0.join("Audio Files/Vox.wav").is_file());
+    for loaded in [false, true] {
+        let dir = Folder::new("missing-name-sibling");
+        let path = dir.0.join("Song.scraft");
+        let mut e = if loaded {
+            let mut e = Engine::default();
+            add(&mut e, "Vox", 0.5);
+            save(&mut e, &path);
+            std::fs::remove_file(dir.0.join("Audio Files/Vox.wav")).unwrap();
+            e
+        } else {
+            with_a_missing_file(&path, "Vox")
+        };
+        e.session_mut().sources[0].path = "Samples/Vox.wav".into();
+        add(&mut e, "Vox", -0.25);
+        // The new audio is written first, before the other source can take the name itself.
+        e.session_mut().sources.swap(0, 1);
+        save(&mut e, &path);
+        assert_eq!(e.session().sources[0].path, "Audio Files/Vox.wav", "loaded: {loaded}");
+    }
 }
 
 /// The folder a missing file's name is kept in can be gone, and the session's path can be spelled
@@ -171,5 +184,8 @@ fn a_missing_file_keeps_its_name_when_its_folder_is_gone() {
     e.session_mut().sources[0].path = dir.0.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
     std::fs::remove_dir_all(dir.0.join("Audio Files")).unwrap();
     e.path = Some(dir.0.join("Sub/../Song.scraft").to_string_lossy().into_owned());
+    assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
+    // A session written on Windows may separate folders with `\`.
+    e.session_mut().sources[0].path = r"Audio Files\Vox.wav".into();
     assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
 }

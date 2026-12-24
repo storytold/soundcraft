@@ -1563,9 +1563,9 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     let to_write: HashSet<usize> = pending.iter().flat_map(|(_, _, sources)| sources.iter().copied()).collect();
     for (i, (src, before)) in s.sources.iter().zip(&session.sources).enumerate().filter(|(_, (src, _))| !linked(src)) {
         // A file that went away while the session is open is written again below. Undo can go back to
-        // the name it had, so only its own source gets that name.
-        let (src, here) = if to_write.contains(&i) { (before, same_dir && !before.unsaved) } else { (src, in_audio_files(&dir, &src.path)) };
-        if let Some(name) = file_name(src).filter(|_| here) {
+        // the path it had, so only its own source gets that name.
+        let (src, kept) = if to_write.contains(&i) { (before, same_dir && !before.unsaved) } else { (src, true) };
+        if let Some(name) = file_name(src).filter(|_| kept && in_audio_files(&dir, &src.path)) {
             names.entry(name).or_default().push(i);
         }
     }
@@ -3059,8 +3059,9 @@ fn named_files(s: &Session, dir: &Path) -> std::collections::HashSet<String> {
 
 /// Whether `file`, a path a session stores (a relative one is taken from `dir`, the session's
 /// folder), is directly in the `Audio Files` folder of `dir`. Only the text of the paths is
-/// compared, as [`fold_case`] gives it, after resolving `.` and `..`: the folder may be gone, and
-/// a stored path is not looked up before [`stored_path`] has allowed it.
+/// compared, as [`fold_case`] gives it, after resolving `.` and `..`, with `\` separating folders
+/// on every system as when the file is opened: the folder may be gone, and a stored path is not
+/// looked up before [`stored_path`] has allowed it.
 fn in_audio_files(dir: &Path, file: &str) -> bool {
     let normal = |path: &Path| {
         let full = std::path::absolute(Path::new(".").join(path)).unwrap_or_else(|_| path.to_path_buf());
@@ -3076,7 +3077,7 @@ fn in_audio_files(dir: &Path, file: &str) -> bool {
         }
         fold_case(&out.to_string_lossy())
     };
-    let file = normal(&dir.join(file));
+    let file = normal(&dir.join(file.replace('\\', std::path::MAIN_SEPARATOR_STR)));
     let audio_dir = normal(&dir.join("Audio Files"));
     Path::new(&file).parent() == Some(Path::new(&audio_dir))
 }
