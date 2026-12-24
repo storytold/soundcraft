@@ -388,6 +388,37 @@ fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
 }
 
 #[test]
+fn session_open_refuses_to_discard_unsaved_changes() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-open-dirty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+    let mut e = Engine::default();
+    e.execute("session.save_as", &json!({"path": path})).unwrap();
+    e.execute("track.new", &json!({"count": 1, "name": "Keys", "format": "mono"})).unwrap();
+    assert!(e.is_dirty());
+
+    let err = e.execute("session.open", &json!({"path": path})).unwrap_err();
+    assert!(err.to_string().contains("unsaved changes"), "{err}");
+    assert!(e.is_dirty());
+    assert_eq!(e.session().tracks.len(), 1, "the dirty session must not have been replaced");
+
+    for malformed in [json!("true"), json!(1), json!(null)] {
+        let err = e.execute("session.open", &json!({"path": path, "replace": malformed})).unwrap_err().to_string();
+        assert!(err.contains("`replace` must be true or false"), "{err}");
+        assert!(e.is_dirty());
+        assert_eq!(e.session().tracks.len(), 1, "a malformed `replace` must not have replaced the dirty session");
+    }
+
+    e.execute("session.open", &json!({"path": path, "replace": true})).unwrap();
+    assert!(!e.is_dirty());
+    assert_eq!(e.session().tracks.len(), 0);
+    // A clean session opens whatever `replace` holds: the flag only matters when there is something to discard.
+    e.execute("session.open", &json!({"path": path, "replace": "true"})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn saving_a_session_without_audio_creates_its_folder() {
     let dir = std::env::temp_dir().join(format!("soundcraft-new-folder-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -429,6 +460,57 @@ fn same_named_clips_export_as_separate_files() {
     wavs.sort();
     assert_eq!(wavs, vec!["Take-2.wav".to_string(), "Take.wav".to_string()]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tone raised over full scale as clip `Hot`, and the same tone as it was on a track of `width`.
+fn hot_and_quiet(width: &str) -> (Engine, serde_json::Value) {
+    let (mut e, _) = tone_engine();
+    let clip = e.session().tracks[0].clips()[0].clone();
+    e.execute("clip.gain", &json!({"clips": [clip.id.0], "db": 12.0})).unwrap();
+    e.session_mut().find_clip_mut(clip.id).unwrap().name = "Hot".into();
+    e.execute("track.new", &json!({"count": 1, "name": "Wide", "format": width})).unwrap();
+    let track = e.session().tracks.iter().find(|t| t.name == "Wide").unwrap().id;
+    let id = e.session_mut().new_clip_id();
+    crate::edit::place_clip(e.session_mut(), track, soundcraft_model::Clip::audio(id, "Quiet", clip.source().unwrap(), 0, 0, 4_800));
+    (e, json!([clip.id.0, id.0]))
+}
+
+#[test]
+fn a_clip_over_full_scale_is_kept_in_float_and_counted_when_cut_off() {
+    let (mut e, clips) = hot_and_quiet("stereo");
+    let tmp = tempfile::tempdir().unwrap();
+    for (format, depth, clipped) in [("wav", "24", 1), ("flac", "16", 1), ("wav", "32f", 0), ("aiff", "32f", 0)] {
+        let dir = tmp.path().join(format!("{format}{depth}"));
+        let mut p = json!({"dir": dir.to_string_lossy(), "clips": clips, "format": format, "bit_depth": depth});
+        if (format, depth) == ("wav", "24") {
+            p = json!({"dir": dir.to_string_lossy(), "clips": clips, "format": null, "bit_depth": null});
+        }
+        let r = e.execute("file.export_clips", &p).unwrap();
+        assert_eq!((&r["written"], &r["clipped"]), (&json!(2), &json!(clipped)), "{format} {depth}");
+        let ext = craft_audio::encode_format_for(format).unwrap().extension();
+        let bytes = std::fs::read(dir.join(format!("Hot.{ext}"))).unwrap();
+        assert!(bytes.starts_with(match format {
+            "wav" => b"RIFF",
+            "aiff" => b"FORM",
+            _ => b"fLaC",
+        }));
+        let (_, audio) = craft_audio::decode(&bytes, None).unwrap();
+        let peak = audio.channels[0].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert_eq!(peak > 1.0, clipped == 0, "{format} {depth}: {peak}");
+    }
+}
+
+#[test]
+fn a_clip_export_the_format_cannot_hold_writes_nothing() {
+    let (mut e, clips) = hot_and_quiet("7.1.4");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("clips");
+    for extra in [json!({"format": "nope"}), json!({"bit_depth": 20}), json!({"format": "flac", "bit_depth": "32f"}), json!({"format": "flac"})] {
+        let mut p = json!({"dir": dir.to_string_lossy(), "clips": clips});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(e.execute("file.export_clips", &p).is_err(), "{extra}");
+        assert!(!dir.exists(), "{extra}");
+    }
 }
 
 #[test]
@@ -921,7 +1003,7 @@ fn a_long_import_gets_another_name_than_a_missing_file() {
         let large = large.or_else(|| crate::io::LargeImport::for_session(&e, None));
         e.offer_import(crate::io::decode_import_into(&flac, 48_000, u64::MAX, large.as_ref()).unwrap());
         e.execute("file.import_audio", &json!({"path": flac})).unwrap();
-        crate::io::save_session_copy(&e, &path).unwrap();
+        crate::io::save_session(&mut e, &path).unwrap();
         assert!(!missing.exists());
     }
     drop(_limit);
