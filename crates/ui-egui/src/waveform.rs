@@ -84,7 +84,7 @@ impl Runs<'_> {
             let w = self.frames.saturating_sub((first + k) as u64 * len).min(len) as f64;
             (sum + f64::from(m) * w, weight + w)
         });
-        (weight > 0.0).then(|| (sum / weight) as f32)
+        (weight > 0.0).then_some((sum / weight) as f32)
     }
 }
 
