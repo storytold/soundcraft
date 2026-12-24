@@ -437,6 +437,24 @@ fn a_take_its_media_folder_refuses_is_kept_with_the_session() {
     assert_eq!(render(&e), expected);
 }
 
+/// A take whose only header is the one it started with, of 0 frames, because the take writer hit a bug within its first
+/// second: Stop brings it up to date, and the take plays from its Media Folder like any other.
+#[test]
+fn a_take_with_only_its_first_header_is_published_at_stop() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Stage");
+    let (mut e, _) = recording_into(&dir, &media);
+    let (plan, files) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000)]);
+    let mut bytes = fs::read(&files[0].1).unwrap();
+    let first = io::take_header(&files[0].1, 48_000, 1, 0).unwrap();
+    bytes[..first.len()].copy_from_slice(&first);
+    fs::write(&files[0].1, bytes).unwrap();
+    assert_eq!(io::finish_recording(&mut e, &plan, files).clips.len(), 1);
+    let src = &e.session().sources[0];
+    assert_eq!((location(src).unwrap().parent(), src.frames), (Some(media.as_path()), 1000));
+    assert!(recordings(&media).iter().all(|name| !name.starts_with('.')), "{:?}", recordings(&media));
+}
+
 /// A crash while recording into a Media Folder, or as the take was being placed.
 #[test]
 fn a_take_recorded_into_a_media_folder_is_recovered_after_a_crash() {

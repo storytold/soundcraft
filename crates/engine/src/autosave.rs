@@ -856,11 +856,17 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     Ok(frames)
 }
 
-/// The same for a take at Stop, recorded at `path` and at `file` now, whose header says it holds
-/// `frames`: only when the file holds more, because the last header couldn't be written.
+/// The same for a take at Stop, recorded at `path` and at `file` now, which reads as `frames` long:
+/// only when the file holds more than its header says, because the last header couldn't be written.
 pub(crate) fn cover_take(path: &Path, file: &Path, frames: u64, channels: usize, rate: u32) -> std::io::Result<()> {
-    let header = take_header(path, rate, u16::try_from(channels).unwrap_or(u16::MAX), 0)?;
-    let audio = std::fs::metadata(file)?.len().saturating_sub(header.len() as u64);
+    use std::io::Read as _;
+    let first = take_header(path, rate, u16::try_from(channels).unwrap_or(u16::MAX), 0)?;
+    let mut head = Vec::new();
+    std::fs::File::open(file)?.take(first.len() as u64).read_to_end(&mut head)?;
+    // The header a take starts with says 0 frames, but reads as one for all the audio after it. A
+    // Media Folder goes by what it says.
+    let frames = if head == first { 0 } else { frames };
+    let audio = std::fs::metadata(file)?.len().saturating_sub(first.len() as u64);
     if audio / (channels.max(1) as u64).saturating_mul(4) <= frames {
         return Ok(());
     }
