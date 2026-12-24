@@ -145,7 +145,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Backup Every" => "Copia de seguridad cada",
         "Basics" => "Básico",
         "Beat Detective" => "Beat Detective",
-        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)" => "Bounce de {} terminado (pico {:.1} dBFS, {:.1} LUFS)",
+        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)" => {
+            "Bounce de {} terminado (pico {:.1} dBFS, {:.1} LUFS, pico real {:.1} dBTP)"
+        }
         "Bouncing {} ({:.0}%)" => "Bounce de {} en curso ({:.0}%)",
         "Bus name: {name}" => "Nombre del bus: {name}",
         "C3" => "C3",
