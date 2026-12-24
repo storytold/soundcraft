@@ -347,6 +347,11 @@ impl SoundApp {
                 if id == "view.zoom_toggle_cancel" && v["canceled"] == true {
                     self.edit_layout.forget_zoom_back();
                 }
+                if id == "file.import_midi" && v["tempo_map_changed"] == true {
+                    // #1702: say so when the file's tempo or meter replaced the session's, on the status
+                    // line and through its live region, so a screen reader hears it too.
+                    self.ui.say(crate::import::midi_tempo_replaced().to_owned());
+                }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
