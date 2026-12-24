@@ -329,6 +329,12 @@ fn shown_ratio(h: &AppHarness) -> Option<f64> {
     h.get_by_role_and_label(Role::SpinButton, "Stretch ratio").accesskit_node().value().and_then(|v| v.parse().ok())
 }
 
+/// Whether a screen reader hears a status message with `text` in it.
+fn heard(h: &AppHarness, text: &str) -> bool {
+    h.query_all_by_role(Role::Status)
+        .any(|n| n.accesskit_node().live() == Live::Polite && n.accesskit_node().label().is_some_and(|l| l.contains(text)))
+}
+
 fn type_over(h: &mut AppHarness, text: &str) {
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     h.event(Event::Text(text.into()));
@@ -445,10 +451,7 @@ fn elastic_properties_stays_open_with_the_reason_when_the_command_refuses_the_ra
     assert_eq!(h.state().engine.session().to_json().unwrap(), before, "and nothing changed");
     let names = names_under(&h, "Elastic Properties");
     assert!(names.iter().any(|(_, name)| name.contains("outside 0.1..10") && !name.contains("clip.")), "it says why: {names:?}");
-    let heard = |n: &egui_kittest::Node<'_>| {
-        n.accesskit_node().live() == Live::Polite && n.accesskit_node().label().is_some_and(|l| l.contains("outside 0.1..10"))
-    };
-    assert!(h.query_all_by_role(Role::Status).any(|n| heard(&n)), "a screen reader hears why");
+    assert!(heard(&h, "outside 0.1..10"), "a screen reader hears why");
 
     h.get_by_role_and_label(Role::SpinButton, "Stretch ratio").focus();
     h.run_steps(2);
@@ -457,4 +460,43 @@ fn elastic_properties_stays_open_with_the_reason_when_the_command_refuses_the_ra
     assert_eq!(h.state().dialogs.open_name(), None, "a ratio it takes goes through");
     assert!(!h.state().ui.status.contains("outside"), "and the status line drops the reason: {}", h.state().ui.status);
     assert!(length(h.state(), clips[0]) < original);
+}
+
+/// Undo and another session close the dialog, and a menu item can open another one in its place.
+#[test]
+fn elastic_properties_takes_the_reason_for_a_refused_ratio_with_it_however_it_closes() {
+    let ways: [(&str, fn(&mut SoundApp)); 3] = [
+        ("Undo", |app| drop(app.run("edit.undo", json!({})).unwrap())),
+        ("a new session", |app| drop(app.run("session.new", json!({})).unwrap())),
+        ("another dialog", |app| menus::invoke_menu(app, "clip.rename", "Clip > Rename...")),
+    ];
+    for (name, close) in ways {
+        let (mut h, _) = elastic_form(&["Pad"], |app, _| polyphonic(app, "Pad"));
+        type_over(&mut h, "0.05");
+        press(&mut h, Key::Enter);
+        assert!(h.state().ui.status.contains("outside"), "the ratio is refused: {}", h.state().ui.status);
+        close(h.state_mut());
+        h.run_steps(2);
+        assert_ne!(h.state().dialogs.open_name(), Some("elastic_properties"), "{name}");
+        assert!(!h.state().ui.status.contains("outside"), "{name}: {}", h.state().ui.status);
+    }
+}
+
+/// A session can be open without one of its audio files.
+#[test]
+fn elastic_properties_says_how_many_clips_it_left_out_because_their_audio_is_missing() {
+    let (mut h, clips) = elastic_form(&["Pad", "Bass"], |app, clips| {
+        polyphonic(app, "Pad");
+        polyphonic(app, "Bass");
+        let s = app.engine.session_mut();
+        let pad = s.find_clip(clips[0]).unwrap().1.source().unwrap();
+        s.pool.remove(pad);
+    });
+    let lengths = |h: &AppHarness| [length(h.state(), clips[0]), length(h.state(), clips[1])];
+    let [pad, bass] = lengths(&h);
+    type_over(&mut h, "0.5");
+    press(&mut h, Key::Enter);
+    let after = lengths(&h);
+    assert!(after[0] == pad && after[1] < bass, "only the clip with its audio is stretched: {after:?}");
+    assert!(heard(&h, "1 clip was not stretched"), "{}", h.state().ui.status);
 }

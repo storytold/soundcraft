@@ -307,6 +307,8 @@ pub struct Dialogs {
     return_focus: Option<egui::Id>,
     /// The group an open Create Group dialog copies: its OK makes the copy, with the group's other settings.
     duplicate_of: Option<GroupId>,
+    /// The reason a ratio was refused, as Elastic Properties put it on the status line (see [`forget_refusal`]).
+    refusal: Option<String>,
     /// The layer of the floating window drawn last frame, so the shortcuts can tell its own
     /// controls from the rest of the app's.
     pub(crate) floating_layer: Option<egui::LayerId>,
@@ -1128,6 +1130,12 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
     } else if let Some(names) = names("missing_samples") {
         // A preset whose sampler sample isn't in this session says which to load again.
         app.ui.say(crate::localized_format!("The sampler's sample isn't in this session: load {} again", names));
+    } else if cmd == "clip.elastic_properties" {
+        match v["skipped"].as_u64().unwrap_or(0) {
+            0 => {}
+            1 => app.ui.say(crate::localized_format!("1 clip was not stretched: its audio file is missing")),
+            n => app.ui.say(crate::localized_format!("{n} clips were not stretched: their audio files are missing", n = n)),
+        }
     }
 }
 
@@ -1294,6 +1302,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     setup_forms::finish(app);
     setup_forms::close_stale(app);
+    forget_refusal(app, ctx);
     let Some(mut d) = app.dialogs.open.take() else {
         no_dialog_open(app, ctx);
         return;
@@ -1726,17 +1735,23 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if keep {
         app.dialogs.open = Some(d);
     } else {
-        forget_outcome(app, ctx, &d);
+        // A preset save's outcome belongs to the dialog that made it, not the next one.
+        ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
     }
     setup_forms::close_stale(app);
+    forget_refusal(app, ctx);
 }
 
-/// What the closed dialog `d` said of itself belongs to it, not to the next one: the outcome of a preset save, and the
-/// reason a ratio was refused.
-fn forget_outcome(app: &mut SoundApp, ctx: &egui::Context, d: &Dialog) {
-    ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
-    if matches!(d, Dialog::Elastic { refused: Some((_, why)), .. } if *why == app.ui.status) {
+/// Takes the reason a ratio was refused off the status line once its dialog is gone: it closed, also by Undo or another
+/// session, or another took its place.
+fn forget_refusal(app: &mut SoundApp, ctx: &egui::Context) {
+    if matches!(app.dialogs.open, Some(Dialog::Elastic { refused: Some(_), .. })) {
+        return;
+    }
+    if app.dialogs.refusal.take().is_some_and(|why| why == app.ui.status) {
         app.ui.status.clear();
+        // The status line was drawn before the dialogs.
+        ctx.request_repaint();
     }
 }
 
@@ -1760,6 +1775,7 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Valu
             if let Dialog::Elastic { ratio: Some(ratio), refused, .. } = d {
                 let why = crate::mix_window::drop_notice::reason(&e);
                 app.ui.say(why.clone());
+                app.dialogs.refusal = Some(why.clone());
                 *refused = Some((*ratio, why));
                 return true;
             }

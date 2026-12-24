@@ -151,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Elastic Properties",
             ["Clip"],
             Some("Alt+5"),
-            "{clips?, ratio?: 1.0} — on Elastic Audio tracks (polyphonic/rhythmic/monophonic/x-form) the stretch is rendered pitch-preserving; elsewhere it is varispeed",
+            "{clips?, ratio?: 1.0} — on Elastic Audio tracks (polyphonic/rhythmic/monophonic/x-form) the stretch is rendered pitch-preserving, and a clip whose audio is missing stays as it is and counts as `skipped`; elsewhere it is varispeed",
             has_selection,
             elastic
         ),
@@ -217,6 +217,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
     let ratio = f64_or(p, "ratio", 1.0).clamp(0.05, 20.0);
     let s = e.session_mut();
     let mut rendered = 0;
+    let mut skipped = 0;
     for id in &ids {
         let Some((t, c)) = s.find_clip(*id).map(|(t, c)| (t, c.clone())) else { continue };
         let elastic = s.track(t).and_then(|x| x.elastic.clone()).filter(|a| a != "varispeed");
@@ -236,7 +237,10 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
             continue;
         }
         let out_len = soundcraft_time::to_samples(base.length as f64 * ratio).max(1);
-        let Some(src) = super::more_util::render_stretched(s, "clip.elastic_properties", &base, out_len)? else { continue };
+        let Some(src) = super::more_util::render_stretched(s, "clip.elastic_properties", &base, out_len)? else {
+            skipped += 1;
+            continue;
+        };
         if orig.is_none()
             && let soundcraft_model::ClipContent::Audio { source, offset } = base.content
         {
@@ -253,7 +257,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         super::more_util::replace_clip(s, t, *id, nc);
         rendered += 1;
     }
-    Ok(json!({"ratio": ratio, "rendered": rendered}))
+    Ok(json!({"ratio": ratio, "rendered": rendered, "skipped": skipped}))
 }
 
 fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -289,7 +293,8 @@ pub(super) fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option
 
 /// The ratio `clip.elastic_properties` would be given to leave clip `id` as fast as it is, within the range the command
 /// takes. As long too, unless a warped clip was trimmed, split or fitted since: the command renders all of the audio
-/// before the warp. None when it isn't an audio clip.
+/// before the warp. Neither is certain for a clip conformed to the tempo before its first warp: the warp doesn't record
+/// that stretch, and Conform to Tempo goes on from the length it had then. None when it isn't an audio clip.
 pub fn elastic_ratio(s: &soundcraft_model::Session, id: ClipId) -> Option<f64> {
     let (t, c) = s.find_clip(id).filter(|(_, c)| c.is_audio())?;
     let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
