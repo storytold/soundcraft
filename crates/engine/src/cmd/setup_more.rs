@@ -734,11 +734,11 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
 }
 
-/// Points the routes of imported tracks at the busses of this session. They are matched by name (created when missing).
-/// Only a folder sums its tracks on a bus of its own: one of the same name here may be another folder's, and one of the
-/// donor's may be on its way. It keeps its name, by which a track that is imported after its folder finds it, unless that
-/// comes from the folder's and the folder has another name here. `tracks` holds each of the donor's tracks with what it is
-/// here.
+/// Points the routes of imported tracks at the busses of this session. They are matched by name (created when missing),
+/// so that a track and its folder find each other when they are imported one after the other, in either order. A folder
+/// that sums its tracks gets a bus of its own when a track here hears the one of that name already. A bus that has its
+/// name from the folder's goes along with the name that the folder has here. `tracks` holds each of the donor's tracks
+/// with what it is here.
 fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)]) {
     let ids: Vec<TrackId> = tracks.iter().map(|(donors, _)| *donors).collect();
     let folders = super::track::summing_folders(donor, &ids);
@@ -760,8 +760,16 @@ fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)]
             && !busses.contains_key(&b.0)
         {
             let renamed = here.name != there.name && super::track::bus_named_after(&bus.name, &there.name);
-            let name = if renamed { format!("{} Bus", here.name) } else { bus.name.clone() };
-            let name = super::track::unique_folder_bus_name(s, &name, None);
+            let mut name = if renamed { format!("{} Bus", here.name) } else { bus.name.clone() };
+            if let Some(existing) = s.bus_by_name(&name)
+                && s.tracks.iter().any(|t| {
+                    let Route::Bus(input) = t.mixer.input else { return false };
+                    // Incoming tracks still have the donor's bus ids. Only a bus already mapped here can be heard.
+                    if tracks.iter().any(|(_, id)| *id == t.id) { busses.get(&input.0) == Some(&existing.id) } else { input == existing.id }
+                })
+            {
+                name = super::track::unique_folder_bus_name(s, &name, None);
+            }
             busses.insert(b.0, s.add_bus(&name, bus.format));
         }
     }

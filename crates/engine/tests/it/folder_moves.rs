@@ -454,6 +454,59 @@ fn a_track_that_is_imported_after_its_folder_still_plays_into_it() {
     }
 }
 
+#[test]
+fn a_track_that_is_imported_before_its_folder_plays_into_it() {
+    for bus in ["Folder 1 Bus", "Folder 1 Bus 2", "Drums"] {
+        let (mut e, mut donor) = (Engine::default(), session());
+        donor.execute("setup.io", &json!({"action": "rename_bus", "name": "Folder 1 Bus", "new_name": bus})).unwrap();
+        import(&mut e, &donor, &["T1"]);
+        import(&mut e, &donor, &["Folder 1"]);
+        assert_eq!(output(&e, "T1"), folder_bus(&e, "Folder 1"), "{bus}");
+    }
+}
+
+#[test]
+fn an_imported_folder_hears_a_bus_that_a_local_track_plays_into_even_if_its_width_differs() {
+    let mut e = Engine::default();
+    e.execute("setup.io", &json!({"action": "create_bus", "name": "FOLDER 1 BUS", "format": "mono"})).unwrap();
+    e.execute("track.new", &json!({"name": "Kick"})).unwrap();
+    e.execute("track.output", &json!({"tracks": ["Kick"], "output": "FOLDER 1 BUS"})).unwrap();
+    let format = e.session().bus_by_name("FOLDER 1 BUS").unwrap().format;
+    import(&mut e, &session(), &["Folder 1"]);
+    assert_eq!(folder_bus(&e, "Folder 1"), output(&e, "Kick"));
+    assert_eq!(e.session().bus_by_name("FOLDER 1 BUS").unwrap().format, format);
+}
+
+/// The incoming folder has the same bus id in the donor as the bus here.
+#[test]
+fn an_imported_folder_does_not_count_itself_as_a_listener() {
+    let (mut e, donor) = (session(), session());
+    e.execute("track.input", &json!({"tracks": ["Folder 1"], "input": "none"})).unwrap();
+    e.execute("track.rename", &json!({"track": "Folder 1", "name": "Old"})).unwrap();
+    import(&mut e, &donor, &["Folder 1"]);
+    assert_eq!(folder_bus(&e, "Folder 1"), output(&e, "T1"));
+}
+
+#[test]
+fn an_imported_folder_does_not_share_a_bus_that_another_track_hears() {
+    for kind in ["aux", "audio"] {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Return", "kind": kind})).unwrap();
+        e.execute("track.input", &json!({"tracks": ["Return"], "input": "FOLDER 1 BUS"})).unwrap();
+        import(&mut e, &session(), &["Folder 1"]);
+        assert_ne!(folder_bus(&e, "Folder 1"), input(&e, "Return"), "{kind}");
+    }
+}
+
+#[test]
+fn importing_a_folder_twice_gives_each_copy_its_own_bus() {
+    let (mut e, mut donor) = (Engine::default(), session());
+    donor.execute("setup.io", &json!({"action": "rename_bus", "name": "Folder 1 Bus", "new_name": "Drums"})).unwrap();
+    import(&mut e, &donor, &["Folder 1"]);
+    import(&mut e, &donor, &["Folder 1"]);
+    assert_ne!(folder_bus(&e, "Folder 1"), folder_bus(&e, "Folder 1 1"));
+}
+
 /// Here, `Song Bus` is taken, so the folder's bus is `Song Bus 2`.
 #[test]
 fn an_imported_track_does_not_play_into_the_new_bus_of_a_folder_that_has_the_name_of_its_own() {
@@ -463,6 +516,24 @@ fn an_imported_track_does_not_play_into_the_new_bus_of_a_folder_that_has_the_nam
     donor.execute("track.output", &json!({"tracks": ["T3"], "output": "Song Bus 2"})).unwrap();
     import(&mut e, &donor, &["Song", "T3"]);
     assert_ne!(output(&e, "T3 1"), folder_bus(&e, "Song"));
+}
+
+#[test]
+fn an_imported_output_does_not_count_as_a_listener_on_a_local_bus() {
+    let (mut e, mut donor) = (session(), session());
+    for song in [&mut e, &mut donor] {
+        song.execute("track.output", &json!({"tracks": ["T3"], "output": "Folder 1 1 Bus"})).unwrap();
+    }
+    import(&mut e, &donor, &["T3", "Folder 1"]);
+    assert_eq!(folder_bus(&e, "Folder 1 1"), output(&e, "T3"));
+}
+
+#[test]
+fn a_renamed_folder_does_not_take_another_imported_folders_bus() {
+    let (mut e, mut donor) = (session(), session());
+    donor.execute("setup.io", &json!({"action": "rename_bus", "name": "Folder 2 Bus", "new_name": "Folder 1 1 Bus"})).unwrap();
+    import(&mut e, &donor, &["Folder 1", "Folder 2"]);
+    assert_ne!(folder_bus(&e, "Folder 1 1"), folder_bus(&e, "Folder 2 1"));
 }
 
 #[test]
