@@ -427,6 +427,35 @@ fn a_file_time_stamp_at_the_end_of_the_range_draws() {
     harness_with(engine).run_steps(2);
 }
 
+/// The time stamp on a clip is the timecode in its file, wherever the session starts.
+#[test]
+fn a_clips_time_stamp_reads_the_timecode_in_its_file() {
+    use soundcraft_time::{FrameRate, Timecode};
+    let (mut h, ..) = trim_harness("slip", 48_000);
+    // Clip B plays its file from the start, clip A from one second in.
+    for (rate, start, b, a) in [
+        (FrameRate::Fps24, "01:00:00:00", "01:00:05:00", "01:00:06:00"),
+        // Recorded before the session's start.
+        (FrameRate::Fps24, "01:00:00:00", "00:59:50:00", "00:59:51:00"),
+        (FrameRate::Fps29_97Drop, "01:00:00;00", "01:01:00;02", "01:01:01;01"),
+    ] {
+        let s = h.state_mut().engine.session_mut();
+        let samples = |tc: &str| Timecode::parse(tc).unwrap().to_samples(rate, s.sample_rate);
+        (s.timecode_start, s.sources[0].time_reference) = (samples(start), samples(b) as u64);
+        s.frame_rate = rate;
+        for view in ["view.clip_time_original", "view.clip_time_user"] {
+            h.state_mut().engine.execute(view, &json!({})).unwrap();
+            h.run_steps(2);
+            let lane = row(&h, 0).with_min_x(timeline(&h).min.x);
+            let times = h.output().shapes.iter().filter_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text().contains(':') && lane.contains(t.pos) => Some(t.galley.text()),
+                _ => None,
+            });
+            assert_eq!(times.collect::<Vec<_>>(), [a, b], "{view}, session from {start}");
+        }
+    }
+}
+
 fn smart_demo() -> Harness<'static, SoundApp> {
     let mut engine = soundcraft_engine::demo::demo_engine();
     engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
