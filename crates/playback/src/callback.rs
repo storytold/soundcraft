@@ -146,6 +146,8 @@ pub(crate) struct AudioState {
     next: Samples,
     /// Rounds of the loop the render has begun and the playhead has not.
     rounds_ahead: u8,
+    /// Whether the render has gone round the loop since Play or Locate.
+    wrapped: bool,
     playing: bool,
     end: Option<Samples>,
     looped: Option<Range>,
@@ -288,6 +290,7 @@ impl AudioState {
             pos: 0,
             next: 0,
             rounds_ahead: 0,
+            wrapped: false,
             playing: false,
             end: None,
             looped: None,
@@ -439,6 +442,7 @@ impl AudioState {
                 Cmd::Play { from, end, looped } => {
                     self.pos = from;
                     self.heard_from = from;
+                    self.wrapped = false;
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
                     self.midi_wraps = 0;
@@ -466,6 +470,7 @@ impl AudioState {
                     self.midi_reach = Samples::MIN;
                     self.pos = at;
                     self.heard_from = at;
+                    self.wrapped = false;
                     self.drop_waiting();
                     self.mix.reset();
                 }
@@ -876,6 +881,7 @@ impl AudioState {
             && self.next >= l.end
         {
             self.next = l.start;
+            self.wrapped = true;
             self.rounds_ahead = self.rounds_ahead.saturating_add(1);
         }
         if let Some(l) = self.looped {
@@ -920,7 +926,8 @@ impl AudioState {
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
-        self.mix.punch = self.punch;
+        // Loop Record needs the punch only for pre-roll. After a wrap a late bus still holds the end of the last round.
+        self.mix.punch = self.punch.filter(|p| !self.wrapped || self.looped != Some(*p));
         self.mix.render(&self.session, self.next, n, &mut self.pending);
         self.record_busses(n);
         // The block played the auditions.

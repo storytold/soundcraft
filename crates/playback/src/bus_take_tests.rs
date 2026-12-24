@@ -301,3 +301,68 @@ fn takes_of_busses_are_freed_on_the_ui_thread() {
     let kept: Vec<_> = given.iter().map(|taps| taps.strong_count() > 0).collect();
     assert_eq!(kept, [false, false, true], "only what the audio thread has is left");
 }
+
+/// An armed track with no clips hears its delayed bus only where it punches in.
+fn monitored_bus(name: &str, round: Range, punch: Option<Range>) -> Pass {
+    let (mut s, bus) = session();
+    let rec = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let mixer = &mut s.track_mut(rec).unwrap().mixer;
+    (mixer.input, mixer.record_arm) = (Route::Bus(bus), true);
+    s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
+    let pass = Pass::new(name, &s, bus, ChannelFormat::Stereo);
+    pass.record(None);
+    pass.tx.send(Cmd::Punch(punch)).unwrap();
+    pass.play(round.start, None, Some(round));
+    pass
+}
+
+/// Loop Record uses the loop as the punch range so the track plays its clips through the pre-roll.
+#[test]
+fn loop_record_keeps_the_delayed_bus_audible_across_the_wrap() {
+    let round = Range::new(4_800, 14_400);
+    let wrap = usize::try_from(round.len()).unwrap();
+    for punch in [None, Some(round)] {
+        let mut pass = monitored_bus(&format!("round-{}", punch.is_some()), round, punch);
+        let mut left = Vec::new();
+        while left.len() < wrap + CALLBACK {
+            let mut out = [0.0; 2 * CALLBACK];
+            pass.st.fill(&mut out, 2);
+            left.extend(out.into_iter().step_by(2));
+        }
+        pass.take();
+        let silent = left[wrap - CALLBACK..wrap + CALLBACK].iter().filter(|x| x.abs() < 0.1).count();
+        assert_eq!(silent, 0, "silent samples around the wrap, punch {punch:?}");
+    }
+}
+
+/// The player can loop a wider range than the part being punched.
+#[test]
+fn loop_record_keeps_a_shorter_punch_on_the_next_round() {
+    let round = Range::new(4_800, 14_400);
+    let punch = Range::new(6_000, 12_000);
+    let mut pass = monitored_bus("short-punch", round, Some(punch));
+    let mut out = vec![0.0; 2 * usize::try_from(round.len()).unwrap()];
+    pass.st.fill(&mut out, 2);
+    pass.st.fill(&mut out, 2);
+    pass.take();
+    for (frame, x) in out.iter().step_by(2).enumerate() {
+        let at = round.start + frame as i64 - LATE as i64;
+        assert_eq!(x.abs() > 0.1, punch.contains(at), "second round at {at}");
+    }
+}
+
+/// A transport move can take a running pass back into the pre-roll.
+#[test]
+fn loop_record_keeps_the_pre_roll_when_moved_back_before_the_loop() {
+    let round = Range::new(4_800, 14_400);
+    let play = Cmd::Play { from: 0, end: None, looped: Some(round) };
+    for (name, cmd) in [("locate", Cmd::Locate(0)), ("restart", play)] {
+        let mut pass = monitored_bus(name, round, Some(round));
+        pass.callbacks(usize::try_from(round.len()).unwrap() / CALLBACK + 1);
+        pass.tx.send(cmd).unwrap();
+        let mut out = [0.0; 2 * CALLBACK];
+        pass.st.fill(&mut out, 2);
+        pass.take();
+        assert!(out.iter().all(|x| *x == 0.0), "{name}: the recording track has no clips in the pre-roll");
+    }
+}
