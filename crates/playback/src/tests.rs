@@ -3943,6 +3943,248 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
     assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
 }
 
+/// Stands in for an open output stream: `closed` turns true when the player lets go of it.
+struct HeldStream(Arc<AtomicBool>);
+
+impl Drop for HeldStream {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What a device that opened hands the player, with a stand-in for its stream. The returned
+/// receivers are the callback's ends of the player's channels.
+fn opened_output(closed: &Arc<AtomicBool>) -> (Tried, Receiver<Cmd>, Sender<Vec<Box<dyn Plugin>>>) {
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let output = OpenOutput {
+        shared: Shared::new(),
+        stream: Box::new(HeldStream(Arc::clone(closed))),
+        returned: channel().1,
+        tx,
+        grx,
+        fault: Arc::default(),
+        load: Arc::default(),
+        name: "Slow Interface".into(),
+        id: "slow".into(),
+        config: cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default },
+        buffer_range: None,
+        running: Some(512),
+    };
+    (Tried::Opened(Box::new(output)), rx, gtx)
+}
+
+/// Poll `ready` for up to five seconds.
+fn within_five_seconds<T>(mut ready: impl FnMut() -> Option<T>) -> Option<T> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(5) {
+        if let Some(v) = ready() {
+            return Some(v);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    None
+}
+
+const SHORT_LIMIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// #2222: with Core Audio stuck, opening the output stream never returned, on the thread that was
+/// about to show the window.
+#[test]
+fn an_output_that_never_answers_leaves_the_player_on_the_silent_clock() {
+    let session = Arc::new(Session::default());
+    // The audio system holds the open until the test ends.
+    let (release, held) = channel::<()>();
+    let start = std::time::Instant::now();
+    let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, &Default::default(), move || {
+        let _ = held.recv();
+        Tried::NoDevice
+    })
+    .started(Arc::clone(&session), &Default::default());
+    assert!(start.elapsed() < std::time::Duration::from_secs(2), "the caller waited {:?} for the device", start.elapsed());
+    assert!(player.silent && player.output_pending(), "silent clock, still listening for the device");
+    assert!(player.late_output(Arc::clone(&session), &Default::default()).is_none(), "nothing has answered yet");
+    // The transport runs on the silent clock meanwhile.
+    player.play(0, None, None);
+    assert!(within_five_seconds(|| (player.position() > 0).then_some(())).is_some(), "the silent clock does not advance");
+    // The device answers at last that it cannot be opened: the silent clock stays, nothing is pending.
+    drop(release);
+    let settled = within_five_seconds(|| {
+        assert!(player.late_output(Arc::clone(&session), &Default::default()).is_none(), "there is no device to hand over");
+        (!player.output_pending()).then_some(())
+    });
+    assert!(settled.is_some() && player.silent);
+}
+
+/// The opening thread ends without an answer: nothing is pending, since none will come.
+#[test]
+fn an_opening_thread_that_ends_without_an_answer_leaves_nothing_pending() {
+    let session = Arc::new(Session::default());
+    let player = Player::open_within(Arc::clone(&session), std::time::Duration::from_secs(5), &Default::default(), || {
+        panic!("the audio system gave way (expected in this test)")
+    });
+    assert!(player.silent && !player.output_pending() && !player.output_answered());
+    assert!(player.late_output(session, &Default::default()).is_none());
+}
+
+#[test]
+fn an_output_that_answers_in_time_is_the_players_device() {
+    let session = Arc::new(Session::default());
+    let closed = Arc::new(AtomicBool::new(false));
+    let (tried, _rx, _gtx) = opened_output(&closed);
+    let player = Player::open_within(Arc::clone(&session), std::time::Duration::from_secs(5), &Default::default(), move || tried)
+        .started(session, &Default::default());
+    assert!(!player.silent && !player.output_pending());
+    assert_eq!(
+        (player.device_name.as_str(), player.device_rate, player.device_channels, player.device_buffer_running),
+        ("Slow Interface", 48_000, 2, Some(512))
+    );
+    assert!(!closed.load(Ordering::Relaxed), "the player keeps the stream open");
+    drop(player);
+    assert!(closed.load(Ordering::Relaxed), "and closes it when it goes");
+}
+
+#[test]
+fn an_output_that_answers_late_is_taken_up_then() {
+    let session = Arc::new(Session::default());
+    let closed = Arc::new(AtomicBool::new(false));
+    let (tried, _rx, _gtx) = opened_output(&closed);
+    let (release, held) = channel::<()>();
+    let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, &Default::default(), move || {
+        let _ = held.recv();
+        tried
+    })
+    .started(Arc::clone(&session), &Default::default());
+    assert!(player.silent && player.output_pending());
+    drop(release);
+    let late = within_five_seconds(|| player.late_output(Arc::clone(&session), &Default::default()));
+    let late = late.expect("the device that answered is handed over");
+    assert!(!late.silent && !late.output_pending());
+    assert_eq!(late.device_name, "Slow Interface");
+    assert!(!player.output_pending(), "handed over once");
+    assert!(player.late_output(session, &Default::default()).is_none());
+    drop(player);
+    assert!(!closed.load(Ordering::Relaxed), "the stream belongs to the new player");
+}
+
+#[test]
+fn an_output_that_answers_after_its_player_was_replaced_is_closed() {
+    let session = Arc::new(Session::default());
+    let closed = Arc::new(AtomicBool::new(false));
+    let (tried, _rx, _gtx) = opened_output(&closed);
+    let (release, held) = channel::<()>();
+    let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, &Default::default(), move || {
+        let _ = held.recv();
+        tried
+    });
+    // Reconnect or Apply replaced the player before the first device answered.
+    drop(player);
+    drop(release);
+    assert!(within_five_seconds(|| closed.load(Ordering::Relaxed).then_some(())).is_some(), "nobody holds the stream, and it stays open");
+}
+
+/// Stands in for a stream whose callback the audio system lets go of a moment after the stream is gone, on a thread of
+/// its own.
+struct SlowRelease(Mutex<Option<ReturnedOnDrop>>);
+
+impl Drop for SlowRelease {
+    fn drop(&mut self) {
+        let callback = self.0.lock().unwrap().take();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(callback);
+        });
+    }
+}
+
+/// The audio state holds the plugins. It has to come back to the player that got the stream, also when the device
+/// answered late, or the plugins are closed on the audio system's thread.
+#[test]
+fn the_audio_state_of_an_opened_output_goes_with_its_player() {
+    let session = Arc::new(Session::default());
+    for late in [false, true] {
+        let (tried, rx, gtx) = opened_output(&Arc::default());
+        let Tried::Opened(mut output) = tried else { panic!("a stand-in for an opened output") };
+        let (back, returned) = channel();
+        let state = AudioState::new(rx, Arc::clone(&output.shared), Arc::clone(&session), 48_000.0, gtx);
+        output.stream = Box::new(SlowRelease(Mutex::new(Some(ReturnedOnDrop::new(state, back)))));
+        output.returned = returned;
+        let to_state = output.tx.clone();
+        let (release, held) = channel::<()>();
+        let limit = if late { SHORT_LIMIT } else { std::time::Duration::from_secs(5) };
+        if !late {
+            release.send(()).unwrap();
+        }
+        let mut player = Player::open_within(Arc::clone(&session), limit, &Default::default(), move || {
+            let _ = held.recv();
+            Tried::Opened(output)
+        });
+        assert_eq!(player.output_pending(), late);
+        drop(release);
+        if late {
+            player = within_five_seconds(|| player.late_output(Arc::clone(&session), &Default::default())).expect("the device answered");
+        }
+        assert!(!player.silent && !player.output_released(), "late: {late}");
+        assert!(to_state.send(Cmd::Stop).is_ok(), "late: {late}: the state is there while the player is");
+        drop(player);
+        assert!(to_state.send(Cmd::Stop).is_err(), "late: {late}: the state went with the player, which waited for it");
+    }
+}
+
+/// Each retry against a stuck audio system leaves its open running: only so many are left, and the
+/// next one is not started until one of them ends.
+#[test]
+fn stuck_output_opens_are_bounded_and_the_next_starts_when_one_ends() {
+    let session = Arc::new(Session::default());
+    let stuck = StuckOpens::default();
+    // Holds an open until `release` is dropped. `running` hears when it starts, and is
+    // disconnected once the open is gone.
+    let held_open = |tried: Tried| {
+        let (release, held) = channel::<()>();
+        let (alive, running) = channel::<()>();
+        let player = Player::open_within(Arc::clone(&session), SHORT_LIMIT, &stuck, move || {
+            let _ = alive.send(());
+            let _ = held.recv();
+            tried
+        });
+        (player, release, running)
+    };
+    let gone = |running: &Receiver<()>| running.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected);
+
+    // Every retry up to the bound starts its open, beside the ones already stuck.
+    let mut releases = Vec::new();
+    for _ in 0..MAX_STUCK_OPENS {
+        let (_, release, running) = held_open(Tried::NoDevice);
+        assert!(running.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "the open did not start");
+        releases.push(release);
+    }
+    assert!(!stuck.has_room());
+
+    // One more, replaced before there is room: it never starts, and keeps nothing.
+    let (player, _release, running) = held_open(Tried::NoDevice);
+    assert!(player.silent && player.output_pending() && !player.output_answered());
+    assert!(!gone(&running), "the open waits with its player");
+    drop(player);
+    assert!(gone(&running), "and goes with it");
+
+    // One more, kept: it starts when a stuck open ends, and counts while it runs.
+    let closed = Arc::new(AtomicBool::new(false));
+    let (tried, _rx, _gtx) = opened_output(&closed);
+    let (player, release, running) = held_open(tried);
+    assert!(player.output_pending() && !player.output_answered());
+    assert_eq!(running.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty), "it starts before there is room");
+    releases.pop();
+    let started = within_five_seconds(|| {
+        assert!(!player.output_answered(), "its own open is still held");
+        running.try_recv().ok()
+    });
+    assert!(started.is_some() && !stuck.has_room(), "started when there was room, and counted");
+    drop(release);
+    let late = within_five_seconds(|| player.late_output(Arc::clone(&session), &Default::default()));
+    assert_eq!(late.expect("the device that answered is handed over").device_name, "Slow Interface");
+    assert!(within_five_seconds(|| stuck.has_room().then_some(())).is_some(), "the open that ended still counts");
+}
+
 #[test]
 fn ordered_publications_retain_all_displaced_sessions_until_control_collects() {
     let (tx, rx) = channel();
