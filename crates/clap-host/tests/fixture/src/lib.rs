@@ -14,6 +14,7 @@
 //!   `process` writes 1.0 into every output channel it was given when the host's buffers match the
 //!   advertised layout (2.0 once the host set the offline render mode through `clap.render`), -1.0
 //!   when they do not.
+//! - `org.soundcraft.test.mono_in`: the gain with a mono input port and a stereo output port.
 //! - `org.soundcraft.test.menu_isolation_a` and `.menu_isolation_b`: instruments with a shared
 //!   menu-search-only name token, so UI tests can match two controlled instruments and no effects.
 //!
@@ -69,6 +70,8 @@ static WIDE16_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wid
 static WIDE17_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide17ports", c"Fixture Wide 17 ports");
 static WIDE65_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide65ch", c"Fixture Wide 65 channels");
 
+static MONO_IN_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.mono_in", c"Fixture Mono In");
+
 static GAIN_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     clap_version: CLAP_VERSION,
     id: c"org.soundcraft.test.gain".as_ptr(),
@@ -119,6 +122,8 @@ struct Fx {
     plugin: clap_plugin,
     host: *const clap_host,
     synth: bool,
+    /// The input port is mono (the output stays stereo).
+    mono_in: bool,
     /// `(ports per direction, channels per port)` for the wide fixtures.
     wide: Option<(u32, u32)>,
     gain: f64,
@@ -158,6 +163,8 @@ unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
             return false;
         }
     }
+    #[cfg(windows)]
+    window::post(p as usize);
     true
 }
 
@@ -168,6 +175,8 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
     assert!(!f.gui_created || f.gui_thread != Some(std::thread::current().id()), "plugin destroyed with its GUI alive");
     let data = unsafe { (*p).plugin_data } as *mut Fx;
     drop(unsafe { Box::from_raw(data) });
+    #[cfg(windows)]
+    window::gone(p as usize);
 }
 
 unsafe extern "C" fn activate(p: *const clap_plugin, sr: f64, min: u32, max: u32) -> bool {
@@ -188,6 +197,8 @@ unsafe extern "C" fn deactivate(p: *const clap_plugin) {
     let f = unsafe { fx(p) };
     assert!(!f.processing, "deactivate while processing");
     f.active = false;
+    #[cfg(windows)]
+    window::post(p as usize);
 }
 
 unsafe extern "C" fn start_processing(p: *const clap_plugin) -> bool {
@@ -473,8 +484,9 @@ unsafe extern "C" fn ports_get(p: *const clap_plugin, index: u32, is_input: bool
     info.id = if is_input { 0 } else { 1 };
     write_name(&mut info.name, c"main");
     info.flags = CLAP_AUDIO_PORT_IS_MAIN;
-    info.channel_count = 2;
-    info.port_type = CLAP_PORT_STEREO.as_ptr();
+    let mono = is_input && unsafe { fx(p) }.mono_in;
+    info.channel_count = if mono { 1 } else { 2 };
+    info.port_type = if mono { CLAP_PORT_MONO.as_ptr() } else { CLAP_PORT_STEREO.as_ptr() };
     info.in_place_pair = clap_sys::id::CLAP_INVALID_ID;
     true
 }
@@ -663,7 +675,7 @@ unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
 // ---- factory + entry ----
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    7
+    8
 }
 
 unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -673,8 +685,9 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
         2 => &WIDE16_DESC,
         3 => &WIDE17_DESC,
         4 => &WIDE65_DESC,
-        5 => &MENU_ISOLATION_A_DESC,
-        6 => &MENU_ISOLATION_B_DESC,
+        5 => &MONO_IN_DESC,
+        6 => &MENU_ISOLATION_A_DESC,
+        7 => &MENU_ISOLATION_B_DESC,
         _ => std::ptr::null(),
     }
 }
@@ -695,6 +708,8 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         (&WIDE17_DESC as *const _, false, Some((17, 2)))
     } else if id == c"org.soundcraft.test.wide65ch" {
         (&WIDE65_DESC as *const _, false, Some((1, 65)))
+    } else if id == c"org.soundcraft.test.mono_in" {
+        (&MONO_IN_DESC as *const _, false, None)
     } else {
         return std::ptr::null();
     };
@@ -715,6 +730,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         },
         host,
         synth,
+        mono_in: id == c"org.soundcraft.test.mono_in",
         wide,
         gain: 1.0,
         mode: 0.0,
@@ -751,3 +767,63 @@ unsafe extern "C" fn entry_get_factory(id: *const c_char) -> *const c_void {
 #[unsafe(no_mangle)]
 pub static clap_entry: clap_plugin_entry =
     clap_plugin_entry { clap_version: CLAP_VERSION, init: Some(entry_init), deinit: Some(entry_deinit), get_factory: Some(entry_get_factory) };
+
+/// One hidden window for all instances, to which each posts work to finish on the main thread, as
+/// many plugins do on Windows. A message for an instance that is gone ends the process.
+#[cfg(windows)]
+mod window {
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::sync::{LazyLock, Mutex};
+
+    type Handle = *mut c_void;
+    type Procedure = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        #[rustfmt::skip]
+        fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Handle, menu: Handle, instance: Handle, param: Handle) -> Handle;
+        fn CallWindowProcW(old: isize, window: Handle, message: u32, w: usize, l: isize) -> isize;
+        fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
+        fn PostMessageW(window: Handle, message: u32, w: usize, l: isize) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut Handle) -> i32;
+    }
+
+    const WM_APP: u32 = 0x8000;
+    const GWLP_WNDPROC: i32 = -4;
+
+    static ALIVE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+    /// The window, and the procedure of the system class it is made from.
+    static WINDOW: LazyLock<(usize, isize)> = LazyLock::new(|| unsafe {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let null = std::ptr::null_mut();
+        let mut this = null;
+        // The module this code is in, found by an address, without counting a reference.
+        GetModuleHandleExW(4 | 2, procedure as Procedure as *const c_void, &mut this);
+        let h = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, null, null, this, null);
+        (h as usize, SetWindowLongPtrW(h, GWLP_WNDPROC, procedure as Procedure as isize))
+    });
+
+    unsafe extern "system" fn procedure(window: Handle, message: u32, w: usize, l: isize) -> isize {
+        if message == WM_APP {
+            let alive = ALIVE.lock().unwrap().as_ref().is_some_and(|a| a.contains(&w));
+            assert!(alive, "a message for a plugin that is gone");
+            return 0;
+        }
+        unsafe { CallWindowProcW(WINDOW.1, window, message, w, l) }
+    }
+
+    pub fn post(instance: usize) {
+        ALIVE.lock().unwrap().get_or_insert_default().insert(instance);
+        unsafe { PostMessageW(WINDOW.0 as Handle, WM_APP, instance, 0) };
+    }
+
+    pub fn gone(instance: usize) {
+        if let Some(a) = ALIVE.lock().unwrap().as_mut() {
+            a.remove(&instance);
+        }
+    }
+}

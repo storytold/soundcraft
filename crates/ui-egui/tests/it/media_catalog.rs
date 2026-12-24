@@ -192,6 +192,8 @@ fn opening_a_session_looks_for_its_moved_recordings_in_the_background() {
     assert!(!h.state().engine.is_dirty());
     h.get_by_label("Linked Media");
     h.state_mut().run("session.new", json!({})).unwrap();
+    // The search that a new session asks for is over then, so it is the import's own that finds the recording.
+    h.run_steps(1);
     h.state_mut().run("file.import_session_data", json!({"path":session})).unwrap();
     assert!(!online(h.state()));
     settle(&mut h, "imported recording", online);
