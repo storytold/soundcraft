@@ -30,6 +30,8 @@ mod native_menu;
 mod nightly_session;
 mod process_identity;
 mod switch;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod x11_errors;
 
 use env::Env;
 use soundcraft_engine::Engine;
@@ -527,6 +529,8 @@ fn main() -> eframe::Result {
     };
     let create_app = move |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
         soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        x11_errors::ignore_other_connections(cc);
         let player = if no_audio {
             None
         } else {
