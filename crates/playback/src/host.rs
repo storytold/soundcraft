@@ -77,7 +77,7 @@ pub(crate) enum Direction {
 }
 
 /// A device as a host lists it, tidied (see [`tidy`]).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Listed {
     /// What [`AudioConfig::output`] and [`AudioConfig::input`] hold to choose it.
     pub(crate) id: String,
@@ -89,6 +89,8 @@ pub(crate) struct Listed {
     pub(crate) ranges: Vec<cpal::SupportedStreamConfigRange>,
     /// See [`crate::devices::DeviceInfo::offered`].
     pub(crate) offered: bool,
+    /// See [`crate::devices::DeviceInfo::known_as`].
+    pub(crate) known_as: Vec<crate::devices::Ident>,
 }
 
 /// The hosts this build can open on this machine, in the automatic order.
@@ -272,6 +274,12 @@ pub(crate) fn stream_name(name: String, wired: Option<&str>, default_ports: Opti
     }
 }
 
+/// The id an open stream's device is listed under: on JACK that of the interface it is wired to
+/// (`wired`), since every stream opens on the same device. Empty when the host gives none.
+pub(crate) fn stream_id(device: &cpal::Device, wired: Option<&str>) -> String {
+    wired.filter(|id| id.starts_with(JACK_PORTS)).map(str::to_string).or_else(|| crate::devices::device_id(device)).unwrap_or_default()
+}
+
 /// PipeWire names a group of JACK ports after the device and its profile, often saying the
 /// device twice.
 fn tidy_group(group: &str) -> String {
@@ -311,27 +319,43 @@ fn pipewire_alias(id: &str) -> bool {
 /// Default or an old name opens (see [`entry`]). On JACK, which has no devices of its own, the
 /// interfaces its physical ports belong to.
 pub(crate) fn listed(host: &cpal::Host, direction: Direction) -> Vec<Listed> {
+    let mut list = entries(host, direction);
+    tell_apart(&mut list);
+    list
+}
+
+/// Adds the device's own id to the detail of entries that read the same (two interfaces of one
+/// model).
+fn tell_apart(list: &mut [Listed]) {
+    let same = |a: &Listed, b: &Listed| (&a.name, &a.detail) == (&b.name, &b.detail);
+    let twins: Vec<bool> = list.iter().map(|a| list.iter().filter(|b| same(a, b)).count() > 1).collect();
+    for (entry, _) in list.iter_mut().zip(twins).filter(|(_, twin)| *twin) {
+        let device = entry.id.split_once(':').map_or(entry.id.as_str(), |(_, device)| device);
+        entry.detail = if entry.detail.is_empty() { device.to_string() } else { format!("{} · {device}", entry.detail) };
+    }
+}
+
+fn entries(host: &cpal::Host, direction: Direction) -> Vec<Listed> {
     use cpal::traits::{DeviceTrait, HostTrait};
     #[cfg(all(feature = "jack", not(target_arch = "wasm32")))]
     if host.id() == cpal::HostId::Jack {
         return jack_ports::groups(direction);
     }
     let Ok(all) = host.devices() else { return Vec::new() };
-    let default = match direction {
-        Direction::Output => host.default_output_device(),
-        Direction::Input => host.default_input_device(),
-    }
-    .and_then(|d| crate::devices::device_id(&d));
-    let mut names: Vec<String> = Vec::new();
+    let output = direction == Direction::Output;
+    let default = crate::devices::default_device(host, output).and_then(|d| crate::devices::device_id(&d));
+    // First, so that its name means it: `sysdefault`, a card, can have the same one.
+    let own_default = crate::devices::own_default(host, output);
     // (monitor of an output, entry): real inputs are listed before monitors.
     let mut out: Vec<(bool, Listed)> = Vec::new();
-    for d in all {
-        let fits = match direction {
-            Direction::Output => d.supports_output(),
-            Direction::Input => d.supports_input(),
-        };
+    // cpal does not say which directions that one is for; it was asked for by direction.
+    for (d, own) in own_default.into_iter().map(|d| (d, true)).chain(all.map(|d| (d, false))) {
+        let fits = own || if output { d.supports_output() } else { d.supports_input() };
         let (Some(id), true) = (crate::devices::device_id(&d), fits) else { continue };
-        if out.iter().any(|(_, x)| x.id == id) {
+        let ident = crate::devices::ident(&d);
+        // Listed twice, by the number and by the id of its card, or the default under another name.
+        if let Some((_, listed)) = out.iter_mut().find(|(_, x)| x.id == id) {
+            listed.known_as.extend(ident);
             continue;
         }
         let desc = d.description().ok();
@@ -345,11 +369,7 @@ pub(crate) fn listed(host: &cpal::Host, direction: Direction) -> Vec<Listed> {
                 .filter(|_| desc.as_ref().is_some_and(|x| x.interface_type() != cpal::InterfaceType::Unknown)),
             input_only: desc.as_ref().is_some_and(|x| x.direction() == cpal::DeviceDirection::Input),
         };
-        let first = !names.iter().any(|name| name == raw.name);
-        if first {
-            names.push(raw.name.to_string());
-        }
-        let Some(((name, mut detail, monitor), offered)) = entry(&raw, direction, default.as_deref() == Some(id.as_str()), first) else { continue };
+        let Some(((name, mut detail, monitor), offered)) = entry(&raw, direction, default.as_deref() == Some(id.as_str())) else { continue };
         // Only now, for the entries that are kept: asking for the configs opens the device.
         let ranges: Vec<cpal::SupportedStreamConfigRange> = match direction {
             Direction::Output => d.supported_output_configs().map(Iterator::collect).unwrap_or_default(),
@@ -359,7 +379,7 @@ pub(crate) fn listed(host: &cpal::Host, direction: Direction) -> Vec<Listed> {
         if let Some(n) = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).max().filter(|n| *n < 64) {
             detail.insert(0, format!("{n} ch"));
         }
-        out.push((monitor, Listed { id, name, detail: detail.join(" · "), ranges, offered }));
+        out.push((monitor, Listed { id, name, detail: detail.join(" · "), ranges, offered, known_as: ident.into_iter().collect() }));
     }
     out.sort_by_key(|(monitor, _)| *monitor);
     out.into_iter().map(|(_, entry)| entry).collect()
@@ -379,15 +399,14 @@ struct Raw<'a> {
 }
 
 /// The entry for a device, and whether it is worth offering. One that is not stays, under its own
-/// name, when something still opens it: Default (`is_default`), or a name that was saved before
-/// devices had ids, which means the `first` device that has it. ALSA lists a card's `sysdefault`
-/// before its `hw`, both under the card's name.
-fn entry(raw: &Raw, direction: Direction, is_default: bool, first: bool) -> Option<(Tidied, bool)> {
+/// name, when something still opens it: Default (`is_default`), or what was saved before devices
+/// had ids, a name that may have ALSA's id added.
+fn entry(raw: &Raw, direction: Direction, is_default: bool) -> Option<(Tidied, bool)> {
     if let Some(tidied) = tidy(raw, direction) {
         return Some((tidied, true));
     }
     let name = raw.name.trim();
-    let named = first && !name.is_empty() && name != "unknown";
+    let named = !name.is_empty() && name != "unknown";
     let device = raw.id.split_once(':').map_or(raw.id, |(_, device)| device);
     (is_default || named).then(|| ((name.to_string(), vec![device.to_string()], false), false))
 }
@@ -656,20 +675,28 @@ mod tests {
             let device = raw(hidden, "Scarlett 2i2 USB, USB Audio", None, false);
             assert!(tidy(&device, Output).is_none(), "{hidden}");
             // Default opens it, or a saved name does: known, but not offered.
-            for (is_default, first) in [(true, false), (false, true)] {
-                assert_eq!(
-                    entry(&device, Output, is_default, first).map(|((name, ..), offered)| (name, offered)),
-                    Some((device.name.to_string(), false))
-                );
+            for is_default in [true, false] {
+                assert_eq!(entry(&device, Output, is_default).map(|((name, ..), offered)| (name, offered)), Some((device.name.to_string(), false)));
             }
-            assert!(entry(&device, Output, false, false).is_none(), "{hidden}");
         }
+        assert!(entry(&raw("pipewire:karere", "unknown", None, false), Output, false).is_none(), "nothing opens another application's stream");
         let hw = raw("alsa:hw:CARD=0,DEV=0", "Scarlett 2i2 USB, USB Audio", Some("Direct hardware device without any conversions"), false);
         assert_eq!(tidy(&hw, Output), Some(("Scarlett 2i2 USB, USB Audio".into(), vec!["direct".into(), "hw:CARD=0,DEV=0".into()], false)));
         let pw = raw("alsa:pipewire", "PipeWire Sound Server", None, false);
         assert_eq!(tidy(&pw, Output), Some(("PipeWire Sound Server".into(), vec!["pipewire".into()], false)));
         // Other hosts: as they come.
         assert_eq!(tidy(&raw("coreaudio:42", "MacBook Pro Speakers", None, false), Output), Some(("MacBook Pro Speakers".into(), vec![], false)));
+    }
+
+    /// Two interfaces of one model have the same name and the same detail.
+    #[test]
+    fn entries_that_read_the_same_get_their_id_added() {
+        let entry = |id: &str, name: &str| Listed { id: id.into(), name: name.into(), detail: "2 ch · USB".into(), ..Default::default() };
+        let mut list = [entry("wasapi:{a}", "USB Audio"), entry("wasapi:{b}", "Speakers"), entry("wasapi:{c}", "USB Audio")];
+        let alone = list[1].clone();
+        tell_apart(&mut list);
+        assert_ne!(list[0].detail, list[2].detail);
+        assert_eq!(list[1], alone);
     }
 
     #[test]

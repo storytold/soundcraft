@@ -152,8 +152,15 @@ pub struct Recorder {
     pub device_name: String,
     /// The audio system the device was opened on (`"PipeWire"`, `"ALSA"`, …).
     pub host_name: String,
+    /// The open device's id, as in [`crate::devices::DeviceInfo::id`].
+    pub device_id: String,
     pub sample_rate: u32,
     pub channels: usize,
+    /// The buffer it was opened with (`None`: the device default), the range its driver reports
+    /// and the size the stream reports it runs at ([`Recorder::buffer_note`]).
+    buffer: Option<u32>,
+    buffer_range: Option<(u32, u32)>,
+    buffer_running: Option<u32>,
     /// The take writer, and what each track's take holds so far.
     writer: Option<(std::thread::JoinHandle<Takes>, Vec<(TrackId, Arc<Mutex<LiveTake>>)>)>,
     /// The callback count last seen, and since when.
@@ -309,7 +316,8 @@ impl Recorder {
             return Err(format!("unsupported input sample format {format:?}"));
         }
         let mut config = cfg.config();
-        config.buffer_size = crate::devices::buffer_size(audio.buffer_size, cfg.buffer_size());
+        let want = crate::devices::runnable_buffer(&device, audio.buffer_size, config.sample_rate);
+        config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
         let channels = usize::from(config.channels).max(1);
         let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
         let shared = Arc::new(Shared::new(ring));
@@ -339,18 +347,31 @@ impl Recorder {
         let name = crate::host::stream_name(name, input.as_deref(), None);
         stream.play().map_err(|e| e.to_string())?;
         log::info!("audio input: {name} ({host_name}) @ {} Hz, {channels} ch, {format}", config.sample_rate);
-        let seen = (0, Instant::now());
+        let buffer = match config.buffer_size {
+            cpal::BufferSize::Fixed(n) => Some(n),
+            cpal::BufferSize::Default => None,
+        };
+        let (device_id, seen) = (crate::host::stream_id(&device, input.as_deref()), (0, Instant::now()));
         Ok(Recorder {
             monitor,
             shared,
+            buffer,
+            buffer_range: crate::devices::buffer_range(cfg.buffer_size()),
+            buffer_running: crate::stream::running_buffer(&stream),
             _stream: Some(stream),
             device_name: name,
             host_name,
+            device_id,
             sample_rate: config.sample_rate,
             channels,
             writer: None,
             seen,
         })
+    }
+
+    /// Why the input does not run at the chosen buffer (`want`), when it does not.
+    pub fn buffer_note(&self, want: Option<u32>) -> Option<crate::devices::BufferNote> {
+        crate::devices::buffer_note(want, self.buffer, self.buffer_range, self.buffer_running)
     }
 
     /// The input latency the audio backend reports: from when an input callback's first frame was
@@ -727,8 +748,12 @@ mod tests {
             _stream: None,
             device_name: "Mic In".into(),
             host_name: String::new(),
+            device_id: "mic".into(),
             sample_rate: 48_000,
             channels: 1,
+            buffer: None,
+            buffer_range: None,
+            buffer_running: None,
             writer: None,
             seen: (0, Instant::now()),
         }

@@ -166,11 +166,29 @@ impl AudioConfig {
     }
 }
 
-/// The device among `devices` that `want`, an id or a name, means. Two JACK interfaces can be
-/// listed under one name: it means neither, as when a stream opens.
+/// The device among `devices` that `want` means: an id, or what settings from before devices had
+/// ids hold, as when a stream opens ([`find_saved`]). Two JACK interfaces can be listed under one
+/// name: it means neither.
 pub fn listed_as<'a>(devices: &'a [DeviceInfo], want: &str) -> Option<&'a DeviceInfo> {
     let ambiguous = |d: &DeviceInfo| d.id.starts_with(crate::host::JACK_PORTS) && devices.iter().filter(|x| x.name == d.name).count() > 1;
-    devices.iter().find(|d| d.id == want).or_else(|| devices.iter().find(|d| d.name == want && !ambiguous(d)))
+    let named = |d: &&DeviceInfo| (d.name == want || d.known_as.iter().any(|known| known.name == want)) && !ambiguous(d);
+    let with_id = |d: &&DeviceInfo| d.known_as.iter().any(|known| saved_with_id(want, &known.name, &known.id));
+    devices.iter().find(|d| d.id == want).or_else(|| devices.iter().find(named)).or_else(|| devices.iter().find(with_id))
+}
+
+/// What to call `device` in a line of its own: its name, with the detail when another one of
+/// `devices` has that name too.
+pub fn telling_name(devices: &[DeviceInfo], device: &DeviceInfo) -> String {
+    let shared = devices.iter().any(|d| d.name == device.name && d.id != device.id);
+    if shared && !device.detail.is_empty() { format!("{} ({})", device.name, device.detail) } else { device.name.clone() }
+}
+
+/// What to call the open device `name` of this id, on the system called `host`: as it is listed
+/// ([`telling_name`]), so that it is not taken for another one of that name which was chosen.
+pub fn open_name(systems: &[AudioSystem], host: &str, output: bool, id: &str, name: &str) -> String {
+    let devices = systems.iter().find(|s| s.name == host).map_or(&[][..], |s| if output { &s.outputs } else { &s.inputs });
+    // A JACK output on the default route is called after what it is connected to.
+    devices.iter().find(|d| d.id == id && d.name == name).map_or_else(|| name.to_string(), |d| telling_name(devices, d))
 }
 
 /// The listed system a host id or name (in any case) means.
@@ -214,6 +232,9 @@ pub struct DeviceInfo {
     pub name: String,
     /// What tells it apart from its neighbours (`"2 ch · USB"`); may be empty.
     pub detail: String,
+    /// What settings from before devices had ids can hold for it (see [`listed_as`]).
+    #[serde(skip)]
+    pub known_as: Vec<Ident>,
     pub is_default: bool,
     /// Whether a picker offers it. The others do the same as an offered one, but Default or a name
     /// saved before devices had ids opens them (ALSA's `default` and `sysdefault`).
@@ -222,16 +243,69 @@ pub struct DeviceInfo {
     pub max_channels: u16,
     /// Standard rates the device accepts (in a format the streams convert).
     pub sample_rates: Vec<u32>,
+    /// The rates (lowest, highest) it accepts, standard or not.
+    #[serde(skip)]
+    pub rate_ranges: Vec<(u32, u32)>,
     /// Buffer range the device reports (`None` when it does not say).
     pub buffer_min: Option<u32>,
     pub buffer_max: Option<u32>,
+    /// A sound server may stand behind the device ([`behind_server`]): the shortest sizes of the
+    /// range do not run.
+    pub server: bool,
 }
 
 impl DeviceInfo {
-    /// Standard buffer sizes inside the device's range (all of them when the range is unknown).
-    pub fn buffer_sizes(&self) -> Vec<u32> {
-        STANDARD_BUFFERS.iter().copied().filter(|b| self.buffer_min.is_none_or(|m| *b >= m) && self.buffer_max.is_none_or(|m| *b <= m)).collect()
+    /// Standard buffer sizes the device runs with at `rate`: those inside its range (all of them
+    /// when the range is unknown) that are not too short for a sound server.
+    pub fn buffer_sizes(&self, rate: u32) -> Vec<u32> {
+        let least = if self.server { server_buffer(rate) } else { 0 };
+        STANDARD_BUFFERS
+            .iter()
+            .copied()
+            .filter(|b| *b >= least && self.buffer_min.is_none_or(|m| *b >= m) && self.buffer_max.is_none_or(|m| *b <= m))
+            .collect()
     }
+
+    /// The rate a stream opens at when `wanted` are asked for in turn (the chosen rate, then the
+    /// session's): the first the device offers. When it offers none it opens at a default of its
+    /// own that is not known here; its lowest rate then, so [`DeviceInfo::buffer_sizes`] leaves
+    /// out no size that may run.
+    pub fn opening_rate(&self, wanted: &[u32]) -> Option<u32> {
+        let offered = |r: &u32| self.rate_ranges.iter().any(|(min, max)| (min..=max).contains(&r));
+        wanted.iter().copied().find(offered).or_else(|| self.rate_ranges.iter().map(|(min, _)| *min).min())
+    }
+}
+
+/// Whether a sound server may stand behind the device `id` of `host` (cpal's name or id of it): an
+/// ALSA device that names no card, such as `default` and `pipewire`.
+fn behind_server(host: &str, id: &str) -> bool {
+    host.eq_ignore_ascii_case("ALSA") && !id.contains("CARD=")
+}
+
+/// The shortest buffer a stream runs with behind a sound server at `rate`: 64 frames at 48 kHz.
+/// PipeWire's ALSA plugin takes any size, but wakes its client only once that much is free (or
+/// recorded), while cpal's stream holds two buffers and moves one at a time. With a shorter one
+/// the output fills its first buffer and waits forever, and the input loses part of what it
+/// records (half of it at 32 frames), neither with an error (measured with PipeWire 1.6.12).
+fn server_buffer(rate: u32) -> u32 {
+    u32::try_from((u64::from(rate) * 64).div_ceil(48_000)).unwrap_or(u32::MAX)
+}
+
+/// The buffer that runs on the device `id` of `host` at `rate` when `want` is chosen: `want`, or
+/// the next power of two that is long enough for a sound server.
+fn running_size(host: &str, id: &str, want: u32, rate: u32) -> u32 {
+    let least = server_buffer(rate);
+    if behind_server(host, id) && want < least { least.next_power_of_two() } else { want }
+}
+
+/// The buffer to ask `device` for when `want` is chosen at `rate` ([`running_size`]).
+pub(crate) fn runnable_buffer(device: &cpal::Device, want: Option<u32>, rate: u32) -> Option<u32> {
+    let (want, id) = (want?, device.id().ok());
+    let size = id.map_or(want, |id| running_size(id.host().name(), id.id(), want, rate));
+    if size != want {
+        log::warn!("a buffer of {want} samples is too short for the sound server at {rate} Hz; using {size}");
+    }
+    Some(size)
 }
 
 /// An audio system and its devices.
@@ -297,12 +371,68 @@ fn lasting_id(id: &str, card_id: impl Fn(u32) -> Option<String>) -> String {
     by_card_id().unwrap_or_else(|| id.to_string())
 }
 
+/// A device as its audio system knows it: its name, which other devices may have too, and its id
+/// there (without the system, and with ALSA's number of the card).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ident {
+    pub name: String,
+    pub id: String,
+}
+
+/// The name and id of `d`, or `None` when it has no readable name.
+pub(crate) fn ident(d: &cpal::Device) -> Option<Ident> {
+    Some(Ident { name: d.description().ok()?.name().to_owned(), id: d.id().map(|id| id.id().to_owned()).unwrap_or_default() })
+}
+
+/// What was added to the name of a device when another one had that name too, before devices were
+/// saved by their id.
+fn added(id: &str) -> String {
+    format!(" ({id})")
+}
+
+/// Whether `saved` is the device of this name and id, saved with its id added. It does not depend
+/// on the other devices, which may be gone by now.
+fn saved_with_id(saved: &str, name: &str, id: &str) -> bool {
+    let added = added(id);
+    !id.is_empty() && saved.ends_with(&added) && saved.trim_end_matches(&added) == name.trim_end_matches(&added)
+}
+
+/// The device of `list` that `saved` means: the first of that name, else the one saved with its
+/// id added. Goes through the list once and stops at the name, as going on is not free: ASIO
+/// loads each driver.
+fn find_saved<D>(saved: &str, list: impl Iterator<Item = D>, ident: impl Fn(&D) -> Option<Ident>) -> Option<D> {
+    let mut with_id = None;
+    for device in list {
+        let Some(Ident { name, id }) = ident(&device) else { continue };
+        if name == saved {
+            return Some(device);
+        }
+        if with_id.is_none() && saved_with_id(saved, &name, &id) {
+            with_id = Some(device);
+        }
+    }
+    with_id
+}
+
+/// The default output (or input) device of `host`.
+pub(crate) fn default_device(host: &cpal::Host, output: bool) -> Option<cpal::Device> {
+    if output { host.default_output_device() } else { host.default_input_device() }
+}
+
+/// The default device of `host` where it is a device of its own: ALSA's `default`, which the list
+/// may show under another name or not at all. On the other systems it is one of the listed devices
+/// (and asking for it is not free: ASIO loads a driver).
+pub(crate) fn own_default(host: &cpal::Host, output: bool) -> Option<cpal::Device> {
+    if host.id().name() == "ALSA" { default_device(host, output) } else { None }
+}
+
 /// What the settings window needs to know about a listed device. Only formats the streams can
 /// convert count towards its channels, rates and buffer range.
 fn describe(listed: crate::host::Listed, default_id: Option<&str>) -> DeviceInfo {
     let ranges: Vec<&cpal::SupportedStreamConfigRange> = listed.ranges.iter().filter(|c| format_rank(c.sample_format()).is_some()).collect();
     let max_channels = ranges.iter().map(|c| c.channels()).max().unwrap_or(0);
     let sample_rates = STANDARD_RATES.iter().copied().filter(|r| ranges.iter().any(|c| c.contains_rate(*r))).collect();
+    let rate_ranges = ranges.iter().map(|c| (c.min_sample_rate(), c.max_sample_rate())).collect();
     let (mut buffer_min, mut buffer_max) = (None::<u32>, None::<u32>);
     for c in &ranges {
         if let cpal::SupportedBufferSize::Range { min, max } = c.buffer_size() {
@@ -313,11 +443,14 @@ fn describe(listed: crate::host::Listed, default_id: Option<&str>) -> DeviceInfo
     DeviceInfo {
         is_default: default_id == Some(listed.id.as_str()),
         offered: listed.offered,
+        server: listed.id.split_once(':').is_some_and(|(host, id)| behind_server(host, id)),
         id: listed.id,
         name: listed.name,
         detail: listed.detail,
+        known_as: listed.known_as,
         max_channels,
         sample_rates,
+        rate_ranges,
         buffer_min,
         buffer_max,
     }
@@ -417,33 +550,37 @@ pub(crate) fn host(cfg: &AudioConfig, output: bool) -> cpal::Host {
 }
 
 /// The chosen output (or input) device of `host`, else its default device. `want` is a device id;
-/// a name, as preferences written before devices had ids hold, finds the device too.
+/// what settings from before devices had ids hold finds the device too ([`find_saved`]).
 pub(crate) fn device(host: &cpal::Host, want: Option<&str>, output: bool) -> Option<cpal::Device> {
     // A JACK port group is no device: the stream opens on the default and is wired afterwards.
-    if let Some(want) = want.filter(|w| !w.starts_with(crate::host::JACK_PORTS)) {
-        let id = want.parse::<cpal::DeviceId>().ok();
-        // An id finds any device of the host: a microphone is no output.
-        let fits = |d: &cpal::Device| if output { d.supports_output() } else { d.supports_input() };
-        // As it is listed first: cpal does not know ALSA's `sysdefault:CARD=USB` by its own id, nor
-        // a card's `hw` by the id of the card.
-        let listed = || host.devices().ok()?.find(|d| device_id(d).as_deref() == Some(want) && fits(d));
-        let by_id = id.as_ref().and_then(|id| listed().or_else(|| host.device_by_id(id).filter(fits)));
-        let found = by_id.or_else(|| {
-            if output { host.output_devices().ok() } else { host.input_devices().ok() }
-                .and_then(|mut ds| ds.find(|d| d.description().is_ok_and(|description| description.name() == want)))
-        });
-        if found.is_some() {
-            return found;
-        }
-        // A device remembered for another system (the command line or the automatic order chose
-        // this one) is not worth a warning.
-        if id.is_some_and(|id| id.host() != host.id()) {
-            log::debug!("audio device `{want}` belongs to another audio system than {}; using the default", host.id().name());
-        } else {
-            log::warn!("audio device `{want}` is not available; using the default");
-        }
+    let Some(want) = want.filter(|w| !w.starts_with(crate::host::JACK_PORTS)) else { return default_device(host, output) };
+    // The default's name means the default, though another device can have it too.
+    let own = own_default(host, output);
+    if own.as_ref().is_some_and(|d| device_id(d).as_deref() == Some(want) || ident(d).is_some_and(|own| own.name == want)) {
+        return own;
     }
-    if output { host.default_output_device() } else { host.default_input_device() }
+    let id = want.parse::<cpal::DeviceId>().ok();
+    // An id finds any device of the host: a microphone is no output.
+    let fits = |d: &cpal::Device| if output { d.supports_output() } else { d.supports_input() };
+    // As it is listed first: cpal does not know ALSA's `sysdefault:CARD=USB` by its own id, nor
+    // a card's `hw` by the id of the card.
+    let listed = || host.devices().ok()?.find(|d| device_id(d).as_deref() == Some(want) && fits(d));
+    let by_id = id.as_ref().and_then(|id| listed().or_else(|| host.device_by_id(id).filter(fits)));
+    let found = by_id.or_else(|| {
+        let devices = if output { host.output_devices().ok() } else { host.input_devices().ok() };
+        devices.and_then(|list| find_saved(want, list, ident))
+    });
+    if found.is_some() {
+        return found;
+    }
+    // A device remembered for another system (the command line or the automatic order chose
+    // this one) is not worth a warning.
+    if id.is_some_and(|id| id.host() != host.id()) {
+        log::debug!("audio device `{want}` belongs to another audio system than {}; using the default", host.id().name());
+    } else {
+        log::warn!("audio device `{want}` is not available; using the default");
+    }
+    default_device(host, output)
 }
 
 /// Why the device does not run at the chosen buffer size, when it does not. `running` is the
@@ -457,9 +594,12 @@ pub enum BufferNote {
     /// The driver refused the size although it reports no range, or one that holds the size; the
     /// device runs at its default buffer.
     Refused { want: u32, running: Option<u32> },
-    /// The device took the size, but the open stream runs at another one (a host may round a
-    /// fixed size to one the hardware supports).
+    /// The open stream runs at another size: the host rounded a fixed size to one the hardware
+    /// supports, or the chosen one was too short to run ([`runnable_buffer`]).
     Rounded { want: u32, running: u32 },
+    /// The chosen size was too short to run, so the stream was opened with `used`; it does not
+    /// report the size it runs at.
+    Raised { want: u32, used: u32 },
 }
 
 impl BufferNote {
@@ -476,17 +616,24 @@ impl BufferNote {
             }
             BufferNote::Refused { want, running: None } => format!("The device did not take {want} samples; it runs at its default buffer."),
             BufferNote::Rounded { want, running } => format!("The device runs at {running} samples, not {want}."),
+            BufferNote::Raised { want, used } => format!("The device was opened with {used} samples, not {want}."),
         }
     }
 }
 
 /// The note for a chosen buffer (`want`) the device did not take (`used`, `None` for its
-/// default), or took but runs at another size, given the range its driver reports and the size
-/// the open stream runs at.
+/// default), was opened with another size for, or took but runs at another size, given the range
+/// its driver reports and the size the open stream runs at.
 pub fn buffer_note(want: Option<u32>, used: Option<u32>, range: Option<(u32, u32)>, running: Option<u32>) -> Option<BufferNote> {
     let want = want?;
-    if used == Some(want) {
-        return running.filter(|&n| n != want).map(|running| BufferNote::Rounded { want, running });
+    if running == Some(want) {
+        return None;
+    }
+    if let Some(used) = used {
+        return match running {
+            Some(running) => Some(BufferNote::Rounded { want, running }),
+            None => (used != want).then_some(BufferNote::Raised { want, used }),
+        };
     }
     Some(match range {
         Some((min, max)) if !(min..=max).contains(&want) => BufferNote::OutsideRange { min, max, running },
@@ -663,17 +810,79 @@ mod tests {
         for (want, supported, expected) in cases {
             assert_eq!(buffer_size(want, &supported), expected, "{want:?} on {supported:?}");
         }
-        let d = info("x", "x", &[range(2, 48_000, 48_000, cpal::SampleFormat::F32)]);
+        let d = info("alsa:hw:CARD=USB,DEV=0", "x", &[range(2, 48_000, 48_000, cpal::SampleFormat::F32)]);
         assert_eq!((d.buffer_min, d.buffer_max), (Some(64), Some(1024)));
-        assert_eq!(d.buffer_sizes(), [64, 128, 256, 512, 1024]);
+        assert_eq!(d.buffer_sizes(48_000), [64, 128, 256, 512, 1024]);
         let open = DeviceInfo { buffer_min: None, buffer_max: None, ..d };
-        assert_eq!(open.buffer_sizes().len(), STANDARD_BUFFERS.len());
+        assert_eq!(open.buffer_sizes(48_000).len(), STANDARD_BUFFERS.len());
+    }
+
+    /// Measured with PipeWire 1.6.12 (rate, buffer, whether a stream runs): the output of one that
+    /// does not stops after its first callback, so playback stood still at 96 kHz with 64 samples.
+    #[test]
+    fn a_buffer_too_short_for_the_sound_server_is_neither_offered_nor_opened() {
+        let measured = [
+            (44_100, 32, false),
+            (44_100, 64, true),
+            (48_000, 32, false),
+            (48_000, 64, true),
+            (88_200, 64, false),
+            (88_200, 128, true),
+            (96_000, 64, false),
+            (96_000, 128, true),
+            (192_000, 128, false),
+            (192_000, 256, true),
+        ];
+        let listed = |id: &str| DeviceInfo { buffer_min: Some(1), buffer_max: Some(1 << 20), ..info(id, "x", &[]) };
+        let (server, card) = (listed("alsa:default"), listed("alsa:hw:CARD=USB,DEV=0"));
+        assert!(!listed("pipewire:sink").server && !listed("jack-ports:system").server, "their own hosts are no ALSA plugin");
+        for (rate, size, runs) in measured {
+            assert_eq!(server.buffer_sizes(rate).contains(&size), runs, "{size} at {rate} Hz");
+            for id in ["default", "pipewire"] {
+                let used = running_size("ALSA", id, size, rate);
+                assert_eq!(used == size, runs, "{id}: {size} at {rate} Hz");
+                assert!(server.buffer_sizes(rate).contains(&used), "{id}: opens {used} at {rate} Hz");
+            }
+            // A card's own device, and any other system's, runs with what its driver allows.
+            assert!(card.buffer_sizes(rate).contains(&size));
+            assert_eq!(running_size("ALSA", "hw:CARD=USB,DEV=0", size, rate), size);
+            assert_eq!(running_size("CoreAudio", "default", size, rate), size);
+        }
+    }
+
+    /// A device without the session's rate opens at another one, and the buffers that run follow it.
+    #[test]
+    fn the_buffers_offered_follow_the_rate_the_device_opens_at() {
+        let device = |rate_ranges: Vec<(u32, u32)>| DeviceInfo { rate_ranges, ..info("alsa:default", "x", &[]) };
+        let offered = |d: &DeviceInfo, wanted: &[u32]| d.buffer_sizes(d.opening_rate(wanted).unwrap());
+        let fixed = device(vec![(48_000, 48_000)]);
+        assert_eq!(offered(&fixed, &[192_000]), offered(&fixed, &[48_000]), "192 kHz is not offered, so it does not count");
+        let both = device(vec![(48_000, 48_000), (96_000, 96_000)]);
+        assert_eq!(both.opening_rate(&[96_000, 48_000]), Some(96_000), "the chosen rate before the session's");
+        assert_eq!(both.opening_rate(&[192_000, 96_000]), Some(96_000), "the session's when the chosen one is not offered");
+        // `ui.audio_device` takes rates the window does not list.
+        assert_eq!(device(vec![(8_000, 96_000)]).opening_rate(&[24_000, 48_000]), Some(24_000));
+    }
+
+    #[test]
+    fn a_longer_buffer_opened_in_place_of_a_short_one_gets_a_note() {
+        let note = buffer_note(Some(64), Some(128), Some((1, 1 << 20)), Some(128)).unwrap();
+        assert_eq!(note, BufferNote::Rounded { want: 64, running: 128 });
+        let unconfirmed = buffer_note(Some(64), Some(128), None, None);
+        assert_eq!(unconfirmed, Some(BufferNote::Raised { want: 64, used: 128 }), "not a size the stream did not report");
+    }
+
+    /// `ui.set` changes the choice without reopening a device that is open at its default buffer.
+    #[test]
+    fn a_device_that_runs_at_the_chosen_size_gets_no_note() {
+        assert_eq!(buffer_note(Some(480), None, None, Some(480)), None);
+        assert!(buffer_note(Some(256), None, None, Some(480)).is_some(), "another size still gets one");
     }
 
     /// A listed device with these configurations, described for the settings window.
     fn info(id: &str, name: &str, ranges: &[cpal::SupportedStreamConfigRange]) -> DeviceInfo {
         describe(
-            crate::host::Listed { id: id.into(), name: name.into(), detail: String::new(), ranges: ranges.to_vec(), offered: true },
+            crate::host::Listed { id: id.into(), name: name.into(), ranges: ranges.to_vec(), offered: true, ..Default::default() },
             Some("default-id"),
         )
     }
@@ -747,8 +956,8 @@ mod tests {
         };
         let d = at(128);
         assert_eq!((d.id.as_str(), d.max_channels, d.sample_rates.as_slice()), (id.as_str(), 2, &[48_000][..]));
-        assert_eq!(d.buffer_sizes(), [128]);
-        assert!(at(96).buffer_sizes().is_empty(), "not a size the list has: only the device default is left");
+        assert_eq!(d.buffer_sizes(48_000), [128]);
+        assert!(at(96).buffer_sizes(48_000).is_empty(), "not a size the list has: only the device default is left");
         let systems = [system("jack", "JACK", true, vec![d], Vec::new())];
         let chosen = AudioConfig { system: Some("jack".into()), output: Some(id.clone()), ..Default::default() };
         assert_eq!(chosen.with_ids(&systems), chosen);
@@ -1010,6 +1219,107 @@ mod tests {
         for missing in ["No Such Device 1234", "alsa:no-such-device-1234", "jack-ports:No Such Interface"] {
             assert_eq!(device(&h, Some(missing), true).as_ref().and_then(device_id), default, "{missing}");
         }
+    }
+
+    fn ident_of((name, id): (&str, &str)) -> Ident {
+        Ident { name: name.into(), id: id.into() }
+    }
+
+    /// An ALSA device that is listed under its first name here; the others are what else it goes by.
+    fn known(id: &str, known_as: &[(&str, &str)]) -> DeviceInfo {
+        DeviceInfo { known_as: known_as.iter().copied().map(ident_of).collect(), ..info(id, known_as[0].0, &[]) }
+    }
+
+    /// The names a list of `(name, id)` devices was saved under before they had ids: the first
+    /// device of a name kept it, the others got their id added, again if that was a device's own
+    /// name.
+    fn saved_names(devices: &[(&str, &str)]) -> Vec<String> {
+        let name = |(i, &(own, id)): (usize, &(&str, &str))| {
+            let mut name = own.to_string();
+            if devices.iter().take(i).any(|other| other.0 == own) {
+                while devices.iter().any(|other| other.0 == name) {
+                    name.push_str(&added(id));
+                }
+            }
+            name
+        };
+        devices.iter().enumerate().map(name).collect()
+    }
+
+    /// ALSA's list with PipeWire: `sysdefault`, the card itself, has the name cpal gives the
+    /// default, so a saved default opened the card instead, past PipeWire and at its own buffer.
+    #[test]
+    fn the_defaults_name_means_no_other_device() {
+        let (own, server) = ("Default Audio Device", "Default ALSA Output (currently PipeWire Media Server)");
+        // As `host::listed` lists them: ALSA's default first, under both of its names.
+        let list = [known("alsa:default", &[(own, "default"), (server, "default")]), known("alsa:sysdefault", &[(own, "sysdefault")])];
+        let meant = |saved: &str| listed_as(&list, saved).map(|d| d.id.as_str());
+        assert_eq!((meant(own), meant(server)), (Some("alsa:default"), Some("alsa:default")));
+        assert_eq!(meant("Default Audio Device (sysdefault)"), Some("alsa:sysdefault"), "chosen by its own name");
+        assert_ne!(telling_name(&list, &list[0]), telling_name(&list, &DeviceInfo { detail: "sysdefault".into(), ..list[1].clone() }));
+    }
+
+    /// The same on this machine: cpal lists ALSA's default under another name, or not at all.
+    #[test]
+    fn the_name_of_alsas_default_means_the_listed_default() {
+        for host in crate::host::host_ids().into_iter().filter_map(|id| cpal::host_from_id(id).ok()) {
+            for (output, direction) in [(true, crate::host::Direction::Output), (false, crate::host::Direction::Input)] {
+                let Some(own) = own_default(&host, output) else { continue };
+                let list: Vec<DeviceInfo> = crate::host::listed(&host, direction).into_iter().map(|entry| describe(entry, None)).collect();
+                let meant = listed_as(&list, &ident(&own).unwrap().name).map(|d| d.id.clone());
+                assert_eq!(meant, device_id(&own), "output: {output}");
+            }
+        }
+    }
+
+    /// A saved choice opens its device as long as that is there, whichever others are gone, and
+    /// the settings window shows that device's rates and buffers. Once the other device of its
+    /// name was gone, the default opened instead. Also with a device whose own name is what
+    /// another one gets with its id added.
+    #[test]
+    fn a_saved_device_is_found_when_others_are_gone() {
+        let clash = [("USB Audio", "a"), ("USB Audio", "b"), ("USB Audio (b)", "c")];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let devices = order.map(|i| clash[i]);
+            for (saved, (own_name, id)) in saved_names(&devices).iter().zip(devices) {
+                assert!(own_name != "USB Audio (b)" || saved == own_name, "a name of its own stays: {saved}");
+                for gone in 0..8 {
+                    let left: Vec<_> = devices.into_iter().enumerate().filter(|(i, _)| gone & (1 << i) == 0).map(|(_, d)| d).collect();
+                    let opened = find_saved(saved, left.iter(), |d| Some(ident_of(**d))).map(|d| d.1);
+                    if left.iter().any(|d| d.1 == id) {
+                        assert_eq!(opened, Some(id), "{saved} of {left:?}");
+                    }
+                    let infos: Vec<DeviceInfo> = left.iter().map(|d| known(d.1, &[*d])).collect();
+                    assert_eq!(listed_as(&infos, saved).map(|d| d.id.as_str()), opened, "{saved} of {left:?}");
+                }
+            }
+        }
+    }
+
+    /// Saved with the number of its card, which is not in the id it is listed under. ALSA can list
+    /// it by the card's id as well: that is the same device.
+    #[test]
+    fn a_device_saved_by_name_with_its_card_number_becomes_its_id() {
+        let id = "alsa:hw:CARD=USB,DEV=0";
+        let twice = known(id, &[("Scarlett", "hw:CARD=USB,DEV=0"), ("Scarlett", "hw:CARD=0,DEV=0")]);
+        let systems =
+            [system("alsa", "ALSA", true, vec![known("alsa:sysdefault:CARD=USB", &[("Scarlett", "sysdefault:CARD=USB")]), twice], Vec::new())];
+        for saved in ["Scarlett (hw:CARD=0,DEV=0)", "Scarlett (hw:CARD=USB,DEV=0)"] {
+            let cfg = AudioConfig { system: Some("ALSA".into()), output: Some(saved.into()), ..Default::default() };
+            assert_eq!(cfg.with_ids(&systems).output.as_deref(), Some(id), "{saved}");
+        }
+    }
+
+    /// Two devices of one name: the window says which one is open, not which one was chosen.
+    #[test]
+    fn the_open_device_is_told_from_another_of_its_name() {
+        let device = |id: &str, detail: &str| DeviceInfo { detail: detail.into(), ..info(id, "USB Audio", &[]) };
+        let alone = DeviceInfo { detail: "2 ch".into(), ..info("alsa:c", "Speakers", &[]) };
+        let systems = [system("alsa", "ALSA", true, vec![device("alsa:a", "2 ch · a"), device("alsa:b", "2 ch · b"), alone], Vec::new())];
+        let open = |id: &str, name: &str| open_name(&systems, "ALSA", true, id, name);
+        assert_ne!(open("alsa:a", "USB Audio"), open("alsa:b", "USB Audio"));
+        assert_eq!(open("alsa:c", "Speakers"), "Speakers", "no other one has its name");
+        assert_eq!(open("alsa:gone", "USB Audio"), "USB Audio", "not in a list that is older than the stream");
     }
 
     #[test]

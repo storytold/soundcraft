@@ -73,6 +73,7 @@ pub(super) fn groups(direction: Direction) -> Vec<Listed> {
             detail: format!("{n} ch"),
             ranges: vec![server_config(n, rate, buffer)],
             offered: true,
+            known_as: Vec::new(),
         })
         .collect()
 }

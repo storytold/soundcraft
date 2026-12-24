@@ -212,7 +212,7 @@ pub(crate) fn open_device(want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Re
     let picked = grouped.map(|c| (c.config(), *c.buffer_size(), c.sample_format())).or_else(|| pick_output_config(&configs, &rates, want_ch));
     let (config, format, buffer_range) = match picked {
         Some((mut c, buffers, format)) => {
-            c.buffer_size = devices::buffer_size(cfg.buffer_size, &buffers);
+            c.buffer_size = devices::buffer_size(devices::runnable_buffer(&device, cfg.buffer_size, c.sample_rate), &buffers);
             (c, format, devices::buffer_range(&buffers))
         }
         None => {
@@ -232,7 +232,8 @@ pub(crate) fn open_device(want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Re
                     .ok_or_else(|| format!("unsupported device sample format {format:?}"))?
             };
             let mut stream_config = c.config();
-            stream_config.buffer_size = devices::buffer_size(cfg.buffer_size, c.buffer_size());
+            let want = devices::runnable_buffer(&device, cfg.buffer_size, c.sample_rate());
+            stream_config.buffer_size = devices::buffer_size(want, c.buffer_size());
             (stream_config, c.sample_format(), devices::buffer_range(c.buffer_size()))
         }
     };
