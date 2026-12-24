@@ -97,11 +97,13 @@ impl Rig {
     }
 }
 
-/// Checks that the clip at `start` began once: the patch first, then the note, neither before the clip.
+/// Checks that the clip at `start` began once: the patch first, then the note, neither before the clip
+/// nor as much as a tick into it.
 fn assert_began_once(heard: &Heard, start: i64, case: &str) {
     let what: Vec<&str> = heard.iter().map(|(_, what)| *what).collect();
     assert_eq!(what, ["program", "on", "off"], "clip at {start}, {case}");
     assert!(heard.iter().all(|(at, _)| *at >= start), "clip at {start}, {case}: {heard:?}");
+    assert!(heard.iter().all(|(at, what)| *what == "off" || *at < start + TICK), "clip at {start}, {case}: {heard:?}");
 }
 
 #[test]
