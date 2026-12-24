@@ -237,6 +237,27 @@ fn direct_save_copy_routes_injected_capture_only_into_the_saved_document() {
     check_states(&reopened, track);
     before.check(&app);
 }
+/// A copy that couldn't take a linked file along says so, though it is written from a session of its own.
+#[test]
+fn save_copy_says_which_linked_file_it_left_out() {
+    let dir = Folder::new();
+    let file = dir.path("away.wav");
+    let tone = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] };
+    std::fs::write(&file, craft_audio::encode(&tone, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+    let (mut app, _) = fixture();
+    app.run("file.import_audio", json!({"paths": [file.to_string_lossy()], "link": true})).unwrap();
+    // The link names another network share, which the saved copy can't open, and its file has lost its end.
+    let share = r"\\studio-nas\loops\away.wav";
+    let disk = soundcraft_mix::open_streamed(&file, 48_000, 0).unwrap().expect("a WAV plays from disk");
+    let s = app.engine.session_mut();
+    let src = s.sources.iter_mut().find(|src| src.reference.external).unwrap();
+    src.path = share.into();
+    let id = src.id;
+    s.pool.insert(id, disk);
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(1 << 10).unwrap();
+    app.run("session.save_copy", json!({"path": dir.path("Copy/Song.scraft")})).unwrap();
+    assert!(app.ui.status.starts_with(share), "{}", app.ui.status);
+}
 #[test]
 fn stale_capture_does_not_prevent_direct_and_modal_bounces() {
     let dir = Folder::new();
