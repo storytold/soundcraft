@@ -431,6 +431,57 @@ fn same_named_clips_export_as_separate_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The tone raised over full scale as clip `Hot`, and the same tone as it was on a track of `width`.
+fn hot_and_quiet(width: &str) -> (Engine, serde_json::Value) {
+    let (mut e, _) = tone_engine();
+    let clip = e.session().tracks[0].clips()[0].clone();
+    e.execute("clip.gain", &json!({"clips": [clip.id.0], "db": 12.0})).unwrap();
+    e.session_mut().find_clip_mut(clip.id).unwrap().name = "Hot".into();
+    e.execute("track.new", &json!({"count": 1, "name": "Wide", "format": width})).unwrap();
+    let track = e.session().tracks.iter().find(|t| t.name == "Wide").unwrap().id;
+    let id = e.session_mut().new_clip_id();
+    crate::edit::place_clip(e.session_mut(), track, soundcraft_model::Clip::audio(id, "Quiet", clip.source().unwrap(), 0, 0, 4_800));
+    (e, json!([clip.id.0, id.0]))
+}
+
+#[test]
+fn a_clip_over_full_scale_is_kept_in_float_and_counted_when_cut_off() {
+    let (mut e, clips) = hot_and_quiet("stereo");
+    let tmp = tempfile::tempdir().unwrap();
+    for (format, depth, clipped) in [("wav", "24", 1), ("flac", "16", 1), ("wav", "32f", 0), ("aiff", "32f", 0)] {
+        let dir = tmp.path().join(format!("{format}{depth}"));
+        let mut p = json!({"dir": dir.to_string_lossy(), "clips": clips, "format": format, "bit_depth": depth});
+        if (format, depth) == ("wav", "24") {
+            p = json!({"dir": dir.to_string_lossy(), "clips": clips, "format": null, "bit_depth": null});
+        }
+        let r = e.execute("file.export_clips", &p).unwrap();
+        assert_eq!((&r["written"], &r["clipped"]), (&json!(2), &json!(clipped)), "{format} {depth}");
+        let ext = craft_audio::encode_format_for(format).unwrap().extension();
+        let bytes = std::fs::read(dir.join(format!("Hot.{ext}"))).unwrap();
+        assert!(bytes.starts_with(match format {
+            "wav" => b"RIFF",
+            "aiff" => b"FORM",
+            _ => b"fLaC",
+        }));
+        let (_, audio) = craft_audio::decode(&bytes, None).unwrap();
+        let peak = audio.channels[0].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert_eq!(peak > 1.0, clipped == 0, "{format} {depth}: {peak}");
+    }
+}
+
+#[test]
+fn a_clip_export_the_format_cannot_hold_writes_nothing() {
+    let (mut e, clips) = hot_and_quiet("7.1.4");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("clips");
+    for extra in [json!({"format": "nope"}), json!({"bit_depth": 20}), json!({"format": "flac", "bit_depth": "32f"}), json!({"format": "flac"})] {
+        let mut p = json!({"dir": dir.to_string_lossy(), "clips": clips});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(e.execute("file.export_clips", &p).is_err(), "{extra}");
+        assert!(!dir.exists(), "{extra}");
+    }
+}
+
 #[test]
 fn an_exported_clip_does_not_contain_a_clip_that_overlaps_it() {
     let (mut e, track) = tone_engine();
