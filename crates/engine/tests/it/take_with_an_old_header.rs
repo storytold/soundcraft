@@ -69,3 +69,17 @@ fn a_take_whose_header_stays_old_is_kept_and_reported() {
         assert!(errors.len() == 1 && errors[0].contains("Vox_01"), "{name}: {errors:?}");
     }
 }
+
+/// Stop names every file of a take that it couldn't bring up to date, not just the first. One that can't be read at all
+/// either is named once.
+#[test]
+fn each_file_of_a_take_that_stays_old_is_reported_once() {
+    let mut damaged = header(30_000);
+    damaged[20] = 1;
+    let (old, unreadable) = ((damaged, 60_000), (b"not a take".to_vec(), 0));
+    for (name, files) in [("both-old", [old.clone(), old.clone()]), ("one-unreadable", [old, unreadable])] {
+        let (_, there, errors) = stop(name, &files, None, None);
+        let named = |file: &str| errors.iter().filter(|e| e.contains(file)).count();
+        assert_eq!((there, errors.len(), named("Vox_01.wav"), named("Vox_01-2.wav")), (true, 2, 1, 1), "{name}: {errors:?}");
+    }
+}

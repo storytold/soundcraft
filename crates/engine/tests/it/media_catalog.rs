@@ -6,6 +6,7 @@ use craft_media::mxf::{OpAtomPcm, PackageIds, write_opatom_pcm};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::autosave::{self, Autosaver, PlanKept};
+use soundcraft_engine::file_access::{AutomationRoots, confine};
 use soundcraft_engine::io::{self, Recording, Take};
 use soundcraft_engine::managed::Refresh;
 use soundcraft_model::{Source, TrackId};
@@ -452,6 +453,20 @@ fn a_take_with_only_its_first_header_is_published_at_stop() {
     assert_eq!(io::finish_recording(&mut e, &plan, files).clips.len(), 1);
     let src = &e.session().sources[0];
     assert_eq!((location(src).unwrap().parent(), src.frames), (Some(media.as_path()), 1000));
+    assert!(recordings(&media).iter().all(|name| !name.starts_with('.')), "{:?}", recordings(&media));
+}
+
+/// A take that can't be read back, here because an agent may read another folder only, is reported once, though it has
+/// another name in its Media Folder by the time it is placed.
+#[test]
+fn a_take_that_cant_be_read_in_its_media_folder_is_reported_once() {
+    let (_tmp, dir) = scratch();
+    let (media, readable) = (folder(&dir, "Stage"), folder(&dir, "Agent"));
+    let (mut e, _) = recording_into(&dir, &media);
+    let (plan, files) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000)]);
+    let roots = AutomationRoots::new(&[&readable], &[]).unwrap();
+    let placed = confine(roots.as_ref(), || io::finish_recording(&mut e, &plan, files));
+    assert_eq!((placed.clips.len(), placed.load_errors.len()), (0, 1), "{placed:?}");
     assert!(recordings(&media).iter().all(|name| !name.starts_with('.')), "{:?}", recordings(&media));
 }
 
