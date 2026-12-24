@@ -84,6 +84,13 @@ const MAX_JOURNAL_ENTRIES: usize = 10_000;
 /// control channel cannot keep a huge blob alive for the life of the process.
 const MAX_JOURNAL_ENTRY_BYTES: usize = 64 * 1024; // 64 KiB
 
+/// Registers the calling thread as the UI thread for third-party plugin callbacks. Call it at
+/// the start of `main`, before plugins are scanned or instantiated; offline renders driven on
+/// that thread can then deliver UI-thread plugin messages between blocks.
+pub fn register_plugin_ui_thread() {
+    soundcraft_vst3_host::register_ui_thread();
+}
+
 /// Shuts the third-party plugin hosts down, running the module exit of every plugin binary they
 /// loaded. Call it at the end of `main`, once every plugin instance (mixer, player) is gone: a
 /// plugin that has been used can crash when its module exit only runs from an exit handler. It also
@@ -488,6 +495,8 @@ struct MergeStart {
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
 const MAX_OFFERED_IMPORTS: usize = 4;
 
+pub use cmd::midi_clipboard::NoteClipboard;
+
 /// Where send slot 0 sits in [`StateGenerations`]: past every plugin slot, below `soundcraft_mix::INSTRUMENT_SLOT`.
 const SEND_GENERATION_BASE: usize = 1 << 20;
 
@@ -496,6 +505,9 @@ pub struct Engine {
     /// This computer's Media Folders, from its preferences.
     #[cfg(any(unix, windows))]
     pub media_catalog: managed::Settings,
+    /// `media_catalog` for the thread that writes waveform overviews.
+    #[cfg(any(unix, windows))]
+    media_folders: io::MediaFolders,
     /// The file that keeps what the last search of the Media Folders found. Without one (the CLI),
     /// they are searched whenever they are needed.
     #[cfg(any(unix, windows))]
@@ -512,6 +524,7 @@ pub struct Engine {
     next_state_gen: u64,
     pub history_limit: usize,
     pub clipboard: Clipboard,
+    pub note_clipboard: NoteClipboard,
     pub transport_requests: Vec<TransportRequest>,
     pub transport: TransportStatus,
     /// The host plays live notes on an audio output: a window with an open device, not the silent
@@ -719,6 +732,8 @@ impl Engine {
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             #[cfg(any(unix, windows))]
+            media_folders: Default::default(),
+            #[cfg(any(unix, windows))]
             catalog_index: None,
             #[cfg(any(unix, windows))]
             defer_catalog: false,
@@ -730,6 +745,7 @@ impl Engine {
             next_state_gen: 1,
             history_limit: 200,
             clipboard: Clipboard::default(),
+            note_clipboard: NoteClipboard::default(),
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
             live_audio: false,
@@ -1148,6 +1164,17 @@ impl Engine {
         self.undo.iter().chain(&self.redo).chain(displaced).map(|h| h.doc.as_ref()).chain(std::iter::once(self.saved.as_ref()))
     }
 
+    /// Uses `settings` as this computer's Media Folders, for the thread that writes waveform
+    /// overviews too: every way of changing them comes here, so that thread starts no job from
+    /// older ones. A change waits up to two seconds for the overview being written, so it is
+    /// not still writing in a Media Folder just turned on when this returns (a drive that hangs
+    /// can leave that write under way; it still writes nothing under its real name there).
+    #[cfg(any(unix, windows))]
+    pub fn set_media_catalog(&mut self, settings: managed::Settings) {
+        self.media_folders.activate(&settings);
+        self.media_catalog = settings;
+    }
+
     /// Bound Undo and Redo together, dropping farthest redo entries before oldest undo entries.
     pub fn set_history_limit(&mut self, limit: usize) {
         let limit = limit.max(1);
@@ -1393,6 +1420,14 @@ impl Engine {
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
         let messages_total = self.messages_total;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
+        // Asking for the document copies it, so a command that then finds nothing to do leaves an equal copy. That is no
+        // change: its step would undo nothing, and making it would drop Redo. A plug-in given its state anew is one.
+        // A drag that goes on drops the step of each tick itself, so its many ticks are spared the comparison. A new
+        // selection is found first, before the tracks of a long session are gone through.
+        let copied = !Arc::ptr_eq(&before, &self.doc);
+        if copied && !self.merge_continuing && Arc::ptr_eq(&gens, &self.state_gens) && before.edit == self.doc.edit && before == self.doc {
+            self.doc = Arc::clone(&before);
+        }
         let result = match result {
             Ok(r) => r,
             Err(p) => {
@@ -1414,8 +1449,9 @@ impl Engine {
                 .transport_requests
                 .get(side_effects.2.len()..)
                 .is_some_and(|new| new.iter().any(|r| matches!(r, TransportRequest::Locate(_) | TransportRequest::ReturnToZero)));
-        if !Arc::ptr_eq(&before, &self.doc) && !locates {
-            // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends.
+        if copied && !locates {
+            // Only a command that asks for the document ends a gesture, so Stop doesn't split the pass it ends. One that
+            // left it equal does too: it is in the journal, and a cancel must not go back to before it.
             self.merge_key = None;
             self.merge_start = None;
         }
@@ -2088,6 +2124,39 @@ mod merge_tests {
         assert_eq!(e.journal, journal, "the cancelled ticks are still journaled");
     }
 
+    /// Another command between two ticks ends the gesture, also when it sets what is set already: a cancel goes back to
+    /// that command, and so does a replay of the journal.
+    #[test]
+    fn a_command_that_changes_nothing_still_ends_a_gesture() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        e.execute("mix.volume", &json!({"track": t.0, "db": -2.0})).unwrap();
+        let journal = e.journal.clone();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        assert!(e.cancel_merge("fader"));
+        assert_eq!((volume(&e, t), &e.journal), (-2.0, &journal));
+    }
+
+    /// A tick that sets what is set already is no step of its own: not as the first one of a drag, which leaves Redo
+    /// alone, nor later, where the drag goes on and its cancel still goes back to the start.
+    #[test]
+    fn a_tick_that_changes_nothing_is_no_step() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.volume", &json!({"track": t.0, "db": -1.0})).unwrap();
+        e.execute("mix.mute", &json!({"track": t.0})).unwrap();
+        assert!(e.undo());
+        let steps = e.undo_history();
+        let mut tick = |db: f64| {
+            e.execute_merged("mix.volume", &json!({"track": t.0, "db": db}), "fader").unwrap();
+            (e.undo_history().len() - steps.len(), e.can_redo())
+        };
+        assert_eq!([-1.0, -2.0, -2.0, -3.0].map(&mut tick), [(0, true), (1, false), (1, false), (1, false)]);
+        assert!(e.cancel_merge("fader"));
+        assert_eq!((volume(&e, t), e.undo_history(), e.can_redo()), (-1.0, steps, true));
+    }
+
     /// A gesture whose ticks run different commands leaves none of them in the journal when it
     /// is cancelled.
     #[test]
@@ -2242,6 +2311,33 @@ mod dirty_tests {
                 assert!(e.undo.len() + e.redo.len() <= limit);
             }
             assert!(!e.redo());
+        }
+    }
+
+    /// A command that finds nothing to do, or sets what is set already, is no step: Undo would undo nothing, and
+    /// what Redo could bring back would be gone.
+    #[test]
+    fn a_command_that_changes_nothing_leaves_undo_and_redo_alone() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("edit.select", &json!({"tracks": ["Kick"], "start": 0, "end": 48_000})).unwrap();
+        e.execute("mix.volume", &json!({"track": "Kick", "db": -3.0})).unwrap();
+        e.execute("mix.mute", &json!({"track": "Kick"})).unwrap();
+        assert!(e.undo());
+        let steps = e.undo_history();
+        for (id, params) in [
+            ("clip.ungroup_all", json!({})),
+            ("edit.clear_clip_gain", json!({})),
+            ("edit.clear_all_automation", json!({})),
+            ("event.remove_duplicate_notes", json!({})),
+            ("mix.clear_mutes", json!({})),
+            ("mix.volume", json!({"track": "Kick", "db": -3.0})),
+            ("track.remove_from_folder", json!({})),
+        ] {
+            let before = e.session_arc();
+            e.execute(id, &params).unwrap();
+            assert_eq!(e.session_arc(), before, "{id} changed the session");
+            assert_eq!(e.undo_history(), steps, "{id} left a step");
+            assert!(e.can_redo(), "{id} dropped Redo");
         }
     }
 
