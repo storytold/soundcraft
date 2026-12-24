@@ -143,6 +143,15 @@ impl SoundApp {
         }
     }
 
+    /// Says what an import or a save that went through could not do.
+    pub(crate) fn say_warning(&mut self, id: &str, result: &Value) {
+        let says =
+            matches!(id, "file.import_audio" | "session.save" | "session.save_as" | "session.save_copy" | "file.export_selected_tracks_as_session");
+        if let Some(why) = result["warning"].as_str().filter(|_| says) {
+            self.ui.say(crate::localization::error_text(why));
+        }
+    }
+
     /// Puts a command's error on the status line, where screen readers hear it, and keeps its text when a session
     /// replacement should clear it.
     pub(crate) fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
@@ -353,6 +362,7 @@ impl SoundApp {
                     }
                 }
                 self.release_autosave_after(id, replacing, keep_take);
+                self.say_warning(id, &v);
                 if id == "app.quit" {
                     self.quit_requested = true;
                 }

@@ -203,6 +203,7 @@ fn step1_build_save_and_reopen_keeps_every_edit() {
     save(&mut e, &file);
     let saved = inspect(&mut e);
     // Saving names the session after its file and moves the sources into `Audio Files`; nothing else changes.
+    // A long import plays from its original file until then, and `reference` is how that file is recognized.
     let mut kept = saved.clone();
     for v in [&mut built, &mut kept] {
         for key in ["name", "sources"] {
@@ -211,7 +212,7 @@ fn step1_build_save_and_reopen_keeps_every_edit() {
         let document = v["document"].as_object_mut().unwrap();
         document.remove("name");
         for source in document["sources"].as_array_mut().unwrap() {
-            for key in ["path", "unsaved"] {
+            for key in ["path", "unsaved", "reference"] {
                 source.as_object_mut().unwrap().remove(key);
             }
         }

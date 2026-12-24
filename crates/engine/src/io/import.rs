@@ -214,6 +214,16 @@ pub struct DecodedImport {
     /// ([`LargeImport`]); the source plays that file from disk. Declared after `audio`, which
     /// holds the file open, so that it is closed before an unplaced file is removed.
     converted: Option<Arc<Converted>>,
+    /// The session plays the original until a save copies it ([`decode_in_place`]).
+    in_place: Option<InPlace>,
+}
+
+#[derive(Debug, Clone)]
+struct InPlace {
+    /// BLAKE3 of the file.
+    digest: [u8; 32],
+    /// Why it was not copied into the saved session at once.
+    warning: Option<String>,
 }
 
 /// What an import does with the audio of its file.
@@ -322,6 +332,11 @@ impl DecodedImport {
         taken.map(Some).ok_or_else(|| EngineError::Io("its copy in the Media Folder was already used: import the file again".into()))
     }
 
+    /// Whether it plays the original file, until a save copies that into the session.
+    pub fn plays_original(&self) -> bool {
+        self.in_place.is_some()
+    }
+
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
         soundcraft_mix::source_frames(&self.audio)
@@ -360,8 +375,9 @@ impl LargeImport {
 }
 
 /// Reads and decodes the audio file at `path` for a session at `rate`. Thread-safe and slow (the
-/// whole file is read, decoded, resampled and given peaks): run it off the UI thread. A file too
-/// long to hold in memory is refused; [`decode_import_into`] converts one instead.
+/// whole file is read, decoded, resampled and given peaks): run it off the UI thread. A long file
+/// that can be played from disk is not held in memory ([`decode_in_place`]); any other too long to
+/// hold is refused, and [`decode_import_into`] converts one instead.
 pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
     decode_import_into(path, rate, None)
 }
@@ -370,6 +386,12 @@ pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
 /// a block at a time into a WAV file in `large`'s folder, and played from there. Short files are
 /// decoded into memory exactly as [`decode_import`] does; a file that does not say how long it is
 /// is decoded a block at a time into memory until it outgrows the limit, and then into the file.
+///
+/// A long file that can be played from disk is never held in memory, whatever the limit. A saved
+/// session gets its copy in `large`'s folder now, so it no longer needs the original (which may be
+/// on a card about to be ejected). A session never saved has no folder of its own yet: it plays
+/// the original until the first save copies it ([`decode_in_place`]), as it does when the folder
+/// can't be written.
 pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) -> Result<DecodedImport> {
     let name = Path::new(path).file_name().and_then(OsStr::to_str).unwrap_or("Audio");
     let key = file_key(Path::new(path));
@@ -384,8 +406,29 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
             #[cfg(any(unix, windows))]
             copy: None,
             converted: file.map(Converted::new),
+            in_place: None,
         })
     };
+    if plays_from_disk(Path::new(path), rate) {
+        let mut warning = None;
+        if let Some(large) = large.filter(|l| !l.owner_only) {
+            match streamed(false, large) {
+                Err(e) if !large.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                    warning = Some(format!(
+                        "{name} couldn't be copied into the session, so it plays from the original file until the session is saved: {e}"
+                    ));
+                }
+                done => return done,
+            }
+        }
+        // (a file that can't be read this way is decoded below, which says what is wrong with it)
+        let cancelled = || large.is_some_and(|l| l.cancel.load(std::sync::atomic::Ordering::Relaxed));
+        match decode_in_place(path, rate, warning, &cancelled) {
+            Ok(d) => return Ok(d),
+            Err(_) if cancelled() => return Err(EngineError::Io(format!("{name}: {CANCELLED}"))),
+            Err(_) => {}
+        }
+    }
     if let Some(large) = large {
         match length_at(Path::new(path), rate) {
             Length::TooLong => return streamed(false, large),
@@ -406,6 +449,7 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
             #[cfg(any(unix, windows))]
             copy: None,
             converted: None,
+            in_place: None,
         }),
         // It turned out longer than its header said: convert it after all.
         (Err(Decoded::TooLarge(_)), Some(large)) => {
@@ -414,6 +458,46 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
         }
         (Err(e), _) => Err(e.into()),
     }
+}
+
+/// Whether the file at `path` is long enough to play from disk in a session at `rate`, and can.
+#[cfg(any(unix, windows))]
+fn plays_from_disk(path: &Path, rate: u32) -> bool {
+    let Ok(file) = super::open_read(path) else { return false };
+    let ext = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
+    craft_audio::Decoder::open(Arc::new(file), ext.as_deref(), &craft_audio::DecodeOptions::default())
+        .is_ok_and(|dec| soundcraft_mix::can_stream(&dec, rate, super::session::stream_min_samples()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn plays_from_disk(_: &Path, _: u32) -> bool {
+    false
+}
+
+/// An import that plays the file at `path` from where it is until a save copies it into the
+/// session. As for a link ([`decode_link`]), each block is checked as it is read: a file changed
+/// before that save fails to play or save, and never puts other audio in the session. Refused for
+/// a file the session couldn't open again from the path it stores, and once `stop` says to give up.
+#[cfg(any(unix, windows))]
+fn decode_in_place(path: &str, rate: u32, warning: Option<String>, stop: &dyn Fn() -> bool) -> Result<DecodedImport> {
+    let file = Path::new(path);
+    Link::storable(&std::path::absolute(file).map_err(|e| EngineError::Io(format!("{path}: {e}")))?)?;
+    let loaded = super::managed::load_until(file, rate, stop)?;
+    Ok(DecodedImport {
+        key: file_key(file),
+        rate,
+        metadata: loaded.metadata,
+        audio: loaded.audio,
+        link: None,
+        copy: None,
+        converted: None,
+        in_place: Some(InPlace { digest: loaded.digest, warning }),
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn decode_in_place(path: &str, _: u32, _: Option<String>, _: &dyn Fn() -> bool) -> Result<DecodedImport> {
+    Err(EngineError::Io(format!("{path}: not played from disk here")))
 }
 
 /// Why an in-memory decode failed: the audio is longer than [`import_limit`], or anything else.
@@ -464,6 +548,7 @@ pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, fo
         link: Some(link),
         copy: Some((folder.to_owned(), Arc::new(std::sync::Mutex::new(Some(copy))))),
         converted: None,
+        in_place: None,
     })
 }
 
@@ -488,6 +573,7 @@ pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) ->
         #[cfg(any(unix, windows))]
         copy: None,
         converted: None,
+        in_place: None,
     })
 }
 
@@ -640,8 +726,7 @@ fn new_wav(dir: &Path, stem: &str, named: &std::collections::HashSet<String>) ->
     Err(EngineError::Io(format!("{}: too many files named {stem}", dir.display())))
 }
 
-/// What a cancelled conversion fails with.
-#[cfg(not(target_arch = "wasm32"))]
+/// What a cancelled import fails with.
 const CANCELLED: &str = "import cancelled";
 
 /// A WAV file being written a block at a time at the session rate, in [`LargeImport::dir`].
@@ -724,8 +809,8 @@ impl WavSink {
 /// the audio stays within [`import_limit`] it is kept in memory, and the result is what an
 /// in-memory decode gives; past that (or from the first block when `hold` is false) everything is
 /// converted to `rate` and written to a WAV file in `large.dir`, never holding more than a few
-/// blocks, and the audio plays from that file (its path is returned). A failure or a cancel
-/// removes the part written.
+/// blocks, and the audio plays from that file (its path is returned). A failure, a cancel or a file
+/// that ends before its length removes the part written.
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_streaming(
     path: &Path,
@@ -749,12 +834,16 @@ fn decode_streaming(
     let mut held: Vec<Vec<f32>> = Vec::new();
     let mut sink: Option<WavSink> = None;
     let (mut width, mut damaged) = (0usize, 0u64);
+    // The frames that the file held when it was opened and that are still to come. PCM alone says so exactly.
+    let pcm = matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff) && info.codec == craft_audio::CodecId::Pcm;
+    let mut left = if pcm && dec.length_known() { info.frames } else { 0 };
     let cancelled = || large.cancel.load(std::sync::atomic::Ordering::Relaxed);
     let run = (|| -> Result<()> {
         while let Some(b) = dec.next_block().map_err(|e| io(e.to_string()))? {
             if cancelled() {
                 return Err(io(CANCELLED.into()));
             }
+            left = left.saturating_sub(b.frames() as u64);
             if width == 0 {
                 if b.channels.is_empty() {
                     continue;
@@ -787,6 +876,10 @@ fn decode_streaming(
             if let Some(s) = sink.as_mut() {
                 s.push(&block).map_err(io)?;
             }
+        }
+        // The length of a file whose drive went away can read as 0, which looks like the end of the audio.
+        if left > 0 {
+            return Err(io("the file ended early; check that its drive is still connected".into()));
         }
         Ok(())
     })();
@@ -867,6 +960,22 @@ pub(crate) fn place_decoded(
             link.attach(src);
         }
         return Ok((placed, Placed(None)));
+    }
+    if let (Some(original), Some(path)) = (d.in_place, path) {
+        // (absolute, as below)
+        let stored = std::path::absolute(path).ok().and_then(|p| p.to_str().map(str::to_owned));
+        let mut r = place_import(e, name, d.metadata, d.audio, Some(stored.as_deref().unwrap_or(path)), target, at)?;
+        if let Some(src) = e.session_mut().sources.last_mut() {
+            src.reference.digest = Some(original.digest);
+        }
+        // One read while the session was saved for the first time started without a folder to copy into.
+        let saved_since =
+            || format!("{name} plays from the original file until the session is saved again: it was still being read during the last save");
+        if let Some(why) = original.warning.or_else(|| e.path.is_some().then(saved_since)) {
+            r["warning"] = json!(why);
+            e.message(why);
+        }
+        return Ok((r, Placed(None)));
     }
     let Some(file) = d.converted else { return Ok((place_import(e, name, d.metadata, d.audio, path, target, at)?, Placed(None))) };
     // On failure `file` is dropped unplaced and removed: nothing plays it.

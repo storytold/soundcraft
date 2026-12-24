@@ -207,6 +207,14 @@ fn selection(params: &Value, count: usize) -> Result<HashSet<usize>> {
     Ok(selected)
 }
 
+/// How many f32 samples an imported source keeps in memory; `None` for one too long to import.
+fn held_cost(src: &soundcraft_model::Source) -> Option<u64> {
+    #[cfg(any(unix, windows))]
+    return crate::io::managed::linked_cost(src.frames, src.channels);
+    #[cfg(not(any(unix, windows)))]
+    src.frames.checked_mul(u64::from(src.channels))
+}
+
 /// Builds and checks the selected tracks of a plan and returns them with the step that reads the
 /// WAVs and MXF recordings they use, which [`finish`] runs after the destination's checks.
 fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Imported, Decode)> {
@@ -236,30 +244,22 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
         media.path = linked::hint(engine, media, Path::new(media_dir))?;
     }
     let built = build_session(plan).map_err(|e| bad(e.to_string()))?;
-    let mut total_samples = 0u64;
-    #[cfg(any(unix, windows))]
-    let mut linked_samples = 0u64;
+    let mut held_samples = 0u64;
     for src in &built.session.sources {
+        #[cfg(not(any(unix, windows)))]
         if src.media_identity.is_some() {
-            #[cfg(not(any(unix, windows)))]
             return Err(bad("MXF recordings need the desktop app"));
-            #[cfg(any(unix, windows))]
-            {
-                linked_samples = crate::io::managed::linked_cost(src.frames)
-                    .and_then(|cost| linked_samples.checked_add(cost))
-                    .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
-                    .ok_or_else(|| bad("selected recordings exceed the import memory limit; select fewer tracks"))?;
-                continue;
+        }
+        held_samples = held_cost(src)
+            .and_then(|cost| held_samples.checked_add(cost))
+            .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
+            .ok_or_else(|| bad("selected recordings exceed the import memory limit; select fewer tracks"))?;
+        if src.media_identity.is_none() {
+            if !Path::new(&src.path).is_absolute() {
+                return Err(bad("source paths must be absolute"));
             }
+            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir))?;
         }
-        if !Path::new(&src.path).is_absolute() {
-            return Err(bad("source paths must be absolute"));
-        }
-        total_samples = total_samples
-            .checked_add(src.frames.saturating_mul(u64::from(src.channels)))
-            .filter(|n| *n <= 1 << 27)
-            .ok_or_else(|| bad("selected media exceeds the decoded import memory limit (512 MiB)"))?;
-        crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir))?;
     }
     let media_dir = media_dir.to_owned();
     #[cfg(any(unix, windows))]
@@ -278,6 +278,19 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             }
             // Confined again right before the read, in case the folder changed since the check above.
             crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir))?;
+            // A long WAV plays from where it is until the session is saved, which copies it.
+            #[cfg(any(unix, windows))]
+            if crate::io::managed::plays_from_disk(src.frames, src.channels) {
+                let described = (src.sample_rate, src.channels, src.frames);
+                let loaded = crate::io::managed::load_described(src, Path::new(&src.path), rate, described)?;
+                // It was counted as playing from disk, not as held whole.
+                if loaded.metadata.0 != soundcraft_model::FileFormat::Wav || soundcraft_mix::streamed(&loaded.audio).is_none() {
+                    return Err(bad(format!("media changed since analysis: {}", src.path)));
+                }
+                src.reference.digest = Some(loaded.digest);
+                incoming.pool.insert(src.id, loaded.audio);
+                continue;
+            }
             let bytes = crate::io::read_interchange_file(Path::new(&src.path), 512 * 1024 * 1024)?;
             let info = craft_audio::probe(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
             if (info.sample_rate, info.channels, info.frames) != (src.sample_rate, src.channels, src.frames)
