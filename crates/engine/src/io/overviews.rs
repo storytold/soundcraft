@@ -401,7 +401,7 @@ mod tests {
         };
         let open = |name: &str| {
             let store = Stuck { writer: &writer, file: overviews.file_of(&dir.join(name)) };
-            let opened = soundcraft_mix::open_streamed_kept(&take, 48_000, 1, &store).unwrap().unwrap();
+            let opened = soundcraft_mix::open_streamed_kept(&take, 48_000, 1, &|| false, &store).unwrap().unwrap();
             assert!(soundcraft_mix::streamed(&opened).unwrap().overview()[0].iter().any(|p| p.1 > 0.4), "the waveform is there");
         };
         open("the same.wav");

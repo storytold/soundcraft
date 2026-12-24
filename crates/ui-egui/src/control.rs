@@ -690,7 +690,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                             return Some(err(message));
                         }
                     } else {
-                        crate::menus::invoke_menu(app, &id, path);
+                        // The answer comes once a save is done, as every other control call's does.
+                        crate::save::at_once(app, |app| crate::menus::invoke_menu(app, &id, path));
                     }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
@@ -785,6 +786,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             // close the window. It can inspect the publication and retry explicitly.
             if crate::bounce::refuse_during_publication(app) {
                 err(app.ui.status.clone())
+            } else if crate::save::quit_waits(app) {
+                ok(json!({"waiting": "save"}))
             } else {
                 app.quit_requested = true;
                 ok(json!({}))

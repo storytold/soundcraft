@@ -336,6 +336,11 @@ pub struct Dialogs {
 }
 
 impl Dialogs {
+    /// The action waiting for the save a dialog asks about, which no longer waits here.
+    pub(crate) fn take_after_save(&mut self) -> Option<(String, Value)> {
+        self.after_save.take()
+    }
+
     /// Returns the stable UI identifier of the currently open dialog.
     pub fn open_name(&self) -> Option<&'static str> {
         self.open.as_ref().map(|d| match d {
@@ -1263,6 +1268,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     audiosuite_window(app, ctx);
     crate::bounce::show(app, ctx);
     crate::import::show(app, ctx);
+    crate::save::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
         app.dialogs.strip_rectangles = StripRectangles::default();
@@ -1718,6 +1724,9 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
         crate::import::start_video(app, params);
         return d.floats();
     }
+    if crate::save::start(app, cmd, &params) {
+        return d.floats();
+    }
     match run_then(app, cmd, params) {
         Ok(v) => report(app, cmd, &v),
         Err(e) => {
@@ -1747,7 +1756,7 @@ fn number_params(cmd: &str, key: &str, value: f64) -> Value {
 }
 
 /// Runs a dialog's command, or what `SaveChanges` carries on with.
-fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
+pub(crate) fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
         open_pending_session(app);
         return Ok(Value::Null);
@@ -2534,6 +2543,27 @@ mod tests {
         e.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
         assert!(!d.open_for_command(&e, "clip.unloop"));
         assert!(d.after_save.is_some(), "an Unloop that opens nothing must not drop the action waiting on Save");
+    }
+
+    /// Save in the question Quit asks: with audio to write, the app quits once it is all saved.
+    #[test]
+    fn quit_waits_for_the_save_its_question_started() {
+        let dir = std::env::temp_dir().join(format!("sc-ui-save-then-quit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let song = dir.join("Song.scraft");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.saves.at_least = 0;
+        app.dialogs.after_save = Some(("app.quit".into(), json!({})));
+        let prompt = Dialog::PathPrompt { cmd: "session.save_as".into(), key: "path".into(), title: String::new(), path: String::new() };
+        run_dialog_action(&mut app, &prompt, "session.save_as", json!({"path": song}));
+        assert!(app.saves.busy() && !app.quit_requested && !song.exists());
+        let ctx = egui::Context::default();
+        while app.saves.busy() {
+            crate::save::step(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.quit_requested && song.exists(), "{}", app.ui.status);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
