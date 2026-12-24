@@ -141,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Track Width",
             ["Track", "Change Track Width"],
             None,
-            "{tracks?, format: mono|stereo|…}",
+            "{tracks?, format: mono|stereo|…} — between mono and stereo the pan and its automation stay in place",
             has_selection,
             change_width
         ),
@@ -1516,10 +1516,19 @@ fn change_width(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"format": f}))
 }
 
-/// Gives the track width `f`, with that width's default pan.
+/// Gives the track width `f`. Between mono and stereo the pan and its automation keep their place; the other widths take
+/// their default pan.
 pub(super) fn set_width(tr: &mut soundcraft_model::Track, f: ChannelFormat) {
+    if tr.format == f {
+        return;
+    }
+    let pan = match (tr.format, f) {
+        (ChannelFormat::Mono, ChannelFormat::Stereo) => super::width_pan::to_stereo(tr),
+        (ChannelFormat::Stereo, ChannelFormat::Mono) => super::width_pan::to_mono(tr),
+        _ => soundcraft_model::Mixer::new(f).pan,
+    };
     tr.format = f;
-    tr.mixer.pan = soundcraft_model::Mixer::new(f).pan;
+    tr.mixer.pan = pan;
 }
 
 /// The nearest ancestor folder of `folder` that is not itself being deleted (walks at most 64 levels).
