@@ -1,7 +1,7 @@
 //! End to end: build the test CLAP plugin in `tests/fixture` (a cdylib outside the workspace),
 //! install it as a `.clap` in a temp folder, then scan → instantiate → process → params → notes.
 
-use soundcraft_dsp::{Category, Unit};
+use soundcraft_dsp::{Category, ParamAdmission, Unit};
 
 use crate::common::fixture_dir;
 
@@ -12,7 +12,7 @@ const SYNTH: &str = "clap:org.soundcraft.test.synth";
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
     let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 5);
+    assert_eq!(found.len(), 8);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
     assert_eq!(g.vendor, "SoundCraft tests");
@@ -24,6 +24,9 @@ fn scan_lists_both_fixture_plugins() {
     assert!(s.is_instrument);
     let global = soundcraft_clap_host::scan();
     assert!(global.iter().any(|d| d.id == GAIN) && global.iter().any(|d| d.id == SYNTH));
+    if std::env::var_os("CLAP_PATH").is_none() {
+        assert!(global.iter().all(|d| d.path.starts_with(dir)), "the harness scan reads no system folder: {global:?}");
+    }
 }
 
 #[test]
@@ -36,11 +39,34 @@ fn info_exposes_visible_params_with_names() {
     assert_eq!(ids, vec!["7", "3"], "hidden param 9 is skipped");
     let gain = info.param("7").unwrap();
     assert_eq!((gain.name, gain.min, gain.max, gain.default), ("Gain", 0.0, 2.0, 1.0));
+    assert!(gain.automatable);
     let mode = info.param("3").unwrap();
     assert_eq!(mode.unit, Unit::Choice);
-    assert_eq!(mode.choices, &["A", "B", "C"]);
+    assert!(!mode.automatable, "IS_STEPPED|IS_ENUM do not imply IS_AUTOMATABLE");
+    // Choice labels come from `value_to_text`, which is [main-thread]. Test threads are not the
+    // main thread on any platform, so the labels fall back to numbers here; the real labels are
+    // checked in `editor_main_thread`.
+    assert_eq!(mode.choices, &["0", "1", "2"], "test threads are not the main thread");
     // Cached: the same leaked info every time.
     assert!(std::ptr::eq(info, soundcraft_clap_host::plugin_info(GAIN).unwrap()));
+}
+
+#[test]
+fn only_a_mono_in_stereo_out_plugin_makes_stereo_from_mono() {
+    fixture_dir();
+    assert!(soundcraft_clap_host::mono_to_stereo("clap:org.soundcraft.test.mono_in"));
+    assert!(!soundcraft_clap_host::mono_to_stereo(GAIN), "stereo in and out");
+    assert!(!soundcraft_clap_host::mono_to_stereo(SYNTH), "no input");
+}
+
+#[test]
+fn parameter_text_is_refused_off_the_main_thread() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    // The standard harness never runs tests on the main thread, on any platform. The real round
+    // trip is in `editor_main_thread`.
+    assert_eq!(p.value_text("3", 1.0), None, "test threads are not the main thread");
+    assert_eq!(p.value_from_text("3", "b"), None, "test threads are not the main thread");
 }
 
 #[test]
@@ -53,7 +79,8 @@ fn gain_processes_audio_and_follows_params() {
     let mut io = vec![vec![0.5f32; 256], vec![-0.25f32; 256]];
     p.process(&mut io, 256);
     assert!(io[0].iter().all(|&x| (x - 0.5).abs() < 1e-6));
-    assert!(p.set_param("7", 2.0));
+    assert_eq!(p.admit_param("not-a-param", 1.0), ParamAdmission::Rejected);
+    assert_eq!(p.admit_param("7", 2.0), ParamAdmission::Accepted);
     assert!(!p.set_param("9", 1.0), "hidden params are not exposed");
     assert!(!p.set_param("Gain", 1.0), "ids are CLAP numbers");
     assert!(p.set_param("7", 5.0), "clamped");
@@ -172,6 +199,28 @@ fn reset_delivers_the_releases_of_held_notes() {
     assert!(silent(&render_block(p.as_mut())), "a note-on from before the reset sounded");
 }
 
+/// A plugin that couldn't be activated comes back with what was played since then, not with what it missed.
+#[test]
+fn a_synth_that_was_off_plays_only_the_notes_after_it_is_back() {
+    const REFUSED: f32 = 1_000_000.0;
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(REFUSED, 64, 2);
+    // No block runs between this note and the plugin coming back.
+    p.note_on(0, 60, 127);
+    p.prepare(48_000.0, 64, 2);
+    assert!(render_block(p.as_mut()).iter().all(|x| x.abs() < 1e-6), "a note played while the plugin was off sounded");
+
+    p.prepare(REFUSED, 64, 2);
+    p.note_off(50, 60);
+    render_block(p.as_mut());
+    p.prepare(48_000.0, 64, 2);
+    p.note_on(10, 61, 127);
+    let block = render_block(p.as_mut());
+    assert!(block[..10].iter().all(|x| x.abs() < 1e-6));
+    assert!(block[10..].iter().all(|x| (x - 1.0).abs() < 1e-6), "an old release cut the new note short: {block:?}");
+}
+
 #[test]
 fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
     fixture_dir();
@@ -247,7 +296,7 @@ fn state_saves_and_restores_into_a_new_instance() {
     assert!(s.save_state().is_none());
     assert!(s.state_reader().is_none());
     assert!(!s.load_state(&blob));
-    assert!(s.editor().is_none(), "the synth has no GUI");
+    assert!(s.editor().is_some_and(|e| !e.has_window()), "the synth has no GUI");
     assert!(s.open_editor().is_err());
 }
 

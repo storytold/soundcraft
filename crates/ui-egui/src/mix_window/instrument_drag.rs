@@ -1,5 +1,5 @@
-//! Dragging an instrument track's instrument onto another instrument track's instrument slot moves
-//! it there with its settings and plugin state (`mix.instrument_transfer`), replacing the
+//! Dragging an instrument or MIDI track's instrument onto another such track's instrument slot
+//! moves it there with its settings and plugin state (`mix.instrument_transfer`), replacing the
 //! instrument there, as one undo step; Alt (Option on macOS) held at the drop copies it instead.
 //! Escape cancels a drag, and so does a change under it (an Undo, another session opened): the
 //! drop then moves nothing. A drag takes the primary button only, and only its release drops.
@@ -11,6 +11,7 @@
 use super::{SoundApp, Stroke, Tokens, TrackId, Ui, json};
 use crate::{InsertDrag, InstrumentDrag};
 use egui::{Rect, Response, StrokeKind};
+use soundcraft_model::TrackKind;
 
 /// Starts a drag from a set instrument, marks the instrument slot under a dragged instrument (or,
 /// as refused, under a dragged insert), and moves or copies the instrument dropped on it.
@@ -60,7 +61,7 @@ pub(super) fn refuse_on_insert_slot(app: &mut SoundApp, ui: &Ui, resp: &Response
     // The insert slot shows its own notices (`insert_drag`).
     let at = super::insert_drag::notice_at(InsertDrag { track, slot });
     if super::insert_drag::released::<InstrumentDrag>(resp).is_some() {
-        let why = crate::localization::text("An instrument goes only in another instrument track's instrument slot");
+        let why = crate::localization::text("An instrument goes only in another instrument or MIDI track's instrument slot");
         app.ui.status = why.to_string();
         super::drop_notice::refuse(ui, at, why.to_string());
     }
@@ -82,7 +83,7 @@ fn notice_at(track: TrackId) -> egui::Id {
 /// line, translated.
 pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: TrackId, copy: bool) -> Result<(), String> {
     let params = json!({"track": from.track.0, "to_track": to.0, "copy": copy});
-    app.run("mix.instrument_transfer", params)?;
+    app.run_quietly("mix.instrument_transfer", params)?;
     let slot = soundcraft_mix::INSTRUMENT_SLOT;
     let ins = app.engine.session().track(to).and_then(|t| t.instrument.clone());
     let name = ins.map(|i| super::plugin_info(&i.plugin).map_or(i.plugin.clone(), |p| p.short_name.to_string())).unwrap_or_default();
@@ -98,14 +99,14 @@ pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: Trac
     Ok(())
 }
 
-/// `Move to` and `Copy to` for the instrument of `id`: the other instrument tracks the Mix window
-/// shows.
+/// `Move to` and `Copy to` for the instrument of `id`: the other instrument and MIDI tracks the
+/// Mix window shows, the kinds `mix.instrument_transfer` accepts.
 pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let from = InstrumentDrag { track: id };
     let targets = |s: &soundcraft_model::Session| -> Vec<(TrackId, String)> {
         s.tracks
             .iter()
-            .filter(|t| t.kind == soundcraft_model::TrackKind::Instrument && t.id != id && super::in_mix(s, t))
+            .filter(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && t.id != id && super::in_mix(s, t))
             .map(|t| (t.id, t.name.clone()))
             .collect()
     };
