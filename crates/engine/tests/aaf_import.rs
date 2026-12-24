@@ -2071,6 +2071,11 @@ fn an_unusable_mxf_in_the_chosen_folder_is_still_checked_against_the_media_folde
         assert!(!e.session().pool.is_empty());
         e.execute("edit.undo", &json!({})).unwrap();
     }
+    // Something there that can't be opened could be the recording: no copy takes its place.
+    std::fs::create_dir(&direct).unwrap();
+    let offline = import(&mut e);
+    assert_ne!(offline, "[]");
+    assert!(e.session().pool.is_empty());
 }
 
 /// Takes every locator as a stereo WAV, so a damaged copy is read as far as it goes.
