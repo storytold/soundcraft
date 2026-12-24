@@ -1636,7 +1636,7 @@ fn a_stopped_aux_on_a_hardware_input_is_heard() {
     let (mut st, tx, ring, mut s, _) = monitor_session(48_000, 48_000);
     let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
     s.track_mut(aux).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
     ring.push(&[0.5; 4096]);
     let mut out = vec![0.0f32; 1024];
     st.fill(&mut out, 2);
