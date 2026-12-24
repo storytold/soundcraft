@@ -456,7 +456,9 @@ pub fn place_midi_recording(
     same_pass: bool,
 ) -> MidiTake {
     // The playhead is noted now and then, so the last events can be past it; the range takes them in.
-    let stopped = events.iter().map(|ev| ev.at.saturating_add(1)).fold(playhead, Samples::max);
+    // The mark of a round is no event: after a loop that was left, it says nothing of where the pass got to.
+    let played = events.iter().filter(|ev| ev.status != MidiTakeEvent::WRAP);
+    let stopped = played.map(|ev| ev.at.saturating_add(1)).fold(playhead, Samples::max);
     let (range, pass) = match (plan.looped, plan.punch) {
         (Some(l), _) => {
             // The playhead goes round before what is heard does: one behind the newest event is in the

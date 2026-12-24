@@ -822,7 +822,7 @@ pub fn recover_reporting(e: &mut Engine, left: &Leftover) -> Result<Recovered> {
             midi_gaps += crate::io::place_midi_recording(e, &plan, &events, playhead, lost, same_pass).gaps + usize::from(lost);
         }
         if let Some(loss) = pass.loss {
-            // Read again later, the file may give all of it; a damaged one never will.
+            // Read again later, the file may give more of it; what is damaged in one that was read never will.
             if loss.retry {
                 keep_plan.get_or_insert(PlanKept::MidiUnread);
             }
@@ -1428,8 +1428,7 @@ mod midi_log {
     }
 
     fn unread(path: &Path, err: &std::io::Error) -> Loss {
-        // (text that isn't UTF-8)
-        Loss { error: format!("{}: {err}", path.display()), retry: err.kind() != std::io::ErrorKind::InvalidData }
+        Loss { error: format!("{}: {err}", path.display()), retry: true }
     }
 
     fn read_pass(path: &Path) -> Pass {
@@ -1442,9 +1441,14 @@ mod midi_log {
         // A last line without its end was cut short, and may still read as a (wrong) number. After a power cut there can
         // be zeros where the last lines belong: those are lost.
         let mut next_line = |loss: &mut Option<Loss>| {
-            let mut line = String::new();
-            match file.read_line(&mut line) {
+            let mut line = Vec::new();
+            match file.read_until(b'\n', &mut line) {
                 Ok(_) => {
+                    let text = String::from_utf8_lossy(&line);
+                    if matches!(text, std::borrow::Cow::Owned(_)) {
+                        *loss = damaged("there are bytes in it that aren't text");
+                    }
+                    let line = text.into_owned();
                     if line.contains('\0') {
                         *loss = damaged("there are zeros in it");
                     }
@@ -1457,7 +1461,14 @@ mod midi_log {
             }
         };
         let Some(mut plan) = next_line(&mut loss).and_then(|l| serde_json::from_str::<MidiRecording>(&l).ok()) else {
-            return Pass { take: None, lost: 0, loss: loss.or_else(|| damaged("it doesn't say what was being recorded")) };
+            let mut loss = loss.or_else(|| damaged("it doesn't say what was being recorded"));
+            // Without it nothing says where the notes go, but they are there: the file isn't thrown away.
+            if next_line(&mut None).is_some()
+                && let Some(loss) = &mut loss
+            {
+                loss.retry = true;
+            }
+            return Pass { take: None, lost: 0, loss };
         };
         let on_timeline = |at: &Samples| (-MAX_POSITION..=MAX_POSITION).contains(at);
         if ![Some(plan.start), plan.punch.map(|r| r.start), plan.punch.map(|r| r.end), plan.looped.map(|r| r.start), plan.looped.map(|r| r.end)]
@@ -2714,6 +2725,28 @@ mod tests {
             let soundcraft_model::ClipContent::Midi { sequence } = &clips[0].content else { panic!("a MIDI clip") };
             assert_eq!((clips.len(), sequence.notes.len()), (1, notes), "{tail:?}");
             assert_eq!((got.midi_unread.len(), got.keep_plan), (unread, None), "{tail:?}");
+        }
+    }
+
+    /// Damage that isn't even text costs its own line only. With the first line gone nothing says which tracks the
+    /// notes are for, so the file stays, unless there is nothing after it.
+    #[test]
+    fn recovery_keeps_the_midi_around_damaged_bytes() {
+        let dir = Gone(folder("autosave-midi-bytes"));
+        let (_, left) = midi_passes(&dir.0, &[&[key(1_000, 0x90), key(2_000, 0x80)]]);
+        let log = left.dir.join("midi-recording-1.jsonl");
+        let whole = std::fs::read(&log).unwrap();
+        let first = whole.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let bad = b"[3000,\xff\xfe\n";
+        let later = b"[52000,0,144,62,100]\n[53000,0,128,62,0]\n";
+        let unread = Some(PlanKept::MidiUnread);
+        for (bytes, notes, kept) in
+            [([&whole[..], bad, later].concat(), 2, None), ([&bad[..], &whole[first..]].concat(), 0, unread), (whole[..first / 2].to_vec(), 0, None)]
+        {
+            std::fs::write(&log, bytes).unwrap();
+            let mut e = Engine::default();
+            let got = recover_reporting(&mut e, &left).unwrap();
+            assert_eq!((played(&e).len(), got.midi_unread.len(), got.keep_plan), (notes, 1, kept));
         }
     }
 
