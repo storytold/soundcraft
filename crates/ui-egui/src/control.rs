@@ -980,10 +980,10 @@ pub fn drain_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
         }
         // Only a file the publication is writing is held off: the frame is captured and can't be
         // taken again, so one bound for any other file is written.
-        let meets_publication = shot
-            .path
-            .as_deref()
-            .is_some_and(|p| file_access::confine(shot.roots.as_ref(), || crate::bounce::publishing_to(app, std::path::Path::new(p))));
+        // The comparison runs outside the client's folders: inside them a path beyond its read
+        // folders counts as the same file, which would hold off its capture whatever the path.
+        let meets_publication =
+            shot.path.as_deref().is_some_and(|p| file_access::unconfined(|| crate::bounce::publishing_to(app, std::path::Path::new(p))));
         if meets_publication {
             shot.fail("Wait for the bounce to finish publishing");
             continue;
