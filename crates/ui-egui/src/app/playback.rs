@@ -644,9 +644,9 @@ impl SoundApp {
     }
 
     /// Ends what the record pass takes in, MIDI and audio, without placing the takes: what is
-    /// played or heard from now on is not part of them, but for a punch, whose input keeps taking
-    /// in through its tail (`take_tail`). Returns the MIDI pass for [`Self::finish_recording`] to
-    /// wait for.
+    /// played or heard from now on is not part of them, but for a punch or a loop pass, whose input
+    /// keeps taking in through its tail (`take_tail`). Returns the MIDI pass for
+    /// [`Self::finish_recording`] to wait for.
     fn end_capture(&mut self) -> Option<u64> {
         self.end_capture_at(self.pass_speed())
     }
@@ -825,9 +825,10 @@ impl SoundApp {
         Some((session as f64 * input_rate / rate).ceil() as u64)
     }
 
-    /// Finish a punch whose tail is over; `Some` (time left) while it is still taking in. Its time
-    /// is up at `until`; then it waits on, looking again each UI frame, until the input has delivered all the
-    /// punch needs, at most to `bound`. A take still short then is placed with what it holds.
+    /// Finish a punch or loop take whose tail is over; `Some` (time left) while it is still taking
+    /// in. Its time is up at `until`; then it waits on, looking again each UI frame, until the input
+    /// has delivered all the take needs (the punch, or every round of a loop), at most to `bound`.
+    /// A take still short then is placed with what it holds.
     pub(crate) fn poll_take_tail(&mut self) -> Option<std::time::Duration> {
         let tail = self.take_tail.as_ref()?;
         let now = self.clock_now();
@@ -841,15 +842,15 @@ impl SoundApp {
             if !left.is_zero() {
                 return Some(left.min(TAIL_POLL));
             }
-            log::warn!("punch take placed short: the input delivered {taken} of the {needed} frames that cover the punch");
+            log::warn!("punch or loop take placed short: the input delivered {taken} of the {needed} frames that cover it");
         }
         self.end_take_tail();
         None
     }
 
-    /// Finish a punch still in its tail now, waiting out what is left of it: before anything that
-    /// starts a pass, replaces the devices or the session, or needs the take in it. It waits no
-    /// longer than the tail's bound, also when the clock is a test's.
+    /// Finish a punch or loop take still in its tail now, waiting out what is left of it: before
+    /// anything that starts a pass, replaces the devices or the session, or needs the take in it.
+    /// It waits no longer than the tail's bound, also when the clock is a test's.
     pub(crate) fn settle_take_tail(&mut self) {
         let Some(bound) = self.take_tail.as_ref().map(|t| t.bound) else { return };
         let deadline = std::time::Instant::now() + bound.saturating_duration_since(self.clock_now());
@@ -863,8 +864,8 @@ impl SoundApp {
         self.end_take_tail();
     }
 
-    /// Finish a punch still in its tail now, without waiting: when its input is gone, waiting
-    /// would hold the frame and give the take nothing more.
+    /// Finish a punch or loop take still in its tail now, without waiting: when its input is gone,
+    /// waiting would hold the frame and give the take nothing more.
     pub(crate) fn end_take_tail(&mut self) {
         if let Some(t) = self.take_tail.take() {
             self.complete_take(t.end);
