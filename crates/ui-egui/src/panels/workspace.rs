@@ -31,6 +31,8 @@ pub struct WorkspacePanel {
     selected: Option<PathBuf>,
     /// The list takes the keyboard when it is next drawn: the folder it had it in was left.
     focus_list: bool,
+    /// The height a finger that scrolls the list, from one of its rows, was last at.
+    swiping: Option<f32>,
     /// The folder shown is empty, so the way back up takes the keyboard for the list.
     focus_up: bool,
     /// The file being listened to, whoever asked for it.

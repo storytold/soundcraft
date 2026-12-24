@@ -116,6 +116,8 @@ pub(crate) fn drag(app: &mut SoundApp, path: &Path, online: bool) {
     if placeable(path) {
         app.file_drops.dragged = Some(path.to_path_buf());
         app.file_drops.dragged_online = online;
+    } else {
+        app.ui.say(crate::localization::text("Only audio files can be dragged onto a track. Double-click this one instead.").to_owned());
     }
 }
 
@@ -128,11 +130,13 @@ pub(crate) fn cancel_on_escape(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Releases the file dragged from one of the app's own lists once the button is up.
 fn release_dragged(app: &mut SoundApp, ctx: &egui::Context, flip: bool) {
-    if ctx.input(|i| i.pointer.primary_down()) {
+    // Where it was let go: in the same input the pointer may have moved on, gone (a finger) or been pressed again.
+    let released = super::drag::released_at(ctx);
+    if released.is_none() && ctx.input(|i| i.pointer.primary_down()) {
         return;
     }
     let Some(path) = app.file_drops.dragged.take() else { return };
-    let at = ctx.input(|i| i.pointer.latest_pos());
+    let at = released.or_else(|| ctx.input(|i| i.pointer.latest_pos()));
     // Released on its ghost it lands at the time the ghost stood for, also when the timeline moved since.
     app.file_drops.release_time = app.file_drops.shown_time.filter(|_| at == app.file_drops.pointer);
     if take(app, ctx, &path, at, flip) {

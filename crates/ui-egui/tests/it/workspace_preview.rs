@@ -403,3 +403,87 @@ fn a_new_favorite_is_saved_at_once() {
     assert_eq!(h.state().ui.workspace_favorites.len(), 1);
     assert!(h.state_mut().take_recent_changed());
 }
+
+/// A spot on the lowest audio track in view, clear of the window.
+fn lane(h: &Harness<'_, SoundApp>) -> egui::Pos2 {
+    let app = h.state();
+    let tl = app.edit_layout.timeline;
+    let audio = |id: u64| app.engine.session().tracks.iter().any(|t| t.id.0 == id && t.kind == soundcraft_model::TrackKind::Audio);
+    let (_, r) = app.edit_layout.rows.iter().rev().find(|(id, r)| audio(*id) && r[3] <= tl[3]).unwrap();
+    egui::pos2(tl[2] - 60.0, f32::midpoint(r[1], r[3]))
+}
+
+/// The clips of every track after "Bass.wav" was dragged onto a lane and let go there, with what `then` gives for that
+/// spot in the same input as the release.
+fn clips_after(then: impl Fn(egui::Pos2) -> Option<egui::Event>) -> Vec<(u64, i64)> {
+    let (mut h, _dir) = workspace(1);
+    let clips = |h: &Harness<'_, SoundApp>| {
+        let tracks = &h.state().engine.session().tracks;
+        tracks.iter().flat_map(|t| t.clips().iter().map(|c| (t.id.0, c.start))).collect::<Vec<_>>()
+    };
+    let lane = lane(&h);
+    let before = clips(&h);
+    drag_row(&mut h, "Bass.wav", lane);
+    let up = egui::Event::PointerButton { pos: lane, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend(std::iter::once(up).chain(then(lane)));
+    for _ in 0..150 {
+        h.run_steps(1);
+        if clips(&h) != before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    clips(&h)
+}
+
+#[test]
+fn a_dragged_file_lands_where_it_was_let_go() {
+    use egui::{Event, PointerButton::Primary};
+    let there = clips_after(|_| None);
+    assert_eq!(clips_after(|p| Some(Event::PointerMoved(p - vec2(200.0, 0.0)))), there, "the mouse moved on");
+    let again = |p| Event::PointerButton { pos: p - vec2(200.0, 0.0), button: Primary, pressed: true, modifiers: Modifiers::NONE };
+    assert_eq!(clips_after(|p| Some(again(p))), there, "the button is down again");
+    assert_eq!(clips_after(|_| Some(Event::PointerGone)), there, "a finger or a pen");
+}
+
+/// A finger that goes up the list scrolls it, one that goes sideways takes the file along.
+#[test]
+fn a_swipe_over_the_files_scrolls_them() {
+    let (mut h, dir) = workspace(1);
+    for i in 0..60 {
+        std::fs::copy(dir.path().join("Bass.wav"), dir.path().join(format!("Take {i:02}.wav"))).unwrap();
+    }
+    let row = |h: &Harness<'_, SoundApp>| h.query_by_role_and_label(Role::ListBoxOption, "Take 03.wav").map(|n| n.rect());
+    until(&mut h, |h| row(h).is_some());
+    let at = row(&h).unwrap().center();
+    let touch = |h: &mut Harness<'_, SoundApp>, phase, pos: egui::Pos2| {
+        let (device_id, id) = (egui::TouchDeviceId(1), egui::TouchId(1));
+        h.event(egui::Event::Touch { device_id, id, phase, pos, force: None });
+        h.event(egui::Event::PointerMoved(pos));
+        if let egui::TouchPhase::Start | egui::TouchPhase::End = phase {
+            let pressed = phase == egui::TouchPhase::Start;
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(2);
+    };
+    let clips = |h: &Harness<'_, SoundApp>| h.state().engine.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
+    let lane = lane(&h);
+    let before = clips(&h);
+    let mut swipe = |h: &mut Harness<'_, SoundApp>, way: egui::Vec2| {
+        touch(h, egui::TouchPhase::Start, at);
+        for part in [0.3, 0.6, 1.0] {
+            touch(h, egui::TouchPhase::Move, at + way * part);
+        }
+        h.run_steps(3);
+        let y = row(h).map(|r| r.center().y);
+        touch(h, egui::TouchPhase::End, at + way);
+        y
+    };
+    let y = swipe(&mut h, vec2(0.0, -40.0));
+    assert!(y.is_some_and(|y| y < at.y - 30.0), "{y:?} from {}", at.y);
+    assert_eq!(clips(&h), before);
+    // Back down, for the same file to be under the finger again.
+    swipe(&mut h, vec2(0.0, 60.0));
+    assert_eq!(swipe(&mut h, lane - at), Some(at.y), "the list stays where it is");
+    until(&mut h, |h| clips(h) > before);
+}
