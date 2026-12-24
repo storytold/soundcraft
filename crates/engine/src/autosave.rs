@@ -281,9 +281,10 @@ impl Writer {
             if !again {
                 report(&self.failure, e.clone());
             }
-            // Without a folder nothing is kept, the MIDI being recorded neither, and no other change
-            // may come before Stop. So this one is tried until a folder can be made.
-            if self.folder.is_none() {
+            // Without a folder nothing is kept, and what is being recorded can't be recovered without the
+            // session it goes into. No other change may come before Stop, so this one is tried until both are there.
+            let pass = recording.is_some() || !self.midi.is_empty();
+            if self.folder.is_none() || pass {
                 self.pending = Some((session, origin, recording));
                 self.again = true;
             }
@@ -1402,11 +1403,17 @@ mod midi_log {
             Err(err) => return Pass { take: None, loss: Some(unread(path, &err)) },
         };
         let mut loss = None;
-        // A last line without its end was cut short, and may still read as a (wrong) number.
+        // A last line without its end was cut short, and may still read as a (wrong) number. After a power cut there can
+        // be zeros where the last lines belong: those are lost.
         let mut next_line = |loss: &mut Option<Loss>| {
             let mut line = String::new();
             match file.read_line(&mut line) {
-                Ok(_) => line.ends_with('\n').then_some(line),
+                Ok(_) => {
+                    if line.contains('\0') {
+                        *loss = damaged("there are zeros in it");
+                    }
+                    line.ends_with('\n').then_some(line)
+                }
                 Err(err) => {
                     *loss = Some(unread(path, &err));
                     None
@@ -1437,10 +1444,8 @@ mod midi_log {
                     events.push(MidiTakeEvent { at, device, status, data1, data2 });
                 }
                 Ok(Line::Playhead(at)) if on_timeline(&at) => playhead = at,
-                _ => {
-                    loss = damaged("a line in it is damaged");
-                    break;
-                }
+                // What comes after it was recorded as well.
+                _ => loss = damaged("a line in it is damaged"),
             }
         }
         Pass { take: Some((plan, events, playhead)), loss }
@@ -2661,13 +2666,71 @@ mod tests {
         let (_, left) = midi_passes(&dir.0, &[&[key(1_000, 0x90), key(2_000, 0x80)]]);
         let log = left.dir.join("midi-recording-1.jsonl");
         let whole = std::fs::read_to_string(&log).unwrap();
-        for (tail, unread) in [("[3000,0,14", 0), ("[3000,0,14\n[4000,0,144,62,100]\n", 1)] {
+        let later = "[52000,0,144,62,100]\n[53000,0,128,62,0]\n";
+        for (tail, unread, notes) in [("[3000,0,14", 0, 1), ("\0\0\0\0", 1, 1), (&format!("[3000,0,14\n{later}"), 1, 2)] {
             std::fs::write(&log, format!("{whole}{tail}")).unwrap();
             let mut e = Engine::default();
             let got = recover_reporting(&mut e, &left).unwrap();
-            assert_eq!(e.session().all_clips().count(), 1, "{tail:?}");
+            let clips: Vec<_> = e.session().all_clips().collect();
+            let soundcraft_model::ClipContent::Midi { sequence } = &clips[0].content else { panic!("a MIDI clip") };
+            assert_eq!((clips.len(), sequence.notes.len()), (1, notes), "{tail:?}");
             assert_eq!((got.midi_unread.len(), got.keep_plan), (unread, None), "{tail:?}");
         }
+    }
+
+    /// The folder can be made as Record is pressed, but the session in it can't be written yet (a full disk).
+    /// The MIDI beside it is of no use without the session, or with an older one that hasn't got its track, so that
+    /// one is tried again.
+    #[test]
+    fn a_session_that_could_not_be_written_is_tried_again_while_midi_is_recorded() {
+        for older in [false, true] {
+            midi_beside_an_unwritten_session(older);
+        }
+    }
+
+    fn midi_beside_an_unwritten_session(older: bool) {
+        let dir = Gone(folder("autosave-midi-no-session"));
+        let root = dir.0.join("Autosave");
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [id], "value": true})).unwrap();
+        let plan = Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() };
+        let mut w = Writer {
+            root: root.clone(),
+            failure: Arc::default(),
+            folder: None,
+            pending: Some((e.session_arc(), None, Some(plan))),
+            again: false,
+            take_folders: Vec::new(),
+            midi: Vec::new(),
+            midi_passes: 1,
+            midi_held: 0,
+            midi_stale: Vec::new(),
+            last: None,
+            written: Ok(()),
+        };
+        if older {
+            let newer = w.pending.replace((Engine::default().session_arc(), None, None));
+            w.write_pending();
+            assert!(w.written.is_ok());
+            w.pending = newer;
+        }
+        {
+            let _full = crate::io::SessionLimit::set(1);
+            w.write_pending();
+        }
+        assert!(w.folder.is_some() && w.written.is_err());
+        let inputs = crate::io::midi_record_inputs(&e);
+        let mut log = MidiLog::new(1, MidiRecording { start: 0, punch: None, looped: None, devices: Vec::new(), inputs });
+        log.add(&[key(1_000, 0x90)], 2_000);
+        w.midi.push(log);
+        // (what the writer does a second later)
+        w.write_pending();
+        w.write_midi();
+        drop(w);
+        let mut back = Engine::default();
+        recover(&mut back, leftovers(&root).first().expect("nothing to recover")).unwrap();
+        assert_eq!(back.session().all_clips().count(), 1, "an older session in the folder: {older}");
     }
 
     /// Input that was dropped while recording is told after a recovery too, as Stop tells it.
