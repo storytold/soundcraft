@@ -305,7 +305,13 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
         // A locked clip that begins earlier and goes on past this one's end is in the way right there.
         let under = before.last().filter(|stop| stop.locked_until > c.old_end).map(|_| c.old_end);
         // An overlap that was there stays as long as it was.
-        let next = under.or_else(|| after.first().map(|stop| stop.start.max(c.old_end)));
+        let next = under.or_else(|| {
+            let stop = after.first()?;
+            // A crossfade that a faster tempo pulled apart comes back. Clips that only touched have none.
+            let fade = if c.old_end == stop.start { 0 } else { c.clip.fade_out.len.min(stop.fade_in) };
+            let later = after.iter().map(|later| later.start).find(|start| *start > stop.start).unwrap_or(Samples::MAX);
+            Some(stop.start.saturating_add(fade).min(later).max(c.old_end))
+        });
         if let Some(end) = next.filter(|end| *end < c.clip.end()) {
             c.clip.length = end.saturating_sub(c.clip.start).max(1);
             out["shortened"] = json!(true);
@@ -331,6 +337,8 @@ fn unstretched_len(s: &Session, c: &Clip) -> f64 {
 /// A place where a clip that gets longer has to stop.
 struct Stop {
     start: Samples,
+    /// How long the clip that begins here fades in, which the clip before may overlap.
+    fade_in: Samples,
     /// The latest end of the locked clips that begin here or earlier.
     locked_until: Samples,
 }
@@ -340,11 +348,12 @@ struct Stop {
 fn stops(s: &Session, conformed: &[Conformed]) -> HashMap<TrackId, Vec<Stop>> {
     let mut stops: HashMap<TrackId, Vec<Stop>> = HashMap::new();
     for c in conformed {
-        stops.entry(c.track).or_default().push(Stop { start: c.clip.start, locked_until: Samples::MIN });
+        let fade_in = c.clip.fade_in.len.min(c.clip.length);
+        stops.entry(c.track).or_default().push(Stop { start: c.clip.start, fade_in, locked_until: Samples::MIN });
     }
     for (track, stops) in &mut stops {
         let clips = s.track(*track).map(|t| t.clips()).unwrap_or_default().iter();
-        stops.extend(clips.filter(|c| crate::edit::locked(c)).map(|c| Stop { start: c.start, locked_until: c.end() }));
+        stops.extend(clips.filter(|c| crate::edit::locked(c)).map(|c| Stop { start: c.start, fade_in: c.fade_in.len, locked_until: c.end() }));
         stops.sort_unstable_by_key(|stop| stop.start);
         let mut until = Samples::MIN;
         for stop in stops {
@@ -778,6 +787,58 @@ mod tests {
             assert!(loudest(&e, t) < 0.3, "{lock}");
             e.execute(lock, &json!({"clip": next, "value": false})).unwrap();
         }
+    }
+
+    #[test]
+    fn a_crossfade_survives_a_faster_tempo_and_back() {
+        // Straight back, and by way of a tempo at which the clips overlap for only a part of the crossfade.
+        for tempos in [&[140.0, 120.0][..], &[140.0, 122.0, 120.0]] {
+            let (mut e, t, _) = steady(192_000);
+            e.execute("edit.separate", &json!({"track": t.0, "at": 96_000})).unwrap();
+            e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 93_000, "end": 99_000})).unwrap();
+            let clips = ids(&e, t);
+            let before = spans(&e, t);
+            let quietest = |e: &Engine| {
+                let out = soundcraft_mix::render_clips(e.session(), t, soundcraft_time::Range::new(90_000, 102_000));
+                out[0].iter().fold(f32::MAX, |m, x| m.min(x.abs()))
+            };
+            let level = quietest(&e);
+            e.execute("clip.conform_to_tempo", &json!({"clips": clips})).unwrap();
+            assert_eq!(spans(&e, t), before);
+            for bpm in tempos {
+                e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+                e.execute("clip.conform_to_tempo", &json!({"clips": clips})).unwrap();
+            }
+            assert_eq!((spans(&e, t), quietest(&e)), (before, level), "{tempos:?}");
+        }
+    }
+
+    #[test]
+    fn a_crossfade_with_a_locked_clip_survives_a_faster_tempo_and_back() {
+        let (mut e, t, _) = steady(192_000);
+        e.execute("edit.separate", &json!({"track": t.0, "at": 96_000})).unwrap();
+        e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 93_000, "end": 99_000})).unwrap();
+        let (clips, before) = (ids(&e, t), spans(&e, t));
+        e.session_mut().find_clip_mut(ClipId(clips[1])).unwrap().edit_locked = true;
+        for bpm in [120.0, 140.0, 120.0] {
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clip": clips[0]})).unwrap();
+        }
+        assert_eq!(spans(&e, t), before);
+    }
+
+    #[test]
+    fn clips_that_only_touch_still_do_at_a_slower_tempo() {
+        let (mut e, t, _) = steady(192_000);
+        e.execute("edit.separate", &json!({"track": t.0, "at": 96_000})).unwrap();
+        for c in &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips {
+            (c.fade_in.len, c.fade_out.len) = (4_000, 4_000);
+        }
+        let clips = ids(&e, t);
+        e.execute("clip.conform_to_tempo", &json!({"clips": clips})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 100.0})).unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clips": clips})).unwrap();
+        assert_eq!(spans(&e, t)[0], (0, 96_000));
     }
 
     /// Three pieces of a clip that was conformed first; the first one still has the clip's own id.
