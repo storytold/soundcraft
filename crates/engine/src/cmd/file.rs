@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use soundcraft_ltc::Decoder;
 use soundcraft_model::{Session, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, SampleRate};
+use std::collections::BTreeSet;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -119,17 +120,9 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo}", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
             let r = bounce_range(e, "file.bounce_stems", p)?;
-            let format_name = match p.get("format") {
-                None => "wav",
-                Some(value) => value.as_str().ok_or_else(|| bad("file.bounce_stems", "`format` must be a string"))?,
-            };
-            let format = craft_audio::encode_format_for(format_name).ok_or_else(|| {
-                let supported = craft_audio::ENCODE_EXTENSIONS.join(", ");
-                bad("file.bounce_stems", format!("cannot write `{format_name}` files (supported: {supported})"))
-            })?;
-            let bit_depth = bounce_bit_depth("file.bounce_stems", p)?;
+            let opts = encode_options("file.bounce_stems", p, p.get("format"))?.with_dither(bool_or(p, "dither", true));
             let fold = fold_down_param(p, "file.bounce_stems")?;
-            let files = crate::io::bounce_stems_with(e, &dir, r, &craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(bool_or(p, "dither", true)), fold)?;
+            let files = crate::io::bounce_stems_with(e, &dir, r, &opts, fold)?;
             Ok(json!({"files": files}))
         }),
         cmd!(noundo "file.export_midi", "MIDI...", ["File", "Export"], None, "{path, tracks?, replace?: false}", always, |e, p| {
@@ -160,18 +153,19 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"text": text}))
         }),
-        cmd!(noundo "file.export_clips", "Export Clips as Files...", [], Some("Cmd+Shift+K"), "{dir, clips?, format?: wav}", always, |e, p| {
+        cmd!(noundo "file.export_clips", "Export Clips as Files...", [], Some("Cmd+Shift+K"), "{dir, clips?, format?: wav|aiff|flac, bit_depth?: 16|24|32f} → written, and clipped: how many of the clips went over full scale and were cut off there (none in 32f)", always, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.export_clips", "`dir` required"))?.to_string();
             let ids = clip_ids_param(e, p);
             if ids.is_empty() {
                 return Err(bad("file.export_clips", "no clips selected"));
             }
+            let opts = encode_options("file.export_clips", p, p.get("format").filter(|v| !v.is_null()))?;
             for (t, c) in ids.iter().filter_map(|id| e.session().find_clip(*id)) {
                 let channels = e.session().track(t).map_or(1, |x| x.channels());
                 crate::io::refuse_longer(e.session(), "file.export_clips", &c.name, "export", c.length, crate::io::render_limit(channels))?;
             }
-            let n = crate::io::export_clips(e, &ids, &dir)?;
-            Ok(json!({"written": n, "dir": dir}))
+            let (written, clipped) = crate::io::export_clips(e, &ids, &dir, &opts)?;
+            Ok(json!({"written": written, "clipped": clipped, "dir": dir}))
         }),
         cmd!(noundo "file.export_selected_tracks_as_session", "Selected Tracks as New Session...", ["File", "Export"], None, "{path, tracks?, replace?: false}", has_selection, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("file.export_selected_tracks_as_session", "`path` required"))?.to_string();
@@ -180,6 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let mut s = e.session().clone();
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
+            keep_used_media(&mut s);
             let mut tmp = crate::Engine::new(s);
             crate::io::save_session(&mut tmp, &path)?;
             e.wrote_other_session(&crate::io::session_file(&path));
@@ -487,6 +482,32 @@ fn strip_to_template(s: &mut Session) {
     s.edit.selected_sources.clear();
 }
 
+/// Drops the audio, movies and MIDI performances that no clip on any playlist and no plugin of the
+/// session's tracks uses, as for a session made of some of another's tracks.
+fn keep_used_media(s: &mut Session) {
+    let clips: BTreeSet<_> = s.all_clips().map(|c| c.id).collect();
+    let schemes: BTreeSet<_> = s.all_clips().filter_map(|c| c.auto_name).collect();
+    let movies: BTreeSet<_> = s.all_clips().filter_map(|c| c.video_source()).collect();
+    // A warped clip plays a rendered file and goes back to the one it was rendered from.
+    let unwarped = s.all_clips().filter_map(|c| super::clip::warp_original(s, c.id)).map(|(src, ..)| src);
+    let played = s.all_clips().filter_map(|c| c.source()).chain(s.tracks.iter().flat_map(crate::plugin_sources));
+    let audio: BTreeSet<_> = played.chain(unwarped).collect();
+    for src in s.sources.iter().filter(|src| !audio.contains(&src.id)) {
+        // Not `remove`: that hands the audio back, and reads a recording played from disk whole for it.
+        s.pool.discard(src.id);
+    }
+    s.sources.retain(|src| audio.contains(&src.id));
+    s.videos.retain(|v| movies.contains(&v.id));
+    s.midi_originals.retain(|clip, _| clips.contains(&soundcraft_model::ClipId(*clip)));
+    s.auto_names.retain(|id, _| schemes.contains(id));
+    // As when a file is cleared from the Clip List: nothing is left for the room tone to play.
+    if s.room_tone.is_some_and(|t| !audio.contains(&t.source)) {
+        s.room_tone = None;
+    }
+    s.edit.selected_clips.retain(|c| clips.contains(c));
+    s.edit.selected_sources.retain(|f| audio.contains(f));
+}
+
 /// The session the template file at `path` starts, read with the checks and size limit any
 /// session has. It has no clips, media or folder, whatever the file holds. Markers, automation
 /// and the tempo map are kept in samples, so the template's own rate is kept: a different
@@ -755,6 +776,19 @@ fn loudness_target(p: &Value) -> Result<Option<crate::io::LoudnessTarget>> {
         return Err(bad("file.bounce_mix", "`normalize` (peak) and `target_lufs` (loudness) can't be used together"));
     }
     Ok(Some(crate::io::LoudnessTarget { lufs: lufs as f32, true_peak_ceiling_db: ceiling as f32 }))
+}
+
+/// The `format` (WAV when left out) and `bit_depth` of an export that writes several files.
+fn encode_options(name: &str, p: &Value, format: Option<&Value>) -> Result<craft_audio::EncodeOptions> {
+    let format_name = match format {
+        None => "wav",
+        Some(value) => value.as_str().ok_or_else(|| bad(name, "`format` must be a string"))?,
+    };
+    let format = craft_audio::encode_format_for(format_name).ok_or_else(|| {
+        let supported = craft_audio::ENCODE_EXTENSIONS.join(", ");
+        bad(name, format!("cannot write `{format_name}` files (supported: {supported})"))
+    })?;
+    Ok(craft_audio::EncodeOptions::new(format).with_bit_depth(bounce_bit_depth(name, p)?))
 }
 
 /// The `bit_depth` of a bounce: 16, 24 (default) or 32 / "32f" (float), as a number or a string.
