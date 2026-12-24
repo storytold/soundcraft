@@ -40,6 +40,7 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 | AIFF / AIFF-C | native | ✅ | ✅ (`fl32`) | Native; `fl32` retains finite headroom (#791) |
 | FLAC | import | ✅ (symphonia) | ✅ | craft-audio's encoder |
 | MP3 | import, bounce | ✅ (symphonia) | ❌ | G-21 |
+| ID3v2 tags on MP3 (text, comment, link, cover, `CHAP`/`CTOC` chapters) | — | ❌ | ✅ | `file.tag_mp3` (*File › Tag MP3...*), with `craft_audio::id3`: changes the given fields of a 2.3 or 2.4 tag and keeps the rest; chapters from a list or the session's markers. For MP3s encoded elsewhere until G-21 |
 | AAC / M4A / MP4 audio | import, bounce | ✅ | ❌ | craft-audio's AAC-LC decoder; HE-AAC decodes its AAC-LC core only. MP4 and Matroska tracks import at their presentation length (edit list applied). G-21 |
 | ALAC | import | ✅ | ❌ | |
 | Ogg Vorbis | — | ✅ (symphonia) | ❌ | Beyond Pro Tools |

@@ -119,7 +119,7 @@ works across the suite) keep the agent to the folders you give it:
   `new_session` and `session.new` with a saved template's path, `import_audio` and
   `file.import_audio`, `file.import_midi`, `file.import_video`, `file.import_clip_groups`,
   `file.import_session_data`, `track.load_preset`, `mix.sampler_load` and
-  `mix.impulse_load`. The media a session
+  `mix.impulse_load`, and the MP3, cover and chapter images of `file.tag_mp3`. The media a session
   file names is read too, so an opened session whose audio paths lead outside the read roots loads
   without that audio and lists it under `missing`.
   `media.configure` takes only Media Folders inside a read root, and its `record_to` inside a write
@@ -131,12 +131,13 @@ works across the suite) keep the agent to the folders you give it:
   `session.save_as`, `session.save_copy`, `session.save_template`, `bounce_mix` and
   `file.bounce_mix`, `file.bounce_stems`, `file.export_clips`, `file.export_midi`,
   `file.export_session_text`, `file.export_selected_tracks_as_session`, `file.export_sibelius`,
-  `file.send_to_sibelius`, `file.print_score`, `file.export_clip_groups`, `track.save_preset`
+  `file.send_to_sibelius`, `file.print_score`, `file.export_clip_groups`, `track.save_preset`,
+  `file.tag_mp3` (which also has to read the file it changes),
   the record folder `setup.disk_allocation` sets and the Media Folder `file.import_audio` copies to, together with what a session save writes beside the session file
   (`Audio Files/`, `Backups/`) and its temporary file. A score command given no `path` writes to
   the temp folder, which is outside the write roots unless you made it one, so it is refused.
 - `file.export_midi`, `file.export_session_text`, `file.export_sibelius`, `file.send_to_sibelius`,
-  `file.print_score`, `file.export_clip_groups` and `track.save_preset` won't write over an existing
+  `file.print_score`, `file.export_clip_groups`, `track.save_preset` and `file.tag_mp3` with `out` won't write over an existing
   file unless `replace` is true, just as the commands that save a session don't. A clip group's audio
   never replaces other audio: it gets a new name. In a write root that is no read root, the audio
   already there isn't compared, so each export of the same group adds another numbered WAV.

@@ -49,8 +49,9 @@ fn fixture(name: &str) -> Fixture {
         run(&mut e, "session.save_as", json!({"path": s(dir.join("song.scraft")), "replace": true}));
         let clips = e.session().track_by_name("Kick").unwrap().clips().iter().map(|c| c.id.0).collect::<Vec<_>>();
         run(&mut e, "file.export_clip_groups", json!({"path": s(dir.join("group.scgrp")), "clips": clips}));
+        std::fs::write(dir.join("episode.mp3"), b"\xff\xfb\x90\x00").unwrap();
     }
-    for f in ["secret.wav", "secret.mid", "secret.scraft", "secret.json", "secret.scgrp", "secret.mp4"] {
+    for f in ["secret.wav", "secret.mid", "secret.scraft", "secret.json", "secret.scgrp", "secret.mp4", "secret.mp3", "secret.png"] {
         std::fs::write(outside.join(f), SECRET).unwrap();
     }
     Fixture { base, read, write, outside }
@@ -113,6 +114,7 @@ fn inspect(s: &mut Server<Headless>) -> Value {
 /// Every command that reads a user-named file, with params for a file in `dir`.
 fn reads(dir: &Path, name: &dyn Fn(&str) -> String) -> Vec<(&'static str, Value)> {
     let p = |f: &str| s(dir.join(name(f)));
+    let (episode, out) = (s(dir.with_file_name("in").join("episode.mp3")), s(dir.with_file_name("out").join("tagged.mp3")));
     vec![
         ("session.open", json!({"path": p("song.scraft")})),
         ("session.new", json!({"template": p("song.scraft")})),
@@ -124,6 +126,9 @@ fn reads(dir: &Path, name: &dyn Fn(&str) -> String) -> Vec<(&'static str, Value)
         ("file.import_session_data", json!({"path": p("song.scraft")})),
         ("track.load_preset", json!({"path": p("bass.json"), "tracks": ["Bass"]})),
         ("session.templates", json!({"folder": s(dir)})),
+        ("file.tag_mp3", json!({"path": p("episode.mp3"), "out": out, "title": "Episode"})),
+        ("file.tag_mp3", json!({"path": episode, "out": out, "cover": p("cover.png")})),
+        ("file.tag_mp3", json!({"path": episode, "out": out, "chapters": [{"start": 0, "image": p("cover.png")}]})),
     ]
 }
 
@@ -280,6 +285,7 @@ fn writes(dir: &Path) -> Vec<(&'static str, Value)> {
         ("file.print_score", json!({"path": p("k.svg")})),
         ("file.export_clip_groups", json!({"path": p("l.scgrp"), "clips": [clip]})),
         ("track.save_preset", json!({"path": p("m.json"), "tracks": ["Kick"]})),
+        ("file.tag_mp3", json!({"path": s(dir.with_file_name("in").join("episode.mp3")), "out": p("n.mp3"), "title": "Episode"})),
         ("setup.disk_allocation", json!({"path": p("recordings")})),
     ]
 }
@@ -413,6 +419,17 @@ fn named_bounce_mix_checks_options_and_write_root_before_creating_output() {
     }
 }
 
+/// The folder check refuses the MP3, not a lookup of it that came first.
+#[cfg(unix)]
+#[test]
+fn tagging_checks_the_path_before_looking_it_up() {
+    let f = fixture("tag-order");
+    let link = f.outside.join("dangling.mp3");
+    std::os::unix::fs::symlink(f.outside.join("nowhere"), &link).unwrap();
+    let mut srv = demo_server(Some(&f.read), Some(&f.write));
+    refused(&mut srv, "file.tag_mp3", json!({"path": s(link), "out": s(f.write.join("t.mp3")), "title": "T"}), "automation path rejected");
+}
+
 #[test]
 fn one_root_grants_only_its_own_access() {
     let f = fixture("one-root");
@@ -430,7 +447,12 @@ fn one_root_grants_only_its_own_access() {
     // Write root only: writes work, nothing can be read anywhere.
     let mut srv = demo_server(None, Some(&f.write));
     for (command, params) in writes(&f.write) {
-        ok(&mut srv, command, params);
+        // This one changes a file, so it has to read it first.
+        if command == "file.tag_mp3" {
+            refused(&mut srv, command, params, "read authority is absent");
+        } else {
+            ok(&mut srv, command, params);
+        }
     }
     let name = |f: &str| f.to_string();
     for (command, params) in reads(&f.read, &name) {

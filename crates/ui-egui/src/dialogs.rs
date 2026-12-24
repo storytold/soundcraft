@@ -34,6 +34,7 @@ pub mod recovery;
 mod rename_forms;
 pub(crate) mod setup_forms;
 pub mod spot;
+pub mod tag_mp3;
 mod value_forms;
 use value_forms::HiddenWhen as _;
 
@@ -182,6 +183,8 @@ pub enum Dialog {
         bars_per_system: u32,
         show_track_names: bool,
     },
+    // File › Tag MP3...
+    TagMp3(Box<tag_mp3::TagMp3>),
     SaveChanges {
         then: (String, Value),
     },
@@ -364,6 +367,7 @@ impl Dialogs {
             Dialog::MidiInputFilter { .. } => "midi_input_filter",
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
+            Dialog::TagMp3(_) => "tag_mp3",
             Dialog::SaveChanges { .. } => "save_changes",
         })
     }
@@ -713,6 +717,7 @@ impl Dialogs {
                 let s = soundcraft_engine::score::ScoreSetup::from_session(e.session());
                 Dialog::ScoreSetup { title: s.title, composer: s.composer, bars_per_system: s.bars_per_system, show_track_names: s.show_track_names }
             }
+            tag_mp3::CMD => tag_mp3::TagMp3::dialog(),
             "clip.auto_rename" => return self.open_auto_rename(e, e.session().edit.selected_clips.clone()),
             "clip.rename" => {
                 let target = soundcraft_engine::cmd::clip_ids_param(e, &json!({})).first().and_then(|id| e.session().find_clip(*id));
@@ -1088,6 +1093,8 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
                 v["clipped"]
             )
         });
+    } else if cmd == tag_mp3::CMD {
+        app.ui.say(crate::localized_format!("Tagged {}", v["path"].as_str().unwrap_or_default()));
     } else if let Some(names) = names("incomplete_samples") {
         // A preset saved without its sampler's audio says so, rather than look complete.
         app.ui.say(crate::localized_format!("Saved without the sampler's sample, which has no audio in this session: {}", names));
@@ -1249,6 +1256,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::MidiInputFilter { .. } => "MIDI Input Filter",
         Dialog::Loop { .. } => "Clip Looping",
         Dialog::ScoreSetup { .. } => "Score Setup",
+        Dialog::TagMp3(_) => "Tag MP3",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
     }
@@ -1576,6 +1584,11 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = params.map(|p| ("clip.loop".into(), p));
                     }
                 }
+                Dialog::TagMp3(form) => {
+                    if let Some(params) = form.show(app, ui, enter) {
+                        action = Some((tag_mp3::CMD.into(), params));
+                    }
+                }
                 Dialog::SaveChanges { then } => {
                     let name = &app.engine.session().name;
                     let revert = then.0 == "session.revert";
@@ -1697,9 +1710,9 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
-            // corrected. A group the command refuses (a name already in use) keeps its form, so what was typed and
-            // ticked can be corrected instead of entered again.
-            return d.floats() || matches!(d, Dialog::Group { .. });
+            // corrected. A group or an MP3 tag the command refuses (a name already in use, a file that is no MP3) keeps its
+            // form, so what was typed and ticked can be corrected instead of entered again.
+            return d.floats() || matches!(d, Dialog::Group { .. } | Dialog::TagMp3(_));
         }
     }
     d.floats()
