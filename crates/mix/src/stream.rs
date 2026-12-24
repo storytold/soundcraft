@@ -1606,19 +1606,19 @@ mod tests {
     /// from the first sample after a punch-out on the fly.
     #[test]
     fn a_clip_behind_a_punch_out_is_read_before_it_is_heard() {
+        // (built anew on each attempt)
         let silent_after = |armed: bool, option: bool, monitor: bool| {
-            let stub = open_streamed_mono(Path::new("take.mxf"), 48_000, 12 * STREAM_BLOCK as u64, |_, n| Ok(vec![0.5; n])).unwrap();
-            let st = streamed(&stub).unwrap();
-            let mut s = Session::default();
-            s.pool.insert(SourceId(7), stub);
-            s.edit.click = false;
-            let t = one_clip_tracks(&mut s, &[(0, 0)])[0];
-            s.edit.set_flag(crate::MONITOR_ARMED_INPUT, option);
-            let track = s.track_mut(t).unwrap();
-            track.playlist_mut().unwrap().clips[0].length = block_offset(12);
-            (track.mixer.record_arm, track.mixer.input_monitor) = (armed, monitor);
-            let player = std::thread::spawn(move || {
-                crate::mark_audio_thread();
+            on_audio_thread(move || {
+                let stub = open_streamed_mono(Path::new("take.mxf"), 48_000, 12 * STREAM_BLOCK as u64, |_, n| Ok(vec![0.5; n])).unwrap();
+                let st = streamed(&stub).unwrap();
+                let mut s = Session::default();
+                s.pool.insert(SourceId(7), stub);
+                s.edit.click = false;
+                let t = one_clip_tracks(&mut s, &[(0, 0)])[0];
+                s.edit.set_flag(crate::MONITOR_ARMED_INPUT, option);
+                let track = s.track_mut(t).unwrap();
+                track.playlist_mut().unwrap().clips[0].length = block_offset(12);
+                (track.mixer.record_arm, track.mixer.input_monitor) = (armed, monitor);
                 let mut eng = crate::MixEngine::new(48_000.0, 512);
                 let mut out = vec![vec![0.0; 512]; 2];
                 (eng.recording, eng.input) = (armed, vec![vec![0.0; 512]]);
@@ -1637,8 +1637,7 @@ mod tests {
                 s.track_mut(t).unwrap().mixer.input_monitor = false;
                 eng.render(&s, punch_out, 512, &mut out);
                 out[0].iter().filter(|v| **v == 0.0).count()
-            });
-            player.join().unwrap()
+            })
         };
         assert_eq!(silent_after(false, false, false), 0, "an unarmed track plays on");
         for (armed, option, monitor) in [(true, false, false), (true, true, false), (false, false, true)] {
