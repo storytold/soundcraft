@@ -148,11 +148,14 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         linked += usize::from(src.media_identity.is_some());
         target.sources.push(src);
     }
-    let mut track_ids = Vec::new();
+    let (mut track_ids, mut renamed) = (Vec::new(), Vec::new());
     for mut track in incoming.tracks {
         track.id = TrackId(target.alloc());
-        track.name = target.unique_track_name(&track.name);
-        let name = track.name.clone();
+        let name = target.unique_track_name(&track.name);
+        if name != track.name {
+            renamed.push(format!("Track {} is renamed to {name}", track.name));
+        }
+        track.name.clone_from(&name);
         for playlist in &mut track.playlists {
             playlist.name = name.clone();
             for clip in &mut playlist.clips {
@@ -166,6 +169,7 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         target.tracks.push(track);
     }
     let mut warnings = built.report.warnings;
+    warnings.append(&mut renamed);
     let (mut markers, mut outside) = (0usize, 0usize);
     // Numbers after the highest one in use, then any free one below it.
     let used: HashSet<u32> = target.markers.iter().map(|m| m.number).collect();

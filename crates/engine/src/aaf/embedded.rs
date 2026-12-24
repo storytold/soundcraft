@@ -10,7 +10,7 @@ use craft_aaf::{
 };
 use level::{Kept, Level, Levels};
 use serde_json::{Value, json};
-use soundcraft_interchange::{HandleReport, Imported, Rational, Report, aaf::mob_urn_from_hex};
+use soundcraft_interchange::{HandleReport, Imported, Rational, Report, aaf::mob_urn_from_hex, shorten_names};
 use soundcraft_model::{
     ChannelFormat, Clip, ClipId, Fade, FadeShape, FileFormat, MAX_COMMENT_CHARS, MAX_NAME_CHARS, MarkerId, MarkerKind, MemoryLocation, Session,
     Source, SourceAudio, SourceId, Track, TrackId, TrackKind,
@@ -585,7 +585,8 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
         ));
     }
     // All selected edits and the aggregate pool size are checked; no audio has been read yet.
-    let Builder { session, sources, handles, .. } = builder;
+    let Builder { mut session, sources, handles, .. } = builder;
+    shorten_names(&mut session, &mut opened.warnings);
     let Opened { preview, stamp, .. } = opened;
     let read_audio: super::Decode = Box::new(move |incoming: &mut Session| {
         for (index, id) in sources {

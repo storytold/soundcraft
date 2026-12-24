@@ -2,7 +2,7 @@ use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, file_access};
 use soundcraft_interchange::aaf::{AafOptions, MediaError, MediaInfo, MediaResolver, read_aaf, read_turnover_from};
-use soundcraft_model::{ChannelFormat, Session, TrackKind};
+use soundcraft_model::{ChannelFormat, MAX_NAME_CHARS, Session, TrackKind};
 use soundcraft_time::SampleRate;
 use std::{
     io::{Cursor, Read},
@@ -2576,5 +2576,41 @@ fn a_two_frame_marker_at_50_fps_is_a_selection_and_long_text_is_noted() {
     let notice = "Marker names or comments longer than the session allows were shortened (1 occurrences)";
     for said in [&p, &report] {
         assert!(said["warnings"].as_array().unwrap().iter().any(|w| w == notice), "{said}");
+    }
+}
+
+/// Names longer than a session holds are shortened, and a track whose name is taken gets another one. The report
+/// says both.
+#[test]
+fn long_names_and_taken_track_names_import_with_a_notice() {
+    use craft_aaf::model::{CItem, Document};
+    use craft_aaf::time::FrameRate;
+    let long = "n".repeat(MAX_NAME_CHARS + 50);
+    for embedded in [true, false] {
+        let f = DocAaf::new();
+        let mut source = f.source("Kick.wav", 48000, embedded);
+        source.name.clone_from(&long);
+        let mut edit = cut(0, 0, 10);
+        if let CItem::Clip(clip) = &mut edit {
+            clip.name.clone_from(&long);
+        }
+        let mut c = sound_composition(&long, FrameRate::FPS_25, vec![edit]);
+        let mut second = c.tracks[0].clone();
+        second.number = 2;
+        let mut third = second.clone();
+        (third.number, third.name) = (3, long.clone());
+        c.tracks.extend([second, third]);
+        f.write(&Document { compositions: vec![c], sources: vec![source], ..Default::default() });
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        assert_eq!(p["plan"].get("embedded_aaf").is_some(), embedded, "{p}");
+        let r = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2]})).unwrap();
+        let s = e.session();
+        let names: Vec<&str> = s.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["A1", "A1 1", &long[..MAX_NAME_CHARS]]);
+        let kept = s.tracks.iter().flat_map(|t| t.clips()).map(|c| &c.name).chain(s.sources.iter().map(|s| &s.name)).chain([&s.name]);
+        assert!(kept.into_iter().all(|n| long.starts_with(n.as_str()) && n.len() == MAX_NAME_CHARS), "{embedded}");
+        let said = |what: &str| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(what));
+        assert!(said("are shortened") && said("Track A1 is renamed to A1 1"), "{r}");
     }
 }
