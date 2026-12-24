@@ -85,7 +85,7 @@ fn media_folders_chosen_in_preferences_apply_on_ok_and_not_on_cancel() {
         h.state_mut().ui.preferences_page = PreferencesPage::Operation;
         h.state_mut().ui.show_preferences = true;
         h.run_steps(3);
-        for label in ["Enable Media Catalog", "Add Media Folder…", &format!("Prefer {folder}")] {
+        for label in ["Enable Media Catalog", "Add Media Folder…", &format!("Prefer {folder}"), &format!("Record into {folder}")] {
             h.get_by_label(label).scroll_to_me();
             h.run_steps(3);
             h.get_by_label(label).click();
@@ -98,7 +98,7 @@ fn media_folders_chosen_in_preferences_apply_on_ok_and_not_on_cancel() {
         assert_eq!(h.state().engine.media_catalog.enabled, button == "OK");
     }
     let settings = h.state().engine.media_catalog.clone();
-    assert_eq!((settings.folders, settings.preferred), (vec![dir.media()], Some(dir.media())));
+    assert_eq!((settings.folders, settings.preferred, settings.record_to), (vec![dir.media()], Some(dir.media()), Some(dir.media())));
 
     // The preferences file keeps them, and recalling a window layout doesn't change them.
     let saved = serde_json::to_value(&h.state().ui).unwrap();
@@ -117,7 +117,24 @@ fn media_folders_chosen_in_preferences_apply_on_ok_and_not_on_cancel() {
     h.get_by_label("OK").click();
     h.run_steps(3);
     let settings = &h.state().engine.media_catalog;
-    assert!(settings.folders.is_empty() && settings.preferred.is_none());
+    assert!(settings.folders.is_empty() && settings.preferred.is_none() && settings.record_to.is_none());
+}
+
+#[test]
+fn recording_waits_for_its_media_folder_to_be_connected() {
+    let dir = Scratch::new("record-away");
+    let mut h = harness(Services::default());
+    let app = h.state_mut();
+    app.run("media.configure", json!({"enabled": true, "folders": [dir.media()], "record_to": dir.media()})).unwrap();
+    app.run("track.new", json!({"format": "mono"})).unwrap();
+    let track = app.engine.session().tracks[0].id;
+    app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+    std::fs::remove_dir_all(dir.media()).unwrap();
+    app.run("transport.record", json!({})).unwrap();
+    h.run_steps(3);
+    let app = h.state();
+    assert!(app.ui.status.contains(&dir.media().display().to_string()), "{}", app.ui.status);
+    assert!(!app.engine.transport.recording && !dir.media().exists());
 }
 
 #[test]
@@ -175,9 +192,55 @@ fn opening_a_session_looks_for_its_moved_recordings_in_the_background() {
     assert!(!h.state().engine.is_dirty());
     h.get_by_label("Linked Media");
     h.state_mut().run("session.new", json!({})).unwrap();
+    // The search that a new session asks for is over then, so it is the import's own that finds the recording.
+    h.run_steps(1);
     h.state_mut().run("file.import_session_data", json!({"path":session})).unwrap();
     assert!(!online(h.state()));
     settle(&mut h, "imported recording", online);
+}
+
+#[test]
+fn import_audio_copies_its_file_to_the_media_folder_chosen_for_it() {
+    let dir = Scratch::new("import-to");
+    let file = dir.0.join("field.wav");
+    std::fs::rename(dir.take("field.wav"), &file).unwrap();
+    let mut h = harness(Services::default());
+    let ask = |h: &mut Harness<'static, SoundApp>| {
+        let app = h.state_mut();
+        assert!(app.dialogs.open_for_command(&app.engine, "file.import_audio"));
+        if let Some(Dialog::PathPrompt { path, .. }) = &mut app.dialogs.open {
+            *path = file.display().to_string();
+        }
+        h.run_steps(3);
+    };
+    ask(&mut h);
+    assert!(h.query_by_label("Copy to").is_none(), "there is no choice while the catalog is off");
+    configure(&mut h, &dir.media());
+    for chosen in [true, false] {
+        ask(&mut h);
+        if chosen {
+            h.get_by_label("Copy to").click();
+            h.run_steps(3);
+            h.get_by_label(&dir.media().display().to_string()).click();
+            h.run_steps(3);
+            let app = h.state_mut();
+            app.run("session.save", json!({"path":dir.0.join("saved.scraft")})).unwrap();
+            assert!(!app.dialogs.open_for_command(&app.engine, "session.save"));
+            h.run_steps(3);
+        }
+        h.get_by_label("OK").click();
+        let before = h.state().engine.session().sources.len();
+        settle(&mut h, "import", |app| app.engine.session().sources.len() > before);
+        let src = &h.state().engine.session().sources[before];
+        let parent = src.reference.external.then(|| Path::new(&src.path).parent().unwrap().to_owned());
+        assert_eq!(parent, chosen.then(|| dir.media()), "each import is asked anew");
+        assert_eq!(src.name, "field");
+    }
+    // Linking leaves the file where it is, so there is nowhere to copy it to.
+    ask(&mut h);
+    h.get_by_label("Link to the file instead of copying it").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Copy to").is_none());
 }
 
 #[test]
@@ -204,12 +267,36 @@ fn import_audio_links_its_file_only_when_asked() {
 }
 
 #[test]
+fn clearing_record_explicitly_wins_over_an_automation_change() {
+    let dir = Scratch::new("clear-record");
+    let mut h = harness(Services::default());
+    let other = dir.0.join("Other");
+    std::fs::create_dir(&other).unwrap();
+    let config = |folder: &Path| json!({"enabled":true,"folders":[dir.media(),other],"record_to":folder});
+    h.state_mut().run("media.configure", config(&dir.media())).unwrap();
+    h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+    h.state_mut().ui.show_preferences = true;
+    h.run_steps(3);
+    let label = format!("Record into {}", dir.media().display());
+    h.get_by_label(&label).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(&label).focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    h.state_mut().run("media.configure", config(&other)).unwrap();
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.media_catalog.record_to, None);
+}
+
+#[test]
 fn removing_the_old_preferred_folder_keeps_automations_new_preference() {
     let dir = Scratch::new("remove");
     let mut h = harness(Services::default());
     let other = dir.0.join("Other");
     std::fs::create_dir(&other).unwrap();
-    let config = |preferred: &Path| json!({"enabled":true,"folders":[dir.media(),other],"preferred":preferred});
+    let config = |preferred: &Path| json!({"enabled":true,"folders":[dir.media(),other],"preferred":preferred,"record_to":preferred});
     h.state_mut().run("media.configure", config(&dir.media())).unwrap();
     h.state_mut().ui.preferences_page = PreferencesPage::Operation;
     h.state_mut().ui.show_preferences = true;
@@ -227,7 +314,8 @@ fn removing_the_old_preferred_folder_keeps_automations_new_preference() {
     h.run_steps(3);
     let settings = &h.state().engine.media_catalog;
     assert_eq!(settings.folders, vec![other.clone()]);
-    assert_eq!(settings.preferred, Some(other));
+    assert_eq!(settings.preferred, Some(other.clone()));
+    assert_eq!(settings.record_to, Some(other));
 }
 
 #[test]
@@ -280,6 +368,19 @@ fn keyboard_reaches_recordings_on_another_page() {
     }
     settle(&mut h, "link", |app| !app.imports.busy() && !app.engine.session().sources.is_empty());
     assert!(h.state().engine.session().sources[0].path.ends_with("take8.wav"));
+}
+
+#[test]
+fn switching_documents_cancels_a_queued_media_folder_copy() {
+    let dir = Scratch::new("queued-copy");
+    let path = dir.take("original.wav");
+    let mut h = harness(Services::default());
+    configure(&mut h, &dir.media());
+    soundcraft_ui_egui::import::start(h.state_mut(), json!({"path":path,"media_folder":dir.media()}));
+    h.state_mut().run("session.new", json!({})).unwrap();
+    settle(&mut h, "cancelled copy", |app| !app.imports.busy());
+    assert!(h.state().engine.session().sources.is_empty());
+    assert_eq!(std::fs::read_dir(dir.media()).unwrap().count(), 1);
 }
 
 #[test]
