@@ -270,6 +270,63 @@ fn a_trimmed_midi_clip_in_a_group_plays_the_same_notes_wherever_it_starts() {
     }
 }
 
+/// A song with two MIDI clips of a second each that touch, and a note in the first at every tick in `notes`.
+fn two_that_touch(notes: &[i64]) -> (Engine, Vec<ClipId>) {
+    let mut e = Engine::default();
+    let track = e.execute("track.new", &json!({"kind": "midi"})).unwrap()["tracks"][0].clone();
+    let first = e.execute("midi.new_clip", &json!({"track": track, "start": 0, "length": 48_000})).unwrap()["clip"].clone();
+    e.execute("midi.new_clip", &json!({"track": track, "start": 48_000, "length": 48_000})).unwrap();
+    for tick in notes {
+        e.execute("midi.note_add", &json!({"clip": first, "pitch": 60, "start_ticks": tick, "length_ticks": 1})).unwrap();
+    }
+    e.execute("edit.trim_clip", &json!({"clip": first, "end": 48_000})).unwrap();
+    let ids = e.session().tracks[0].clips().iter().map(|c| c.id).collect();
+    (e, ids)
+}
+
+/// Placed between two ticks, a clip's notes count from the nearest one, a few samples away from its start.
+#[test]
+fn midi_clips_that_touch_in_a_group_still_do_between_two_ticks() {
+    // The second time with a note trimmed off right at the edge.
+    for notes in [&[0][..], &[0, 1920]] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.scgrp");
+        let (mut e, ids) = two_that_touch(notes);
+        assert_eq!(played(e.session(), &e.session().tracks[0].clips()[0]), 1);
+        export(&mut e, &path, &ids);
+        for at in 0..50 {
+            let mut n = Engine::default();
+            n.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
+            let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": at})).unwrap();
+            let here = placed(&n, &r);
+            assert!(here[0].end() <= here[1].start, "no overlap at {at}");
+            assert!(notes.len() > 1 || here[0].end() == here[1].start, "they touch at {at}");
+            assert_eq!(played(n.session(), &here[0]), 1, "what was trimmed off stays silent at {at}");
+        }
+    }
+}
+
+/// A track's MIDI delay moves its notes, so it decides which ones a clip has no room for.
+#[test]
+fn an_import_counts_the_notes_that_are_cut_after_the_tracks_midi_delay() {
+    // At half the tempo the first clip has room for 960 ticks.
+    for (tick, delay, cut) in [(1000, 0.0, true), (1000, -960.0, false), (900, 0.0, false), (900, 100.0, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.scgrp");
+        let (mut e, ids) = two_that_touch(&[tick]);
+        export(&mut e, &path, &ids);
+        let mut n = Engine::default();
+        n.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
+        let track = n.execute("track.new", &json!({"kind": "midi", "name": "Here"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let mut s = n.session().clone();
+        s.tracks.iter_mut().find(|t| t.id.0 == track).unwrap().ticks_timebase = false;
+        s.edit.values.insert(format!("rtp.{track}.delay"), delay);
+        n.replace_session(s);
+        let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": track})).unwrap();
+        assert_eq!(r["shortened"].as_u64().unwrap_or(0), u64::from(cut), "a note at {tick} with a delay of {delay}");
+    }
+}
+
 /// How many notes of a MIDI clip start inside it, placed as playback does.
 fn played(s: &Session, c: &Clip) -> usize {
     let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);

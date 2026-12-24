@@ -124,8 +124,9 @@ enum Fit {
 }
 
 /// Gives a MIDI clip of a group at `at` the length its `beats` have here, so the same events are heard, as far as `fit`
-/// lets it. Nothing moves at the same tempo. Returns whether notes at its end are no longer heard.
-fn on_its_beats(c: &mut Clip, beats: Beats, at: Samples, fit: Fit, s: &Session) -> bool {
+/// lets it. Nothing moves at the same tempo. `delay` is the track's MIDI delay in ticks. Returns whether notes at its end
+/// are no longer heard.
+fn on_its_beats(c: &mut Clip, beats: Beats, at: Samples, fit: Fit, delay: i64, s: &Session) -> bool {
     if !beats.is_sound() {
         return false;
     }
@@ -158,7 +159,11 @@ fn on_its_beats(c: &mut Clip, beats: Beats, at: Samples, fit: Fit, s: &Session) 
     // off from `exact`, which only matters to an event in between.
     let ClipContent::Midi { sequence } = &c.content else { return false };
     let mut events = sequence.notes.iter().map(|n| n.start).chain(sequence.ctrls.iter().map(|e| e.tick)).chain(sequence.sysex.iter().map(|e| e.tick));
-    let uncut = if events.any(|tick| (exact.min(on_beat)..exact.max(on_beat)).contains(&plays_at(tick))) { exact } else { on_beat };
+    let uncut = if events.any(|tick| (exact.min(on_beat)..exact.max(on_beat)).contains(&plays_at(soundcraft_mix::delayed_tick(tick, delay)))) {
+        exact
+    } else {
+        on_beat
+    };
     let end = uncut.min(limit);
     let was = c.length.max(1);
     (c.start, c.length) = (start, end.saturating_sub(start).max(1));
@@ -174,7 +179,7 @@ fn on_its_beats(c: &mut Clip, beats: Beats, at: Samples, fit: Fit, s: &Session) 
     }
     let ClipContent::Midi { sequence } = &c.content else { return false };
     // Even on its beats, a clip can give up a part of a tick to the one it touches.
-    sequence.notes.iter().any(|n| (end..uncut).contains(&plays_at(n.start)))
+    sequence.notes.iter().any(|n| (end..uncut).contains(&plays_at(soundcraft_mix::delayed_tick(n.start, delay))))
 }
 
 /// Write the clips `ids` (grouped by track) to `path`. Returns the number of clips written.
@@ -354,6 +359,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
             }
         };
         let target_kind = s.track(target).map(|t| t.kind);
+        let delay = soundcraft_mix::rtp_delay(s, target);
         let on_bars = !with_audio && s.track(target).is_some_and(|t| t.ticks_timebase);
         let mut arrived = Vec::new();
         let mut prepared = Vec::new();
@@ -384,7 +390,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
             if let Some(beats) = beside.ticks.filter(|_| !c.is_audio()) {
                 let next = starts.get(starts.partition_point(|start| *start < c.end())).copied().unwrap_or(Samples::MAX);
                 let fit = if on_bars { Fit::Beats { touches: next == c.end() } } else { Fit::Until(next) };
-                shortened += usize::from(on_its_beats(&mut c, beats, at, fit, s));
+                shortened += usize::from(on_its_beats(&mut c, beats, at, fit, delay, s));
                 end = c.end();
             }
             c.group = Some(group_id);
