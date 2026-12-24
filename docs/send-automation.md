@@ -1,6 +1,6 @@
 # Send pan and mute automation
 
-Last reviewed: 2026-10-14. Last updated: 2026-10-14.
+Last reviewed: 2026-10-14. Last updated: 2026-12-22.
 
 Bus sends read supported `SendPan` and `SendMute` automation during mixing. Pan automation
 covers mono sources sent to ordinary stereo buses. Mute automation gates ordinary bus routes
@@ -55,8 +55,8 @@ A supported mute lane can override the static send mute, including unmuting it. 
 sends, track mute and the existing solo/VCA suppression still take precedence. Pre-fader sends
 tap the signal before the track's mute, so those do not silence them: only the send's own mute
 and its lane do. Pre-fader sends use the existing
-pre-fader buffer, post-fader sends use the existing processed buffer, and send level keeps its
-current reader and timing policy.
+pre-fader buffer, and post-fader sends use the existing processed buffer. The automation of the
+send level is read at every sample too, by the render position, like the automation of the track's volume.
 
 Mute gating preserves the ordinary matrix for mono folds, stereo and supported surround widths.
 Ambisonic routes and non-bus sends keep their existing handling. Main outputs, master processing,
@@ -87,5 +87,6 @@ This contribution is limited to these send readers and bus-routing branches.
 
 ## Revision history
 
+- 2026-12-22: The automation of the send level is read at every sample.
 - 2026-10-14: Document supported bus-send automation, fallback, stereo compatibility and callback-work limits.
 - 2026-10-14: Account for the actual delayed send tap and known upstream bus ages; retain mixed-age timing limits.

@@ -3945,6 +3945,166 @@ fn overlay_draws_the_playback_line_neutral_and_the_record_line_red() {
     assert_eq!(playback_line_colour(true), Some(t.playhead));
 }
 
+/// The demo session with `ruler` as its only ruler.
+fn harness_with_ruler(ruler: &str, commands: &[(&str, serde_json::Value)]) -> Harness<'static, SoundApp> {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec![ruler.into()];
+    for (id, params) in commands {
+        engine.execute(id, params).unwrap();
+    }
+    harness_with(engine)
+}
+
+/// The point of the ruler row `dx` px into the timeline.
+fn ruler_point(h: &Harness<SoundApp>, dx: f32) -> Pos2 {
+    timeline(h).min + vec2(dx, -11.5)
+}
+
+/// A drag along a timebase ruler selects the range it covers, on the grid in Grid mode (#1925).
+#[test]
+fn a_drag_along_a_timebase_ruler_selects_the_range_it_covers() {
+    for (mode, ruler) in [("slip", "min_secs"), ("slip", "timecode2"), ("grid", "bars_beats")] {
+        let mut h = harness_with_ruler(ruler, &[("edit.mode", json!({"mode": mode}))]);
+        let s = h.state().engine.session_arc();
+        let at = |h: &Harness<SoundApp>, dx: f32| super::input::snap(&s, sample_at(&s, timeline(h), ruler_point(h, dx).x));
+        let covered = Range::new(at(&h, 110.0), at(&h, 430.0));
+        for (from, to) in [(110.0, 430.0), (430.0, 110.0)] {
+            h.state_mut().run("edit.select", json!({"start": 0})).unwrap();
+            let (from, to) = (ruler_point(&h, from), ruler_point(&h, to));
+            drag(&mut h, from, to);
+            let edit = &h.state().engine.session().edit;
+            assert_eq!((edit.selection, edit.timeline_selection), (covered, covered), "{ruler} in {mode} mode, {from} to {to}");
+            assert_eq!(edit.selected_tracks, s.edit.selected_tracks, "the selected tracks stay");
+        }
+    }
+}
+
+/// egui takes a press held for most of a second as a drag; on a timebase ruler it still locates.
+#[test]
+fn a_press_on_a_timebase_ruler_locates_however_long_it_is_held() {
+    let mut h = harness_with_ruler("min_secs", &[]);
+    for (held, dx) in [(0, 110.0), (90, 430.0)] {
+        let p = ruler_point(&h, dx);
+        let at = sample_at(h.state().engine.session(), timeline(&h), p.x);
+        h.hover_at(p);
+        h.drag_at(p);
+        h.run_steps(held);
+        h.drop_at(p);
+        h.step();
+        let edit = &h.state().engine.session().edit;
+        assert_eq!((edit.playhead, edit.selection), (at, Range::point(at)), "held for {held} frames");
+    }
+}
+
+/// Escape stops a drag along a timebase ruler where it is: a release after it, or in the same frame, changes nothing.
+#[test]
+fn escape_during_a_drag_along_a_timebase_ruler_keeps_the_range_last_shown() {
+    for same_frame in [false, true] {
+        let mut h = harness_with_ruler("min_secs", &[]);
+        let [from, to, beyond] = [110.0, 430.0, 520.0].map(|dx| ruler_point(&h, dx));
+        h.hover_at(from);
+        h.drag_at(from);
+        h.hover_at(to);
+        h.step();
+        let shown = h.state().engine.session().edit.clone();
+        assert!(shown.selection.start < shown.selection.end, "the drag selects a range");
+        let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let release =
+            egui::Event::PointerButton { pos: beyond, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+        h.input_mut().events.push(escape);
+        if !same_frame {
+            h.step();
+        }
+        h.input_mut().events.extend([egui::Event::PointerMoved(beyond), release]);
+        h.run_steps(2);
+        let edit = &h.state().engine.session().edit;
+        assert_eq!((edit.selection, edit.playhead), (shown.selection, shown.playhead), "in the frame of the release: {same_frame}");
+    }
+}
+
+/// A move in the same input as the release does not move where the drag ends, and a drag over the range already selected
+/// still selects it: the clips selected before it are let go.
+#[test]
+fn a_drag_along_a_timebase_ruler_ends_where_the_button_came_up() {
+    let clip = soundcraft_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].id;
+    let mut h = harness_with_ruler("min_secs", &[]);
+    let [from, to, beyond] = [110.0, 430.0, 520.0].map(|dx| ruler_point(&h, dx));
+    let s = h.state().engine.session_arc();
+    let covered = Range::new(sample_at(&s, timeline(&h), from.x), sample_at(&s, timeline(&h), to.x));
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(to);
+    h.step();
+    assert_eq!(h.state().engine.session().edit.selection, covered, "the drag shows the range");
+    h.state_mut().engine.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
+    let release = egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.extend([release, egui::Event::PointerMoved(beyond)]);
+    h.run_steps(2);
+    let edit = &h.state().engine.session().edit;
+    assert_eq!(edit.selection, covered, "the range ends where the button came up");
+    assert!(edit.selected_clips.is_empty(), "the range selection lets the clips go: {:?}", edit.selected_clips);
+}
+
+/// A click locates where the button came up, not where the pointer moved to in the same input after it.
+#[test]
+fn a_click_on_a_timebase_ruler_locates_where_the_button_came_up() {
+    let mut h = harness_with_ruler("min_secs", &[]);
+    let [at, beyond] = [110.0, 520.0].map(|dx| ruler_point(&h, dx));
+    let expected = sample_at(h.state().engine.session(), timeline(&h), at.x);
+    h.hover_at(at);
+    h.drag_at(at);
+    h.step();
+    let release = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.extend([release, egui::Event::PointerMoved(beyond)]);
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().edit.playhead, expected);
+}
+
+/// A session that replaces the one a drag began in ends the drag: its anchor is not a place in the new session.
+#[test]
+fn a_session_replaced_during_a_drag_along_a_timebase_ruler_ends_the_drag() {
+    let mut h = harness_with_ruler("min_secs", &[]);
+    let [from, to, beyond] = [110.0, 430.0, 520.0].map(|dx| ruler_point(&h, dx));
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(to);
+    h.step();
+    assert!(!h.state().engine.session().edit.selection.is_empty(), "the drag selects a range");
+    h.state_mut().doc_epoch += 1;
+    h.state_mut().engine.execute("edit.select", &json!({"start": 0})).unwrap();
+    h.hover_at(beyond);
+    h.step();
+    h.drop_at(beyond);
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(0), "the old anchor writes nothing in the new session");
+}
+
+/// Unlinked, a drag along a ruler leaves what is selected for editing alone, and the ruler marks the range it set (#1925).
+#[test]
+fn an_unlinked_drag_along_a_timebase_ruler_sets_only_the_timeline_selection() {
+    let _palette = crate::theme::lock_test_palette();
+    let clip = soundcraft_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].id;
+    let commands = [("edit.select", json!({"clips": [clip.0]})), ("options.link_timeline_edit", json!({"value": false}))];
+    let mut h = harness_with_ruler("min_secs", &commands);
+    let before = h.state().engine.session().edit.clone();
+    let (from, to) = (ruler_point(&h, 110.0), ruler_point(&h, 430.0));
+    drag(&mut h, from, to);
+    h.run_steps(2);
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    assert_eq!(s.edit.timeline_selection, Range::new(sample_at(s, tl, from.x), sample_at(s, tl, to.x)));
+    assert_eq!((s.edit.selection, &s.edit.selected_clips), (before.selection, &before.selected_clips), "the edit selection stays");
+    let shapes: Vec<Shape> = h.output().shapes.iter().map(|c| c.shape.clone()).collect();
+    let marked: Vec<_> = fills(&shapes)
+        .into_iter()
+        .filter(|(c, _)| *c == Tokens::current().accent)
+        .map(|piece| extent(&[piece]))
+        .filter(|(_, _, top, bottom)| (*top..=*bottom).contains(&from.y))
+        .collect();
+    let (start, end) = (x_of(s, tl, s.edit.timeline_selection.start), x_of(s, tl, s.edit.timeline_selection.end));
+    assert!(marked.iter().any(|(_, right, ..)| (right - start).abs() < 0.01), "no marker at the start, {start}: {marked:?}");
+    assert!(marked.iter().any(|(left, ..)| (left - end).abs() < 0.01), "no marker at the end, {end}: {marked:?}");
+}
+
 #[test]
 fn alt_click_on_a_marker_deletes_it() {
     let mut engine = soundcraft_engine::demo::demo_engine();

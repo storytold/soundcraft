@@ -39,7 +39,7 @@ fn instrument(h: &Harness<'_, SoundApp>, track: &str) -> Option<Insert> {
 }
 
 fn instrument_slot(h: &Harness<'_, SoundApp>, track: &str) -> Rect {
-    h.get_by_label(&format!("Instrument for {track}")).rect()
+    h.get_by_label_contains(&format!("Instrument for {track}")).rect()
 }
 
 fn insert_slot(h: &Harness<'_, SoundApp>, track: &str) -> Rect {
@@ -117,7 +117,7 @@ fn the_instrument_menu_moves_and_copies_without_a_drag() {
     let mut h = mix();
     let synth = instrument(&h, "Keys");
     for (item, copy) in [("Copy to", true), ("Move to", false)] {
-        h.get_by_label("Instrument for Keys").click_secondary();
+        h.get_by_label_contains("Instrument for Keys").click_secondary();
         h.run_steps(2);
         h.get_by_label(item).hover();
         h.run_steps(2);
@@ -141,7 +141,7 @@ fn an_instrument_goes_to_a_midi_strip_and_back() {
     h.state_mut().run("track.new", json!({"count": 1, "name": "Seq", "kind": "midi"})).unwrap();
     h.run_steps(4);
     let synth = instrument(&h, "Keys");
-    h.get_by_label("Instrument for Keys").click_secondary();
+    h.get_by_label_contains("Instrument for Keys").click_secondary();
     h.run_steps(2);
     let named = |h: &Harness<'_, SoundApp>, track: &str| h.query_all_by_label(track).count();
     let audio_before = named(&h, "Vox");
@@ -241,7 +241,7 @@ fn an_unknown_instrument_still_has_move_to() {
     let keys = h.state().engine.session().track_by_name("Keys").unwrap().id;
     h.state_mut().engine.session_mut().track_mut(keys).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.not-installed"));
     h.run_steps(2);
-    h.get_by_label("Instrument for Keys").click_secondary();
+    h.get_by_label_contains("Instrument for Keys").click_secondary();
     h.run_steps(2);
     assert!(h.query_by_label("Move to").is_some() && h.query_by_label("Copy to").is_some());
 }

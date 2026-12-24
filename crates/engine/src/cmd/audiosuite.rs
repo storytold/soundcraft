@@ -119,9 +119,11 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         if !clip.is_audio() {
             continue;
         }
-        // Render a copy without the clip's fades so they stay editable.
+        // Render a copy without the clip's fades so they stay editable, and not muted: a muted
+        // clip stays muted, but its audio must not become silence.
         let mut tmp = e.session().clone();
         if let Some(c) = tmp.find_clip_mut(id) {
+            c.muted = false;
             c.fade_in = Default::default();
             c.fade_out = Default::default();
             if keeps_gain {

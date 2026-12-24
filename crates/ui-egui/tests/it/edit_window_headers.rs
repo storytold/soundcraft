@@ -658,6 +658,19 @@ fn alt_click_on_the_io_readouts_resets_volume_and_pan() {
 }
 
 #[test]
+fn alt_click_shows_unity_on_a_stopped_read_track_already_stored_at_unity() {
+    let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
+    h.state_mut().run("mix.volume", json!({"track": id.0, "db": 0.0})).unwrap();
+    h.state_mut().run("mix.automation_mode", json!({"track": id.0, "mode": "read"})).unwrap();
+    h.state_mut().run("automation.set_point", json!({"track": id.0, "param": "volume", "at": 0, "value": -12.0})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Kick volume -12.0").is_some());
+    press(&mut h, vol_at(row), PointerButton::Primary, ALT);
+    assert!(h.query_by_label("Kick volume 0.0").is_some());
+    assert_eq!(kick(&h).lane(&AutoParam::Volume).unwrap().value_at(0, 0.0), -12.0);
+}
+
+#[test]
 fn alt_click_on_a_stereo_tracks_pan_resets_both_panners_in_one_step() {
     let (mut h, id, row) = harness("Pad", "medium", "view.edit_io");
     for (index, pan) in [(0, -0.25), (1, 0.75)] {
@@ -818,7 +831,8 @@ fn the_instruments_column_has_a_slot_on_every_track_that_can_have_an_instrument(
     app.engine.session_mut().track_mut(bass).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
     let (h, ..) = header_harness(app, "Keys", "medium", "view.edit_instruments");
     let slots = ["Instrument for Keys", "Instrument for Seq", "Instrument for Bass", "Insert A for Bass", "Instrument for Vox", "Insert A for Vox"];
-    let shown: Vec<_> = slots.into_iter().filter(|slot| h.query_by_label(slot).is_some()).collect();
+    // A filled slot's name starts with its plugin's name, so the slots are found by the end of it.
+    let shown: Vec<_> = slots.into_iter().filter(|slot| h.query_all_by_label_contains(slot).next().is_some()).collect();
     assert_eq!(shown, ["Instrument for Keys", "Instrument for Seq", "Insert A for Bass"]);
 }
 

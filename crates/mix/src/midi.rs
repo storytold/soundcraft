@@ -59,73 +59,118 @@ pub(crate) fn schedule_notes(
     let offset = midi_offset(s, t);
     let pos = pos.saturating_sub(offset);
     let end = pos.saturating_add(frames as i64);
-    for clip in t.clips() {
-        if clip.muted {
-            continue;
-        }
-        let ClipContent::Midi { sequence } = &clip.content else { continue };
-        // A note-off clamped to the clip end falls on the first sample after the
-        // clip, so a block starting exactly there still releases its notes.
-        if !clip.range().overlaps(&Range { start: pos, end }) && clip.end() != pos {
-            continue;
-        }
-        let base = s.tempo.samples_to_ticks(clip.start, sr);
-        // MIDI Real-Time Properties (non-destructive velocity/transpose/duration/delay).
-        let rtp = |name: &str, d: f64| Key::new(format_args!("rtp.{}.{name}", t.id.0)).map_or(d, |k| s.edit.value(k.as_str(), d));
-        let (dv, dp, dur) = if s.edit.values.is_empty() {
-            (0i64, 0i64, 1.0f64)
-        } else {
-            (
-                rtp("velocity", 0.0).clamp(-127.0, 127.0) as i64,
-                rtp("transpose", 0.0).clamp(-127.0, 127.0) as i64,
-                rtp("duration", 100.0).clamp(1.0, 1000.0) / 100.0,
-            )
-        };
-        let delay = rtp_delay(s, t.id);
-        // The block in clip ticks, one tick wider on each side so rounding never drops an event.
-        let near = s.tempo.samples_to_ticks(pos, sr).saturating_sub(base).saturating_sub(1)
-            ..=s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_add(1);
-        for n0 in &sequence.notes {
-            let mut n = *n0;
-            n.velocity = (i64::from(n.velocity) + dv).clamp(1, 127) as u8;
-            n.pitch = (i64::from(n.pitch) + dp).clamp(0, 127) as u8;
-            n.length = ((n.length as f64 * dur) as i64).max(1);
-            n.start = delayed_tick(n.start, delay);
-            // A note whose on and off both fall outside the block sends nothing: skip it before
-            // converting its positions, so a long sequence costs a comparison per note per block.
-            if n.start > *near.end() || n.start.saturating_add(n.length) < *near.start() {
+    // Passes over all the clips on one sample, so overlapping clips keep the order too:
+    // note-offs, then controllers and Program Change, then note-ons. An instrument reads a
+    // controller when a note starts, so it must come first; before a note-off it would be applied
+    // to the note it is about to release (a pedal down would sustain it). A last pass sends the
+    // pedal down that falls on the end tick of a note struck and released on one sample.
+    for pass in 0..4 {
+        for clip in t.clips() {
+            if clip.muted {
                 continue;
             }
-            let on = s.tempo.tick_to_samples(base.saturating_add(n.start), sr);
-            let off = s.tempo.tick_to_samples(base.saturating_add(n.start).saturating_add(n.length), sr).min(clip.end());
-            if on >= clip.end() {
+            let ClipContent::Midi { sequence } = &clip.content else { continue };
+            // A note-off clamped to the clip end falls on the first sample after the
+            // clip, so a block starting exactly there still releases its notes.
+            if !clip.range().overlaps(&Range { start: pos, end }) && clip.end() != pos {
                 continue;
             }
-            if (on >= pos && on < end) || (chase && on < pos && off > pos) {
-                inst.plugin.note_on(usize::try_from(on - pos).unwrap_or(0), n.pitch, n.velocity);
-                if !held.contains(&n.pitch) && held.len() < 128 {
-                    held.push(n.pitch);
+            let base = s.tempo.samples_to_ticks(clip.start, sr);
+            // MIDI Real-Time Properties (non-destructive velocity/transpose/duration/delay).
+            let rtp = |name: &str, d: f64| Key::new(format_args!("rtp.{}.{name}", t.id.0)).map_or(d, |k| s.edit.value(k.as_str(), d));
+            let (dv, dp, dur) = if s.edit.values.is_empty() {
+                (0i64, 0i64, 1.0f64)
+            } else {
+                (
+                    rtp("velocity", 0.0).clamp(-127.0, 127.0) as i64,
+                    rtp("transpose", 0.0).clamp(-127.0, 127.0) as i64,
+                    rtp("duration", 100.0).clamp(1.0, 1000.0) / 100.0,
+                )
+            };
+            let delay = rtp_delay(s, t.id);
+            // The block in clip ticks, one tick wider on each side so rounding never drops an event.
+            let near = s.tempo.samples_to_ticks(pos, sr).saturating_sub(base).saturating_sub(1)
+                ..=s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_add(1);
+            if pass == 1 || pass == 3 {
+                // Whether the clips of the track have a note struck and released on one sample
+                // (see `instant` below) that ends at the tick `abs` (ticks from the session start).
+                let ends_instant_note = |abs: i64| {
+                    t.clips().iter().filter(|c| !c.muted).any(|c| {
+                        let ClipContent::Midi { sequence } = &c.content else { return false };
+                        let cbase = s.tempo.samples_to_ticks(c.start, sr);
+                        sequence.notes.iter().any(|n| {
+                            let start = cbase.saturating_add(delayed_tick(n.start, delay));
+                            let stop = start.saturating_add(((n.length as f64 * dur) as i64).max(1));
+                            start < abs
+                                && abs <= stop
+                                && s.tempo.tick_to_samples(start, sr) < c.end()
+                                && s.tempo.tick_to_samples(stop, sr).min(c.end()) <= s.tempo.tick_to_samples(start, sr)
+                        })
+                    })
+                };
+                // Events before tick 0 are what a start trim hid: they don't play.
+                for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
+                    let tick = delayed_tick(c.tick, delay);
+                    if !near.contains(&tick) {
+                        continue;
+                    }
+                    // A pedal down on the tick where such a note ends comes after the note's
+                    // note-off (pass 3), not before its note-on: the pedal must not sustain it.
+                    let pedal_down = matches!(c.kind, CtrlKind::Cc(64)) && c.value >= 64;
+                    if (pass == 3) != (pedal_down && ends_instant_note(base.saturating_add(tick))) {
+                        continue;
+                    }
+                    let at = s.tempo.tick_to_samples(base.saturating_add(tick), sr);
+                    if at >= pos && at < end && at < clip.end() {
+                        inst.plugin.midi(usize::try_from(at - pos).unwrap_or(0), ctrl_message(c.kind, c.value, dp));
+                    }
                 }
-            }
-            if off >= pos && off < end {
-                let at = usize::try_from(off - pos).unwrap_or(0);
-                if live.holds(n.pitch) {
-                    live.clip_off_held_back(n.pitch, at);
-                } else {
-                    inst.plugin.note_off(at, n.pitch);
-                }
-                held.retain(|p| *p != n.pitch);
-            }
-        }
-        // Events before tick 0 are what a start trim hid: they don't play.
-        for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
-            let tick = delayed_tick(c.tick, delay);
-            if !near.contains(&tick) {
                 continue;
             }
-            let at = s.tempo.tick_to_samples(base.saturating_add(tick), sr);
-            if at >= pos && at < end && at < clip.end() {
-                inst.plugin.midi(usize::try_from(at - pos).unwrap_or(0), ctrl_message(c.kind, c.value, dp));
+            for n0 in &sequence.notes {
+                let mut n = *n0;
+                n.velocity = (i64::from(n.velocity) + dv).clamp(1, 127) as u8;
+                n.pitch = (i64::from(n.pitch) + dp).clamp(0, 127) as u8;
+                n.length = ((n.length as f64 * dur) as i64).max(1);
+                n.start = delayed_tick(n.start, delay);
+                // A note whose on and off both fall outside the block sends nothing: skip it before
+                // converting its positions, so a long sequence costs a comparison per note per block.
+                if n.start > *near.end() || n.start.saturating_add(n.length) < *near.start() {
+                    continue;
+                }
+                let on = s.tempo.tick_to_samples(base.saturating_add(n.start), sr);
+                let off = s.tempo.tick_to_samples(base.saturating_add(n.start).saturating_add(n.length), sr).min(clip.end());
+                if on >= clip.end() {
+                    continue;
+                }
+                // A note whose ends round to one sample (a high tempo at a low sample rate) is
+                // struck and released together in the note-on pass: its note-off cannot come
+                // first, or the note would stay held.
+                let instant = off <= on;
+                let off_here = off >= pos && off < end;
+                if pass == 2 && ((on >= pos && on < end) || (chase && on < pos && off > pos)) {
+                    let at = usize::try_from(on - pos).unwrap_or(0);
+                    inst.plugin.note_on(at, n.pitch, n.velocity);
+                    if instant {
+                        if live.holds(n.pitch) {
+                            live.clip_off_held_back(n.pitch, at);
+                        } else {
+                            inst.plugin.note_off(at, n.pitch);
+                        }
+                    } else if !off_here && !held.contains(&n.pitch) && held.len() < 128 {
+                        // A note that also ends in this block is not held past it.
+                        held.push(n.pitch);
+                    }
+                }
+                if pass == 0 && off_here && !instant {
+                    let at = usize::try_from(off - pos).unwrap_or(0);
+                    if live.holds(n.pitch) {
+                        live.clip_off_held_back(n.pitch, at);
+                    } else {
+                        inst.plugin.note_off(at, n.pitch);
+                    }
+                    held.retain(|p| *p != n.pitch);
+                }
             }
         }
     }

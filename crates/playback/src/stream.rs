@@ -174,7 +174,7 @@ pub(crate) fn open_device(
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
     let (config, format, range) = match pick_output_config(&configs, &rates, want_ch) {
         Some((mut c, buffers, format)) => {
-            c.buffer_size = devices::buffer_size(cfg.buffer_size, &buffers);
+            c.buffer_size = devices::buffer_size(devices::runnable_buffer(&device, cfg.buffer_size, c.sample_rate), &buffers);
             (c, format, devices::buffer_range(&buffers))
         }
         None => {
@@ -194,7 +194,8 @@ pub(crate) fn open_device(
                     .ok_or_else(|| format!("unsupported device sample format {format:?}"))?
             };
             let mut stream_config = c.config();
-            stream_config.buffer_size = devices::buffer_size(cfg.buffer_size, c.buffer_size());
+            let want = devices::runnable_buffer(&device, cfg.buffer_size, c.sample_rate());
+            stream_config.buffer_size = devices::buffer_size(want, c.buffer_size());
             (stream_config, c.sample_format(), devices::buffer_range(c.buffer_size()))
         }
     };

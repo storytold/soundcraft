@@ -91,9 +91,10 @@ pub use midi::{
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 
 pub(crate) use edit::remember_selection;
+pub use mix::{route_to_track_destinations, route_to_track_refusal};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
-pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes};
+pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -143,12 +144,15 @@ impl CommandSpec {
     }
 }
 
-/// `cmd!(id, label, [menu…], shortcut, params, enabled, run)`; `query`/`noundo`/`view` variants.
+/// `cmd!(id, label, [menu…], shortcut, params, enabled, run)`; `query`/`noundo`/`view`/`live`
+/// variants. A `live` command changes runtime state beside the document (an audition), so it is
+/// neither journaled nor undone.
 #[macro_export]
 macro_rules! cmd {
     (query $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
     (noundo $($t:tt)*) => { $crate::cmd!(@spec true, false, false; $($t)*) };
     (view $($t:tt)*) => { $crate::cmd!(@spec false, false, true; $($t)*) };
+    (live $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
     (@spec $journal:literal, $undoable:literal, $view:literal; $id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
         $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $run, journal: $journal, undoable: $undoable, view: $view }
     };
@@ -261,17 +265,21 @@ pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
 }
 
 pub(crate) fn validate_automation_target(e: &Engine, cmd: &str, tracks: &[TrackId], param: &soundcraft_model::AutoParam) -> Result<()> {
-    let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return Ok(()) };
     for t in tracks {
-        let Some(tr) = e.session().track(*t) else { continue };
-        let Some(ins) = soundcraft_model::TrackPlugins::plugin_at(tr, *slot) else { continue };
-        let Some(info) = clap::plugin_info(&ins.plugin) else { continue };
-        let Some(pi) = info.param(param) else { continue };
-        if !pi.automatable {
-            return Err(bad(cmd, format!("{} parameter `{param}` is not automatable", info.name)));
+        if let Some((plugin, id)) = e.session().track(*t).and_then(|tr| not_automatable(tr, param)) {
+            return Err(bad(cmd, format!("{plugin} parameter `{id}` is not automatable")));
         }
     }
     Ok(())
+}
+
+/// The name of the plug-in in `param`'s slot on `track` and the parameter's id, when that plug-in
+/// marks the parameter as not automatable.
+pub(crate) fn not_automatable<'a>(track: &soundcraft_model::Track, param: &'a soundcraft_model::AutoParam) -> Option<(&'static str, &'a str)> {
+    let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return None };
+    let ins = soundcraft_model::TrackPlugins::plugin_at(track, *slot)?;
+    let info = clap::plugin_info(&ins.plugin)?;
+    (!info.param(param)?.automatable).then_some((info.name, param.as_str()))
 }
 
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {

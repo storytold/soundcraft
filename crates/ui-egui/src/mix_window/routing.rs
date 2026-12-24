@@ -85,6 +85,41 @@ pub(crate) fn input_name(app: &SoundApp, track: &Track) -> String {
     }
 }
 
+/// The Track submenu of an output or send menu: the tracks `source` can feed through a bus
+/// (`track.route_to_track`). Returns the picked track. With none to offer it is shown disabled,
+/// with the reason on hover.
+pub(crate) fn track_submenu(app: &SoundApp, ui: &mut Ui, source: TrackId) -> Option<TrackId> {
+    let destinations = track_destinations(app.engine.session(), source);
+    let label = crate::localization::text("Track");
+    if destinations.is_empty() {
+        ui.add_enabled(false, egui::Button::new(label)).on_disabled_hover_text(crate::localization::text(
+            "No Aux Input or Routing Folder track on a bus or no input that can take this track without a loop",
+        ));
+        return None;
+    }
+    let mut picked = None;
+    // A long list scrolls, as the bus lists do, rather than run off the screen.
+    let track = ui.menu_button(label, |ui| {
+        egui::ScrollArea::vertical().id_salt(("track-destinations", source.0)).max_height(420.0).show(ui, |ui| {
+            for (d, name) in &destinations {
+                if ui.button(name).clicked() {
+                    picked = Some(*d);
+                    ui.close();
+                }
+            }
+        });
+    });
+    ui.ctx().accesskit_node_builder(track.response.id, |node| {
+        node.set_expanded(track.inner.is_some());
+    });
+    picked
+}
+
+/// The tracks `source` can be routed into through a bus, with their names, in track order.
+fn track_destinations(s: &soundcraft_model::Session, source: TrackId) -> Vec<(TrackId, String)> {
+    soundcraft_engine::cmd::route_to_track_destinations(s, source).into_iter().filter_map(|d| s.track(d).map(|t| (d, t.name.clone()))).collect()
+}
+
 /// The input or output menu under `resp`. It closes only on a click outside, so its bus search
 /// field can be typed in.
 pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId, input: bool) {
@@ -128,7 +163,8 @@ fn path_row(ui: &mut Ui, label: &str, used: bool, draw: impl FnOnce(&mut Ui, egu
 }
 
 /// Input or output menu: no route and buses on both, plus the main output (outputs) or inputs 1-8
-/// (inputs). Its search field takes typing at once and finds any of them, not just the buses.
+/// (inputs), and on outputs the Track submenu. Its search field takes typing at once and finds any of them, not just
+/// the buses: the tracks an output can go into show as "Track: name" rows.
 fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     let key = if input { "input" } else { "output" };
     let cmd = if input { "track.input" } else { "track.output" };
@@ -149,10 +185,23 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         let fixed = fixed.iter().map(|(label, value)| (label, value, used_paths.contains(value)));
         let visible: Vec<(&String, &String, bool)> =
             fixed.chain(busses.iter().map(|b| (b, b, used_busses.contains(b)))).filter(|(l, ..)| search.matches(l)).collect();
-        let picked =
-            search.rows(ui, visible.len(), 420.0, |ui, i, highlighted| visible.get(i).is_some_and(|(l, _, used)| row(ui, highlighted, l, *used)));
+        // The tracks the output can go into through a bus, found by name like the rest.
+        let tracks: Vec<(TrackId, String)> = if input {
+            Vec::new()
+        } else {
+            track_destinations(app.engine.session(), id).into_iter().filter(|(_, name)| search.matches(name)).collect()
+        };
+        let track_label = crate::localization::text("Track");
+        let rows = visible.len() + tracks.len();
+        let picked = search.rows(ui, rows, 420.0, |ui, i, highlighted| match visible.get(i) {
+            Some((l, _, used)) => row(ui, highlighted, l, *used),
+            None => tracks.get(i - visible.len()).is_some_and(|(_, name)| row(ui, highlighted, &format!("{track_label}: {name}"), false)),
+        });
         if let Some((_, value, _)) = picked.and_then(|i| visible.get(i)) {
             let _ = app.run(cmd, json!({"track": id.0, key: value}));
+            ui.close();
+        } else if let Some((destination, _)) = picked.and_then(|i| tracks.get(i.checked_sub(visible.len())?)) {
+            let _ = app.run("track.route_to_track", json!({"track": id.0, "destination": destination.0}));
             ui.close();
         }
         return;
@@ -195,6 +244,10 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         let _ = app.run(cmd, json!({"track": id.0, key: value}));
         ui.close();
         return;
+    }
+    if !input && let Some(destination) = track_submenu(app, ui, id) {
+        let _ = app.run("track.route_to_track", json!({"track": id.0, "destination": destination.0}));
+        ui.close();
     }
     if ui.button(crate::localization::text("new bus...")).clicked() {
         let mut n = busses.len() + 1;

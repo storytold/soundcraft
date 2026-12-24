@@ -38,6 +38,7 @@ fn cargo_command(mut command: Command, args: &[&str]) -> Result<(), String> {
 /// Layer table: crate name (minus `soundcraft-`) → layer. Apps and xtask are exempt.
 const LAYERS: &[(&str, u8)] = &[
     ("time", 0),
+    ("ltc", 1),
     ("midi", 0),
     ("video", 0),
     ("dsp", 1),
@@ -138,6 +139,7 @@ fn parity() -> Result<(), String> {
 /// Crates that must compile for the web.
 const WASM: &[&str] = &[
     "soundcraft-time",
+    "soundcraft-ltc",
     "soundcraft-midi",
     "soundcraft-video",
     "soundcraft-dsp",

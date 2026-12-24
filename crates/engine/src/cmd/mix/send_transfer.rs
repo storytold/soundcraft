@@ -3,7 +3,7 @@
 
 use super::{Engine, Result, TrackId, Value, bad, json, slot_of, track_param, track_slot};
 use soundcraft_model::{AutoParam, AutomationLane, BusId, Route, SEND_SLOTS, Session};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Moves (or copies) a send to another send slot. It keeps its destination, level, pan, pre/post
 /// and mute, and its automation lanes (keyed by slot) go with it; whatever the slot held is
@@ -99,11 +99,39 @@ fn view_id(a: &AutoParam) -> String {
     format!("send_{}_{what}", char::from(b'a'.saturating_add(send_of(a).unwrap_or(0))))
 }
 
+/// Every bus for which [`feeds`] (with no send left out) is true for `track`, found in one pass over the tracks: the
+/// busses `track` reads, then backwards the input bus of each reader whose output or a send writes a bus already found.
+pub(super) fn busses_feeding(s: &Session, track: TrackId) -> HashSet<BusId> {
+    // Each bus a track writes to, with the input busses of the reading tracks that write to it.
+    let mut readers_into: HashMap<BusId, Vec<BusId>> = HashMap::new();
+    let mut found = HashSet::new();
+    let mut todo = Vec::new();
+    for tr in s.tracks.iter().filter(|tr| soundcraft_mix::reads_bus(tr)) {
+        let Route::Bus(input) = tr.mixer.input else { continue };
+        if tr.id == track && found.insert(input) {
+            todo.push(input);
+        }
+        for r in std::iter::once(&tr.mixer.output).chain(tr.mixer.sends.iter().flatten().map(|x| &x.target)) {
+            if let Route::Bus(written) = r {
+                readers_into.entry(*written).or_default().push(input);
+            }
+        }
+    }
+    while let Some(b) = todo.pop() {
+        for &input in readers_into.get(&b).into_iter().flatten() {
+            if found.insert(input) {
+                todo.push(input);
+            }
+        }
+    }
+    found
+}
+
 /// Whether audio sent to `bus` reaches `track`: through an aux or folder track that reads the bus
 /// as its input (no other kind reads one) and
 /// whose output or sends write another bus, and so on. `leaving` is a send not counted (one being
 /// moved off its slot).
-fn feeds(s: &Session, bus: BusId, track: TrackId, leaving: Option<(TrackId, usize)>) -> bool {
+pub(super) fn feeds(s: &Session, bus: BusId, track: TrackId, leaving: Option<(TrackId, usize)>) -> bool {
     let mut seen = HashSet::new();
     let mut todo = vec![bus];
     while let Some(b) = todo.pop() {

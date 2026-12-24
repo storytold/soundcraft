@@ -163,7 +163,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Where the first release that left no button down was, if that is in this input. A drag goes on while any button is down,
 /// so another one may have been clicked before, and any of them pressed after.
-fn released_at(ctx: &egui::Context) -> Option<Pos2> {
+pub(super) fn released_at(ctx: &egui::Context) -> Option<Pos2> {
     use egui::PointerButton::{Extra1, Extra2, Middle, Primary, Secondary};
     ctx.input(|i| {
         // Back from the end of the input, with how many buttons are down there.
@@ -506,7 +506,7 @@ impl DragPlan {
 
 /// Where each moving clip of `plan` lands when dragged by `delta`: its id, the track it goes to
 /// and its new start, as `edit.move_clips` places it, or its copy with `copy` (in Shuffle, on the
-/// target track's nearest slot; elsewhere no further left than takes the earliest clip to zero).
+/// target track's nearest slot; elsewhere no further left than takes the earliest clip to zero, and straight up or down no change in time).
 /// Empty when the clips cannot land on the target.
 pub(super) fn move_landings(plan: &DragPlan, delta: Samples, copy: bool) -> Vec<(ClipId, TrackId, Samples)> {
     let Some(dest) = &plan.dest else { return Vec::new() };
@@ -515,7 +515,7 @@ pub(super) fn move_landings(plan: &DragPlan, delta: Samples, copy: bool) -> Vec<
     if delta == 0 && dest.is_empty() {
         return plan.moving.iter().map(|clip| (clip.id, clip.track, clip.start)).collect();
     }
-    let delta = plan.floor.map_or(delta, |first| delta.max(first.saturating_neg()));
+    let delta = plan.floor.map_or(delta, |first| ops::limited_shift(delta, first));
     plan.moving
         .iter()
         .map(|clip| {
@@ -642,5 +642,28 @@ pub(super) fn spot_or_run(app: &mut SoundApp, spot: Option<Spot>) {
         app.dialogs.set(Dialog::Spot(spot));
     } else if let Some((id, params)) = spot.command(app.engine.session()) {
         let _ = app.run(&id, params);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use soundcraft_model::{Clip, SourceId};
+
+    /// The outline of a clip dragged straight down shows it where the drop puts it, also when it starts before 0.
+    #[test]
+    fn a_straight_drag_down_is_drawn_at_the_same_time() {
+        let mut e = soundcraft_engine::Engine::default();
+        for _ in 0..2 {
+            e.execute("track.new", &json!({})).unwrap();
+        }
+        let s = e.session_mut();
+        let (from, to, id) = (s.tracks[0].id, s.tracks[1].id, s.new_clip_id());
+        s.edit.edit_mode = super::EditMode::Slip;
+        s.tracks[0].playlist_mut().unwrap().clips.push(Clip::audio(id, "early", SourceId(7), 100, -100, 1000));
+        let plan = super::build_plan(s, &[id], false, (from, to), 50);
+        for copy in [false, true] {
+            assert_eq!(super::move_landings(&plan, 0, copy), [(id, to, -100)], "copy: {copy}");
+        }
     }
 }

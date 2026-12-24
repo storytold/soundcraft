@@ -492,7 +492,7 @@ fn three_clips() -> (Session, TrackId, [ClipId; 3]) {
 #[test]
 fn shuffle_moves_reorder_clips_and_keep_the_silence() {
     let (mut s, t, [_, b, _]) = three_clips();
-    assert_eq!(shuffle_clips(&mut s, &[b], -900, &[]), Ok(1));
+    assert_eq!(shuffle_clips(&mut s, &[b], -900, &[]), Ok((1, 0)));
     assert_eq!(clips(&s, t), vec![(0, 2000, 1000), (2000, 1000, 0), (5000, 1000, 3000)]);
     let (mut s, t, [a, ..]) = three_clips();
     assert_eq!(shuffle_slot(&s, t, 900, &[a]), 0);
@@ -536,7 +536,7 @@ fn shuffle_leaves_locked_clips_and_what_follows_them_in_place() {
     assert_eq!(make_room(&mut s, t, 0, 2500), Err(NO_ROOM));
     assert_eq!(make_room(&mut s, t, 0, 2000), Ok(()));
     assert_eq!(clips(&s, t), vec![(2000, 1000, 0), (3000, 2000, 1000), (5000, 1000, 3000)]);
-    assert_eq!(shuffle_clips(&mut s, &[a2], 2500, &[]), Ok(1));
+    assert_eq!(shuffle_clips(&mut s, &[a2], 2500, &[]), Ok((1, 0)));
     assert_eq!(clips(&s, t)[2], (5000, 1000, 3000));
     let (mut s, t, _) = three_clips();
     s.find_clip_mut(c).unwrap().time_locked = true;

@@ -248,9 +248,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Space, Shift+Space and Cmd+Space play, stop and record from a control in a plugin window as from the session
     // (#2007), besides the chords below. Enter still presses a focused button. A Step
     // Sequencer cell and a fret do the same, so Space plays and stops while notes are written and Enter toggles the step
-    // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo.
+    // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo. So does a
+    // surround panner, where they take back what its arrow keys did.
     let note_grid = wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx));
-    let transport = note_grid || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
+    let panner = wants_keys && crate::widgets::surround_panner_has_keyboard(ctx);
+    let transport = note_grid || panner || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     // Every focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
     // key) to the session (#2975). A text field, and anything [`covered`] finds over the window, keeps them all.
     let chords = wants_keys && !text_has_keyboard(ctx) && !covered(app, ctx);
@@ -299,7 +301,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let mut may_edit = false;
     // The presses seen so far that stay in the input, for `take_key` to step over.
     let mut kept: Vec<(Key, Modifiers)> = Vec::new();
-    for event in events {
+    for (n, event) in events.iter().copied().enumerate() {
         let Some((key, physical, mods, repeat)) = event else {
             may_edit = true;
             continue;
@@ -309,10 +311,17 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // behind it, and the focus state read above no longer applies.
         // So does one that opened Search, wherever the focus was.
         if shortcuts_held(app) || !search_before && app.ui.show_search {
+            // A control that had the keyboard does not get them either: it would act on a key meant for the window
+            // that has just opened.
+            if wants_keys {
+                for (key, _, mods, _) in events[n..].iter().flatten() {
+                    take_key(ctx, *key, *mods, kept.iter().filter(|press| **press == (*key, *mods)).count());
+                }
+            }
             break;
         }
         let named = rebound_key(key, physical, mods, mac);
-        let history = note_grid && history_key(named, mods, mac);
+        let history = (note_grid || panner) && history_key(named, mods, mac);
         let chord = passes_focus(key, mods);
         let starts_edit = !chord && !(note_grid && note_grid_key(key));
         let passes = chord && chords && !covered(app, ctx) || transport && transport_key(named, mods, mac, text) || history;
