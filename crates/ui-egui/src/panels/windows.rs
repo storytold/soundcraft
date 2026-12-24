@@ -967,7 +967,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         draft = refreshed_draft(draft, &baseline, app.ui.audio.with_ids(&systems));
     }
     if apply {
-        match app.apply_audio_config(draft.clone()) {
+        match app.apply_audio_edit(draft.clone(), &baseline) {
             // As it was kept: a device chosen under `--audio-host` brings its system along.
             Ok(()) => draft = app.ui.audio.with_ids(&systems),
             Err(e) => app.ui.status = e,

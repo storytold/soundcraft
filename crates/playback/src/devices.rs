@@ -187,8 +187,10 @@ pub fn telling_name(devices: &[DeviceInfo], device: &DeviceInfo) -> String {
 /// ([`telling_name`]), so that it is not taken for another one of that name which was chosen.
 pub fn open_name(systems: &[AudioSystem], host: &str, output: bool, id: &str, name: &str) -> String {
     let devices = systems.iter().find(|s| s.name == host).map_or(&[][..], |s| if output { &s.outputs } else { &s.inputs });
-    // A JACK output on the default route is called after what it is connected to.
-    devices.iter().find(|d| d.id == id && d.name == name).map_or_else(|| name.to_string(), |d| telling_name(devices, d))
+    // An offered one is called as in the list ("Monitor of …"). The others have the system's own
+    // name there, which can say less than `name` (PipeWire's `default_output`).
+    let listed = devices.iter().find(|d| d.id == id && (d.offered || d.name == name));
+    listed.map_or_else(|| name.to_string(), |d| telling_name(devices, d))
 }
 
 /// The listed system a host id or name (in any case) means.
@@ -1320,6 +1322,13 @@ mod tests {
         assert_ne!(open("alsa:a", "USB Audio"), open("alsa:b", "USB Audio"));
         assert_eq!(open("alsa:c", "Speakers"), "Speakers", "no other one has its name");
         assert_eq!(open("alsa:gone", "USB Audio"), "USB Audio", "not in a list that is older than the stream");
+        // PipeWire: the stream has the name of the output it records, and the default an alias.
+        let alias = DeviceInfo { offered: false, ..info("pipewire:input_default", "default_input", &[]) };
+        let inputs = vec![alias, info("pipewire:sink", "Monitor of Speakers", &[])];
+        let systems = [system("pipewire", "PipeWire", true, Vec::new(), inputs)];
+        let open = |id: &str, name: &str| open_name(&systems, "PipeWire", false, id, name);
+        assert_eq!(open("pipewire:sink", "Speakers"), "Monitor of Speakers");
+        assert_eq!(open("pipewire:input_default", "System default"), "System default");
     }
 
     #[test]

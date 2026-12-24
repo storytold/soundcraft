@@ -18,21 +18,33 @@ impl SoundApp {
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
 
-    /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the
-    /// transport position, and keeps it as `ui.audio`. Plugin instances and their editors are
-    /// recreated with the new player. Refused while recording, which would lose the take; `ui.audio`
-    /// then stays the configuration of the open device.
+    /// Reopens the audio devices with `cfg`, keeping the transport position, and keeps it as
+    /// `ui.audio`. Plugin instances and their editors are recreated with the new player. Refused
+    /// while recording, which would lose the take; `ui.audio` then stays the configuration of the
+    /// open device.
     pub fn apply_audio_config(&mut self, cfg: soundcraft_playback::AudioConfig) -> Result<(), String> {
+        let before = self.ui.audio.clone();
+        self.apply_audio_edit(cfg, &before)
+    }
+
+    /// [`Self::apply_audio_config`] for a `cfg` that was edited from `before` (Setup › Playback
+    /// Engine › Apply). That is the saved choice as the window read it: a device saved by name has
+    /// its id there, which is no choice of a device.
+    pub(crate) fn apply_audio_edit(
+        &mut self,
+        cfg: soundcraft_playback::AudioConfig,
+        before: &soundcraft_playback::AudioConfig,
+    ) -> Result<(), String> {
         if self.engine.transport.recording {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
-        let before = std::mem::replace(&mut self.ui.audio, cfg);
+        self.ui.audio = cfg;
         let at = self.position();
         // The input reopens on the next record or monitor with the new choice.
         self.recorder = None;
         self.recorder_failed = false;
         let player = self.reopen_player();
-        self.ui.audio = std::mem::take(&mut self.ui.audio).kept_with_its_system(&before, &player.host_name);
+        self.ui.audio = std::mem::take(&mut self.ui.audio).kept_with_its_system(before, &player.host_name);
         player.locate(at);
         self.set_player(Some(player));
         self.sync_live_audio();
