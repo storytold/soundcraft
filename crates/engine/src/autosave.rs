@@ -4,6 +4,7 @@
 use crate::io::{Recording, open_session_linked, sanitize_name, take_file, take_header, take_part};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
+use folder::Folder;
 use soundcraft_model::{Session, SourceAudio, SourceId};
 use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
@@ -1003,14 +1004,15 @@ impl Claim {
     /// its write root goes with the last one in it.
     pub fn discard(self) -> bool {
         let Claim { dir, lock } = self;
-        // Without its session no other process recovers the folder once the lock is released. A session
-        // that can't be deleted keeps the audio it plays.
-        let _ = std::fs::remove_file(dir.join(SESSION));
-        if !dir.join(SESSION).exists() && clear(&dir) {
-            // Its lock file goes last, and while it is still held: a new session waiting for the lock of
-            // this folder then finds the file gone and takes another folder, instead of writing into
-            // this one. While anything else is left it stays, as a folder without one is nobody's autosave.
-            let _ = std::fs::remove_file(dir.join(LOCK));
+        if let Some(folder) = Folder::open(&dir, &lock) {
+            // Without its session no other process recovers the folder once the lock is released. A session
+            // that can't be deleted keeps the audio it plays.
+            if folder.remove(SESSION) && folder.clear() {
+                // Its lock file goes last, and while it is still held: a new session waiting for the lock of
+                // this folder then finds the file gone and takes another folder, instead of writing into
+                // this one. While anything else is left it stays, as a folder without one is nobody's autosave.
+                folder.remove(LOCK);
+            }
         }
         // Windows needs it released before the folder can go, which it does only when empty.
         drop(lock);
@@ -1022,24 +1024,225 @@ impl Claim {
     }
 }
 
-/// Delete all that is in the autosave folder `dir` but its lock; `false` when some of it is still there.
-fn clear(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    let mut cleared = true;
-    for entry in entries {
-        let Ok(entry) = entry else { return false };
-        if entry.file_name() == LOCK {
-            continue;
+/// Emptying a claimed autosave folder.
+mod folder {
+    use super::LOCK;
+    use std::fs::File;
+    use std::path::Path;
+
+    /// A claimed autosave folder while it is emptied. It is the folder its lock file is in, and stays that
+    /// one until this is dropped, whatever its path leads to by then.
+    pub(super) struct Folder(imp::Folder);
+
+    impl Folder {
+        /// The folder at `dir`; `None` when that isn't the one `lock` was taken in.
+        pub(super) fn open(dir: &Path, lock: &File) -> Option<Folder> {
+            imp::Folder::open(dir, lock).map(Folder)
         }
-        let path = entry.path();
-        // (a link is deleted, not followed; Windows deletes one to a folder as a folder)
-        let gone = match entry.file_type() {
-            Ok(t) if t.is_dir() => std::fs::remove_dir_all(&path),
-            _ => std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path)),
-        };
-        cleared &= gone.is_ok();
+
+        /// Delete the file `name`; `false` when it is still there.
+        pub(super) fn remove(&self, name: &str) -> bool {
+            self.0.remove(name)
+        }
+
+        /// Delete all that is in the folder but its lock file; `false` when some of it is still there.
+        pub(super) fn clear(&self) -> bool {
+            self.0.clear()
+        }
     }
-    cleared
+
+    /// Everything goes through the opened folder, never through a path.
+    #[cfg(unix)]
+    mod imp {
+        use super::{File, LOCK, Path};
+        use crate::file_access;
+        use rustix::fs::{AtFlags, CWD, Dir, Mode, OFlags, fstat, openat, statat, unlinkat};
+        use rustix::io::Errno;
+        use std::ffi::CStr;
+        use std::os::fd::{AsFd, OwnedFd};
+
+        pub(super) struct Folder(OwnedFd);
+
+        impl Folder {
+            pub(super) fn open(dir: &Path, lock: &File) -> Option<Folder> {
+                let folder = open_within_roots(dir)?;
+                let (held, found) = (fstat(lock).ok()?, statat(&folder, LOCK, AtFlags::SYMLINK_NOFOLLOW).ok()?);
+                (held.st_dev == found.st_dev && held.st_ino == found.st_ino).then_some(Folder(folder))
+            }
+
+            pub(super) fn remove(&self, name: &str) -> bool {
+                matches!(unlinkat(&self.0, name, AtFlags::empty()), Ok(()) | Err(Errno::NOENT))
+            }
+
+            pub(super) fn clear(&self) -> bool {
+                clear(&self.0, Some(LOCK))
+            }
+        }
+
+        /// Open `dir`; with automation roots in force, only one inside them, going down from the root
+        /// without following a link.
+        fn open_within_roots(dir: &Path) -> Option<OwnedFd> {
+            let Some(roots) = file_access::current().filter(|r| !r.is_local()) else {
+                return openat(CWD, dir, FOLDER, Mode::empty()).ok();
+            };
+            let real = std::fs::canonicalize(dir).ok()?;
+            file_access::check_write_canonical(&real).ok()?;
+            // (the outermost root: one inside another could be replaced)
+            let root = roots.write_folders().filter(|r| real.starts_with(r)).min_by_key(|r| r.components().count())?;
+            let mut folder = openat(CWD, root, FOLDER, Mode::empty()).ok()?;
+            for name in real.strip_prefix(root).ok()? {
+                folder = openat(&folder, name, FOLDER, Mode::empty()).ok()?;
+            }
+            Some(folder)
+        }
+
+        // (a link is not opened, and neither is anything that isn't a folder)
+        const FOLDER: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
+        fn clear(folder: impl AsFd, keep: Option<&str>) -> bool {
+            // All names first: deleting while the folder is read may skip some.
+            let Ok(names) =
+                Dir::read_from(&folder).and_then(|entries| entries.map(|e| Ok(e?.file_name().to_owned())).collect::<Result<Vec<_>, Errno>>())
+            else {
+                return false;
+            };
+            let mut cleared = true;
+            for name in names {
+                if name.as_bytes() == b"." || name.as_bytes() == b".." || keep.is_some_and(|k| k.as_bytes() == name.as_bytes()) {
+                    continue;
+                }
+                cleared &= remove_entry(&folder, &name);
+            }
+            cleared
+        }
+
+        /// Delete `name` in `folder`, with all that is in it when it is a folder. A link is deleted, not followed.
+        fn remove_entry(folder: impl AsFd, name: &CStr) -> bool {
+            let gone = match openat(&folder, name, FOLDER, Mode::empty()) {
+                Ok(inner) => {
+                    clear(&inner, None);
+                    unlinkat(&folder, name, AtFlags::REMOVEDIR)
+                }
+                // (an empty folder goes even when it can't be opened)
+                Err(_) => unlinkat(&folder, name, AtFlags::empty()).or_else(|_| unlinkat(&folder, name, AtFlags::REMOVEDIR)),
+            };
+            matches!(gone, Ok(()) | Err(Errno::NOENT))
+        }
+    }
+
+    /// Everything goes by path, which on Windows keeps leading to the same folder while a file in it is held.
+    #[cfg(not(unix))]
+    mod imp {
+        use super::{File, LOCK, Path};
+        use std::path::PathBuf;
+
+        pub(super) struct Folder {
+            dir: PathBuf,
+            #[cfg(windows)]
+            held: Held,
+        }
+
+        impl Folder {
+            #[cfg(windows)]
+            pub(super) fn open(dir: &Path, lock: &File) -> Option<Folder> {
+                // The path without links: the folders in it are the ones `held` keeps. The way to the
+                // folder may have one (a person's folders can be on another drive), the folder is none.
+                let name = std::fs::canonicalize(dir.parent()?).ok()?.join(dir.file_name()?);
+                let dir = std::fs::canonicalize(dir).ok().filter(|real| *real == name)?;
+                let held = Held::new(&dir)?;
+                let same = held.is_in(&dir) && is_at(lock, &dir.join(LOCK)) && held.is_in(&dir);
+                (same && crate::file_access::check_write_canonical(&dir).is_ok()).then_some(Folder { dir, held })
+            }
+
+            /// The browser has no other program that could change `dir`.
+            #[cfg(not(windows))]
+            pub(super) fn open(dir: &Path, _: &File) -> Option<Folder> {
+                Some(Folder { dir: dir.to_owned() })
+            }
+
+            pub(super) fn remove(&self, name: &str) -> bool {
+                let path = self.dir.join(name);
+                let _ = std::fs::remove_file(&path);
+                matches!(std::fs::symlink_metadata(&path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+            }
+
+            pub(super) fn clear(&self) -> bool {
+                let Ok(entries) = std::fs::read_dir(&self.dir) else { return false };
+                let mut cleared = true;
+                for entry in entries {
+                    let Ok(entry) = entry else { return false };
+                    if entry.file_name() == LOCK || self.keeps(&entry.file_name()) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    // (a link is deleted, not followed; Windows deletes one to a folder as a folder)
+                    let gone = match entry.file_type() {
+                        Ok(t) if t.is_dir() => std::fs::remove_dir_all(&path),
+                        _ => std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path)),
+                    };
+                    cleared &= gone.is_ok();
+                }
+                cleared
+            }
+
+            #[cfg(windows)]
+            fn keeps(&self, name: &std::ffi::OsStr) -> bool {
+                self.held.name == *name
+            }
+
+            #[cfg(not(windows))]
+            fn keeps(&self, _: &std::ffi::OsStr) -> bool {
+                false
+            }
+        }
+
+        /// A file of our own in the folder. Nobody else can delete it, so the folder is never empty, and
+        /// Windows neither renames it nor turns it into a link. The file goes when it is closed.
+        #[cfg(windows)]
+        struct Held {
+            name: std::ffi::OsString,
+            file: File,
+        }
+
+        #[cfg(windows)]
+        impl Held {
+            fn new(dir: &Path) -> Option<Held> {
+                use std::os::windows::fs::OpenOptionsExt;
+                const DELETE: u32 = 0x0001_0000;
+                const FILE_SHARE_READ: u32 = 0x1;
+                const FILE_SHARE_WRITE: u32 = 0x2;
+                const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+                // A power cut can leave one behind, which `clear` then deletes: take the next name.
+                (0..100).find_map(|n| {
+                    let name = std::ffi::OsString::from(format!("clearing-{}-{n}", std::process::id()));
+                    // (no FILE_SHARE_DELETE: that is what keeps it)
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .access_mode(DELETE)
+                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                        .open(dir.join(&name))
+                        .ok()?;
+                    Some(Held { name, file })
+                })
+            }
+
+            /// The file is in `dir`, with no link on the way.
+            fn is_in(&self, dir: &Path) -> bool {
+                let path = dir.join(&self.name);
+                is_at(&self.file, &path) && std::fs::canonicalize(&path).is_ok_and(|real| real == path) && is_at(&self.file, &path)
+            }
+        }
+
+        #[cfg(windows)]
+        fn is_at(file: &File, path: &Path) -> bool {
+            use same_file::Handle;
+            let held = file.try_clone().and_then(Handle::from_file);
+            // (compared while both are open)
+            matches!((held, Handle::from_path(path)), (Ok(held), Ok(found)) if held == found)
+        }
+    }
 }
 
 /// The autosave folder of a session confined to automation roots, in one of its write roots.
@@ -1117,6 +1320,9 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 fn io_error(path: &Path, err: std::io::Error) -> EngineError {
     EngineError::Io(format!("{}: {err}", path.display()))
 }
+
+#[cfg(test)]
+mod tests_folder;
 
 #[cfg(test)]
 mod tests {
