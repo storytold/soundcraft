@@ -736,7 +736,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     {
         let x = g.x_of(tick);
         let colour = crate::edit_window::playhead_colour(&t, app.engine.transport.recording);
-        ui.painter().with_clip_rect(roll.union(vel)).line_segment([pos2(x, roll.min.y), pos2(x, vel.max.y)], Stroke::new(1.5, colour));
+        let (painter, line) = (ui.painter().with_clip_rect(roll.union(vel)), [pos2(x, roll.min.y), pos2(x, vel.max.y)]);
+        // Notes and stems are painted in the raw track colour, which can match the line: a dark edge
+        // on each side keeps it readable over them.
+        painter.line_segment(line, Stroke::new(3.5, Color32::from_black_alpha(160)));
+        painter.line_segment(line, Stroke::new(1.5, colour));
     }
 }
 
