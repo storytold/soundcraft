@@ -776,6 +776,116 @@ fn slip_overwriting_the_start_of_a_clip_with_clip_effects_keeps_its_settings() {
 }
 
 #[test]
+fn many_pieces_with_clip_effects_do_not_hit_the_work_limit() {
+    for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
+        let mut s = Session::default();
+        let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let source = io::add_source(&mut s, "fx", AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 1000]] }, None, FileFormat::Wav);
+        // 700 pieces with five settings each: 700 clips x 3,500 entries is past the old product limit of 2,000,000.
+        let mut ids = Vec::new();
+        for i in 0..700 {
+            let id = s.new_clip_id();
+            ids.push(id);
+            s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "piece", source, 0, i * 20, 10));
+            for setting in ["gain", "eq.a", "eq.b", "comp.a", "comp.b"] {
+                s.edit.values.insert(format!("clip_fx.{}.{setting}", id.0), -3.0);
+            }
+        }
+        s.edit.selected_tracks = vec![track];
+        s.edit.selection = Range::new(0, 10);
+        s.edit.edit_mode = EditMode::Slip;
+        let mut e = Engine::new(s);
+        let before = e.session().clone();
+        e.execute(command, &json!({"count": 1})).unwrap();
+        let copy = e.session().track(track).unwrap().clips().iter().find(|c| c.start == 10 && !ids.contains(&c.id)).unwrap().id;
+        for setting in ["gain", "eq.a", "eq.b", "comp.a", "comp.b"] {
+            assert_eq!(e.session().edit.values.get(&format!("clip_fx.{}.{setting}", copy.0)), Some(&-3.0), "{command}: {setting}");
+        }
+        assert!(e.undo());
+        assert_eq!(e.session(), &before);
+    }
+}
+
+/// A track of `clips` ten samples long, twenty apart, the first one selected.
+fn pieces_fixture(clips: i64) -> (Session, TrackId, Vec<ClipId>) {
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let source = io::add_source(&mut s, "fx", AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 1000]] }, None, FileFormat::Wav);
+    let mut ids = Vec::new();
+    for i in 0..clips {
+        let id = s.new_clip_id();
+        ids.push(id);
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "piece", source, 0, i * 20, 10));
+    }
+    s.edit.selected_tracks = vec![track];
+    s.edit.selection = Range::new(0, 10);
+    s.edit.edit_mode = EditMode::Slip;
+    (s, track, ids)
+}
+
+#[test]
+fn clip_effects_elsewhere_in_the_session_do_not_use_up_the_metadata_limit() {
+    for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
+        // One plain clip to copy, and 13,200 pieces with five settings each on another track: 66,000 entries.
+        let (mut s, track, _) = pieces_fixture(1);
+        let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let piece = s.track(track).unwrap().clips()[0].clone();
+        for i in 0..13_200 {
+            let mut clip = piece.clone();
+            clip.id = s.new_clip_id();
+            clip.start = i * 20;
+            for setting in ["gain", "eq.a", "eq.b", "comp.a", "comp.b"] {
+                s.edit.values.insert(format!("clip_fx.{}.{setting}", clip.id.0), -3.0);
+            }
+            s.track_mut(other).unwrap().playlist_mut().unwrap().clips.push(clip);
+        }
+        let mut e = Engine::new(s);
+        let before = e.session().clone();
+        e.execute(command, &json!({"count": 1})).unwrap_or_else(|err| panic!("{command}: {err}"));
+        assert_eq!(e.session().track(track).unwrap().clips().len(), 2, "{command}");
+        assert_eq!(e.session().edit.values, before.edit.values);
+        assert!(e.undo());
+        assert_eq!(e.session(), &before);
+    }
+}
+
+#[test]
+fn the_metadata_limit_holds_for_what_the_copies_add() {
+    // 64 copies of 1,024 entries are exactly the limit of 65,536; one more entry per copy is past it.
+    for (entries, accepted) in [(1024, true), (1025, false)] {
+        let (mut s, _, ids) = pieces_fixture(1);
+        for i in 0..entries {
+            s.edit.values.insert(format!("clip_fx.{}.setting{i}", ids[0].0), -3.0);
+        }
+        let mut e = Engine::new(s);
+        if accepted {
+            e.execute("edit.repeat", &json!({"count": 64})).unwrap();
+            assert_eq!(e.session().edit.values.len(), entries + 65_536);
+        } else {
+            assert_refused(e, "edit.repeat", json!({"count": 64}));
+        }
+    }
+}
+
+#[test]
+fn settings_a_clip_already_has_do_not_count_toward_the_plan_payload() {
+    // The destination trims the second clip, which keeps its identity and settings: nothing of them is copied,
+    // although they take more than half of the 128 MiB a plan may add.
+    let (mut s, _, ids) = pieces_fixture(2);
+    let name = "x".repeat(1024 * 1024);
+    for i in 0..70 {
+        s.edit.values.insert(format!("clip_fx.{}.{name}{i}", ids[1].0), -3.0);
+    }
+    // The copy lands on [12, 24), over the start of the clip at [20, 30).
+    s.edit.selection = Range::new(0, 12);
+    let mut e = Engine::new(s);
+    e.execute("edit.duplicate", &json!({})).unwrap();
+    let trimmed = e.session().find_clip(ids[1]).unwrap().1;
+    assert_eq!((trimmed.start, trimmed.end()), (24, 30));
+    assert_eq!(e.session().edit.values.len(), 70);
+}
+
+#[test]
 fn planned_ids_reserve_nonclip_inventory_without_mutating_rejected_plans() {
     for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
         let (mut e, _, _, _) = fixture(false, false);
