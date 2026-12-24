@@ -2,107 +2,154 @@
 //! no image files and nothing derived from any other product's icons.
 
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
+use std::f32::consts::FRAC_PI_2;
 
 fn p(r: Rect, x: f32, y: f32) -> Pos2 {
     pos2(r.min.x + r.width() * x, r.min.y + r.height() * y)
 }
 
-/// Draw icon `name` inside `r` with colour `c`.
+/// An open line through `pts`, with round ends when it is thick. On a thin line the soft edges of a cap and of the line
+/// add up to a knob.
+fn line(painter: &Painter, pts: Vec<Pos2>, s: Stroke) {
+    if s.width >= 1.8 {
+        for end in [pts.first(), pts.last()].into_iter().flatten() {
+            painter.circle_filled(*end, s.width * 0.5, s.color);
+        }
+    }
+    painter.add(Shape::line(pts, s));
+}
+
+/// Points along an arc around `o`, from angle `from` to `to` in radians, clockwise from the right.
+fn arc(o: Pos2, radius: f32, from: f32, to: f32) -> impl Iterator<Item = Pos2> {
+    let n = ((to - from).abs() * 5.0).ceil() as usize;
+    (0..=n).map(move |i| from + (to - from) * i as f32 / n as f32).map(move |a| o + vec2(a.cos(), a.sin()) * radius)
+}
+
+/// A filled convex shape through `pts`, each corner rounded off over the length `soft`.
+fn solid(painter: &Painter, pts: &[Pos2], soft: f32, c: Color32) {
+    let n = pts.len();
+    let mut out = Vec::with_capacity(n * 5);
+    for (i, &at) in pts.iter().enumerate() {
+        let (a, b) = (at + (pts[(i + n - 1) % n] - at).normalized() * soft, at + (pts[(i + 1) % n] - at).normalized() * soft);
+        // A quadratic curve from one side to the other, pulled towards the corner.
+        out.extend((0..=4).map(|k| k as f32 / 4.0).map(|t| a.lerp(at, t).lerp(at.lerp(b, t), t)));
+    }
+    painter.add(Shape::convex_polygon(out, c, Stroke::NONE));
+}
+
+/// A solid arrowhead with its tip at `(x, y)`, `len` long and pointing right, or left when `len` is negative.
+fn head(painter: &Painter, r: Rect, (x, y): (f32, f32), len: f32, half: f32, c: Color32) {
+    solid(painter, &[p(r, x, y), p(r, x - len, y + half), p(r, x - len, y - half)], r.width() * 0.06, c);
+}
+
+/// Two links of a chain, side by side around the height `y`, each reaching into the other.
+fn chain(painter: &Painter, r: Rect, y: f32, s: Stroke) {
+    let (half, radius) = (r.width() * 0.09, r.width() * 0.15);
+    for x in [0.33, 0.67] {
+        let o = p(r, x, y);
+        let left = arc(o - vec2(half, 0.0), radius, FRAC_PI_2, 3.0 * FRAC_PI_2);
+        let right = arc(o + vec2(half, 0.0), radius, -FRAC_PI_2, FRAC_PI_2);
+        painter.add(Shape::closed_line(left.chain(right).collect(), s));
+    }
+}
+
+/// Draw icon `name` with colour `c` in the largest square centred in `r`, so a wide button doesn't stretch it.
 pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
+    let side = r.width().min(r.height());
+    let r = Rect::from_center_size(r.center(), vec2(side, side));
     let s = Stroke::new((r.width() / 14.0).clamp(1.2, 2.4), c);
     match name {
         "play" => {
-            painter.add(Shape::convex_polygon(vec![p(r, 0.28, 0.18), p(r, 0.82, 0.5), p(r, 0.28, 0.82)], c, Stroke::NONE));
+            solid(painter, &[p(r, 0.26, 0.14), p(r, 0.86, 0.5), p(r, 0.26, 0.86)], r.width() * 0.1, c);
         }
         "stop" => {
-            painter.rect_filled(Rect::from_min_max(p(r, 0.26, 0.26), p(r, 0.74, 0.74)), 1.0, c);
+            painter.rect_filled(Rect::from_min_max(p(r, 0.2, 0.2), p(r, 0.8, 0.8)), r.width() * 0.08, c);
         }
         "record" => {
-            painter.circle_filled(r.center(), r.width() * 0.27, c);
+            painter.circle_filled(r.center(), r.width() * 0.32, c);
         }
         "rtz" => {
-            painter.rect_filled(Rect::from_min_max(p(r, 0.24, 0.26), p(r, 0.34, 0.74)), 0.0, c);
-            painter.add(Shape::convex_polygon(vec![p(r, 0.76, 0.26), p(r, 0.76, 0.74), p(r, 0.36, 0.5)], c, Stroke::NONE));
+            painter.rect_filled(Rect::from_min_max(p(r, 0.18, 0.22), p(r, 0.29, 0.78)), r.width() * 0.04, c);
+            head(painter, r, (0.35, 0.5), -0.47, 0.3, c);
         }
         "end" => {
-            painter.rect_filled(Rect::from_min_max(p(r, 0.66, 0.26), p(r, 0.76, 0.74)), 0.0, c);
-            painter.add(Shape::convex_polygon(vec![p(r, 0.24, 0.26), p(r, 0.64, 0.5), p(r, 0.24, 0.74)], c, Stroke::NONE));
+            painter.rect_filled(Rect::from_min_max(p(r, 0.71, 0.22), p(r, 0.82, 0.78)), r.width() * 0.04, c);
+            head(painter, r, (0.65, 0.5), 0.47, 0.3, c);
         }
         "rewind" => {
-            for dx in [0.0, 0.26] {
-                painter.add(Shape::convex_polygon(vec![p(r, 0.5 + dx, 0.28), p(r, 0.5 + dx, 0.72), p(r, 0.22 + dx, 0.5)], c, Stroke::NONE));
-            }
+            head(painter, r, (0.1, 0.5), -0.38, 0.28, c);
+            head(painter, r, (0.52, 0.5), -0.38, 0.28, c);
         }
         "ffwd" => {
-            for dx in [0.0, 0.26] {
-                painter.add(Shape::convex_polygon(vec![p(r, 0.24 + dx, 0.28), p(r, 0.52 + dx, 0.5), p(r, 0.24 + dx, 0.72)], c, Stroke::NONE));
-            }
+            head(painter, r, (0.48, 0.5), 0.38, 0.28, c);
+            head(painter, r, (0.9, 0.5), 0.38, 0.28, c);
         }
         "loop" => {
-            let rr = Rect::from_min_max(p(r, 0.2, 0.3), p(r, 0.8, 0.7));
-            painter.rect_stroke(rr, rr.height() * 0.5, s, egui::StrokeKind::Middle);
-            painter.add(Shape::convex_polygon(vec![p(r, 0.55, 0.2), p(r, 0.68, 0.3), p(r, 0.55, 0.4)], c, Stroke::NONE));
+            // One turn of a racetrack: it starts right of the gap on top and ends in the arrowhead left of it.
+            let radius = r.height() * 0.27;
+            let right = arc(p(r, 0.65, 0.53), radius, -FRAC_PI_2, FRAC_PI_2);
+            let left = arc(p(r, 0.35, 0.53), radius, FRAC_PI_2, 3.0 * FRAC_PI_2);
+            line(painter, right.chain(left).chain([p(r, 0.4, 0.26)]).collect(), s);
+            head(painter, r, (0.58, 0.26), 0.2, 0.15, c);
         }
         "zoom" => {
-            painter.circle_stroke(p(r, 0.42, 0.4), r.width() * 0.2, s);
-            painter.line_segment([p(r, 0.56, 0.55), p(r, 0.8, 0.8)], Stroke::new(s.width * 1.6, c));
+            painter.circle_stroke(p(r, 0.42, 0.42), r.width() * 0.26, s);
+            line(painter, vec![p(r, 0.64, 0.64), p(r, 0.84, 0.84)], Stroke::new(s.width * 1.5, c));
         }
         "zoom_toggle" => {
-            for (x, y, dx, dy) in [(0.18, 0.24, 0.16, 0.14), (0.82, 0.24, -0.16, 0.14), (0.18, 0.76, 0.16, -0.14), (0.82, 0.76, -0.16, -0.14)] {
-                painter.add(Shape::line(vec![p(r, x + dx, y), p(r, x, y), p(r, x, y + dy)], s));
+            // The corners of a view, around a waveform that fills it.
+            for (x, y, dx, dy) in [(0.12, 0.18, 0.18, 0.18), (0.88, 0.18, -0.18, 0.18), (0.12, 0.82, 0.18, -0.18), (0.88, 0.82, -0.18, -0.18)] {
+                line(painter, vec![p(r, x + dx, y), p(r, x, y), p(r, x, y + dy)], s);
             }
-            painter.rect_filled(Rect::from_min_max(p(r, 0.34, 0.41), p(r, 0.66, 0.59)), 1.0, c);
+            for (x, h) in [(0.34, 0.1), (0.5, 0.22), (0.66, 0.1)] {
+                line(painter, vec![p(r, x, 0.5 - h), p(r, x, 0.5 + h)], s);
+            }
         }
         "trim" => {
-            painter.line_segment([p(r, 0.5, 0.2), p(r, 0.5, 0.8)], s);
-            painter.line_segment([p(r, 0.15, 0.5), p(r, 0.85, 0.5)], s);
-            for (a, b, d) in [(0.15, 0.5, 1.0), (0.85, 0.5, -1.0)] {
-                painter.add(Shape::convex_polygon(vec![p(r, a, b), p(r, a + 0.12 * d, b - 0.1), p(r, a + 0.12 * d, b + 0.1)], c, Stroke::NONE));
+            // A clip's edge, and the two ways to drag it.
+            line(painter, vec![p(r, 0.5, 0.16), p(r, 0.5, 0.84)], s);
+            for (tip, d) in [(0.08, -1.0), (0.92, 1.0)] {
+                line(painter, vec![p(r, 0.5 + 0.14 * d, 0.5), p(r, tip - 0.2 * d, 0.5)], s);
+                head(painter, r, (tip, 0.5), 0.22 * d, 0.17, c);
             }
         }
         "selector" => {
-            painter.line_segment([p(r, 0.5, 0.2), p(r, 0.5, 0.8)], s);
-            painter.line_segment([p(r, 0.4, 0.2), p(r, 0.6, 0.2)], s);
-            painter.line_segment([p(r, 0.4, 0.8), p(r, 0.6, 0.8)], s);
-            // Waveform hint on either side.
-            for (i, h) in [0.1, 0.22, 0.14, 0.26, 0.12].iter().enumerate() {
-                let x = 0.12 + i as f32 * 0.06;
-                painter.line_segment([p(r, x, 0.5 - h), p(r, x, 0.5 + h)], Stroke::new(s.width * 0.7, c));
-                let x2 = 0.88 - i as f32 * 0.06;
-                painter.line_segment([p(r, x2, 0.5 - h), p(r, x2, 0.5 + h)], Stroke::new(s.width * 0.7, c));
+            // A text-style cursor between the bars of a waveform.
+            line(painter, vec![p(r, 0.5, 0.16), p(r, 0.5, 0.84)], s);
+            for y in [0.14, 0.86] {
+                line(painter, vec![p(r, 0.38, y), p(r, 0.62, y)], s);
+            }
+            for (x, h) in [(0.1, 0.1), (0.26, 0.2), (0.74, 0.2), (0.9, 0.1)] {
+                line(painter, vec![p(r, x, 0.5 - h), p(r, x, 0.5 + h)], s);
             }
         }
         "grabber" => {
-            // A stylised open hand: palm + four fingers + thumb.
-            let palm = Rect::from_min_max(p(r, 0.3, 0.45), p(r, 0.72, 0.82));
-            painter.rect_stroke(palm, 4.0, s, egui::StrokeKind::Middle);
-            for (i, top) in [0.22, 0.16, 0.18, 0.26].iter().enumerate() {
-                let x = 0.34 + i as f32 * 0.11;
-                painter.line_segment([p(r, x, 0.47), p(r, x, *top)], s);
+            // An open hand: four fingers and a thumb on a solid palm.
+            let finger = Stroke::new(r.width() * 0.1, c);
+            for (x, top) in [(0.35, 0.25), (0.48, 0.16), (0.61, 0.19), (0.74, 0.31)] {
+                line(painter, vec![p(r, x, 0.6), p(r, x, top)], finger);
             }
-            painter.line_segment([p(r, 0.3, 0.62), p(r, 0.18, 0.48)], s);
+            line(painter, vec![p(r, 0.38, 0.76), p(r, 0.17, 0.54)], Stroke::new(r.width() * 0.12, c));
+            solid(
+                painter,
+                &[p(r, 0.3, 0.52), p(r, 0.79, 0.52), p(r, 0.79, 0.74), p(r, 0.66, 0.9), p(r, 0.44, 0.9), p(r, 0.3, 0.76)],
+                r.width() * 0.05,
+                c,
+            );
         }
         "scrubber" => {
-            painter.add(Shape::convex_polygon(
-                vec![p(r, 0.18, 0.4), p(r, 0.3, 0.4), p(r, 0.46, 0.24), p(r, 0.46, 0.76), p(r, 0.3, 0.6), p(r, 0.18, 0.6)],
-                c,
-                Stroke::NONE,
-            ));
-            for (k, rad) in [0.14f32, 0.26].iter().enumerate() {
-                let n = 8;
-                let pts: Vec<Pos2> = (0..=n)
-                    .map(|i| {
-                        let a = -0.8 + 1.6 * i as f32 / n as f32;
-                        let cc = p(r, 0.46, 0.5);
-                        pos2(cc.x + a.cos() * r.width() * rad, cc.y + a.sin() * r.height() * rad)
-                    })
-                    .collect();
-                painter.add(Shape::line(pts, Stroke::new(s.width * (1.0 - k as f32 * 0.2), c)));
+            // A loudspeaker and its sound.
+            painter.rect_filled(Rect::from_min_max(p(r, 0.1, 0.37), p(r, 0.32, 0.63)), r.width() * 0.04, c);
+            solid(painter, &[p(r, 0.24, 0.39), p(r, 0.5, 0.16), p(r, 0.5, 0.84), p(r, 0.24, 0.61)], r.width() * 0.05, c);
+            for radius in [0.18, 0.36] {
+                line(painter, arc(p(r, 0.52, 0.5), r.width() * radius, -0.85, 0.85).collect(), s);
             }
         }
         "pencil" => {
-            painter.line_segment([p(r, 0.25, 0.75), p(r, 0.72, 0.28)], Stroke::new(s.width * 2.2, c));
-            painter.add(Shape::convex_polygon(vec![p(r, 0.18, 0.82), p(r, 0.22, 0.66), p(r, 0.34, 0.78)], c, Stroke::NONE));
+            // On a slant: the point, the shaft, and the end cap apart from it.
+            solid(painter, &[p(r, 0.12, 0.88), p(r, 0.18, 0.64), p(r, 0.36, 0.82)], r.width() * 0.04, c);
+            solid(painter, &[p(r, 0.22, 0.6), p(r, 0.58, 0.24), p(r, 0.76, 0.42), p(r, 0.4, 0.78)], r.width() * 0.02, c);
+            solid(painter, &[p(r, 0.64, 0.18), p(r, 0.71, 0.11), p(r, 0.89, 0.29), p(r, 0.82, 0.36)], r.width() * 0.04, c);
         }
         "speaker" => {
             painter.add(Shape::convex_polygon(
@@ -116,27 +163,33 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.line_segment([p(r, 0.5, 0.7), p(r, 0.7, 0.25)], s);
         }
         "link" => {
-            painter.circle_stroke(p(r, 0.38, 0.5), r.width() * 0.16, s);
-            painter.circle_stroke(p(r, 0.62, 0.5), r.width() * 0.16, s);
+            chain(painter, r, 0.5, s);
         }
         "plus" => {
-            painter.line_segment([p(r, 0.5, 0.25), p(r, 0.5, 0.75)], s);
-            painter.line_segment([p(r, 0.25, 0.5), p(r, 0.75, 0.5)], s);
+            line(painter, vec![p(r, 0.5, 0.22), p(r, 0.5, 0.78)], s);
+            line(painter, vec![p(r, 0.22, 0.5), p(r, 0.78, 0.5)], s);
         }
         "search" => {
             painter.circle_stroke(p(r, 0.43, 0.43), r.width() * 0.24, s);
             painter.line_segment([p(r, 0.61, 0.61), p(r, 0.84, 0.84)], Stroke::new(s.width * 1.4, c));
         }
         "minus" => {
-            painter.line_segment([p(r, 0.25, 0.5), p(r, 0.75, 0.5)], s);
+            line(painter, vec![p(r, 0.22, 0.5), p(r, 0.78, 0.5)], s);
         }
         "triangle_down" => {
             painter.add(Shape::convex_polygon(vec![p(r, 0.25, 0.35), p(r, 0.75, 0.35), p(r, 0.5, 0.68)], c, Stroke::NONE));
         }
         "note" => {
-            painter.circle_filled(p(r, 0.38, 0.72), r.width() * 0.13, c);
-            painter.line_segment([p(r, 0.5, 0.72), p(r, 0.5, 0.2)], s);
-            painter.line_segment([p(r, 0.5, 0.2), p(r, 0.72, 0.32)], s);
+            // An eighth note: a tilted head, the stem and its flag.
+            let o = p(r, 0.36, 0.76);
+            let (long, short) = (vec2(0.17, -0.07) * r.width(), vec2(0.05, 0.12) * r.width());
+            painter.add(Shape::convex_polygon(
+                arc(Pos2::ZERO, 1.0, 0.0, 4.0 * FRAC_PI_2).skip(1).map(|a| o + long * a.x + short * a.y).collect(),
+                c,
+                Stroke::NONE,
+            ));
+            line(painter, vec![p(r, 0.52, 0.72), p(r, 0.52, 0.12)], s);
+            line(painter, arc(p(r, 0.78, 0.14), r.width() * 0.26, 2.0 * FRAC_PI_2, FRAC_PI_2).collect(), s);
         }
         "piano_keys" => {
             // Four white keys in an outline, with three black keys over their top half.
@@ -203,38 +256,33 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.add(Shape::line(arc, s));
         }
         "wave" => {
-            let n = 24;
-            let pts: Vec<Pos2> = (0..=n)
-                .map(|i| {
-                    let t = i as f32 / n as f32;
-                    pos2(
-                        r.min.x + r.width() * (0.12 + 0.76 * t),
-                        r.center().y - (t * 18.0).sin() * r.height() * 0.28 * (1.0 - (t - 0.5).abs() * 1.6).max(0.1),
-                    )
-                })
-                .collect();
-            painter.add(Shape::line(pts, s));
+            // One and a half turns of a sine.
+            let turn = |t: f32| p(r, 0.08 + 0.84 * t, 0.5 - 0.25 * (t * 6.0 * FRAC_PI_2).sin());
+            line(painter, (0..=32).map(|i| turn(i as f32 / 32.0)).collect(), s);
         }
         "tab_transient" => {
-            painter.line_segment([p(r, 0.08, 0.5), p(r, 0.3, 0.5)], s);
-            painter.add(Shape::convex_polygon(vec![p(r, 0.42, 0.5), p(r, 0.28, 0.36), p(r, 0.28, 0.64)], c, Stroke::NONE));
-            painter.line_segment([p(r, 0.5, 0.16), p(r, 0.5, 0.84)], s);
-            for (x, h) in [(0.64, 0.32), (0.78, 0.2), (0.92, 0.1)] {
-                painter.line_segment([p(r, x, 0.5 - h), p(r, x, 0.5 + h)], s);
+            // An arrow up to the attack of a sound that dies away.
+            line(painter, vec![p(r, 0.06, 0.5), p(r, 0.22, 0.5)], s);
+            head(painter, r, (0.42, 0.5), 0.24, 0.18, c);
+            for (x, h) in [(0.54, 0.36), (0.68, 0.24), (0.81, 0.14), (0.94, 0.06)] {
+                line(painter, vec![p(r, x, 0.5 - h), p(r, x, 0.5 + h)], s);
             }
         }
         "link_track" => {
-            // A link chain below two track rows, so the track link reads apart from the timeline link's plain chain.
-            painter.line_segment([p(r, 0.12, 0.18), p(r, 0.88, 0.18)], s);
-            painter.line_segment([p(r, 0.12, 0.32), p(r, 0.88, 0.32)], s);
-            painter.circle_stroke(p(r, 0.38, 0.72), r.width() * 0.16, s);
-            painter.circle_stroke(p(r, 0.62, 0.72), r.width() * 0.16, s);
+            // The link chain under two track rows, so the track link reads apart from the timeline link's plain chain.
+            for y in [0.14, 0.34] {
+                line(painter, vec![p(r, 0.12, y), p(r, 0.88, y)], s);
+            }
+            chain(painter, r, 0.72, s);
         }
         "insertion_follows" => {
-            // The insertion line, a lead, and the playhead arrow it follows.
-            painter.line_segment([p(r, 0.3, 0.14), p(r, 0.3, 0.86)], s);
-            painter.line_segment([p(r, 0.42, 0.5), p(r, 0.62, 0.5)], s);
-            painter.add(Shape::convex_polygon(vec![p(r, 0.84, 0.5), p(r, 0.64, 0.34), p(r, 0.64, 0.66)], c, Stroke::NONE));
+            // The insertion cursor, a lead, and the playhead arrow it follows.
+            line(painter, vec![p(r, 0.22, 0.14), p(r, 0.22, 0.86)], s);
+            for y in [0.14, 0.86] {
+                line(painter, vec![p(r, 0.12, y), p(r, 0.32, y)], s);
+            }
+            line(painter, vec![p(r, 0.38, 0.5), p(r, 0.56, 0.5)], s);
+            head(painter, r, (0.92, 0.5), 0.36, 0.26, c);
         }
         "folder" => {
             // A folder: a tab on its top left over a wider body.

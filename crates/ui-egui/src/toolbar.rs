@@ -704,7 +704,7 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2) {
         icons::draw(ui.painter(), r, "loop", ink);
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 10.0)), "play", ink);
     } else {
-        icons::draw(ui.painter(), r.shrink(5.0), "play", ink);
+        icons::draw(ui.painter(), r.shrink(3.0), "play", ink);
     }
     if resp.has_focus() {
         ui.painter().rect_stroke(r.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
@@ -773,14 +773,14 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                 }
                 let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
                 key(ui.painter(), r, &resp, key_fill(&resp));
-                icons::draw(ui.painter(), r.shrink(5.0), "stop", if playing { t.text } else { t.accent });
+                icons::draw(ui.painter(), r.shrink(3.0), "stop", if playing { t.text } else { t.accent });
                 if resp.on_hover_text(&*tip("Stop (Space)", "transport.stop", mac)).clicked() {
                     let _ = app.run("transport.stop", json!({}));
                 }
                 play_button(app, ui, vec2(38.0, 28.0));
                 let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
                 key(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
-                icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
+                icons::draw(ui.painter(), r.shrink(3.0), "record", t.rec);
                 // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
                 let resp = resp.on_hover_text(&*tip_with("Record (F12 or Cmd+Space)", "transport.record", Some("F12"), mac));
                 if let Some(why) = app.record_hint() {
