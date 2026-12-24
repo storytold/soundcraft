@@ -63,10 +63,12 @@ pub(crate) fn move_curve<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut Sam
 }
 
 /// Moves what is set on a place in the sound of a clip, its clip gain points and sync point, to its new `place`: for a
-/// clip that was stretched and has its new length.
+/// clip that was stretched and has its new length. A sync point at 0 is one nobody set, so it stays there.
 pub(crate) fn move_marks(c: &mut Clip, place: impl Fn(Samples) -> Samples) {
     move_curve(&mut c.gain_env, |(at, _)| at, &place);
-    c.sync_point = place(c.sync_point).clamp(0, c.length);
+    if c.sync_point != 0 {
+        c.sync_point = place(c.sync_point).clamp(0, c.length);
+    }
 }
 
 /// Drops the clips of one playlist or lane, at `from` Hz, that [`clip_at_rate`] could not give a place at `to` Hz: one

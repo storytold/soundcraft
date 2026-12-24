@@ -579,6 +579,17 @@ mod tests {
         soundcraft_mix::render_clips(e.session(), t, range).iter().flatten().fold(0.0, |m, x| m.max(x.abs()))
     }
 
+    #[test]
+    fn a_warped_and_trimmed_clip_gets_no_sync_point() {
+        for (command, ratio) in [("clip.remove_warp", 1.0), ("clip.elastic_properties", 2.0)] {
+            let (mut e, _, cid) = elastic_clip(20_000, 10_000, 20_000);
+            e.execute("clip.elastic_properties", &json!({"clips": [cid.0], "ratio": 1.5})).unwrap();
+            e.execute("edit.trim_clip", &json!({"clip": cid.0, "start": 13_000})).unwrap();
+            e.execute(command, &json!({"clips": [cid.0], "ratio": ratio})).unwrap();
+            assert_eq!(e.session().find_clip(cid).unwrap().1.sync_point, 0, "{command}");
+        }
+    }
+
     /// Also when the clip was trimmed or conformed after the warp, which brings all of the audio back.
     #[test]
     fn clip_gain_and_the_sync_point_stay_on_the_sound_through_warps() {
