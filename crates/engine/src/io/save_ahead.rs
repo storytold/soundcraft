@@ -6,7 +6,7 @@
 //! always does, on the session as it is by then, finds those files and only has the session file to
 //! write. A stop at any point before that leaves the session last saved as it was.
 
-use super::{LeftOut, PathBuf, Result, Session, SourceAudio, note_copied, plan_save, saved_copy, stamp, store_audio, sync_dir};
+use super::{LeftOut, PathBuf, Result, Session, SourceAudio, Storing, note_copied, plan_save, saved_copy, stamp, store_audio, sync_dir};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -17,7 +17,7 @@ pub(crate) struct Follow {
     /// Frames of the files done, and of the one being written.
     done: AtomicU64,
     at: AtomicU64,
-    /// The files the session, Undo and Redo name ([`super::named_files`]), as [`super::fold_case`] gives them.
+    /// The files the session, Undo and Redo name ([`super::files_named_anywhere`]), as [`super::fold_case`] gives them.
     named: std::collections::HashSet<String>,
 }
 
@@ -71,6 +71,8 @@ pub struct SaveAhead {
     audio: Vec<super::PendingAudio>,
     /// Whether the session will play the files written, as it doesn't those of a copy of it.
     plays: bool,
+    /// Where the session keeps their overviews, so opening it again doesn't read them through.
+    overviews: Option<super::Overviews>,
     opened: Mutex<Vec<SavedAudio>>,
     /// Frames to go through: those of `audio`, twice for a file that is opened once written.
     frames: u64,
@@ -78,18 +80,19 @@ pub struct SaveAhead {
 }
 
 impl SaveAhead {
-    /// The audio saving `session` to `path` writes, without `skip`. `None` when that is less than
+    /// The audio saving `session` to `file` writes, without `skip`. `None` when that is less than
     /// `at_least` bytes, and when the session can't be saved there: the save says why. No audio gets the name of
     /// a missing file that is in `named`.
     pub(crate) fn new(
         session: &Arc<Session>,
-        path: &str,
+        file: PathBuf,
         plays: bool,
         at_least: u64,
         skip: &[Weak<SourceAudio>],
         named: &std::collections::HashSet<String>,
+        overviews: Option<super::Overviews>,
     ) -> Option<SaveAhead> {
-        let plan = plan_save(session, path, false).ok()?;
+        let plan = plan_save(session, file, false).ok()?;
         let rate = session.sample_rate.hz();
         let mut audio = plan.pending;
         audio.retain(|(_, a, _)| !skip.iter().any(|s| std::ptr::eq(s.as_ptr(), Arc::as_ptr(a))) && saved_copy(&plan.audio_dir, a, rate).is_none());
@@ -102,6 +105,7 @@ impl SaveAhead {
             dir: plan.audio_dir,
             audio,
             plays,
+            overviews,
             opened: Mutex::default(),
             frames: 0,
             follow: Follow { named: named.iter().map(|path| super::fold_case(path)).collect(), ..Follow::default() },
@@ -128,7 +132,9 @@ impl SaveAhead {
             self.follow.restart();
             self.follow.step(0).map_err(super::EngineError::Io)?;
             let mut left_out = LeftOut::default();
-            let stored = store_audio(&self.dir, stem, &self.session, sources, audio, Some(&mut left_out), Some(&self.follow))?;
+            // No name the session, Undo or Redo has is given away here, so nobody has to know the names used.
+            let mut how = Storing { named: &|name| self.follow.keeps(name), made: &mut |_, _| {}, follow: Some(&self.follow) };
+            let stored = store_audio(&self.dir, stem, &self.session, sources, audio, &mut how, Some(&mut left_out))?;
             if let Ok((name, _)) = stored {
                 // Its name too is on disk before a save may use it.
                 sync_dir(&self.dir);
@@ -159,9 +165,15 @@ impl SaveAhead {
             scanned.set(scanned.get() + step);
             self.follow.step(step).is_err()
         };
-        if crate::file_access::check_read(&path).is_ok()
-            && let Ok(Some(audio)) = soundcraft_mix::open_streamed_until(&path, rate, super::session::stream_min_samples(), &stop)
-        {
+        if crate::file_access::check_read(&path).is_err() {
+            return;
+        }
+        let min = super::session::stream_min_samples();
+        let opened = match &self.overviews {
+            Some(o) => soundcraft_mix::open_streamed_kept(&path, rate, min, &stop, &o.file_of(&path)),
+            None => soundcraft_mix::open_streamed_until(&path, rate, min, &stop),
+        };
+        if let Ok(Some(audio)) = opened {
             self.opened.lock().unwrap_or_else(PoisonError::into_inner).push(SavedAudio { audio, path, rate, stamp });
         }
     }

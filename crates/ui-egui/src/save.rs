@@ -141,7 +141,8 @@ impl Saves {
 /// another save is still at it. False when it is to run now instead, as it is for any other
 /// command. The action waiting for a save dialog's answer then waits for this save.
 pub(crate) fn start(app: &mut SoundApp, id: &str, params: &Value) -> bool {
-    if app.saves.at_once || !matches!(id, "session.save" | "session.save_as" | "session.save_copy") {
+    // (While a bounce is being published the command itself refuses, and says so.)
+    if app.saves.at_once || crate::bounce::publishing(app) || !matches!(id, "session.save" | "session.save_as" | "session.save_copy") {
         return false;
     }
     let mut job = Job::new(app, id, params);
@@ -244,6 +245,11 @@ fn begin(app: &mut SoundApp, job: Job) -> Option<Job> {
 /// Finishes a save whose audio is written, and starts the next. Called every frame from `logic`.
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.saves.stopping.retain(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    // No command runs while a bounce is being published: the save is finished after it, not refused.
+    if app.saves.busy() && crate::bounce::publishing(app) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    }
     if let Some(r) = &app.saves.running {
         let done = match r.rx.try_recv() {
             Ok(done) => done,
@@ -449,6 +455,30 @@ mod tests {
         let back = opened(&song);
         assert!(back.session().tracks.iter().any(|t| t.name == "Meanwhile"));
         assert_eq!(back.session().sources.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_whose_audio_is_written_while_a_bounce_is_published_is_finished_after_it() {
+        let (mut app, dir, song) = app_with_audio("publishing");
+        let ctx = egui::Context::default();
+        assert!(start(&mut app, "session.save_as", &json!({"path": song})));
+        crate::bounce::start(&mut app, &json!({"path": dir.join("Mix.wav"), "start": 0, "end": 1024}));
+        while !crate::bounce::publishing(&app) {
+            assert!(app.bounce.is_some(), "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+        }
+        for _ in 0..40 {
+            step(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.saves.busy() && !Path::new(&song).exists(), "{}", app.ui.status);
+        while app.bounce.is_some() {
+            crate::bounce::step(&mut app, &ctx);
+        }
+        settle(&mut app);
+        assert_eq!(app.ui.status, "Saved Song");
+        assert_eq!(opened(&song).session().sources.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

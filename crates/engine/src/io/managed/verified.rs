@@ -47,7 +47,9 @@ impl<S: ByteSource> ByteSource for Verified<S> {
             if cache.0 != Some(index) {
                 cache.0 = None;
                 cache.1.resize((self.size - start).min(BLOCK as u64) as usize, 0);
-                self.file.read_at(start, &mut cache.1)?;
+                // A file that is shorter now is an error of its own: the end of a file reads as damaged audio,
+                // which the decoder fills with silence.
+                self.file.read_at(start, &mut cache.1).map_err(io::Error::other)?;
                 if self.hashes.get(index as usize) != Some(&blake3::hash(&cache.1)) {
                     return Err(io::Error::other("recording changed after verification"));
                 }
