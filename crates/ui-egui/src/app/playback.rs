@@ -1643,13 +1643,19 @@ mod tests {
             // Each read this thread waits for takes as long as the input needs for these samples.
             let (heard, window, reads) = (input.clone(), std::thread::current().id(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
             let counted = reads.clone();
-            let audio = soundcraft_mix::open_streamed_mono(&long, 48_000, 480_000, move |_, n| {
-                if std::thread::current().id() == window {
-                    heard.send(&[0.5; 4_800]);
-                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                Ok(vec![0.0; n])
-            })
+            let audio = soundcraft_mix::open_streamed_mono(
+                &long,
+                48_000,
+                480_000,
+                move |_, n| {
+                    if std::thread::current().id() == window {
+                        heard.send(&[0.5; 4_800]);
+                        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(vec![0.0; n])
+                },
+                None,
+            )
             .unwrap();
             let s = app.engine.session_mut();
             let source = s.sources[0].id;
@@ -1664,6 +1670,8 @@ mod tests {
             reads.store(0, std::sync::atomic::Ordering::Relaxed);
             // A press that is refused doesn't wait for the disk.
             let recorder = app.recorder.take();
+            // (as after a failed try, or the computer's own input would be opened)
+            app.recorder_failed = true;
             app.start_recording();
             assert!(!app.engine.transport.recording);
             assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0, "nothing is read for a refused pass");
