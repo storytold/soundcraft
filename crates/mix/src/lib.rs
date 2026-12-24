@@ -74,6 +74,8 @@ mod live_midi;
 mod meter;
 mod midi;
 mod offline;
+#[cfg(not(target_arch = "wasm32"))]
+mod overview;
 mod pan;
 mod routing;
 mod send_automation;
@@ -102,13 +104,15 @@ pub use offline::{
     MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range, render_track_pre_fader,
     source_channels,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use overview::{BuiltOverview, Keep, OverviewStore};
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 use routing::{processing_order, solo_muted_tracks, structure_fingerprint};
 pub use routing::{reads_bus, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
-pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_mono};
+pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
 pub use stream::{
     OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, StreamedAudio, cue_streams, open_streamed, open_streamed_until, read_failures,
     read_failures_by_source, read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures,
@@ -712,6 +716,27 @@ impl MixEngine {
             }
             self.synced = key;
         }
+    }
+
+    /// The plugins of `s` that are out of the signal path since they put out NaN or infinity, each
+    /// as its track and slot (an insert index or [`INSTRUMENT_SLOT`]), in track order. Only those
+    /// that are heard over `range` in the main mix, or in `bus` when one is named.
+    pub fn failed_plugins(&self, s: &Session, bus: Option<BusId>, range: Range) -> Vec<(TrackId, usize)> {
+        let failed = |p: &Option<strip::PluginSlot>| p.as_ref().is_some_and(|p| p.failed);
+        if !self.strips.values().any(|strip| failed(&strip.instrument) || strip.plugins.iter().any(failed)) {
+            return Vec::new();
+        }
+        let muted = |t: &Track| self.strips.get(&t.id).is_some_and(|strip| strip.muted);
+        let heard = routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), range, muted);
+        let mut out = Vec::new();
+        for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
+            let Some(strip) = self.strips.get(&t.id) else { continue };
+            if failed(&strip.instrument) {
+                out.push((t.id, INSTRUMENT_SLOT));
+            }
+            out.extend(strip.plugins.iter().enumerate().filter(|(_, p)| failed(p)).map(|(i, _)| (t.id, i)));
+        }
+        out
     }
 
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.
