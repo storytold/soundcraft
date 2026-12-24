@@ -922,6 +922,7 @@ impl MixEngine {
                         d.copy_from_slice(sr);
                     }
                 }
+                strip.gr = 0.0;
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i))
                         && ins.active
@@ -933,6 +934,8 @@ impl MixEngine {
                         slot.plugin.process(&mut strip.buf, frames);
                         if contain_failure(slot, &mut strip.buf, frames) {
                             strip.failures.record(i);
+                        } else if strip.gr == 0.0 {
+                            strip.gr = slot.plugin.gain_reduction_db();
                         }
                     }
                 }
@@ -941,7 +944,7 @@ impl MixEngine {
                 let ramp = fader_ramp(&mut strip.fader_db, [level, Level::Fixed(0.0)], pos, frames);
                 copy_with_gain(&[level, ramp], pos, frames, f32::INFINITY, &strip.buf, &mut self.main);
                 let m = self.meters.entry(t.id).or_default();
-                m.measure(&self.main, frames, 0.0);
+                m.measure(&self.main, frames, strip.gr);
                 m.plugin_failures = strip.failures;
             }
         }

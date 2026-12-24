@@ -4905,3 +4905,29 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert!((top - front).abs() < 0.01, "top {top} front {front}");
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
+
+/// The Master's strip shows how much its dynamics turn the mix down, as a track's does.
+#[test]
+fn the_master_meter_shows_the_gain_reduction_of_its_inserts() {
+    let (mut s, t) = session_with_dc(0.9, 48_000);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    let mut compressor = Insert::new("compressor");
+    compressor.params.insert("threshold".into(), -40.0);
+    compressor.params.insert("ratio".into(), 10.0);
+    let mut shown = |on: TrackId, bypass: bool| {
+        for id in [t, master] {
+            s.track_mut(id).unwrap().mixer.inserts[1] = (id == on).then(|| Insert { bypass, ..compressor.clone() });
+        }
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        for block in 0..20 {
+            eng.render(&s, block * 512, 512, &mut out);
+        }
+        eng.meters[&on].gain_reduction_db
+    };
+    let track = shown(t, false);
+    assert!(track > 10.0, "the compressor works hard: {track}");
+    // The Master hears the track 3 dB lower in each channel.
+    assert!((shown(master, false) - track).abs() < 4.0);
+    assert_eq!(shown(master, true), 0.0, "bypassed");
+}
