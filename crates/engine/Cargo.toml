@@ -51,5 +51,12 @@ cfb.workspace = true
 proptest.workspace = true
 zip.workspace = true
 
+# Peak memory, for the session benchmark and its test.
+[target.'cfg(windows)'.dev-dependencies]
+winsafe = { version = "0.0.29", features = ["psapi"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+nix = { version = "0.31", features = ["resource"] }
+
 [lints]
 workspace = true

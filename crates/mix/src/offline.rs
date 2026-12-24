@@ -1,5 +1,6 @@
 use super::clips::{ClipFx, clip_fx_params, render_clip, render_clip_part};
 use super::pan::itu_stereo_fold;
+use super::send_automation::SignalAge;
 use super::{AutoParam, BusId, ChannelFormat, MixEngine, Range, Route, Samples, Session, TrackId, main_channels};
 
 /// Ceiling on one in-memory offline render (samples summed over channels): 2^29 f32 = 2 GiB, about
@@ -98,6 +99,14 @@ impl RangeRender {
         }
     }
 
+    /// Warms the instruments up, then gives the plugins main-thread time, so what they queued
+    /// while processing is delivered before the block that follows. True when that changed a
+    /// latency.
+    fn warm_up(&mut self, s: &Session) -> bool {
+        self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+        self.eng.idle_plugins()
+    }
+
     /// Renders one more block of the mix of `s` (the session given to [`RangeRender::new`]) and
     /// returns it as `(channels, n)`: the next `n` samples of the range lead each channel (none
     /// while the mix's latency is still being skipped). `None` once the range is done.
@@ -106,8 +115,18 @@ impl RangeRender {
             return None;
         }
         let n = (self.total - self.done).min(self.eng.max_block());
+        // No UI idle loop reaches a bounce: before the warm-up or first block renders anything,
+        // sync the fresh engine (its plugins only come into existence here) and flush each
+        // plugin's UI-thread work, so a queued VST3 connection message is delivered first (#1358).
+        // The warm-up processes the instruments, so flush again before the first block. The
+        // post-block `idle_plugins` below then carries every later block, the last included.
+        // Drive the render on the host's registered UI thread, as the app's bounce slices and
+        // the CLI do: anywhere else the delivery stays queued.
+        let mut warm_up_changed_latency = false;
         if self.done == 0 {
-            self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+            self.eng.ensure_synced(s);
+            self.eng.idle_plugins();
+            warm_up_changed_latency = self.warm_up(s);
         }
         self.render(s, self.start + self.done as i64, n);
         // Hosted plugins may only find their latency once they process, and apply it when they
@@ -115,15 +134,15 @@ impl RangeRender {
         // block and the latency trimmed off it line up too. The head trim is the first block's:
         // a later change (an automated lookahead) moves the alignment from that block on, as in
         // playback, since the audio before it has already gone out.
-        if self.eng.idle_plugins() && self.done == 0 {
+        if (self.eng.idle_plugins() || warm_up_changed_latency) && self.done == 0 {
             // A plugin may settle in more than one step: start over until none changes, a few
             // times at most.
             let mut settled = false;
             for _ in 0..FIRST_BLOCK_TRIES {
                 self.eng.reset_and_reprepare();
-                self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+                let warm_up_changed_latency = self.warm_up(s);
                 self.render(s, self.start, n);
-                if !self.eng.idle_plugins() {
+                if !(self.eng.idle_plugins() || warm_up_changed_latency) {
                     settled = true;
                     break;
                 }
@@ -395,55 +414,76 @@ impl<'a> ClipsRender<'a> {
     }
 }
 
+/// The audio of [`render_track_pre_fader`], and how it lies against the timeline.
+pub struct PreFader {
+    /// Planar, in the track's channel format.
+    pub audio: Vec<Vec<f32>>,
+    /// `(from, by)`: from sample `from` of the audio on, it is `by` samples behind the timeline. The first is at 0 and
+    /// each further one is a change of the delay of the instrument and inserts. With Delay Compensation off `by` is
+    /// that delay; with it on, how far the delay is from that of the first block, which is taken off the head.
+    pub late: Vec<(Samples, Samples)>,
+}
+
 /// Render one track through its inserts (pre-fader) — Commit / Freeze.
-pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> {
+pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreFader {
     let mut render = PreFaderRender::new(s, track, range);
-    let mut out = vec![Vec::with_capacity(render.len); render.channels()];
+    let mut audio = vec![Vec::with_capacity(render.len); render.channels()];
     while let Some((block, n)) = render.next_block() {
-        for (o, c) in out.iter_mut().zip(block) {
+        for (o, c) in audio.iter_mut().zip(block) {
             o.extend_from_slice(c.get(..n).unwrap_or_default());
         }
     }
-    out
+    PreFader { audio, late: render.into_late() }
+}
+
+/// The session in which only `track` plays, and only up to its fader.
+fn pre_fader_session(s: &Session, track: TrackId) -> Session {
+    let mut solo = s.clone();
+    // Multichannel tracks render into a main mix of their own format (straight through).
+    let fmt = s.track(track).map_or(ChannelFormat::Stereo, |t| if t.channels() > 2 { t.format } else { ChannelFormat::Stereo });
+    solo.outputs = vec![soundcraft_model::OutputPath { name: "Out".into(), first_channel: 0, format: fmt }];
+    for t in &mut solo.tracks {
+        if t.id == track {
+            t.mixer.volume_db = 0.0;
+            t.mixer.mute = false;
+            t.mixer.solo = false;
+            t.mixer.output = Route::Main;
+            t.mixer.pan = match t.channels() {
+                1 => vec![0.0],
+                _ => vec![-1.0, 1.0],
+            };
+            // (the trim lane has a slot of its own and belongs to the fader)
+            t.automation.retain(|l| matches!(l.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
+            t.mixer.sends.iter_mut().for_each(|x| *x = None);
+            t.mixer.surround = None;
+            t.mixer.vca = None;
+        } else {
+            t.inactive = true;
+        }
+    }
+    solo
 }
 
 /// [`render_track_pre_fader`] a block at a time.
 pub struct PreFaderRender {
     solo: Session,
     render: RangeRender,
+    track: TrackId,
     mono: bool,
     len: usize,
     block: Vec<Vec<f32>>,
+    /// See [`PreFader::late`].
+    late: Vec<(Samples, Samples)>,
 }
 
 impl PreFaderRender {
     pub fn new(s: &Session, track: TrackId, range: Range) -> Self {
-        let mut solo = s.clone();
-        // Multichannel tracks render into a main mix of their own format (straight through).
-        let fmt = s.track(track).map_or(ChannelFormat::Stereo, |t| if t.channels() > 2 { t.format } else { ChannelFormat::Stereo });
-        solo.outputs = vec![soundcraft_model::OutputPath { name: "Out".into(), first_channel: 0, format: fmt }];
-        for t in &mut solo.tracks {
-            if t.id == track {
-                t.mixer.volume_db = 0.0;
-                t.mixer.mute = false;
-                t.mixer.solo = false;
-                t.mixer.output = Route::Main;
-                t.mixer.pan = match t.channels() {
-                    1 => vec![0.0],
-                    _ => vec![-1.0, 1.0],
-                };
-                t.automation.retain(|l| matches!(l.param, AutoParam::Plugin { .. }));
-                t.mixer.sends.iter_mut().for_each(|x| *x = None);
-                t.mixer.surround = None;
-            } else {
-                t.inactive = true;
-            }
-        }
+        let solo = pre_fader_session(s, track);
         let nch = main_channels(&solo);
         let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / nch.max(1));
         let render = RangeRender::new(&solo, None, Range::new(range.start, range.start + len as i64), 1024);
         let mono = s.track(track).is_some_and(|t| t.channels() == 1);
-        PreFaderRender { solo, render, mono, len, block: vec![Vec::new()] }
+        PreFaderRender { solo, render, track, mono, len, block: vec![Vec::new()], late: Vec::new() }
     }
 
     fn channels(&self) -> usize {
@@ -452,7 +492,10 @@ impl PreFaderRender {
 
     /// The next samples of the range, as [`RangeRender::next_block`] gives them.
     pub fn next_block(&mut self) -> Option<(&[Vec<f32>], usize)> {
-        let (block, n) = self.render.next_block(&self.solo)?;
+        let before = self.render.done;
+        let (_, n) = self.render.next_block(&self.solo)?;
+        self.note_delay(before);
+        let block = &self.render.tmp;
         if !self.mono {
             return Some((block, n));
         }
@@ -463,5 +506,28 @@ impl PreFaderRender {
             out.extend(l.iter().take(n).map(|x| x * g));
         }
         Some((&self.block, n))
+    }
+
+    /// How the audio lies against the timeline, once every block is out: see [`PreFader::late`].
+    pub fn into_late(self) -> Vec<(Samples, Samples)> {
+        self.late
+    }
+
+    /// Notes how far behind the timeline the block that began `before` samples into the render is.
+    fn note_delay(&mut self, before: usize) {
+        let render = &self.render;
+        // A block that ends inside the head that is taken off left nothing in the audio.
+        if render.done <= render.latency {
+            return;
+        }
+        let head = Samples::try_from(render.latency).unwrap_or(Samples::MAX);
+        let age = match render.eng.strips.get(&self.track).map(|strip| strip.send_post_age) {
+            Some(SignalAge::Known(age)) => Samples::try_from(age).unwrap_or(Samples::MAX),
+            _ => 0,
+        };
+        let by = age.saturating_sub(head);
+        if self.late.last().is_none_or(|&(_, last)| last != by) {
+            self.late.push((Samples::try_from(before.saturating_sub(render.latency)).unwrap_or(Samples::MAX), by));
+        }
     }
 }
