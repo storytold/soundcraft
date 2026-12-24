@@ -238,15 +238,8 @@ fn cover_unfinished(plan: &Recording, takes: &[(TrackId, PathBuf)]) {
     for (track, path) in takes {
         let Some(take) = plan.takes.iter().find(|t| t.track == *track) else { continue };
         let (file, _) = take_file(path);
-        let frame = (take.channels.max(1) as u64).saturating_mul(4);
-        let (Ok(info), Ok(meta)) = (probe_file(&file), std::fs::metadata(&file)) else { continue };
-        let Ok(header) = take_header(path, plan.rate, u16::try_from(take.channels).unwrap_or(u16::MAX), 0) else { continue };
-        let holds = meta.len().saturating_sub(header.len() as u64) / frame;
-        if holds <= info.frames {
-            continue;
-        }
-        let folder: Vec<PathBuf> = file.parent().and_then(|d| std::fs::canonicalize(d).ok()).into_iter().collect();
-        if let Err(err) = crate::autosave::repair_take(path, &file, &folder, take.channels, plan.rate) {
+        let Ok(info) = probe_file(&file) else { continue };
+        if let Err(err) = crate::autosave::cover_take(path, &file, info.frames, take.channels, plan.rate) {
             log::warn!("recording: {}: the end of the take is not in its header: {err}", file.display());
         }
     }

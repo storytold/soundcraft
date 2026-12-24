@@ -624,7 +624,7 @@ fn take_folders(left: &Leftover) -> Vec<PathBuf> {
 /// recorder rewrites the header only every second, so a crash leaves up to a second uncovered.
 /// Only a regular file in one of `folders` that starts with the header the recorder writes is
 /// touched.
-pub(crate) fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32) -> std::io::Result<u64> {
+fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32) -> std::io::Result<u64> {
     let refuse = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
     if !std::fs::symlink_metadata(file)?.file_type().is_file() {
         return Err(refuse("not a regular file"));
@@ -656,6 +656,18 @@ pub(crate) fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channel
     f.set_len(expected.len() as u64 + frames * block)?;
     f.sync_all()?;
     Ok(frames)
+}
+
+/// The same for a take at Stop, recorded at `path` and at `file` now, whose header says it holds
+/// `frames`: only when the file holds more, because the last header couldn't be written.
+pub(crate) fn cover_take(path: &Path, file: &Path, frames: u64, channels: usize, rate: u32) -> std::io::Result<()> {
+    let header = take_header(path, rate, u16::try_from(channels).unwrap_or(u16::MAX), 0)?;
+    let audio = std::fs::metadata(file)?.len().saturating_sub(header.len() as u64);
+    if audio / (channels.max(1) as u64).saturating_mul(4) <= frames {
+        return Ok(());
+    }
+    let folder: Vec<PathBuf> = file.parent().and_then(|d| std::fs::canonicalize(d).ok()).into_iter().collect();
+    repair_take(path, file, &folder, channels, rate).map(drop)
 }
 
 /// `head` is a header the recorder writes for a take whose frames are `block` bytes (`header`
