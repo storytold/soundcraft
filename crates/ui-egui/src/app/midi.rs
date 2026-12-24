@@ -143,7 +143,9 @@ impl SoundApp {
         let pass = pass_with_known_stop(pass, uncollected);
         // Stopped before the audio engine had started the transport: there is no take, and the
         // keys pressed meanwhile make no clip over what the range holds.
-        let never_ran = feed.stopped_at_its_start() && !events.iter().any(|e| e.status == MidiTakeEvent::WRAP);
+        // Everything in the take is at the start then: a take that goes on from there did run, and
+        // the playhead was sent back since.
+        let never_ran = feed.stopped_at_its_start() && events.iter().all(|e| e.at == self.record_start && e.status != MidiTakeEvent::WRAP);
         let events = if never_ran { Vec::new() } else { events };
         let range = span_keeping_captured(range, pass, limit, &events);
         let inputs = std::mem::take(&mut self.midi_take_inputs);

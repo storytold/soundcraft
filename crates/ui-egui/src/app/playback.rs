@@ -1828,6 +1828,30 @@ mod tests {
         }
     }
 
+    /// A punch that has played to its end, with the playhead sent back to the start in the moment
+    /// before the app sees that it ended: the take is still there.
+    #[test]
+    fn a_finished_punch_keeps_its_take_when_the_playhead_is_sent_back_to_its_start() {
+        let (mut app, track) = app_with_a_keyboard();
+        app.run("edit.select", json!({"start": 48_000, "end": 60_000})).unwrap();
+        let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+        app.arm_in_test = Some(Box::new(|| Ok(Vec::new())));
+        app.start_recording();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        feed.receive(0, &[0x90, 60, 100]);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        feed.receive(0, &[0x80, 60, 0]);
+        while app.player.as_ref().unwrap().is_playing() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // `locate_transport` looks whether the transport runs, reads the audio there from disk
+        // and only then sends this.
+        app.player.as_ref().unwrap().locate(48_000);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        app.stop_play();
+        assert!(!app.engine.session().track(track).unwrap().clips().is_empty());
+    }
+
     /// A Record that is refused because the input can't be opened records nothing.
     #[test]
     fn a_refused_record_leaves_no_midi_pass_behind() {
