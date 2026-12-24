@@ -100,7 +100,12 @@ files are never overwritten by this fallback.
 `run` and `script` take `--in-place` only with `--in`. A `--bounce` naming the `--in` session, and
 `--bounce` and `--save` naming one file, are refused with or without `--in-place`. With
 `--in-place`, an output that is a symbolic link to the input replaces the file it links to; the
-link stays. An existing file that is not an input is replaced without asking.
+link stays. An output that is another hard link to the input is refused (exit 2), since writing it
+would replace that name only and leave the input as it was: name the input itself. An existing file
+that is not an input is replaced without asking.
+
+`--save a.scraft` first writes `a.scraft.tmp` beside it, removing a leftover of that name. A script,
+`--in` session or `--bounce` output with that name is refused, with or without `--in-place`.
 
 ## Environment variables
 
@@ -164,6 +169,7 @@ The desktop app logs a warning that names the variable.
 | `FILES` | Sessions, audio and MIDI files to open; put `--` before a name that starts with `-` |
 | `--demo` (alias `--sample`) | Start with the demo session |
 | `--no-audio` | Don't open an audio device |
+| `--no-update-check` | Don't look for an update at the start, nor say what the last one came to |
 | `--control <PORT>` | Start the control server on this port (`0` picks a free port and prints it); falls back to `SOUNDCRAFT_CONTROL_PORT` |
 | `--version`, `-V` | Print the version |
 | `--help`, `-h` | Print the flags and the environment variables |
