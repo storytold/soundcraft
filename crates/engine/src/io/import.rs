@@ -339,6 +339,12 @@ impl DecodedImport {
         self.in_place.is_some()
     }
 
+    /// Whether it holds audio in memory that is long enough to play from disk ([`decode_import_into`]
+    /// converts such a file).
+    pub fn long_in_memory(&self) -> bool {
+        soundcraft_mix::streamed(&self.audio).is_none() && !super::in_memory::is_short(&self.audio)
+    }
+
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
         soundcraft_mix::source_frames(&self.audio)
