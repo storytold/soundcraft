@@ -214,6 +214,10 @@ impl Autosave {
         // Relative paths mean the folder this state of the session was saved in, which isn't the one of
         // `origin` when Undo went back past a Save As.
         let base = session.folder.as_deref().or_else(|| origin.and_then(|p| Path::new(p).parent())).and_then(|p| std::path::absolute(p).ok());
+        // Recovery follows the paths as if stored in the session file of the origin (or, without
+        // one, of the autosave), which refuses some, such as another network share than the origin's:
+        // audio there isn't left in place when it can be copied.
+        let links = origin.filter(|o| !o.is_empty()).map_or_else(|| self.dir.join(SESSION), PathBuf::from);
         let audio_dir = self.dir.join("Audio Files");
         let mut s = session.clone();
         let mut copies = BTreeMap::new();
@@ -226,7 +230,9 @@ impl Autosave {
             let file = if Path::new(&src.path).is_absolute() { Some(PathBuf::from(&src.path)) } else { base.as_ref().map(|b| b.join(&src.path)) };
             let audio = s.pool.get(src.id);
             if let Some(f) = &file
-                && (crate::io::linked(src) || audio.is_none() || !src.unsaved && f.is_file())
+                && (crate::io::linked(src)
+                    || audio.is_none()
+                    || !src.unsaved && f.is_file() && crate::io::stored_path(&f.to_string_lossy(), &links).is_ok())
             {
                 src.path = f.to_string_lossy().into_owned();
                 continue;
@@ -872,6 +878,32 @@ mod tests {
         let mut r = Engine::default();
         assert_eq!(recover(&mut r, &leftovers(&dir.0.join("Autosave"))[0]).unwrap(), Vec::<String>::new());
         assert_eq!(levels(&r), [0.5, -0.25]);
+    }
+
+    /// A folder saved in before that recovery won't follow paths into (a network share other than the
+    /// origin's; here a reserved device name) doesn't keep its audio in place: the autosave copies it.
+    #[test]
+    fn a_session_undone_to_a_folder_recovery_refuses_gets_its_audio_copied() {
+        let dir = Gone(folder("autosave-undone-refused"));
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &dir.0.join("CON/Song.scraft").to_string_lossy()).unwrap();
+        let before = e.session_arc();
+        e.session_mut().comments = "an edit".into();
+        e.push_undo("Edit", before);
+        let second = dir.0.join("Second/Song.scraft");
+        crate::io::save_session(&mut e, &second.to_string_lossy()).unwrap();
+        backdate(&second);
+        e.undo();
+
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let left = leftovers(&dir.0.join("Autosave")).remove(0);
+        assert_eq!(std::fs::read_dir(left.dir.join("Audio Files")).unwrap().count(), 1, "the audio is copied");
+        let mut r = Engine::default();
+        assert_eq!(recover(&mut r, &left).unwrap(), Vec::<String>::new());
+        assert_eq!(levels(&r), [0.5]);
     }
 
     /// The folder saved in before can lie inside the new one. The recovered session, saved again,
