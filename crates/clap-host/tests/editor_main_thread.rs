@@ -123,7 +123,10 @@ fn a_plugin_dropped_on_another_thread_goes_on_this_one() {
         assert!(!ed.is_open());
         assert_eq!(ed.param("7"), None, "the plugin is gone");
         assert!(ed.idle().is_empty());
-        assert!(ed.open().is_err());
+        if !open {
+            // Asked with its GUI still there, the handle would close that itself, which is the release's job here.
+            assert!(ed.open().is_err());
+        }
         assert!(!logged("destroyed on"), "it waits for the main thread: {:?}", LOG.lock().unwrap());
         #[cfg(windows)]
         hand_out_messages();
