@@ -629,7 +629,8 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
 /// Run the registry command a shortcut stands for, or open its dialog.
 fn run_shortcut(app: &mut SoundApp, id: &str) {
     if !edit_open_midi_clip(app, id) && !crate::menus::invoke_shortcut_dialog(app, id) {
-        let _ = app.run(id, json!({}));
+        // A key bound to Revert to Saved reads the session on a worker, like its menu entry.
+        let _ = crate::opening::run(app, id, json!({}));
     }
 }
 
@@ -1767,6 +1768,22 @@ mod tests {
         app.run("view.zoom_set", serde_json::json!({"samples_per_px": 10.0})).unwrap();
         app.run("edit.select", serde_json::json!({"start": 2000, "end": 4000})).unwrap();
         app
+    }
+
+    /// A key bound to Revert to Saved reads the session on a worker, so a big one doesn't freeze the window.
+    #[test]
+    fn revert_to_saved_by_a_key_is_read_by_a_worker() {
+        let dir = std::env::temp_dir().join(format!("sc-ui-shortcut-revert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("Song.scraft");
+        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.run("session.save", serde_json::json!({"path": song})).unwrap();
+        assert!(!app.engine.is_dirty());
+        super::run_shortcut(&mut app, "session.revert");
+        let reading = app.opening.busy();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(reading, "the session was read on the window's thread");
     }
 
     #[test]
