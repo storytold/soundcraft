@@ -1425,7 +1425,7 @@ impl StateLink {
         }
         let mut g = self.lock();
         if let Some(e) = &g.editor {
-            if e.is_visible() {
+            if e.is_open() {
                 e.raise();
                 return Ok(());
             }
@@ -1476,7 +1476,7 @@ impl StateLink {
     pub fn is_open(&self) -> bool {
         let g = self.lock();
         match &g.editor {
-            Some(e) if window::on_main_thread() => e.is_visible(),
+            Some(e) if window::on_main_thread() => e.is_open(),
             Some(_) => true,
             None => false,
         }
@@ -1490,7 +1490,7 @@ impl StateLink {
         }
         let mut g = self.lock();
         objc2::rc::autoreleasepool(|_| {
-            if g.editor.as_ref().is_some_and(|e| !e.is_visible()) {
+            if g.editor.as_ref().is_some_and(|e| !e.is_open()) {
                 if let Some(e) = g.editor.take() {
                     e.close();
                 }
@@ -1580,10 +1580,13 @@ impl Drop for Instance {
 mod window {
     use super::AudioUnit;
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Sel};
-    use objc2::{MainThreadMarker, MainThreadOnly, msg_send, sel};
-    use objc2_app_kit::{NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask};
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use objc2::runtime::{AnyClass, AnyObject, ProtocolObject, Sel};
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit::{
+        NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    };
+    use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+    use std::cell::Cell;
     use std::ffi::c_void;
 
     /// Largest window side, in points.
@@ -1601,12 +1604,47 @@ mod window {
         NSSize::new(side(s.width), side(s.height))
     }
 
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements, and `CloseDelegate` implements no `Drop`.
+        // No `#[name]`: objc2 then generates a crate- and version-specific name and reuses an
+        // already registered class of that name instead of panicking.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Cell<bool>]
+        struct CloseDelegate;
+
+        // SAFETY: NSObjectProtocol has no safety requirements.
+        unsafe impl NSObjectProtocol for CloseDelegate {}
+
+        // SAFETY: the method below matches the NSWindowDelegate selector's signature.
+        unsafe impl NSWindowDelegate for CloseDelegate {
+            /// The user closed the window (the host's own `close` clears the delegate first); the
+            /// link tears it down at its next `idle`. Kept here rather than read from `isVisible`,
+            /// which is also false while the app is inactive and AppKit has hidden the window
+            /// (`hidesOnDeactivate`): switching to another app must not close the view.
+            #[unsafe(method(windowWillClose:))]
+            fn window_will_close(&self, _notification: &NSNotification) {
+                self.ivars().set(true);
+            }
+        }
+    );
+
+    impl CloseDelegate {
+        fn new(mtm: MainThreadMarker) -> Retained<CloseDelegate> {
+            let this = CloseDelegate::alloc(mtm).set_ivars(Cell::new(false));
+            // SAFETY: `init` of NSObject on a freshly allocated instance whose ivars are set.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
     /// A unit's Cocoa view inside its host `NSWindow` (titled and closable, floating above the
     /// app, not minimizable: as the VST3 host's). A view only ever lives inside this window: a
     /// view left outside one can call into its unit after the unit is gone. Holds one retain of
-    /// the window, the view and the factory that made it; main thread only.
+    /// the window, its delegate, the view and the factory that made it; main thread only.
     pub struct Editor {
         window: *mut NSWindow,
+        /// Knows whether the user closed the window, which only keeps a weak reference to it.
+        delegate: *mut CloseDelegate,
         view: *mut NSView,
         factory: *mut AnyObject,
     }
@@ -1678,7 +1716,14 @@ mod window {
             content.addSubview(&view);
             window.setContentSize(clamp(view.frame().size));
             window.center();
-            Ok(Editor { window: Retained::into_raw(window), view: Retained::into_raw(view), factory: Retained::into_raw(factory) })
+            let delegate = CloseDelegate::new(mtm);
+            window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            Ok(Editor {
+                window: Retained::into_raw(window),
+                delegate: Retained::into_raw(delegate),
+                view: Retained::into_raw(view),
+                factory: Retained::into_raw(factory),
+            })
         }
 
         fn get(&self) -> Option<(&NSWindow, &NSView)> {
@@ -1709,14 +1754,18 @@ mod window {
             }
         }
 
-        pub fn is_visible(&self) -> bool {
-            self.get().is_some_and(|(w, _)| w.isVisible())
+        /// The user has not closed the window (AppKit may have hidden it while the app is
+        /// inactive). False off the main thread.
+        pub fn is_open(&self) -> bool {
+            // SAFETY: we hold a retain of the delegate until `close`; `get` checks the thread.
+            self.get().is_some() && unsafe { self.delegate.as_ref() }.is_some_and(|d| !d.ivars().get())
         }
 
         /// Takes the view out of the window and releases view, factory and window. Callers drain
         /// an autorelease pool around it, before the unit is disposed.
         pub fn close(self) {
             let Some((w, v)) = self.get() else { return self.leak() };
+            w.setDelegate(None);
             v.removeFromSuperview();
             w.orderOut(None);
             w.close();
@@ -1725,10 +1774,11 @@ mod window {
                 drop(Retained::from_raw(self.view));
                 drop(Retained::from_raw(self.factory));
                 drop(Retained::from_raw(self.window));
+                drop(Retained::from_raw(self.delegate));
             }
         }
 
-        /// Leaves window, view and factory alive (off the main thread, where they can't be
+        /// Leaves window, delegate, view and factory alive (off the main thread, where they can't be
         /// closed). `Editor` has no destructor: this only documents the intent.
         pub fn leak(self) {}
     }
