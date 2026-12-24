@@ -1651,6 +1651,9 @@ mod tests {
                     if std::thread::current().id() == window {
                         heard.send(&[0.5; 4_800]);
                         counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else if counted.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                        // The stream worker mustn't have read it all before this thread gets there.
+                        return Err("this thread reads first".into());
                     }
                     Ok(vec![0.0; n])
                 },
