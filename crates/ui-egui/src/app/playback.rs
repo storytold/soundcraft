@@ -5222,6 +5222,57 @@ mod tests {
         (app, track, dir)
     }
 
+    /// The pointer and keys go to egui as they come while a punch is in its tail: nothing holds
+    /// or waits for them, so a click or a double-click works as at any other time.
+    #[test]
+    fn input_during_a_punch_tail_reaches_egui_unchanged() {
+        let (mut app, _, dir) = app_in_a_packet_tail("tail-input");
+        let ctx = egui::Context::default();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(5.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = vec![button(true), button(false), button(true), button(false)];
+        let mut raw = egui::RawInput { events: events.clone(), ..Default::default() };
+        app.raw_input_hook(&ctx, &mut raw);
+        assert_eq!(raw.events, events);
+        // The frame's logic, with those presses in its input, leaves the tail running.
+        ctx.run_ui(raw, |ui| app.logic(ui.ctx())).textures_delta.clear();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(app.take_tail.is_some(), "the tail did not have to end for them");
+    }
+
+    /// One Undo after a take placed at the end of its tail removes the whole take.
+    #[test]
+    fn one_undo_after_a_punch_tail_removes_the_take() {
+        let (mut app, track, dir) = app_in_a_packet_tail("tail-one-undo");
+        feed_packet(&app);
+        finish_tail(&mut app);
+        let clips = |app: &SoundApp| app.engine.session().track(track).unwrap().clips().len();
+        assert_eq!((clips(&app), app.engine.undo_label()), (1, Some("Record")));
+        let steps = app.engine.undo_history().len();
+        app.run("edit.undo", json!({})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((clips(&app), app.engine.undo_history().len()), (0, steps - 1), "one step held the whole take");
+    }
+
+    /// Clear and Copy of the punch range while the punch is in its tail find the take there.
+    #[test]
+    fn clear_and_copy_during_a_punch_tail_find_the_take() {
+        let (mut app, track, dir) = app_in_a_packet_tail("tail-clear");
+        feed_packet(&app);
+        let range = json!({"tracks": [track.0], "start": 48_000, "end": 96_000});
+        app.run("edit.copy", range.clone()).unwrap();
+        let copied: usize = app.engine.clipboard.tracks.iter().map(Vec::len).sum();
+        app.run("edit.clear", range).unwrap();
+        finish_tail(&mut app);
+        let clips = app.engine.session().track(track).map(|t| t.clips().len());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((copied, clips), (1, Some(0)), "the take is copied, then cleared");
+    }
+
     /// A punch 48 000-96 000 at `record_offset`, the input having delivered `packets` packets of
     /// 480 frames from the record start, stopped at the punch end.
     fn app_stopped_after_packets(name: &str, record_offset: Samples, packets: usize) -> (SoundApp, TrackId, std::path::PathBuf) {

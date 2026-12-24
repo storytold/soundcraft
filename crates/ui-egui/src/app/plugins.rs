@@ -400,6 +400,12 @@ impl SoundApp {
             return;
         };
         reports.extend(p.idle());
+        // A plugin window's edit while a punch is in its tail comes after the take, as an edit
+        // made in the app does (`settle_take_tail_for`).
+        if !reports.is_empty() && self.take_tail.is_some() {
+            self.settle_take_tail();
+        }
+        let Some(p) = &self.player else { return };
         let mut read = Vec::new();
         let (edits, states, missed) = editor_changes(
             &mut self.editor_states,
