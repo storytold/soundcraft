@@ -306,6 +306,21 @@ fn closing_during_a_plugin_editor_gesture_keeps_the_autosave() {
     }
 }
 
+/// A value set in a plugin's own window that the session hasn't taken yet is unsaved work: leaving the session asks to
+/// save it.
+#[test]
+fn leaving_a_session_asks_about_a_change_waiting_in_a_plugin_window() {
+    for id in ["session.new", "session.close", "app.quit"] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        assert!(!crate::dialogs::ask_to_save(&mut app, id, &json!({})), "{id}: nothing changed");
+        let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+        push_queued_param(&mut app, keys, "cutoff", 44.0);
+        assert!(!app.engine.is_dirty(), "the session hasn't taken the change yet");
+        assert!(crate::dialogs::ask_to_save(&mut app, id, &json!({})), "{id}");
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"), "{id}");
+    }
+}
+
 /// Play Edit (`transport.play_selection`) plays a range once, and plays on from an insertion
 /// point instead of playing a single sample and stopping.
 #[test]

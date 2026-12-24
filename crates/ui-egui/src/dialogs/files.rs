@@ -1,7 +1,8 @@
 use super::{Dialog, SoundApp, Value, json};
 
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
-/// open instead. A take in progress is stopped first, so it counts as a change.
+/// open instead. A take in progress is stopped first, so it counts as a change, as does what was last
+/// changed in a plugin's own window.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" | OPEN_PENDING)
         || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
@@ -11,7 +12,13 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if app.engine.transport.recording {
         app.stop_play_unasked();
     }
-    if !app.engine.is_dirty() {
+    if !app.engine.is_dirty() && app.has_unsaved_changes() {
+        // A plugin changed in its own window: the session takes that change now. One that can't be read is asked about.
+        let unread = app.capture_plugin_states_checked();
+        if unread.is_empty() && !app.engine.is_dirty() {
+            return false;
+        }
+    } else if !app.engine.is_dirty() {
         return false;
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
