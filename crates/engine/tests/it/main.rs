@@ -7,6 +7,7 @@ mod big_session_memory;
 mod bounce;
 mod clap_e2e;
 mod cleanq_solo;
+mod clip_effects;
 mod commit_mix;
 mod commit_multichannel;
 mod consolidate_selection;

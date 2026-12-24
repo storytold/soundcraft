@@ -2,7 +2,7 @@
 //! install it as a `.vst3` bundle in a temp folder, then scan → instantiate → process → params →
 //! notes.
 
-use soundcraft_dsp::{Category, Taper, Unit};
+use soundcraft_dsp::{Category, ParamAdmission, Taper, Unit};
 
 use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
 
@@ -137,7 +137,8 @@ fn gain_processes_audio_and_follows_params() {
     let mut io = vec![vec![0.5f32; 256], vec![-0.25f32; 256]];
     p.process(&mut io, 256);
     assert!(io[0].iter().all(|&x| (x - 0.25).abs() < 1e-6), "{:?}", &io[0][..4]);
-    assert!(p.set_param("7", 2.0));
+    assert_eq!(p.admit_param("not-a-param", 1.0), ParamAdmission::Rejected);
+    assert_eq!(p.admit_param("7", 2.0), ParamAdmission::Accepted);
     assert!(!p.set_param("9", 1.0), "hidden params are not exposed");
     assert!(!p.set_param("Gain", 1.0), "ids are VST3 ParamIDs");
     assert!(p.set_param("7", 5.0), "clamped");
