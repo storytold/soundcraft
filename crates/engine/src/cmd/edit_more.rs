@@ -953,22 +953,33 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
     let tracks = tracks_required(e, id, p)?;
     let r = nonempty_range(e, p, id)?;
     let enabled = super::mix::enabled_kinds(e.session());
-    let s = e.session_mut();
-    let (mut lanes, mut skipped) = (0, 0);
+    // The lanes are found before `session_mut`: it ends the undo step of a running automation pass, also when nothing is changed.
+    let mut plan = Vec::with_capacity(tracks.len());
+    let mut skipped = false;
     for t in &tracks {
-        let Some(tr) = s.track_mut(*t) else { continue };
-        for param in trim_params(tr, pan_only) {
-            // Glide Pan Only names its parameter, so the switches are not for it.
-            if !pan_only && !enabled.contains(&AutomationKind::of(&param)) {
-                skipped += 1;
-                continue;
-            }
+        let Some(tr) = e.session().track(*t) else { continue };
+        let mut params = trim_params(tr, pan_only);
+        // Glide Pan Only names its parameter, so the switches are not for it.
+        if !pan_only {
+            let count = params.len();
+            params.retain(|param| enabled.contains(&AutomationKind::of(param)));
+            skipped |= params.len() < count;
+        }
+        if !params.is_empty() {
+            plan.push((*t, params));
+        }
+    }
+    if plan.is_empty() && (skipped || (!pan_only && enabled.is_empty())) {
+        return Err(bad(id, super::mix::ALL_SWITCHED_OFF));
+    }
+    let s = e.session_mut();
+    let mut lanes = 0;
+    for (t, params) in plan {
+        let Some(tr) = s.track_mut(t) else { continue };
+        for param in params {
             trim_lane(tr, &param, r, glide);
             lanes += 1;
         }
-    }
-    if lanes == 0 && (skipped > 0 || (!pan_only && enabled.is_empty())) {
-        return Err(bad(id, super::mix::ALL_SWITCHED_OFF));
     }
     Ok(json!({"lanes": lanes}))
 }

@@ -882,6 +882,25 @@ fn a_jump_after_switching_volume_off_or_a_stop_keeps_the_last_write_and_the_curv
     }
 }
 
+/// The sound can get later between the last write and Stop (a plug-in is put on the track): the old curve still goes one
+/// sample after what was written, not over it.
+#[test]
+fn switching_volume_off_keeps_the_last_write_when_latency_grows_before_stop() {
+    let (mut app, kick, sec) = kick_ride("write");
+    let before = kick_volume(&app, sec);
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 4);
+    let last = app.engine.transport.position;
+    let written = kick_volume(&app, last);
+    assert_ne!(written, before);
+    app.run("automation.enable", json!({"param": "volume", "value": false})).unwrap();
+    app.meter_snapshot.tracks.entry(kick).or_default().late.fader += 1;
+    stop_pass(&mut app);
+    assert_eq!([kick_volume(&app, last), kick_volume(&app, last + 1)], [written, before]);
+}
+
 /// The app with the Automation window open.
 fn automation_window(engine: soundcraft_engine::Engine) -> egui_kittest::Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());

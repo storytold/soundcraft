@@ -746,7 +746,7 @@ impl SoundApp {
             ),
         };
         self.write_pass.began.insert(key.clone(), at);
-        self.write_pass.writing.insert(key, lane);
+        self.write_pass.writing.insert(key, (lane, at));
         if !cut
             && at > 0
             && let Some(curve) = self.curve_before(t, param, at - 1)
@@ -759,7 +759,7 @@ impl SoundApp {
     /// The value a lane had at `at` before this pass wrote it.
     fn curve_before(&self, t: TrackId, param: &str, at: Samples) -> Option<f32> {
         let key = (t, param.to_string());
-        let lane = self.write_pass.writing.get(&key)?;
+        let (lane, _) = self.write_pass.writing.get(&key)?;
         // A send taken out during the pass has no level now, and nothing of this pass is written for it: its lane went
         // with it, and a point would make a curve for whatever send comes into the slot next.
         let now = self.level_now(t, param)?;
@@ -783,7 +783,11 @@ impl SoundApp {
         if from != i64::MIN {
             point["from"] = from.into();
         }
-        let _ = self.engine.execute_merged("automation.set_point", &point, PASS);
+        if self.engine.execute_merged("automation.set_point", &point, PASS).is_ok()
+            && let Some((_, last)) = self.write_pass.writing.get_mut(&(t, param.to_string()))
+        {
+            *last = at;
+        }
     }
 
     /// Lanes no longer written while playing (a Touch fader let go): back to the curve they had
@@ -800,7 +804,7 @@ impl SoundApp {
                 self.put_point(t, &param, back, curve, at);
             }
             let key = (t, param);
-            if let Some(lane) = self.write_pass.writing.remove(&key) {
+            if let Some((lane, _)) = self.write_pass.writing.remove(&key) {
                 self.write_pass.returning.push((key, lane, back));
             }
         }
@@ -843,11 +847,12 @@ impl SoundApp {
             .write_pass
             .writing
             .iter()
-            .filter(|(_, lane)| !soundcraft_model::AutomationKind::of(&lane.param).enabled(edit))
-            .map(|(key, _)| key.clone())
+            .filter(|(_, (lane, _))| !soundcraft_model::AutomationKind::of(&lane.param).enabled(edit))
+            .map(|(key, (_, last))| (key.clone(), *last))
             .collect();
-        for (t, param) in off {
-            let after = self.heard(t, &param, from).saturating_add(1);
+        for ((t, param), last) in off {
+            // Not from the playhead: the sound can be later now than when that point was written.
+            let after = last.saturating_add(1);
             if from != i64::MIN
                 && let Some(curve) = self.curve_before(t, &param, after)
             {

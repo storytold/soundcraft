@@ -3378,6 +3378,28 @@ fn to_all_enabled_with_every_parameter_switched_off_is_refused() {
     }
 }
 
+/// Trim or Glide that finds only switched-off lanes changes nothing, so the pass that is written meanwhile stays one step.
+#[test]
+fn a_refused_trim_or_glide_keeps_a_send_pass_one_undo_step() {
+    for command in ["edit.automation_trim_to_all", "edit.automation_glide_to_all"] {
+        let mut e = Engine::default();
+        let target = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let send = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        e.execute("automation.set_point", &json!({"track": target.0, "param": "volume", "at": 1000, "value": -10.0})).unwrap();
+        e.execute("automation.enable", &json!({"param": "volume", "value": false})).unwrap();
+        let before = lane_of(&e, send, "send_a_level");
+        let write = |e: &mut Engine, at: i64| {
+            let point = json!({"track": send.0, "param": "send_a_level", "at": at, "value": -20.0});
+            e.execute_merged("automation.set_point", &point, "pass").unwrap();
+        };
+        write(&mut e, 1000);
+        assert!(e.execute(command, &json!({"tracks": [target.0], "start": 1000, "end": 2000})).is_err());
+        write(&mut e, 2000);
+        assert!(e.undo());
+        assert_eq!(lane_of(&e, send, "send_a_level"), before, "{command}");
+    }
+}
+
 /// A misspelled parameter, or a `value` that isn't true or false, switches nothing, and the error
 /// names the parameters there are.
 #[test]
