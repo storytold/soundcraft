@@ -30,6 +30,9 @@ pub const WORKER_ARG: &str = "--plugin-scan-worker";
 const FORMAT: &str = "clap";
 /// After the format: make one plugin rather than list a file's, `<exe> --plugin-scan-worker clap --try <id> <path>`.
 pub const TRY_ARG: &str = "--try";
+/// After the file to scan: the standard input is held by the app, so end with it ([`end_with_the_app`]). Said, not
+/// guessed: the running app may be older than the one an update left on disk, and give its helper no standard input.
+const WATCH_ARG: &str = "--end-with-app";
 /// Marks the result line, so whatever a plugin prints to standard output is ignored.
 const RESULT_PREFIX: &str = "SOUNDCRAFT-PLUGIN-SCAN ";
 /// A helper still running after this is killed and its file skipped. Generous on purpose: some
@@ -314,7 +317,12 @@ pub fn worker_main(args: &[std::ffi::OsString]) -> Option<i32> {
             end_with_the_app();
             crate::registry::try_out(Path::new(bundle), id).map(|d| vec![d])
         }
-        _ => crate::registry::load_bundle(Path::new(path)),
+        (watch, _) => {
+            if watch == Some(WATCH_ARG) {
+                end_with_the_app();
+            }
+            crate::registry::load_bundle(Path::new(path))
+        }
     };
     let outcome = match read {
         // The path is left out: the parent knows which file it asked about, and a path that is not
@@ -489,11 +497,11 @@ fn wait_readable(_out: &impl Read, _timeout: Duration) -> std::io::Result<bool> 
     Ok(true)
 }
 
-/// In a helper that tries a plugin: ends this process once the app is gone, crashed or killed, whatever the plugin is
+/// In a helper: ends this process once the app is gone, crashed or killed, whatever the plugin is
 /// doing. The app holds the other end of the standard input and never writes to it. Waited for in short turns, not in
 /// one read: on Windows a pending read would block a plugin whose runtime looks at the standard input as it loads.
 fn end_with_the_app() {
-    // Its own handle, taken before the plugin loads: one that closes or replaces the standard input doesn't end the try.
+    // Its own handle, taken before the plugin loads: one that closes or replaces the standard input doesn't end the helper.
     #[cfg(unix)]
     let input = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned();
     #[cfg(windows)]
@@ -501,16 +509,23 @@ fn end_with_the_app() {
     #[cfg(any(unix, windows))]
     let watching = input.and_then(|input| {
         let mut input = std::fs::File::from(input);
+        let (started, running) = mpsc::channel::<()>();
         let watch = move || {
+            let _ = started.send(());
             loop {
-                match wait_readable(&input, Duration::from_millis(500)) {
+                let ready = wait_readable(&input, Duration::from_millis(500));
+                match ready.and_then(|ready| if ready { input.read(&mut [0u8; 16]).map(|n| n == 0) } else { Ok(false) }) {
+                    Ok(true) => crate::ffi::end_now(),
                     Ok(false) => {}
-                    Ok(true) if matches!(input.read(&mut [0u8; 16]), Ok(n) if n > 0) => {}
-                    _ => crate::ffi::end_now(),
+                    // Only the end of the input says the app is gone. A failed look doesn't.
+                    Err(_) => std::thread::sleep(Duration::from_millis(500)),
                 }
             }
         };
-        std::thread::Builder::new().name("plugin-try-watch".into()).spawn(watch)
+        std::thread::Builder::new().name("plugin-helper-watch".into()).spawn(watch)?;
+        // On Windows no new thread gets going while a file that hangs in its start-up code is loaded, so this one has to be.
+        let _ = running.recv();
+        Ok(())
     });
     #[cfg(any(unix, windows))]
     if let Err(e) = watching {
@@ -866,7 +881,8 @@ fn confirm_descriptor(desc: &mut ClapDescriptor, answer: Outcome) -> Result<(), 
 /// Runs one helper on `bundle`.
 fn scan_in_helper(exe: &Path, bundle: &Path) -> Outcome {
     let mut cmd = Command::new(exe);
-    cmd.arg(WORKER_ARG).arg(FORMAT).arg(bundle).stdin(Stdio::null());
+    // Nothing is written to it: it closes when this process ends (`end_with_the_app`).
+    cmd.arg(WORKER_ARG).arg(FORMAT).arg(bundle).arg(WATCH_ARG).stdin(Stdio::piped());
     run_helper(cmd, bundle)
 }
 
