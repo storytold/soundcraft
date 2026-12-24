@@ -126,16 +126,13 @@ impl SoundApp {
         self.engine.transport.playing = false;
         // An automation pass ends here, not on the next frame: a Play queued after this Stop
         // starts a new pass instead of carrying this one on. It ends before the take is placed, so
-        // the take is the newest step and one Undo removes it. The audio input stops taking in
-        // first, so the edits of the pass don't add what it hears meanwhile to the take.
-        if self.engine.transport.recording
-            && let Some(r) = &self.recorder
-        {
-            r.stop_capture();
-        }
+        // the take is the newest step and one Undo removes it. The record pass stops taking in
+        // first, so what is heard or played while the automation pass ends is not in the take.
+        let recording = self.engine.transport.recording;
+        let midi_pass = if recording { self.end_capture() } else { None };
         self.write_automation();
-        if self.engine.transport.recording {
-            self.finish_recording();
+        if recording {
+            self.finish_recording(midi_pass);
         }
         self.sim = None;
         self.play_loop = None;
@@ -349,10 +346,10 @@ impl SoundApp {
         Ok(dir)
     }
 
-    /// Ends recording, clears the punch state and places the recorded takes
-    /// (from the recorder or the take plan when the recorder is already gone).
-    fn finish_recording(&mut self) {
-        self.engine.transport.recording = false;
+    /// Ends what the record pass takes in, MIDI and audio, without placing the takes: what is
+    /// played or heard from now on is not part of them. No input device is open when the pass
+    /// was MIDI only. Returns the MIDI pass for [`Self::finish_recording`] to wait for.
+    fn end_capture(&mut self) -> Option<u64> {
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
             match midi_pass {
@@ -360,9 +357,17 @@ impl SoundApp {
                 None => p.set_recording(false),
             }
         }
-        // The audio input stops taking in first: waiting for the MIDI below would otherwise add
-        // what the input hears meanwhile to the audio takes. No input device is open when the
-        // pass was MIDI only.
+        if let Some(r) = &self.recorder {
+            r.stop_capture();
+        }
+        midi_pass
+    }
+
+    /// Ends recording, clears the punch state and places the recorded takes (from the recorder
+    /// or the take plan when the recorder is already gone). The caller has ended the capture
+    /// ([`Self::end_capture`], which returned `midi_pass`).
+    fn finish_recording(&mut self, midi_pass: Option<u64>) {
+        self.engine.transport.recording = false;
         // The audio thread writes down what was played up to the stop; the clips wait for that.
         let plan = self.take_plan.take();
         self.punch = None;
@@ -949,7 +954,8 @@ impl SoundApp {
                         // running, like QuickPunch. `finish_recording` places the take
                         // without touching playback.
                         if self.is_playing() {
-                            self.finish_recording();
+                            let midi_pass = self.end_capture();
+                            self.finish_recording(midi_pass);
                         } else {
                             self.stop_play();
                         }
