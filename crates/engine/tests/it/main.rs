@@ -2,9 +2,12 @@
 
 mod armed_input_monitoring;
 mod automation_follows_slip;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod big_session_memory;
 mod bounce;
 mod clap_e2e;
 mod cleanq_solo;
+mod commit_mix;
 mod commit_multichannel;
 mod consolidate_selection;
 mod crossfade_handles;
