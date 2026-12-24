@@ -35,6 +35,10 @@ x11rb = "0.13"
 libc = "0.2"
 
 [[test]]
+name = "conn_offline_main_thread"
+harness = false
+
+[[test]]
 name = "editor_main_thread"
 harness = false
 

@@ -103,6 +103,14 @@ impl RangeRender {
         }
     }
 
+    /// Warms the instruments up, then gives the plugins main-thread time, so what they queued
+    /// while processing is delivered before the block that follows. True when that changed a
+    /// latency.
+    fn warm_up(&mut self, s: &Session) -> bool {
+        self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+        self.eng.idle_plugins()
+    }
+
     /// Renders one more block of the mix of `s` (the session given to [`RangeRender::new`]) and
     /// returns it as `(channels, n)`: the next `n` samples of the range lead each channel (none
     /// while the mix's latency is still being skipped). `None` once the range is done.
@@ -111,8 +119,18 @@ impl RangeRender {
             return None;
         }
         let n = (self.total - self.done).min(self.eng.max_block());
+        // No UI idle loop reaches a bounce: before the warm-up or first block renders anything,
+        // sync the fresh engine (its plugins only come into existence here) and flush each
+        // plugin's UI-thread work, so a queued VST3 connection message is delivered first (#1358).
+        // The warm-up processes the instruments, so flush again before the first block. The
+        // post-block `idle_plugins` below then carries every later block, the last included.
+        // Drive the render on the host's registered UI thread, as the app's bounce slices and
+        // the CLI do: anywhere else the delivery stays queued.
+        let mut warm_up_changed_latency = false;
         if self.done == 0 {
-            self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+            self.eng.ensure_synced(s);
+            self.eng.idle_plugins();
+            warm_up_changed_latency = self.warm_up(s);
         }
         self.render(s, self.start + self.done as i64, n);
         // Hosted plugins may only find their latency once they process, and apply it when they
@@ -120,15 +138,15 @@ impl RangeRender {
         // block and the latency trimmed off it line up too. The head trim is the first block's:
         // a later change (an automated lookahead) moves the alignment from that block on, as in
         // playback, since the audio before it has already gone out.
-        if self.eng.idle_plugins() && self.done == 0 {
+        if (self.eng.idle_plugins() || warm_up_changed_latency) && self.done == 0 {
             // A plugin may settle in more than one step: start over until none changes, a few
             // times at most.
             let mut settled = false;
             for _ in 0..FIRST_BLOCK_TRIES {
                 self.eng.reset_and_reprepare();
-                self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+                let warm_up_changed_latency = self.warm_up(s);
                 self.render(s, self.start, n);
-                if !self.eng.idle_plugins() {
+                if !(self.eng.idle_plugins() || warm_up_changed_latency) {
                     settled = true;
                     break;
                 }
