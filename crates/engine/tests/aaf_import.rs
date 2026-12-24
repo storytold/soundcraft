@@ -1174,7 +1174,7 @@ fn a_fade_into_the_whole_of_a_shortened_frame_clocked_edit_imports() {
         let result = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]}));
         result.map(|_| e.session().tracks[0].clips().to_vec()).map_err(|e| e.to_string())
     };
-    for (fade, want) in [(1, 1602), (2, 3203), (3, 0)] {
+    for (fade, want) in [(1, 1602), (2, 3203), (3, 3203)] {
         let clips = import(fade).unwrap();
         let [clip] = clips.as_slice() else { panic!("one clip: {clips:?}") };
         assert_eq!((clip.start, clip.source_offset(), clip.length), (6406, 0, 3203));
@@ -1335,6 +1335,122 @@ fn a_clip_wholly_under_two_fades_is_left_out_and_the_rest_comes_in() {
     assert_eq!(clips.iter().map(|c| [c.start, c.end(), c.source_offset()].map(|n| n / 1920)).collect::<Vec<_>>(), [[0, 7, 0], [7, 14, 23]]);
     for warnings in [&p["warnings"], &report["warnings"]] {
         assert!(warnings.to_string().contains("left out (1 occurrences)"), "{warnings}");
+    }
+}
+
+/// Imports one track of clips and transitions with `cut` points, all in frames: of 25 fps from an AAF, or of 2997/100
+/// from an OMF that counts in them. Returns each clip as start,
+/// end, source offset, fade in and fade out in frames, the notes, and the track's channels.
+fn import_fades(omf: bool, channels: u16, items: &[Faded]) -> (Vec<[i64; 5]>, String, soundcraft_model::ChannelFormat) {
+    use craft_aaf::model::{CItem, CTransition, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    let rate = if omf { FrameRate { num: 2997, den: 100 } } else { FrameRate::FPS_25 };
+    // The shared writer counts in samples, so an OMF is written with a frame as a sample at the rate MARKER, and that
+    // rate is changed in the file.
+    let ticks = |frames: i64| if omf { Tick::from_units(frames, MARKER) } else { Tick::from_units(frames * rate.den, rate.num) };
+    // Each clip begins 20 frames further into the source.
+    let mut at = 0;
+    let items = items.iter().map(|item| match *item {
+        Faded::Gap(len) => CItem::Filler(ticks(len)),
+        Faded::Clip(len) => {
+            let CItem::Clip(mut clip) = cut(0, 0, 1) else { unreachable!() };
+            (clip.len, clip.start) = (ticks(len), ticks(at));
+            at += 20;
+            CItem::Clip(clip)
+        }
+        Faded::Fade(len, cut) => CItem::Transition(CTransition { len: ticks(len), cut: ticks(cut), effect: "constant_power".into() }),
+    });
+    let f = DocAaf::new();
+    let mut source = f.source("Embedded", 192_000, true);
+    (source.channels, source.file_channels) = (u32::from(channels), u32::from(channels));
+    let mut composition = sound_composition("Fades", rate, items.collect());
+    composition.sample_rate = if omf { MARKER as u32 } else { 48000 };
+    let doc = Document { compositions: vec![composition], sources: vec![source], ..Default::default() };
+    let path = if omf {
+        let path = write_omf(&f, &doc);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let rational = |n: i32, d: i32| [n.to_be_bytes(), d.to_be_bytes()].concat();
+        let slots: Vec<usize> = (0..bytes.len() - 8).filter(|&i| bytes[i..i + 8] == rational(MARKER as i32, 1)).collect();
+        assert!(!slots.is_empty(), "the sound slot's edit rate");
+        slots.into_iter().for_each(|i| bytes[i..i + 8].copy_from_slice(&rational(2997, 100)));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    } else {
+        f.write(&doc);
+        f.path()
+    };
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+    let report = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    assert!(report["warnings"].to_string().contains(p["warnings"].to_string().trim_matches(['[', ']'])), "the preview says the same: {p} {report}");
+    let frames = |samples: i64| (samples as f64 * rate.num as f64 / rate.den as f64 / 48_000.0).round() as i64;
+    let track = &e.session().tracks[0];
+    for pair in track.clips().windows(2) {
+        assert_eq!(pair[0].end() - pair[1].start, pair[1].fade_in.len, "clips meet, or overlap by their crossfade");
+    }
+    let clips = track.clips().iter().map(|c| [c.start, c.end(), c.source_offset(), c.fade_in.len, c.fade_out.len].map(frames)).collect();
+    (clips, report["warnings"].to_string(), track.format)
+}
+
+#[derive(Clone, Copy)]
+enum Faded {
+    Gap(i64),
+    Clip(i64),
+    /// Its length and its cut point.
+    Fade(i64, i64),
+}
+
+/// A clip shorter than what the cuts beside it take is left out, and the clips around it meet at one cut.
+#[test]
+fn cuts_that_take_more_than_a_clip_leave_it_out_and_the_rest_comes_in() {
+    use Faded::{Clip, Fade};
+    let cases: [(&[Faded], &[[i64; 5]], bool); 4] = [
+        (&[Clip(10), Fade(6, 3), Clip(4), Fade(6, 3), Clip(10)], &[[0, 7, 0, 0, 0], [7, 12, 45, 0, 0]], true),
+        (&[Clip(10), Fade(8, 8), Clip(10), Fade(8, 0), Clip(10)], &[[0, 10, 0, 0, 0], [10, 14, 46, 0, 0]], true),
+        // The cut point lies past the end of the clip after it.
+        (&[Clip(10), Fade(6, 3), Clip(2)], &[[0, 6, 0, 0, 0]], true),
+        // The fade begins before the timeline does.
+        (&[Clip(4), Fade(6, 3), Clip(10)], &[[0, 1, 0, 0, 0], [1, 8, 23, 0, 0]], false),
+    ];
+    for (items, want, left_out) in cases {
+        let (clips, notes, _) = import_fades(false, 1, items);
+        assert_eq!(clips, want);
+        assert_eq!(notes.contains("left out (1 occurrences)"), left_out, "{notes}");
+    }
+}
+
+/// OMF's 29.97 fps has no whole ticks in a frame, so lengths that add up exactly in frames can be a tick apart.
+#[test]
+fn fades_that_fit_exactly_in_a_2997_over_100_omf_stay_and_covered_clips_are_noted() {
+    use Faded::{Clip, Fade};
+    let import = |items: &[Faded]| import_fades(true, 1, items);
+    let (clips, notes, _) = import(&[Clip(10), Fade(4, 2), Clip(8), Fade(4, 2), Clip(10)]);
+    assert_eq!(clips, [[0, 10, 0, 0, 4], [6, 14, 20, 4, 4], [10, 20, 40, 4, 0]]);
+    assert!(!notes.contains("hard cuts"), "{notes}");
+    for items in [[Clip(10), Fade(4, 2), Clip(4), Fade(3, 1), Clip(10)], [Clip(10), Fade(2, 1), Clip(3), Fade(4, 2), Clip(10)]] {
+        let (clips, notes, _) = import(&items);
+        assert_eq!(clips.len(), 2);
+        assert!(notes.contains("left out (1 occurrences)"), "{notes}");
+    }
+}
+
+#[test]
+fn a_stereo_track_whose_clips_are_all_left_out_stays_stereo() {
+    use Faded::{Clip, Fade, Gap};
+    let (clips, _, format) = import_fades(false, 2, &[Gap(10), Clip(10), Fade(20, 0), Clip(10)]);
+    assert_eq!((clips.len(), format), (0, soundcraft_model::ChannelFormat::Stereo));
+}
+
+/// A fade from or into silence that doesn't fit takes nothing from its clip: nothing else would sound there.
+#[test]
+fn a_fade_beside_a_gap_that_does_not_fit_is_shortened_and_its_clip_stays_whole() {
+    use Faded::{Clip, Fade, Gap};
+    let cases: [(&[Faded], [i64; 5]); 2] =
+        [(&[Gap(20), Fade(6, 3), Clip(10), Fade(6, 3), Gap(20)], [14, 24, 0, 6, 4]), (&[Gap(20), Clip(4), Fade(6, 2), Gap(20)], [20, 24, 0, 0, 4])];
+    for (items, want) in cases {
+        let (clips, notes, _) = import_fades(false, 1, items);
+        assert_eq!(clips, [want]);
+        assert!(notes.contains("are shortened (1 occurrences)") && !notes.contains("hard cuts"), "{notes}");
     }
 }
 

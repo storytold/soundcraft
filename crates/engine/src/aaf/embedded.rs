@@ -204,16 +204,16 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
 /// Notes what the import approximates on these sound tracks, only when they have it: transitions
 /// that name no other curve become equal-power fades, and of several gain lines on one edit only
 /// the outermost is kept. Pan and plugins are effects, which the reader already reports.
-fn approximations<'a>(media: &Media, tracks: impl IntoIterator<Item = &'a CTrack>, warnings: &mut Vec<String>) {
-    let (mut transitions, mut lines, mut cuts, mut covered) = (0usize, 0usize, 0usize, 0usize);
+fn approximations<'a>(media: &Media, sr: u32, tracks: impl IntoIterator<Item = &'a CTrack>, warnings: &mut Vec<String>) {
+    let (mut transitions, mut lines, mut cuts, mut shortened, mut covered) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for track in tracks {
-        let hard = hard_cuts(&track.items);
-        cuts += hard.len();
+        let places = arrange(&track.items, sr);
+        cuts += places.cuts;
+        shortened += places.shortened;
+        covered += places.covered.len();
         for (i, item) in track.items.iter().enumerate() {
-            let (head, tail) = cut_from(&track.items, &hard, i);
-            covered += usize::from(matches!(item, CItem::Clip(c) if c.len.0 > 0 && head.checked_add(tail) == Some(c.len.0)));
             match item {
-                CItem::Transition(t) if !hard.contains(&i) && media.fade_shape(&t.effect) == FadeShape::EqualPower => transitions += 1,
+                CItem::Transition(t) if places.faded.contains(&i) && media.fade_shape(&t.effect) == FadeShape::EqualPower => transitions += 1,
                 CItem::Clip(c) if several_lines(media.document(), c) => lines += 1,
                 _ => {}
             }
@@ -222,8 +222,11 @@ fn approximations<'a>(media: &Media, tracks: impl IntoIterator<Item = &'a CTrack
     if cuts > 0 {
         warnings.push(format!("Fades that don't fit in their clip beside its other fade become hard cuts ({cuts} occurrences)"));
     }
+    if shortened > 0 {
+        warnings.push(format!("Fades from or into silence that don't fit in their clip are shortened ({shortened} occurrences)"));
+    }
     if covered > 0 {
-        warnings.push(format!("Clips that lie wholly under two such fades are left out ({covered} occurrences)"));
+        warnings.push(format!("Clips that lie wholly under such fades are left out ({covered} occurrences)"));
     }
     if transitions > 0 {
         warnings.push(format!("Sound transitions become equal-power fades ({transitions} occurrences)"));
@@ -475,7 +478,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
             c.sample_rate
         ));
     }
-    approximations(&opened.preview, c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
+    approximations(&opened.preview, s.sample_rate.hz(), c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
     lines.warn(&mut opened.warnings);
     omissions(c, true, &mut opened.warnings);
     let format = if matches!(opened.preview, Media::Omf { .. }) { "omf" } else { "aaf" };
@@ -506,44 +509,102 @@ impl LineNotes {
     }
 }
 
-/// The transitions that don't fit in a clip, or not beside its other one, by their place in a track's items. A
-/// clip's two fades can't overlap in the session, so the later one becomes a cut at its cut point.
-fn hard_cuts(items: &[CItem]) -> HashSet<usize> {
-    let mut hard = HashSet::new();
-    let transition = |i: Option<usize>| match i.and_then(|i| items.get(i)) {
+/// Where a clip of a track comes in on the timeline, in ticks, and how far its fades reach into it.
+struct Place {
+    begins: i64,
+    ends: i64,
+    /// What is taken off the clip's start.
+    head: i64,
+    /// The end of the fade in and the start of the fade out.
+    faded_in: i64,
+    fades_out: i64,
+}
+
+/// Where the clips of a track come in, by their place in its items, and what became of the fades that don't fit.
+#[derive(Default)]
+struct Places {
+    clips: HashMap<usize, Place>,
+    /// The transitions that stay fades.
+    faded: HashSet<usize>,
+    /// How many became cuts, and how many beside a gap are shorter.
+    cuts: usize,
+    shortened: usize,
+    /// The clips that the cuts beside them leave nothing of.
+    covered: HashSet<usize>,
+}
+
+/// Places a track's clips from left to right. A clip's two fades can't overlap in the session, so of two clips
+/// that dissolve into each other without room for it, the first ends and the second begins at one cut. A fade
+/// from or into a gap keeps its clip whole and is only shortened: nothing else would sound there.
+fn arrange(items: &[CItem], sr: u32) -> Places {
+    let mut pos = 0i64;
+    let mut spans = Vec::with_capacity(items.len());
+    for item in items {
+        let len = item.len().0.max(0);
+        let transition = matches!(item, CItem::Transition(_));
+        let from = if transition { pos.saturating_sub(len) } else { pos };
+        let to = from.saturating_add(len);
+        spans.push((from, to));
+        pos = if transition { from } else { to };
+    }
+    let transition = |i: usize| match items.get(i) {
         Some(CItem::Transition(t)) => Some(t),
         _ => None,
     };
+    let clip = |i: usize| spans.get(i).copied().filter(|_| matches!(items.get(i), Some(CItem::Clip(_))));
+    let cut_point = |t: &CTransition, i: usize| spans[i].0.saturating_add(t.cut.0.clamp(0, t.len.0.max(0)));
+    // Lengths that add up in frames can be a tick apart, so what fits is judged by the samples they fall on.
+    let later = |a: i64, b: i64| samples(Tick(a), sr) > samples(Tick(b), sr);
+    // The least the fade after a clip leaves of it: up to its cut, or all of it before a gap.
+    let least = |i: usize, end: i64| match transition(i + 1) {
+        Some(t) if clip(i + 2).is_some() => cut_point(t, i + 1).min(end),
+        _ => end,
+    };
+    let mut out = Places::default();
+    // Up to where the track is taken, and the cut that the next clip begins at.
+    let (mut used, mut cut) = (0i64, None);
     for i in 0..items.len() {
-        let Some(t) = transition(Some(i)) else { continue };
-        let before = i.checked_sub(2);
-        // What the fade before takes of the clip between them, and the least that the one after takes of the next.
-        let taken = transition(before).map_or(0, |b| if before.is_some_and(|b| hard.contains(&b)) { trims(b).1 } else { b.len.0 });
-        let left = transition(i.checked_add(2)).map_or(0, |after| trims(after).0);
-        let room = |at: Option<usize>, taken: i64| match at.and_then(|at| items.get(at)) {
-            Some(CItem::Clip(c)) => t.len.0 <= c.len.0.saturating_sub(taken),
-            _ => true,
+        let Some((start, end)) = clip(i) else { continue };
+        let before = i.checked_sub(1).filter(|&b| transition(b).is_some());
+        let (begins, faded_in) = match (before, cut.take()) {
+            (_, Some(cut)) => (cut, cut),
+            (Some(b), _) if b > 0 && clip(b - 1).is_some() => (start, spans[b].1),
+            (Some(b), _) => {
+                let begins = start.max(used);
+                let faded_in = spans[b].1.min(least(i, end)).max(begins);
+                out.shortened += usize::from(later(spans[b].1, faded_in) || later(begins, start));
+                out.faded.insert(b);
+                (begins, faded_in)
+            }
+            _ => (start.max(used), start.max(used)),
         };
-        if !room(i.checked_sub(1), taken) || !room(i.checked_add(1), left) {
-            hard.insert(i);
+        let (ends, fades_out) = match (transition(i + 1), clip(i + 2)) {
+            (None, _) => (end, end),
+            (Some(_), None) => {
+                let from = spans[i + 1].0.max(faded_in).min(end);
+                out.shortened += usize::from(later(from, spans[i + 1].0));
+                out.faded.insert(i + 1);
+                (end, from)
+            }
+            (Some(_), Some(next)) if !later(faded_in, spans[i + 1].0) && !later(end, least(i + 2, next.1)) => {
+                out.faded.insert(i + 1);
+                (end, spans[i + 1].0)
+            }
+            (Some(t), Some(next)) => {
+                let at = cut_point(t, i + 1).min(end).min(next.1).max(faded_in);
+                cut = Some(at);
+                out.cuts += 1;
+                (at, at)
+            }
+        };
+        if later(ends, begins) {
+            used = ends;
+            out.clips.insert(i, Place { begins, ends, head: begins.saturating_sub(start), faded_in, fades_out });
+        } else if later(end, start) {
+            out.covered.insert(i);
         }
     }
-    hard
-}
-
-/// What a transition that becomes a cut takes of the clip before it and of the one after it.
-fn trims(t: &CTransition) -> (i64, i64) {
-    let cut = t.cut.0.clamp(0, t.len.0.max(0));
-    (t.len.0.max(0) - cut, cut)
-}
-
-/// What the transitions beside the clip at `i` that become cuts take of its start and of its end.
-fn cut_from(items: &[CItem], hard: &HashSet<usize>, i: usize) -> (i64, i64) {
-    let cut = |at: Option<usize>| match at.filter(|at| hard.contains(at)).and_then(|at| items.get(at)) {
-        Some(CItem::Transition(t)) => trims(t),
-        _ => (0, 0),
-    };
-    (cut(i.checked_sub(1)).1, cut(i.checked_add(1)).0)
+    out
 }
 
 struct Leaf<'a> {
@@ -619,7 +680,7 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     let selected = selection(params, tracks.len())?;
     let chosen = tracks.iter().enumerate().filter(|(i, _)| selected.contains(i)).map(|(_, t)| *t);
     unnamed(chosen.clone(), &mut opened.warnings);
-    approximations(&opened.preview, chosen, &mut opened.warnings);
+    approximations(&opened.preview, c.sample_rate, chosen, &mut opened.warnings);
     let with_markers = super::with_markers(params)?;
     omissions(c, with_markers, &mut opened.warnings);
     let mut builder = Builder {
@@ -691,86 +752,66 @@ struct CheckedTrack<'a> {
 /// the two agree.
 fn check_track<'a>(reader: &'a Media, sr: u32, t: &'a CTrack) -> Result<CheckedTrack<'a>> {
     let doc = reader.document();
-    let mut pos = Tick::ZERO;
     let mut edits = Vec::new();
     let mut layout = None;
+    // The layout of a clip left out, for a track that has no other.
+    let mut left_out = None;
     let mut levels = Levels::default();
     // Each source's full decoded size, counted once however many of the track's edits use it.
     let mut full_sources: HashMap<usize, u64> = HashMap::new();
-    let hard = hard_cuts(&t.items);
+    let places = arrange(&t.items, sr);
     for (i, item) in t.items.iter().enumerate() {
-        let delta = if matches!(item, CItem::Transition(_)) { -item.len().0 } else { item.len().0 };
-        let end = Tick(pos.0.checked_add(delta).ok_or_else(|| bad("timeline overflow"))?);
-        if !(0..=MAX_POSITION).contains(&samples(end, sr)) {
-            return Err(bad("timeline outside supported range"));
-        }
         if let CItem::Clip(c) = item {
             let mut l = leaf(doc, c, sr)?;
-            // A cut in the place of a transition takes a part of the clips on both sides.
-            let (head, tail) = cut_from(&t.items, &hard, i);
-            let exact = Tick(c.len.0.saturating_sub(head).saturating_sub(tail));
-            if exact.0 < 0 {
-                return Err(bad("transition exceeds clip duration"));
-            }
-            let overflow = || bad("timeline overflow");
-            let begins = pos.0.checked_add(head).ok_or_else(overflow)?;
-            let ends = end.0.checked_sub(tail).ok_or_else(overflow)?;
-            let (start, stop) = (samples(Tick(begins), sr), samples(Tick(ends), sr));
-            if head.saturating_add(tail) > 0 && start == stop {
-                // The cuts on its two sides meet, so the clips beside it do too.
-                pos = end;
-                continue;
-            }
-            if head > 0 {
-                l.skip(head, sr)?;
-            }
             let src = &doc.sources[l.index];
-            let mut len = stop - start;
             let this = match src.channels {
                 1 => ChannelFormat::Mono,
                 2 => ChannelFormat::Stereo,
                 _ => return Err(bad("unsupported channel layout")),
             };
+            if places.covered.contains(&i) {
+                left_out.get_or_insert(this);
+                continue;
+            }
+            // A clip of no length has no place, and is refused.
+            let Some(place) = places.clips.get(&i) else { return Err(bad("clip of no length")) };
+            if samples(Tick(place.begins), sr) < 0 || samples(Tick(place.ends), sr) > MAX_POSITION {
+                return Err(bad("timeline outside supported range"));
+            }
             if layout.replace(this).is_some_and(|old| old != this) {
                 return Err(bad("mixed channel layouts on track"));
             }
+            let (start, stop) = (samples(Tick(place.begins), sr), samples(Tick(place.ends), sr));
+            let exact = Tick(place.ends.saturating_sub(place.begins));
+            // A cut in the place of a transition takes a part of the clip.
+            if place.head > 0 {
+                l.skip(place.head, sr)?;
+            }
+            let mut len = stop - start;
             let frames = source_window(reader, sr, &mut l, &mut len, exact)?;
             let level = levels.level(l.gain, l.line.as_ref(), exact, len, sr)?;
             // A fade spans the clip's own rounded edge and the rounded edge of its neighbour,
-            // so two fades that meet share one boundary sample.
-            let transition = |at: Option<usize>| match at.filter(|at| !hard.contains(at)).and_then(|at| t.items.get(at)) {
-                Some(CItem::Transition(tr)) => (tr.len.0, reader.fade_shape(&tr.effect)),
-                _ => (0, FadeShape::default()),
+            // so two fades that meet share one boundary sample. An edit shortened to its source's
+            // end has less room for them.
+            let fade_in = (samples(Tick(place.faded_in), sr) - start).min(len);
+            let fade_out = (start + len - samples(Tick(place.fades_out), sr)).clamp(0, len - fade_in);
+            let shape = |at: Option<usize>| match at.filter(|at| places.faded.contains(at)).and_then(|at| t.items.get(at)) {
+                Some(CItem::Transition(tr)) => reader.fade_shape(&tr.effect),
+                _ => FadeShape::default(),
             };
-            let (len_in, shape_in) = transition(i.checked_sub(1));
-            let (len_out, shape_out) = transition(i.checked_add(1));
-            let edge = |t: Option<i64>| t.map(|t| samples(Tick(t), sr)).ok_or_else(|| bad("timeline overflow"));
-            let fade_in = edge(begins.checked_add(len_in))? - start;
-            // An edit shortened to its source's end can end before a fade-out of no length would start.
-            let fade_out = (start + len - edge(ends.checked_sub(len_out))?).max(0);
-            // A transition as long as the edit spans all of its rounded timeline edges, however the
-            // edit was shortened.
-            if fade_in > stop - start || fade_out > len {
-                return Err(bad("transition exceeds clip duration"));
-            }
-            let fade_in = fade_in.min(len);
-            // The edit model has only pairwise crossfades: a clip's two fades may not overlap.
-            if fade_in + fade_out > len {
-                return Err(bad("overlapping transitions on one clip"));
-            }
+            let (shape_in, shape_out) = (shape(i.checked_sub(1)), shape(i.checked_add(1)));
             let size =
                 u64::try_from(frames).ok().and_then(|n| n.checked_mul(u64::from(src.channels))).ok_or_else(|| bad("source length overflow"))?;
             full_sources.insert(l.index, size);
             let fade = |len, shape| Fade { len, shape, curvature: 0.0 };
             edits.push(Edit { clip: c, leaf: l, level, start, len, fade_in: fade(fade_in, shape_in), fade_out: fade(fade_out, shape_out), frames });
         }
-        pos = end;
     }
     // A track whose sources alone exceed the import's decoded budget can never be imported.
     if full_sources.values().try_fold(0u64, |sum, n| sum.checked_add(*n)).is_none_or(|n| n > crate::io::MAX_IMPORT_SAMPLES as u64) {
         return Err(bad("the track's full sources exceed the decoded import limit"));
     }
-    Ok(CheckedTrack { layout, edits })
+    Ok(CheckedTrack { layout: layout.or(left_out), edits })
 }
 
 /// Checks an edit's source window from the source's PCM descriptor and returns the source's length
