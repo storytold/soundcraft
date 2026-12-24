@@ -536,7 +536,7 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
 pub(crate) const GROUPS_SUSPENDED: &str = "groups_suspended";
 
 /// The edit flag marking `group` as turned off by the suspension (see [`GROUPS_SUSPENDED`]).
-fn suspended_flag(group: soundcraft_model::GroupId) -> String {
+pub(super) fn suspended_flag(group: soundcraft_model::GroupId) -> String {
     format!("{GROUPS_SUSPENDED}.{}", group.0)
 }
 
@@ -732,7 +732,7 @@ fn has_free_group_letter(e: &Engine) -> std::result::Result<(), String> {
 }
 
 /// The first letter, a to z, no group has yet.
-fn free_group_letter(s: &Session) -> Option<char> {
+pub(super) fn free_group_letter(s: &Session) -> Option<char> {
     (b'a'..=b'z').map(char::from).find(|c| !s.groups.iter().any(|g| g.letter == *c))
 }
 

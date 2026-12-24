@@ -5,7 +5,7 @@ use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_pa
 use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{BusId, ChannelFormat, ClipContent, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
+use soundcraft_model::{BusId, ChannelFormat, ClipContent, Group, GroupId, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
 use soundcraft_time::Timecode;
 use std::path::Path;
 
@@ -138,7 +138,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Session Data...",
             ["File", "Import"],
             Some("Alt+Shift+I"),
-            "{path, tracks?: [names]} — imports tracks (clips, playlists, mixer, automation, audio) from another session",
+            "{path, tracks?: [names]} — imports tracks (clips, playlists, mixer, automation, audio, and the groups that link them) from another session",
             always,
             import_session_data
         ),
@@ -653,6 +653,41 @@ fn midi_inputs(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"enabled": enabled, "applied": false}))
 }
 
+/// Brings the groups of `other` that still link two or more of the tracks that came along (`here`: the new track of each
+/// donor id). A name or letter a group here already has gives way, as for a duplicate.
+fn import_groups(s: &mut Session, other: &Session, here: &std::collections::BTreeMap<u64, TrackId>) {
+    use super::track::{free_group_letter, groups_suspended, suspended_flag};
+    for group in &other.groups {
+        let mut members: Vec<TrackId> = Vec::new();
+        for track in group.members.iter().filter_map(|t| here.get(&t.0)) {
+            // A damaged file can name a track twice.
+            if !members.contains(track) {
+                members.push(*track);
+            }
+        }
+        if members.len() < 2 {
+            continue;
+        }
+        let free = if s.groups.iter().any(|g| g.letter == group.letter) { free_group_letter(s) } else { Some(group.letter) };
+        // Out of letters, a group shares the last one, as a new group does, and names may repeat too: looking for a free
+        // one among any number of groups in a file could take minutes.
+        let name = if free.is_some() && s.groups.iter().any(|g| g.name == group.name) {
+            super::duplicate_group_name(s, &group.name)
+        } else {
+            group.name.clone()
+        };
+        let letter = free.unwrap_or('z');
+        let id = GroupId(s.alloc());
+        // Suspend All Groups is this session's own: one that is only off for it there is on, and it turns this one off here.
+        let mut active = group.active || other.edit.flag(&suspended_flag(group.id));
+        if active && groups_suspended(s) {
+            s.edit.set_flag(&suspended_flag(id), true);
+            active = false;
+        }
+        s.groups.push(Group { id, name, letter, members, active, ..group.clone() });
+    }
+}
+
 fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "file.import_session_data";
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?.to_string();
@@ -773,6 +808,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
             tr.mixer.vca = vca.and_then(|v| here.get(&v)).map(|v| v.0);
         }
     }
+    import_groups(s, &other, &here);
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
 }
@@ -1168,6 +1204,41 @@ mod tests {
         assert_eq!(e.session().track_by_name("Keys").unwrap().clips().len(), 1);
         assert!(e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Nope"]})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_session_data_brings_the_groups_of_the_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        donor.session_mut().groups.clear();
+        donor.execute("track.group", &json!({"name": "Rhythm", "tracks": ["Kick", "Snare", "Keys"], "edit": false, "attributes": ["pan"]})).unwrap();
+        donor.execute("track.group", &json!({"name": "Low", "tracks": ["Kick", "Bass"]})).unwrap();
+        donor.execute("track.group_suspend_all", &json!({})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"count": 2})).unwrap();
+        e.execute("track.group", &json!({"name": "Rhythm", "tracks": "all"})).unwrap();
+        let own = e.session().groups.clone();
+        let import = json!({"path": path, "tracks": ["Kick", "Keys"]});
+        e.execute("file.import_session_data", &import).unwrap();
+
+        let s = e.session();
+        assert_eq!(s.groups.len(), 2, "one group still links two tracks");
+        let (mine, came) = (&s.groups[0], &s.groups[1]);
+        assert_eq!(*mine, own[0], "the session's own group stays as it was");
+        assert_eq!(came.members, ["Kick", "Keys"].map(|n| s.track_by_name(n).unwrap().id));
+        assert_eq!((came.edit, came.mix, came.active, came.attributes.clone()), (false, true, true, vec!["pan".to_string()]));
+        assert!(came.id != mine.id && came.letter != mine.letter && came.name != mine.name);
+
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.session().groups, own);
+        // Where groups are suspended, the new one is too, and comes back with the others.
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        e.execute("file.import_session_data", &import).unwrap();
+        assert!(!e.session().groups[1].active);
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert!(e.session().groups.iter().all(|g| g.active));
     }
 
     /// #2920: as when that session is opened, also when this one runs at another rate, and again when this one is opened.
