@@ -7,7 +7,7 @@
 //! rows are [`FULL`]: a small label stands above each menu and field. A group that doesn't fit
 //! beside the others goes on a further row, and when the rows would leave the notes too little
 //! height they are all [`COMPACT`], if that helps: lower rows, with the label beside the value. Nothing is ever left out or cut off.
-use super::{announce, clip_notes, header_radio, tool_icon_and_name, view_icon_and_name};
+use super::{announce, clip_notes, follow_note_map, header_radio, tool_icon_and_name, view_icon_and_name};
 use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::{Tokens, bold, regular};
@@ -322,7 +322,7 @@ fn run_one(app: &mut SoundApp, ui: &Ui, run: Run, clip: Option<ClipId>) {
         }
         (Run::Notes { label, id, params }, Some(cid)) => run_on_notes(app, cid, label, id, params),
         (Run::Velocity { label, add }, Some(cid)) => {
-            match app.run("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": add})) {
+            match app.run_note_edit("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": add})) {
                 Ok(reply) => {
                     app.midi.follow_moves(&reply);
                     announce(app, crate::localized_format!("Done: {action}", action = label));
@@ -638,11 +638,14 @@ fn percent(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Opti
 fn run_on_notes(app: &mut SoundApp, cid: ClipId, label: &str, id: &str, mut params: Value) {
     params["clips"] = json!([cid.0]);
     let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
-    match app.run(id, params) {
-        Ok(_) => {
-            // The selection holds indices: once a note moved, was re-sorted or went, they would
-            // name other notes.
-            if before.as_deref() != clip_notes(app.engine.session(), cid) {
+    match app.run_note_edit(id, params) {
+        Ok(reply) => {
+            // The engine re-sorts the notes: follow them to where it put them, so the selection
+            // never names other notes. Without a map, only notes left as they were keep it.
+            let now = clip_notes(app.engine.session(), cid);
+            let (old_len, new_len) = (before.as_ref().map_or(0, Vec::len), now.map_or(0, <[Note]>::len));
+            let unchanged = before.as_deref() == now;
+            if !follow_note_map(app, cid, &reply, old_len, new_len) && !unchanged {
                 app.midi.selected.clear();
             }
             announce(app, crate::localized_format!("Done: {action}", action = label));

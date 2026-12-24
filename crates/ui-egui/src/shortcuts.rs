@@ -225,9 +225,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Space, Shift+Space and Cmd+Space play, stop and record from a control in a plugin window as from the session
     // (#2007), besides the chords below. Enter still presses a focused button. A Step
     // Sequencer cell and a fret do the same, so Space plays and stops while notes are written and Enter toggles the step
-    // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo.
+    // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo. So does a
+    // surround panner, where they take back what its arrow keys did.
     let note_grid = wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx));
-    let transport = note_grid || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
+    let panner = wants_keys && crate::widgets::surround_panner_has_keyboard(ctx);
+    let transport = note_grid || panner || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     // Every focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
     // key) to the session (#2975). A text field, and anything [`covered`] finds over the window, keeps them all.
     let chords = wants_keys && !text_has_keyboard(ctx) && !covered(app, ctx);
@@ -274,7 +276,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let mut may_edit = false;
     // The presses seen so far that stay in the input, for `take_key` to step over.
     let mut kept: Vec<(Key, Modifiers)> = Vec::new();
-    for event in events {
+    for (n, event) in events.iter().copied().enumerate() {
         let Some((key, physical, mods, repeat)) = event else {
             may_edit = true;
             continue;
@@ -284,9 +286,16 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // behind it, and the focus state read above no longer applies.
         // So does one that opened Search, wherever the focus was.
         if shortcuts_held(app) || !search_before && app.ui.show_search {
+            // A control that had the keyboard does not get them either: it would act on a key meant for the window
+            // that has just opened.
+            if wants_keys {
+                for (key, _, mods, _) in events[n..].iter().flatten() {
+                    take_key(ctx, *key, *mods, kept.iter().filter(|press| **press == (*key, *mods)).count());
+                }
+            }
             break;
         }
-        let history = note_grid && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
+        let history = (note_grid || panner) && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));
         let chord = passes_focus(key, mods);
         let passes = chord && chords && !covered(app, ctx) || transport && key == Key::Space || history;
         let fields = (mods.command || mods.ctrl || mods.alt) && key != Key::Space || clipboard_chord(key, mods, windows).is_some();
@@ -304,8 +313,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             kept.push((key, mods));
             continue;
         }
+        let bracket = bracket_typing_plus(key, physical, mods, mac);
         let ran = if repeat {
-            repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+            repeating_command(bracket.unwrap_or(key), mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else if let Some(id) = legacy_clipboard_command(key, mods, windows) {
             if !crate::menus::invoke_shortcut_dialog(app, id) {
                 let _ = app.run(id, json!({}));
@@ -315,6 +325,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             fixed(app, key, mods, mac)
                 || registered(app, key, mods, mac)
                 || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
+                || bracket.is_some_and(|key| fixed(app, key, mods, mac) || registered(app, key, mods, mac))
         };
         // The focused control keeps the focus, but not a key that ran a shortcut: it must not act
         // on it too (Space must not also press a focused button). A key no shortcut uses stays
@@ -502,6 +513,17 @@ fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Opti
                     | Key::Backtick
             )
     })
+}
+
+/// The bracket key a Cmd or Ctrl chord is meant for on a layout that types + in its place (#1441).
+/// egui names a key by the character it types when it has a [`Key`] for it, else by its place on a
+/// US keyboard. On German, Spanish and Italian keyboards the key in ]'s place types +, so Cmd+]
+/// (Zoom In) never fired there, while ü, è or a dead key in ['s place already arrives as [. A
+/// command of Cmd++'s own comes first.
+fn bracket_typing_plus(key: Key, physical: Option<Key>, mods: Modifiers, mac: bool) -> Option<Key> {
+    physical
+        .filter(|p| key == Key::Plus && mods.command && matches!(p, Key::OpenBracket | Key::CloseBracket))
+        .filter(|_| command_for(key, mods, mac).is_none() && ui_command_for(key, mods, mac).is_none())
 }
 
 /// The command a host auto-repeat of this chord runs: whatever [`zoom_key`] gives, else a registry
