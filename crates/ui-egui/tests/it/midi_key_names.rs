@@ -35,6 +35,15 @@ fn keys(h: &AppHarness) -> (String, Rect, bool) {
     (keys.accesskit_node().label().unwrap_or_default(), keys.rect(), keys.is_focused())
 }
 
+/// Where `text` is painted on the piano keys.
+fn painted(h: &AppHarness, text: &str) -> Option<Rect> {
+    let column = keys(h).1;
+    h.output().shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()).filter(|r| column.contains_rect(*r)),
+        _ => None,
+    })
+}
+
 fn press(h: &mut AppHarness, modifiers: Modifiers, key: Key) {
     h.key_press_modifiers(modifiers, key);
     h.run_steps(3);
@@ -52,8 +61,9 @@ fn type_name(h: &mut AppHarness, note: &str, name: &str) {
 fn a_key_named_from_its_menu_shows_the_name_on_the_key_and_on_its_step_row() {
     let mut h = harness();
     let (_, plain, _) = keys(&h);
+    let (key, note) = (60, soundcraft_midi::note_name(60));
+    let pos = painted(&h, &note).expect("middle C has its note on it").center();
     let menu = |h: &mut AppHarness| {
-        let pos = plain.center();
         h.event(Event::PointerMoved(pos));
         for pressed in [true, false] {
             h.event(Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
@@ -61,9 +71,6 @@ fn a_key_named_from_its_menu_shows_the_name_on_the_key_and_on_its_step_row() {
         }
     };
     menu(&mut h);
-    let of_item = |label: String| Some(label.strip_prefix("Name ")?.strip_suffix('…')?.to_owned());
-    let note = h.query_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).find_map(of_item).expect("Name…");
-    let key = (0..128).find(|key| soundcraft_midi::note_name(*key) == note).unwrap();
     h.get_by_label(&format!("Name {note}…")).click();
     h.run_steps(3);
     type_name(&mut h, &note, "Shaker");
@@ -71,9 +78,7 @@ fn a_key_named_from_its_menu_shows_the_name_on_the_key_and_on_its_step_row() {
     assert!(name.starts_with(&format!("Piano keys, Shaker ({note}):")), "{name}");
     assert!(!focused, "after a click, Space still plays");
     assert!(named.width() > plain.width(), "the names have room");
-    let on_the_key = h.output().shapes.iter().any(
-        |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Shaker" && named.contains_rect(t.visual_bounding_rect()) && t.visual_bounding_rect().y_range().contains(plain.center().y)),
-    );
+    let on_the_key = painted(&h, "Shaker").is_some_and(|name| name.y_range().contains(pos.y));
     assert!(on_the_key, "painted on the key that was clicked");
 
     let clip = h.state().midi.clip.expect("the edited clip");
