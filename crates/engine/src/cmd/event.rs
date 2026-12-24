@@ -307,6 +307,9 @@ fn key_change_at(e: &Engine, cmd: &str, p: &Value) -> Result<usize> {
 fn add_key_change(e: &mut Engine, p: &Value) -> Result<Value> {
     let key = key_param("event.add_key_change", p)?.unwrap_or_default().to_string();
     let at = position_param(e, "event.add_key_change", p, "at")?.unwrap_or(0);
+    if at < 0 {
+        return Err(bad("event.add_key_change", "a key change can't be before the start of the session"));
+    }
     // The same key at the same place changes nothing, so it leaves no undo step.
     if !e.session().key_signatures.iter().any(|(t, k)| *t == at && *k == key) {
         let keys = &mut e.session_mut().key_signatures;
@@ -323,6 +326,9 @@ fn edit_key_change(e: &mut Engine, p: &Value) -> Result<Value> {
     let (from, was) = e.session().key_signatures[i].clone();
     let key = key_param(cmd, p)?.map_or_else(|| was.clone(), |k| k.to_string());
     let to = position_param(e, cmd, p, "to")?.unwrap_or(from);
+    if to < 0 && to != from {
+        return Err(bad(cmd, "a key change can't be before the start of the session"));
+    }
     if to != from && e.session().key_signatures.iter().any(|(t, _)| *t == to) {
         return Err(bad(cmd, "another key change is already there"));
     }

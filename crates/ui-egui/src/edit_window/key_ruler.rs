@@ -26,9 +26,10 @@ struct Stop {
     area: Option<Rect>,
 }
 
-/// A key change held on the ruler: where it and the pointer started, and where it would land.
-#[derive(Clone, Copy)]
+/// A key change held on the ruler: which one, where it and the pointer started, and where it would land.
+#[derive(Clone)]
 struct Grab {
+    name: String,
     start: Samples,
     from: Samples,
     origin_x: f32,
@@ -38,10 +39,13 @@ struct Grab {
 
 fn stops(painter: &egui::Painter, s: &Session, place: &RulerRow) -> Vec<Stop> {
     let RulerRow { tl, row, .. } = *place;
-    let start = s.key_signatures.first().is_none_or(|(at, _)| *at > 0);
+    let start = s.key_signatures.iter().all(|(at, _)| *at > 0);
     let start = start.then(|| (0, crate::localization::text("C major").to_owned(), false));
-    let changes = s.key_signatures.iter().map(|(at, key)| (*at, crate::localization::text(key).to_owned(), true));
+    // The name of a change is part of the session and shows as it is.
+    let changes = s.key_signatures.iter().map(|(at, key)| (*at, key.clone(), true));
     let mut stops: Vec<Stop> = start.into_iter().chain(changes).map(|(at, name, stored)| Stop { at, name, stored, area: None }).collect();
+    // A session file may hold its changes in any order.
+    stops.sort_by_key(|stop| stop.at);
     let xs: Vec<f32> = stops.iter().map(|stop| x_of(s, tl, stop.at)).collect();
     for (i, stop) in stops.iter_mut().enumerate() {
         let next = xs.get(i + 1).copied().unwrap_or(f32::MAX);
@@ -49,7 +53,9 @@ fn stops(painter: &egui::Painter, s: &Session, place: &RulerRow) -> Vec<Stop> {
             continue;
         }
         let width = painter.layout_no_wrap(stop.name.clone(), bold(11.0), INK).size().x;
-        let area = Rect::from_x_y_ranges(xs[i] - 2.0..=(xs[i] + width + 10.0).min(next - 2.0), row.y_range()).intersect(row);
+        // The key in force at the left edge of the view keeps its name there.
+        let left = xs[i].max(row.min.x);
+        let area = Rect::from_x_y_ranges(left - 2.0..=(left + width + 10.0).min(next - 2.0), row.y_range()).intersect(row);
         stop.area = Some(area).filter(|a| a.is_positive());
     }
     stops
@@ -82,16 +88,20 @@ fn drag(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[Stop], place: &Ru
     let id = resp.id.with("grab");
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-        && let Some(stop) = stop_at(stops, origin).filter(|stop| stop.stored)
+        && let Some(stop) = stop_at(stops, origin).filter(|stop| stop.stored && x_of(s, tl, stop.at) >= row.min.x)
     {
-        let grab = Grab { start: stop.at, from: sample_at(s, tl, origin.x), origin_x: origin.x, slid: false, at: stop.at };
+        let grab = Grab { name: stop.name.clone(), start: stop.at, from: sample_at(s, tl, origin.x), origin_x: origin.x, slid: false, at: stop.at };
         ui.data_mut(|d| d.insert_temp(id, grab));
         app.drag_origin = Some((app.doc_epoch, KEY_DRAG.into()));
     }
     let Some(mut grab) = ui.data(|d| d.get_temp::<Grab>(id)) else { return };
-    let held = app.drag_origin.as_ref().is_some_and(|(doc, what)| *doc == app.doc_epoch && what == KEY_DRAG);
-    // The release frame may carry no pointer position: the change lands where it was last shown.
-    if let Some(p) = resp.interact_pointer_pos() {
+    let held = app.drag_origin.as_ref().is_some_and(|(doc, what)| *doc == app.doc_epoch && what == KEY_DRAG)
+        // Another change that took its place meanwhile is not the one that was grabbed.
+        && stops.iter().any(|stop| stop.stored && stop.at == grab.start && stop.name == grab.name);
+    // It lands where the button came up, not where the pointer moved to after it in the same input. That may carry no
+    // position at all: then the change lands where it was last shown.
+    let up = if resp.drag_stopped() { super::drag::released_at(ui.ctx()) } else { None };
+    if let Some(p) = up.or_else(|| resp.interact_pointer_pos()) {
         grab.slid |= (p.x - grab.origin_x).abs() >= SLIDE;
         grab.at = if grab.slid { snap(s, (grab.start + sample_at(s, tl, p.x) - grab.from).max(0)) } else { grab.start };
     }
@@ -101,17 +111,13 @@ fn drag(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[Stop], place: &Ru
             app.drag_origin = None;
         }
         let released = resp.drag_stopped_by(egui::PointerButton::Primary) && !ui.input(|i| i.key_pressed(egui::Key::Escape));
-        if held
-            && released
-            && grab.at != grab.start
-            && let Some(stop) = stops.iter().find(|stop| stop.at == grab.start)
-        {
-            move_change(app, s, &stop.name, grab.start, grab.at);
+        if held && released && grab.at != grab.start {
+            move_change(app, s, &grab.name, grab.start, grab.at);
         }
         return;
     }
-    ui.data_mut(|d| d.insert_temp(id, grab));
     let x = x_of(s, tl, grab.at);
+    ui.data_mut(|d| d.insert_temp(id, grab));
     ui.painter().with_clip_rect(row).line_segment([pos2(x, row.min.y + 1.0), pos2(x, row.max.y - 1.0)], Stroke::new(2.0, Tokens::current().accent));
 }
 
@@ -130,10 +136,12 @@ pub(super) fn key_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter
             painter.line_segment([pos2(x, row.min.y + 2.0), pos2(x, row.max.y - 2.0)], Stroke::new(2.0, LINE));
         }
         let ink = if stop.stored { INK } else { START_INK };
-        painter.with_clip_rect(area).text(pos2(x + 5.0, row.center().y), Align2::LEFT_CENTER, &stop.name, bold(11.0), ink);
+        painter.with_clip_rect(area).text(pos2(x.max(row.min.x) + 5.0, row.center().y), Align2::LEFT_CENTER, &stop.name, bold(11.0), ink);
     }
-    let resp = ui.interact(row, ui.scope_id().with("key_ruler"), Sense::click_and_drag());
-    let at_pointer = resp.interact_pointer_pos().map(|p| (p, stop_at(&stops, p)));
+    // The pointer only: the keyboard stops at each key below, not at the bare ruler.
+    let resp = ui.interact(row, ui.scope_id().with("key_ruler"), Sense::CLICK | Sense::DRAG);
+    let up = if resp.clicked() { super::drag::released_at(ui.ctx()) } else { None };
+    let at_pointer = up.or_else(|| resp.interact_pointer_pos()).map(|p| (p, stop_at(&stops, p)));
     if let Some((p, stop)) = at_pointer {
         if resp.clicked() && ui.input(|i| i.modifiers.alt) {
             if let Some(stop) = stop.filter(|stop| stop.stored) {
@@ -145,12 +153,13 @@ pub(super) fn key_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter
         }
     }
     drag(app, ui, s, &stops, place, &resp);
-    controls(app, ui, s, &stops, row, &resp);
+    controls(app, ui, s, &stops, place, &resp);
 }
 
 /// The keys in view as controls in time order, in a group named like the ruler. Enter or Space edits one, Delete
 /// deletes it, and Shift+F10 opens the menu a right-click opens. `ruler` takes the pointer.
-fn controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[Stop], row: Rect, ruler: &egui::Response) {
+fn controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[Stop], place: &RulerRow, ruler: &egui::Response) {
+    let RulerRow { tl, row, .. } = *place;
     if !ui.is_visible() || !row.is_positive() {
         return;
     }
@@ -191,7 +200,10 @@ fn controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[Stop], row: R
         // A right-click reaches the ruler, so the key under it takes that press for its menu.
         let opener = if pressed == Some(stop.at) { control.union(ruler.clone()) } else { control.clone() };
         crate::widgets::context_menu(&opener, app.dialogs.open.is_none(), |ui| {
-            menu(app, ui, s, stop, control.id, beside, &control_id);
+            // The change moves to the insertion point: its control is there only when that is in view.
+            let to = x_of(s, tl, s.edit.selection.start.max(0));
+            let landed = if row.x_range().contains(to) { Some(control_id(s.edit.selection.start.max(0))) } else { beside };
+            menu(app, ui, s, stop, control.id, beside, landed);
         });
     }
 }
@@ -203,16 +215,8 @@ fn focus(ui: &Ui, id: Option<egui::Id>) {
 }
 
 /// A key's right-click menu. `control` is its own control, and `beside` a neighbour's, which takes the keyboard focus
-/// when the change is deleted by keyboard.
-fn menu(
-    app: &mut SoundApp,
-    ui: &mut Ui,
-    s: &Session,
-    stop: &Stop,
-    control: egui::Id,
-    beside: Option<egui::Id>,
-    control_id: &dyn Fn(Samples) -> egui::Id,
-) {
+/// when the change is deleted by keyboard. `landed` takes it when the change moves to the insertion point.
+fn menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, stop: &Stop, control: egui::Id, beside: Option<egui::Id>, landed: Option<egui::Id>) {
     // The focus follows only the keyboard: after a mouse click, Space must still play.
     let by_key = |resp: &egui::Response| !resp.clicked_by(egui::PointerButton::Primary);
     ui.set_max_width(200.0);
@@ -231,7 +235,7 @@ fn menu(
     let go = ui.add_enabled(free, egui::Button::new(crate::localization::text("Move to Insertion Point")));
     if go.clicked() {
         if move_change(app, s, &stop.name, stop.at, to) && by_key(&go) {
-            focus(ui, Some(control_id(to)));
+            focus(ui, landed);
         }
         ui.close();
     }
@@ -247,5 +251,5 @@ fn menu(
 /// The key in force at `at`: what a new change there starts from in its dialog. C major before the first change, and
 /// for older text that names no key.
 pub(crate) fn key_at(s: &Session, at: Samples) -> Key {
-    s.key_signatures.iter().rev().find(|(t, _)| *t <= at).and_then(|(_, key)| Key::parse(key)).unwrap_or_default()
+    s.key_signatures.iter().filter(|(t, _)| *t <= at).max_by_key(|(t, _)| *t).and_then(|(_, key)| Key::parse(key)).unwrap_or_default()
 }

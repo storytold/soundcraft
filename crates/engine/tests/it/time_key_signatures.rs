@@ -63,6 +63,8 @@ fn a_key_change_that_cannot_be_made_is_refused_and_changes_nothing() {
     for (command, params) in [
         ("event.add_key_change", json!({"key": "H major", "at": 5})),
         ("event.add_key_change", json!({"key": 7, "at": 5})),
+        ("event.add_key_change", json!({"key": "D major", "at": -5})),
+        ("event.key_change_edit", json!({"at": 48000, "to": -5})),
         ("event.key_change_edit", json!({"at": 48000, "key": "loud"})),
         ("event.key_change_edit", json!({"at": 48000, "to": 100000})),
         ("event.key_change_edit", json!({"at": 48001, "key": "A minor"})),

@@ -123,10 +123,13 @@ pub enum Dialog {
         at: Samples,
         bpm: f64,
     }, // from double-clicking the tempo ruler
-    /// A key change at `at`: added there, or replacing the one already there.
+    /// A key change at `at`: a new one, or with `edits` the one that is there.
     KeyChange {
         at: Samples,
         key: soundcraft_engine::keys::Key,
+        /// The key as its note was last chosen: switching the scale there and back keeps that spelling.
+        picked: soundcraft_engine::keys::Key,
+        edits: bool,
     },
     Spot(crate::spot::Spot),
     Fades {
@@ -456,9 +459,11 @@ impl Dialogs {
         true
     }
 
-    /// The Key Change dialog for `at`, filled in with the key in force there. OK adds a change, or replaces the one at `at`.
+    /// The Key Change dialog for `at`, filled in with the key in force there. OK adds a change, or edits the one at `at`.
     pub(crate) fn open_key_change(&mut self, e: &Engine, at: Samples) {
-        self.set(Dialog::KeyChange { at, key: crate::edit_window::key_at(e.session(), at) });
+        let key = crate::edit_window::key_at(e.session(), at);
+        let edits = e.session().key_signatures.iter().any(|(t, _)| *t == at);
+        self.set(Dialog::KeyChange { at, key, picked: key, edits });
     }
 
     /// Groups list › Modify Group…: the creation dialog, pre-filled from an existing group. False

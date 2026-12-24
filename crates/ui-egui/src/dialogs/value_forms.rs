@@ -98,10 +98,13 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
         Dialog::Number { value, .. } => *value = fields.number("value").unwrap_or(*value),
         Dialog::TempoChange { bpm, .. } => *bpm = fields.number("bpm").unwrap_or(*bpm),
         // A note the other scale writes differently is respelled as the scale changes: Db major, C# minor.
-        Dialog::KeyChange { key, .. } => {
+        Dialog::KeyChange { key, picked, .. } => {
             let tonic = fields.text("tonic").unwrap_or(key.tonic());
             let minor = fields.text("scale").unwrap_or(scale_id(*key)) == "minor";
-            *key = Key::on(tonic, minor).unwrap_or(*key);
+            if tonic != key.tonic() {
+                *picked = Key::on(tonic, minor).unwrap_or(*picked);
+            }
+            *key = Key::on(picked.tonic(), minor).unwrap_or(*key);
         }
         Dialog::Fades { shape } => {
             if let Some(s) = fields.text("shape") {
@@ -117,7 +120,11 @@ fn action(d: &Dialog) -> Option<(String, Value)> {
     match d {
         Dialog::Number { cmd, key, value, .. } => Some((cmd.clone(), super::number_params(cmd, key, *value))),
         Dialog::TempoChange { at, bpm } => Some(super::tempo_change_action(*at, *bpm)),
-        Dialog::KeyChange { at, key } => Some(("event.add_key_change".into(), json!({"key": key.to_string(), "at": at}))),
+        // An edit of a change that is gone by now is refused, instead of adding another.
+        Dialog::KeyChange { at, key, edits, .. } => {
+            let cmd = if *edits { "event.key_change_edit" } else { "event.add_key_change" };
+            Some((cmd.into(), json!({"key": key.to_string(), "at": at})))
+        }
         Dialog::Fades { shape } => Some(("edit.fades_create".into(), json!({"shape": shape}))),
         _ => None,
     }
@@ -139,9 +146,8 @@ pub(super) fn show(ui: &mut egui::Ui, d: &mut Dialog, title: &str) -> Outcome {
         // Alt does not turn Cancel into Reset: SoundCraft's dialogs never had it, and Alt-click must still cancel.
         .alt_resets(false)
         .show(ui);
-    store(d, &values);
-    if let Some(result) = out.result {
-        store(d, &result.fields);
+    store(d, out.result.as_ref().map_or(&values, |result| &result.fields));
+    if out.result.is_some() {
         return action(d).map_or(Outcome::Cancelled, |(cmd, params)| Outcome::Accepted(cmd, params));
     }
     if !open || out.closed.is_some() { Outcome::Cancelled } else { Outcome::Open }
@@ -160,6 +166,31 @@ impl<'a> HiddenWhen<'a> for egui::Window<'a> {
             self.open(hidden)
         } else {
             self
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Db major, C# minor and back is Db major again, unless C# was picked in between.
+    #[test]
+    fn switching_the_scale_there_and_back_keeps_the_spelling() {
+        let db = Key::on("Db", false).unwrap();
+        for (pick, expected) in [(None, "Db major"), (Some("D#"), "Eb major")] {
+            let mut d = Dialog::KeyChange { at: 0, key: db, picked: db, edits: false };
+            let mut set = |field: &'static str, to: &str| {
+                let mut values = fields(&d);
+                values.set(field, FieldValue::Text(to.to_owned()));
+                store(&mut d, &values);
+            };
+            set("scale", "minor");
+            if let Some(tonic) = pick {
+                set("tonic", tonic);
+            }
+            set("scale", "major");
+            assert!(matches!(d, Dialog::KeyChange { key, .. } if key.to_string() == expected));
         }
     }
 }

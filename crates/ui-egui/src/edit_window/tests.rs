@@ -8194,7 +8194,7 @@ fn a_double_click_edits_the_key_under_it_or_adds_one_on_the_grid() {
         click(&mut h, p);
         assert!(h.state().dialogs.open.is_none(), "one click opens nothing");
         click(&mut h, p);
-        let Some(Dialog::KeyChange { at: opened, key: filled }) = &h.state().dialogs.open else { panic!("no Key Change dialog for {key}") };
+        let Some(Dialog::KeyChange { at: opened, key: filled, .. }) = &h.state().dialogs.open else { panic!("no Key Change dialog for {key}") };
         assert_eq!((*opened, filled.to_string().as_str()), (at, key));
         h.state_mut().dialogs.open = None;
     }
@@ -8242,4 +8242,109 @@ fn the_keyboard_edits_moves_and_deletes_a_key_change() {
     assert_eq!(keys(&h), [(second, "D major".to_owned())]);
     assert_eq!(h.state().engine.session().all_clips().count(), clips, "Delete on a key leaves the clips alone");
     assert!(key_control(&h, "D major").is_focused(), "the focus goes to the neighbour");
+}
+
+/// The key in force is on the ruler wherever the view is.
+#[test]
+fn the_key_in_force_shows_with_the_start_scrolled_away() {
+    let mut h = harness_with_ruler("key", &[]);
+    let far = sample_at(h.state().engine.session(), timeline(&h), ruler_point(&h, 300.0).x);
+    h.state_mut().run("view.scroll", json!({"to": far})).unwrap();
+    h.run_steps(5);
+    key_control(&h, "C major");
+    h.state_mut().run("event.add_key_change", json!({"at": 1000, "key": "F# minor"})).unwrap();
+    h.run_steps(5);
+    key_control(&h, "F# minor");
+    // Its name stands for a change out of sight, so dragging the name moves nothing.
+    let before = keys(&h);
+    let (from, to) = (ruler_point(&h, 10.0), ruler_point(&h, 200.0));
+    drag(&mut h, from, to);
+    assert_eq!(keys(&h), before);
+}
+
+/// Shift+Tab from the first key goes back to the session view, not to the bare ruler: Space plays there.
+#[test]
+fn tab_stops_only_at_the_keys_of_the_key_ruler() {
+    let (mut h, _) = harness_with_keys();
+    key_control(&h, "C major").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+    h.run_steps(3);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().engine.transport.playing);
+}
+
+/// A key change lands where the button came up, also when the pointer moved on in the same input. One that another
+/// change replaced while it was held stays.
+#[test]
+fn a_dragged_key_change_lands_at_the_release_and_only_if_it_is_still_there() {
+    for replaced in [false, true] {
+        let (mut h, [first, _]) = harness_with_keys();
+        let (from, to, past) = (ruler_point(&h, 210.0), ruler_point(&h, 310.0), ruler_point(&h, 380.0));
+        let at = |h: &Harness<SoundApp>, x: f32| sample_at(h.state().engine.session(), timeline(h), x);
+        let landed = first + at(&h, to.x) - at(&h, from.x);
+        h.hover_at(from);
+        h.drag_at(from);
+        h.hover_at(to);
+        h.step();
+        if replaced {
+            h.state_mut().run("event.key_change_edit", json!({"at": first, "key": "E major"})).unwrap();
+            h.step();
+        }
+        for event in [
+            egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerMoved(past),
+        ] {
+            h.event(event);
+        }
+        h.run_steps(5);
+        let expected = if replaced { (first, "E major".to_owned()) } else { (landed, "F# minor".to_owned()) };
+        assert_eq!(keys(&h)[0], expected);
+    }
+}
+
+/// Moving a change out of view by keyboard leaves the focus on a key that is still shown.
+#[test]
+fn moving_a_key_change_out_of_view_keeps_the_focus_on_the_ruler() {
+    let (mut h, _) = harness_with_keys();
+    key_control(&h, "F# minor").focus();
+    h.run_steps(2);
+    let far = sample_at(h.state().engine.session(), timeline(&h), timeline(&h).max.x) * 2;
+    h.state_mut().engine.session_mut().edit.selection = soundcraft_time::Range::new(far, far);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    h.run_steps(3);
+    h.get_by_label("Move to Insertion Point").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(keys(&h)[1], (far, "F# minor".to_owned()));
+    assert!(key_control(&h, "D major").is_focused());
+}
+
+/// A session file may list its key changes in any order.
+#[test]
+fn key_changes_out_of_order_are_shown_and_read_in_time_order() {
+    let (mut h, [first, second]) = harness_with_keys();
+    h.state_mut().engine.session_mut().key_signatures.reverse();
+    h.run_steps(5);
+    assert_eq!(super::key_at(h.state().engine.session(), second).to_string(), "D major");
+    assert_eq!(super::key_at(h.state().engine.session(), first).to_string(), "F# minor");
+    key_control(&h, "F# minor");
+    assert!(h.query_by(|n| n.label().is_some_and(|l| l.starts_with("C major starts at"))).is_some());
+}
+
+/// The dialog of a change that was moved away meanwhile does not add another.
+#[test]
+fn the_dialog_of_a_key_change_that_is_gone_adds_none() {
+    let (mut h, [first, second]) = harness_with_keys();
+    let app = h.state_mut();
+    app.dialogs.open_key_change(&app.engine, first);
+    h.run_steps(3);
+    let to = (first + second) / 2;
+    h.state_mut().run("event.key_change_edit", json!({"at": first, "to": to})).unwrap();
+    let before = keys(&h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(keys(&h), before);
 }
