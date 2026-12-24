@@ -53,9 +53,18 @@ impl SoundApp {
         (fresh && !self.engine.session().tracks.iter().any(|t| t.mixer.record_arm)).then_some(why)
     }
 
-    /// Current transport position (playhead while playing, else the edit insertion).
+    /// Current transport position (playhead while playing, else where Play starts).
     pub fn position(&self) -> Samples {
-        if self.engine.transport.playing { self.engine.transport.position } else { self.engine.session().edit.selection.start }
+        if self.engine.transport.playing { self.engine.transport.position } else { soundcraft_engine::playback_range(self.engine.session()).start }
+    }
+
+    /// Move the edit insertion point to `at`, and the playhead with it while the edit and timeline selections are linked.
+    pub(crate) fn move_insertion(&mut self, at: Samples) {
+        let _ = if self.engine.session().edit.link_timeline_edit {
+            self.run("transport.locate", json!({"at": at}))
+        } else {
+            self.run("edit.select", json!({"start": at}))
+        };
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
@@ -168,9 +177,8 @@ impl SoundApp {
             let pos = self.engine.transport.position;
             let edit = &mut self.engine.session_mut().edit;
             edit.selection = Range::point(pos);
-            if edit.link_timeline_edit {
-                edit.timeline_selection = edit.selection;
-            }
+            // Also while the two aren't linked: Play goes on from there.
+            edit.timeline_selection = edit.selection;
         }
         if after_playback {
             // After Playback never scrolls while playing, so bring the stopped
@@ -280,7 +288,7 @@ impl SoundApp {
             return;
         }
         let e = self.engine.session().edit.clone();
-        let sel = e.selection;
+        let sel = soundcraft_engine::playback_range(self.engine.session());
         let (pre, post) = if e.pre_post_roll { (e.pre_roll, e.post_roll) } else { (0, 0) };
         let from = (sel.start - pre).max(0);
         // Loop recording needs a selection the transport will loop: one too short for that is
@@ -985,9 +993,10 @@ impl SoundApp {
         self.engine.end_merge();
     }
 
-    /// Play from the selection, honouring loop playback and selection end.
+    /// Play from the timeline selection (the edit selection while the two are linked), honouring loop playback and
+    /// selection end.
     pub fn play_from_selection(&mut self) {
-        self.play_range(self.engine.session().edit.selection);
+        self.play_range(soundcraft_engine::playback_range(self.engine.session()));
     }
 
     /// Play `sel` in a loop or to its end, or on from an insertion point.
@@ -1725,6 +1734,25 @@ mod tests {
         player.stop();
         let _ = std::fs::remove_file(&clip);
         assert!(heard > 0.000_1, "the armed track's clip is heard in the pre-roll (peak {heard})");
+    }
+
+    /// With the selections unlinked, Record covers the timeline selection, as a punch or in a loop, or goes on from its
+    /// insertion point (#1925).
+    #[test]
+    fn an_unlinked_record_pass_covers_the_timeline_selection() {
+        let range = Range::new(48_000, 96_000);
+        for (timeline, loop_record, punch, played) in [
+            (range, false, Some(range), (48_000, Some(96_000), None)),
+            (range, true, Some(range), (48_000, None, Some(range))),
+            (Range::point(48_000), false, None, (48_000, None, None)),
+        ] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let edit = &mut app.engine.session_mut().edit;
+            (edit.selection, edit.timeline_selection, edit.link_timeline_edit) = (Range::new(12_000, 24_000), timeline, false);
+            edit.loop_record = loop_record;
+            app.begin_recording(Vec::new());
+            assert_eq!((app.record_start, app.punch, app.sim), (48_000, punch, Some(played)), "{timeline:?}, loop record: {loop_record}");
+        }
     }
 
     /// A loop recording that placed no clip says why: a take file that could not be read is

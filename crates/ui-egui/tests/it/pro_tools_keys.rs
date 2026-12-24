@@ -242,6 +242,28 @@ fn window_keys_open_their_windows() {
     }
 }
 
+/// With the selections unlinked, the keys that go from clip edge to clip edge move the edit insertion alone (#1925).
+#[test]
+fn unlinked_clip_edge_keys_leave_the_timeline_selection() {
+    for (os, _) in OSES {
+        let (ctx, mut app) = rig(os);
+        app.run("options.keyboard_focus", json!({"focus": "commands"})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": 1})).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+        let mut edges: Vec<_> =
+            app.engine.session().track_by_name("Kick").unwrap().clips().iter().flat_map(|c| [c.start, c.end()]).filter(|x| *x > 1).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let mut at = vec![];
+        for key in [Key::Quote, Key::Quote, Key::L] {
+            press(&ctx, &mut app, key, Modifiers::NONE);
+            at.push(start(&app));
+        }
+        assert_eq!(at, [edges[0], edges[1], edges[0]], "{os:?}");
+        assert_eq!(app.engine.session().edit.timeline_selection, soundcraft_time::Range::point(1), "{os:?}");
+    }
+}
+
 /// Modified arrow keys stay with the global shortcuts, while an unmodified arrow still moves the selected note.
 #[test]
 fn the_piano_roll_leaves_modified_arrows_to_the_shortcuts() {

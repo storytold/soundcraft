@@ -318,6 +318,7 @@ pub fn demo_session() -> Session {
     }
     s.edit.selected_tracks = vec![tk];
     s.edit.selection = soundcraft_time::Range::point((4 * bar) as i64);
+    s.edit.timeline_selection = s.edit.selection;
     s.edit.zoom.samples_per_px = (total as f64 / 1400.0).max(1.0);
     s.edit.main_counter = soundcraft_time::TimeFormat::BarsBeats;
     s
@@ -336,6 +337,16 @@ pub fn demo_engine() -> Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It opens with its selections linked, so they have to be the same: Play starts where the counters say, also after the
+    /// link is switched off (#1925).
+    #[test]
+    fn unlinking_in_the_demo_leaves_play_where_it_was() {
+        let mut e = demo_engine();
+        let linked = crate::playback_range(e.session());
+        e.execute("options.link_timeline_edit", &serde_json::json!({"value": false})).unwrap();
+        assert_eq!(crate::playback_range(e.session()), linked);
+    }
 
     #[test]
     fn demo_builds_and_renders_sound() {

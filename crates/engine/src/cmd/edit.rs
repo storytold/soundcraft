@@ -1975,7 +1975,6 @@ mod tests {
             e.execute("edit.copy", &json!({})).unwrap();
             e.execute("options.link_timeline_edit", &json!({"value": linked})).unwrap();
             for (id, params) in [
-                ("transport.locate", json!({"at": 5_000})),
                 ("edit.paste", json!({"at": 60_000})),
                 ("edit.move_selection_right", json!({})),
                 ("edit.double_selection", json!({})),
@@ -2011,6 +2010,7 @@ mod tests {
             let mut e = Engine::default();
             e.replace_session(s);
             assert_eq!((e.session().edit.selection, e.session().edit.timeline_selection), (edit, expected), "linked: {linked}");
+            assert_eq!(e.transport.position, expected.start, "where Play starts, linked: {linked}");
         }
     }
 

@@ -331,6 +331,20 @@ fn adding_during_playback_keeps_where_the_dialog_opened() {
     }
 }
 
+/// With the selections unlinked, a new marker goes where the counters are, as one added during playback does (#1925).
+#[test]
+fn an_unlinked_new_marker_goes_where_play_starts() {
+    let mut engine = engine();
+    let edit = &mut engine.session_mut().edit;
+    (edit.selection, edit.timeline_selection, edit.link_timeline_edit) = (Range::new(10_000, 30_000), Range::point(50_000), false);
+    let mut app = SoundApp::new(engine, None, Services::default());
+    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    let mut h = harness(app);
+    click(&mut h, Role::Button, "OK");
+    let m = markers(&h).into_iter().find(|m| m.name != "Verse").expect("added");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Marker, 50_000, 50_000));
+}
+
 #[test]
 fn a_custom_colour_stays_offered_after_picking_another() {
     let mut engine = engine();

@@ -285,7 +285,7 @@ mod tests {
         session.tempo.set_tempo(4 * TICKS_PER_QUARTER, 60.0).unwrap();
         let selection = Range::new(72_000, 192_000); // One beat at 120 BPM, then two at 60 BPM.
         session.edit.selection = selection;
-        session.edit.timeline_selection = Range::new(24_000, 48_000);
+        session.edit.timeline_selection = Range::new(30_000, 240_000);
         session.edit.link_timeline_edit = false;
         session.edit.main_counter = TimeFormat::Samples;
         session.edit.pre_roll = 24_000;
@@ -304,13 +304,13 @@ mod tests {
         );
         h.run_steps(4);
 
-        // Two one-second steps stay inside the Edit range. Only the counter moves.
+        // Two one-second steps from where Play starts stay inside the Timeline range. Only the counter moves.
         for _ in 0..2 {
             h.state_mut().run("transport.fast_forward", json!({})).unwrap();
         }
         h.run_steps(3);
-        assert!(h.query_by_label("168000").is_some());
-        assert_eq!(h.state().position(), selection.start);
+        assert!(h.query_by_label("126000").is_some());
+        assert_eq!(h.state().position(), 30_000);
         assert_readout(&h, "Start", "72000");
         assert_readout(&h, "End", "192000");
         assert_readout(&h, "Length", "120000");

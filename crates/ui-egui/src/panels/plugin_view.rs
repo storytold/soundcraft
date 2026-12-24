@@ -94,13 +94,16 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         let stored = [Some(band.freq), band.gain].map(|id| id.map_or(0.0, &value));
         let returned = change.what == "move" && change.ends && moving.start.is_some_and(|start| change.lands_at(band, stored, start));
         if (escaped || returned) && !moving.split {
-            let selection = app.engine.session().edit.selection;
-            let zoom = app.engine.session().edit.zoom;
+            let edit = &app.engine.session().edit;
+            let (selections, zoom) = ((edit.selection, edit.timeline_selection), edit.zoom);
             if app.engine.cancel_merge(&merge) {
-                // A live playback stop can move the insertion point during this gesture. The
-                // merge restores its starting document, so retain independent selection and view changes.
-                if app.engine.session().edit.selection != selection {
-                    app.engine.session_mut().edit.selection = selection;
+                // A live playback stop can move the insertion point during this gesture, and with it where
+                // Play starts. The merge restores its starting document, so retain independent selection
+                // and view changes.
+                let edit = &app.engine.session().edit;
+                if (edit.selection, edit.timeline_selection) != selections {
+                    let edit = &mut app.engine.session_mut().edit;
+                    (edit.selection, edit.timeline_selection) = selections;
                 }
                 if app.engine.session().edit.zoom != zoom {
                     *app.engine.zoom_mut() = zoom;

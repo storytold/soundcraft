@@ -112,6 +112,12 @@ pub fn free_marker_number(s: &Session) -> u32 {
     next.or_else(|| (1..=u32::MAX).find(|n| !used(*n))).unwrap_or(1)
 }
 
+/// Where Play and Record start while stopped, and the range they cover if there is one: the timeline selection, which is
+/// the edit selection while the two are linked.
+pub fn playback_range(s: &Session) -> soundcraft_time::Range {
+    if s.edit.link_timeline_edit { s.edit.selection } else { s.edit.timeline_selection }
+}
+
 /// A new [`soundcraft_model::AutoName::id`] for a scheme in `s`: a hash of a counter, never 0 and
 /// not held by another scheme in `s`. Native builds seed the hash from the system, so each run of
 /// the app gives other ids.
@@ -952,14 +958,14 @@ impl Engine {
     }
 
     /// Position shown by the transport counters and used for the next Main Counter step.
-    /// A stopped step inside a selection moves the playhead without moving the insertion.
+    /// A stopped step inside the selection that is played moves the playhead without moving where Play starts.
     pub fn counter_position(&self) -> Samples {
         if self.transport.playing {
             self.transport.position
         } else if self.stopped_step_revision == Some(self.revision) {
             self.session().edit.playhead
         } else {
-            self.session().edit.selection.start
+            playback_range(self.session()).start
         }
     }
 
@@ -1045,7 +1051,7 @@ impl Engine {
         if s.edit.link_timeline_edit {
             s.edit.timeline_selection = s.edit.selection;
         }
-        self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
+        self.transport = TransportStatus { position: playback_range(&s).start.max(0), ..TransportStatus::default() };
         self.stopped_step_revision = None;
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);

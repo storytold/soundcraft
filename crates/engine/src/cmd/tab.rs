@@ -48,12 +48,13 @@ fn tab(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     s.edit.selection = r;
     s.edit.selected_clips.clear();
+    // The playhead goes with the timeline selection: unlinked, both stay.
     if s.edit.link_timeline_edit {
         s.edit.timeline_selection = r;
-    }
-    if !extend {
-        s.edit.playhead = r.start;
-        e.transport_requests.push(TransportRequest::Locate(r.start));
+        if !extend {
+            s.edit.playhead = r.start;
+            e.transport_requests.push(TransportRequest::Locate(r.start));
+        }
     }
     Ok(json!({"selection": r}))
 }
@@ -255,6 +256,21 @@ mod tests {
         e.execute("edit.select", &json!({"start": at(5.5), "end": at(7.0)})).unwrap();
         assert_eq!(tab(&mut e, true, true), (at(5.5), at(6.0)));
         assert_eq!(tab(&mut e, true, true), (at(5.0), at(6.0)));
+    }
+
+    /// Unlinked, Tab moves the edit insertion alone: Play still starts where it did, and what plays goes on (#1925).
+    #[test]
+    fn unlinked_tab_leaves_the_playhead() {
+        let mut s = Session::new("t", SampleRate::HZ_48000);
+        let t = audio_track(&mut s, "A", &[(1.0, 2.0)], vec![0.0; at(2.0) as usize]);
+        let mut e = Engine::new(s);
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 7})).unwrap();
+        e.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
+        let before = e.session().edit.clone();
+        assert_eq!(walk(&mut e, false), [1.0, 3.0].map(at));
+        let edit = &e.session().edit;
+        assert_eq!((edit.timeline_selection, edit.playhead), (before.timeline_selection, before.playhead));
+        assert_eq!(e.transport_requests, []);
     }
 
     #[test]

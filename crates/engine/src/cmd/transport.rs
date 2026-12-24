@@ -38,8 +38,8 @@ fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
     let session = e.session();
     let counter = params.get("seconds").is_none().then_some(session.edit.main_counter);
     let stopped_step = counter.is_some() && !e.transport.playing;
-    // An explicit duration still starts at the stopped insertion.
-    let position = if counter.is_none() && !e.transport.playing { session.edit.selection.start } else { e.counter_position() };
+    // An explicit duration still starts where Play would.
+    let position = if counter.is_none() && !e.transport.playing { crate::playback_range(session).start } else { e.counter_position() };
     let sr = session.sample_rate;
     let rate = session.frame_rate;
     let at = match counter {
@@ -71,7 +71,7 @@ fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
     let result = locate(e, at)?;
     // A stopped locate can move the playhead while retaining a containing selection.
     // Only continue that step until a new edit or transport action chooses an origin.
-    e.stopped_step_revision = (stopped_step && !e.session().edit.selection.is_empty()).then_some(e.revision);
+    e.stopped_step_revision = (stopped_step && !crate::playback_range(e.session()).is_empty()).then_some(e.revision);
     Ok(result)
 }
 
@@ -113,12 +113,14 @@ fn locate(e: &mut Engine, at: i64) -> Result<Value> {
     move_to(e, at, TransportRequest::Locate(at))
 }
 
-/// Move the stopped playhead (and an insertion that does not contain it) to `at`, and queue `request` for the host.
+/// Move the stopped playhead (and the selection that is played, when it does not contain it) to `at`, and queue `request`
+/// for the host.
 fn move_to(e: &mut Engine, at: i64, request: TransportRequest) -> Result<Value> {
-    let s = e.session_mut();
-    s.edit.playhead = at;
-    if s.edit.selection.is_empty() || !s.edit.selection.contains(at) {
-        s.edit.selection = soundcraft_time::Range::point(at);
+    let edit = &mut e.session_mut().edit;
+    edit.playhead = at;
+    let played = if edit.link_timeline_edit { &mut edit.selection } else { &mut edit.timeline_selection };
+    if played.is_empty() || !played.contains(at) {
+        *played = soundcraft_time::Range::point(at);
     }
     e.transport_requests.push(request);
     Ok(json!({"at": at}))
@@ -150,6 +152,48 @@ mod tests {
         e.execute("edit.select", &json!({"start": 0, "end": 36_000})).unwrap();
         e.transport.position = 30_000;
         e
+    }
+
+    /// What moves the playhead takes along the selection that is played: the edit selection while the two are linked, else
+    /// the timeline selection alone (#1925).
+    #[test]
+    fn moving_the_playhead_moves_only_the_selection_that_is_played() {
+        let (selected, played) = (Range::new(10_000, 20_000), Range::new(48_000, 96_000));
+        let end = crate::demo::demo_engine().session().content_end();
+        for (id, params, at) in [
+            ("transport.locate", json!({"at": 60_000}), 60_000),
+            ("transport.locate", json!({"at": 5_000}), 5_000),
+            ("transport.rewind", json!({"seconds": 0.5}), 24_000),
+            ("transport.fast_forward", json!({"seconds": 1}), 96_000),
+            ("transport.rtz", json!({}), 0),
+            ("transport.go_to_end", json!({}), end),
+        ] {
+            for linked in [true, false] {
+                let mut e = crate::demo::demo_engine();
+                let edit = &mut e.session_mut().edit;
+                (edit.selection, edit.timeline_selection) = (if linked { played } else { selected }, played);
+                edit.link_timeline_edit = linked;
+                e.execute(id, &params).unwrap();
+                let edit = &e.session().edit;
+                let moved = if played.contains(at) { played } else { Range::point(at) };
+                assert_eq!((edit.playhead, edit.timeline_selection), (at, moved), "{id} to {at}, linked: {linked}");
+                assert_eq!(edit.selection, if linked { moved } else { selected }, "{id} to {at}, linked: {linked}");
+            }
+        }
+    }
+
+    #[test]
+    fn unlinked_counters_and_steps_go_on_inside_the_timeline_selection() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "min_secs"})).unwrap();
+        let (selected, played) = (Range::point(7), Range::new(48_000, 480_000));
+        let edit = &mut e.session_mut().edit;
+        (edit.selection, edit.timeline_selection, edit.link_timeline_edit) = (selected, played, false);
+        assert_eq!(e.counter_position(), 48_000);
+        for at in [96_000, 144_000] {
+            assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), at, selected);
+            assert_eq!((e.counter_position(), e.session().edit.timeline_selection), (at, played));
+        }
     }
 
     #[test]
