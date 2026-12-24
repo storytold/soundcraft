@@ -388,6 +388,37 @@ fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
 }
 
 #[test]
+fn session_open_refuses_to_discard_unsaved_changes() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-open-dirty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+    let mut e = Engine::default();
+    e.execute("session.save_as", &json!({"path": path})).unwrap();
+    e.execute("track.new", &json!({"count": 1, "name": "Keys", "format": "mono"})).unwrap();
+    assert!(e.is_dirty());
+
+    let err = e.execute("session.open", &json!({"path": path})).unwrap_err();
+    assert!(err.to_string().contains("unsaved changes"), "{err}");
+    assert!(e.is_dirty());
+    assert_eq!(e.session().tracks.len(), 1, "the dirty session must not have been replaced");
+
+    for malformed in [json!("true"), json!(1), json!(null)] {
+        let err = e.execute("session.open", &json!({"path": path, "replace": malformed})).unwrap_err().to_string();
+        assert!(err.contains("`replace` must be true or false"), "{err}");
+        assert!(e.is_dirty());
+        assert_eq!(e.session().tracks.len(), 1, "a malformed `replace` must not have replaced the dirty session");
+    }
+
+    e.execute("session.open", &json!({"path": path, "replace": true})).unwrap();
+    assert!(!e.is_dirty());
+    assert_eq!(e.session().tracks.len(), 0);
+    // A clean session opens whatever `replace` holds: the flag only matters when there is something to discard.
+    e.execute("session.open", &json!({"path": path, "replace": "true"})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn saving_a_session_without_audio_creates_its_folder() {
     let dir = std::env::temp_dir().join(format!("soundcraft-new-folder-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2460,5 +2491,31 @@ fn a_long_import_whose_file_ends_while_it_is_copied_says_so() {
     let imported = e.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
     cut.join().unwrap();
     assert!(imported["warning"].is_string(), "{} of 20000000 frames, and no warning", e.session().sources[0].frames);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A compressed file that ends early while it is converted is not placed with silence for the rest, as if that
+/// were its audio.
+#[test]
+fn a_long_mp3_that_ends_while_it_is_converted_says_so() {
+    let dir = fresh_dir("import-mp3-ends-early");
+    let mp3 = dir.join("long.mp3");
+    // Frames of silence (Layer III, 128 kbit/s, 44.1 kHz, mono), as no MP3 encoder is built in.
+    let mut frame = vec![0u8; 417];
+    frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0xC0]);
+    std::fs::write(&mp3, frame.repeat(20_000)).unwrap();
+    let mut e = Engine::default();
+    crate::io::save_session(&mut e, &dir.join("Song").join("Song.scraft").to_string_lossy()).unwrap();
+    let (copy, source) = (dir.join("Song").join("Audio Files").join("long.wav"), mp3.clone());
+    let cut = std::thread::spawn(move || {
+        while std::fs::metadata(&copy).map_or(0, |m| m.len()) == 0 {
+            std::thread::yield_now();
+        }
+        let file = std::fs::File::options().write(true).open(source).unwrap();
+        file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+    });
+    let imported = e.execute("file.import_audio", &json!({"path": mp3.to_string_lossy()})).unwrap();
+    cut.join().unwrap();
+    assert!(imported["warning"].is_string(), "half of it is silence, and no warning: {imported}");
     let _ = std::fs::remove_dir_all(&dir);
 }
