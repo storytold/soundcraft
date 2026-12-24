@@ -8,6 +8,7 @@
 //!   to the velocity of the held note (0 when none), switching at the event's sample offset. A
 //!   MIDI CC 7 (volume) sets the constant to its value / 127. Automatable param 12 "Volume"
 //!   (0..2, default 1) scales the output. `reset` leaves the note sounding.
+//!   No fixture activates at a sample rate above 768 kHz.
 //!
 //! - `org.soundcraft.test.wide16`, `.wide17ports`, `.wide65ch`: effects advertising wide layouts
 //!   (16 ports of 64 channels, 17 ports of 2 channels, one port of 65 channels per direction).
@@ -195,8 +196,12 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
 
 unsafe extern "C" fn activate(p: *const clap_plugin, sr: f64, min: u32, max: u32) -> bool {
     let f = unsafe { fx(p) };
-    if f.active || !(sr > 0.0) || min == 0 || max < min {
+    if f.active || !(sr > 0.0 && sr <= 768_000.0) || min == 0 || max < min {
         return false;
+    }
+    // Slow, as real plugins are: blocks that come meanwhile must not play the dry input.
+    if f.gain != 1.0 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     f.active = true;
     f.latency = latency_for(f.mode);
