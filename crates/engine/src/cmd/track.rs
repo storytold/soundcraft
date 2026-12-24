@@ -1,7 +1,8 @@
 //! Track menu commands.
+use super::more_util::{activate_playlist, midi_settings_of_copy};
 use super::{
-    CommandSpec, always, bad, bool_or, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param, tracks_required,
-    validate_automation_target,
+    CommandSpec, always, bad, bool_or, comments_param, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param,
+    tracks_required, validate_automation_target,
 };
 
 use crate::no_input::NewTrackInputs;
@@ -31,6 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             group
         ),
         cmd!("track.ungroup", "Delete Group", [], None, "{group: id|name}", always, delete_group),
+        cmd!("track.groups_delete_active", "Delete Active Groups", [], None, "{} — inactive groups stay", has_active_groups, delete_active_groups),
         cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
         cmd!(
             "track.group_modify",
@@ -68,6 +70,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_free_group_letter,
             duplicate_group
         ),
+        cmd!(
+            "track.restore_shown",
+            "Restore Previously Shown Tracks",
+            [],
+            None,
+            "{} — hides and shows the tracks as they were before the first Hide or Show Only Tracks in Group since the last restore or Show All Tracks",
+            has_shown_before,
+            restore_shown_tracks
+        ),
         cmd!("track.group_hide", "Hide Tracks in Group", [], None, "{group: id|name, hidden?: true}", has_groups, hide_group_tracks),
         cmd!(
             "track.group_show_only",
@@ -98,6 +109,15 @@ pub fn specs() -> Vec<CommandSpec> {
             duplicate
         ),
         cmd!("track.split_into_mono", "Split into Mono", ["Track"], None, "{tracks?}", has_selection, split_mono),
+        cmd!(
+            "track.merge_to_stereo",
+            "Merge into Stereo",
+            ["Track"],
+            None,
+            "{tracks?: [two mono audio tracks]} — makes a stereo track below them with their clips rendered at the same times (clip gain, fades and mutes as heard; no inserts, faders or pan). The upper track is the left side, unless the names end in L and R. The mono tracks stay as they are",
+            has_mono_pair,
+            merge_to_stereo
+        ),
         cmd!("track.make_inactive", "Make Inactive", ["Track"], None, "{tracks?, inactive?: bool}", has_selection, |e, p| flag(
             e,
             p,
@@ -127,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("track.delete", "Delete", ["Track"], None, "{tracks?}", has_selection, delete),
         cmd!("track.rename", "Rename Track", [], None, "{track, name}", has_tracks, rename),
-        cmd!("track.comments", "Track Comments", [], None, "{track, comments}", has_tracks, comments),
+        cmd!("track.comments", "Track Comments", [], None, "{track, comments: at most 4096 characters}", has_tracks, comments),
         cmd!(
             "track.color",
             "Track Color",
@@ -189,17 +209,25 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             |e, p| super::track_more::mute_sends_where(e, p, 0, 10)
         ),
-        cmd!(noundo "track.set_record_to_input_only", "Set Record Tracks to Input Only", ["Track"], Some("Alt+K"), "{}", always, |e, _| {
-            let s = e.runtime_session_mut();
-            let mut n = 0;
-            for t in &mut s.tracks {
-                if t.mixer.record_arm {
-                    t.mixer.input_monitor = true;
-                    n += 1;
-                }
-            }
-            Ok(json!({"tracks": n}))
+        cmd!(noundo "track.set_record_to_input_only", "Set Record Tracks to Input Only", ["Track"], None, "{}", always, |e, _| {
+            Ok(json!({"tracks": set_record_input(e, true)}))
         }),
+        cmd!(noundo "track.set_record_to_auto_input", "Set Record Tracks to Auto Input", ["Track"], None, "{}", always, |e, _| {
+            Ok(json!({"tracks": set_record_input(e, false)}))
+        }),
+        cmd!(
+            noundo "track.toggle_record_input_mode",
+            "Toggle Record Tracks Between Auto Input and Input Only",
+            [],
+            Some("Alt+K"),
+            "{} — Input Only when any record-enabled track is on Auto Input, else Auto Input",
+            always,
+            |e, _| {
+                let auto = e.session().tracks.iter().any(|t| t.mixer.record_arm && !t.mixer.input_monitor);
+                let n = set_record_input(e, auto);
+                Ok(json!({"tracks": n, "input_only": auto}))
+            }
+        ),
         cmd!(noundo "track.scroll_to", "Scroll to Track...", ["Track"], Some("Cmd+Alt+F"), "{track}", has_tracks, |e, p| {
             let t = track_param(e, "track.scroll_to", p, "track")?.ok_or_else(|| bad("track.scroll_to", "`track` required"))?;
             let s = e.session_mut();
@@ -212,21 +240,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("track.playlist_new", "New Playlist", [], None, "{track?, name?}", has_selection, |e, p| new_playlist(e, p, false)),
         cmd!("track.playlist_duplicate", "Duplicate Playlist", [], None, "{track?, name?}", has_selection, |e, p| new_playlist(e, p, true)),
         cmd!("track.playlist_select", "Select Playlist", [], None, "{track?, index | name}", has_selection, select_playlist),
-        cmd!("track.playlist_delete_unused", "Delete Unused Playlists", [], None, "{track?}", has_selection, |e, p| {
-            let tracks = tracks_required(e, "track.playlist_delete_unused", p)?;
-            let s = e.session_mut();
-            let mut n = 0;
-            for t in tracks {
-                if let Some(tr) = s.track_mut(t)
-                    && let Some(active) = tr.playlists.get(tr.active_playlist).cloned()
-                {
-                    n += tr.playlists.len() - 1;
-                    tr.playlists = vec![active];
-                    tr.active_playlist = 0;
-                }
-            }
-            Ok(json!({"deleted": n}))
-        }),
+        cmd!(
+            "track.playlist_delete_unused",
+            "Delete Unused Playlists",
+            [],
+            None,
+            "{tracks? | playlists?: [{track, index, name?}]} — every unused playlist of the tracks, or the ones listed, on any tracks; refused, with nothing deleted, when one listed is in use, missing, or not called `name` → {deleted}",
+            has_tracks,
+            delete_unused_playlists
+        ),
         cmd!(noundo "track.folder_toggle", "Open/Close Folder", [], None, "{track, open?: bool}", has_tracks, |e, p| {
             let t = track_param(e, "track.folder_toggle", p, "track")?.ok_or_else(|| bad("track.folder_toggle", "`track` required"))?;
             let v = p.get("open").and_then(Value::as_bool);
@@ -297,6 +319,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
                 crate::edit::clear_range(s, t, soundcraft_time::Range::new(r.start + first, r.start + last), false);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
+                crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()));
                 Ok(json!({"clips": ids}))
             }
         ),
@@ -305,7 +328,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
+            "{tracks?, input: none|bus name|hardware name, hardware?: true takes a hardware name even if a bus has it; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -335,6 +358,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 Ok(json!({"algorithm": alg}))
             }
+        ),
+        cmd!(
+            "track.group_suspend_all",
+            "Suspend All Groups",
+            [],
+            Some("Cmd+Shift+G"),
+            "{suspend?: bool} (toggles when omitted; resuming brings back exactly the groups the suspension turned off)",
+            always,
+            suspend_all_groups
         ),
     ]
 }
@@ -477,6 +509,18 @@ fn delete_group(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+fn has_active_groups(e: &Engine) -> std::result::Result<(), String> {
+    if e.session().groups.iter().any(|g| g.active) { Ok(()) } else { Err("no group is active".into()) }
+}
+
+fn delete_active_groups(e: &mut Engine, _: &Value) -> Result<Value> {
+    has_active_groups(e).map_err(|why| bad("track.groups_delete_active", why))?;
+    let s = e.session_mut();
+    let before = s.groups.len();
+    s.groups.retain(|g| !g.active);
+    Ok(json!({"deleted": before - s.groups.len()}))
+}
+
 fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
     let g = find_group(e, p, "track.group_toggle")?;
     let s = e.session_mut();
@@ -486,6 +530,50 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
         active = gr.active;
     }
     Ok(json!({"active": active}))
+}
+
+/// The edit flag set while every group is suspended; `{GROUPS_SUSPENDED}.<group id>` marks each group the
+/// suspension turned off, so resuming brings back exactly those.
+pub(crate) const GROUPS_SUSPENDED: &str = "groups_suspended";
+
+/// The edit flag marking `group` as turned off by the suspension (see [`GROUPS_SUSPENDED`]).
+fn suspended_flag(group: soundcraft_model::GroupId) -> String {
+    format!("{GROUPS_SUSPENDED}.{}", group.0)
+}
+
+/// Whether Suspend All Groups is on. A group turned on since then is active all the same.
+pub fn groups_suspended(s: &Session) -> bool {
+    s.edit.flag(GROUPS_SUSPENDED)
+}
+
+/// Suspend All Groups (#1991), as in Pro Tools: every group goes inactive at once, and the next press
+/// brings back exactly the groups that were active. The suspension and the groups it turned off are
+/// kept in the session's edit flags, so they are saved with the session and undone with the edit.
+fn suspend_all_groups(e: &mut Engine, p: &Value) -> Result<Value> {
+    const SUSPENDED: &str = GROUPS_SUSPENDED;
+    let suspended = groups_suspended(e.session());
+    let suspend = match p.get("suspend") {
+        None => !suspended,
+        Some(v) => v.as_bool().ok_or_else(|| bad("track.group_suspend_all", "`suspend` must be a bool"))?,
+    };
+    // Already in that state: leave the session untouched, so no undo step is recorded.
+    if suspend == suspended {
+        return Ok(json!({"suspended": suspend}));
+    }
+    let s = e.session_mut();
+    if suspend {
+        for g in s.groups.iter_mut().filter(|g| g.active) {
+            s.edit.set_flag(&suspended_flag(g.id), true);
+            g.active = false;
+        }
+        s.edit.set_flag(SUSPENDED, true);
+    } else {
+        for g in &mut s.groups {
+            g.active |= s.edit.flag(&suspended_flag(g.id));
+        }
+        s.edit.flags.retain(|f| f != SUSPENDED && !f.starts_with(&format!("{SUSPENDED}.")));
+    }
+    Ok(json!({"suspended": suspend}))
 }
 
 /// Change an existing group's name, membership and Edit/Mix linking. Omitted fields keep their value.
@@ -606,6 +694,7 @@ fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let body = json!({"format": ATTRIBUTE_PRESET_FORMAT, "version": ATTRIBUTE_PRESET_VERSION, "name": name, "attributes": attributes});
     let text = serde_json::to_string_pretty(&body).map_err(|err| crate::EngineError::Io(err.to_string()))?;
     crate::io::write_file_replacing(&path, text.as_bytes())?;
+    e.wrote_other_session(std::path::Path::new(&path));
     Ok(json!({"path": path, "name": name, "attributes": attributes}))
 }
 
@@ -721,6 +810,10 @@ fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let id = GroupId(s.alloc());
     let color = s.next_track_color();
+    // Turned off by Suspend All Groups, the source comes back on resuming: so does its copy.
+    if s.edit.flag(&suspended_flag(g)) {
+        s.edit.set_flag(&suspended_flag(id), true);
+    }
     s.groups.push(Group { id, name: name.clone(), letter, color, ..copy });
     Ok(json!({"group": id, "name": name, "letter": letter.to_string()}))
 }
@@ -781,6 +874,63 @@ fn group_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
     Ok(s.tracks.iter().filter(|t| members.contains(&t.id)).map(|t| t.id).collect())
 }
 
+/// The edit flag set while [`restore_shown_tracks`] has a view to go back to; `{SHOWN_BEFORE}.<track id>`
+/// marks each track that was hidden in it, and `{SHOWN_BEFORE}.closed.<track id>` each closed folder. `{SHOWN_BEFORE}.last.<track id>` is the newest
+/// track it knows. Edit flags are saved with the session and undone with the edit.
+const SHOWN_BEFORE: &str = "groups_shown_before";
+
+/// Remembers which tracks are hidden, unless an earlier group command already did: a second one in a
+/// row still goes back to the view before the first. Tracks made between the two join it as they are now.
+fn remember_shown(s: &mut Session) {
+    // Ids only grow, so the tracks made since have higher ones.
+    let known = last_known(s);
+    if s.edit.flag(SHOWN_BEFORE) && known.is_none() {
+        return;
+    }
+    s.edit.set_flag(SHOWN_BEFORE, true);
+    if let Some(known) = known {
+        s.edit.set_flag(&format!("{SHOWN_BEFORE}.last.{known}"), false);
+    }
+    let new = |t: &soundcraft_model::Track| known.is_none_or(|known| t.id.0 > known);
+    let last = s.tracks.iter().map(|t| t.id.0).chain(known).max().unwrap_or(0);
+    s.edit.set_flag(&format!("{SHOWN_BEFORE}.last.{last}"), true);
+    for t in s.tracks.iter().filter(|t| new(t) && t.hidden) {
+        s.edit.set_flag(&format!("{SHOWN_BEFORE}.{}", t.id.0), true);
+    }
+    for t in s.tracks.iter().filter(|t| new(t) && t.is_folder() && !t.folder_open) {
+        s.edit.set_flag(&format!("{SHOWN_BEFORE}.closed.{}", t.id.0), true);
+    }
+}
+
+/// The newest track the view to go back to knows.
+fn last_known(s: &Session) -> Option<u64> {
+    s.edit.flags.iter().find_map(|f| f.strip_prefix(SHOWN_BEFORE)?.strip_prefix(".last.")?.parse().ok())
+}
+
+fn forget_shown(s: &mut Session) {
+    s.edit.flags.retain(|f| f.strip_prefix(SHOWN_BEFORE).is_none_or(|rest| !rest.is_empty() && !rest.starts_with('.')));
+}
+
+fn has_shown_before(e: &Engine) -> std::result::Result<(), String> {
+    if e.session().edit.flag(SHOWN_BEFORE) { Ok(()) } else { Err("no group command has changed which tracks are shown".into()) }
+}
+
+fn restore_shown_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
+    has_shown_before(e).map_err(|why| bad("track.restore_shown", why))?;
+    let s = e.session_mut();
+    // Ids only grow: a track made since has a higher one, and stays as it is.
+    let last = last_known(s);
+    for t in s.tracks.iter_mut().filter(|t| last.is_none_or(|last| t.id.0 <= last)) {
+        t.hidden = s.edit.flag(&format!("{SHOWN_BEFORE}.{}", t.id.0));
+        // Show Only opened the folders holding the group's tracks, and others may have been closed since.
+        if t.is_folder() {
+            t.folder_open = !s.edit.flag(&format!("{SHOWN_BEFORE}.closed.{}", t.id.0));
+        }
+    }
+    forget_shown(s);
+    Ok(json!({"hidden": s.tracks.iter().filter(|t| t.hidden).map(|t| t.id).collect::<Vec<_>>()}))
+}
+
 fn hide_group_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = group_tracks(e, "track.group_hide", p)?;
     let hidden = bool_or(p, "hidden", true);
@@ -788,6 +938,7 @@ fn hide_group_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"tracks": tracks, "hidden": hidden, "changed": false}));
     }
     let s = e.session_mut();
+    remember_shown(s);
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             tr.hidden = hidden;
@@ -875,6 +1026,7 @@ fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let targets = show_only_targets(e.session(), group);
     let mut opened = Vec::new();
+    remember_shown(e.session_mut());
     for (t, &(_, hidden, open)) in e.session_mut().tracks.iter_mut().zip(&targets) {
         if open && !t.folder_open {
             opened.push(t.id);
@@ -886,10 +1038,12 @@ fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn show_all_tracks(e: &mut Engine, _: &Value) -> Result<Value> {
     let mut shown = Vec::new();
-    if !e.session().tracks.iter().any(|t| t.hidden) {
+    if !e.session().tracks.iter().any(|t| t.hidden) && !e.session().edit.flag(SHOWN_BEFORE) {
         return Ok(json!({"tracks": shown, "changed": false}));
     }
-    for t in &mut e.session_mut().tracks {
+    let s = e.session_mut();
+    forget_shown(s);
+    for t in &mut s.tracks {
         if t.hidden {
             t.hidden = false;
             shown.push(t.id);
@@ -924,17 +1078,33 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
             nt.automation.clear();
         }
         if !ins {
-            nt.mixer.inserts.iter_mut().for_each(|i| *i = None);
+            (0..nt.mixer.inserts.len()).for_each(|slot| super::mix::empty_insert_slot(&mut nt, slot));
         }
         if !snd {
-            nt.mixer.sends.iter_mut().for_each(|i| *i = None);
+            // A new track: no pass follows a send of it, so there is no slot to mark.
+            (0..nt.mixer.sends.len()).for_each(|slot| {
+                super::mix::empty_send_slot(&mut nt, slot);
+            });
         }
         out.push(nt.id);
+        let midi = midi_settings_of_copy(&s.edit, t, nt.id, 1.0);
+        s.edit.values.extend(midi);
         // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
         s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
     }
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out}))
+}
+
+fn set_record_input(e: &mut Engine, input_only: bool) -> usize {
+    let mut n = 0;
+    for t in &mut e.runtime_session_mut().tracks {
+        if t.mixer.record_arm {
+            t.mixer.input_monitor = input_only;
+            n += 1;
+        }
+    }
+    n
 }
 
 #[cfg(test)]
@@ -993,6 +1163,60 @@ fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
     }
     Ok(())
 }
+/// The two mono audio tracks to merge out of `tracks`, upper one first; at least one has a clip that sounds.
+fn mono_pair(s: &Session, tracks: &[TrackId]) -> std::result::Result<(TrackId, TrackId), String> {
+    let mut found = s.tracks.iter().filter(|t| tracks.contains(&t.id));
+    match (found.next(), found.next(), found.next()) {
+        (Some(a), Some(b), None) if [a, b].iter().all(|t| t.kind == TrackKind::Audio && t.channels() == 1) => {
+            let sounds = [a, b].iter().any(|t| t.clips().iter().any(|c| !c.muted && c.length > 0 && c.end() > 0));
+            if sounds { Ok((a.id, b.id)) } else { Err("the tracks have no clips to merge".into()) }
+        }
+        _ => Err("select two mono audio tracks".into()),
+    }
+}
+
+/// Whether Merge into Stereo takes `tracks` (ids): two mono audio tracks.
+pub fn can_merge_to_stereo(s: &Session, tracks: &[u64]) -> bool {
+    mono_pair(s, &tracks.iter().copied().map(TrackId).collect::<Vec<_>>()).is_ok()
+}
+
+fn has_mono_pair(e: &Engine) -> std::result::Result<(), String> {
+    mono_pair(e.session(), &e.session().edit.selected_tracks).map(|_| ())
+}
+
+/// `name` without a closing L or R that a separator sets off ("Piano.L", "Piano R"), and whether it was an L.
+fn stereo_side(name: &str) -> Option<(&str, bool)> {
+    let base = name.strip_suffix(['L', 'R', 'l', 'r'])?;
+    let trimmed = base.trim_end_matches(['.', '-', '_', ' ']);
+    (!trimmed.is_empty() && trimmed.len() < base.len()).then_some((trimmed, name.ends_with(['L', 'l'])))
+}
+
+fn merge_to_stereo(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "track.merge_to_stereo";
+    let tracks = tracks_required(e, id, p)?;
+    let (upper, lower) = mono_pair(e.session(), &tracks).map_err(|why| bad(id, why))?;
+    let name = |t: TrackId| e.session().track(t).map_or("", |t| t.name.as_str());
+    let (left, right, name) = match (stereo_side(name(upper)), stereo_side(name(lower))) {
+        (Some((a, false)), Some((b, true))) if a == b => (lower, upper, a.to_owned()),
+        (Some((a, true)), Some((b, false))) if a == b => (upper, lower, a.to_owned()),
+        _ => (upper, lower, name(upper).to_owned()),
+    };
+    let new = crate::io::merge_to_stereo(e, id, left, right, &name)?;
+    let s = e.session_mut();
+    // In the lower track's folder, and through its output, which is the bus of a folder that sums its tracks.
+    let (folder, output) = s.track(lower).map_or((None, Route::Main), |t| (t.folder, t.mixer.output.clone()));
+    if let Some(from) = s.track_index(new) {
+        let mut track = s.tracks.remove(from);
+        track.folder = folder;
+        track.mixer.output = output;
+        let at = s.track_index(lower).map_or(from, |i| i + 1);
+        s.tracks.insert(at.min(s.tracks.len()), track);
+    }
+    s.edit.selected_tracks = vec![new];
+    s.edit.selected_clips.clear();
+    Ok(json!({"track": new, "left": left, "right": right}))
+}
+
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
     split_preflight(e.session(), &tracks)?;
@@ -1015,7 +1239,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
             crate::no_input::assign_first_input(s, id);
             let mut clips = src.clips().to_vec();
             for c in &mut clips {
-                c.id = s.new_clip_id();
+                c.id = crate::clip_effects::id_for_copy(s, c.id);
                 if let ClipContent::Audio { source, .. } = &mut c.content {
                     let audio =
                         s.pool.get(*source).ok_or_else(|| bad("track.split_into_mono", format!("audio unavailable for clip `{}`", c.name)))?;
@@ -1166,9 +1390,10 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     let parent = s.track(anchor).and_then(|t| t.folder);
     let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
     s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
-    // Below the anchor's block, or above the master faders beside a selected master.
+    // Below the anchor's block, or above a selected master and the masters beside it that sit directly above it.
     let at = if s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master) {
-        s.tracks.iter().position(|t| t.kind == TrackKind::Master && t.folder == parent)
+        let other = |t: &Track| t.kind != TrackKind::Master || t.folder != parent;
+        s.track_index(anchor).map(|index| s.tracks.iter().take(index).rposition(other).map_or(0, |above| above + 1))
     } else {
         crate::folders::track_block(s, anchor).map(|block| block.end)
     };
@@ -1286,11 +1511,16 @@ fn change_width(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
-            tr.format = f;
-            tr.mixer.pan = soundcraft_model::Mixer::new(f).pan;
+            set_width(tr, f);
         }
     }
     Ok(json!({"format": f}))
+}
+
+/// Gives the track width `f`, with that width's default pan.
+pub(super) fn set_width(tr: &mut soundcraft_model::Track, f: ChannelFormat) {
+    tr.format = f;
+    tr.mixer.pan = soundcraft_model::Mixer::new(f).pan;
 }
 
 /// The nearest ancestor folder of `folder` that is not itself being deleted (walks at most 64 levels).
@@ -1407,7 +1637,7 @@ fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn comments(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = track_param(e, "track.comments", p, "track")?.ok_or_else(|| bad("track.comments", "`track` required"))?;
-    let c = str_param(p, "comments").unwrap_or_default().to_string();
+    let c = comments_param("track.comments", p)?.unwrap_or_default().to_string();
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.comments = c;
     }
@@ -1685,15 +1915,70 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
             clips = tr.clips().to_vec();
         }
         for c in &mut clips {
-            c.id = s.new_clip_id();
+            c.id = crate::clip_effects::id_for_copy(s, c.id);
         }
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| format!("{}.{:02}", tr.name, tr.playlists.len() + 1));
             tr.playlists.push(Playlist { name: n, clips });
-            tr.active_playlist = tr.playlists.len() - 1;
+            let last = tr.playlists.len() - 1;
+            activate_playlist(s, *t, last);
         }
     }
     Ok(json!({"tracks": tracks}))
+}
+
+fn delete_unused_playlists(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.playlist_delete_unused";
+    let mut doomed: Vec<(TrackId, usize)> = Vec::new();
+    match p.get("playlists") {
+        None => {
+            for t in tracks_required(e, CMD, p)? {
+                if let Some(tr) = e.session().track(t) {
+                    doomed.extend((0..tr.playlists.len()).filter(|i| *i != tr.active_playlist).map(|i| (t, i)));
+                }
+            }
+        }
+        Some(list) => {
+            for item in list.as_array().ok_or_else(|| bad(CMD, "`playlists` must be a list of {track, index}"))? {
+                let t = track_param(e, CMD, item, "track")?.ok_or_else(|| bad(CMD, "each of `playlists` needs a `track`"))?;
+                let index = item.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+                let index = index.ok_or_else(|| bad(CMD, "each of `playlists` needs an `index`"))?;
+                let tr = e.session().track(t).ok_or_else(|| bad(CMD, "no track"))?;
+                let name =
+                    tr.playlists.get(index).map(|p| p.name.as_str()).ok_or_else(|| bad(CMD, format!("{} has no playlist {index}", tr.name)))?;
+                if item.get("name").is_some_and(|n| n.as_str() != Some(name)) {
+                    return Err(bad(CMD, format!("playlist {index} of {} is now \"{name}\"; nothing was deleted", tr.name)));
+                }
+                if index == tr.active_playlist {
+                    return Err(bad(CMD, format!("\"{name}\" is the playlist {} plays; nothing was deleted", tr.name)));
+                }
+                doomed.push((t, index));
+            }
+        }
+    }
+    // From the last playlist of a track down, so an index stays right until its turn.
+    doomed.sort_unstable_by_key(|(t, i)| (t.0, std::cmp::Reverse(*i)));
+    doomed.dedup();
+    if !doomed.is_empty() {
+        let s = e.session_mut();
+        for (t, i) in &doomed {
+            if let Some(tr) = s.track_mut(*t).filter(|tr| *i < tr.playlists.len()) {
+                tr.playlists.remove(*i);
+                if *i < tr.active_playlist {
+                    tr.active_playlist -= 1;
+                }
+                // The target and the recent playlist are kept as indices too.
+                for key in ["target", "recent"].map(|k| format!("playlist.{k}.{}", t.0)) {
+                    match s.edit.values.get_mut(&key) {
+                        Some(v) if *v == *i as f64 => _ = s.edit.values.remove(&key),
+                        Some(v) if *v > *i as f64 => *v -= 1.0,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({"deleted": doomed.len()}))
 }
 
 fn select_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1702,12 +1987,10 @@ fn select_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").map(str::to_string);
     let s = e.session_mut();
     for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
+        if let Some(tr) = s.track(*t) {
             let i = idx.or_else(|| name.as_ref().and_then(|n| tr.playlists.iter().position(|p| &p.name == n)));
-            match i {
-                Some(i) if i < tr.playlists.len() => tr.active_playlist = i,
-                _ => return Err(bad("track.playlist_select", "no such playlist")),
-            }
+            let i = i.filter(|i| *i < tr.playlists.len()).ok_or_else(|| bad("track.playlist_select", "no such playlist"))?;
+            activate_playlist(s, *t, i);
         }
     }
     Ok(json!({}))
@@ -1729,6 +2012,14 @@ pub(crate) fn built_in_route(v: &str) -> Option<Route> {
     } else {
         None
     }
+}
+
+/// Whether the name `v` is one the input menus and the MIDI input selector submit for a hardware input ("In 3",
+/// "In 1-2") or a MIDI device and channel ("MIDI:…"). `track.input` takes a bus of that name before the hardware path,
+/// and the MIDI reader takes any bus there for every device and channel, so a bus must not get such a name on its own.
+/// Busses are found by name ignoring ASCII case, so the prefixes are compared the same way.
+pub(crate) fn reads_as_hardware_selector(v: &str) -> bool {
+    ["in ", "MIDI:"].iter().any(|prefix| v.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)))
 }
 
 /// The error for a bus or output name `parse_route` reads as a built-in route.
@@ -1765,13 +2056,16 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let tracks = tracks_required(e, "track.route", p)?;
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
     let create_bus = bool_or(p, "create_bus", true);
-    let mut r = parse_route(e.session(), &v);
+    // `hardware` says the name is a hardware input, so a bus of the same name does not take it.
+    let hardware = input && bool_or(p, "hardware", false) && !v.is_empty() && built_in_route(&v).is_none();
+    let mut r = if hardware { Route::Hardware(v.clone()) } else { parse_route(e.session(), &v) };
     if input {
         midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
     }
     let s = e.session_mut();
     if let Route::Hardware(name) = &r
         && create_bus
+        && !hardware
         && !name.to_ascii_lowercase().starts_with("in ")
         // A MIDI input (device and channel) of a MIDI or instrument track, see `MidiInput`.
         && !name.starts_with("MIDI:")
@@ -1864,6 +2158,25 @@ mod tests {
         // The audio track alone still takes it.
         e.execute("track.input", &json!({"tracks": [audio], "input": "Return"})).unwrap();
         assert!(matches!(e.session().track(TrackId(audio)).unwrap().mixer.input, Route::Bus(_)));
+    }
+
+    /// With `hardware` the name is a hardware input whatever busses there are; without it a bus of that name is taken.
+    #[test]
+    fn a_hardware_input_is_taken_over_a_bus_of_its_name_when_asked_for() {
+        let mut e = Engine::default();
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "In 4"})).unwrap();
+        let bus = e.session().bus_by_name("In 4").unwrap().id;
+        let t = e.execute("track.new", &json!({"name": "Vox"})).unwrap()["tracks"][0].as_u64().unwrap();
+        for (input, hardware, expected) in [
+            ("In 4", true, Route::Hardware("In 4".into())),
+            ("In 4", false, Route::Bus(bus)),
+            ("Mic", true, Route::Hardware("Mic".into())),
+            ("none", true, Route::None),
+        ] {
+            e.execute("track.input", &json!({"tracks": [t], "input": input, "hardware": hardware})).unwrap();
+            assert_eq!(e.session().track(TrackId(t)).unwrap().mixer.input, expected, "{input}, hardware: {hardware}");
+        }
+        assert_eq!(e.session().busses.len(), 1, "no bus is made for a hardware input");
     }
 
     /// New Aux tracks start Solo Safe, so a solo leaves effect returns and submixes audible.
@@ -2431,5 +2744,147 @@ mod tests {
         let r = e.execute("track.new", &json!({"kind": "instrument", "instrument": "drum_synth"})).unwrap();
         let id = TrackId(r["tracks"][0].as_u64().unwrap());
         assert_eq!(e.session().track(id).unwrap().instrument.as_ref().unwrap().plugin, "drum_synth");
+    }
+
+    /// #1991: Cmd+Shift+G suspends every group at once; pressed again, it brings back exactly the groups
+    /// that were active.
+    #[test]
+    fn suspend_all_groups_restores_the_groups_it_turned_off() {
+        let mut e = crate::demo::demo_engine();
+        let drums = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        e.execute("track.group", &json!({"tracks": ["Hats"], "name": "Hats"})).unwrap();
+        e.execute("track.group_toggle", &json!({"group": drums})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        assert_eq!(active(&e), [false, true, true]);
+        let spec = crate::cmd::command_specs().iter().find(|c| c.id == "track.group_suspend_all");
+        assert_eq!(spec.and_then(|c| c.shortcut), Some("Cmd+Shift+G"));
+
+        let r = e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!((r["suspended"].as_bool(), active(&e)), (Some(true), vec![false, false, false]));
+        // Suspended groups no longer link edits: selecting Bass leaves Pad out.
+        e.execute("edit.select", &json!({"tracks": ["Bass"]})).unwrap();
+        assert_eq!(e.session().edit.selected_tracks, [e.session().track_by_name("Bass").unwrap().id]);
+
+        let r = e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(r["suspended"].as_bool(), Some(false));
+        assert_eq!(active(&e), [false, true, true], "Drums was off before the suspension and stays off");
+        assert!(e.session().edit.flags.iter().all(|f| !f.starts_with("groups_suspended")), "{:?}", e.session().edit.flags);
+        assert!(e.undo());
+        assert_eq!(active(&e), [false, false, false], "one undo step per press");
+        assert!(e.undo());
+        assert_eq!(active(&e), [false, true, true]);
+
+        // An explicit value sets rather than toggles, and a repeat changes nothing.
+        e.execute("track.group_suspend_all", &json!({"suspend": true})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": true})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": false})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": false})).unwrap();
+        assert_eq!(active(&e), [false, true, true]);
+        assert!(e.execute("track.group_suspend_all", &json!({"suspend": "yes"})).is_err());
+    }
+
+    /// #1991: Reset Edit Settings while the groups are suspended keeps what the next press brings back.
+    #[test]
+    fn reset_edit_settings_keeps_the_groups_a_suspension_will_bring_back() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [false, false]);
+        e.execute("setup.reset_edit_state", &json!({})).unwrap();
+        let r = e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(r["suspended"].as_bool(), Some(false), "the reset leaves the groups suspended");
+        assert_eq!(active(&e), [true, true]);
+    }
+
+    /// #1991: a copy made during a suspension comes back with its source; a copy of a group that was off stays off.
+    #[test]
+    fn a_group_duplicated_during_a_suspension_resumes_as_its_source_does() {
+        let mut e = crate::demo::demo_engine();
+        let on = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "On"})).unwrap()["group"].clone();
+        let off = e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Off"})).unwrap()["group"].clone();
+        e.execute("track.group_toggle", &json!({"group": off})).unwrap();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        for g in [on, off] {
+            e.execute("track.group_duplicate", &json!({"group": g})).unwrap();
+        }
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        assert_eq!(active(&e), [false; 4]);
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [true, false, true, false]);
+    }
+
+    /// #1991: asking for the state the groups are already in changes nothing, so it adds no undo step.
+    #[test]
+    fn repeating_the_current_suspension_state_adds_no_undo_step() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        e.execute("track.group_suspend_all", &json!({"suspend": false})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": true})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": true})).unwrap();
+        assert!(e.undo());
+        assert_eq!(active(&e), [true], "the one undo step left is the suspension itself");
+        assert!(e.undo());
+        assert!(e.session().groups.is_empty(), "the step before is the group's creation: the repeats recorded nothing");
+    }
+
+    /// #1991: resuming brings back the groups the suspension turned off and leaves alone a group the
+    /// user switched on meanwhile.
+    #[test]
+    fn resuming_keeps_a_group_turned_on_during_the_suspension() {
+        let mut e = crate::demo::demo_engine();
+        let drums = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        e.execute("track.group_toggle", &json!({"group": drums})).unwrap();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        e.execute("track.group_toggle", &json!({"group": drums})).unwrap();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>(), [true, true]);
+    }
+
+    /// Chosen playlists go from any tracks in one undo step, the active ones stay active, and a list that no longer
+    /// matches the session deletes nothing (#1974).
+    #[test]
+    fn delete_unused_playlists_takes_only_the_ones_listed() {
+        let mut e = Engine::default();
+        for name in ["A", "B"] {
+            e.execute("track.new", &json!({"kind": "audio", "name": name})).unwrap();
+            for _ in 0..3 {
+                e.execute("track.playlist_new", &json!({"track": name})).unwrap();
+            }
+        }
+        let names = |e: &Engine, t: &str| e.session().track_by_name(t).unwrap().playlists.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let active = |e: &Engine, t: &str| e.session().track_by_name(t).and_then(|t| t.playlists.get(t.active_playlist).map(|p| p.name.clone()));
+        e.execute("track.playlist_select", &json!({"track": "A", "index": 2})).unwrap();
+        let (a, b, playing) = (names(&e, "A"), names(&e, "B"), active(&e, "A"));
+        let row = |t: &str, i: usize, name: &str| json!({"track": t, "index": i, "name": name});
+
+        for bad in [row("A", 2, &a[2]), row("A", 0, "renamed"), row("A", 9, "x")] {
+            let steps = e.undo_history().len();
+            assert!(e.execute("track.playlist_delete_unused", &json!({"playlists": [row("B", 0, &b[0]), bad]})).is_err());
+            assert_eq!((names(&e, "A"), names(&e, "B"), e.undo_history().len()), (a.clone(), b.clone(), steps), "nothing was deleted");
+        }
+
+        assert!(e.execute("track.playlist_delete_unused", &json!({"track": "A", "playlists": null})).is_err(), "a list, or none given");
+
+        // Playlist 1 of A is its target for moved clips.
+        e.execute("track.designate_target_playlist", &json!({"tracks": ["A"], "index": 1})).unwrap();
+        // The order given, and a playlist given twice, make no difference.
+        let list = json!({"playlists": [row("A", 0, &a[0]), row("A", 3, &a[3]), row("B", 1, &b[1]), row("A", 0, &a[0])]});
+        assert_eq!(e.execute("track.playlist_delete_unused", &list).unwrap()["deleted"], 3);
+        assert_eq!(names(&e, "A"), [a[1].clone(), a[2].clone()]);
+        assert_eq!(names(&e, "B"), [b[0].clone(), b[2].clone(), b[3].clone()]);
+        assert_eq!(active(&e, "A"), playing, "the track still plays the same playlist");
+        let target = |e: &Engine| crate::cmd::more_util::target_playlist(e.session(), e.session().track_by_name("A").unwrap().id);
+        assert_eq!(target(&e), Some(0), "the target is still the same playlist");
+        assert!(e.undo());
+        assert_eq!((names(&e, "A"), names(&e, "B")), (a, b), "one undo brings them all back");
+
+        assert_eq!(e.execute("track.playlist_delete_unused", &json!({"track": "A"})).unwrap()["deleted"], 3);
+        assert_eq!(target(&e), None, "a deleted playlist is no target");
+        assert_eq!((names(&e, "A").len(), names(&e, "B").len()), (1, 4), "without a list, the track's own");
     }
 }
