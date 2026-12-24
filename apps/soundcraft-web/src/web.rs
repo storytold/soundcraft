@@ -231,7 +231,9 @@ impl eframe::App for WebShell {
             // The notice goes first, so a long file name can't push it off the status bar, and once per batch,
             // so a later file in the same drop can't overwrite it.
             let _language = localization::enter(self.app.ui.language);
-            self.app.ui.status = format!("{} {}", soundcraft_ui_egui::import::midi_tempo_replaced(), self.app.ui.status);
+            // It is also announced through the status line's live region, for screen readers.
+            let notice = format!("{} {}", soundcraft_ui_egui::import::midi_tempo_replaced(), self.app.ui.status);
+            self.app.ui.say(notice);
         }
         let samples = std::mem::take(&mut *self.samples.borrow_mut());
         for (read, bytes) in samples {

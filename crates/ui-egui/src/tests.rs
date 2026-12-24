@@ -2353,8 +2353,14 @@ fn midi_import_that_replaces_the_tempo_says_so_on_the_status_line() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         app.run("event.tempo", json!({"bpm": 60.0})).unwrap();
         app.ui.status.clear();
+        let heard = app.ui.announcements;
         app.run("file.import_midi", json!({"path": path, "tempo_map": tempo_map})).unwrap();
         assert_eq!(app.ui.status.contains("tempo"), announced, "tempo_map {tempo_map}: {:?}", app.ui.status);
+        // The notice is also heard through the status line's live region, not only seen.
+        assert_eq!(app.ui.announcements > heard, announced, "tempo_map {tempo_map}: heard as well as seen");
+        if announced {
+            assert_eq!(app.ui.announcement, app.ui.status);
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
