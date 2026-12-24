@@ -59,6 +59,9 @@ struct ParamState {
     hold: Option<usize>,
     /// Only while `apply_params` collects the lanes: this parameter's first lane is in.
     has_lane: bool,
+    /// What the plugin made of the last value a lane sent over the stored one (third-party plugins).
+    /// When it reports another, an edit in its own window moved it off the lane.
+    settled: Option<f32>,
 }
 
 /// Stands in `PluginSlot::applied` for a stored key the plugin has no parameter for.
@@ -979,7 +982,7 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
         Err(_) => {
             // This call is not driving the slot, so a lane that was driving it has let go.
             release_inactive_holds(slot, ins, |_| false);
-            if apply_values(slot, ins, |_, v| v) {
+            if apply_values(slot, ins, |_, v| (v, false)) {
                 give_back_undriven(slot, ins);
             }
             return;
@@ -1048,13 +1051,13 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
         if let Some(band) = audition
             && k == crate::AUDITION_PARAM
         {
-            return band;
+            return (band, false);
         }
         while next.next_if(|&j| name(j) < k).is_some() {}
         if let Some(l) = next.peek().filter(|&&j| name(j) == k).and_then(|&j| active(j)) {
-            return l.value_at(pos, val);
+            return (l.value_at(pos, val), true);
         }
-        val
+        (val, false)
     });
     // The rest live in the plugin (a hosted plug-in's state blob) and are tracked in
     // `slot.holds`. Same merge: a lane whose name the parameter map lacks is unstored.
@@ -1218,10 +1221,13 @@ fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: S
     }
 }
 
-/// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
+/// Sends each stored param to the plugin when it changed since last time. `value` maps the stored
+/// value to the one to play, and says whether a lane gives it: then it is also sent again when an
+/// edit in a third-party plugin's own window moved the plugin off it, as in [`drive_hold`].
 /// True when the stored keys are not the ones of last time: another insert's map may play on this
 /// instance now, so then every value is sent afresh.
-fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) -> bool {
+fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> (f32, bool)) -> bool {
+    let third_party = crate::is_third_party(&slot.id);
     let mut keys_changed = slot.applied.len() > ins.params.len();
     slot.applied.truncate(ins.params.len());
     keys_changed |= ins.params.len() > slot.applied.len() && slot.applied.len() < slot.applied.capacity();
@@ -1251,10 +1257,15 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value
                 fresh
             }
         };
-        let val = value(k, *v);
-        if val.to_bits() != last.to_bits() {
+        let (val, by_lane) = value(k, *v);
+        let settled = slot.params.get(param).and_then(|s| s.settled).filter(|_| by_lane && third_party);
+        let diverged = settled.is_some_and(|settled| slot.plugin.param(k).is_some_and(|live| live_differs_from_lane(live, settled)));
+        if val.to_bits() != last.to_bits() || diverged {
             note_own(slot, param);
             slot.plugin.set_param(k, val);
+            if let Some(state) = slot.params.get_mut(param) {
+                state.settled = (by_lane && third_party).then(|| slot.plugin.param(k).unwrap_or(val));
+            }
             if k == crate::AUDITION_PARAM {
                 slot.solo_sent = Some(val);
             }
@@ -1910,6 +1921,26 @@ mod apply_params_tests {
         apply_params(&mut slot, &saved, tr, 0, 0);
         let sent = sets.lock().unwrap().clone();
         assert_eq!(sent, [("gain".to_string(), -3.0)], "the value from the saved state, not the default");
+    }
+
+    /// An edit in the plugin's own window moves the plugin off a lane, also a flat one on a stored
+    /// value: the lane takes it back with the next block, as it plays in a bounce.
+    #[test]
+    fn a_lane_on_a_stored_value_takes_back_an_edit_in_the_plugins_window() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("clap:fixture.gain");
+        ins.params.insert("gain".into(), 3.0);
+        let mut slot = PluginSlot::new("clap:fixture.gain".into(), 2, soundcraft_dsp::create("gain").unwrap());
+        slot.reserve_for(&ins);
+        for (automated, plays) in [(true, -12.0), (false, 6.0)] {
+            tr.automation = if automated { vec![lane(0, "gain", Some(-12.0))] } else { Vec::new() };
+            apply_params(&mut slot, &ins, tr, 0, 0);
+            slot.plugin.set_param("gain", 6.0);
+            apply_params(&mut slot, &ins, tr, 0, 0);
+            assert_eq!(slot.plugin.param("gain"), Some(plays), "automated: {automated}");
+        }
     }
 
     #[test]
