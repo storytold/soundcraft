@@ -8348,3 +8348,25 @@ fn the_dialog_of_a_key_change_that_is_gone_adds_none() {
     h.run_steps(3);
     assert_eq!(keys(&h), before);
 }
+
+/// Far from the start only the key in force shows. Deleting it by keyboard goes on with the key that takes its place, so
+/// a second Delete takes that one and not the selected clips.
+#[test]
+fn a_second_delete_far_from_the_start_takes_the_next_key_and_no_clips() {
+    let (mut h, [first, _]) = harness_with_keys();
+    let far = sample_at(h.state().engine.session(), timeline(&h), ruler_point(&h, 600.0).x);
+    h.state_mut().run("view.scroll", json!({"to": far})).unwrap();
+    h.state_mut().run("edit.select_all", json!({})).unwrap();
+    h.run_steps(5);
+    let clips = h.state().engine.session().all_clips().count();
+    key_control(&h, "D major").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(3);
+    assert_eq!(keys(&h), [(first, "F# minor".to_owned())]);
+    let focused = key_control(&h, "F# minor").is_focused();
+    h.key_press(egui::Key::Delete);
+    h.run_steps(3);
+    let left = h.state().engine.session().all_clips().count();
+    assert!(focused && left == clips && keys(&h).is_empty(), "focus on F# minor: {focused}; clips {clips} -> {left}; keys {:?}", keys(&h));
+}

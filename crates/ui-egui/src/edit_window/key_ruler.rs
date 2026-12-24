@@ -187,7 +187,9 @@ fn controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[Stop], place:
             app.dialogs.open_key_change(&app.engine, stop.at);
             app.dialogs.return_focus_to(control.id);
         }
-        let beside = shown.get(n + 1).or_else(|| n.checked_sub(1).and_then(|p| shown.get(p))).map(|(stop, _)| control_id(stop.at));
+        // The next key in view, or else the one before, which then shows at the left edge if it was out of view.
+        let before = || stops.iter().rev().find(|other| other.at < stop.at);
+        let beside = shown.get(n + 1).map(|(next, _)| *next).or_else(before).map(|stop| control_id(stop.at));
         let delete_key = |i: &mut egui::InputState| {
             i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
         };
@@ -200,9 +202,16 @@ fn controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[Stop], place:
         // A right-click reaches the ruler, so the key under it takes that press for its menu.
         let opener = if pressed == Some(stop.at) { control.union(ruler.clone()) } else { control.clone() };
         crate::widgets::context_menu(&opener, app.dialogs.open.is_none(), |ui| {
-            // The change moves to the insertion point: its control is there only when that is in view.
-            let to = x_of(s, tl, s.edit.selection.start.max(0));
-            let landed = if row.x_range().contains(to) { Some(control_id(s.edit.selection.start.max(0))) } else { beside };
+            // The change moves to the insertion point: its control is there when that is in view, or left of it with no
+            // other key between.
+            let to = s.edit.selection.start.max(0);
+            let hidden = |at: Samples| x_of(s, tl, at) < row.min.x;
+            let shows = if hidden(to) {
+                !stops.iter().any(|other| other.at != stop.at && other.at > to && hidden(other.at))
+            } else {
+                x_of(s, tl, to) <= row.max.x
+            };
+            let landed = if shows { Some(control_id(to)) } else { beside };
             menu(app, ui, s, stop, control.id, beside, landed);
         });
     }
