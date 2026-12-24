@@ -2,8 +2,8 @@ use super::events::ostream_write;
 use super::host::HostState;
 use super::sizer::{GuiSizer, SizeTarget};
 use super::{
-    Arc, CStr, CString, Mutex, Ordering, PoisonError, c_char, c_void, clap_ostream, clap_plugin, clap_plugin_gui, clap_plugin_params,
-    clap_plugin_state, clap_window, hostwin, read_name,
+    Arc, CStr, CString, Mutex, Ordering, PoisonError, c_char, c_void, clap_ostream, clap_plugin, clap_plugin_audio_ports, clap_plugin_gui,
+    clap_plugin_latency, clap_plugin_params, clap_plugin_state, clap_window, hostwin, read_name,
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::{clap_plugin_posix_fd_support, clap_plugin_timer_support};
@@ -47,6 +47,9 @@ pub(super) struct GuiInner {
     /// instance renders. Null when the plugin has no params extension.
     pub(super) params: *const clap_plugin_params,
     pub(super) state: *const clap_plugin_state,
+    /// `clap.audio-ports` and `clap.latency` (null without them), for a restart while playing.
+    pub(super) ports: *const clap_plugin_audio_ports,
+    pub(super) latency: *const clap_plugin_latency,
     /// The plugin instance exists (cleared by `Instance::drop` before it destroys the plugin).
     pub(super) alive: bool,
     pub(super) created: bool,
@@ -84,6 +87,8 @@ impl Default for GuiLink {
                 gui: std::ptr::null(),
                 params: std::ptr::null(),
                 state: std::ptr::null(),
+                ports: std::ptr::null(),
+                latency: std::ptr::null(),
                 alive: false,
                 created: false,
                 visible: false,
@@ -138,7 +143,7 @@ impl GuiLink {
         let vt = GuiLink::vt(&g).ok_or_else(|| "this plugin has no editor".to_string())?;
         // The user closed the editor's host window since the last `idle` (which took the plugin
         // off resizes): free it and open a fresh one rather than reviving a closed window.
-        if g.created && g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+        if g.created && g.window.as_ref().is_some_and(|w| !w.is_open()) {
             GuiLink::close_gui(&mut g);
             if g.closing {
                 return Err("the editor is still closing".into());
@@ -331,10 +336,23 @@ impl GuiLink {
 
     pub fn is_open(&self) -> bool {
         let g = self.lock();
-        g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_visible)
+        g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_open)
     }
 
-    /// Main-thread housekeeping: runs a requested `on_main_thread`, follows the plugin's
+    /// Hides the host window of an embedded editor while SoundCraft asks something, or shows it
+    /// again. A floating editor's window is the plugin's own: nothing keeps it above SoundCraft's.
+    /// Main thread only.
+    pub fn set_aside(&self, aside: bool) {
+        let g = self.lock();
+        if !g.closing
+            && let Some(w) = &g.window
+        {
+            w.set_aside(aside);
+        }
+    }
+
+    /// Main-thread housekeeping: runs a requested `on_main_thread`, restarts a plugin that asked
+    /// for it (its new latency counts from there), follows the plugin's
     /// show/hide/closed requests, and returns the parameter edits reported since the last call.
     pub fn idle(&self) -> Vec<(u32, f64)> {
         if !on_main_thread() {
@@ -351,6 +369,9 @@ impl GuiLink {
                 unsafe { f(g.plugin) };
             }
         }
+        // SAFETY: live plugin (`alive`, under the lock) with its own extensions and host state, on
+        // the main thread.
+        unsafe { super::activation::service_restart(g.plugin, g.ports, g.latency, &self.host) };
         #[cfg(all(unix, not(target_os = "macos")))]
         self.dispatch(&g);
         if g.closing {
@@ -362,8 +383,9 @@ impl GuiLink {
                 w.service();
             }
             let resize = self.host.gui_resize.swap(0, Ordering::Relaxed);
+            // An editor whose window the user closed is freed below: it is not told a size any more.
             if resize != 0
-                && let Some(win) = &g.window
+                && let Some(win) = g.window.as_ref().filter(|w| w.is_open())
             {
                 let (w, h) = ((resize >> 32) as u32, resize as u32);
                 // The window notifications this resize causes are not user resizes.
@@ -382,7 +404,7 @@ impl GuiLink {
                     self.host.tell_size(w, h, false, || unsafe { f(g.plugin, w, h) });
                 }
             }
-            if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+            if g.window.as_ref().is_some_and(|w| !w.is_open()) {
                 // The user closed the embedded editor's host window: free the editor.
                 GuiLink::close_gui(&mut g);
             } else if self.host.gui_closed.swap(false, Ordering::Relaxed) {
