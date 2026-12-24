@@ -1,6 +1,7 @@
 //! `cargo xtask <ci|test|layers|assets|parity|wasm>` — repository gates.
 
 mod ico;
+mod plugins;
 mod unsafe_locations;
 mod version;
 
@@ -38,6 +39,7 @@ fn cargo_command(mut command: Command, args: &[&str]) -> Result<(), String> {
 /// Layer table: crate name (minus `soundcraft-`) → layer. Apps and xtask are exempt.
 const LAYERS: &[(&str, u8)] = &[
     ("time", 0),
+    ("ltc", 1),
     ("midi", 0),
     ("video", 0),
     ("dsp", 1),
@@ -138,6 +140,7 @@ fn parity() -> Result<(), String> {
 /// Crates that must compile for the web.
 const WASM: &[&str] = &[
     "soundcraft-time",
+    "soundcraft-ltc",
     "soundcraft-midi",
     "soundcraft-video",
     "soundcraft-dsp",
@@ -285,8 +288,9 @@ fn main() -> ExitCode {
         Some("parity") => parity(),
         Some("wasm") => wasm(),
         Some("version") => version::run(args.get(1..).unwrap_or(&[])),
+        Some("plugins") => plugins::run(args.get(1..).unwrap_or(&[])),
         Some("ico") => ico::run(args.get(1..).unwrap_or(&[])),
-        _ => Err("usage: cargo xtask <ci|test|layers|assets|parity|wasm|version>".into()),
+        _ => Err("usage: cargo xtask <ci|test|layers|assets|parity|wasm|version|plugins>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

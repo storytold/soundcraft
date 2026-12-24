@@ -59,13 +59,19 @@ impl SoundApp {
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        // A manual value entered while stopped is the static fader level. Once playback starts,
+        // Read automation takes control again.
+        self.stopped_volume_overrides.clear();
         // Started over while playing (Play Edit, Half-Speed): the pass leaves the playhead's place
         // as at a locate.
         if self.engine.transport.playing {
             self.leave_pass(self.engine.transport.position);
         }
+        // An insert moved while auditioned and played in the same tick: the session carries the
+        // auditions' new slots, as the paired update in `logic` does.
+        let auditions = self.audition_changes();
         if let Some(p) = &self.player {
-            p.update_session(self.engine.session_arc(), self.engine.state_generations());
+            p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
             // One round for both places: a second call would replace the first one's cues.
             match looped {
                 Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
@@ -178,7 +184,7 @@ impl SoundApp {
         self.edit_layout.follow_hold = false;
     }
 
-    fn start_recording(&mut self) {
+    pub(crate) fn start_recording(&mut self) {
         // A take Stop couldn't read keeps its plan for recovery (`finish_recording`): a new pass
         // would replace that plan, and with it where the take goes. Refused before anything
         // starts: the recorder, MIDI, the transport, the autosave and the session stay as they are.
@@ -1031,11 +1037,8 @@ impl SoundApp {
                         self.play_from_selection();
                     }
                 }
-                TransportRequest::PlayRange(range) => {
-                    if !self.is_playing() {
-                        self.play_range(range);
-                    }
-                }
+                // Also while playing: the range's end or loop replaces the earlier one, as a restart from it does.
+                TransportRequest::PlayRange(range) => self.play_range(range),
                 TransportRequest::PlayFrom(at) => {
                     if self.is_playing() {
                         // The pass's lanes end where the playhead leaves, as at a locate.
