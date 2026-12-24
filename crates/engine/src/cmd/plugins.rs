@@ -2033,6 +2033,14 @@ mod tests {
         let units = |e: &mut Engine, p: Value| e.execute("plugins.list", &p).unwrap()["plugins"].as_array().map_or(0, Vec::len);
         let first = units(&mut e, json!({"format": "au"}));
         assert!(first > 0, "Apple's own units are always there");
+        // A plain list that read the system's list again would count each time. Another test can count in between, but
+        // not every time: one plain list without a count is enough.
+        let kept = (0..100).any(|_| {
+            let listed = soundcraft_au_host::listings();
+            units(&mut e, json!({"format": "au"}));
+            soundcraft_au_host::listings() == listed
+        });
+        assert!(kept, "a plain list answers from the list already made");
 
         // Only the Audio Units are scanned here: the other hosts would load every plugin installed on this Mac.
         for format in ["clap", "vst3"] {

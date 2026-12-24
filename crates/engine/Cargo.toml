@@ -13,6 +13,7 @@ soundcraft-interchange.workspace = true
 craft-score.workspace = true
 craft-xml.workspace = true
 soundcraft-time.workspace = true
+soundcraft-ltc.workspace = true
 craft-audio.workspace = true
 craft-scraft-format.workspace = true
 soundcraft-midi.workspace = true

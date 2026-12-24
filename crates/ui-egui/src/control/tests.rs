@@ -1148,6 +1148,66 @@ fn menu_invoke_refuses_the_object_command() {
     assert_eq!(flags(&app), before, "no track's object flag changed");
 }
 
+/// The Object view leaf has no command of its own, so a request that names only its menu path, or
+/// gives an empty `id` beside it, still gets the reason it is not available.
+#[test]
+fn menu_invoke_gives_the_reason_for_the_object_leaf_without_a_command() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let path = "View > Mix Window Views > Object";
+    for params in [json!({"path": path}), json!({"path": path, "id": ""})] {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params.clone());
+        let v = handle(&mut app, &ctx, &req).expect("answered at once");
+        assert_eq!(v["ok"], false, "{params}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("object routing isn't implemented")), "{params}: {v}");
+    }
+}
+
+/// Disk Allocation has no window, so `ui.menu.invoke` refuses it whether the caller names its
+/// command or its menu path, instead of answering that it was invoked.
+#[test]
+fn menu_invoke_refuses_disk_allocation_by_id_or_path() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let params = [
+        json!({"id": "setup.disk_allocation"}),
+        json!({"path": "Setup > Disk Allocation..."}),
+        json!({"path": "Setup > Disk Allocation...", "id": ""}),
+    ];
+    for params in params {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params.clone());
+        let v = handle(&mut app, &ctx, &req).expect("answered at once");
+        assert_eq!(v["ok"], false, "{params}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("no window")), "{params}: {v}");
+    }
+}
+
+/// `ui.menu.invoke` of a command that waits for the take being recorded fails with the engine's reason instead of
+/// answering as if it was dispatched; after Stop the same call opens the dialog.
+#[test]
+fn menu_invoke_reports_a_command_that_waits_for_the_take() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp, id: &str| {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", json!({"id": id}));
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    let tracks = app.engine.session().tracks.len();
+    app.engine.transport.recording = true;
+    for id in ["ui.new_tracks_dialog", "track.new", "session.new"] {
+        let v = invoke(&mut app, id);
+        assert_eq!(v["ok"], false, "{id}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("stop recording first")), "{id}: {v}");
+        assert!(app.dialogs.open.is_none(), "{id}: no dialog opened");
+        assert!(app.engine.transport.recording, "{id}: the take goes on");
+    }
+    assert_eq!(app.engine.session().tracks.len(), tracks);
+    app.engine.transport.recording = false;
+    let v = invoke(&mut app, "ui.new_tracks_dialog");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["result"]["dialog"], "new_tracks", "{v}");
+}
+
 /// The disabled Object view leaf is refused even when the caller names the command it sits under,
 /// while that command's other leaves still run.
 #[test]
@@ -1164,6 +1224,28 @@ fn menu_invoke_refuses_the_object_view_leaf_given_its_id() {
     assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
     let v = invoke(&mut app, "Comments");
     assert_eq!(v["ok"], true, "a supported leaf still runs: {v}");
+}
+
+/// `ui.menu.invoke` refuses the Solo Mode leaves for AFL, PFL and Momentary, which the engine
+/// refuses too, instead of answering that it invoked them; SIP, Latch and X-OR still run.
+#[test]
+fn menu_invoke_refuses_the_unavailable_solo_modes() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp, leaf: &str| {
+        let params = json!({"id": "options.solo_mode", "path": format!("Options > Solo Mode > {leaf}")});
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params);
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    for leaf in ["AFL (After Fader Listen)", "PFL (Pre Fader Listen)", "Momentary"] {
+        let v = invoke(&mut app, leaf);
+        assert_eq!(v["ok"], false, "{leaf}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{leaf}: {v}");
+    }
+    for leaf in ["X-OR (Cancels Previous Solo)", "Latch", "SIP (Solo In Place)"] {
+        let v = invoke(&mut app, leaf);
+        assert_eq!(v["ok"], true, "{leaf}: {v}");
+    }
 }
 
 /// A request on the person's own channel may write anywhere on this computer, but a path on
