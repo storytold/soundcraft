@@ -196,6 +196,7 @@ fn open_filter(purpose: &str) -> (&'static str, &'static [&'static str]) {
         "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
         "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
         "file.import_clip_groups" => ("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION]),
+        "window.shortcuts" => ("Keyboard Shortcuts", &["json"]),
         _ => ("Audio", craft_audio::DECODE_EXTENSIONS),
     }
 }
@@ -233,6 +234,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.export_sibelius" => Some(("MusicXML", &["musicxml"])),
         "file.print_score" => Some(("SVG", &["svg"])),
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
+        "window.shortcuts" => Some(("Keyboard Shortcuts", &["json"])),
         "track.save_preset" => None,
         _ => Some(("SoundCraft Session", &["scraft"])),
     }

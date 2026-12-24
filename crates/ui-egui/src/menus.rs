@@ -96,6 +96,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
+    ("ui.shortcut_set", "Use Keyboard Shortcut Set", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
@@ -941,7 +942,7 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 }
 
 /// The commands that are kept beside the window they act on: a plugin's window, the Video window, and Keyboard
-/// Shortcuts. `None` for any other id.
+/// Shortcuts with what it changes. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     crate::plugin_windows::command(app, id, p)
         .or_else(|| crate::video_window::command(app, id, p))
@@ -951,9 +952,6 @@ fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Valu
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
-    }
-    if id == "ui.shortcut" {
-        return Some(crate::keymap::command(app, p));
     }
     if id == "window.import_aaf" {
         return Some(crate::aaf_import::command(app, p));
@@ -1295,10 +1293,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         if let Err(error) = crate::docking::validate(&ns.docking).and_then(|()| crate::docking::validate_mix(&ns.mix_docking)) {
                             return Some(Err(error));
                         }
-                        // As `ui.shortcut` takes them. Without `shortcuts` in the patch they are the ones there already.
-                        if p.get("shortcuts").is_some()
-                            && let Err(error) = ns.shortcuts.check(crate::keymap::on_mac(app))
-                        {
+                        if let Err(error) = crate::panels::keyboard_shortcuts::check_state(&mut ns, p, crate::keymap::on_mac(app)) {
                             return Some(Err(error));
                         }
                         #[cfg(any(unix, windows))]
@@ -1314,7 +1309,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         // The palette's Hold and what it colours aren't saved with the settings, so the round trip
                         // drops them; keep them across the patch.
                         let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
-                        crate::panels::keyboard_shortcuts::put_state(app, ns, p.get("shortcuts").is_some());
+                        crate::panels::keyboard_shortcuts::put_state(app, ns, p);
                         (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);

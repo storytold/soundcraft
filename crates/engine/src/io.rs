@@ -1919,7 +1919,8 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         | "file.send_to_sibelius"
         | "file.print_score"
         | "file.export_clip_groups"
-        | "track.save_preset" => file.is_file(),
+        | "track.save_preset"
+        | "ui.shortcut_set" => file.is_file(),
         _ => false,
     }
 }

@@ -1,14 +1,17 @@
 //! Setup › Keyboard Shortcuts: the shared Keyboard Shortcuts dialog (`craft_menu::shortcuts`) over
-//! SoundCraft's commands (#2080). It edits a keymap made of the commands and the person's changes
-//! ([`Rebinds::shared`](keymap::Rebinds::shared)); what is changed there is in force at once, so
-//! the menus show it, and Cancel goes back to the shortcuts as they were when the dialog opened.
+//! SoundCraft's commands (#2080) and the person's named sets of them (#72). It edits a keymap made of
+//! the commands and the person's changes ([`Rebinds::shared`](keymap::Rebinds::shared)), and the sets
+//! ([`Sets::profiles`](keymap::Sets::profiles)); what is changed there is in force at once, so the menus
+//! show it, and Cancel goes back to the shortcuts and the sets as they were when the dialog opened.
 
-use crate::localization::text;
-use crate::{SoundApp, keymap, shortcuts};
-use craft_keymap::{Binding, CommandRef, Keymap};
+use crate::localization::{error_text, text};
+use crate::{SoundApp, UiState, keymap, shortcuts};
+use craft_keymap::{Binding, CommandRef, Keymap, Profiles};
 use craft_menu::shortcuts::{FixedRow, HostedShortcuts, Options, Outcome};
 use craft_ui::dialog::DialogResult;
 use serde_json::{Value, json};
+use soundcraft_engine::io;
+use std::path::{Path, PathBuf};
 
 /// The size the dialog opens at, as far as the window has room for it.
 const SIZE: egui::Vec2 = egui::vec2(1080.0, 880.0);
@@ -22,45 +25,71 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             finish(app);
         }
     } else if !app.framework_dialogs.is_open::<HostedShortcuts>() {
-        app.ui.shortcut_edit = Some(app.ui.shortcuts.clone());
+        app.ui.shortcut_edit = Some(keymap::Before::of(&app.ui));
         open(app, ctx.os().is_mac());
     }
 }
 
-/// Opens the dialog with the shortcuts as they are now, in the place of one that is open.
+/// Opens the dialog with the shortcuts and the sets as they are now, in the place of one that is open.
 fn open(app: &mut SoundApp, mac: bool) {
-    app.framework_dialogs.open(HostedShortcuts::new(app.ui.shortcuts.shared(mac)).options(options(mac)));
+    let dialog = HostedShortcuts::new(app.ui.shortcuts.shared(mac)).sets(app.ui.shortcut_sets.profiles(mac), keymap::sets::builtins());
+    app.framework_dialogs.open(dialog.options(options(mac)));
     // The one it took the place of was not answered by the person.
     let _ = app.framework_dialogs.take::<HostedShortcuts>();
 }
 
-/// Makes a change to the shortcuts that a command asked for. While the dialog is open the change is made in what Cancel
+/// Makes a change to the shortcuts or the sets that a command asked for. While the dialog is open the change is made in what Cancel
 /// goes back to as well, so that Cancel undoes only what the person did there, and the dialog opens again with it at
 /// once: no answer to it is from before the change.
-pub(crate) fn change<T>(app: &mut SoundApp, change: impl Fn(&mut keymap::Rebinds) -> T) -> T {
+pub(crate) fn change<T>(app: &mut SoundApp, change: impl Fn(&mut keymap::Rebinds, &mut keymap::Sets) -> T) -> T {
     finish(app);
-    let was = app.ui.shortcuts.clone();
-    let answer = change(&mut app.ui.shortcuts);
+    let was = keymap::Before::of(&app.ui);
+    let answer = change(&mut app.ui.shortcuts, &mut app.ui.shortcut_sets);
     keymap::sync(&app.ui.shortcuts);
     if let Some(before) = &mut app.ui.shortcut_edit {
-        change(before);
-        if app.ui.shortcuts != was {
+        change(&mut before.shortcuts, &mut before.sets);
+        if keymap::Before::of(&app.ui) != was {
             open(app, keymap::on_mac(app));
         }
     }
     answer
 }
 
+/// What `ui.set` patches of the shortcuts and the sets.
+fn patched(patch: &Value) -> (bool, bool) {
+    (patch.get("shortcuts").is_some(), patch.get("shortcut_sets").is_some())
+}
+
+/// Refuses the shortcuts and the sets of `state` that the commands for them refuse, and writes the others as those keep
+/// them. Without them in `patch`, what `ui.set` was called with, they are the ones there already.
+pub(crate) fn check_state(state: &mut UiState, patch: &Value, mac: bool) -> Result<(), String> {
+    let (shortcuts, sets) = patched(patch);
+    if shortcuts {
+        state.shortcuts.check(mac)?;
+    }
+    if sets { state.shortcut_sets.check(mac) } else { Ok(()) }
+}
+
 /// Puts `state`, which `ui.set` read back from its saved form, in place of the UI state. What Cancel goes back to is not
-/// saved, so it is kept here. Shortcuts the call set (`set`) are a command's change like any other.
-pub(crate) fn put_state(app: &mut SoundApp, mut state: crate::UiState, set: bool) {
+/// saved, so it is kept here. Shortcuts and sets in `patch`, what the call was given, are a command's change like any other.
+pub(crate) fn put_state(app: &mut SoundApp, mut state: UiState, patch: &Value) {
     let before = app.ui.shortcut_edit.take();
     // The ones in force until now stay for `change` to replace, so that an open dialog opens again with the new ones.
-    let shortcuts = std::mem::replace(&mut state.shortcuts, app.ui.shortcuts.clone());
+    let new = keymap::Before::of(&state);
+    state.shortcuts.clone_from(&app.ui.shortcuts);
+    state.shortcut_sets.clone_from(&app.ui.shortcut_sets);
     app.ui = state;
     app.ui.shortcut_edit = before;
-    if set {
-        change(app, |r| r.clone_from(&shortcuts));
+    let (shortcuts, sets) = patched(patch);
+    if shortcuts || sets {
+        change(app, |now, kept| {
+            if shortcuts {
+                now.clone_from(&new.shortcuts);
+            }
+            if sets {
+                kept.clone_from(&new.sets);
+            }
+        });
     }
 }
 
@@ -72,31 +101,40 @@ fn by_agent() -> bool {
 
 /// Whether something was changed in the open dialog, which its Cancel would undo.
 fn edited(app: &SoundApp) -> bool {
-    app.ui.shortcut_edit.as_ref().is_some_and(|before| *before != app.ui.shortcuts)
+    app.ui.shortcut_edit.as_ref().is_some_and(|before| *before != keymap::Before::of(&app.ui))
+}
+
+/// The window's own command, and the two that change what it shows. `None` for any other id.
+pub(crate) fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    match id {
+        "window.shortcuts" => Some(show_command(app, p)),
+        "ui.shortcut" => Some(keymap::command(app, p)),
+        "ui.shortcut_set" => Some(keymap::sets::command(app, p)),
+        _ => None,
+    }
 }
 
 /// `window.shortcuts`: opens the window, or closes it, as `value` says, else the other of the two. Closing it is the dialog's
-/// Cancel, which is not an agent's to give once the person changed something there ([`finish`]). `None` for any other id.
-pub(crate) fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    if id != "window.shortcuts" {
-        return None;
-    }
+/// Cancel, which is not an agent's to give once the person changed something there ([`finish`]).
+fn show_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let show = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.show_shortcuts);
     if !show && by_agent() && edited(app) {
-        return Some(Err("the person changed keyboard shortcuts in this window: only they can close it, with OK or Cancel".into()));
+        return Err("the person changed keyboard shortcuts in this window: only they can close it, with OK or Cancel".into());
     }
     app.ui.show_shortcuts = show;
-    Some(Ok(json!({"value": show})))
+    Ok(json!({"value": show}))
 }
 
 /// Puts what was changed in the dialog in force, and takes its answer: right after the dialogs ran. An agent changes nothing
 /// there, and does not answer for a person who did: its Cancel would undo that, and after its OK theirs could not. The dialog
 /// then opens again, and still goes back to the shortcuts from before the person's changes.
 pub(crate) fn finish(app: &mut SoundApp) {
-    let dialog = app.framework_dialogs.get_mut::<HostedShortcuts>();
-    let changed = dialog.is_some_and(|d| d.take_outcomes().iter().any(|o| matches!(o, Outcome::Changed)));
+    let outcomes = app.framework_dialogs.get_mut::<HostedShortcuts>().map(HostedShortcuts::take_outcomes).unwrap_or_default();
+    // What the Save before an import changed is reported a pass after the import itself.
+    let changed = outcomes.iter().any(|o| matches!(o, Outcome::Changed | Outcome::Import { .. }));
     let answer = app.framework_dialogs.take::<HostedShortcuts>();
-    if by_agent() && (changed || answer.is_some() && edited(app)) {
+    let agent = by_agent();
+    if agent && (changed || answer.is_some() && edited(app)) {
         open(app, keymap::on_mac(app));
         app.ui.status = text("An agent tried to change a keyboard shortcut. Only you can change them.").to_owned();
         return;
@@ -104,15 +142,29 @@ pub(crate) fn finish(app: &mut SoundApp) {
     if changed {
         take_changes(app);
     }
+    for outcome in outcomes {
+        file_step(app, &outcome);
+    }
     let Some(answer) = answer else { return };
     let before = app.ui.shortcut_edit.take();
     match (answer, before) {
-        (DialogResult::Ok(answer), _) => app.ui.shortcuts.follow(&answer.keymap),
-        (_, Some(before)) => app.ui.shortcuts = before,
+        // OK stores the shortcuts in force in the set in use, or in a new one, also with nothing changed in the dialog. That
+        // is the person's to do: after an agent's OK the sets are as they were.
+        (DialogResult::Ok(_), _) if agent => {}
+        (DialogResult::Ok(answer), _) => follow(&mut app.ui, &answer.keymap, answer.profiles.as_ref()),
+        (_, Some(before)) => (app.ui.shortcuts, app.ui.shortcut_sets) = (before.shortcuts, before.sets),
         (_, None) => {}
     }
     app.ui.show_shortcuts = false;
     keymap::sync(&app.ui.shortcuts);
+}
+
+/// Takes over the shortcuts and the sets as the dialog has them.
+fn follow(ui: &mut UiState, keymap: &Keymap, profiles: Option<&Profiles>) {
+    ui.shortcuts.follow(keymap);
+    if let Some(profiles) = profiles {
+        ui.shortcut_sets.follow(profiles, &ui.shortcuts, keymap.platform().is_mac());
+    }
 }
 
 /// Puts what was changed in the open dialog in force. It then lists the commands that keep their keys with the ones they
@@ -120,10 +172,57 @@ pub(crate) fn finish(app: &mut SoundApp) {
 fn take_changes(app: &mut SoundApp) {
     let mac = keymap::on_mac(app);
     let Some(dialog) = app.framework_dialogs.get_mut::<HostedShortcuts>() else { return };
-    app.ui.shortcuts.follow(dialog.keymap());
+    follow(&mut app.ui, dialog.keymap(), dialog.profiles());
     keymap::sync(&app.ui.shortcuts);
     let blank = HostedShortcuts::new(dialog.keymap().clone());
     *dialog = std::mem::replace(dialog, blank).options(options(mac));
+}
+
+/// Import… and Export… of the dialog, which leaves the files to the app. What goes wrong is said in the dialog.
+fn file_step(app: &mut SoundApp, asked: &Outcome) {
+    let done = match asked {
+        Outcome::Import { .. } => import(app),
+        Outcome::Export { name, json, .. } => export(app, name, json),
+        _ => Ok(()),
+    };
+    if let (Err(why), Some(dialog)) = (done, app.framework_dialogs.get_mut::<HostedShortcuts>()) {
+        dialog.show_error(why);
+    }
+}
+
+/// Adds the set of a file the person picks, which the dialog then has in use.
+fn import(app: &mut SoundApp) -> Result<(), String> {
+    let pick = app.services.pick_open.as_ref().ok_or_else(|| text("Files cannot be opened here.").to_owned())?;
+    let Some(path) = pick("window.shortcuts", &["json"]) else { return Ok(()) };
+    let file = io::read_text(path).map_err(|e| error_text(&e.to_string()))?;
+    let (file, left_out) = keymap::sets::checked_file(&file, keymap::on_mac(app))?;
+    let context = app.docking_context.clone();
+    let (Some(ctx), Some(dialog)) = (context, app.framework_dialogs.get_mut::<HostedShortcuts>()) else { return Ok(()) };
+    // It says itself why it refuses a file.
+    if dialog.import_text(&ctx, &file).is_err() {
+        return Ok(());
+    }
+    take_changes(app);
+    if left_out.is_empty() {
+        return Ok(());
+    }
+    Err(crate::localized_format!("Left out of the set, as they cannot be pressed here: {keys}", keys = left_out.join(", ")))
+}
+
+/// Writes the set the dialog shows, `json`, to a file the person picks.
+fn export(app: &mut SoundApp, name: &str, json: &str) -> Result<(), String> {
+    let suggested = format!("{}.json", io::sanitize_name(name));
+    let picked = match &app.services.pick_save {
+        Some(pick) => pick("window.shortcuts", Path::new(&suggested)),
+        // The web build gives the file to the browser, which saves it.
+        None if cfg!(target_arch = "wasm32") => Some(PathBuf::from(suggested)),
+        None => return Err(text("Files cannot be saved here.").to_owned()),
+    };
+    let Some(path) = picked else { return Ok(()) };
+    let file = crate::dialogs::unicode(&path).map_err(|e| error_text(&e.to_string()))?;
+    io::write_file(file, json.as_bytes()).map_err(|e| error_text(&e.to_string()))?;
+    app.ui.say(crate::localized_format!("Shortcut set {set} saved to {file}", set = name, file = file));
+    Ok(())
 }
 
 fn options(mac: bool) -> Options {
