@@ -1840,7 +1840,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             let arrow = |m: Modifiers| !m.alt && !m.command && !m.ctrl;
             let plain = |m: Modifiers| m.is_none();
             (
-                press(egui::Key::A, |m| m.command).is_some(),
+                crate::keymap::keeps_default("edit.select_all") && press(egui::Key::A, |m| m.command).is_some(),
                 press(egui::Key::ArrowUp, arrow),
                 press(egui::Key::ArrowDown, arrow),
                 press(egui::Key::ArrowLeft, plain).is_some(),

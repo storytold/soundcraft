@@ -615,6 +615,22 @@ fn a_key_given_to_a_command_leaves_the_notes_alone() {
     }
 }
 
+/// Cmd+A is Select All's: with that shortcut taken away it selects no notes either.
+#[test]
+fn select_all_without_its_shortcut_selects_no_notes() {
+    let mut h = harness();
+    let at = roll(&h).center();
+    send(&mut h, Event::PointerMoved(at));
+    for (cleared, selects) in [(false, notes(&clip(&h).0).len()), (true, 0)] {
+        if cleared {
+            h.state_mut().run("ui.shortcut", json!({"command": "edit.select_all", "shortcut": null})).unwrap();
+        }
+        h.state_mut().midi.selected.clear();
+        press(&mut h, Key::A, Modifiers::COMMAND);
+        assert_eq!(h.state().midi.selected.len(), selects, "shortcut taken away: {cleared}");
+    }
+}
+
 /// Delete given to Clear, which it does for the notes anyway: the selected notes go, and the clip stays.
 #[test]
 fn delete_given_to_clear_still_deletes_the_notes() {
