@@ -288,12 +288,13 @@ fn snapshot_links(dir: &Path, origin: Option<&str>) -> (Option<PathBuf>, Option<
 /// from. When a full path in `s` opens from `saved_to` and not from `links` (Undo past a Save As to
 /// a share), the folder of `saved_to` becomes the session's, and what is relative to `links` is made
 /// full. Nothing changes unless every linked file and movie that opens from `links` would still open:
-/// the audio the session holds itself (the song's own, on the share of `links`) is copied by the next
-/// autosave when its full path no longer opens, so it doesn't stop the change.
+/// the song's own audio, on the share of `links`, is copied by the next autosave when its full path
+/// no longer opens, so it doesn't stop the change. Unless it was missing: there is nothing to copy, and
+/// it could never be found again once its drive is back.
 fn follow_from_saved_to(s: &mut Session, links: &Path, saved_to: &Path) {
     let Some(folder) = saved_to.parent() else { return };
     let (mut full, mut needed) = (Vec::new(), false);
-    let sources = s.sources.iter().map(|src| (&src.path, !crate::io::linked(src)));
+    let sources = s.sources.iter().map(|src| (&src.path, !crate::io::linked(src) && s.pool.get(src.id).is_some()));
     for (path, copied) in sources.chain(s.videos.iter().map(|v| (&v.path, false))) {
         let here = crate::io::stored_path(path, links);
         let whole = match &here {
@@ -1157,7 +1158,7 @@ mod tests {
         let dir = Gone(folder("autosave-undone-refused"));
         let mut e = Engine::default();
         record(&mut e, 0.5);
-        crate::io::save_session(&mut e, &dir.0.join("CON/Song.scraft").to_string_lossy()).unwrap();
+        crate::io::save_session(&mut e, &dir.0.join("COM0/Song.scraft").to_string_lossy()).unwrap();
         let before = e.session_arc();
         e.session_mut().comments = "an edit".into();
         e.push_undo("Edit", before);
@@ -1176,7 +1177,7 @@ mod tests {
         // Saved again, the audio is in the new session's own folder.
         let third = dir.0.join("Third/Song.scraft");
         crate::io::save_session(&mut r, &third.to_string_lossy()).unwrap();
-        std::fs::remove_dir_all(dir.0.join("CON")).unwrap();
+        std::fs::remove_dir_all(dir.0.join("COM0")).unwrap();
         let mut again = Engine::default();
         assert_eq!(crate::io::open_session(&mut again, &third).unwrap(), Vec::<String>::new());
         assert_eq!(levels(&again), [0.5]);
@@ -1230,6 +1231,30 @@ mod tests {
         let missing = recover(&mut again, &leftovers(&dir.0.join("Again"))[0]).unwrap();
         assert_eq!(missing.len(), 2, "{missing:?}");
         assert_eq!(missing.iter().any(|m| m.contains("another computer")), there.is_err(), "{missing:?}");
+    }
+
+    /// The song's own audio on the share saved to before goes along to the new share as a copy, so a link there
+    /// is followed. Audio that was missing can't be copied: it is only found again from the folder it has.
+    /// (Only Windows opens a path on a share.)
+    #[cfg(windows)]
+    #[test]
+    fn missing_audio_keeps_the_folder_it_is_found_from() {
+        for missing in [false, true] {
+            let mut e = Engine::default();
+            record(&mut e, 0.5);
+            record(&mut e, -0.25);
+            let s = e.session_mut();
+            s.sources[0].path = r"\\localhost\old\Audio Files\take.wav".into();
+            s.sources[1].path = r"\\localhost\new\linked.wav".into();
+            s.sources[1].reference.external = true;
+            if missing {
+                s.pool.remove(s.sources[0].id);
+            }
+            let old = Path::new(r"\\localhost\old");
+            s.folder = Some(old.to_path_buf());
+            follow_from_saved_to(s, &old.join("Song.scraft"), Path::new(r"\\localhost\new\Song.scraft"));
+            assert_eq!(s.folder.as_deref() == Some(old), missing);
+        }
     }
 
     /// A write stopped between replacing the origin and the snapshot leaves the later origin beside
