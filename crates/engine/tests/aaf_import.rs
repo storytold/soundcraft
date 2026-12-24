@@ -344,11 +344,33 @@ fn an_aafs_audio_folder_beside_it_is_found() {
     assert!(levels.iter().any(|l| (l - 0.5).abs() < 0.01), "the recording in the audio folder: {levels:?}");
 }
 
-/// An audio folder that is a link isn't followed, and a plan can't name one to leave the media folder.
+/// Off Windows a backslash can be part of the name of the audio folder that a locator names.
+#[cfg(not(windows))]
+#[test]
+fn an_audio_folder_with_a_backslash_in_its_name_is_found() {
+    let f = AafFolder::new();
+    let folder = f.dir.join("Mix\\A Audio Files");
+    std::fs::create_dir(&folder).unwrap();
+    let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![0.5; 384000]] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+    std::fs::write(folder.join("Dial.wav"), craft_audio::encode(&audio, &options).unwrap()).unwrap();
+    std::fs::rename(f.dir.join("Diálogo á #1.wav"), f.dir.join("Dial.wav")).unwrap();
+    let preview = with_locator(&f, "Mix%5CA%20Audio%20Files/Dial.wav").unwrap();
+    let levels = imported(&f, &preview).unwrap();
+    assert!(levels.iter().any(|l| (l - 0.5).abs() < 0.01), "the recording in the audio folder: {levels:?}");
+}
+
+/// An audio folder that is a link isn't followed, and a plan can't name one either, wherever it leads.
 #[test]
 fn an_aafs_audio_folder_that_is_a_link_is_not_followed() {
+    for target in ["elsewhere", "Other Audio Files"] {
+        audio_folder_link_is_not_followed(target);
+    }
+}
+
+fn audio_folder_link_is_not_followed(target: &str) {
     let f = AafFolder::new();
-    let (outside, inside) = (f.dir.join("elsewhere"), f.dir.join("Montaje sintético Audio Files"));
+    let (outside, inside) = (f.dir.join(target), f.dir.join("Montaje sintético Audio Files"));
     let preview = f.preview().unwrap();
     std::fs::create_dir(&outside).unwrap();
     for name in ["Diálogo á #1.wav", "Ambiente estéreo.wav"] {
@@ -911,6 +933,24 @@ fn a_plan_previewed_on_a_mapped_drive_imports() {
         drop(link);
         assert_eq!(result.unwrap(), 2, "embedded: {embedded}");
     }
+}
+
+/// Recordings in the audio folder of an AAF on a mapped drive import as well: preview names them under the share.
+#[cfg(windows)]
+#[test]
+fn an_aafs_audio_folder_on_a_mapped_drive_imports() {
+    let f = AafFolder::new();
+    let folder = f.dir.join("Montaje sintético Audio Files");
+    std::fs::create_dir(&folder).unwrap();
+    for name in ["Diálogo á #1.wav", "Ambiente estéreo.wav"] {
+        std::fs::rename(f.dir.join(name), folder.join(name)).unwrap();
+    }
+    let Some(link) = through_a_share(&f.dir) else { return };
+    let mapped = &link.0;
+    let mut e = Engine::default();
+    let preview = e.execute("file.preview_aaf", &json!({"path": mapped.join("Montaje sintético.aaf"), "media_dir": mapped})).unwrap();
+    e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": mapped, "selected": [0, 1]})).unwrap();
+    assert_eq!(e.session().sources.len(), 2);
 }
 
 /// An AAF on a mapped drive opens at the path given (made absolute), not at its `\\?\UNC\…` real

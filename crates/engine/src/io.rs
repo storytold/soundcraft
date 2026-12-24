@@ -3426,6 +3426,18 @@ fn is_aaf_audio_folder(folder: &Path, dir: &Path) -> bool {
     folder.parent() == Some(dir) && folder.file_name().and_then(OsStr::to_str).is_some_and(|name| name.ends_with(AAF_AUDIO_FOLDER))
 }
 
+/// The real path of the AAF's audio folder `name` in `dir`, itself a real path. A link is refused by its own entry,
+/// before anything looks up where it leads.
+fn aaf_audio_folder(dir: &Path, name: &OsStr) -> Option<PathBuf> {
+    let folder = dir.join(name);
+    if !is_aaf_audio_folder(&folder, dir) || crate::file_access::names_no_file(name) || !std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir())
+    {
+        return None;
+    }
+    crate::file_access::check_read_canonical(&folder).ok()?;
+    std::fs::canonicalize(&folder).ok().filter(|folder| is_aaf_audio_folder(folder, dir))
+}
+
 /// Checks that `path` is a file directly inside the media folder `media_dir`, or inside an AAF's audio
 /// folder in it, once both are canonical (symlinks resolved), so a plan handed to an import cannot name
 /// media elsewhere.
@@ -3460,13 +3472,18 @@ impl MediaFolder {
 /// (which preview hands back, and which on a mapped drive names the share the local scope refuses
 /// as text), in another case, or through a link. A folder that names another computer or a device
 /// is refused from its text; any other is looked up and must be the media folder itself or an AAF's
-/// audio folder in it.
+/// audio folder in it. One named directly in the media folder is found as preview finds it ([`aaf_audio_folder`]).
 /// [`check_in_media_dir`] still checks the rebuilt path's real folder.
 pub(crate) fn media_file_path(path: &str, media_dir: &MediaFolder) -> Result<String> {
     let MediaFolder { text, given, real } = media_dir;
     let outside = || EngineError::Io(format!("{path} is outside the media folder {text}"));
     let (Some(folder), Some(name)) = (Path::new(path).parent(), Path::new(path).file_name()) else { return Err(outside()) };
     if folder != given && folder != real {
+        let within = |dir: &Path| is_aaf_audio_folder(folder, dir);
+        if let Some(inside) = folder.file_name().filter(|_| within(given) || within(real)) {
+            aaf_audio_folder(real, inside).ok_or_else(outside)?;
+            return Ok(given.join(inside).join(name).to_string_lossy().into_owned());
+        }
         crate::file_access::refuse_network_and_device(folder).map_err(|_| outside())?;
         let found = std::fs::canonicalize(folder).map_err(|_| outside())?;
         if found != *real {
@@ -3595,14 +3612,7 @@ struct BesideAaf {
 impl BesideAaf {
     /// The audio folder `name` in the media folder, unless it is a link or leads elsewhere.
     fn folder(&self, name: &str) -> Option<LocalMedia> {
-        if crate::file_access::names_no_file(OsStr::new(name)) {
-            return None;
-        }
-        let folder = self.media_dir.join(name);
-        // A link is refused by its own entry, before it is followed.
-        let real = std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) && crate::file_access::check_read_canonical(&folder).is_ok();
-        let folder = std::fs::canonicalize(&folder).ok().filter(|_| real)?;
-        is_aaf_audio_folder(&folder, &self.media_dir).then_some(LocalMedia { media_dir: Some(folder) })
+        Some(LocalMedia { media_dir: Some(aaf_audio_folder(&self.media_dir, OsStr::new(name))?) })
     }
 }
 
@@ -3613,8 +3623,9 @@ impl soundcraft_interchange::aaf::MediaResolver for BesideAaf {
         let mut chosen = LocalMedia { media_dir: Some(self.media_dir.clone()) };
         let Some(after_aaf) = &self.audio_folder else { return chosen.resolve(locator) };
         // The folder the locator names comes first: a file of the same name beside the AAF is another one.
-        let named = locator.to_str().and_then(|text| text.rsplit(['/', '\\']).nth(1)).filter(|name| name.ends_with(AAF_AUDIO_FOLDER));
-        if let Some(mut folder) = named.and_then(|name| self.folder(name)) {
+        // Off Windows a backslash can be part of a folder's name, so the whole name between slashes is tried before its end.
+        let folders = locator.to_str().map(|text| [text.rsplit('/').nth(1), text.rsplit(['/', '\\']).nth(1)]);
+        if let Some(mut folder) = folders.into_iter().flatten().flatten().find_map(|name| self.folder(name)) {
             match folder.resolve(locator) {
                 Err(MediaError::Missing(_)) => {}
                 found => return found,
