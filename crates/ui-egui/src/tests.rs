@@ -3855,9 +3855,10 @@ fn assert_held_parameter_undo(app: &SoundApp, held: &[String], undo: usize, jour
     assert_eq!(&app.engine.journal, journal, "plugin-state blobs are not journaled");
 }
 
-/// Drags the Kick fader over eight frames, with Mix in the main window or in a native window of its own, while a Touch
-/// pass plays or while stopped. Returns how many undo steps the drag made and how many volume points it wrote.
-fn drag_the_kick_fader(separate: bool, play: bool) -> (usize, usize) {
+/// Drags the Kick fader over eight frames, with Mix in the main window or in a native window of its own that may cover
+/// the main one, while a Touch pass plays or while stopped. Returns how many undo steps the drag made and how many
+/// volume points it wrote.
+fn drag_the_kick_fader(separate: bool, covered: bool, play: bool) -> (usize, usize) {
     use egui::{Event, Rect, ViewportId, ViewportInfo, pos2, vec2};
     use std::cell::{Cell, RefCell};
     // The renderer of the native window is a plain function: what it needs and what it finds go through here.
@@ -3865,13 +3866,22 @@ fn drag_the_kick_fader(separate: bool, play: bool) -> (usize, usize) {
         static MIX_EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
         static TIME: Cell<f64> = const { Cell::new(0.0) };
         static KICK: Cell<Option<Rect>> = const { Cell::new(None) };
+        static COVERED: Cell<bool> = const { Cell::new(false) };
     }
     fn input(viewport_id: ViewportId, focused: ViewportId, events: Vec<Event>) -> egui::RawInput {
         let mix = crate::mix_window::separate_viewport();
-        let info = |id, parent| ViewportInfo { parent, focused: Some(id == focused), ..Default::default() };
+        let info = |id, parent, occluded| ViewportInfo {
+            parent,
+            focused: Some(id == focused),
+            minimized: Some(false),
+            occluded: Some(occluded),
+            ..Default::default()
+        };
         egui::RawInput {
             viewport_id,
-            viewports: [(ViewportId::ROOT, info(ViewportId::ROOT, None)), (mix, info(mix, Some(ViewportId::ROOT)))].into_iter().collect(),
+            viewports: [(ViewportId::ROOT, info(ViewportId::ROOT, None, COVERED.get())), (mix, info(mix, Some(ViewportId::ROOT), false))]
+                .into_iter()
+                .collect(),
             focused: viewport_id == focused,
             time: Some(TIME.get()),
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 1000.0))),
@@ -3892,6 +3902,7 @@ fn drag_the_kick_fader(separate: bool, play: bool) -> (usize, usize) {
     }
 
     KICK.set(None);
+    COVERED.set(covered);
     let ctx = egui::Context::default();
     crate::framework::install_headless(&ctx);
     ctx.enable_accesskit();
@@ -3935,13 +3946,14 @@ fn drag_the_kick_fader(separate: bool, play: bool) -> (usize, usize) {
 }
 
 /// The main window's pass doesn't see the pointer of a separate Mix window: a fader dragged there made an undo step for
-/// every movement, and Touch wrote nothing.
+/// every movement, and Touch wrote nothing. The same when the Mix window covers the main one, which is then hidden.
 #[test]
 fn a_fader_dragged_in_the_separate_mix_window_is_one_undo_step_and_writes_touch() {
-    for separate in [false, true] {
-        let (steps, points) = drag_the_kick_fader(separate, true);
-        assert_eq!(steps, 1, "undo steps while playing, separate window: {separate}");
-        assert!(points > 0, "Touch writes the drag, separate window: {separate}");
-        assert_eq!(drag_the_kick_fader(separate, false), (1, 0), "(undo steps, points) while stopped, separate window: {separate}");
+    for (separate, covered) in [(false, false), (true, false), (true, true)] {
+        let what = format!("separate window: {separate}, covering the main one: {covered}");
+        let (steps, points) = drag_the_kick_fader(separate, covered, true);
+        assert_eq!(steps, 1, "undo steps while playing, {what}");
+        assert!(points > 0, "Touch writes the drag, {what}");
+        assert_eq!(drag_the_kick_fader(separate, covered, false), (1, 0), "(undo steps, points) while stopped, {what}");
     }
 }
