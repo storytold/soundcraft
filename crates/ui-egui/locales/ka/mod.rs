@@ -739,7 +739,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Overlapped Crossfades" => "გადაფარული ჯვარედინი მიქრობები",
         "Overwrite Indicator" => "გადაწერის ინდიკატორი",
         "PFL (Pre Fader Listen)" => "PFL (მოსმენა ფეიდერამდე)",
-        "Page" => "გვერდ-გვერდ",
+        "Page" => "გვერდებად",
         "Pan Automation" => "პანორამის ავტომატიზაცია",
         "Parabolic..." => "პარაბოლური...",
         "Paste Special" => "სპეციალური ჩასმა",
