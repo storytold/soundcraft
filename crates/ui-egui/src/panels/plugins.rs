@@ -19,6 +19,7 @@ fn window_view(ins: &soundcraft_model::Insert) -> soundcraft_model::Insert {
         preset: ins.preset.clone(),
         state: None,
         sample: ins.sample,
+        key: ins.key,
     }
 }
 
