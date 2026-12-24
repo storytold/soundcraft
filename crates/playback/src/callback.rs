@@ -326,8 +326,8 @@ pub(crate) struct AudioState {
     /// Deleted tracks still to drop from the shared snapshot (it was locked when they went).
     #[cfg(test)]
     forget_shared: Vec<TrackId>,
-    /// The UI held the snapshot when `sync_publication` was installed: its tracks still have to go in and out of it.
-    meters_due: bool,
+    /// Installed while the UI held the snapshot: their tracks still have to go in and out of it, oldest first.
+    meters_due: Vec<Arc<PublicationSlot>>,
 }
 
 /// Live MIDI events the engine is handed in one block, within what every instrument's own event
@@ -413,7 +413,7 @@ impl AudioState {
             unsent: MeterSnapshot::default(),
             #[cfg(test)]
             forget_shared: Vec::new(),
-            meters_due: false,
+            meters_due: Vec::with_capacity(soundcraft_mix::MAX_OFFERS),
         }
     }
 
@@ -587,10 +587,12 @@ impl AudioState {
     /// let a following transport command run on an older document.
     fn install_pending_publication(&mut self) -> bool {
         let Some(slot) = self.pending_publication.clone() else { return true };
-        // The meters made for the one before are in its slot, which goes when this one is installed.
-        self.forget_meters();
-        if self.meters_due {
-            return false;
+        // Transport commands may be queued behind this one: only with no room left does it wait for the UI.
+        if self.meters_due.len() == self.meters_due.capacity() {
+            self.forget_meters();
+            if self.meters_due.len() == self.meters_due.capacity() {
+                return false;
+            }
         }
         let mut publication = match slot.try_lock() {
             Ok(p) => p,
@@ -598,6 +600,8 @@ impl AudioState {
         };
         self.install_publication(&mut publication);
         drop(publication);
+        self.meters_due.push(Arc::clone(&slot));
+        self.forget_meters();
         self.sync_publication = Some(slot);
         self.pending_publication = None;
         true
@@ -639,15 +643,9 @@ impl AudioState {
             self.mix.set_auditions(a);
         }
         self.mix.swap_retired(&mut publication.retired);
-        let Publication { gone, meters: [unsent, shown], old_meters, .. } = publication;
+        let Publication { gone, meters: [unsent, _], old_meters, .. } = publication;
         self.unsent.forget(gone, old_meters);
         self.unsent.expect(unsent);
-        if let Some(mut m) = lock_if_free(&self.shared.meters) {
-            m.forget(gone, old_meters);
-            m.expect(shown);
-        } else {
-            self.meters_due = true;
-        }
     }
 
     /// As on main, only synchronize the final installed document. Confirm a MIDI
@@ -666,10 +664,7 @@ impl AudioState {
             self.mix.swap_retired(&mut publication.synced_retired);
             self.mix.take_offered(&mut publication.synced_parts);
             drop(publication);
-            self.forget_meters();
-            if !self.meters_due {
-                self.sync_publication = None;
-            }
+            self.sync_publication = None;
         }
     }
 
@@ -1121,17 +1116,20 @@ impl AudioState {
         }
     }
 
-    /// Drop deleted tracks' meters from the shared snapshot, unless the UI holds it right now.
+    /// Drop deleted tracks' meters from the shared snapshot and put the new tracks' in, unless the UI holds it right now.
     pub(crate) fn forget_meters(&mut self) {
-        if self.meters_due
-            && let Some(slot) = &self.sync_publication
-            && let Some(mut publication) = lock_if_free(slot)
+        if !self.meters_due.is_empty()
             && let Some(mut m) = lock_if_free(&self.shared.meters)
         {
-            let Publication { gone, meters: [_, shown], old_meters, .. } = &mut *publication;
-            m.forget(gone, old_meters);
-            m.expect(shown);
-            self.meters_due = false;
+            let mut done = 0;
+            for slot in &self.meters_due {
+                let Some(mut publication) = lock_if_free(slot) else { break };
+                let Publication { gone, meters: [_, shown], old_meters, .. } = &mut *publication;
+                m.forget(gone, old_meters);
+                m.expect(shown);
+                done += 1;
+            }
+            self.meters_due.drain(..done);
         }
         #[cfg(test)]
         if !self.forget_shared.is_empty()
@@ -1150,7 +1148,7 @@ impl AudioState {
         self.unsent.loudness = if self.playing { self.mix.main_loudness } else { self.mix.main_loudness.while_stopped() };
         self.forget_meters();
         // While they wait, the new tracks have no entries there yet.
-        if !self.meters_due
+        if self.meters_due.is_empty()
             && let Ok(mut m) = self.shared.meters.try_lock()
         {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
@@ -1612,6 +1610,9 @@ pub(crate) struct Side {
     /// Only plain edits may coalesce into this still-pending publication. Commands
     /// and plugin/shape changes make new boundaries.
     coalescible: Option<Weak<PublicationSlot>>,
+    /// The maker and the tracks from before that one, which brought no hosted plugin. An edit that changes the
+    /// structure takes its place with parts made from these, or they would pile up while no callback comes.
+    before: Option<(PartsMaker, HashSet<TrackId>)>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
     /// What the engine holds after that session, to make ahead what the next one needs.
@@ -1640,6 +1641,7 @@ impl Side {
             old_sessions: None,
             publications: Vec::new(),
             coalescible: None,
+            before: None,
             tracks: HashSet::new(),
             maker: PartsMaker::default(),
             may_retire: 0,
@@ -1823,11 +1825,12 @@ impl Side {
         let mut plan = self.plan(&session, gens);
         let tracks = session.tracks.iter().map(|t| t.id).collect();
         let gone: Vec<_> = self.tracks.difference(&tracks).copied().collect();
-        // Keep only a plain edit in the most recent pending slot. A rate change, new
+        // Keep only the last edit in the most recent pending slot. A rate change, new hosted
         // instance, removed/replaced slot, or failure carries its own ordered envelope.
         let ahead = self.maker.parts(&session, plan.rate, BLOCK, &plan.instances, &plan.failed);
-        let plain = ahead.is_none() && plan.handles.is_empty() && plan.keep.len() == self.shadow.len() && plan.rate == self.rate;
-        if plain
+        let same_hosted = plan.handles.is_empty() && plan.keep.len() == self.shadow.len() && plan.rate == self.rate;
+        if same_hosted
+            && ahead.is_none()
             && let Some(slot) = self.coalescible.as_ref().and_then(Weak::upgrade)
             && let Ok(mut pending) = slot.try_lock()
             && pending.session.as_ref().is_some_and(|s| s.main_format() == session.main_format())
@@ -1846,18 +1849,18 @@ impl Side {
             self.tracks = tracks;
             return true;
         }
+        if same_hosted && self.replace_waiting(&session, &tracks, auditions) {
+            self.tracks = tracks;
+            return true;
+        }
         // If the previous slot had already been consumed, it cannot be replaced.
         let (parts, mut maker) = ahead.unzip();
-        // The engine may have as many offers waiting as it keeps, and refuse this one with its larger tables.
-        if self.publications.len() >= soundcraft_mix::MAX_OFFERS
-            && let Some(maker) = &mut maker
-        {
-            maker.forget_room();
-        }
+        self.fit_room(maker.as_mut());
         if self.publications.is_empty() {
             self.may_retire = 0;
         }
         self.may_retire = self.may_retire.max(self.maker.plugins()).saturating_add(plan.instances.len());
+        let replaceable = plan.handles.is_empty() && plan.rate == self.rate;
         let ahead = (parts, new_meters(&session, &self.tracks, maker.as_ref().unwrap_or(&self.maker)), self.may_retire);
         let slot = Publication::new(session, std::mem::take(&mut plan.instances), std::mem::take(&mut plan.failed), gone, auditions, ahead);
         let slot = Arc::new(Mutex::new(slot));
@@ -1867,12 +1870,46 @@ impl Side {
             return false;
         }
         self.install_shadow(plan);
-        if let Some(maker) = maker {
-            self.maker = maker;
-        }
-        self.tracks = tracks;
+        let maker = maker.unwrap_or_else(|| self.maker.clone());
+        let before = (std::mem::replace(&mut self.maker, maker), std::mem::replace(&mut self.tracks, tracks));
+        self.before = replaceable.then_some(before);
         self.coalescible = Some(Arc::downgrade(&slot));
         self.publications.push(slot);
+        true
+    }
+
+    /// The engine may have as many offers waiting as it keeps, and refuse the next one with its larger tables.
+    fn fit_room(&self, maker: Option<&mut PartsMaker>) {
+        if self.publications.len() >= soundcraft_mix::MAX_OFFERS
+            && let Some(maker) = maker
+        {
+            maker.forget_room();
+        }
+    }
+
+    /// Puts `session`, which brings no hosted plugin, in the place of the waiting publication. False when there is none
+    /// it can replace. The parts are made before the slot is taken, so the callback never waits for them.
+    fn replace_waiting(&mut self, session: &Arc<Session>, tracks: &HashSet<TrackId>, auditions: Option<Auditions>) -> bool {
+        let Some(slot) = self.coalescible.as_ref().and_then(Weak::upgrade) else { return false };
+        let Some((maker, had)) = &self.before else { return false };
+        let same = |p: &Publication| p.session.as_ref().is_some_and(|s| s.main_format() == session.main_format());
+        if !lock_if_free(&slot).is_some_and(|p| same(&p)) {
+            return false;
+        }
+        let (parts, mut made) = maker.parts(session, self.rate, BLOCK, &[], &[]).unzip();
+        self.fit_room(made.as_mut());
+        let made = made.unwrap_or_else(|| maker.clone());
+        let gone = had.difference(tracks).copied().collect();
+        let may_retire = self.may_retire.max(self.maker.plugins());
+        let ahead = (parts, new_meters(session, had, &made), may_retire);
+        let mut next = Publication::new(Arc::clone(session), Vec::new(), Vec::new(), gone, auditions, ahead);
+        // What it replaces is dropped here, once the slot is free again.
+        let Some(mut pending) = lock_if_free(&slot).filter(|p| same(p)) else { return false };
+        next.auditions = next.auditions.or_else(|| pending.auditions.take());
+        std::mem::swap(&mut *pending, &mut next);
+        drop(pending);
+        self.may_retire = may_retire;
+        self.maker = made;
         true
     }
 
