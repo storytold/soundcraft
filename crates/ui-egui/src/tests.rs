@@ -3364,32 +3364,45 @@ fn a_looped_latch_pass_touched_in_two_rounds_is_one_undo_step() {
 /// over, so Play plays that again. After an edit, or a locate since the pass, it leaves where playback stopped.
 #[test]
 fn undo_of_an_unlinked_pass_goes_back_to_the_range_that_was_played() {
-    for (step, goes_back) in [("a ride", true), ("a ride, then a locate", false), ("an edit before", false)] {
+    let range = |sec| soundcraft_time::Range::new(2 * sec, 6 * sec);
+    // After each Undo: whether the timeline selection is back at the range, or still where Stop left it.
+    for (steps, back) in [
+        (&["ride", "play"][..], &[true][..]),
+        (&["ride", "play", "rename", "play"], &[false, true]),
+        (&["ride", "play", "rename", "ride", "play"], &[true, true, true]),
+        // The fader still glides back when the playhead leaves, so the pass writes once more.
+        (&["ride", "locate", "play"], &[false]),
+        // Nothing was written, so the step undone is the edit before the pass.
+        (&[], &[false]),
+    ] {
         let (mut app, kick, sec) = kick_ride("touch");
         app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
         app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
-        let range = soundcraft_time::Range::new(2 * sec, 6 * sec);
-        app.run("edit.select", json!({"start": range.start, "end": range.end, "timeline": true})).unwrap();
+        app.run("edit.select", json!({"start": range(sec).start, "end": range(sec).end, "timeline": true})).unwrap();
         app.run("track.rename", json!({"track": "Snare", "name": "Rim"})).unwrap();
-        let steps = app.engine.undo_history().len();
+        let before = app.engine.undo_history().len();
         app.run("transport.play", json!({})).unwrap();
-        play_frames(&mut app, 20);
-        if step != "an edit before" {
-            grab_fader(&mut app, kick, -30.0);
-            play_frames(&mut app, 2);
-            let_go(&mut app);
-            play_frames(&mut app, 10);
-        }
-        if step == "a ride, then a locate" {
-            app.run("transport.locate", json!({"at": 8 * sec})).unwrap();
-            play_frames(&mut app, 2);
+        play_frames(&mut app, 10);
+        for step in steps {
+            match *step {
+                "ride" => {
+                    grab_fader(&mut app, kick, -30.0);
+                    play_frames(&mut app, 2);
+                    let_go(&mut app);
+                }
+                "rename" => drop(app.run("track.rename", json!({"track": "Rim", "name": "Snare"})).unwrap()),
+                "locate" => drop(app.run("transport.locate", json!({"at": 8 * sec})).unwrap()),
+                _ => play_frames(&mut app, 10),
+            }
         }
         let stopped = soundcraft_time::Range::point(stop_pass(&mut app));
-        assert_eq!(app.engine.undo_history().len(), steps + usize::from(step != "an edit before"), "{step}");
+        assert_eq!(app.engine.undo_history().len() - before, steps.iter().filter(|s| ["ride", "rename"].contains(s)).count(), "{steps:?}");
         let played = |app: &SoundApp| soundcraft_engine::playback_range(app.engine.session());
-        assert_eq!(played(&app), stopped, "{step}");
-        app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(played(&app), if goes_back { range } else { stopped }, "{step}");
+        assert_eq!(played(&app), stopped, "{steps:?}");
+        for (i, back) in back.iter().enumerate() {
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(played(&app), if *back { range(sec) } else { stopped }, "{steps:?}, undo {}", i + 1);
+        }
     }
 }
 

@@ -810,13 +810,22 @@ impl SoundApp {
         }
     }
 
+    /// Runs a command as part of the automation pass, whose writes are one undo step until another edit or Stop.
+    fn write_in_pass(&mut self, id: &str, params: &serde_json::Value) {
+        let _ = self.engine.execute_merged(id, params, PASS);
+        // A write that changes nothing adds no step, and the newest one can be another edit then.
+        if self.engine.merge_key() == Some(PASS) {
+            self.engine.note_pass();
+        }
+    }
+
     /// Writes one point of the pass; with `from`, the points after `from` up to it go first.
     fn put_point(&mut self, t: TrackId, param: &str, at: Samples, value: f32, from: Samples) {
         let mut point = serde_json::json!({"track": t.0, "param": param, "at": at, "value": value});
         if from != i64::MIN {
             point["from"] = from.into();
         }
-        let _ = self.engine.execute_merged("automation.set_point", &point, PASS);
+        self.write_in_pass("automation.set_point", &point);
     }
 
     /// Lanes no longer written while playing (a Touch fader let go): back to the curve they had
@@ -859,7 +868,7 @@ impl SoundApp {
         let level = self.write_pass.levels.get(&(t, param.to_string())).copied().unwrap_or(now);
         let reached = self.engine.session().track(t).and_then(|tr| tr.lane(&p)).map_or(level, |l| l.value_at(last, level));
         let clear = serde_json::json!({"track": t.0, "param": param, "start": step, "end": back.saturating_add(1)});
-        let _ = self.engine.execute_merged("automation.clear", &clear, PASS);
+        self.write_in_pass("automation.clear", &clear);
         self.put_point(t, param, last, reached, i64::MIN);
         self.put_point(t, param, step, lane.value_at(step, level), i64::MIN);
         for pt in lane.points.iter().filter(|pt| pt.at > step && pt.at <= back) {
@@ -986,9 +995,8 @@ impl SoundApp {
             }
         }
         for t in written {
-            let _ = self.engine.execute_merged("mix.automation_mode", &serde_json::json!({"track": t.0, "mode": "latch"}), PASS);
+            self.write_in_pass("mix.automation_mode", &serde_json::json!({"track": t.0, "mode": "latch"}));
         }
-        self.engine.note_pass();
         self.touched.clear();
         self.touched_sends.clear();
         self.write_pass = crate::WritePass::default();
@@ -1808,6 +1816,24 @@ mod tests {
             go(&mut app, "record");
             assert_eq!((app.record_start, app.punch), (back.start, (!back.is_empty()).then_some(back)), "{steps:?}");
         }
+    }
+
+    /// Such a pass has no undo step, so Undo takes back the edit before it and leaves the insertion point where Stop put it.
+    #[test]
+    fn undo_after_an_unlinked_pass_that_changed_nothing_leaves_the_insertion_point() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+        app.run("edit.select", json!({"start": 48_000, "end": 96_000, "timeline": true})).unwrap();
+        let point = json!({"track": "Kick", "param": "volume", "at": 48_000, "value": -6.0});
+        app.run("automation.set_point", point.clone()).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        app.handle_transport(0.5);
+        app.write_in_pass("automation.set_point", &point);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(soundcraft_engine::playback_range(app.engine.session()), Range::point(72_000));
     }
 
     /// A loop recording that placed no clip says why: a take file that could not be read is
