@@ -693,6 +693,7 @@ fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let body = json!({"format": ATTRIBUTE_PRESET_FORMAT, "version": ATTRIBUTE_PRESET_VERSION, "name": name, "attributes": attributes});
     let text = serde_json::to_string_pretty(&body).map_err(|err| crate::EngineError::Io(err.to_string()))?;
     crate::io::write_file_replacing(&path, text.as_bytes())?;
+    e.wrote_other_session(std::path::Path::new(&path));
     Ok(json!({"path": path, "name": name, "attributes": attributes}))
 }
 

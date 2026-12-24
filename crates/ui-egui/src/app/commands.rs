@@ -198,8 +198,15 @@ impl SoundApp {
 
     /// Run one of the MIDI Editor's own note edits. The editor knows what its edit did to the
     /// notes and moves its selection itself, so [`Self::run`]'s general follow-up is left out.
+    /// An Erase drag still ends when the edit changed the notes: an arrow key pressed during the
+    /// drag could otherwise put a note in its path (#2919).
     pub(crate) fn run_note_edit(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_following(id, params, false)
+        let before = self.midi.erasing.is_some().then(|| self.engine.session_arc());
+        let result = self.run_following(id, params, false);
+        if let Some(before) = before {
+            midi_editor::drop_erase_if_changed(self, &before);
+        }
+        result
     }
 
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
@@ -231,6 +238,11 @@ impl SoundApp {
             self.editor_poll_due = true;
             self.apply_editor_edits();
             self.capture_plugin_states();
+        } else {
+            // A copy is made from the stored state, and Undo brings a replaced or removed plugin
+            // back with it.
+            let slots = self.engine.plugin_slots_taken(id, &params);
+            self.capture_plugin_states_of(&slots);
         }
         let mut params = params;
         if id == "view.zoom_toggle" {

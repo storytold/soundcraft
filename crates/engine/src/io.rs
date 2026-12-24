@@ -1994,7 +1994,7 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
     }
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let full = |p: &Path| if p.as_os_str().is_empty() { Path::new(".").canonicalize() } else { p.canonicalize() };
     a == b || matches!((full(a), full(b)), (Ok(x), Ok(y)) if x == y)
 }

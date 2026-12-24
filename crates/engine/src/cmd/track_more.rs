@@ -327,6 +327,7 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     });
     let text = serde_json::to_string_pretty(&preset).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_file(&path, text.as_bytes())?;
+    e.wrote_other_session(std::path::Path::new(&path));
     // The preset names an IR Reverb's response by its source, so that stays when a step replaces it.
     e.impulses_tried.clear();
     if incomplete.is_empty() {
