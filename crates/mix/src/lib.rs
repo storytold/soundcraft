@@ -410,7 +410,7 @@ impl MixEngine {
             s.live.clear();
             s.align.clear();
             s.align_pre.clear();
-            (s.running, s.joins_frozen) = (false, false);
+            (s.running, s.joins_frozen, s.held_latency) = (false, false, 0);
             s.out_extra.clear();
             s.lfe.reset();
             for fx in s.clip_fx.values_mut() {
@@ -744,7 +744,11 @@ impl MixEngine {
             let frozen = freeze::plays_frozen(s, t, st, self.monitor_only, any_solo);
             if frozen && !st.plays_frozen {
                 st.joins_frozen = st.running;
+                st.held_latency = if st.running { st.latency } else { 0 };
                 st.rest_plugins();
+            }
+            if !frozen {
+                st.held_latency = 0;
             }
             st.plays_frozen = frozen;
         }
@@ -803,6 +807,7 @@ impl MixEngine {
                     st.chase = true;
                     st.live.clear();
                     st.fader_db = None;
+                    st.held_latency = 0;
                 }
             }
             self.last_end = pos.saturating_add(frames as i64);
@@ -847,9 +852,12 @@ impl MixEngine {
                 }
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
-        let lmax_a =
-            if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
+        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0) } else { 0 };
+        let lmax_a = if pdc {
+            self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0)
+        } else {
+            0
+        };
         self.track_latency = lmax_t;
         self.latency = lmax_t + lmax_a + lmax_m;
         // An aux that returns onto a bus delays it by the slowest aux return, so the tracks routed

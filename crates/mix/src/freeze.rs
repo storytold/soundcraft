@@ -256,6 +256,9 @@ impl FreezeRender {
                 t.mixer.output = Route::None;
             } else if !through.contains(&t.id) {
                 t.inactive = true;
+                // Its plugins would be made for nothing.
+                t.mixer.inserts.clear();
+                t.instrument = None;
             }
         }
         let target = session.track(track).ok_or(FreezeError::Empty)?;
@@ -303,6 +306,14 @@ impl FreezeRender {
         (done as f32 / self.end.max(1) as f32).min(1.0)
     }
 
+    /// How long it must have been quiet for the sound to be over: longer with a plugin that says it
+    /// can go on after a pause, like a long echo.
+    fn quiet(&self) -> usize {
+        let strips = self.render.eng.strips.values();
+        let tail = strips.flat_map(|s| s.instrument.iter().chain(s.plugins.iter().flatten())).map(|p| p.plugin.tail_samples());
+        self.quiet.saturating_add(tail.fold(0, usize::saturating_add))
+    }
+
     /// Whether some of the audio read so far could not be read from its file, and so was silent.
     pub fn read_failed(&self) -> bool {
         crate::read_failures_since(&self.session, self.render.rendered(), &self.unread) > 0
@@ -311,9 +322,11 @@ impl FreezeRender {
     /// A plugin this render plays without: one that isn't installed or doesn't load, or that broke
     /// partway. Its track and its id.
     pub fn plugin_left_out(&self) -> Option<(TrackId, &str)> {
-        let heard = |t: &&Track| !t.inactive && (t.id == self.track || !t.mixer.mute);
+        // A muted track still feeds its pre-fader sends.
+        let heard = |t: &&Track| !t.inactive && (t.id == self.track || !t.mixer.mute || t.mixer.sends.iter().flatten().any(|x| x.pre_fader));
         self.session.tracks.iter().filter(heard).find_map(|t| {
-            let strip = self.render.eng.strips.get(&t.id)?;
+            // A frozen one plays its render, without its plugins.
+            let strip = self.render.eng.strips.get(&t.id).filter(|s| !s.plays_frozen)?;
             let inserts = t.mixer.inserts.iter().zip(&strip.plugins).filter_map(|(i, slot)| Some((i.as_ref()?, slot)));
             let out = |(i, slot): &(&soundcraft_model::Insert, &Option<PluginSlot>)| i.active && !i.bypass && slot.as_ref().is_none_or(|p| p.failed);
             let instrument = t.instrument.as_ref().map(|i| (i, &strip.instrument));
@@ -327,7 +340,7 @@ impl FreezeRender {
             let Some((chunk, n)) = self.render.next_block(&self.session) else {
                 // Still sounding where the memory limit is, short of the place a sound that never
                 // ends is cut: part of the track would be missing.
-                return if self.limit < self.cap && self.heard + self.quiet > self.limit {
+                return if self.limit < self.cap && self.heard.saturating_add(self.quiet()) > self.limit {
                     Err(FreezeError::TooLong)
                 } else {
                     Ok(Some(self.finish()))
@@ -341,7 +354,8 @@ impl FreezeRender {
                 }
                 o.extend_from_slice(c);
             }
-            if at + n >= self.heard.max(self.end).saturating_add(self.quiet) {
+            let over = self.heard.max(self.end).saturating_add(self.quiet);
+            if at + n >= over && at + n >= self.heard.max(self.end).saturating_add(self.quiet()) {
                 return Ok(Some(self.finish()));
             }
             if !more() {

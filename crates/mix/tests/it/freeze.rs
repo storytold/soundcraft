@@ -315,3 +315,67 @@ fn notes_moved_later_than_their_clip_are_in_the_render() {
     let audio = frozen(&s, keys);
     assert!(audio[0].len() > 5 * 48_000 && loudest(&audio) > 0.01);
 }
+
+#[test]
+fn an_echo_that_comes_after_a_long_gap_is_in_the_render() {
+    let mut s = Session::default();
+    let hit = source(&mut s, 902, vec![vec![0.01; 24_000]; 2]);
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let clip = s.new_clip_id();
+    let tr = s.track_mut(t).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(clip, "hit", hit, 0, LEN, 24_000));
+    for i in 0..2 {
+        tr.mixer.inserts[i] = insert("mod_delay", &[("time", 2000.0), ("feedback", 0.0), ("mix", 100.0)]);
+    }
+    let range = Range::new(0, 6 * LEN);
+    let live = loudest(&render_range(&s, range, 1024));
+    freeze(&mut s, t);
+    let frozen = loudest(&render_range(&s, range, 1024));
+    assert!(live > 0.005 && frozen > 0.005, "live {live}, frozen {frozen}");
+}
+
+#[test]
+fn freezing_the_slowest_track_while_it_plays_moves_no_other() {
+    let Song { s, vox, .. } = song(ChannelFormat::Stereo);
+    let slowest = |s: &mut Session| {
+        s.track_mut(vox).unwrap().automation.retain(|l| !matches!(l.param, AutoParam::Plugin { .. }));
+        // Vox alone delays the others now.
+        for t in s.tracks.iter_mut().filter(|t| t.id != vox) {
+            t.mixer.inserts.iter_mut().for_each(|i| *i = None);
+        }
+    };
+    let mut live = s.clone();
+    slowest(&mut live);
+    let audio = frozen(&live, vox);
+    let mut changed = live.clone();
+    let id = source(&mut changed, 1_000, audio);
+    let expected = played(&mut live, |_, _| ());
+    assert!(loudest(&expected) > 0.1);
+    let heard = played(&mut changed, |s, block| {
+        if block == 30 {
+            set_frozen_source(s, vox, Some(id));
+        }
+    });
+    let off = expected.iter().flatten().zip(heard.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(off < 1e-4, "{off}");
+}
+
+#[test]
+fn a_missing_plugin_is_noticed_wherever_the_render_plays_it() {
+    let Song { mut s, vox, verb, .. } = song(ChannelFormat::Stereo);
+    let left_out = |s: &Session| {
+        let mut r = FreezeRender::new(s, verb).unwrap();
+        r.step(|| true).unwrap();
+        r.plugin_left_out().map(|(t, _)| t)
+    };
+    assert_eq!(left_out(&s), None);
+    // Vox reaches the return by its pre-fader send, muted or not.
+    s.track_mut(vox).unwrap().mixer.mute = true;
+    let render = frozen(&s, vox);
+    s.track_mut(vox).unwrap().mixer.inserts[1] = insert("clap:not.installed", &[]);
+    assert_eq!(left_out(&s), Some(vox));
+    // Frozen, it plays its render and needs no plugin.
+    let id = source(&mut s, 1_000, render);
+    set_frozen_source(&mut s, vox, Some(id));
+    assert_eq!(left_out(&s), None);
+}

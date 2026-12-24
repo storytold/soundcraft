@@ -88,15 +88,21 @@ impl SoundApp {
     }
 
     /// Stores what every plugin holds for the `track.freeze` of `params`. A closed editor changes the
-    /// tracks it renders no more after that.
-    pub(crate) fn capture_plugin_states_to_freeze(&mut self, params: &Value) {
+    /// tracks it renders no more after that. Fails when a plugin that may have changed can't be read:
+    /// the render would hold its old sound.
+    pub(crate) fn capture_plugin_states_to_freeze(&mut self, params: &Value) -> Result<(), String> {
         // What editors reported since the last frame belongs to the states read here.
         self.editor_poll_due = true;
         self.apply_editor_edits();
         let unread = self.capture_plugin_states_checked();
-        if let Some(p) = &self.player {
-            p.forget_touched(&soundcraft_engine::freeze::renders_anew(&self.engine, params), &unread);
+        let Some(p) = &self.player else { return Ok(()) };
+        let renders = soundcraft_engine::freeze::renders_anew(&self.engine, params);
+        if let Some((t, _)) = unread.iter().find(|(t, slot)| renders.contains(t) && p.touched(*t, *slot)) {
+            let track = self.engine.session().track(*t).map_or("", |t| t.name.as_str());
+            return Err(crate::localized_format!("Couldn't read the settings of a plugin on {}, so nothing was frozen. Try again.", track));
         }
+        p.forget_touched(&renders, &unread);
+        Ok(())
     }
 
     /// Stores what plugins on frozen tracks held before they were touched, so what they hold

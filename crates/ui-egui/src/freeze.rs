@@ -16,7 +16,10 @@ pub(crate) fn start(app: &mut SoundApp, params: Value) {
     // What was asked for goes by what the snowflake shows now, not after the states are read.
     let params = soundcraft_engine::freeze::with_value(&app.engine, params);
     // Third-party plugins keep state the session can't see: store it first, for the render.
-    app.capture_plugin_states_to_freeze(&params);
+    if let Err(e) = app.capture_plugin_states_to_freeze(&params) {
+        app.ui.say(e);
+        return;
+    }
     match soundcraft_engine::freeze::FreezeJob::new(&app.engine, &params) {
         Ok(Some(job)) => app.freeze = Some((job, params)),
         Ok(None) => {

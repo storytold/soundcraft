@@ -66,6 +66,16 @@ fn freeze_shows_its_progress_and_is_one_undo_step() {
     // Unfreezing renders nothing, so no window comes up.
     invoke_menu(h.state_mut(), "track.freeze", "Track > Freeze");
     assert!(frozen(&h).is_empty());
+
+    // The track's own menu says what a click does, also with a track beside it that can't be frozen.
+    let app = h.state_mut();
+    app.run("track.new", json!({"kind": "vca", "name": "Group"})).unwrap();
+    app.run("track.freeze", json!({"tracks": ["Kick"], "value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick", "Group"]})).unwrap();
+    h.run_steps(3);
+    h.get_by_label("Kick").click_secondary();
+    h.run_steps(3);
+    assert!(h.query_by_label("Unfreeze").is_some());
 }
 
 #[test]
@@ -217,6 +227,12 @@ fn a_change_that_could_not_be_read_at_first_still_unfreezes() {
     app.player().unwrap().close_editor(kick, 0);
     gives(&app, "Kick", None);
     app.run("track.freeze", json!({"tracks": ["Snare"]})).unwrap();
+    // A new render of it would hold the sound from before.
+    app.run("track.freeze", json!({"tracks": ["Kick"], "value": false})).unwrap();
+    let refused = app.run("track.freeze", json!({"tracks": ["Kick"]})).unwrap_err();
+    assert!(refused.contains("Kick") && !is_frozen(&app, "Kick"), "{refused}");
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(is_frozen(&app, "Kick"));
     gives(&app, "Kick", Some("another sound"));
     app.capture_plugin_states();
     assert!(!is_frozen(&app, "Kick"));

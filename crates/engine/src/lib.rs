@@ -619,6 +619,9 @@ pub struct Engine {
     maybe_changed: Option<String>,
     /// The slot whose change by the command now running is no change to its sound.
     same_sound: Option<(TrackId, usize)>,
+    /// The document as a command left it that settled the frozen tracks itself: it opened another
+    /// session, or went through the undo history. Only what changed since then can unfreeze them.
+    settled: Option<Arc<Session>>,
     /// For each instance a slot had (its generation), the states read from it since it was last
     /// edited, by the parameters the session had for it then (both as hashes). A plugin may write the
     /// same settings differently after it loaded them.
@@ -794,6 +797,7 @@ impl Engine {
             frozen: None,
             unfrozen: Vec::new(),
             same_sound: None,
+            settled: None,
             maybe_changed: None,
             known_states: std::collections::HashMap::new(),
             live_plugins: None,
@@ -1002,6 +1006,7 @@ impl Engine {
         self.doc = Arc::new(s);
         freeze::settle(None, &mut self.doc);
         self.frozen = None;
+        self.settled = Some(Arc::clone(&self.doc));
         self.unfrozen.clear();
         self.known_states.clear();
         self.saved = Arc::clone(&self.doc);
@@ -1204,6 +1209,7 @@ impl Engine {
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
+        self.settled = Some(Arc::clone(&self.doc));
         self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -1231,6 +1237,7 @@ impl Engine {
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
+        self.settled = Some(Arc::clone(&self.doc));
         self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -1526,6 +1533,7 @@ impl Engine {
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
         let messages_total = self.messages_total;
         self.same_sound = same_sound;
+        self.settled = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         let result = match result {
             Ok(r) => r,
@@ -1556,7 +1564,8 @@ impl Engine {
         }
         match result {
             Ok(v) => {
-                self.settle_frozen(&before);
+                let settled = self.settled.take();
+                self.settle_frozen(settled.as_ref().unwrap_or(&before));
                 self.same_sound = None;
                 self.maybe_changed = None;
                 // A command that adds or reorders tracks may leave a folder apart from its members

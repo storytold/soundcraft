@@ -724,9 +724,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
     for (label, cmd) in items {
         let label = if cmd == "track.make_inactive" {
             crate::menus::track_activation_label(app.engine.session(), selection.iter().copied().map(TrackId))
-        } else if cmd == "track.freeze"
-            && selection.iter().all(|t| app.engine.session().track(TrackId(*t)).is_some_and(|t| soundcraft_mix::has_render(app.engine.session(), t)))
-        {
+        } else if cmd == "track.freeze" && soundcraft_engine::freeze::with_value(&app.engine, json!({"tracks": selection}))["value"] == false {
             "Unfreeze"
         } else {
             label

@@ -139,6 +139,9 @@ fn a_render_handed_over_is_used_only_while_it_is_right() {
     e.execute("clip.gain", &json!({"clips": [clip], "db": -20.0})).unwrap();
     let live = mix(&e);
     assert!(apart(&before, &live) > 1e-2);
+    let refused = e.execute("track.freeze", &params).unwrap_err().to_string();
+    assert!(refused.contains("while it was rendering"), "{refused}");
+    assert!(source(&e, "Kick").is_none());
     e.execute("track.freeze", &params).unwrap();
     assert!(source(&e, "Kick").is_some());
     assert!(apart(&live, &mix(&e)) < 1e-4, "the edit after the render is heard");
@@ -367,4 +370,82 @@ fn a_plugin_made_again_from_an_older_step_does_not_keep_a_later_freeze() {
     assert!(e.redo() && e.redo());
     read(&mut e, "one", false);
     assert!(!track(e.session(), "Kick").frozen, "the render has the second setting, the plugin the first");
+}
+
+#[test]
+fn a_session_opened_over_another_with_a_frozen_track_opens_frozen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("song.scraft");
+    let mut e = demo_engine();
+    freeze(&mut e, "Kick");
+    e.execute("session.save_as", &json!({"path": path})).unwrap();
+    let saved = mix(&e);
+    let edit_and_freeze = |e: &mut Engine| {
+        let clip = track(e.session(), "Kick").clips()[0].id;
+        e.execute("clip.gain", &json!({"clips": [clip], "db": -20.0})).unwrap();
+        freeze(e, "Kick");
+        assert!(apart(&saved, &mix(e)) > 1e-2);
+    };
+    let is_as_saved = |e: &Engine| {
+        assert!(source(e, "Kick").is_some_and(|id| e.session().pool.get(id).is_some()), "{:?}", e.messages_since(0));
+        assert!(apart(&saved, &mix(e)) < 1e-4, "it plays the render it was saved with");
+    };
+    edit_and_freeze(&mut e);
+    e.execute("session.open", &json!({"path": path})).unwrap();
+    is_as_saved(&e);
+    edit_and_freeze(&mut e);
+    e.execute("session.revert", &json!({})).unwrap();
+    is_as_saved(&e);
+    // Saving the later freeze under another name, and over the first one, leaves the earlier file and its backup alone.
+    edit_and_freeze(&mut e);
+    e.execute("session.save_as", &json!({"path": dir.path().join("other.scraft")})).unwrap();
+    e.execute("session.open", &json!({"path": path})).unwrap();
+    is_as_saved(&e);
+    edit_and_freeze(&mut e);
+    e.execute("session.save", &json!({})).unwrap();
+    std::fs::copy(dir.path().join("Backups/song backup 1.scraft"), dir.path().join("before.scraft")).unwrap();
+    e.execute("session.open", &json!({"path": dir.path().join("before.scraft")})).unwrap();
+    is_as_saved(&e);
+}
+
+#[test]
+fn an_autosave_holds_the_render_of_the_last_freeze() {
+    let dir = tempfile::tempdir().unwrap();
+    let saver = soundcraft_engine::autosave::Autosaver::new(dir.path().to_path_buf());
+    let autosave = |e: &Engine| {
+        saver.write(e.session_arc(), None, None);
+        saver.flush().unwrap();
+    };
+    let mut e = demo_engine();
+    freeze(&mut e, "Kick");
+    autosave(&e);
+    assert!(e.undo());
+    let clip = track(e.session(), "Kick").clips()[0].id;
+    e.session_mut().find_clip_mut(clip).unwrap().gain_db = -20.0;
+    freeze(&mut e, "Kick");
+    let now = mix(&e);
+    autosave(&e);
+    // As after a crash: the folder is left behind.
+    saver.close(true);
+    saver.flush().unwrap();
+    let mut recovered = Engine::default();
+    let left = soundcraft_engine::autosave::leftovers(dir.path());
+    soundcraft_engine::autosave::recover(&mut recovered, &left[0]).unwrap();
+    assert!(source(&recovered, "Kick").is_some());
+    assert!(apart(&now, &mix(&recovered)) < 1e-4);
+}
+
+#[test]
+fn undo_by_command_keeps_a_freeze_that_a_plugins_own_report_kept() {
+    let mut e = demo_engine();
+    let kick = track(e.session(), "Kick").id;
+    e.execute("mix.insert", &json!({"track": kick.0, "slot": 4, "plugin": "gain"})).unwrap();
+    freeze(&mut e, "Kick");
+    e.keep_freeze_of(kick, 4);
+    e.execute("mix.insert_param", &json!({"track": kick.0, "slot": 4, "param": "gain", "value": -3.0})).unwrap();
+    assert!(source(&e, "Kick").is_some());
+    for id in ["edit.undo", "edit.redo"] {
+        e.execute(id, &json!({})).unwrap();
+        assert!(source(&e, "Kick").is_some(), "{id}");
+    }
 }

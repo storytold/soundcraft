@@ -167,6 +167,9 @@ pub(crate) struct Strip {
     pub(crate) running: bool,
     /// It goes over to its frozen audio in the middle of playback: its delay is filled from there.
     pub(crate) joins_frozen: bool,
+    /// The latency its plugins had when it went over in the middle of playback: the mix keeps
+    /// waiting as long until playback starts anew, or every other track would skip ahead.
+    pub(crate) held_latency: usize,
 }
 
 /// Most latency delay compensation handles: 2^20 samples, about 22 s at 48 kHz. A strip reports
@@ -306,6 +309,7 @@ impl Strip {
             bus_latency: 0,
             running: false,
             joins_frozen: false,
+            held_latency: 0,
         }
     }
 }

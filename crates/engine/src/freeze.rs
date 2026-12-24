@@ -161,14 +161,14 @@ fn asked(e: &Engine, p: &Value) -> Result<(Vec<TrackId>, bool)> {
 
 /// A clip, a sampler or a reverb whose file is missing would be frozen as silence.
 fn check_audio(s: &Session, track: TrackId) -> Result<()> {
-    let heard = std::iter::once(track).chain(freeze_feeds(s, track));
-    for c in heard.filter_map(|t| s.track(t)).flat_map(|t| t.clips()).filter(|c| !c.muted) {
+    // (what feeds it and is frozen plays its render)
+    let heard = || std::iter::once(track).chain(freeze_feeds(s, track)).filter_map(|t| s.track(t)).filter(|t| t.id == track || !has_render(s, t));
+    for c in heard().flat_map(|t| t.clips()).filter(|c| !c.muted) {
         if c.source().is_some_and(|source| s.pool.get(source).is_none()) {
             return Err(bad(FREEZE, format!("audio unavailable for clip `{}`", c.name)));
         }
     }
-    let heard = std::iter::once(track).chain(freeze_feeds(s, track));
-    for t in heard.filter_map(|t| s.track(t)) {
+    for t in heard() {
         if crate::track_plugins(t).any(|i| i.active && !i.bypass && i.sample.is_some_and(|source| s.pool.get(source).is_none())) {
             return Err(bad(FREEZE, format!("audio unavailable for a plugin on `{}`", t.name)));
         }
@@ -190,8 +190,10 @@ pub(crate) fn command(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let Some(mut job) = FreezeJob::new(e, p)? else { return Ok(json!({"value": true, "tracks": []})) };
     let fits = |r: &RenderedFreeze| r.asked == job.asked && job.asked.iter().all(|id| same_freeze(&r.session, e.session(), *id));
-    let rendered = match offered.filter(fits) {
-        Some(r) => r,
+    let rendered = match offered {
+        Some(r) if fits(&r) => r,
+        // Rendering it all again here would hold up the window the render was made behind.
+        Some(_) => return Err(bad(FREEZE, "something changed while it was rendering, so nothing was frozen: freeze it again")),
         None => loop {
             if let Some(r) = job.step(|| true)? {
                 break r;
@@ -201,7 +203,7 @@ pub(crate) fn command(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut frozen = Vec::new();
     let s = e.session_mut();
     for (id, channels) in rendered.tracks {
-        let Some(name) = s.track(id).map(|t| format!("{}_frozen", t.name)) else { continue };
+        let Some(name) = s.track(id).map(|t| format!("{}_frozen.wav", t.name)) else { continue };
         let source = crate::io::add_source(s, &name, AudioBuffer { sample_rate: s.sample_rate.hz(), channels }, None, FileFormat::Wav);
         // A render whose file was gone is replaced.
         if let Some(old) = set_frozen_source(s, id, Some(source)) {

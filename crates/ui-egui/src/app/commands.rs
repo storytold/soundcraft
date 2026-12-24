@@ -225,7 +225,10 @@ impl SoundApp {
         let mut params = params;
         if id == "track.freeze" && self.freeze.is_none() {
             params = soundcraft_engine::freeze::with_value(&self.engine, params);
-            self.capture_plugin_states_to_freeze(&params);
+            if let Err(e) = self.capture_plugin_states_to_freeze(&params) {
+                self.ui.say(e.clone());
+                return Err(e);
+            }
         }
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
