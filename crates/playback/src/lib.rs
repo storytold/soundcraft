@@ -980,16 +980,12 @@ impl Player {
 
     /// Feed live input (from a `record::Recorder`) into the mix for input monitoring.
     pub fn set_input(&self, ring: Arc<record::InputRing>) {
-        let mut side = self.side();
-        side.seal_publication();
-        let _ = self.tx.send(Cmd::Input(ring));
+        self.side().send_input(&self.tx, ring);
     }
 
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
     pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
-        let mut side = self.side();
-        side.seal_publication();
-        let _ = self.tx.send(Cmd::Midi(feed));
+        self.side().send_midi(&self.tx, feed);
     }
 
     /// Sound or release a note on `track`'s instrument, whether or not the track is

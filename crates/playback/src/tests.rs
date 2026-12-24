@@ -4839,3 +4839,44 @@ fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
     let last = last.lock().unwrap();
     assert_eq!((last.left_retired.len(), last.synced_retired.len()), (1, 1));
 }
+
+/// An audio or MIDI input opened during playback brings its buffers along, and the ones it replaces are let go by the
+/// control thread: the callback neither makes nor frees any.
+#[test]
+fn a_new_input_is_made_and_let_go_off_the_audio_thread() {
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+    let mut s = Session::default();
+    let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.input_monitor = true;
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut before = None;
+    for channels in [2, 8, 1, 1] {
+        let (ring, feed) = (record::InputRing::new(channels, 48_000), Arc::new(midi::MidiFeed::default()));
+        let made = ring.block.lock().unwrap()[0].as_ptr();
+        let now = (Arc::downgrade(&ring), Arc::downgrade(&feed));
+        side.send_input(&tx, ring);
+        side.send_midi(&tx, feed);
+        st.fill(&mut [0.0; 2048], 2);
+        assert_eq!(st.mix.input.len(), channels);
+        assert_eq!(st.mix.input[0].as_ptr(), made, "{channels} channels: plays through the buffers made with the input");
+        if let Some((ring, feed)) = before.replace(now) {
+            assert!(ring.strong_count() == 1 && feed.strong_count() == 1, "the callback was not the last to let them go");
+            side.collect_garbage();
+            assert!(ring.strong_count() == 0 && feed.strong_count() == 0, "and the control thread frees them");
+        }
+    }
+    // An input that already gave its buffers to one callback has new ones for the next.
+    let ring = side.inputs[0].clone();
+    let (tx, rx) = channel();
+    let (gtx, _grx) = channel();
+    let mut next = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+    side.send_input(&tx, Arc::clone(&ring));
+    let made = ring.block.lock().unwrap()[0].as_ptr();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    next.fill(&mut [0.0; 2048], 2);
+    assert_eq!(next.mix.input[0].as_ptr(), made);
+}
