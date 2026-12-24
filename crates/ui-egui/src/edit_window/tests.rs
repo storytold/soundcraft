@@ -4659,6 +4659,15 @@ fn a_trim_dragged_back_to_where_it_started_changes_nothing() {
     assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &old_a);
 }
 
+/// Whether a drag's white line stands at `x` in the first track's lane. The toolbar has white lines too, in its icons.
+fn marked_at(h: &Harness<SoundApp>, x: f32) -> bool {
+    let y = row(h, 0).center().y;
+    let is_mark = |[a, b]: &[Pos2; 2], stroke: &Stroke| {
+        stroke.color == Color32::WHITE && (a.x - x).abs() < 0.5 && (b.x - x).abs() < 0.5 && a.y.min(b.y) <= y && a.y.max(b.y) >= y
+    };
+    h.output().shapes.iter().any(|c| matches!(&c.shape, Shape::LineSegment { points, stroke } if is_mark(points, stroke)))
+}
+
 #[test]
 fn a_spot_mode_trim_drag_also_marks_the_dragged_position() {
     let (mut h, a, _) = trim_harness("spot", 96_000);
@@ -4668,13 +4677,7 @@ fn a_spot_mode_trim_drag_also_marks_the_dragged_position() {
     hold_drag(&mut h, from, from + vec2(80.0, 0.0));
     let Some(Gesture::TrimEnd { to, .. }) = h.state().gesture.clone() else { panic!("not trimming") };
     assert!(to > old_a.end());
-    let x = clip_x(&h, to);
-    let marked = h
-        .output()
-        .shapes
-        .iter()
-        .any(|c| matches!(&c.shape, Shape::LineSegment { points, stroke } if stroke.color == Color32::WHITE && (points[0].x - x).abs() < 0.5));
-    assert!(marked, "the line marks where the Spot dialog will open");
+    assert!(marked_at(&h, clip_x(&h, to)), "the line marks where the Spot dialog will open");
 }
 
 #[test]
@@ -4684,14 +4687,8 @@ fn a_spot_mode_trim_past_the_other_edge_marks_one_sample_in() {
     let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
     let to = pos2(clip_x(&h, old_a.start) - 40.0, from.y);
     hold_drag(&mut h, from, to);
-    let line_at = |x: f32| {
-        h.output()
-            .shapes
-            .iter()
-            .any(|c| matches!(&c.shape, Shape::LineSegment { points, stroke } if stroke.color == Color32::WHITE && (points[0].x - x).abs() < 0.5))
-    };
-    assert!(line_at(clip_x(&h, old_a.start + 1)), "the line stops a sample after the clip's start, where the dialog opens");
-    assert!(!line_at(to.x), "not at the pointer");
+    assert!(marked_at(&h, clip_x(&h, old_a.start + 1)), "the line stops a sample after the clip's start, where the dialog opens");
+    assert!(!marked_at(&h, to.x), "not at the pointer");
     h.drop_at(to);
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &old_a, "Spot mode waits for the dialog");
