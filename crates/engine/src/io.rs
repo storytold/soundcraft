@@ -4442,7 +4442,13 @@ mod export_replacement_tests {
         let dir = scratch("write-denied");
         let path = dir.join("existing.mid");
         std::fs::write(&path, b"old contents").unwrap();
-        let user = String::from_utf8_lossy(&std::process::Command::new("whoami").output().unwrap().stdout).trim().to_string();
+        // The account is named by its SID, which is ASCII. `whoami` writes the account name in the
+        // console's code page, so reading it as UTF-8 garbles a name with non-ASCII letters.
+        let out = std::process::Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+        let line = String::from_utf8_lossy(&out.stdout);
+        let sid = line.trim().rsplit(',').next().unwrap_or_default().trim_matches('"');
+        assert!(sid.starts_with("S-1-"), "whoami gave no SID: {line}");
+        let user = format!("*{sid}");
         let icacls = |args: &[&str]| std::process::Command::new("icacls").arg(&path).args(args).output().is_ok_and(|out| out.status.success());
         assert!(icacls(&["/deny", &format!("{user}:(WD,AD)")]), "icacls could not deny {user}");
         let refused = std::fs::OpenOptions::new().write(true).open(&path).is_err();
