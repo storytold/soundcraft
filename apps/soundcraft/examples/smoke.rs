@@ -7,6 +7,8 @@
 //! cargo run --release -p soundcraft --example smoke -- target/release/soundcraft target/smoke
 //! ```
 //!
+//! The folder must be new or empty, or one an earlier run made: each run clears that folder's
+//! `window.png`, `demo.wav` and `smoke-settings`, and a folder with other files in it is refused.
 //! The window needs a display (`xvfb-run -a` gives it one on a Linux machine without). No audio
 //! device is opened. The picture, the bounce and the app's log stay in `target/smoke`, to look at after a failure.
 //! The picture is what the app rendered, so it can't tell whether a person would see the window.
@@ -31,6 +33,9 @@ const UNANSWERED: Duration = Duration::from_secs(20);
 
 /// Below this peak the bounce counts as silent (-60 dBFS). The demo song peaks far above it.
 const SILENCE: f32 = 0.001;
+
+/// The file that marks the output folder as this check's own, so a folder of other files is left alone.
+const OWNED: &str = ".soundcraft-smoke";
 
 /// The most of the picture one colour may cover. A window that never drew its content is one colour.
 const MAX_ONE_COLOUR: f64 = 0.95;
@@ -59,6 +64,13 @@ fn smoke(app: &Path, out: &Path) -> Result<(), String> {
     if out.to_str().is_none() {
         return Err(format!("{}: the folder's name must be plain text, to send it to the app", out.display()));
     }
+    // Only a folder that is empty or that an earlier run marked as its own is cleared below: a folder
+    // with other files in it may hold a `window.png`, a `demo.wav` or a `smoke-settings` of somebody's.
+    let marker = out.join(OWNED);
+    if !marker.exists() && std::fs::read_dir(&out).map_err(|e| format!("{}: {e}", out.display()))?.next().is_some() {
+        return Err(format!("{} isn't empty and wasn't made by this check; give it an empty or new folder", out.display()));
+    }
+    std::fs::write(&marker, "made by the smoke example; its files are cleared on each run\n").map_err(|e| format!("{}: {e}", marker.display()))?;
     let (picture, song) = (out.join("window.png"), out.join("demo.wav"));
     // Files of an earlier run must not pass for this one's, and each run is a first start.
     let settings = out.join("smoke-settings");
