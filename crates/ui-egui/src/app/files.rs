@@ -264,6 +264,8 @@ impl SoundApp {
                     status = format!("{status} {note}");
                 }
                 self.ui.status = status;
+                // The autosave is still there: it can be tried again without a restart.
+                self.offer_again(left);
             }
         }
     }
@@ -343,5 +345,33 @@ mod tests {
         app.engine.transport.recording = true;
         app.recover(&left[0]);
         assert_eq!(app.leftovers, left);
+    }
+
+    /// An autosave that can't be read just now stays on offer, and Recover works once it can be read again.
+    #[test]
+    fn work_that_could_not_be_recovered_is_offered_again() {
+        use soundcraft_engine::autosave;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Autosave");
+        let app = || {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(root.clone());
+            app
+        };
+        let mut before = app();
+        before.run("track.new", serde_json::json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
+        before.close_autosave();
+        let left = autosave::leftovers(&root);
+        let session = before.latest_autosave().unwrap();
+        let away = dir.path().join("away.scraft");
+        std::fs::rename(&session, &away).unwrap();
+        let mut app = app();
+        app.recover(&left[0]);
+        assert!(app.engine.session().tracks.is_empty(), "{}", app.ui.status);
+        assert_eq!(app.leftovers, left);
+        std::fs::rename(&away, &session).unwrap();
+        app.leftovers.clear();
+        app.recover(&left[0]);
+        assert_eq!(app.engine.session().tracks[0].name, "Vox", "{}", app.ui.status);
     }
 }
