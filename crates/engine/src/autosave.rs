@@ -790,6 +790,10 @@ pub fn claim(left: &Leftover) -> Result<Claim> {
 
 impl Claim {
     fn take(dir: &Path) -> Option<Claim> {
+        // A link to a folder is no autosave: clearing it would delete the files of the other folder.
+        if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
         let lock = std::fs::OpenOptions::new().write(true).open(dir.join(LOCK)).ok()?;
         lock.try_lock().ok()?;
         Some(Claim { dir: dir.to_owned(), lock })
@@ -1319,6 +1323,35 @@ mod tests {
 
     fn take_header(channels: u16, rate: u32, frames: u64) -> std::io::Result<Vec<u8>> {
         crate::io::take_header(Path::new("Vox_01.wav"), rate, channels, frames)
+    }
+
+    /// A link in the autosave folder to a folder elsewhere: what it leads to is not deleted, by Discard or at a start.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_autosave_folder_leaves_the_other_folder_alone() {
+        let mut kept = Vec::new();
+        for outdated in [false, true] {
+            let dir = Gone(folder(&format!("autosave-link-{outdated}")));
+            let (root, elsewhere) = (dir.0.join("Autosave"), dir.0.join("Elsewhere"));
+            std::fs::create_dir_all(&root).unwrap();
+            let song = dir.0.join("Song.scraft");
+            std::fs::write(&song, "").unwrap();
+            let mut e = Engine::default();
+            record(&mut e, 0.5);
+            let mut a = Autosave::create(&elsewhere, "Song").unwrap();
+            a.write(e.session(), song.to_str().filter(|_| outdated), None).unwrap();
+            let real = a.dir.clone();
+            drop(a);
+            if outdated {
+                backdate(&real.join(SESSION));
+            }
+            std::os::unix::fs::symlink(&real, root.join("Song 1")).unwrap();
+            for left in leftovers(&root) {
+                discard(&left);
+            }
+            kept.push(std::fs::read_dir(real.join("Audio Files")).map_or(0, Iterator::count));
+        }
+        assert_eq!(kept, [1, 1], "files left in the other folder: after Discard, and after a start with an outdated one");
     }
 
     #[test]
