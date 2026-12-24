@@ -241,6 +241,31 @@ mod tests {
         }
     }
 
+    /// Undo of a width change then makes the plugin from the state the document had, not from the live one.
+    #[test]
+    fn a_hosted_plugin_gets_a_state_generation_of_its_own_at_each_width() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap();
+        e.execute("track.new", &json!({"name": "Other", "format": "stereo"})).unwrap();
+        let [vox, other] = [0, 1].map(|i| e.session().tracks[i].id);
+        for t in [vox, other] {
+            e.session_mut().track_mut(t).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:test"));
+        }
+        let width = |format: &str| json!({"tracks": [vox.0], "format": format});
+        assert_eq!(e.plugin_slots_taken("track.change_width", &width("mono")), [(vox, 0)], "its live state is stored first");
+        let was = e.state_generation(vox, 0);
+        e.execute("track.change_width", &width("stereo")).unwrap();
+        assert_eq!(e.state_generation(vox, 0), was, "the same width");
+        e.execute("track.change_width", &width("mono")).unwrap();
+        let mono = e.state_generation(vox, 0);
+        assert_ne!(mono, was);
+        assert_eq!(e.state_generation(other, 0), 0, "a track that keeps its width");
+        assert!(e.undo());
+        assert_eq!(e.state_generation(vox, 0), was);
+        assert!(e.redo());
+        assert_eq!(e.state_generation(vox, 0), mono);
+    }
+
     #[test]
     fn stores_and_clears_state_without_undo() {
         let mut e = Engine::default();

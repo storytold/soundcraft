@@ -155,3 +155,33 @@ fn an_edit_in_an_instrument_of_the_session_before_stays_out_of_the_session_opene
     assert_eq!(app.engine.session().tracks[0].instrument.as_ref().unwrap().params.get("12"), Some(&1.5));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A knob turn taken back need not leave a plugin with exactly the settings it had. Undo of the width change before it
+/// still brings those back, and leaves Redo alone. A width changed by hand goes on from the settings of now.
+#[test]
+fn undo_of_a_width_change_brings_back_the_plugin_settings_from_before_it() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-width-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    let vox = app.engine.session().tracks[0].id;
+    let plays = |app: &SoundApp, gain| app.player().unwrap().set_state_reader(vox, 0, Box::new(move || Some(gain_state(gain))));
+    // Settings the session doesn't know of yet.
+    plays(&app, 1.5);
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    next_frame(&app);
+    assert_eq!(live(&app), gain_state(1.5), "by hand");
+    app.run("mix.insert_param", json!({"track": "Vox", "slot": "a", "param": "7", "value": 0.75})).unwrap();
+    next_frame(&app);
+    app.run("edit.undo", json!({})).unwrap();
+    next_frame(&app);
+    plays(&app, 1.25);
+    app.run("edit.undo", json!({})).unwrap();
+    next_frame(&app);
+    assert_eq!(live(&app), gain_state(1.5), "Undo");
+    plays(&app, 1.25);
+    app.run("edit.redo", json!({})).unwrap();
+    next_frame(&app);
+    assert_eq!(live(&app), gain_state(1.5), "Redo");
+    let _ = std::fs::remove_dir_all(&dir);
+}
