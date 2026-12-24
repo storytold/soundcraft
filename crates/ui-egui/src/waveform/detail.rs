@@ -393,7 +393,7 @@ mod tests {
     use std::sync::Arc;
 
     fn stream(blocks: u64) -> (Arc<soundcraft_model::SourceAudio>, Arc<StreamedAudio>) {
-        let audio = soundcraft_mix::open_streamed_mono("t".as_ref(), 48_000, blocks * BLOCK, |_, n| Ok(vec![0.0; n])).unwrap();
+        let audio = soundcraft_mix::open_streamed_mono("t".as_ref(), 48_000, blocks * BLOCK, |_, n| Ok(vec![0.0; n]), None).unwrap();
         let st = soundcraft_mix::streamed(&audio).unwrap();
         (audio, st)
     }

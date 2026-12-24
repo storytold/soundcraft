@@ -8,6 +8,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use std::ffi::{c_char, c_void};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements, and `ResizeDelegate` implements no
@@ -102,6 +103,8 @@ pub struct HostWindow {
     window: *mut NSWindow,
     /// The window's delegate (one retain; the window only keeps a weak reference), or null.
     delegate: *mut ResizeDelegate,
+    /// Hidden by `set_aside`, so still open.
+    aside: AtomicBool,
 }
 
 // SAFETY: the pointers are only dereferenced on the main thread (every method checks
@@ -135,7 +138,7 @@ impl HostWindow {
         window.setExcludedFromWindowsMenu(true);
         window.setCollectionBehavior(NSWindowCollectionBehavior::Transient | NSWindowCollectionBehavior::IgnoresCycle);
         window.center();
-        Ok(HostWindow { window: Retained::into_raw(window), delegate: std::ptr::null_mut() })
+        Ok(HostWindow { window: Retained::into_raw(window), delegate: std::ptr::null_mut(), aside: AtomicBool::new(false) })
     }
 
     /// Routes the window's resizes through `sizer` (an `NSWindowDelegate`). Once per window.
@@ -181,6 +184,7 @@ impl HostWindow {
 
     pub fn raise(&self) {
         if let Some(w) = self.get() {
+            self.aside.store(false, Ordering::Relaxed);
             w.makeKeyAndOrderFront(None);
         }
     }
@@ -189,7 +193,21 @@ impl HostWindow {
     pub fn service(&self) {}
 
     pub fn is_visible(&self) -> bool {
-        self.get().is_some_and(|w| w.isVisible())
+        self.get().is_some_and(|w| self.aside.load(Ordering::Relaxed) || w.isVisible())
+    }
+
+    /// Hides the window while SoundCraft asks something, or shows it again without making it key:
+    /// it floats above SoundCraft's windows, so it would cover the question. While the app is
+    /// inactive AppKit hides it anyway, so it comes back once the app is active.
+    pub fn set_aside(&self, aside: bool) {
+        let (Some(mtm), Some(w)) = (MainThreadMarker::new(), self.get()) else { return };
+        if aside && w.isVisible() {
+            self.aside.store(true, Ordering::Relaxed);
+            w.orderOut(None);
+        } else if !aside && self.aside.load(Ordering::Relaxed) && NSApplication::sharedApplication(mtm).isActive() {
+            self.aside.store(false, Ordering::Relaxed);
+            w.orderFront(None);
+        }
     }
 
     pub fn close(self) {
