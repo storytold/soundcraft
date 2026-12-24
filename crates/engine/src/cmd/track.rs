@@ -348,6 +348,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"algorithm": alg}))
             }
         ),
+        cmd!(
+            "track.group_suspend_all",
+            "Suspend All Groups",
+            [],
+            Some("Cmd+Shift+G"),
+            "{suspend?: bool} (toggles when omitted; resuming brings back exactly the groups the suspension turned off)",
+            always,
+            suspend_all_groups
+        ),
     ]
 }
 
@@ -498,6 +507,50 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
         active = gr.active;
     }
     Ok(json!({"active": active}))
+}
+
+/// The edit flag set while every group is suspended; `{GROUPS_SUSPENDED}.<group id>` marks each group the
+/// suspension turned off, so resuming brings back exactly those.
+pub(crate) const GROUPS_SUSPENDED: &str = "groups_suspended";
+
+/// The edit flag marking `group` as turned off by the suspension (see [`GROUPS_SUSPENDED`]).
+fn suspended_flag(group: soundcraft_model::GroupId) -> String {
+    format!("{GROUPS_SUSPENDED}.{}", group.0)
+}
+
+/// Whether Suspend All Groups is on. A group turned on since then is active all the same.
+pub fn groups_suspended(s: &Session) -> bool {
+    s.edit.flag(GROUPS_SUSPENDED)
+}
+
+/// Suspend All Groups (#1991), as in Pro Tools: every group goes inactive at once, and the next press
+/// brings back exactly the groups that were active. The suspension and the groups it turned off are
+/// kept in the session's edit flags, so they are saved with the session and undone with the edit.
+fn suspend_all_groups(e: &mut Engine, p: &Value) -> Result<Value> {
+    const SUSPENDED: &str = GROUPS_SUSPENDED;
+    let suspended = groups_suspended(e.session());
+    let suspend = match p.get("suspend") {
+        None => !suspended,
+        Some(v) => v.as_bool().ok_or_else(|| bad("track.group_suspend_all", "`suspend` must be a bool"))?,
+    };
+    // Already in that state: leave the session untouched, so no undo step is recorded.
+    if suspend == suspended {
+        return Ok(json!({"suspended": suspend}));
+    }
+    let s = e.session_mut();
+    if suspend {
+        for g in s.groups.iter_mut().filter(|g| g.active) {
+            s.edit.set_flag(&suspended_flag(g.id), true);
+            g.active = false;
+        }
+        s.edit.set_flag(SUSPENDED, true);
+    } else {
+        for g in &mut s.groups {
+            g.active |= s.edit.flag(&suspended_flag(g.id));
+        }
+        s.edit.flags.retain(|f| f != SUSPENDED && !f.starts_with(&format!("{SUSPENDED}.")));
+    }
+    Ok(json!({"suspended": suspend}))
 }
 
 /// Change an existing group's name, membership and Edit/Mix linking. Omitted fields keep their value.
@@ -733,6 +786,10 @@ fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let id = GroupId(s.alloc());
     let color = s.next_track_color();
+    // Turned off by Suspend All Groups, the source comes back on resuming: so does its copy.
+    if s.edit.flag(&suspended_flag(g)) {
+        s.edit.set_flag(&suspended_flag(id), true);
+    }
     s.groups.push(Group { id, name: name.clone(), letter, color, ..copy });
     Ok(json!({"group": id, "name": name, "letter": letter.to_string()}))
 }
@@ -1873,6 +1930,14 @@ pub(crate) fn built_in_route(v: &str) -> Option<Route> {
     }
 }
 
+/// Whether the name `v` is one the input menus and the MIDI input selector submit for a hardware input ("In 3",
+/// "In 1-2") or a MIDI device and channel ("MIDI:…"). `track.input` takes a bus of that name before the hardware path,
+/// and the MIDI reader takes any bus there for every device and channel, so a bus must not get such a name on its own.
+/// Busses are found by name ignoring ASCII case, so the prefixes are compared the same way.
+pub(crate) fn reads_as_hardware_selector(v: &str) -> bool {
+    ["in ", "MIDI:"].iter().any(|prefix| v.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)))
+}
+
 /// The error for a bus or output name `parse_route` reads as a built-in route.
 pub(crate) fn built_in_route_name_error(cmd: &str, name: &str) -> crate::EngineError {
     bad(cmd, format!("`{name}` is reserved for a built-in route; choose another name"))
@@ -2573,6 +2638,105 @@ mod tests {
         let r = e.execute("track.new", &json!({"kind": "instrument", "instrument": "drum_synth"})).unwrap();
         let id = TrackId(r["tracks"][0].as_u64().unwrap());
         assert_eq!(e.session().track(id).unwrap().instrument.as_ref().unwrap().plugin, "drum_synth");
+    }
+
+    /// #1991: Cmd+Shift+G suspends every group at once; pressed again, it brings back exactly the groups
+    /// that were active.
+    #[test]
+    fn suspend_all_groups_restores_the_groups_it_turned_off() {
+        let mut e = crate::demo::demo_engine();
+        let drums = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        e.execute("track.group", &json!({"tracks": ["Hats"], "name": "Hats"})).unwrap();
+        e.execute("track.group_toggle", &json!({"group": drums})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        assert_eq!(active(&e), [false, true, true]);
+        let spec = crate::cmd::command_specs().iter().find(|c| c.id == "track.group_suspend_all");
+        assert_eq!(spec.and_then(|c| c.shortcut), Some("Cmd+Shift+G"));
+
+        let r = e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!((r["suspended"].as_bool(), active(&e)), (Some(true), vec![false, false, false]));
+        // Suspended groups no longer link edits: selecting Bass leaves Pad out.
+        e.execute("edit.select", &json!({"tracks": ["Bass"]})).unwrap();
+        assert_eq!(e.session().edit.selected_tracks, [e.session().track_by_name("Bass").unwrap().id]);
+
+        let r = e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(r["suspended"].as_bool(), Some(false));
+        assert_eq!(active(&e), [false, true, true], "Drums was off before the suspension and stays off");
+        assert!(e.session().edit.flags.iter().all(|f| !f.starts_with("groups_suspended")), "{:?}", e.session().edit.flags);
+        assert!(e.undo());
+        assert_eq!(active(&e), [false, false, false], "one undo step per press");
+        assert!(e.undo());
+        assert_eq!(active(&e), [false, true, true]);
+
+        // An explicit value sets rather than toggles, and a repeat changes nothing.
+        e.execute("track.group_suspend_all", &json!({"suspend": true})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": true})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": false})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": false})).unwrap();
+        assert_eq!(active(&e), [false, true, true]);
+        assert!(e.execute("track.group_suspend_all", &json!({"suspend": "yes"})).is_err());
+    }
+
+    /// #1991: Reset Edit Settings while the groups are suspended keeps what the next press brings back.
+    #[test]
+    fn reset_edit_settings_keeps_the_groups_a_suspension_will_bring_back() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [false, false]);
+        e.execute("setup.reset_edit_state", &json!({})).unwrap();
+        let r = e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(r["suspended"].as_bool(), Some(false), "the reset leaves the groups suspended");
+        assert_eq!(active(&e), [true, true]);
+    }
+
+    /// #1991: a copy made during a suspension comes back with its source; a copy of a group that was off stays off.
+    #[test]
+    fn a_group_duplicated_during_a_suspension_resumes_as_its_source_does() {
+        let mut e = crate::demo::demo_engine();
+        let on = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "On"})).unwrap()["group"].clone();
+        let off = e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Off"})).unwrap()["group"].clone();
+        e.execute("track.group_toggle", &json!({"group": off})).unwrap();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        for g in [on, off] {
+            e.execute("track.group_duplicate", &json!({"group": g})).unwrap();
+        }
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        assert_eq!(active(&e), [false; 4]);
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [true, false, true, false]);
+    }
+
+    /// #1991: asking for the state the groups are already in changes nothing, so it adds no undo step.
+    #[test]
+    fn repeating_the_current_suspension_state_adds_no_undo_step() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        e.execute("track.group_suspend_all", &json!({"suspend": false})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": true})).unwrap();
+        e.execute("track.group_suspend_all", &json!({"suspend": true})).unwrap();
+        assert!(e.undo());
+        assert_eq!(active(&e), [true], "the one undo step left is the suspension itself");
+        assert!(e.undo());
+        assert!(e.session().groups.is_empty(), "the step before is the group's creation: the repeats recorded nothing");
+    }
+
+    /// #1991: resuming brings back the groups the suspension turned off and leaves alone a group the
+    /// user switched on meanwhile.
+    #[test]
+    fn resuming_keeps_a_group_turned_on_during_the_suspension() {
+        let mut e = crate::demo::demo_engine();
+        let drums = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        e.execute("track.group_toggle", &json!({"group": drums})).unwrap();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        e.execute("track.group_toggle", &json!({"group": drums})).unwrap();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>(), [true, true]);
     }
 
     /// Chosen playlists go from any tracks in one undo step, the active ones stay active, and a list that no longer
