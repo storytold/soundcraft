@@ -84,7 +84,11 @@ fn a_drag_sets_the_offset_once_when_it_is_let_go() {
 
 /// Presses the mouse on Synth's field and drags it `x` points to the right, without letting go.
 fn drag_synth(h: &mut App<'_>, x: f32) -> egui::Pos2 {
-    let from = h.get_by_label("Offset in samples: Synth").rect().center();
+    drag_field(h, "Synth", x)
+}
+
+fn drag_field(h: &mut App<'_>, track: &str, x: f32) -> egui::Pos2 {
+    let from = h.get_by_label(&format!("Offset in samples: {track}")).rect().center();
     h.event(egui::Event::PointerMoved(from));
     h.event(primary(from, true));
     h.run_steps(2);
@@ -124,6 +128,45 @@ fn a_drag_of_the_old_session_sets_nothing_in_the_new_one() {
     h.event(primary(to, false));
     h.run_steps(3);
     assert_eq!(offset(&h, synth), 0.0);
+}
+
+/// The pointer is still held when the session is replaced: moving it on must not set an offset in the new one.
+#[test]
+fn a_drag_held_through_a_session_replacement_sets_nothing_when_it_goes_on() {
+    let (mut h, synth, _) = window();
+    let to = drag_synth(&mut h, 60.0);
+    h.state_mut().run("session.new", json!({})).unwrap();
+    for (kind, name) in [("audio", "Voice"), ("instrument", "Synth")] {
+        h.state_mut().engine.execute("track.new", &json!({"kind": kind, "name": name})).unwrap();
+    }
+    assert!(h.state().engine.session().track(synth).is_some(), "the new session reuses the id");
+    for x in [75.0, 90.0] {
+        h.event(egui::Event::PointerMoved(to + egui::vec2(x - 60.0, 0.0)));
+        h.run_steps(2);
+    }
+    h.event(primary(to + egui::vec2(30.0, 0.0), false));
+    h.run_steps(3);
+    assert_eq!(offset(&h, synth), 0.0);
+}
+
+/// Undo removes a track and a new one takes its id before the window is drawn again.
+#[test]
+fn a_drag_of_an_undone_track_sets_nothing_in_the_track_that_takes_its_id() {
+    let (mut h, ..) = window();
+    h.state_mut().engine.execute("track.new", &json!({"kind": "instrument", "name": "Late"})).unwrap();
+    let late = h.state().engine.session().tracks.last().unwrap().id;
+    h.run_steps(3);
+    let to = drag_field(&mut h, "Late", 60.0);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.state_mut().engine.execute("track.new", &json!({"kind": "instrument", "name": "Late"})).unwrap();
+    assert_eq!(h.state().engine.session().tracks.last().unwrap().id, late, "the new track reuses the id");
+    for x in [75.0, 90.0] {
+        h.event(egui::Event::PointerMoved(to + egui::vec2(x - 60.0, 0.0)));
+        h.run_steps(2);
+    }
+    h.event(primary(to + egui::vec2(30.0, 0.0), false));
+    h.run_steps(3);
+    assert_eq!(offset(&h, late), 0.0);
 }
 
 /// Playback reads a stored offset as it is, so showing it must not change it.

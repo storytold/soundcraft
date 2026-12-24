@@ -57,6 +57,10 @@ pub struct OpsState {
     /// playback jumps once instead of at every step of the drag.
     #[serde(skip)]
     offset_drag: Option<(soundcraft_model::TrackId, Samples)>,
+    /// A drag whose offset was dropped is still held: egui goes on dragging the field, so it is ignored until the
+    /// pointer is let go.
+    #[serde(skip)]
+    offset_drag_void: bool,
 }
 
 impl Default for OpsState {
@@ -93,6 +97,7 @@ impl Default for OpsState {
             rtp_loaded: None,
             identify_bars: 1,
             offset_drag: None,
+            offset_drag_void: false,
         }
     }
 }
@@ -129,9 +134,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 impl OpsState {
-    /// An offset being dragged belongs to the old session's track: the new one can have the same id.
+    /// An offset being dragged belongs to the old session's track (the new one can have the same id), or to a track
+    /// Undo or Redo may have replaced by another with its id. The drag itself goes on until the pointer is let go,
+    /// but it sets nothing.
     pub(crate) fn forget_offset_drag(&mut self) {
-        self.offset_drag = None;
+        self.offset_drag_void |= self.offset_drag.take().is_some();
     }
 
     pub(crate) fn clear_beat_analysis_range(&mut self) {
@@ -525,8 +532,12 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
 /// samples, with the same in milliseconds beside it.
 fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_midi_offsets;
+    // A dropped drag is over once the pointer is let go.
+    if !ctx.input(|i| i.pointer.any_down()) {
+        app.ops.offset_drag_void = false;
+    }
     if !open {
-        app.ops.offset_drag = None;
+        app.ops.forget_offset_drag();
         return;
     }
     let s = app.engine.session();
@@ -539,7 +550,7 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
         .collect();
     // Its track is gone: another one can get the same id later.
     if app.ops.offset_drag.is_some_and(|(track, _)| rows.iter().all(|(id, ..)| *id != track)) {
-        app.ops.offset_drag = None;
+        app.ops.forget_offset_drag();
     }
     egui::Window::new(crate::localization::text("MIDI Track Offsets"))
         .id(egui::Id::unique("MIDI Track Offsets"))
@@ -615,7 +626,15 @@ fn midi_offset_row(
         })
         .inner
         .accessible_name(crate::localized_format!("Offset in samples: {track}", track = name));
-    let dragging = field.dragged();
+    // The drag was dropped (another session, or Undo or Redo): it sets nothing, and egui is told to end it.
+    let voided = app.ops.offset_drag_void;
+    if voided {
+        if field.dragged() {
+            ui.ctx().stop_dragging();
+        }
+        value = offset;
+    }
+    let dragging = !voided && field.dragged();
     if dragging {
         app.ops.offset_drag = Some((id, value));
     } else if dragged.is_some() {

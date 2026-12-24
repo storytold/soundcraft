@@ -179,6 +179,9 @@ impl SoundApp {
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {
             self.drag_origin = None;
+            // Undo can remove a track and a later one take its id: a MIDI Track Offset still being dragged is the
+            // old track's.
+            self.ops.forget_offset_drag();
         }
         let stored = self.store_moved_plugin_states(id, &params)?;
         if !stored && (id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset") {
