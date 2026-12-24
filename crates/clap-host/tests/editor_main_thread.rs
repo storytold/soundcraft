@@ -108,7 +108,57 @@ fn main() {
     assert!(WARNINGS.lock().unwrap().iter().any(|w| w == left), "{:?}", WARNINGS.lock().unwrap());
     assert!(!ed.is_open());
     assert!(ed.open().is_err());
+    a_playing_plugin_gets_the_restart_it_asks_for();
     println!("editor_main_thread: ok");
+}
+
+/// The plugin finds a new latency while the audio thread plays it, and asks for the restart that
+/// makes it count: the handle on the main thread gives it that, and the plugin plays on. The
+/// fixture asserts that it is never deactivated while it processes, nor processed while inactive.
+fn a_playing_plugin_gets_the_restart_it_asks_for() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
+    p.prepare(48_000.0, 64, 2);
+    p.set_param("7", 0.5);
+    let mut ed = p.editor().expect("handle");
+    assert_eq!(p.latency(), 3);
+    let (stop, seen) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(3)));
+    let (stopping, seeing) = (Arc::clone(&stop), Arc::clone(&seen));
+    let audio = std::thread::Builder::new()
+        .name("audio".into())
+        .spawn(move || {
+            let mut mode = 0.0;
+            while !stopping.load(Ordering::Relaxed) {
+                // Back to the short latency once the long one counts.
+                let want = if p.latency() == 16 { 0.0 } else { 2.0 };
+                if want != mode {
+                    mode = want;
+                    p.set_param("3", mode);
+                }
+                let io = block(&mut p);
+                assert!(
+                    io[0].iter().all(|x| *x == 0.5) || io[0].iter().all(|x| *x == 0.0),
+                    "a block is processed, or silent for the restart: {}",
+                    io[0][0]
+                );
+                seeing.store(p.latency(), Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+            p
+        })
+        .expect("spawn");
+    let begun = std::time::Instant::now();
+    for want in [16, 3, 16] {
+        while seen.load(Ordering::Relaxed) != want {
+            assert!(begun.elapsed().as_secs() < 30, "the latency of {want} never came");
+            ed.idle();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut p = audio.join().expect("the audio thread is fine");
+    assert_eq!(block(&mut p)[0], vec![0.5; 64], "still playing after the restarts");
 }
 
 /// The plugin answers choice and value text on the main thread, and refuses text it can't parse.

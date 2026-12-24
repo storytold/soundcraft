@@ -2043,6 +2043,54 @@ fn foreign_mxf_hint_recovers_by_package_on_open_and_refresh() {
     }
 }
 
+/// A recording last seen on another system can't be found by its path here. The session can still be
+/// saved to another folder, and keeps that path for the computer it came from.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_session_with_a_foreign_mxf_hint_is_saved_to_another_folder() {
+    let (f, mut e, args) = direct_mxf();
+    let preview = e.execute("file.preview_aaf", &args).unwrap();
+    let import = json!({"plan":preview["plan"],"media_dir":args["media_dir"],"selected":[0]});
+    e.execute("file.import_aaf", &import).unwrap();
+    let hints: &[&str] = if cfg!(windows) {
+        &["/Volumes/Reel/09:15/take.mxf", "/Volumes/Reel/take.mxf"]
+    } else {
+        &[r"C:\Recordings\take.mxf", r"\\192.0.2.1\reel\take.mxf"]
+    };
+    for (i, hint) in hints.iter().enumerate() {
+        e.session_mut().sources[0].path = (*hint).into();
+        e.execute("session.save", &json!({"path": f.dir.join(format!("first{i}.scraft"))})).unwrap();
+        let moved = json!({"path": f.dir.join(format!("elsewhere{i}/second.scraft"))});
+        e.execute("session.save", &moved).unwrap_or_else(|err| panic!("{hint}: {err}"));
+        let mut reader = Engine::default();
+        reader.execute("session.open", &moved).unwrap();
+        assert_eq!(reader.session().sources[0].path, *hint);
+        assert_eq!(reader.session().tracks[0].clips().len(), e.session().tracks[0].clips().len());
+    }
+    // A path from the old session's folder still leads to the same file.
+    e.execute("session.save", &json!({"path": f.dir.join("third.scraft")})).unwrap();
+    e.session_mut().sources[0].path = "Media/take.mxf".into();
+    e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/third.scraft")})).unwrap();
+    let kept = std::path::absolute(f.dir.join("Media").join("take.mxf")).unwrap();
+    assert_eq!(std::path::Path::new(&e.session().sources[0].path), kept);
+    // From the top of the old session's drive: saving on another drive must not move it there.
+    #[cfg(windows)]
+    {
+        e.execute("session.save", &json!({"path": f.dir.join("fourth.scraft")})).unwrap();
+        e.session_mut().sources[0].path = r"\Media\take.mxf".into();
+        e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/fourth.scraft")})).unwrap();
+        let kept = std::path::absolute(&f.dir).unwrap().join(r"\Media\take.mxf");
+        assert_eq!(std::path::Path::new(&e.session().sources[0].path), kept);
+    }
+    // One that names no file from the old folder could name one from the new folder.
+    e.execute("session.save", &json!({"path": f.dir.join("fifth.scraft")})).unwrap();
+    let climbs = "../".repeat(f.dir.components().count() + 1) + "take.mxf";
+    e.session_mut().sources[0].path = climbs;
+    let deeper = f.dir.join("elsewhere0/a/b/c/fifth.scraft");
+    assert!(e.execute("session.save", &json!({"path": deeper})).is_err());
+    assert!(!deeper.exists());
+}
+
 /// The file in the chosen folder is the recording, but not as long as the AAF says, so it can't be
 /// used. Another copy from the Media Folders with other audio doesn't quietly take its place.
 #[cfg(any(unix, windows))]
