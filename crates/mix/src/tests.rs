@@ -696,6 +696,26 @@ fn short_fades_and_close_gain_points_play_as_drawn() {
 }
 
 #[test]
+fn bent_fades_play_as_drawn_at_every_length() {
+    use soundcraft_model::{Fade, FadeShape};
+    let (mut s, t) = session_with_dc(1.0, 48_000);
+    for shape in FadeShape::ALL {
+        for (len, curvature) in [(600, 0.3), (2400, 1.0), (2400, -1.0), (2400, 0.6), (9000, 1.0), (9000, -1.0), (24_000, 1.0)] {
+            let fade = Fade { len, shape, curvature };
+            let c = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+            (c.fade_in, c.fade_out) = (fade, fade);
+            let clip = c.clone();
+            for block in [512, 100] {
+                let out = render_range(&s, Range::new(0, 48_000), block);
+                let off =
+                    out[0].iter().enumerate().map(|(k, v)| (v - clip.gain_at(k as i64) * std::f32::consts::FRAC_1_SQRT_2).abs()).fold(0.0, f32::max);
+                assert!(off < 7e-3, "{fade:?}, block {block}: up to {off} off the curve");
+            }
+        }
+    }
+}
+
+#[test]
 fn sends_feed_aux_via_bus() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     let bus = s.add_bus("Verb", ChannelFormat::Stereo);

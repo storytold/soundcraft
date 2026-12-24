@@ -180,8 +180,11 @@ pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize,
 /// full level.
 const SHORT: Samples = 512;
 
-fn short_curve(fade: Fade) -> bool {
-    fade.len > 0 && fade.len < SHORT && (fade.shape != FadeShape::Linear || fade.curvature != 0.0)
+/// Whether the curve of `fade` is too tight for the straight lines. A bend makes it up to 16 times as
+/// steep ([`Fade::gain`]), so [`SHORT`] grows with it. The longer ones stay within 0.7 % of full level.
+fn tight_curve(fade: Fade) -> bool {
+    let bend = if fade.curvature.is_finite() { fade.curvature.clamp(-1.0, 1.0) } else { 0.0 };
+    fade.len > 0 && (fade.shape != FadeShape::Linear || bend != 0.0) && (fade.len as f32) < SHORT as f32 * (bend.abs() * 4.0).exp2()
 }
 
 /// The gain points that set the envelope from `first` to `last`: those between them and the nearest
@@ -248,8 +251,8 @@ impl Span<'_> {
             let g1 = clip.gain_at(rel1.min(clip.length));
             let n = (seg_end - i).saturating_sub(1).max(1) as f32;
             let points = points_around(&clip.gain_env, rel0, rel1);
-            let every_sample = (short_curve(clip.fade_in) && rel0 < clip.fade_in.len)
-                || (short_curve(clip.fade_out) && clip.length.saturating_sub(rel1) <= clip.fade_out.len)
+            let every_sample = (tight_curve(clip.fade_in) && rel0 < clip.fade_in.len)
+                || (tight_curve(clip.fade_out) && clip.length.saturating_sub(rel1) <= clip.fade_out.len)
                 || points.windows(2).any(|w| matches!(w, [a, b] if b.0.saturating_sub(a.0) < SHORT));
             for k in i..seg_end {
                 let rel = pos.saturating_add(k as i64).saturating_sub(clip.start);
