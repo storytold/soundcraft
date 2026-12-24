@@ -530,7 +530,7 @@ mod tests {
         }
     }
 
-    /// A track preset keeps the source of a response, not its audio.
+    /// A track preset describes a response and holds no audio: it needs the response to stay in the session.
     #[test]
     fn a_track_preset_brings_back_the_response_it_was_saved_with() {
         let d = library(&["a.wav", "b.wav", "c.wav"]);
@@ -553,6 +553,51 @@ mod tests {
             assert_eq!(playing(&e).as_deref(), Some("a"));
             assert!(e.session().pool.contains(response(&e).unwrap()), "with its audio");
         }
+    }
+
+    /// A preset from another session finds a response that a step brought in. Once the next step, or Undo, took it out, the
+    /// reverb loads without one and the result names it: no other response of the folder stands in, also under its number.
+    #[test]
+    fn a_track_preset_never_plays_another_response_for_one_the_steps_left_behind() {
+        let d = tempfile::tempdir().unwrap();
+        // Three sounds of one length, at another rate than either session's.
+        let sound = |at: usize| {
+            let mut one = vec![0.0; 960];
+            one[at] = 0.8;
+            AudioBuffer { sample_rate: 96_000, channels: vec![one] }
+        };
+        for (file, at) in [("a.wav", 100), ("b.wav", 200), ("c.wav", 300)] {
+            let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int24);
+            std::fs::write(d.path().join(file), craft_audio::encode(&sound(at), &opts).unwrap()).unwrap();
+        }
+        let preset = d.path().join("b.json").to_string_lossy().into_owned();
+        let (mut other, t) = reverb();
+        other.session_mut().sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+        step(&mut other, t, d.path(), 2);
+        other.execute("track.save_preset", &json!({"path": preset, "track": t})).unwrap();
+
+        let (mut e, t) = reverb();
+        let load = |e: &mut Engine| {
+            let r = e.execute("track.load_preset", &json!({"path": preset, "tracks": [t]})).unwrap();
+            (playing(e), r["missing_samples"].clone())
+        };
+        let undo = e.undo_history().len();
+        step(&mut e, t, d.path(), 2);
+        let b = response(&e).unwrap();
+        assert_eq!(load(&mut e), (Some("b".into()), Value::Null));
+        step(&mut e, t, d.path(), 1);
+        assert_eq!(playing(&e).as_deref(), Some("c"));
+        assert!(e.session().source(b).is_none(), "the step took it out");
+        assert_eq!(load(&mut e), (None, json!(["b"])));
+
+        // Undo frees the number of b, and another sound comes in under it.
+        while e.undo_history().len() > undo {
+            assert!(e.undo());
+        }
+        let file = d.path().join("c.wav").to_string_lossy().into_owned();
+        let c = crate::io::add_source(e.session_mut(), "c.wav", sound(300), Some(&file), soundcraft_model::FileFormat::Wav);
+        assert_eq!(c, b, "the test wants the same number");
+        assert_eq!(load(&mut e), (None, json!(["b"])));
     }
 
     /// Comparing two reverbs, or taking the steps back and forth, leaves no more behind than going on
