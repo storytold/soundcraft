@@ -298,6 +298,47 @@ fn a_search_finds_the_category_as_shown_in_the_interface_language() {
     assert!(!h.state().plugin_browser.note.contains("No plugins match"), "{}", h.state().plugin_browser.note);
 }
 
+/// Plugins that a scan or an agent adds or hides above the focused line move it out of view: the list follows it, so the
+/// arrow keys go on from there.
+#[test]
+fn the_focused_line_keeps_the_keyboard_when_the_list_changes_above_it() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    for middle in [true, false] {
+        let mut h = open(harness_sized(app(true), vec2(1600.0, 360.0)));
+        let v = h.state_mut().engine.execute("plugins.list", &json!({})).unwrap();
+        let mut all: Vec<(String, String)> = v["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["name"].as_str().unwrap_or_default().to_lowercase(), p["id"].as_str().unwrap_or_default().to_string()))
+            .collect();
+        all.sort();
+        let ids: Vec<&str> = all.iter().map(|(_, id)| id.as_str()).collect();
+        let line = |at: usize| Some(plugin_browser::line_id(ids[at], None));
+        let drawn = |h: &Harness<'_, SoundApp>, at: usize| h.ctx.read_response(plugin_browser::line_id(ids[at], None));
+        // The list draws one line more than it has room for. That one comes back drawn, but out of view.
+        let below = (0..ids.len()).take_while(|at| drawn(&h, *at).is_some()).count() - 1;
+        assert!(!drawn(&h, below).unwrap().interact_rect.is_positive() && below + 1 < ids.len());
+        let at = if middle { ids.len() / 2 } else { below };
+        for _ in 0..=at {
+            press(&mut h, Key::ArrowDown);
+        }
+        assert_eq!(focused(&h), line(at));
+        for hidden in [true, false] {
+            for id in &ids[..at] {
+                h.state_mut().engine.execute("plugins.set_hidden", &json!({"plugin": id, "value": hidden})).unwrap();
+            }
+            // Longer than the list takes to scroll there.
+            h.run_steps(30);
+            assert_eq!(focused(&h), line(at), "line {at} keeps the keyboard, plugins above it hidden: {hidden}");
+            let seen = drawn(&h, at).unwrap();
+            assert!(seen.interact_rect.height() > seen.rect.height() - 1.0, "and is in view, plugins above it hidden: {hidden}: {seen:?}");
+        }
+        press(&mut h, Key::ArrowDown);
+        assert_eq!(focused(&h), line(at + 1), "Down goes on from there");
+    }
+}
+
 /// A change made elsewhere that alters what the search matches is announced with the new count.
 #[test]
 fn a_change_from_elsewhere_recounts_the_search_in_the_live_region() {

@@ -153,8 +153,9 @@ pub struct PluginBrowser {
     /// The selected line's preset, when it is one.
     selected_preset: Option<String>,
     focus: SearchFocus,
-    /// A list line had egui's focus last frame: egui lets go of it on Escape before the list sees the key.
-    line_focused: bool,
+    /// The list line that had egui's focus last frame, and its place in the list: egui lets go of it on Escape before the
+    /// list sees the key, and a list read again may put the line somewhere else.
+    line_focused: Option<(egui::Id, usize)>,
     /// The last result or warning, shown in the window's live region.
     pub note: String,
     /// The slot the browser was opened for: what is picked goes there rather than to the selected track's first free
@@ -983,10 +984,11 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             asks.push(Ask::Mark(l.plugin, "plugins.set_hidden"));
         }
     }
-    if esc && (focused_line.is_some() || app.plugin_browser.line_focused) {
+    if esc && (focused_line.is_some() || app.plugin_browser.line_focused.is_some()) {
         app.plugin_browser.focus.here(ui.ctx());
     }
-    app.plugin_browser.line_focused = focused_line.is_some();
+    let line = focused_line.map(|i| (line_id(&plugins[lines[i].plugin].id, lines[i].preset.as_deref()), i));
+    let before = std::mem::replace(&mut app.plugin_browser.line_focused, line);
     if let Some(i) = want {
         let l = &lines[i];
         asks.push(Ask::Select(l.plugin, l.preset.clone()));
@@ -996,11 +998,14 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut area = egui::ScrollArea::vertical().id_salt("soundcraft-plugin-browser-list").auto_shrink([false, false]);
     let last = app.plugin_browser.shown.clone();
-    if let Some(i) = want
+    // The line the keyboard goes to, or the one that has it when the list was read again with more or fewer lines above.
+    let moved = focused_line.filter(|_| line.map(|l| l.0) == before.map(|b| b.0) && line != before);
+    let in_view = want.or(moved);
+    if let Some(i) = in_view
         && !last.contains(&i)
     {
-        // The line the keyboard goes to is scrolled away, where `show_rows` wouldn't draw it to take the focus: it
-        // comes in at the edge it was past.
+        // It is scrolled away, where `show_rows` wouldn't draw it to take or keep the focus: it comes in at the edge it
+        // was past.
         let top = if i < last.start { i } else { (i + 1).saturating_sub(last.len().max(1)) };
         area = area.vertical_scroll_offset(top as f32 * ROW);
     }
@@ -1020,6 +1025,8 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             }
             if want == Some(i) {
                 resp.request_focus();
+            }
+            if in_view == Some(i) {
                 resp.scroll_to_me(None);
             }
             let on = Some(i) == selected_at;
