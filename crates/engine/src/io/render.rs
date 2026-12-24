@@ -175,6 +175,8 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     }
     refuse_longer(s, cmd, &c.name, "render", c.length, render_limit(s.track(t).map_or(1, |x| x.channels())))?;
     let mut c2 = c.clone();
+    // The clip stays muted, but its audio must not become silence.
+    c2.muted = false;
     c2.fade_in = Default::default();
     c2.fade_out = Default::default();
     let mut tmp = s.clone();

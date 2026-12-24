@@ -1,23 +1,34 @@
 use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
-use soundcraft_engine::cmd::{send_level_target, send_slot_target};
+use soundcraft_engine::cmd::{groups_suspended, send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
 impl SoundApp {
     /// Say on the status line, and through its live region, how many clips a move or copy
-    /// placed, so a drop away from focus is heard.
+    /// placed, so a drop away from focus is heard, and how much automation didn't come along.
     fn announce_clip_move(&mut self, v: &Value) {
         let n = v["moved"].as_u64().unwrap_or(0);
         if n == 0 {
             return;
         }
         let copy = v["copy"] == true;
-        self.ui.status = match (copy, n) {
+        let placed = match (copy, n) {
             (true, 1) => crate::localized_format!("Copied 1 clip"),
             (true, _) => crate::localized_format!("Copied {n} clips", n = n),
             (false, 1) => crate::localized_format!("Moved 1 clip"),
             (false, _) => crate::localized_format!("Moved {n} clips", n = n),
         };
-        self.ui.announce_status();
+        self.ui.say(match left_out_automation(v) {
+            Some(left) => crate::localized_format!("{placed}; {left}", placed = placed, left = left),
+            None => placed,
+        });
+    }
+
+    /// Say on the status line, and through its live region, that a paste left automation out. A
+    /// paste that left nothing out says nothing.
+    fn announce_paste(&mut self, v: &Value) {
+        if let Some(left) = left_out_automation(v) {
+            self.ui.say(left);
+        }
     }
 
     /// Keeps the Fretboard's fingerings in step with a note command that succeeded: an added note
@@ -72,6 +83,21 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Said aloud too: the groups list that shows the change may be out of view or focus. Names the
+    /// mode, not every group: one can be turned on again during a suspension.
+    fn announce_group_suspension(&mut self) {
+        let message = if groups_suspended(self.engine.session()) { "Groups suspended" } else { "Groups resumed" };
+        self.ui.status = crate::localization::text(message).into();
+        self.ui.announce_status();
+    }
+
+    /// After Undo or Redo: says the groups' suspension when it isn't what it was in `before`.
+    fn announce_restored_group_suspension(&mut self, before: &Session) {
+        if groups_suspended(before) != groups_suspended(self.engine.session()) {
+            self.announce_group_suspension();
+        }
+    }
+
     /// Say on the status line, and through its live region, how the session opened that replaced another one. The
     /// `take_note` is about a take of that one.
     fn announce_opened(&mut self, result: &Value, take_note: Option<String>) {
@@ -116,13 +142,14 @@ impl SoundApp {
         }
     }
 
-    /// Stores the live settings of the plugins `id` makes again (moved, or on a track it makes stereo). Says whether it
-    /// makes any again, and refuses the command when settings can't be read.
+    /// Stores the live settings of the plugins `id` makes again (moved, given a preset, or on a track it makes stereo).
+    /// Says whether it makes any again, and refuses the command when settings can't be read.
     fn store_moved_plugin_states(&mut self, id: &str, params: &Value) -> Result<bool, String> {
         // A moved or copied plugin's new instance is made from its stored state. (Matched by the
         // part after `mix.`, so the command-reachability check, which looks for ids quoted in UI
         // code, doesn't take this list for a way to run them.)
-        let moves_plugins = id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move" | "instrument_transfer"));
+        let moves_plugins =
+            id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move" | "instrument_transfer" | "load_plugin_preset"));
         // An insert that makes its track stereo has the track's other plugins made again too.
         let widens = id.strip_prefix("mix.") == Some("insert") && !self.engine.plugin_slots_moved(id, params).is_empty();
         if !moves_plugins && !widens {
@@ -138,6 +165,8 @@ impl SoundApp {
         if self.engine.plugin_slots_moved(id, params).iter().any(|k| failed.contains(k)) {
             let why = if widens {
                 "couldn't read the current settings of the track's plugins, so nothing was inserted"
+            } else if id.ends_with("_preset") {
+                "couldn't read the plugin's current settings, so the preset wasn't loaded"
             } else {
                 "couldn't read the plugin's current settings, so it wasn't moved"
             };
@@ -163,7 +192,24 @@ impl SoundApp {
     }
 
     /// Run a command; errors go to the status line. Returns the result.
-    pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
+    pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.run_following(id, params, true)
+    }
+
+    /// Run one of the MIDI Editor's own note edits. The editor knows what its edit did to the
+    /// notes and moves its selection itself, so [`Self::run`]'s general follow-up is left out.
+    /// An Erase drag still ends when the edit changed the notes: an arrow key pressed during the
+    /// drag could otherwise put a note in its path (#2919).
+    pub(crate) fn run_note_edit(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let before = self.midi.erasing.is_some().then(|| self.engine.session_arc());
+        let result = self.run_following(id, params, false);
+        if let Some(before) = before {
+            midi_editor::drop_erase_if_changed(self, &before);
+        }
+        result
+    }
+
+    fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
@@ -181,10 +227,22 @@ impl SoundApp {
             self.drag_origin = None;
         }
         let stored = self.store_moved_plugin_states(id, &params)?;
-        if !stored && (id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset") {
+        if !stored
+            && (id.starts_with("session.save")
+                || id.starts_with("file.bounce")
+                || ["file.export_selected_tracks_as_session", "track.save_preset"].contains(&id))
+        {
             // Third-party plugins keep state the session can't see: store it first, so it is
-            // saved however the command was reached.
+            // saved however the command was reached. An edit made in a plugin's editor since the last
+            // poll is taken first, or a queued older value would be stored beside the newer state.
+            self.editor_poll_due = true;
+            self.apply_editor_edits();
             self.capture_plugin_states();
+        } else {
+            // A copy is made from the stored state, and Undo brings a replaced or removed plugin
+            // back with it.
+            let slots = self.engine.plugin_slots_taken(id, &params);
+            self.capture_plugin_states_of(&slots);
         }
         let mut params = params;
         if id == "view.zoom_toggle" {
@@ -199,13 +257,13 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
-        // The piano roll selects notes by index: undo, redo, a fret write and a step edit (from
-        // their view or an agent) can move them.
-        let notes_move = matches!(id, "edit.undo" | "edit.redo" | "midi.fret_write" | "midi.step_set");
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
-        let before_history = (notes_move && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
+        // The MIDI Editor's selection and gestures name notes by index. Whatever the command is
+        // and wherever it came from (a menu, a shortcut, another client), the editor has to
+        // follow the notes if the command changes them (#2836).
+        let notes_before = follow_notes.then(|| midi_editor::notes_in_use(self)).flatten();
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
@@ -224,6 +282,7 @@ impl SoundApp {
                     && v[result] == true
                 {
                     self.queue_restored_send_pre_fader(&before);
+                    self.announce_restored_group_suspension(&before);
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
@@ -248,10 +307,8 @@ impl SoundApp {
                     self.midi.drag = None;
                     self.midi.band = None;
                 }
-                if let Some(before) = before_history
-                    && (v["undone"] == true || v["redone"] == true || matches!(id, "midi.fret_write" | "midi.step_set"))
-                {
-                    midi_editor::reconcile_note_history(self, &before);
+                if let Some((clip, before)) = notes_before {
+                    midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                 }
                 self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {
@@ -270,7 +327,10 @@ impl SoundApp {
                 bounce::explain_failed_plugins(self, &v);
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
+                    "edit.paste" => self.announce_paste(&v),
+                    "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     "edit.fades_create" => self.report_fades(&v),
                     _ => {}
@@ -339,5 +399,14 @@ impl SoundApp {
             self.ui.status = crate::localization::text("Crossfade shortened to the audio both clips have past the boundary").to_string();
             self.ui.announce_status();
         }
+    }
+}
+
+/// What the status line says of the automation a paste, move or copy left out (`skipped_lanes`).
+fn left_out_automation(v: &Value) -> Option<String> {
+    match v["skipped_lanes"].as_u64().unwrap_or(0) {
+        0 => None,
+        1 => Some(crate::localized_format!("1 automation lane left out: its parameter can't be automated on that plugin")),
+        n => Some(crate::localized_format!("{n} automation lanes left out: their parameters can't be automated on those plugins", n = n)),
     }
 }
