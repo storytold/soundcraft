@@ -8,7 +8,9 @@ use super::{
 use crate::no_input::NewTrackInputs;
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{ChannelFormat, ClipContent, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind};
+use soundcraft_model::{
+    AutoParam, AutomationLane, ChannelFormat, ClipContent, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind,
+};
 
 /// Returns the track command specifications exposed to UI and automation clients.
 pub fn specs() -> Vec<CommandSpec> {
@@ -108,7 +110,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             duplicate
         ),
-        cmd!("track.split_into_mono", "Split into Mono", ["Track"], None, "{tracks?}", has_selection, split_mono),
+        cmd!(
+            "track.split_into_mono",
+            "Split into Mono",
+            ["Track"],
+            None,
+            "{tracks?} — new mono tracks with the level, pan, mute, solo, VCA, output, sends, folder and automation of the track they come from, so the mix stays the same (a side that isn't panned hard left or right gets quieter by the pan law, which stereo panners don't have); plug-ins stay on the original → {tracks, plugins_left_out: how many plug-ins the new tracks do without}",
+            has_selection,
+            split_mono
+        ),
         cmd!(
             "track.merge_to_stereo",
             "Merge into Stereo",
@@ -1215,6 +1225,43 @@ fn merge_to_stereo(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"track": new, "left": left, "right": right}))
 }
 
+/// Give `new`, the mono track of channel `ch` of `src`, everything of `src` that shapes the mix except its plug-ins: a stereo
+/// plug-in doesn't sound the same on each side alone. What belongs to recording stays that of a new track.
+fn keep_strip_of_channel(new: &mut Track, src: &Track, ch: usize) {
+    let stereo = src.channels() == 2;
+    let side = if ch == 0 { -1.0 } else { 1.0 };
+    let pan = if stereo { src.mixer.pan.get(ch).copied().unwrap_or(side) } else { side };
+    let own = std::mem::replace(&mut new.mixer, src.mixer.clone());
+    new.mixer.input = own.input;
+    new.mixer.record_arm = own.record_arm;
+    new.mixer.input_monitor = own.input_monitor;
+    new.mixer.inserts = own.inserts;
+    new.mixer.surround = None;
+    new.mixer.pan = vec![pan];
+    for send in new.mixer.sends.iter_mut().flatten() {
+        // A stereo send puts the channels hard left and right, whatever its own pan says.
+        send.pan = side;
+        send.surround = None;
+    }
+    new.automation = src
+        .automation
+        .iter()
+        .filter_map(|lane| {
+            let param = match &lane.param {
+                AutoParam::Pan(panner) if stereo && usize::from(*panner) == ch => AutoParam::Pan(0),
+                // The other side's panner, and the pan of a stereo send, which does nothing there.
+                AutoParam::Pan(_) | AutoParam::SendPan(_) => return None,
+                param @ AutoParam::Plugin { .. } if *param != super::track_more::trim_param() => return None,
+                param => param.clone(),
+            };
+            Some(AutomationLane { param, ..lane.clone() })
+        })
+        .collect();
+    new.folder = src.folder;
+    new.ticks_timebase = src.ticks_timebase;
+    new.elastic.clone_from(&src.elastic);
+}
+
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
     split_preflight(e.session(), &tracks)?;
@@ -1222,11 +1269,13 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut out = Vec::new();
     let mut mono_sources = std::collections::BTreeMap::new();
     let mut copied_samples = 0usize;
+    let mut plugins = 0;
     for t in tracks {
         let Some(src) = s.track(t).cloned() else { continue };
         if src.channels() < 2 || src.kind != TrackKind::Audio {
             continue;
         }
+        plugins += src.mixer.inserts.iter().flatten().count();
         for ch in 0..src.channels() {
             let suffix = match (src.channels(), ch) {
                 (2, 0) => "L".to_string(),
@@ -1278,7 +1327,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                 c.name = format!("{}.{suffix}", c.name);
             }
             if let Some(tr) = s.track_mut(id) {
-                tr.mixer.pan = vec![if ch == 0 { -1.0 } else { 1.0 }];
+                keep_strip_of_channel(tr, &src, ch);
                 if let Some(pl) = tr.playlist_mut() {
                     pl.clips = clips;
                 }
@@ -1286,7 +1335,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
             out.push(id);
         }
     }
-    Ok(json!({"tracks": out}))
+    Ok(json!({"tracks": out, "plugins_left_out": plugins}))
 }
 
 fn flag(

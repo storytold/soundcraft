@@ -115,6 +115,7 @@ mod shortcuts;
 mod side_lists_access;
 mod side_lists_text;
 mod solo_mute_clicks;
+mod split_left_out;
 mod step_grid;
 mod strip_silence_dialog;
 mod strip_silence_rectangles;

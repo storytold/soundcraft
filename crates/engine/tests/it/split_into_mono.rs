@@ -4,7 +4,7 @@ use craft_audio::AudioBuffer;
 use serde_json::json;
 use soundcraft_engine::{Engine, io};
 use soundcraft_model::FileFormat;
-use soundcraft_model::{ChannelFormat, Clip, Session, SourceAudio, SourceId, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, ChannelFormat, Clip, Session, SourceAudio, SourceId, TrackId, TrackKind};
 use soundcraft_time::Range;
 use std::sync::Arc;
 
@@ -156,5 +156,64 @@ fn missing_or_empty_media_refuses_the_split_without_partial_changes() {
         assert!(matches!(error, soundcraft_engine::EngineError::BadParams(..)), "{error}");
         assert_eq!(e.session(), &before);
         assert!(e.undo_history().is_empty());
+    }
+}
+
+/// A stereo track with a strip and automation of its own: the mix is the same after the split, with the original off.
+#[test]
+fn split_stereo_keeps_the_mix_of_the_track() {
+    let (mut e, track, _) = fixture(ChannelFormat::Stereo, 2);
+    e.execute("mix.new_bus", &json!({"name": "Verb", "format": "stereo"})).unwrap();
+    e.execute("track.new", &json!({"kind": "aux", "format": "stereo", "name": "Return"})).unwrap();
+    let aux = e.session().tracks.last().unwrap().id;
+    e.execute("track.input", &json!({"tracks": [aux.0], "input": "Verb"})).unwrap();
+    e.execute("mix.volume", &json!({"tracks": [track.0], "db": -12.0})).unwrap();
+    e.execute("mix.send", &json!({"track": track.0, "slot": 0, "bus": "Verb", "level_db": -9.0})).unwrap();
+    for (param, at, value) in
+        [("volume", 0, -12.0), ("volume", 120, -3.0), ("send_a_level", 0, -20.0), ("send_a_level", 120, -5.0), ("mute", 0, 0.0), ("mute", 150, 1.0)]
+    {
+        e.execute("automation.set_point", &json!({"track": track.0, "param": param, "at": at, "value": value})).unwrap();
+    }
+    let range = Range::new(0, 192);
+    let before = soundcraft_mix::render_range(e.session(), range, 64);
+    assert!(before[0].iter().any(|v| v.abs() > 0.001));
+    split(&mut e, track);
+    e.session_mut().track_mut(track).unwrap().inactive = true;
+    let after = soundcraft_mix::render_range(e.session(), range, 64);
+    for (before, after) in before.iter().zip(&after) {
+        assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-5));
+    }
+}
+
+/// Each side keeps its own panner and that panner's automation.
+#[test]
+fn split_stereo_keeps_the_pan_of_each_side() {
+    let (mut e, track, _) = fixture(ChannelFormat::Stereo, 2);
+    e.execute("mix.pan", &json!({"tracks": [track.0], "pan": -0.4, "index": 0})).unwrap();
+    e.execute("automation.set_point", &json!({"track": track.0, "param": "pan2", "at": 120, "value": 0.2})).unwrap();
+    let tracks = split(&mut e, track);
+    let side = |i: usize| e.session().track(tracks[i]).unwrap();
+    assert_eq!(side(0).mixer.pan, [-0.4]);
+    assert!(side(0).automation.iter().all(|lane| lane.points.is_empty()));
+    assert_eq!(side(1).mixer.pan, [1.0]);
+    let lane = side(1).automation.iter().find(|lane| lane.param == AutoParam::Pan(0)).unwrap();
+    assert_eq!(lane.points.last().map(|p| (p.at, p.value)), Some((120, 0.2)));
+}
+
+#[test]
+fn split_tracks_stay_with_the_folder_and_vca_and_leave_plugins_behind() {
+    let (mut e, track, _) = fixture(ChannelFormat::Stereo, 2);
+    e.execute("track.move_to_new_folder", &json!({"tracks": [track.0], "name": "Keys"})).unwrap();
+    let vca = e.session_mut().add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+    e.session_mut().track_mut(track).unwrap().mixer.vca = Some(vca.0);
+    e.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": "gain"})).unwrap();
+    let result = e.execute("track.split_into_mono", &json!({"track": track.0})).unwrap();
+    assert_eq!(result["plugins_left_out"], 1);
+    let original = e.session().track(track).unwrap();
+    assert!(original.folder.is_some() && original.mixer.inserts.iter().flatten().count() == 1);
+    for id in result["tracks"].as_array().unwrap() {
+        let mono = e.session().track(TrackId(id.as_u64().unwrap())).unwrap();
+        assert_eq!((mono.folder, mono.mixer.vca, &mono.mixer.output), (original.folder, Some(vca.0), &original.mixer.output));
+        assert!(mono.mixer.inserts.iter().all(Option::is_none));
     }
 }
