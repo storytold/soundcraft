@@ -872,7 +872,16 @@ fn automation_with_notes(s: &Session, c: &Clip, was: Samples, points: &mut Vec<(
     let mut lanes: Vec<Vec<_>> = points.chunk_by(|a, b| a.0 == b.0).map(<[_]>::to_vec).collect();
     for lane in &mut lanes {
         curve_with_notes(lane, |(_, p)| &mut p.at, (TimeCtx::of(s), was), (TimeCtx::of(s), c.start));
-        lane.retain(|(_, p)| p.at < c.length);
+        // A point on the last samples of the clip can be rounded past its end. It still sets the value there.
+        for (_, p) in lane.iter_mut() {
+            p.at = p.at.min(c.length.saturating_sub(1));
+        }
+        lane.dedup_by(|later, p| {
+            later.1.at == p.1.at && {
+                p.1.value = later.1.value;
+                true
+            }
+        });
     }
     *points = lanes.concat();
 }

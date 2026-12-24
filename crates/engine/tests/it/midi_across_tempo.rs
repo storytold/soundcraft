@@ -70,6 +70,26 @@ fn a_pasted_midi_clip_keeps_its_notes_at_a_slower_tempo() {
     assert!(e.session().edit.selection.end >= pasted[0].end());
 }
 
+/// At a faster tempo the selection gets shorter with the clip, and keeps the rest that was copied behind it. A Cut right after
+/// the paste leaves the clip behind it alone.
+#[test]
+fn the_selection_after_a_paste_at_a_faster_tempo_ends_with_the_copied_range() {
+    for ticks in [false, true] {
+        for rest in [0, SECOND] {
+            let (mut e, _) = two_bars(ticks);
+            e.execute("event.tempo", &json!({"bpm": 240, "at": SLOW})).unwrap();
+            e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 2 * SECOND, "end": 4 * SECOND + rest})).unwrap();
+            e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+            let pasted = clips(&e, SLOW)[0].range();
+            let selection = e.session().edit.selection;
+            assert!(pasted.len() < 2 * SECOND && selection.start == pasted.start, "ticks: {ticks}");
+            // In bars and beats the rest gets shorter too.
+            let rest_there = if ticks { rest / 2 } else { rest };
+            assert_eq!(selection.end, pasted.end + rest_there, "ticks: {ticks}, rest: {rest}");
+        }
+    }
+}
+
 /// On a track that counts in bars and beats the second bar comes a bar after the first, at any tempo.
 #[test]
 fn bars_moved_or_pasted_together_stay_one_after_the_other_on_a_ticks_track() {
@@ -228,4 +248,31 @@ fn automation_under_a_midi_clip_stays_with_its_notes_at_another_tempo() {
             }
         }
     }
+}
+
+/// The last value of a ride comes along when its point, on the last sample of the clip, has no sample of its own at a faster
+/// tempo.
+#[test]
+fn a_copied_ride_reaches_its_last_value_at_a_faster_tempo() {
+    let (mut e, [first, _]) = two_bars(false);
+    e.execute("event.tempo", &json!({"bpm": 360, "at": SLOW})).unwrap();
+    e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+    for (at, db) in [(0, -12.0), (2 * SECOND - 1, -3.0)] {
+        e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+    }
+    e.execute("edit.move_clips", &json!({"clips": [first], "to": SLOW, "copy": true})).unwrap();
+    let copy = clips(&e, SLOW)[0].range();
+    let track = e.session().track_by_name("Keys").unwrap();
+    let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+    assert!((volume.value_at(copy.end - 1, 0.0) - -3.0).abs() < 0.1);
+}
+
+/// Nudge doesn't close gaps, in Shuffle either, so the clip fits the tempo there as in the other modes.
+#[test]
+fn a_midi_clip_nudged_in_shuffle_keeps_its_notes_at_a_slower_tempo() {
+    let (mut e, [_, second]) = two_bars(false);
+    e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    e.execute("edit.shift", &json!({"clips": [second], "by": 7 * SECOND})).unwrap();
+    let there = clips(&e, SLOW);
+    assert_eq!((there.len(), heard(&e, &there)), (1, 4));
 }

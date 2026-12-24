@@ -434,7 +434,8 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let follow = s.edit.automation_follows_edit;
     let replace = Some(s.edit.selection).filter(|r| sh && given.is_none() && !r.is_empty());
     let s = e.session_mut();
-    let (mut pasted, mut skipped_lanes, mut length) = (0, 0, cb.length);
+    // How far the pasted range reaches on each track, where the clips are fitted to another tempo.
+    let (mut pasted, mut skipped_lanes, mut lengths) = (0, 0, Vec::new());
     for (i, t) in tracks.iter().enumerate() {
         let Some(clips) = cb.tracks.get(i) else { continue };
         if let Some(r) = replace {
@@ -447,7 +448,18 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
             c.start = c.start.saturating_add(at);
             place.fit(s, *t, c, at);
             c.start = c.start.saturating_sub(at);
-            length = length.max(c.end());
+        }
+        let end = |clips: &[Clip]| clips.iter().map(Clip::end).max();
+        if let (Some(was), Some(now)) = (end(copied), end(&clips)) {
+            let fitted = !sh && copied.iter().any(|c| cb.midi_places.contains_key(&c.id));
+            // In bars and beats the whole range keeps its length, in samples the rest behind the last clip does.
+            let on_bars = s.track(*t).is_some_and(|t| t.ticks_timebase);
+            let length = match fitted {
+                true if on_bars => cb.range_at(s, at),
+                true => now.saturating_add(cb.length.saturating_sub(was)),
+                false => cb.length,
+            };
+            lengths.push(length.max(now));
         }
         let ids = ops::paste(s, *t, at, &clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?;
         cb.give_effects(s, &clips, &ids);
@@ -487,7 +499,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     if pasted != 0 || (replace.is_some() && !cb.tracks.is_empty()) {
         retain_existing_clip_selection(s);
     }
-    s.edit.selection = soundcraft_time::Range::new(at, at.saturating_add(length));
+    s.edit.selection = soundcraft_time::Range::new(at, at.saturating_add(lengths.into_iter().max().unwrap_or(cb.length)));
     e.clipboard = cb;
     Ok(json!({"pasted": pasted, "skipped_lanes": skipped_lanes}))
 }
