@@ -1170,6 +1170,10 @@ fn nudged_selection(
     span: Option<soundcraft_time::Range>,
 ) -> soundcraft_time::Range {
     let mut moved = r.shifted(step);
+    // Nothing moved, so the selection may still cut clips that would have come apart there.
+    if step == 0 {
+        return moved;
+    }
     if let (Some(old), Some(new)) = (span.filter(|old| r.start <= old.start && old.end <= r.end), ops::movable_span(s, ids)) {
         moved.end = moved.end.saturating_add(new.len()).saturating_sub(old.len());
     }

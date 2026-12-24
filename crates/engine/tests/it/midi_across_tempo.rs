@@ -130,6 +130,16 @@ fn a_midi_clip_nudged_over_a_tempo_change_and_back_stays_whole() {
     }
 }
 
+/// A nudge that has nowhere to go leaves the selection alone, also when it covers only part of a clip.
+#[test]
+fn a_nudge_at_the_start_of_the_song_keeps_the_selection() {
+    let (mut e, _) = two_bars(true);
+    e.execute("edit.select", &json!({"tracks": ["Keys"], "start": 0, "end": SECOND})).unwrap();
+    let before = clips(&e, 0);
+    e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+    assert_eq!((e.session().edit.selection, clips(&e, 0)), (soundcraft_time::Range::new(0, SECOND), before));
+}
+
 /// The end of the clip meets the next one: it doesn't cover it with the length it gets at the slower tempo.
 #[test]
 fn a_midi_clip_snapped_to_the_next_one_at_a_slower_tempo_leaves_that_alone() {
