@@ -17,10 +17,11 @@ Without `value` it switches between frozen and not.
 - A track that is record-enabled or hears its input plays live. So does everything while playback is
   stopped, so a stopped session uses its plugins as before.
 - Changing something that was rendered (a clip, a note, a plugin's setting, the tempo) unfreezes the
-  track in the same undo step, and the status line says so. Undo brings the freeze back. Settings that
-  have no Undo of their own (MIDI Track Offsets, MIDI Real-Time Properties, Delay Compensation, what
-  you change in a third-party plugin's own window) unfreeze it too, and then you freeze it again.
-  Undo doesn't bring back a freeze made before such a change in a plugin's window.
+  track in the same undo step, and the status line says so. Undo brings the freeze back, also right
+  after a knob turn in a third-party plugin's own window. Settings that have no Undo of their own
+  (MIDI Track Offsets, MIDI Real-Time Properties, Delay Compensation, a preset picked in a plugin's
+  own window) unfreeze it too, and then you freeze it again. Once a plugin's changed settings were
+  stored, by a save for example, Undo doesn't bring back a freeze made before that.
 - A third-party plugin that only writes its settings differently, as some do after a session or their
   own window is opened, stays frozen. A change made while its window was open, or while the track
   played a MIDI input, counts, and is taken when the window is closed or the input is off again.
