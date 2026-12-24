@@ -200,7 +200,7 @@ impl SoundApp {
     }
 
     /// The state generation the live instance in this slot was made for.
-    fn live_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
+    pub(crate) fn live_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
         #[cfg(test)]
         if let Some(live) = self.live_generation_fixture {
             return Some(live);
@@ -212,16 +212,22 @@ impl SoundApp {
     /// parameter replaces `value` and keeps the session value recorded the first time, as long as
     /// the instrument has not been replaced since (same state generation). After a replacement the
     /// old entry is dropped and the new one records the current session value.
-    fn queue_editor_instrument_param(&mut self, track: TrackId, param: String, value: f32) {
-        let Some(current) = self.session_instrument_param(track, &param) else { return };
+    pub(crate) fn editor_instrument_param(&self, track: TrackId, param: String, value: f32) -> Option<QueuedInstrumentParam> {
+        let current = self.session_instrument_param(track, &param)?;
         let generation = self.engine.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT);
         let session_at_queue = self
             .editor_instrument_params
             .iter()
             .find(|e| e.track == track && e.param == param && e.generation == generation)
             .map_or(Some(current), |e| e.session_at_queue);
-        self.editor_instrument_params.retain(|e| e.track != track || e.param != param);
-        self.editor_instrument_params.push(QueuedInstrumentParam { track, param, value, session_at_queue, generation });
+        Some(QueuedInstrumentParam { track, param, value, session_at_queue, generation })
+    }
+
+    fn queue_editor_instrument_param(&mut self, track: TrackId, param: String, value: f32) {
+        if let Some(entry) = self.editor_instrument_param(track, param, value) {
+            self.editor_instrument_params.retain(|e| e.track != track || e.param != entry.param);
+            self.editor_instrument_params.push(entry);
+        }
     }
 
     /// Stores queued held parameters for `tracks` with `mix.insert_params` (slot `"instrument"`).
@@ -325,13 +331,18 @@ impl SoundApp {
         if !std::mem::take(&mut self.editor_poll_due) {
             return;
         }
+        let mut reports = self.take_export_edits();
         #[cfg(test)]
         if let Some(poll) = self.editor_poll_fixture.as_mut() {
             let (edits, states, missed) = poll(&mut self.editor_states);
-            self.finish_editor_capture(edits, states, &missed);
+            reports.extend(edits);
+            self.finish_editor_capture(reports, states, &missed);
             return;
         }
         let Some(p) = &self.player else {
+            if !reports.is_empty() {
+                self.store_editor_changes(reports, Vec::new());
+            }
             // No live plugin left to read. The queued values are still edits the session holds.
             let queued = self.queued_instrument_tracks();
             self.persist_queued_instrument_params(&queued);
@@ -339,13 +350,9 @@ impl SoundApp {
             self.panel_corrections.clear();
             return;
         };
-        let (edits, states, missed) = editor_changes(
-            &mut self.editor_states,
-            p.idle(),
-            p.changed_states(),
-            |(t, slot)| !p.editor_open(t, slot),
-            |due| p.capture_states_of(due),
-        );
+        reports.extend(p.idle());
+        let (edits, states, missed) =
+            editor_changes(&mut self.editor_states, reports, p.changed_states(), |(t, slot)| !p.editor_open(t, slot), |due| p.capture_states_of(due));
         self.finish_editor_capture(edits, states, &missed);
     }
 

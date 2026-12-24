@@ -9,20 +9,81 @@ pub(crate) fn is_detached(id: &str) -> bool {
     matches!(id, "file.bounce_mix" | BOUNCE_STEMS_ID | "session.save_copy")
 }
 
+pub(crate) struct PendingEdit {
+    edit: soundcraft_playback::EditorEdit,
+    generation: u64,
+    held: Option<f32>,
+}
+
+impl PendingEdit {
+    fn current(&self, app: &SoundApp) -> bool {
+        let (track, slot, ref param, _) = self.edit;
+        self.generation == app.engine.state_generation(track, slot)
+            && app.live_generation(track, slot).is_none_or(|g| g == self.generation)
+            && self.held == held_value(&app.engine, track, slot, param)
+    }
+}
+
+fn held_value(engine: &Engine, track: TrackId, slot: usize, param: &str) -> Option<f32> {
+    let tr = engine.session().track(track)?;
+    let insert = if slot == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.as_ref()? } else { tr.mixer.inserts.get(slot)?.as_ref()? };
+    insert.params.get(param).copied()
+}
+
 impl SoundApp {
+    fn editor_reports_for_export(&mut self) -> Vec<soundcraft_playback::EditorEdit> {
+        #[cfg(test)]
+        if let Some(poll) = self.editor_poll_fixture.as_mut() {
+            return poll(&mut Vec::new()).0;
+        }
+        self.player.as_ref().map_or_else(Vec::new, |p| p.idle())
+    }
+
+    // idle drains native reports. Keep them until the normal poll can run the gesture
+    // scheduler and update the open document, even if this export fails or is cancelled.
+    pub(crate) fn take_editor_edits_for_export(&mut self) {
+        let reports = self.editor_reports_for_export();
+        for edit in reports {
+            let (track, slot, ref param, value) = edit;
+            let generation = self.engine.state_generation(track, slot);
+            if !value.is_finite() || self.live_generation(track, slot).is_some_and(|g| g != generation) {
+                continue;
+            }
+            let held = held_value(&self.engine, track, slot, param);
+            self.export_edits.push(PendingEdit { edit, generation, held });
+            self.editor_poll_due = true;
+        }
+    }
+
+    pub(crate) fn take_export_edits(&mut self) -> Vec<soundcraft_playback::EditorEdit> {
+        std::mem::take(&mut self.export_edits).into_iter().filter(|e| e.current(self)).map(|e| e.edit).collect()
+    }
+
     pub(crate) fn export_engine(&self) -> Engine {
         let states = self.export_states();
         let mut copy = detached_engine(&self.engine, states);
-        self.overlay_held_params(&mut copy);
+        let mut instruments = Vec::new();
+        for report in self.export_edits.iter().filter(|e| e.current(self)) {
+            let (track, slot, ref param, value) = report.edit;
+            if slot == soundcraft_mix::INSTRUMENT_SLOT {
+                instruments.extend(self.editor_instrument_param(track, param.clone(), value));
+            } else if held_value(&copy, track, slot, param) != Some(value)
+                && !self.linked_echoes.is_echo(&(track, slot, param.clone()), value)
+                && let Err(error) = copy.execute("mix.insert_param", &json!({"track":track.0,"slot":slot,"param":param,"value":value}))
+            {
+                log::warn!("export: editor value skipped: {error}");
+            }
+        }
+        self.overlay_held_params(&mut copy, &instruments);
         copy
     }
 
     // The plugin state alone does not include parameters still held by the session: these
     // override the state on load. Overlay pending editor values on the copy, not the live
     // session, and use the same generation/value check as a normal save.
-    fn overlay_held_params(&self, copy: &mut Engine) {
+    fn overlay_held_params(&self, copy: &mut Engine, fresh: &[crate::QueuedInstrumentParam]) {
         let mut held: Vec<(TrackId, Map<String, Value>)> = Vec::new();
-        for entry in self.editor_instrument_params.iter().filter(|entry| self.queued_param_matches_session(entry)) {
+        for entry in self.editor_instrument_params.iter().chain(fresh).filter(|entry| self.queued_param_matches_session(entry)) {
             let value = (entry.param.clone(), json!(entry.value));
             match held.iter_mut().find(|(track, _)| *track == entry.track) {
                 Some((_, values)) => values.extend([value]),
@@ -55,21 +116,6 @@ impl SoundApp {
         self.player
             .as_ref()
             .map_or_else(Vec::new, |player| current_states(&self.engine, player.capture_states(), |track, slot| player.state_generation(track, slot)))
-    }
-
-    /// An edit made in a plugin's editor since the last poll is taken before a copy is made, as
-    /// for any other save: the copy would otherwise hold the newer state under an older queued
-    /// value. The poll is the one the frame makes anyway. Without a player there is nothing to
-    /// read, and the queued values stay queued.
-    pub(crate) fn take_editor_edits_for_export(&mut self) {
-        #[cfg(test)]
-        let polling = self.player.is_some() || self.editor_poll_fixture.is_some();
-        #[cfg(not(test))]
-        let polling = self.player.is_some();
-        if polling {
-            self.editor_poll_due = true;
-            self.apply_editor_edits();
-        }
     }
 
     pub(crate) fn run_detached_export(&mut self, id: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {

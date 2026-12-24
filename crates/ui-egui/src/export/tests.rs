@@ -492,3 +492,60 @@ fn export_snapshot_keeps_a_tracks_held_values_when_one_is_refused() {
     }
     assert_eq!(param(&app.export_engine(), "cutoff"), Some(440.0));
 }
+
+#[test]
+fn control_save_copy_takes_unpolled_editor_values_without_consuming_them() {
+    let dir = Folder::new();
+    let mut session = Session::default();
+    let track = session.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let tr = session.track_mut(track).unwrap();
+    let mut instrument = Insert::new("subtractive_synth");
+    instrument.params.insert("cutoff".into(), 1000.0);
+    tr.instrument = Some(instrument);
+    let mut gain = Insert::new("gain");
+    gain.params.insert("gain".into(), 0.0);
+    tr.mixer.inserts[0] = Some(gain);
+    let mut app = SoundApp::new(Engine::new(session), None, Services::default());
+    app.engine.execute("mix.volume", &json!({"track":track.0,"db":-3})).unwrap();
+    app.engine.execute("mix.volume", &json!({"track":track.0,"db":-6})).unwrap();
+    assert!(app.engine.undo());
+    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    app.store_editor_changes(vec![(track, slot, "cutoff".into(), 440.0)], vec![]);
+    let mut reports = vec![(track, slot, "cutoff".into(), 660.0), (track, 0, "gain".into(), -6.0)];
+    app.editor_poll_fixture = Some(Box::new(move |_| (std::mem::take(&mut reports), vec![], vec![])));
+    app.editor_poll_due = false;
+    let before = Before::new(&app);
+    for name in ["First.scraft", "Second.scraft"] {
+        let path = dir.path(name);
+        let (request, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command":"session.save_copy","params":{"path":path}}));
+        crate::control::run_request(&mut app, &egui::Context::default(), &request);
+        let response = reply.try_recv().unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        before.check(&app);
+        assert_eq!(app.editor_instrument_params[0].value, 440.0);
+        let mut reopened = Engine::default();
+        soundcraft_engine::io::open_session(&mut reopened, &path).unwrap();
+        let saved = reopened.session().track(track).unwrap();
+        assert_eq!(saved.instrument.as_ref().unwrap().params["cutoff"], 660.0);
+        assert_eq!(saved.mixer.inserts[0].as_ref().unwrap().params["gain"], -6.0);
+    }
+    app.editor_poll_due = true;
+    app.apply_editor_edits();
+    assert_eq!(app.editor_instrument_params[0].value, 660.0);
+    assert_eq!(app.engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap().params["gain"], -6.0);
+}
+
+#[test]
+fn a_later_command_supersedes_an_insert_edit_drained_by_a_refused_export() {
+    let (mut app, track) = fixture();
+    app.engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": "gain"})).unwrap();
+    let mut reports = vec![(track, 0, "gain".into(), -6.0)];
+    app.editor_poll_fixture = Some(Box::new(move |_| (std::mem::take(&mut reports), vec![], vec![])));
+    let gain = |engine: &Engine| engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap().params["gain"];
+    assert!(app.run("session.save_copy", json!({})).is_err());
+    assert_eq!(gain(&app.export_engine()), -6.0);
+    app.run("mix.insert_param", json!({"track":track.0,"slot":0,"param":"gain","value":-12.0})).unwrap();
+    assert_eq!(gain(&app.export_engine()), -12.0);
+    app.apply_editor_edits();
+    assert_eq!(gain(&app.engine), -12.0);
+}
