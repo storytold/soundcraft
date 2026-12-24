@@ -195,6 +195,25 @@ fn save_in_the_question_saves_before_closing() {
 }
 
 #[test]
+fn dont_save_lets_open_session_replace_the_modified_one() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-save-changes-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+
+    let mut h = harness();
+    h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
+    mute_kick(&mut h);
+    dialogs::run_or_ask(h.state_mut(), "session.open", json!({"path": path})).unwrap();
+    steps(&mut h);
+    assert_eq!(h.state().dialogs.open_name(), Some("save_changes"));
+    click(&mut h, "Don't Save");
+    assert!(h.state().dialogs.open.is_none());
+    assert!(!h.state().engine.is_dirty(), "the open went through and dropped the change");
+    assert!(!h.state().engine.session().track_by_name("Kick").unwrap().mixer.mute);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn enter_on_a_focused_cancel_neither_saves_nor_closes() {
     let mut h = harness();
     let tracks = h.state().engine.session().tracks.len();
