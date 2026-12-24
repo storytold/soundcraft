@@ -570,6 +570,7 @@ impl SoundApp {
             if !self.pointer_down {
                 self.edit_layout.press_view = None;
             }
+            edit_window::show_stopped(self, ui);
             self.edit_layout.cancel_middle_pan();
         }
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {

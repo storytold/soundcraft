@@ -100,9 +100,9 @@ pub struct EditLayout {
     /// The view, with `scroll_y`, in which a button held on the timeline went down.
     #[serde(skip)]
     pub(crate) press_view: Option<(ZoomState, f32)>,
-    /// After Playback: the view's scroll at a stop, until it shows the playhead.
+    /// After Playback: where the view and the playhead were at a stop, until the view shows the playhead.
     #[serde(skip)]
-    pub(crate) stopped: Option<Samples>,
+    pub(crate) stopped: Option<(Samples, Samples)>,
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,

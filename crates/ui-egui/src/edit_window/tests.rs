@@ -1,4 +1,5 @@
 use super::*;
+use crate::MainWindow;
 use egui::accesskit::Role;
 use egui_kittest::{
     Harness,
@@ -1246,7 +1247,7 @@ fn playback_scrolls_the_view_only_once_no_button_is_held_on_the_timeline() {
 #[test]
 fn after_playback_shows_where_it_stopped_once_no_button_is_held_on_the_timeline() {
     let scroll = |h: &Harness<SoundApp>| h.state().engine.session().edit.zoom.scroll;
-    let stopped = |pressed: bool| {
+    let stopped = |pressed: bool, window: MainWindow| {
         let (mut h, from, _) = drag_for("a clip");
         let app = h.state_mut();
         app.engine.session_mut().edit.scrolling = "after_playback".into();
@@ -1257,6 +1258,7 @@ fn after_playback_shows_where_it_stopped_once_no_button_is_held_on_the_timeline(
         if pressed {
             h.drag_at(from);
         }
+        h.state_mut().ui.window = window;
         h.state_mut().stop_play();
         if !pressed {
             h.event(wheel(40.0));
@@ -1265,13 +1267,16 @@ fn after_playback_shows_where_it_stopped_once_no_button_is_held_on_the_timeline(
         (h, from)
     };
     let shown = |h: &Harness<SoundApp>| scroll(h) > 48_000 * 500;
-    assert!(shown(&stopped(false).0), "no button held, the wheel still turning");
+    assert!(shown(&stopped(false, MainWindow::Edit).0), "no button held, the wheel still turning");
+    assert!(shown(&stopped(false, MainWindow::Mix).0), "over the Mix window, before the Edit window is back");
     let shown_after = |meanwhile: &&str| {
-        let (mut h, from) = stopped(true);
+        let (mut h, from) = stopped(true, MainWindow::Edit);
         assert_eq!(scroll(&h), 0, "held");
         match *meanwhile {
             "a scroll" => scroll_by(&mut h, 40.0),
             "a scroll there and back" => [40.0, -40.0].into_iter().for_each(|px| scroll_by(&mut h, px)),
+            "a scroll of the tracks" => h.state_mut().edit_layout.scroll_y += 24.0,
+            "another place for the playhead" => h.state_mut().engine.transport.position = 48_000 * 900,
             "another mode" => h.state_mut().engine.session_mut().edit.scrolling = "none".into(),
             _ => {}
         }
@@ -1282,8 +1287,9 @@ fn after_playback_shows_where_it_stopped_once_no_button_is_held_on_the_timeline(
         h.run_steps(3);
         shown(&h)
     };
-    let all = ["nothing", "a scroll", "a scroll there and back", "another mode", "the wheel right after"];
-    assert_eq!(all.into_iter().filter(shown_after).collect::<Vec<_>>(), ["nothing"]);
+    let kept = ["nothing", "a scroll of the tracks"];
+    let dropped = ["a scroll", "a scroll there and back", "another place for the playhead", "another mode", "the wheel right after"];
+    assert_eq!(kept.into_iter().chain(dropped).filter(shown_after).collect::<Vec<_>>(), kept);
 }
 
 /// Playback stops during the click, and the click ends in the very frame of the next press.

@@ -171,7 +171,7 @@ impl SoundApp {
                 edit.timeline_selection = edit.selection;
             }
         }
-        self.edit_layout.stopped = after_playback.then_some(scroll);
+        self.edit_layout.stopped = after_playback.then_some((scroll, self.engine.transport.position));
         self.edit_layout.follow_hold = false;
     }
 

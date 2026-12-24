@@ -234,16 +234,20 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
 }
 
 /// After Playback never scrolls while playing: once stopped, this brings the playhead into view (only if it is off-screen),
-/// when no button is held on the timeline and unless the view has moved meanwhile. Every other mode keeps its view.
-pub(super) fn show_stopped(app: &mut SoundApp, ui: &Ui, tl: Rect) {
-    let (s, at) = (app.engine.session(), app.engine.transport.position.max(0));
-    let due = app.edit_layout.stopped == Some(s.edit.zoom.scroll) && s.edit.scrolling == "after_playback" && !app.is_playing();
+/// when no button is held on the timeline and unless you have scrolled along it or located elsewhere meanwhile.
+/// Every other mode keeps its view.
+pub(crate) fn show_stopped(app: &mut SoundApp, ui: &Ui) {
+    let (s, at) = (app.engine.session(), app.engine.transport.position);
+    let due = app.edit_layout.stopped == Some((s.edit.zoom.scroll, at)) && s.edit.scrolling == "after_playback" && !app.is_playing();
     if due && (app.edit_layout.press_view.is_some() || ui.input(|i| i.pointer.any_released())) {
         return;
     }
     app.edit_layout.stopped = None;
+    let (tl, at) = (rect(app.edit_layout.timeline), at.max(0));
     if due && !tl.x_range().contains(x_of(s, tl, at)) {
         let _ = app.engine.execute("view.scroll", &json!({"to": at}));
+        // The Universe has been drawn with the old view.
+        ui.request_repaint();
     }
 }
 
