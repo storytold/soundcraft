@@ -13,7 +13,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Set Note Properties",
         [],
         None,
-        "{clip, indices: [n], pitch?, length_ticks? | length_add?, velocity? | velocity_add? | velocity_percent? | velocity_ramp?: [from, to], release_velocity?, channel?: 0..15}",
+        "{clip, indices: [n], pitch?, length_ticks? | length_add? | start_add? (moves the start, the end stays; neither relative change runs into a neighbour of the same pitch), velocity? | velocity_add? | velocity_percent? | velocity_ramp?: [from, to], release_velocity?, channel?: 0..15}",
         always,
         notes_set
     )]
@@ -57,6 +57,38 @@ fn sort_marked(sequence: &mut Sequence, marked: Vec<bool>) -> Vec<usize> {
     indices
 }
 
+/// For each note, how far a relative change may grow it: back to the end of an earlier note of its
+/// pitch and channel, on to the start of the next. Notes that already overlap may keep doing so.
+fn room(notes: &[Note]) -> Vec<(i64, i64)> {
+    let mut order: Vec<(u8, u8, i64, i64, usize)> =
+        notes.iter().enumerate().map(|(i, n)| (n.channel, n.pitch, n.start, n.start.saturating_add(n.length), i)).collect();
+    order.sort_unstable();
+    let mut room = vec![(0, i64::MAX); notes.len()];
+    for same in order.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        // The furthest end among the notes that start earlier.
+        let mut earlier = 0;
+        for together in same.chunk_by(|a, b| a.2 == b.2) {
+            let next = same.get(same.partition_point(|n| n.2 <= together.first().map_or(0, |t| t.2))).map_or(i64::MAX, |n| n.2);
+            for &(_, _, start, end, i) in together {
+                // Another note struck at the same time, or one that already covers this one,
+                // leaves no room to grow the end.
+                let after = if together.len() > 1 {
+                    start
+                } else if earlier > end {
+                    end
+                } else {
+                    next
+                };
+                if let Some(r) = room.get_mut(i) {
+                    *r = (earlier, after);
+                }
+            }
+            earlier = together.iter().map(|n| n.3).fold(earlier, i64::max);
+        }
+    }
+    room
+}
+
 /// An optional whole number that must lie in `min..=max`.
 fn within(p: &Value, key: &str, min: i64, max: i64, cmd: &str) -> Result<Option<i64>> {
     match p.get(key) {
@@ -76,6 +108,7 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
     let pitch = within(p, "pitch", 0, 127, CMD)?;
     let length = within(p, "length_ticks", 1, i64::MAX, CMD)?;
     let length_add = within(p, "length_add", i64::MIN, i64::MAX, CMD)?;
+    let start_add = within(p, "start_add", i64::MIN, i64::MAX, CMD)?;
     let velocity = within(p, "velocity", 1, 127, CMD)?;
     let add = within(p, "velocity_add", -127, 127, CMD)?;
     let percent = within(p, "velocity_percent", 0, 12_700, CMD)?;
@@ -95,10 +128,10 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
     if [velocity.is_some(), add.is_some(), percent.is_some(), ramp.is_some()].iter().filter(|x| **x).count() > 1 {
         return Err(bad(CMD, "give only one of `velocity`, `velocity_add`, `velocity_percent` or `velocity_ramp`"));
     }
-    if length.is_some() && length_add.is_some() {
-        return Err(bad(CMD, "give only one of `length_ticks` or `length_add`"));
+    if [length, length_add, start_add].iter().flatten().count() > 1 {
+        return Err(bad(CMD, "give only one of `length_ticks`, `length_add` or `start_add`"));
     }
-    if ramp.is_none() && [pitch, length, length_add, velocity, add, percent, release, channel].iter().all(Option::is_none) {
+    if ramp.is_none() && [pitch, length, length_add, start_add, velocity, add, percent, release, channel].iter().all(Option::is_none) {
         return Err(bad(CMD, "name at least one property to set"));
     }
     let mut sequence = sequence_of(e, id, CMD)?;
@@ -113,19 +146,49 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let marked_len = sequence.notes.len();
     let marked: Vec<bool> = (0..marked_len).map(|i| idx.contains(&i)).collect();
+    // Room is measured where the notes will be: a new pitch or channel brings new neighbours.
+    let placed: Vec<Note> = sequence
+        .notes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| match idx.contains(&i) {
+            true => Note { pitch: pitch.map_or(n.pitch, |x| x as u8), channel: channel.map_or(n.channel, |x| x as u8), ..*n },
+            false => *n,
+        })
+        .collect();
+    let room = room(&placed);
+    // Named notes struck together would all move back at once, and their overlap would grow.
+    let mut struck: Vec<(u8, u8, i64)> = idx.iter().filter_map(|&i| placed.get(i)).map(|n| (n.channel, n.pitch, n.start)).collect();
+    struck.sort_unstable();
+    let together: BTreeSet<(u8, u8, i64)> = struck
+        .windows(2)
+        .filter_map(|w| match w {
+            [a, b] if a == b => Some(*a),
+            _ => None,
+        })
+        .collect();
     let mut changed = 0usize;
-    for (_, n) in sequence.notes.iter_mut().enumerate().filter(|(i, _)| idx.contains(i)) {
+    for (i, n) in sequence.notes.iter_mut().enumerate().filter(|(i, _)| idx.contains(i)) {
+        let (back, on) = room.get(i).copied().unwrap_or((0, i64::MAX));
+        let key = (channel.map_or(n.channel, |x| x as u8), pitch.map_or(n.pitch, |x| x as u8), n.start);
+        let back = if together.contains(&key) { n.start } else { back };
         // Velocity 0 would be a note-off, so a relative change stops at 1.
         let v = i64::from(n.velocity);
         let new_velocity = velocity.or(add.map(|a| v + a)).or(percent.map(|pc| (v * pc + 50) / 100)).or(ramped(n.start));
+        // Moving the start keeps the end, and stops a tick short of it and at the clip's start.
+        let end = n.start.saturating_add(n.length);
+        let start = start_add.map_or(n.start, |d| n.start.saturating_add(d).min(end.saturating_sub(1)).max(back.min(n.start)));
         let new = Note {
+            start,
             pitch: pitch.map_or(n.pitch, |x| x as u8),
             // A relative change never shrinks a note away.
-            length: length.or(length_add.map(|d| n.length.saturating_add(d).max(1))).unwrap_or(n.length),
+            length: length
+                .or(length_add.map(|d| n.length.saturating_add(d).min(on.max(end).saturating_sub(n.start)).max(1)))
+                .or(start_add.map(|_| end.saturating_sub(start)))
+                .unwrap_or(n.length),
             velocity: new_velocity.map_or(n.velocity, |x| x.clamp(1, 127) as u8),
             release_velocity: release.map_or(n.release_velocity, |x| x as u8),
             channel: channel.map_or(n.channel, |x| x as u8),
-            ..*n
         };
         changed += usize::from(new != *n);
         *n = new;
@@ -214,6 +277,38 @@ mod tests {
     }
 
     #[test]
+    fn start_add_moves_the_start_and_keeps_the_end() {
+        let (mut e, clip) = clip_with(&[90]);
+        e.execute("midi.note_edit", &json!({"clip": clip, "index": 0, "start_ticks": 100, "length_ticks": 50})).unwrap();
+        let span = |e: &mut Engine| {
+            let n = notes(e, clip);
+            (n[0]["start"].as_i64().unwrap(), n[0]["length"].as_i64().unwrap())
+        };
+        for (by, start) in [(-30, 70), (-500, 0), (500, 149)] {
+            e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0], "start_add": by})).unwrap();
+            assert_eq!(span(&mut e), (start, 150 - start), "start_add {by}");
+        }
+        assert!(e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0], "start_add": 1, "length_add": 1})).is_err());
+    }
+
+    #[test]
+    fn relative_changes_stop_at_the_neighbouring_notes_of_the_same_pitch() {
+        let (mut e, clip) = clip_with(&[90]);
+        let pitch = notes(&mut e, clip)[0]["pitch"].clone();
+        e.execute("midi.note_edit", &json!({"clip": clip, "index": 0, "start_ticks": 100, "length_ticks": 50})).unwrap();
+        for start in [0, 200] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 50})).unwrap();
+        }
+        let spans = |e: &mut Engine| -> Vec<(i64, i64)> {
+            notes(e, clip).iter().map(|n| (n["start"].as_i64().unwrap(), n["length"].as_i64().unwrap())).collect()
+        };
+        e.execute("midi.notes_set", &json!({"clip": clip, "indices": [1], "length_add": 500})).unwrap();
+        assert_eq!(spans(&mut e), [(0, 50), (100, 100), (200, 50)]);
+        e.execute("midi.notes_set", &json!({"clip": clip, "indices": [1], "start_add": -500})).unwrap();
+        assert_eq!(spans(&mut e), [(0, 50), (50, 150), (200, 50)]);
+    }
+
+    #[test]
     fn channel_and_release_velocity_are_set_on_the_named_notes_only() {
         let (mut e, clip) = clip_with(&[40, 80]);
         let r = e.execute("midi.notes_set", &json!({"clip": clip, "indices": [1], "channel": 5, "release_velocity": 9})).unwrap();
@@ -245,5 +340,33 @@ mod tests {
             assert!(e.execute("midi.notes_set", &p).is_err(), "{p}");
         }
         assert_eq!(velocities(&mut e, clip), [40]);
+    }
+
+    /// A clip with one 50-tick note per `(start, pitch)`.
+    fn clip_at(at: &[(i64, u8)]) -> (Engine, u64) {
+        let (mut e, clip) = clip_with(&[]);
+        for &(start, pitch) in at {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 50})).unwrap();
+        }
+        (e, clip)
+    }
+
+    fn starts_and_ends(e: &mut Engine, clip: u64) -> Vec<(i64, i64)> {
+        let tick = |n: &Value, key| n[key].as_i64().unwrap();
+        notes(e, clip).iter().map(|n| (tick(n, "start"), tick(n, "start") + tick(n, "length"))).collect()
+    }
+
+    #[test]
+    fn a_change_of_pitch_stops_before_the_new_neighbour() {
+        let (mut e, clip) = clip_at(&[(100, 60), (200, 62)]);
+        e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0], "pitch": 62, "length_add": 500})).unwrap();
+        assert_eq!(starts_and_ends(&mut e, clip).first(), Some(&(100, 200)));
+    }
+
+    #[test]
+    fn notes_struck_together_do_not_both_move_back() {
+        let (mut e, clip) = clip_at(&[(100, 60), (100, 60)]);
+        e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0, 1], "start_add": -50})).unwrap();
+        assert!(starts_and_ends(&mut e, clip).iter().all(|n| n.0 == 100));
     }
 }
