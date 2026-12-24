@@ -321,6 +321,44 @@ fn a_silent_tracks_stem_stays_silent_when_another_track_sends_pre_fader_to_a_sha
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Solo Safe keeps a track playing while another is soloed. In stems it has a file of its own, so it stays out of
+/// the others, in a folder or not.
+#[test]
+fn a_solo_safe_track_stays_out_of_the_other_stems() {
+    let mut e = soundcraft_engine::Engine::default();
+    let sr = e.session().sample_rate.hz();
+    let frames = sr as usize / 4;
+    let samples: Vec<f32> = (0..frames).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()).collect();
+    let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
+    let s = e.session_mut();
+    let folder = s.add_track(soundcraft_model::TrackKind::Folder, soundcraft_model::ChannelFormat::Stereo, Some("Group"));
+    let group = s.add_bus("Group", soundcraft_model::ChannelFormat::Stereo);
+    s.track_mut(folder).unwrap().mixer.input = soundcraft_model::Route::Bus(group);
+    s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Quiet"));
+    let source = soundcraft_engine::io::add_source(s, "tone", audio, None, FileFormat::Wav);
+    for name in ["Loose", "Grouped"] {
+        let id = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, frames as i64);
+        soundcraft_engine::edit::place_clip(s, id, clip);
+        let t = s.track_mut(id).unwrap();
+        t.mixer.solo_safe = true;
+        if name == "Grouped" {
+            t.folder = Some(folder);
+            t.mixer.output = soundcraft_model::Route::Bus(group);
+        }
+    }
+    let dir = scratch("bounce-stems-solo-safe");
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    let files = bounce_stems(&e, &dir.to_string_lossy(), Range::new(0, frames as i64), &opts).unwrap();
+    let peak_of = |name: &str| {
+        let path = files.iter().find(|f| f.ends_with(&format!("{name}.wav"))).unwrap();
+        craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.peak()
+    };
+    assert_eq!(peak_of("Quiet"), 0.0);
+    assert!(peak_of("Loose") > 0.01 && peak_of("Grouped") > 0.01);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An aux that makes sound of its own (a Signal Generator insert) and sends pre-fader to a return
 /// is solo-muted in every stem that does not feed it, so it must not put its signal into them.
 #[test]
@@ -1164,10 +1202,11 @@ fn with_missing_audio(dir: &std::path::Path, tracks: &[&str]) -> soundcraft_engi
     for name in tracks {
         let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some(name));
         let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
-        let source = soundcraft_engine::io::add_source(s, &format!("{name} take"), audio, None, FileFormat::Wav);
+        let take = format!("{name} take");
+        let source = soundcraft_engine::io::add_source(s, &take, audio, None, FileFormat::Wav);
         // Two clips of one file.
         for start in [0, 48_000] {
-            let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "clip", source, 0, start, 48_000);
+            let clip = soundcraft_model::Clip::audio(s.new_clip_id(), &take, source, 0, start, 48_000);
             soundcraft_engine::edit::place_clip(s, track, clip);
         }
     }
@@ -1230,18 +1269,14 @@ fn a_bounce_without_many_files_lists_them_all_in_a_short_warning() {
     assert!(warning.contains("40 audio files") && warning.contains("Track 1") && !warning.contains("Track 40"), "{warning}");
 }
 
-/// Track Bounce and Commit play a missing file as silence too, and say so.
+/// Track Bounce and Commit would put the original away behind a silent track: they refuse, by the clip's name.
 #[test]
-fn track_bounce_names_the_audio_it_was_rendered_without() {
+fn track_bounce_refuses_audio_that_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     let mut e = with_missing_audio(dir.path(), &["Vox"]);
     let vox = e.session().tracks[0].id;
-    let r = e.execute("track.bounce", &serde_json::json!({"tracks": [vox.0]})).unwrap();
-    let s = e.session();
-    let old = s.track(vox).unwrap();
-    assert!(old.inactive && old.hidden, "the original is put away");
-    let new = s.track(soundcraft_model::TrackId(r["tracks"][0].as_u64().unwrap())).unwrap();
-    let audio = s.pool.get(new.clips()[0].source().unwrap()).unwrap();
-    assert!(audio.buffer.channels.iter().flatten().all(|x| *x == 0.0), "the new track is silent");
-    assert!(r["warning"].as_str().is_some_and(|w| w.contains("Vox take")), "nothing says so: {r}");
+    let err = e.execute("track.bounce", &serde_json::json!({"tracks": [vox.0]})).unwrap_err().to_string();
+    assert!(err.contains("Vox take"), "{err}");
+    let old = e.session().track(vox).unwrap();
+    assert!(!old.inactive && !old.hidden, "the original stays");
 }
