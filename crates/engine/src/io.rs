@@ -369,6 +369,24 @@ pub fn stored_path(stored: &str, session: &Path) -> std::result::Result<PathBuf,
     craft_docpath::resolve_absolute(stored, Some(&session)).map_err(|why| format!("not opened: {why}"))
 }
 
+/// The full path of a link that isn't one, stored in the session file `session`, for storing it in
+/// a session elsewhere. `None` when it was saved on another system and can't be used on this one
+/// (`C:\take.mxf` counts as relative on Unix, `/Volumes/take.mxf` on Windows): it is kept as
+/// written. An error when it is refused for any other reason, as from another folder the same text
+/// could name another file.
+fn path_from(stored: &str, session: &Path) -> std::result::Result<Option<PathBuf>, String> {
+    // Windows itself writes a path from the top of the session's drive with `\`.
+    if cfg!(windows) && stored.starts_with('/') {
+        return Ok(None);
+    }
+    let session = std::path::absolute(session).unwrap_or_else(|_| session.to_path_buf());
+    match craft_docpath::resolve(stored, Some(&session)) {
+        Ok(path) => Ok(path.is_absolute().then_some(path)),
+        Err(craft_docpath::Refused::Network) => Ok(None),
+        Err(why) => Err(format!("not opened: {why}")),
+    }
+}
+
 /// Whether the Media Folders in use hold a verified copy of the identified recording `src`, which is
 /// where reopening a session looks for it when its saved path can't be opened. False for a source
 /// without an identity, with the folders off, or where there are none (the browser).
@@ -1609,8 +1627,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             if !same_dir
                 && Path::new(&src.path).is_relative()
                 && let Some(f) = &from
+                && let Some(original) = path_from(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?
             {
-                let original = stored_path(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?;
                 src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
             }
             continue;
