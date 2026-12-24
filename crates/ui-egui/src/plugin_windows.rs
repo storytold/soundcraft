@@ -246,7 +246,9 @@ impl SoundApp {
         if p.editor_open(at.0, at.1) {
             return ("open", None);
         }
-        if !p.has_editor(at.0, at.1) {
+        let (error, refused) = (p.editor_error(at.0, at.1), p.state_refused(at.0, at.1));
+        // A plugin that turned out to have no view when the user asked for it still holds its settings back.
+        if !p.has_editor(at.0, at.1) && !(refused && error.is_some()) {
             // The player keeps no record of most built-in plugins, which always load.
             return if hosted && p.state_generation(at.0, at.1).is_none() {
                 ("unavailable", Some("the plugin is not loaded".into()))
@@ -254,9 +256,8 @@ impl SoundApp {
                 ("none", Some("the plugin has no editor of its own".into()))
             };
         }
-        let error = p.editor_error(at.0, at.1);
         // Before a failure: the editor stays shut until the user asks for it, whatever became of the last try.
-        if p.state_refused(at.0, at.1) {
+        if refused {
             let mut reason = "the plugin refused its saved settings, and opening its editor could replace them".to_string();
             if let Some(error) = error {
                 reason.push_str("; it didn't open when asked to: ");

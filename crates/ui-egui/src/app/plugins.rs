@@ -741,6 +741,26 @@ mod tests {
         }
     }
 
+    /// A plugin that only says it has no view once it is asked for one.
+    struct NoView(bool);
+
+    impl soundcraft_dsp::PluginEditor for NoView {
+        fn open(&mut self) -> Result<(), String> {
+            self.0 = true;
+            Err("it has no view".into())
+        }
+        fn close(&mut self) {}
+        fn is_open(&self) -> bool {
+            false
+        }
+        fn has_window(&self) -> bool {
+            !self.0
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
     #[test]
     fn window_plugin_says_what_became_of_the_plugins_own_editor() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -791,6 +811,13 @@ mod tests {
         let (editor, reason) = ask(&mut app, 1);
         assert_eq!(editor, "held", "a failed try doesn't lift the hold");
         assert!(reason.unwrap().contains("no room on this screen"), "and the reply says why it failed");
+
+        let player = app.player.as_ref().unwrap();
+        player.set_editor(track, 1, Box::new(NoView(false)));
+        player.open_editor(track, 1).unwrap_err();
+        let (editor, reason) = ask(&mut app, 1);
+        assert_eq!(editor, "held", "having no view doesn't lift the hold either");
+        assert!(reason.unwrap().contains("it has no view"));
 
         app.engine.session_mut().tracks[0].mixer.inserts[2].as_mut().unwrap().plugin = "au:no.such.plugin".into();
         assert_eq!(app.editor_report((track, 2)).0, "unavailable", "a hosted plugin that didn't load");
