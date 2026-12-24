@@ -100,7 +100,9 @@ files are never overwritten by this fallback.
 `run` and `script` take `--in-place` only with `--in`. A `--bounce` naming the `--in` session, and
 `--bounce` and `--save` naming one file, are refused with or without `--in-place`. With
 `--in-place`, an output that is a symbolic link to the input replaces the file it links to; the
-link stays. An existing file that is not an input is replaced without asking.
+link stays. An output that is another hard link to the input is refused (exit 2), since writing it
+would replace that name only and leave the input as it was: name the input itself. An existing file
+that is not an input is replaced without asking.
 
 ## Environment variables
 

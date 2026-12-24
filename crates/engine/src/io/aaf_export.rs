@@ -312,7 +312,7 @@ fn write_all(
             let bytes = wav(session, media, bits, &mut clipped)?;
             // Created private, then given the AAF's access before any audio is in it: no one the
             // AAF keeps out can open it in between.
-            let (mut file, created) = create_clip_file(&dir, &sidecar_stem(&source.name), &mut names, true)?;
+            let (mut file, created) = create_clip_file(&dir, &sidecar_stem(&source.name), "wav", &mut names, true)?;
             written.files.push(created.clone());
             #[cfg(unix)]
             {
