@@ -702,7 +702,8 @@ fn a_command_that_needs_a_choice_is_refused_and_keeps_its_keys() {
 #[test]
 fn a_command_that_needs_a_value_is_refused() {
     let mut app = demo();
-    for id in ["view.zoom_by", "mix.send_level", "window.plugin"] {
+    // Also those whose registry text writes a required parameter as a bare name, or as a choice of two.
+    for id in ["view.zoom_by", "mix.send_level", "window.plugin", "track.rename", "session.comments", "event.tempo", "markers.delete"] {
         let refused = app.run("ui.shortcut", json!({"command": id, "shortcut": "Cmd+Alt+K"})).unwrap_err();
         assert!(refused.contains("needs a value"), "{id}: {refused}");
     }
@@ -985,6 +986,9 @@ fn an_agent_does_not_answer_the_dialog_for_the_person() {
     for way in ["Escape", "Cancel", "OK", "engine.execute", "ui.menu.invoke"] {
         let mut h = by_agent(way, true);
         assert!(h.state().ui.show_shortcuts, "{way}: the dialog stays");
+        if matches!(way, "Escape" | "Cancel" | "OK") {
+            assert!(h.state().ui.status.contains("tried to close Keyboard Shortcuts"), "{way}: {}", h.state().ui.status);
+        }
         click(&mut h, "Cancel");
         assert!(!h.state().ui.show_shortcuts);
         assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default(), "{way}: the person's Cancel undoes their change");

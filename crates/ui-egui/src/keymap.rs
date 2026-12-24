@@ -830,4 +830,46 @@ mod tests {
         assert_eq!(json, serde_json::json!({"session.save": ["Cmd+Alt+F9"]}));
         assert_eq!(serde_json::from_value::<Rebinds>(json).unwrap(), r);
     }
+
+    #[test]
+    fn two_commands_cannot_be_given_the_same_keys_at_once() {
+        let two = |a: &str, b: &str| {
+            Rebinds(BTreeMap::from([("session.save".to_owned(), vec![a.to_owned()]), ("window.shortcuts".to_owned(), vec![b.to_owned()])]))
+        };
+        let refused = two("F9", "F9").check(false).unwrap_err();
+        assert!(refused.contains("session.save") && refused.contains("window.shortcuts"), "{refused}");
+        // The same keys written another way are the same keys.
+        assert!(two("Cmd+Alt+K", "cmd+alt+k").check(false).is_err());
+        assert!(two("F9", "F8").check(false).is_ok());
+        // The keys a command has by default beside a chord are not given to it: another command that took them has them.
+        let save = default_of("session.save").unwrap();
+        assert!(two("F9", save).check(false).is_ok());
+        let mut taken = two(save, "F9");
+        taken.0.insert("session.save_as".into(), vec![save.into()]);
+        assert!(taken.check(false).is_err());
+        // Commands that share their default (Play and Stop) keep sharing it.
+        let space = default_of("transport.play").unwrap();
+        assert_eq!(default_of("transport.stop"), Some(space));
+        let mut shared = Rebinds(BTreeMap::from([("transport.play".to_owned(), vec![space.to_owned(), "F9".to_owned()])]));
+        shared.0.insert("transport.stop".into(), vec![space.into()]);
+        assert!(shared.check(false).is_ok());
+        // One this build does not know takes no keys, so it conflicts with none.
+        let mut later = two("F9", "F8");
+        later.0.insert("a.later_command".into(), vec!["F9".into()]);
+        assert!(later.check(false).is_ok());
+    }
+
+    #[test]
+    fn a_set_state_is_written_and_refused_as_the_shortcut_command_does() {
+        // Off macOS Ctrl with an arrow is how the registry writes Cmd with it, and Ctrl is not a key there otherwise.
+        let up = default_of("track.height_up").unwrap();
+        let mut r = Rebinds(BTreeMap::from([("window.shortcuts".to_owned(), vec!["Cmd+Up".to_owned()])]));
+        r.check(false).unwrap();
+        assert_eq!(r.0["window.shortcuts"], [up]);
+        let mut ctrl = Rebinds(BTreeMap::from([("window.shortcuts".to_owned(), vec!["Ctrl+K".to_owned()])]));
+        assert!(ctrl.check(false).is_err());
+        assert!(ctrl.check(true).is_ok());
+        let mut default = Rebinds(BTreeMap::from([("track.height_up".to_owned(), vec![up.to_owned()])]));
+        assert!(default.check(false).is_ok(), "the default a command has with Ctrl can be given back");
+    }
 }
