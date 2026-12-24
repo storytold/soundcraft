@@ -329,6 +329,9 @@ impl SoundApp {
                     "edit.paste" => self.announce_paste(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    "track.scroll_to" => {
+                        let _ = self.run("view.scroll_into_view", serde_json::json!({"track": v["track"], "reveal": true}));
+                    }
                     "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     "edit.fades_create" => self.report_fades(&v),

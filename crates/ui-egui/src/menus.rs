@@ -193,6 +193,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.scroll_to",
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",

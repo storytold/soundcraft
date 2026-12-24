@@ -102,6 +102,7 @@ mod sampler_window;
 mod save_as_replace;
 mod save_changes;
 mod scroll_into_view;
+mod scroll_to_track;
 mod send_drag;
 mod send_fine_adjustment;
 mod send_views;
