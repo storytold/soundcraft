@@ -586,6 +586,21 @@ fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'stati
         .or_else(|| unavailable_solo_mode(path).then_some((path, SOLO_MODE_UNAVAILABLE)))
 }
 
+/// What is missing for engine command `id`, which [`NOT_IMPLEMENTED`] lists.
+pub(crate) fn not_implemented(id: &str) -> Option<&'static str> {
+    NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| *why)
+}
+
+/// The `window.*` command that opens the window of engine command `id`, when only its menu item opens one: the engine
+/// command, run by itself, returns the window's state (or, for Beat Analysis, runs without its window). Found by the
+/// menu item's path, the command's menu and label; Beat Analysis is "Event > Beat Detective" in the menu.
+pub(crate) fn window_command_of(id: &str) -> Option<&'static str> {
+    let command = soundcraft_engine::find_command(id)?;
+    let path =
+        if id == "event.beat_detective" { "Event > Beat Detective".to_owned() } else { format!("{} > {}", command.menu.join(" > "), command.label) };
+    MENU_WINDOWS.iter().find(|(p, w)| *p == path && w.starts_with("window.") && *w != id).map(|(_, w)| *w)
+}
+
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
 pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
     catalog::implemented_by(path, extra).or_else(|| MENU_WINDOWS.iter().find(|(p, _)| *p == path).map(|(_, w)| w.to_string()))
@@ -900,6 +915,16 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
 /// Keyboard shortcut for a dialog command, one that would close a modified session, or one only its menu item can do:
 /// open its dialog, or do it. Returns true when handled, also when the command must wait for the take being recorded.
 pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
+    // Keys saved for one of these before it was refused (or typed into the state): the menu item says it is not available.
+    if let Some(why) = not_implemented(id) {
+        app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = id, why = crate::localization::text(why));
+        return true;
+    }
+    // The command of an item that opens a window does so from the window command, as the menu item does.
+    if let Some(window) = window_command_of(id) {
+        let _ = app.run(window, json!({"value": true}));
+        return true;
+    }
     if id == "file.import_aaf" {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
@@ -1618,6 +1643,23 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(!app.engine.is_dirty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A change saved for the engine twin of a window command (the keys were given before they were refused) opens the
+    /// window, as the menu item does; one for a command whose feature is not built says so and runs nothing.
+    #[test]
+    fn keys_saved_for_a_windows_twin_open_the_window_and_for_an_unbuilt_feature_say_so() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert!(!app.ui.show_playback_engine && !app.ui.show_time_ops && !app.ui.show_beat_detective);
+        for id in ["setup.hardware", "event.time_ops_window", "event.beat_detective"] {
+            assert!(invoke_shortcut_dialog(&mut app, id), "{id}");
+        }
+        assert!(app.ui.show_playback_engine && app.ui.show_time_ops && app.ui.show_beat_detective);
+
+        let before = app.engine.session().edit.flag("options.midi_live_mode");
+        assert!(invoke_shortcut_dialog(&mut app, "options.midi_live_mode"));
+        assert!(app.ui.status.contains("isn't available yet"), "{}", app.ui.status);
+        assert_eq!(app.engine.session().edit.flag("options.midi_live_mode"), before, "nothing ran");
     }
 
     #[test]

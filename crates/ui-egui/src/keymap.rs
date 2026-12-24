@@ -90,10 +90,16 @@ fn keys_in(default: &'static str) -> Vec<&'static str> {
 
 /// Whether one shortcut can run `id`. It cannot run a command that needs a choice: one whose default keys are a
 /// family ("F5-F9" picks the tool by the key), or whose menu items each run it with their own choice (a rating, a
-/// ruler). Such a command keeps the keys it has. Nor can it run one that [`needs_value`].
+/// ruler). Such a command keeps the keys it has. Nor can it run one that [`needs_value`], one whose feature is not
+/// built ([`crate::menus::NOT_IMPLEMENTED`]), or the twin of a window command, which its menu item opens
+/// ([`crate::menus::window_command_of`]): the window command takes the keys.
 pub fn takes_keys(id: &str) -> bool {
     let one_chord = default_of(id).is_none_or(|keys| parse(keys).is_some());
-    one_chord && crate::menus::params_for("", id).as_object().is_none_or(serde_json::Map::is_empty) && !needs_value(id)
+    one_chord
+        && crate::menus::params_for("", id).as_object().is_none_or(serde_json::Map::is_empty)
+        && !needs_value(id)
+        && crate::menus::not_implemented(id).is_none()
+        && crate::menus::window_command_of(id).is_none()
 }
 
 /// Whether `id` needs a value (Zoom By needs the factor) and nothing asks for one: no dialog opens for it, and it is in
@@ -134,6 +140,16 @@ fn requires_param(params: &str) -> bool {
 
 /// What the person is told when they ask for the keys of a command [`takes_keys`] refuses.
 pub fn fixed_keys(id: &str) -> String {
+    if let Some(why) = crate::menus::not_implemented(id) {
+        return crate::localized_format!("{command} isn't available yet: {why}", command = label_of(id), why = crate::localization::text(why));
+    }
+    if let Some(window) = crate::menus::window_command_of(id) {
+        return crate::localized_format!(
+            "{command} only stands for the window of {window}: give the keys to that command.",
+            command = label_of(id),
+            window = label_of(window)
+        );
+    }
     if needs_value(id) {
         return crate::localized_format!("{command} needs a value that a shortcut cannot give it.", command = label_of(id));
     }
@@ -810,6 +826,40 @@ mod tests {
         let offered = |id: &str| shared.bindable(&id.into()).is_some_and(listed);
         assert!(!offered("edit.tool") && !offered("view.ruler"));
         assert!(offered("session.save"));
+    }
+
+    #[test]
+    fn a_command_that_only_stands_for_a_window_or_a_missing_feature_is_not_offered_keys() {
+        let shared = Rebinds::default().shared(true);
+        let mut r = Rebinds::default();
+        let twins = [
+            ("setup.keyboard_shortcuts", "window.shortcuts"),
+            ("setup.hardware", "window.playback_engine"),
+            ("setup.playback_engine", "window.playback_engine"),
+            ("setup.io", "window.io_setup"),
+            ("setup.midi_input_devices", "window.playback_engine"),
+            ("event.time_ops_window", "window.time_ops"),
+            ("event.tempo_ops_window", "window.tempo_ops"),
+            ("event.midi_ops_window", "window.midi_ops"),
+            ("event.midi_rtp", "window.rtp"),
+            ("event.beat_detective", "window.beat_detective"),
+        ];
+        for (id, window) in twins {
+            assert_eq!(crate::menus::window_command_of(id), Some(window), "{id}");
+            assert!(!takes_keys(id) && !shared.bindable(&id.into()).is_some_and(listed), "{id} is not offered");
+            assert!(r.set(id, Some("K")).is_err() && r.set(id, None).is_err(), "{id} takes no key");
+            assert!(takes_keys(window), "{window} is");
+        }
+        for (id, _) in crate::menus::NOT_IMPLEMENTED {
+            assert!(!takes_keys(id) && !shared.bindable(&(*id).into()).is_some_and(listed), "{id} is not offered");
+            assert!(r.set(id, Some("K")).is_err(), "{id} takes no key");
+            assert!(fixed_keys(id).contains("available yet"), "{id}");
+        }
+        assert_eq!(r, Rebinds::default());
+        // No command the dialog offers is the twin of a menu item that opens a window.
+        for (id, ..) in commands().filter(|c| takes_keys(c.0)) {
+            assert_eq!(crate::menus::window_command_of(id), None, "{id}");
+        }
     }
 
     /// A default that no key can be read from would be given away with nothing said.
