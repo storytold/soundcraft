@@ -381,8 +381,11 @@ pub fn find(root: &Path) -> std::result::Result<Vec<(Leftover, bool)>, String> {
 /// from is newer, and no recording was running). `None`: not an autosave folder, or an open session
 /// holds it. `Some(None)`: it holds no session.
 fn unheld(dir: &Path) -> Option<Option<(Leftover, bool)>> {
-    // The autosaver writes plain files: a folder with a link (or a pipe, which would block) in
-    // place of one isn't its work, and is left alone.
+    // The autosaver makes real folders and writes plain files: a link to a folder, or a folder with a
+    // link (or a pipe, which would block) in place of a file, isn't its work, and is left alone.
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
     let plain = |name: &str| std::fs::symlink_metadata(dir.join(name)).map_or(true, |m| m.is_file());
     if ![LOCK, ORIGIN, ORIGIN_LEN, SESSION, RECORDING].into_iter().all(plain) {
         return None;
@@ -1325,7 +1328,8 @@ mod tests {
         crate::io::take_header(Path::new("Vox_01.wav"), rate, channels, frames)
     }
 
-    /// A link in the autosave folder to a folder elsewhere: what it leads to is not deleted, by Discard or at a start.
+    /// A link in the autosave folder to a folder elsewhere is not offered, and what it leads to is not deleted, by
+    /// Discard or at a start.
     #[cfg(unix)]
     #[test]
     fn a_link_in_the_autosave_folder_leaves_the_other_folder_alone() {
@@ -1345,10 +1349,12 @@ mod tests {
             if outdated {
                 backdate(&real.join(SESSION));
             }
+            let mut left = find(&elsewhere).unwrap().remove(0).0;
             std::os::unix::fs::symlink(&real, root.join("Song 1")).unwrap();
-            for left in leftovers(&root) {
-                discard(&left);
-            }
+            assert!(leftovers(&root).is_empty() && find(&root).unwrap().is_empty());
+            // It can become a link after it was offered.
+            left.dir = root.join("Song 1");
+            assert!(!discard(&left));
             kept.push(std::fs::read_dir(real.join("Audio Files")).map_or(0, Iterator::count));
         }
         assert_eq!(kept, [1, 1], "files left in the other folder: after Discard, and after a start with an outdated one");
