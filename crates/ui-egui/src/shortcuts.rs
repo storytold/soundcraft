@@ -180,7 +180,7 @@ fn dialog_open(app: &SoundApp) -> bool {
 }
 
 /// Whether an open dialog holds back every shortcut: one that does not float, or Preferences.
-fn shortcuts_held(app: &SoundApp) -> bool {
+pub(crate) fn shortcuts_held(app: &SoundApp) -> bool {
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences
 }
 

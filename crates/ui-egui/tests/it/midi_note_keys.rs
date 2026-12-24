@@ -5,6 +5,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
 use soundcraft_model::{Clip, ClipContent, ClipId};
+use soundcraft_ui_egui::dialogs::Dialog;
 use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The Keys track's MIDI clip in the editor with its first two notes selected.
@@ -152,6 +153,34 @@ fn alt_shift_arrows_move_a_notes_start_and_keep_its_end() {
     press(&mut h, Key::ArrowLeft, Modifiers::ALT | Modifiers::SHIFT);
     let (back, _) = clip(&h);
     assert_eq!(notes(&back), notes(&before));
+}
+
+/// Preferences and a dialog that does not float leave no widget with the keyboard, yet the notes are behind them.
+#[test]
+fn note_keys_edit_nothing_behind_a_dialog() {
+    for preferences in [true, false] {
+        let mut h = harness();
+        let before = notes(&clip(&h).0).to_vec();
+        if preferences {
+            h.state_mut().ui.show_preferences = true;
+        } else {
+            let id = h.state().engine.session().tracks[0].id;
+            h.state_mut().dialogs.open = Some(Dialog::RenameTrack { id, name: "Kick".into() });
+        }
+        h.run_steps(3);
+        h.ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
+        h.step();
+        for (key, modifiers) in [
+            (Key::ArrowRight, Modifiers::ALT | Modifiers::SHIFT),
+            (Key::ArrowRight, Modifiers::ALT),
+            (Key::Equals, Modifiers::NONE),
+            (Key::D, Modifiers::COMMAND),
+            (Key::Delete, Modifiers::NONE),
+        ] {
+            press(&mut h, key, modifiers);
+            assert_eq!(notes(&clip(&h).0), before, "Preferences: {preferences}, {key:?} with {modifiers:?}");
+        }
+    }
 }
 
 #[test]

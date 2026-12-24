@@ -135,7 +135,7 @@ fn nudge_ticks(app: &SoundApp, cid: ClipId) -> i64 {
 
 /// The note-editing keys. The Edit window's shortcuts yield these (see `shortcuts`).
 pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
-    if crate::framework::widget_has_keyboard(ui.ctx()) || super::note_drag_held(app, ui) {
+    if super::note_keys_held(app, ui) {
         return;
     }
     // The part of the roll on screen: a small editor scrolls it, and the shortcuts go by what shows.
