@@ -7,16 +7,18 @@ use serde_json::json;
 use soundcraft_model::{ClipId, SourceId};
 
 mod about;
+mod cleanq_editor;
 mod clips;
 mod color_palette;
 pub(crate) mod escape;
 mod history;
+pub(crate) mod list_focus;
 mod memory;
 mod plugin_view;
 mod plugins;
 pub(crate) use plugins::{preset_dir, preset_file, preset_names, recallable, rename_preset, save_preset};
 mod step_grid;
-pub(crate) use step_grid::has_keyboard as step_grid_has_keyboard;
+pub(crate) use step_grid::{VELOCITY_GESTURE, has_keyboard as step_grid_has_keyboard};
 mod tracks;
 mod transport;
 
@@ -34,6 +36,7 @@ use transport::{big_counter, transport_window};
 
 pub mod extra_windows;
 pub mod impulse_window;
+pub(crate) mod look_window;
 pub mod midi_editor;
 pub mod sampler_window;
 pub mod score_editor;
@@ -41,10 +44,22 @@ pub mod video_window;
 pub mod windows;
 
 fn panel_header(ui: &mut Ui, title: &str) {
+    panel_header_before(ui, title, f32::INFINITY);
+}
+
+/// [`panel_header`] with its title cut short with an ellipsis where it would run past `right`, the left edge of the
+/// header's own buttons.
+fn panel_header_before(ui: &mut Ui, title: &str, right: f32) {
     let t = Tokens::current();
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, t.panel_bg2);
-    ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, crate::localization::text(title), bold(11.5), t.header_text);
+    let left = r.min.x + 8.0;
+    let mut job = egui::text::LayoutJob::simple(crate::localization::text(title).to_owned(), bold(11.5), t.header_text, (right - left).max(0.0));
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(Align2::LEFT_CENTER.anchor_size(pos2(left, r.center().y), galley.size()).min, galley, t.header_text);
     ui.painter().line_segment([pos2(r.min.x, r.max.y), pos2(r.max.x, r.max.y)], Stroke::new(1.0, t.border));
 }
 
@@ -74,7 +89,7 @@ fn gutter_scroll<R>(ui: &Ui, gutter: Rect, out: &egui::scroll_area::ScrollAreaOu
     let offset = out.state.clamped_offset().y;
     let thumb = Rect::from_min_size(pos2(bar.min.x + 2.0, bar.min.y + (bar.height() - h) * offset / max), vec2(bar.width() - 4.0, h));
     let resp = ui.interact(bar, out.id.with("gutter"), Sense::click_and_drag());
-    ui.painter().rect_filled(thumb, 3.0, if resp.hovered() || resp.dragged() { t.button_hi.lerp_to_gamma(Color32::WHITE, 0.1) } else { t.button_hi });
+    ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.list_gutter(), resp.hovered() || resp.dragged()));
     let to = if resp.dragged() {
         Some(offset + resp.drag_delta().y * max / (bar.height() - h).max(1.0))
     } else if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {

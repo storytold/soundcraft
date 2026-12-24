@@ -6,8 +6,8 @@ use craft_theme::{
 };
 use egui::{Color32, FontFamily, FontId};
 use soundcraft_model::EditMode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 /// Whether the Light palette is active. Dark is the default (the incumbent is dark-only).
 static LIGHT_THEME: AtomicBool = AtomicBool::new(false);
@@ -237,6 +237,8 @@ pub struct Tokens {
     pub slot_pre_fader: Color32,
     pub slot_bypassed: [Color32; 2],
     pub slot_mark: Color32,
+    /// CleanQ's editor: its own ground and band colours (see [`CleanQColours`]).
+    pub cleanq: CleanQColours,
     /// The MIDI Editor's Fretboard view: the neck's wood, its metal fret wires, the strings, the
     /// pearl inlays and nut, the marker of a note written in the clip with its label, and the
     /// cursor's marker with its label.
@@ -250,6 +252,120 @@ pub struct Tokens {
     pub fret_cursor_text: Color32,
 }
 
+/// The colours of CleanQ's editor. Its graph and cards keep a look of their own, so they have their
+/// own tokens; the Light set keeps the same roles with ink dark enough for a light ground.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CleanQColours {
+    /// The editor's ground.
+    pub ground: Color32,
+    /// The top bar's gradient, top and bottom, and its lit and shaded edges.
+    pub bar: [Color32; 2],
+    pub bar_edge: [Color32; 2],
+    /// The boxes in the bar (Out) and the value fields.
+    pub panel: Color32,
+    pub field: Color32,
+    /// The band card's ground and edge.
+    pub card: Color32,
+    pub card_edge: Color32,
+    pub border: Color32,
+    pub border_hover: Color32,
+    /// The accent (the Q of the title, a lit button) and the ink on it.
+    pub accent: Color32,
+    pub on_accent: Color32,
+    /// Bypass and polarity when lit, the solo ring and the warnings.
+    pub warn: Color32,
+    pub text_bright: Color32,
+    pub text_dim: Color32,
+    pub text_faint: Color32,
+    /// The remove button's cross while hovered.
+    pub danger: Color32,
+    /// The graph's ground, from the bottom to the top.
+    pub graph: [Color32; 3],
+    /// The graph's grid lines and their labels (the lines take a share of it).
+    pub grid: Color32,
+    /// The summed curve.
+    pub sum: Color32,
+    /// The band colours, in turn by band number.
+    pub bands: [Color32; 8],
+    /// The marks of the places: Stereo, Left, Right, Mid, Side.
+    pub places: [Color32; 5],
+}
+
+impl CleanQColours {
+    const fn hex(v: u32) -> Color32 {
+        Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    }
+
+    pub const DARK: CleanQColours = CleanQColours {
+        ground: Self::hex(0x101317),
+        bar: [Self::hex(0x1C2128), Self::hex(0x161A1F)],
+        bar_edge: [Self::hex(0x262C34), Self::hex(0x06080A)],
+        panel: Self::hex(0x12161B),
+        field: Self::hex(0x0E1115),
+        card: Self::hex(0x14181D),
+        card_edge: Self::hex(0x2F3842),
+        // Control edges at 3:1 on the field and the surfaces around it.
+        border: Self::hex(0x657383),
+        border_hover: Self::hex(0x8A98A8),
+        accent: Self::hex(0x5ED1FF),
+        on_accent: Self::hex(0x08121A),
+        warn: Self::hex(0xFFD166),
+        text_bright: Self::hex(0xEEF1F4),
+        text_dim: Self::hex(0x8FA1B3),
+        // Lighter than the FreeDAWm version's faint grey, for 4.5:1 on the ground.
+        text_faint: Self::hex(0x8893A0),
+        danger: Self::hex(0xFFB4B4),
+        graph: [Self::hex(0x1A2530), Self::hex(0x12161B), Self::hex(0x0D1013)],
+        grid: Self::hex(0xFFFFFF),
+        sum: Self::hex(0xF3F6F8),
+        bands: [
+            Self::hex(0x5ED1FF),
+            Self::hex(0xFF7A59),
+            Self::hex(0x8DFF8A),
+            Self::hex(0xFFD166),
+            Self::hex(0xD38CFF),
+            Self::hex(0xFF6FB1),
+            Self::hex(0x5EFFD4),
+            Self::hex(0xFFA94D),
+        ],
+        places: [Self::hex(0xF3F6F8), Self::hex(0x5EA8FF), Self::hex(0xFF6B6B), Self::hex(0x7BE0B0), Self::hex(0xC9A2FF)],
+    };
+
+    pub const LIGHT: CleanQColours = CleanQColours {
+        ground: Self::hex(0xE9EDF1),
+        bar: [Self::hex(0xF4F6F8), Self::hex(0xE2E6EB)],
+        bar_edge: [Self::hex(0xFFFFFF), Self::hex(0xB8C1CB)],
+        panel: Self::hex(0xF7F8FA),
+        field: Self::hex(0xFFFFFF),
+        card: Self::hex(0xFBFCFD),
+        card_edge: Self::hex(0x9AA6B2),
+        border: Self::hex(0x6F7B88),
+        border_hover: Self::hex(0x4E5966),
+        accent: Self::hex(0x006D99),
+        on_accent: Self::hex(0xFFFFFF),
+        // Dark enough for 4.5:1 as text on the graph's lightest-to-darkest ground.
+        warn: Self::hex(0x8A5100),
+        text_bright: Self::hex(0x14181D),
+        text_dim: Self::hex(0x3F4A56),
+        text_faint: Self::hex(0x505B67),
+        danger: Self::hex(0xB3261E),
+        graph: [Self::hex(0xD5DEE7), Self::hex(0xE6EBF0), Self::hex(0xF3F5F8)],
+        grid: Self::hex(0x14181D),
+        sum: Self::hex(0x14181D),
+        bands: [
+            Self::hex(0x006D99),
+            Self::hex(0xC8401A),
+            Self::hex(0x2B7A27),
+            Self::hex(0x8F6800),
+            Self::hex(0x7E36B8),
+            Self::hex(0xB82A68),
+            Self::hex(0x0B7A65),
+            Self::hex(0xB25A08),
+        ],
+        places: [Self::hex(0x2A2F35), Self::hex(0x2D63C2), Self::hex(0xC23535), Self::hex(0x1C7A4F), Self::hex(0x7346BD)],
+    };
+}
+
 impl Tokens {
     /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
     /// reads best on it.
@@ -261,6 +377,40 @@ impl Tokens {
             }
         }
         best
+    }
+
+    /// The thumb of a scroll bar drawn on `bg`: `bg` mixed toward the text colour just far enough to read as a
+    /// control (3:1), and further (4.5:1) while the pointer is on the bar or drags it (`active`). When custom colours
+    /// leave the text too close to `bg`, it mixes toward the better of the theme's light and dark selection edges, or
+    /// of black and white when neither of those is far enough. Both states mix toward the same colour.
+    pub fn scroll_thumb(&self, bg: Color32, active: bool) -> Color32 {
+        const REST: f32 = 3.0;
+        const ACTIVE: f32 = 4.5;
+        let mut ink = self.text;
+        for pair in [[self.selection_edge, self.selection_edge_inner], [Color32::BLACK, Color32::WHITE]] {
+            // Whatever the state is, so that hovering never switches the colour.
+            if contrast_ratio(ink, bg) >= ACTIVE {
+                break;
+            }
+            for c in pair {
+                if contrast_ratio(c, bg) > contrast_ratio(ink, bg) {
+                    ink = c;
+                }
+            }
+        }
+        let target = if active { ACTIVE } else { REST };
+        // Halve toward the least mix that reaches the target.
+        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+        for _ in 0..8 {
+            let mid = (lo + hi) / 2.0;
+            if contrast_ratio(bg.lerp_to_gamma(ink, mid), bg) >= target { hi = mid } else { lo = mid }
+        }
+        bg.lerp_to_gamma(ink, hi)
+    }
+
+    /// The scroll gutter beside the Tracks and Groups lists: a step off the panel, toward the dim text.
+    pub fn list_gutter(&self) -> Color32 {
+        self.panel_bg.lerp_to_gamma(self.text_dim, 0.15)
     }
 
     pub const DARK: Tokens = Tokens {
@@ -356,6 +506,7 @@ impl Tokens {
         slot_pre_fader: Color32::from_rgb(132, 190, 231),
         slot_bypassed: [Color32::from_rgb(66, 96, 146), Color32::from_rgb(50, 76, 120)],
         slot_mark: Color32::from_rgb(159, 159, 159),
+        cleanq: CleanQColours::DARK,
         fretboard: Color32::from_rgb(160, 112, 70),
         fret_wire: Color32::from_rgb(205, 207, 212),
         fret_string: Color32::from_rgb(232, 230, 222),
@@ -459,6 +610,7 @@ impl Tokens {
         slot_pre_fader: Color32::from_rgb(151, 200, 237),
         slot_bypassed: [Color32::from_rgb(190, 210, 240), Color32::from_rgb(160, 186, 228)],
         slot_mark: Color32::from_rgb(92, 95, 102),
+        cleanq: CleanQColours::LIGHT,
         fretboard: Color32::from_rgb(120, 80, 48),
         fret_wire: Color32::from_rgb(200, 202, 206),
         fret_string: Color32::from_rgb(232, 230, 222),
@@ -469,9 +621,9 @@ impl Tokens {
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
     };
 
-    /// The active palette, resolved from SoundCraft's built-in craft-theme definition.
+    /// The active palette, resolved from SoundCraft's craft-theme definition with the user's custom look on top.
     pub fn current() -> Tokens {
-        RESOLVED[usize::from(is_light())]
+        active().resolved[usize::from(is_light())]
     }
 
     /// Fill of the edit-mode key while `mode` is the active one.
@@ -491,7 +643,7 @@ impl Tokens {
 /// The `Tokens` fields that are craft-theme semantic tokens. [`builtin_theme`] pins each token to the field's value
 /// in `Tokens::DARK` / `Tokens::LIGHT`, and [`Tokens::current`] reads the field back from the resolved theme. The
 /// other fields are SoundCraft's own colours, which a theme cannot carry yet, so they keep the tables' values.
-const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
+pub(crate) const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
     (ColorToken::SurfaceBackground, |t| &mut t.window_bg),
     (ColorToken::SurfacePanel, |t| &mut t.panel_bg),
     (ColorToken::SurfaceRaised, |t| &mut t.panel_bg2),
@@ -518,20 +670,76 @@ fn accent_ink(mode: Mode) -> [(ColorToken, Rgba); 2] {
     [(ColorToken::AccentText, Rgba(accent_text)), (ColorToken::TextOnAccent, Rgba([0xff; 4]))]
 }
 
-/// SoundCraft's theme, built once: [`RESOLVED`] reads it, and the craft-ui runtime is handed this one allocation
-/// ([`shared_theme`]), which its token cache finds by pointer.
-static THEME: LazyLock<Arc<ThemeDef>> = LazyLock::new(|| Arc::new(builtin_theme()));
-
-/// Both palettes, resolved once: `Tokens::current` runs many times a frame and resolving derives ramps.
-static RESOLVED: LazyLock<[Tokens; 2]> = LazyLock::new(|| [resolve_tokens(&THEME, Mode::Dark), resolve_tokens(&THEME, Mode::Light)]);
-
-/// SoundCraft's theme for the craft-ui runtime's root (`RootEnv::library_theme`), so craft-ui's own widgets draw with
-/// the colours [`Tokens::current`] gives SoundCraft's, in both modes.
-pub(crate) fn shared_theme() -> Arc<ThemeDef> {
-    Arc::clone(&THEME)
+/// The theme in force and both palettes resolved from it: SoundCraft's built-in theme with a custom look's colours
+/// pinned on top. Rebuilt only when the look changes ([`set_custom_look`]), never per frame: `Tokens::current` runs
+/// many times a frame and resolving derives ramps.
+struct Active {
+    look: crate::look::CustomLook,
+    /// One allocation per look: the craft-ui runtime is handed it ([`shared_theme`]) and its token cache finds the
+    /// theme by pointer, so a new look is a new `Arc` and craft-ui resolves again.
+    theme: Arc<ThemeDef>,
+    resolved: [Tokens; 2],
+    /// Per mode, the contrast pairs the custom look makes fail (those SoundCraft's own theme already reports left
+    /// out), for the window to show next to the colours.
+    warnings: [Vec<craft_theme::ContrastCheck>; 2],
 }
 
-fn to_rgba(c: Color32) -> Rgba {
+impl Active {
+    fn of(look: crate::look::CustomLook) -> Self {
+        let theme = Arc::new(crate::look::theme_with(builtin_theme(), &look));
+        let (dark, dark_warnings) = resolve_palette(&theme, Mode::Dark);
+        let (light, light_warnings) = resolve_palette(&theme, Mode::Light);
+        let warnings = [crate::look::new_warnings(Mode::Dark, dark_warnings), crate::look::new_warnings(Mode::Light, light_warnings)];
+        Active { look, theme, resolved: [dark, light], warnings }
+    }
+}
+
+static ACTIVE: LazyLock<RwLock<Arc<Active>>> = LazyLock::new(|| RwLock::new(Arc::new(Active::of(crate::look::CustomLook::default()))));
+
+/// Counts look changes, so the app re-applies egui's visuals (built from the tokens) after one.
+static LOOK_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn active() -> Arc<Active> {
+    Arc::clone(&ACTIVE.read().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Make `look` the custom look in force. Does nothing when it already is.
+pub(crate) fn set_custom_look(look: &crate::look::CustomLook) {
+    if active().look == *look {
+        return;
+    }
+    let next = Arc::new(Active::of(look.clone()));
+    *ACTIVE.write().unwrap_or_else(PoisonError::into_inner) = next;
+    LOOK_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// SoundCraft's own palette for `mode`, without the custom look: for what must stay readable whatever the look,
+/// such as the warning that a custom pair is hard to read.
+pub(crate) fn builtin_tokens(mode: Mode) -> Tokens {
+    static BUILTIN: LazyLock<[Tokens; 2]> = LazyLock::new(|| {
+        let theme = builtin_theme();
+        [resolve_palette(&theme, Mode::Dark).0, resolve_palette(&theme, Mode::Light).0]
+    });
+    BUILTIN[usize::from(mode == Mode::Light)]
+}
+
+/// The contrast pairs the look in force makes fail in `mode`; see [`Active::warnings`].
+pub(crate) fn look_warnings(mode: Mode) -> Vec<craft_theme::ContrastCheck> {
+    active().warnings[usize::from(mode == Mode::Light)].clone()
+}
+
+/// Changes on every new custom look; see [`LOOK_GENERATION`].
+pub(crate) fn look_generation() -> u64 {
+    LOOK_GENERATION.load(Ordering::Relaxed)
+}
+
+/// SoundCraft's theme for the craft-ui runtime's root (`RootEnv::library_theme`), so craft-ui's own widgets draw with
+/// the colours [`Tokens::current`] gives SoundCraft's, in both modes and with the custom look.
+pub(crate) fn shared_theme() -> Arc<ThemeDef> {
+    Arc::clone(&active().theme)
+}
+
+pub(crate) fn to_rgba(c: Color32) -> Rgba {
     Rgba(c.to_srgba_unmultiplied())
 }
 
@@ -572,17 +780,41 @@ pub(crate) fn builtin_theme() -> ThemeDef {
     }
 }
 
-/// `theme` resolved for `mode`: the table's values with each [`SEMANTIC`] field taken from the resolved tokens.
-fn resolve_tokens(theme: &ThemeDef, mode: Mode) -> Tokens {
+/// `theme` resolved for `mode`: the table's values with each [`SEMANTIC`] field taken from the resolved tokens, and
+/// the contrast pairs below their minimum ([`crate::look::failing_pairs`]).
+fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::ContrastCheck>) {
     // Only colours are read, so size and text size do not matter.
     let appearance = Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
-    let colors: ColorTokens = craft_theme::resolve(theme, appearance, None).tokens.color;
-    let mut t = if mode == Mode::Light { Tokens::LIGHT } else { Tokens::DARK };
+    let resolved = craft_theme::resolve(theme, appearance, None);
+    let colors: ColorTokens = resolved.tokens.color;
+    let table = if mode == Mode::Light { Tokens::LIGHT } else { Tokens::DARK };
+    let mut t = table;
     for (token, field) in SEMANTIC {
         let [r, g, b, a] = colors.get(token).0;
         *field(&mut t) = Color32::from_rgba_unmultiplied(r, g, b, a);
     }
-    t
+    if t.playlist_bg != table.playlist_bg {
+        t.playlist_alt = selected_lane(t.playlist_bg, t.text, mode);
+    }
+    let failing = crate::look::failing_pairs(&resolved);
+    (t, failing)
+}
+
+/// The contrast ratio between a custom lane colour and the selected lane made from it.
+const SELECTED_LANE_STEP: f32 = 1.25;
+
+/// A selected track's lane for a custom lane colour, which no theme token carries: `lane` moved just far enough to
+/// tell the two apart. It moves as SoundCraft's own lanes do, lighter in Dark and darker in Light, unless `text`
+/// would stop reading on it or there is no room that way; then it moves the other way.
+fn selected_lane(lane: Color32, text: Color32, mode: Mode) -> Color32 {
+    let toward =
+        |end: Color32| (1..=100u8).map(|i| lane.lerp_to_gamma(end, f32::from(i) / 100.0)).find(|c| contrast_ratio(*c, lane) >= SELECTED_LANE_STEP);
+    let (usual, other) = if mode == Mode::Light { (Color32::BLACK, Color32::WHITE) } else { (Color32::WHITE, Color32::BLACK) };
+    match (toward(usual), toward(other)) {
+        (Some(u), Some(o)) if contrast_ratio(text, u) < 4.5 && contrast_ratio(text, o) > contrast_ratio(text, u) => o,
+        (Some(c), _) | (None, Some(c)) => c,
+        (None, None) => lane,
+    }
 }
 
 /// Whether the Light palette is the active one.
@@ -719,7 +951,22 @@ pub fn mono(size: f32) -> FontId {
 /// Make `light` (or dark) the active palette and apply its visuals. Call only when it changes.
 pub fn apply(ctx: &egui::Context, light: bool) {
     LIGHT_THEME.store(light, Ordering::Relaxed);
-    let t = Tokens::current();
+    let v = visuals(&Tokens::current(), light);
+    // Keep receiving native OS appearance changes even when our palette is manual. On macOS,
+    // pinning egui's theme also pins the window appearance and hides later OS changes.
+    ctx.set_theme(egui::ThemePreference::System);
+    // Both egui style branches must use our resolved palette: egui can select either branch
+    // as the OS changes, including while SoundCraft's manual Light/Dark choice stays fixed.
+    ctx.all_styles_mut(|s| {
+        s.visuals = v.clone();
+        s.spacing.item_spacing = egui::vec2(6.0, 4.0);
+        s.spacing.button_padding = egui::vec2(6.0, 2.0);
+        s.interaction.tooltip_delay = 0.4;
+    });
+}
+
+/// egui's visuals in the colours of `t`.
+fn visuals(t: &Tokens, light: bool) -> egui::Visuals {
     let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.panel_fill = t.panel_bg;
     v.window_fill = t.panel_bg2;
@@ -733,17 +980,12 @@ pub fn apply(ctx: &egui::Context, light: bool) {
     v.widgets.inactive.fg_stroke.color = t.text;
     v.window_corner_radius = egui::CornerRadius::same(6);
     v.menu_corner_radius = egui::CornerRadius::same(4);
-    // Keep receiving native OS appearance changes even when our palette is manual. On macOS,
-    // pinning egui's theme also pins the window appearance and hides later OS changes.
-    ctx.set_theme(egui::ThemePreference::System);
-    // Both egui style branches must use our resolved palette: egui can select either branch
-    // as the OS changes, including while SoundCraft's manual Light/Dark choice stays fixed.
-    ctx.all_styles_mut(|s| {
-        s.visuals = v.clone();
-        s.spacing.item_spacing = egui::vec2(6.0, 4.0);
-        s.spacing.button_padding = egui::vec2(6.0, 2.0);
-        s.interaction.tooltip_delay = 0.4;
-    });
+    v
+}
+
+/// egui's visuals in SoundCraft's own colours for `mode`; see [`builtin_tokens`].
+pub(crate) fn builtin_visuals(mode: Mode) -> egui::Visuals {
+    visuals(&builtin_tokens(mode), mode == Mode::Light)
 }
 
 /// The WCAG contrast ratio of two colours.
@@ -787,14 +1029,55 @@ mod tests {
     }
 
     #[test]
+    fn scroll_thumbs_stand_out_from_their_bar_in_every_palette() {
+        // Custom colours: a panel and text of any brightness, close to each other or the same too.
+        let grays = || (0..=255).step_by(15).map(Color32::from_gray);
+        let custom = grays()
+            .flat_map(|panel_bg| grays().flat_map(move |text| [Tokens::DARK, Tokens::LIGHT].map(|t| Tokens { panel_bg, text, text_dim: text, ..t })));
+        let brightness = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
+        for t in [Tokens::DARK, Tokens::LIGHT].into_iter().chain(custom) {
+            for bg in [t.panel_bg, t.list_gutter()] {
+                let (rest, active) = (t.scroll_thumb(bg, false), t.scroll_thumb(bg, true));
+                assert!(contrast_ratio(rest, bg) >= 3.0, "{rest:?} on {bg:?}");
+                assert!(contrast_ratio(active, bg) >= 4.5, "{active:?} on {bg:?}");
+                assert!(contrast_ratio(active, bg) > contrast_ratio(rest, bg), "{active:?} must stand out more than {rest:?} on {bg:?}");
+                let lighter = |c| brightness(c) > brightness(bg);
+                assert_eq!(lighter(rest), lighter(active), "hovering turns {rest:?} into {active:?} on {bg:?}");
+            }
+        }
+    }
+
+    #[test]
     fn builtin_theme_resolves_to_todays_tokens() {
         // This departs from AGENTS.md rule 28 (assert relations, not exact values) on purpose: the claim under test is
         // that moving the source to craft-theme left the look unchanged, which is a "did not change" relation between
         // the resolved palette and today's. `Tokens::DARK` / `Tokens::LIGHT` hold today's values; every pinned field
         // must come back from resolution exactly as pinned, in both modes.
         let theme = builtin_theme();
-        assert_eq!(resolve_tokens(&theme, Mode::Dark), Tokens::DARK);
-        assert_eq!(resolve_tokens(&theme, Mode::Light), Tokens::LIGHT);
+        assert_eq!(resolve_palette(&theme, Mode::Dark).0, Tokens::DARK);
+        assert_eq!(resolve_palette(&theme, Mode::Light).0, Tokens::LIGHT);
+    }
+
+    #[test]
+    fn a_custom_lane_colour_shows_on_selected_tracks_too() {
+        let look = |token, mode, color| {
+            let mut look = crate::look::CustomLook::default();
+            look.set(mode, token, Some(color));
+            resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0
+        };
+        for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
+            assert_eq!(look(ColorToken::SurfacePanel, mode, rgb([64, 80, 96])).playlist_alt, own.playlist_alt, "only a lane colour moves it");
+            for lane in [[255, 0, 0], [0, 0, 0], [255, 255, 255], [32, 48, 64], [128, 128, 128], [250, 240, 200]].map(rgb) {
+                let t = look(ColorToken::SurfaceLane, mode, lane);
+                assert_ne!(t.playlist_alt, own.playlist_alt, "{mode:?} {lane:?}: the selected lane must follow the custom colour");
+                let (ours, apart) = (contrast_ratio(own.playlist_alt, own.playlist_bg), contrast_ratio(t.playlist_alt, t.playlist_bg));
+                assert!(apart > ours, "{mode:?} {lane:?}: selected and unselected lanes must be told apart ({apart:.2} to 1)");
+                if contrast_ratio(t.text, lane) >= 4.5 {
+                    let reads = contrast_ratio(t.text, t.playlist_alt);
+                    assert!(reads >= 4.5, "{mode:?} {lane:?}: text that reads on the lane must read on the selected one ({reads:.2} to 1)");
+                }
+            }
+        }
     }
 
     #[test]
@@ -828,7 +1111,7 @@ mod tests {
         let mut theme = builtin_theme();
         theme.pins = ModePins { light: pins(Mode::Light), dark: pins(Mode::Dark) };
         for mode in [Mode::Dark, Mode::Light] {
-            let resolved = resolve_tokens(&theme, mode);
+            let resolved = resolve_palette(&theme, mode).0;
             for (i, (token, field)) in expected.iter().enumerate() {
                 let [r, g, b, _] = marker(i, mode).0;
                 assert_eq!(field(&resolved), Color32::from_rgb(r, g, b), "{token:?} in {mode:?} must come from craft-theme");
@@ -1194,6 +1477,32 @@ mod tests {
     fn contrast(a: Color32, b: Color32) -> f64 {
         let (a, b) = (lum(a), lum(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn cleanq_control_edges_stand_out_in_both_palettes() {
+        for (name, c) in [("dark", CleanQColours::DARK), ("light", CleanQColours::LIGHT)] {
+            for (what, ground) in [("field", c.field), ("card", c.card), ("panel", c.panel), ("ground", c.ground)] {
+                for (edge, colour) in [("edge", c.border), ("hovered edge", c.border_hover)] {
+                    let ratio = contrast(colour, ground);
+                    assert!(ratio >= 3.0, "{name}: a control's {edge} on the {what} is {ratio:.2}:1, below 3:1");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cleanq_text_on_its_graph_reads_in_both_palettes() {
+        for (name, c) in [("dark", CleanQColours::DARK), ("light", CleanQColours::LIGHT)] {
+            for (i, ground) in c.graph.into_iter().enumerate() {
+                for (what, ink) in [("scale label", c.text_faint), ("warning", c.warn)] {
+                    let ratio = contrast(ink, ground);
+                    assert!(ratio >= 4.5, "{name}: a {what} on graph stop {i} is {ratio:.2}:1, below 4.5:1");
+                }
+            }
+            let lit = contrast(c.on_accent, c.warn);
+            assert!(lit >= 4.5, "{name}: a lit warning button's label is {lit:.2}:1");
+        }
     }
 
     #[test]
