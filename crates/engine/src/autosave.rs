@@ -7,7 +7,7 @@ use craft_audio::{BitDepth, EncodeOptions};
 use soundcraft_model::{Session, SourceAudio, SourceId};
 use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -467,8 +467,9 @@ pub struct Leftover {
     pub recording: bool,
 }
 
-/// Leftover autosaves under `root`, newest first: folders no open session holds, written after the
-/// session file they came from or holding a recording. Empty and unchanged ones are deleted.
+/// Leftover autosaves under `root`, newest first: folders no open session holds, but for empty ones and those whose
+/// session file was saved since, which are deleted. A file counts as saved since when it is at least as new and has
+/// another length; the autosave of a recording always stays.
 pub fn leftovers(root: &Path) -> Vec<Leftover> {
     let mut out = Vec::new();
     for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path()) {
@@ -486,7 +487,8 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
             Ok(saved)
                 if recording
                     || origin_saved.is_none_or(|o| saved > o)
-                    || !origin.as_ref().is_some_and(|o| same_file_contents(Path::new(o), &dir.join(SESSION))) =>
+                    // Its time alone doesn't tell: a sync tool or a copy can move that (#925).
+                    || origin.as_ref().is_some_and(|o| !resized_since(Path::new(o), &dir)) =>
             {
                 let name = saved_name(&dir.join(SESSION)).unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
                 out.push(Leftover { dir, name, origin, saved, recording });
@@ -500,21 +502,11 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
     out
 }
 
-fn same_file_contents(left: &Path, right: &Path) -> bool {
-    let (Ok(mut left), Ok(mut right)) = (std::fs::File::open(left), std::fs::File::open(right)) else { return false };
-    if !matches!((left.metadata(), right.metadata()), (Ok(a), Ok(b)) if a.len() == b.len()) {
-        return false;
-    }
-    loop {
-        let (mut a, mut b) = ([0; 8_192], [0; 8_192]);
-        let (Ok(a_len), Ok(b_len)) = (left.read(&mut a), right.read(&mut b)) else { return false };
-        if a_len != b_len || a[..a_len] != b[..b_len] {
-            return false;
-        }
-        if a_len == 0 {
-            return true;
-        }
-    }
+/// Whether the session file `origin` has another length than the autosave in `dir` recorded for it. A file whose length
+/// can't be told isn't known to have changed.
+fn resized_since(origin: &Path, dir: &Path) -> bool {
+    let recorded = std::fs::read_to_string(dir.join(ORIGIN_LEN)).ok().and_then(|l| l.trim().parse::<u64>().ok());
+    recorded.zip(std::fs::metadata(origin).ok()).is_some_and(|(len, now)| len != now.len())
 }
 
 /// The name of the session saved in `file`, read without keeping the rest of it; `None` when the
@@ -2276,9 +2268,6 @@ mod tests {
         let mut r = Engine::default();
         recover(&mut r, &left[0]).unwrap();
         assert!(r.is_dirty());
-        // A saved file newer than the autosave no longer deletes it by itself (#925); recovering
-        // hands it over, so the folder goes, as the app does once its own autosave is written.
-        discard(&left[0]);
         r.execute("session.save", &json!({})).unwrap();
         assert!(leftovers(&root).is_empty());
         assert!(!left[0].dir.exists());
@@ -2291,26 +2280,30 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_origin_only_discards_an_identical_autosave() {
-        let dir = folder("autosave-newer-origin");
-        let path = dir.join("Song.scraft");
-        let root = dir.join("Autosave");
-        std::fs::create_dir_all(&dir).unwrap();
+    fn an_origin_only_touched_is_offered_and_one_saved_since_is_not() {
+        let dir = Gone(folder("autosave-touched-or-saved"));
+        let path = dir.0.join("Song.scraft");
+        let root = dir.0.join("Autosave");
+        std::fs::create_dir_all(&dir.0).unwrap();
         let mut e = Engine::default();
+        record(&mut e, 0.5);
         crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
         let mut a = Autosave::create(&root, "Song").unwrap();
-        record(&mut e, 0.5);
+        record(&mut e, -0.25);
         a.write(e.session(), e.path.as_deref(), None).unwrap();
-        let autosave = a.dir.join(SESSION);
+        backdate(&a.dir.join(SESSION));
+        let recorded = a.dir.join(ORIGIN_LEN);
         drop(a);
-
-        let saved = std::fs::read(&path).unwrap();
-        std::fs::write(&path, &saved).unwrap();
-        assert_eq!(leftovers(&root).len(), 1, "newer origin must not discard different recovery data");
-
-        std::fs::write(&autosave, &saved).unwrap();
-        std::fs::write(&path, &saved).unwrap();
-        assert!(leftovers(&root).is_empty(), "identical autosave can be discarded");
-        let _ = std::fs::remove_dir_all(&dir);
+        // A sync tool only moved the file's time.
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::now()).unwrap();
+        assert_eq!(leftovers(&root).len(), 1, "only the time of the session file moved");
+        // Without the length nothing says that the file was saved since.
+        let len = std::fs::read(&recorded).unwrap();
+        std::fs::remove_file(&recorded).unwrap();
+        assert_eq!(leftovers(&root).len(), 1, "the length isn't known");
+        std::fs::write(&recorded, len).unwrap();
+        // Now what was autosaved is saved.
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        assert!(leftovers(&root).is_empty(), "the session file was saved since");
     }
 }
