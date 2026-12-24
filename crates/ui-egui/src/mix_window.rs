@@ -1447,7 +1447,7 @@ pub(crate) fn trim_readout(app: &mut SoundApp, track: &Track, ui: &mut Ui, r: Re
     let (response, entered) = editable_readout(
         ui,
         r,
-        ui.scope_id().with(("trim-value", id.0)),
+        ui.scope_id().with(("trim-value", app.doc_epoch, id.0)),
         Readout {
             name: &crate::localized_format!("{} volume trim", track.name),
             display: &format!("Δ {}", db_text(db)),
@@ -2011,6 +2011,15 @@ mod tests {
 
     #[test]
     fn trim_readout_accepts_a_keyboard_offset_without_editing_volume() {
+        enter_trim_offset(false);
+    }
+
+    #[test]
+    fn trim_readout_discards_uncommitted_text_when_a_session_reuses_the_track_id() {
+        enter_trim_offset(true);
+    }
+
+    fn enter_trim_offset(reopen: bool) {
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
         let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
         app.set_volume_trim(id, true);
@@ -2030,9 +2039,22 @@ mod tests {
         assert!(h.query_by_label("Vocal volume trim").is_some());
         h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
         h.event(Event::Text("-2.5".into()));
+        h.run_steps(2);
+        if reopen {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("Other.scraft");
+            h.state_mut().run("session.save_as", serde_json::json!({"path":path})).unwrap();
+            h.state_mut().run("session.open", serde_json::json!({"path":path})).unwrap();
+        }
         h.key_press(egui::Key::Enter);
         h.run_steps(3);
         let param = crate::app::volume_trim_param();
+        if reopen {
+            let app = h.state();
+            assert_eq!(app.trim_display_db(app.engine.session().track(id).unwrap()), Some(0.0));
+            assert!(app.trim_playback_session().track(id).unwrap().lane(&param).is_none());
+            return;
+        }
         assert_eq!(h.state().trim_playback_session().track(id).unwrap().lane(&param).unwrap().value_at(0, 0.0), -2.5);
         assert!(h.state().engine.session().track(id).unwrap().lane(&param).is_none());
     }
