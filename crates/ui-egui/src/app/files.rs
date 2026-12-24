@@ -204,8 +204,9 @@ impl SoundApp {
                 }
                 self.document_replaced();
                 // One with a take on a drive that isn't connected is kept to be recovered again.
+                let mut unprotected = None;
                 if self.write_autosave() && keep_plan.is_none() {
-                    soundcraft_engine::autosave::retire(claim, self.engine.session());
+                    unprotected = soundcraft_engine::autosave::retire(claim, self.engine.session()).err();
                 }
                 let mut status = match missing.len() {
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
@@ -215,6 +216,13 @@ impl SoundApp {
                         n = n
                     ),
                 };
+                if let Some(folder) = unprotected {
+                    let copy_it = crate::localized_format!(
+                        "The audio that couldn't be loaded may be deleted at a later start: copy the folder “{folder}” to a safe place now.",
+                        folder = folder.display()
+                    );
+                    status = format!("{status} {copy_it}");
+                }
                 if let Some(why) = keep_plan {
                     use soundcraft_engine::autosave::PlanKept;
                     let kept = match why {

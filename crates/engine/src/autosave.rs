@@ -696,6 +696,10 @@ fn gone() -> EngineError {
 
 impl Claim {
     fn take(dir: &Path) -> Option<Claim> {
+        // A link to a folder is no autosave: clearing it would delete the files of the other folder.
+        if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
         let lock = std::fs::OpenOptions::new().write(true).open(dir.join(LOCK)).ok()?;
         lock.try_lock().ok()?;
         // Looked at only now: whoever had it before may have kept it.
@@ -743,7 +747,9 @@ fn clear(dir: &Path) -> bool {
 /// Done with the leftover autosave `claim` holds, now recovered as `session` and autosaved again:
 /// delete it, unless it holds audio that `session` names but couldn't load. That may be the only
 /// copy, so the folder is marked as kept for good: nothing recovers or deletes it any more.
-pub fn retire(claim: Claim, session: &Session) {
+///
+/// The error is the folder when it couldn't be marked: a later launch may offer or delete it.
+pub fn retire(claim: Claim, session: &Session) -> std::result::Result<(), PathBuf> {
     let audio = claim.dir.join("Audio Files");
     // By name: the folder may have moved since (a portable install on another drive letter, or on
     // a system that separates folders the other way).
@@ -753,16 +759,19 @@ pub fn retire(claim: Claim, session: &Session) {
     });
     if !kept {
         claim.discard();
-        return;
+        return Ok(());
     }
     log::warn!("kept {}: it holds audio the recovery couldn't load", audio.display());
     // Either of the two protects the folder, so one that fails (a lock file another program has
     // open) doesn't cost the audio.
+    let mut marked = false;
     for done in [write_synced(&claim.dir.join(KEPT), b""), std::fs::remove_file(claim.dir.join(LOCK))] {
-        if let Err(err) = done {
-            log::warn!("{}: {err}", claim.dir.display());
+        match done {
+            Ok(()) => marked = true,
+            Err(err) => log::warn!("{}: {err}", claim.dir.display()),
         }
     }
+    if marked { Ok(()) } else { Err(claim.dir) }
 }
 
 /// Whether [`retire`] kept the folder `dir`, or it can't be told not to have.
@@ -1845,11 +1854,73 @@ mod tests {
         std::fs::write(&take, b"damaged").unwrap();
         let mut r = Engine::default();
         assert_eq!(recover(&mut r, &left).unwrap().len(), 1);
-        retire(claim(&left).unwrap(), r.session());
+        retire(claim(&left).unwrap(), r.session()).unwrap();
         std::fs::write(left.dir.join(LOCK), b"").unwrap();
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(left.saved + Duration::from_secs(2)).unwrap();
         assert!(leftovers(&root).is_empty(), "not offered again");
         assert!(take.exists());
+    }
+
+    /// A folder in the autosave root that is only a link to another one is no autosave: what the link
+    /// leads to is neither offered nor deleted, however much it looks like one.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_link_to_a_folder_is_never_offered_or_cleared() {
+        let dir = Gone(folder("autosave-link"));
+        let (root, elsewhere) = (dir.0.join("Autosave"), dir.0.join("Elsewhere"));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        let mut a = Autosave::create(&elsewhere, "Song").unwrap();
+        a.write(e.session(), None, None).unwrap();
+        drop(a);
+        let real = leftovers(&elsewhere).remove(0);
+        let link = root.join("Song 1");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real.dir, &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(&real.dir, &link).is_err() {
+            return; // (Windows lets only administrators and developer mode make links)
+        }
+        let linked = Leftover { dir: link, ..real.clone() };
+        let files = || std::fs::read_dir(real.dir.join("Audio Files")).map_or(0, Iterator::count);
+        let before = files();
+        assert!(before > 0);
+        let _ = discard(&linked);
+        assert_eq!(files(), before, "the other folder keeps its files");
+        assert!(leftovers(&root).is_empty(), "not offered");
+        assert!(claim(&linked).is_err());
+        // Without its session it is an autosave to clean up.
+        std::fs::remove_file(real.dir.join(SESSION)).unwrap();
+        leftovers(&root);
+        assert_eq!(files(), before, "the other folder keeps its files");
+    }
+
+    /// When nothing can be written to the kept folder, the caller hears about it.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_folder_that_could_not_be_marked_is_reported() {
+        for blocked in [false, true] {
+            let root = Gone(folder("autosave-unmarked"));
+            let mut e = Engine::default();
+            record(&mut e, 0.5);
+            let mut a = Autosave::create(&root.0, "Song").unwrap();
+            a.write(e.session(), None, None).unwrap();
+            drop(a);
+            let left = leftovers(&root.0).remove(0);
+            let mut s = e.session().clone();
+            s.pool = Default::default();
+            s.sources[0].path = "Take 1.wav".into();
+            std::fs::write(left.dir.join("Audio Files/Take 1.wav"), b"damaged").unwrap();
+            let held = claim(&left).unwrap();
+            if blocked {
+                // Stand-ins for a drive that takes no more changes: neither can be written or removed.
+                std::os::unix::fs::symlink(root.0.join("missing/file"), left.dir.join(KEPT)).unwrap();
+                std::fs::remove_file(left.dir.join(LOCK)).unwrap();
+                std::fs::create_dir_all(left.dir.join(LOCK).join("busy")).unwrap();
+            }
+            assert_eq!(retire(held, &s), if blocked { Err(left.dir.clone()) } else { Ok(()) });
+        }
     }
 
     /// Two windows list the same work. Only one recovers it, whether it is still at it, deleted the
@@ -1873,7 +1944,7 @@ mod tests {
             assert_eq!(discard(&stale), Err(NotDiscarded::Held));
             let mut r = Engine::default();
             assert_eq!(recover_with_status(&mut r, &left).unwrap().0.len(), usize::from(damaged));
-            retire(held, r.session());
+            retire(held, r.session()).unwrap();
             assert_eq!(left.dir.exists(), damaged);
             assert!(claim(&stale).is_err());
             let mut second = Engine::default();
@@ -1901,7 +1972,7 @@ mod tests {
             let mut s = e.session().clone();
             s.pool = Default::default();
             s.sources[0].path = path.into();
-            retire(claim(&left).unwrap(), &s);
+            retire(claim(&left).unwrap(), &s).unwrap();
             assert!(take.exists(), "{path}");
         }
     }
