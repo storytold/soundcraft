@@ -6,10 +6,14 @@ mod aux_routing_order;
 mod bus_aux_interval;
 mod folder_solo;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod fidelity;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod hosted_plugin_automation;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod master_insert_latency;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod prefader_sends;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod send_level_automation;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod strip_mute_automation;
