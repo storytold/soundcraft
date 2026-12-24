@@ -72,6 +72,45 @@ fn a_take_gets_another_name_than_a_missing_file() {
     }
 }
 
+/// The song as last saved, and the versions Undo and Redo bring back, still play their files: one that
+/// is gone from the folder keeps its name there too.
+#[test]
+fn a_take_and_a_long_import_keep_off_the_names_of_an_undone_and_of_the_saved_session() {
+    for saved in [true, false] {
+        let dir = Folder::new("missing-name-history");
+        let mut e = Engine::default();
+        let track = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        e.execute("track.rename", &json!({"track": track.0, "name": "Vox"})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
+        let path = dir.0.join("Song.scraft");
+        save(&mut e, &path);
+        let before = e.session_arc();
+        add(&mut e, "Vox_01", 0.5);
+        e.push_undo("Import", before);
+        if saved {
+            save(&mut e, &path);
+            e.undo();
+            // A new edit leaves nothing to redo, so only the saved song has the file.
+            let before = e.session_arc();
+            e.session_mut().name = "Edited".into();
+            e.push_undo("Edit", before);
+            assert!(!e.can_redo());
+        } else {
+            save(&mut e, &path);
+            let before = e.session_arc();
+            e.session_mut().sources.clear();
+            e.push_undo("Clear", before);
+            save(&mut e, &path);
+        }
+        assert!(e.session().sources.is_empty());
+        std::fs::remove_file(dir.0.join("Audio Files/Vox_01.wav")).unwrap();
+        let large = io::LargeImport::for_session(&e, None).unwrap();
+        assert!(large.named.contains("vox_01.wav"), "a long import, saved: {saved}");
+        let (_, _, take) = io::plan_takes(&e, &dir.0, 1).unwrap().remove(0);
+        assert_ne!(take.file_name().unwrap(), "Vox_01.wav", "a take, saved: {saved}");
+    }
+}
+
 /// Files that go away while the session is open are written again by Save. Undo then goes back to the
 /// names they had, which must still hold their own audio.
 #[test]
@@ -200,7 +239,9 @@ fn a_missing_file_keeps_its_name_in_a_folder_reached_through_a_link() {
     let (real, link) = (dir.0.join("Real"), dir.0.join("Link"));
     std::fs::create_dir(&real).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    let mut e = with_a_missing_file(&real.join("Song.scraft"), "Vox");
+    // Not opened from a file, so that no saved version names the file by another path.
+    let mut e = Engine::default();
+    *e.session_mut() = with_a_missing_file(&real.join("Song.scraft"), "Vox").session().clone();
     let mut keeps = |file: String, session: &Path| {
         e.session_mut().sources[0].path = file;
         e.path = Some(session.join("Song.scraft").to_string_lossy().into_owned());

@@ -354,7 +354,7 @@ impl LargeImport {
             Some(d) => (d.to_path_buf(), false),
             None => (unsaved_dir?.to_path_buf(), true),
         };
-        let named = super::named_files(e.session(), &dir);
+        let named = super::named_files(e, &dir);
         Some(LargeImport { dir: dir.join("Audio Files"), owner_only, cancel: Arc::default(), named })
     }
 }
