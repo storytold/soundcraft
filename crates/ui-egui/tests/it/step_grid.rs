@@ -777,6 +777,12 @@ fn a_first_step_that_starts_before_the_clip_says_so_and_the_lane_edits_its_note(
     assert!(described(&h, 1).is_some_and(|d| d.contains("before the clip")));
     assert_eq!(described(&h, 2), None);
     assert!(bar_rect(&h, 1).width() < bar_rect(&h, 2).width(), "its bar is only as wide as the part in the clip");
+    // Left of the bar the step lies before the clip and the lane is empty: a press there changes nothing.
+    let (first, before) = (bar_rect(&h, 1), velocities(&h));
+    let empty = egui::pos2(first.min.x - 3.0, lane_point(&h, 1, 0.3).y);
+    pointer(&mut h, empty, Some(true));
+    pointer(&mut h, empty, Some(false));
+    assert_eq!(velocities(&h), before, "a press on the empty part of the first column");
     for step in [1, 3] {
         let before = velocities(&h);
         pointer_at(&mut h, step, 0.3, Some(true));
@@ -804,6 +810,20 @@ fn the_playing_step_follows_the_beat_in_a_clip_that_starts_off_it() {
             .collect();
         assert_eq!(marked, [playing], "at tick {tick}");
     }
+}
+
+#[test]
+fn the_last_step_stays_marked_until_the_clip_ends() {
+    let h16 = soundcraft_time::TICKS_PER_QUARTER / 4;
+    let mut h = harness_off_the_beat(h16 / 3);
+    // The clip ends a third of a step after its last step does; a note there belongs to that step.
+    let s = h.state().engine.session();
+    let at = s.tempo.tick_to_samples(16 * h16 + h16 / 6, s.sample_rate);
+    h.state_mut().engine.transport.playing = true;
+    h.state_mut().engine.transport.position = at;
+    h.step();
+    let last = h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step 16")).accesskit_node().description();
+    assert!(last.is_some_and(|d| d.contains("Playing")));
 }
 
 /// A hit on each step made before the steps followed the beat: they lie one step apart from the clip's start.

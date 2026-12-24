@@ -133,8 +133,9 @@ fn playing_step(app: &SoundApp, clip: soundcraft_model::ClipId, steps: i64, orig
     let tick = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
     let position = app.engine.transport.position;
     let at = tick(position) - tick(c.start);
-    let step = (at - origin).div_euclid(STEP_TICKS).max(0);
-    (c.range().contains(position) && step < steps).then_some(step)
+    // The clip may end a little after its last step does: that part belongs to the last step, as its notes do.
+    let step = (at - origin).div_euclid(STEP_TICKS).min(steps - 1).max(0);
+    c.range().contains(position).then_some(step)
 }
 
 /// The MIDI Editor's Step Sequencer view, in `ui`. `first` (the Event menu's `window.step_grid`) puts the keyboard
@@ -494,7 +495,9 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
     ui.add_space(4.0);
     let (area, _) = ui.allocate_exact_size(vec2(l.width, LANE_HEIGHT), Sense::hover());
     let first_x = area.min.x + (l.x)(0);
-    let columns = Rect::from_min_max(pos2(first_x, area.min.y), pos2(area.min.x + (l.x)(l.count - 1) + CELL, area.max.y));
+    // The part of step 0 that lies before the clip is empty, so it takes no press.
+    let empty = if l.first_step == 0 { CELL * l.cut } else { 0.0 };
+    let columns = Rect::from_min_max(pos2(first_x + empty, area.min.y), pos2(area.min.x + (l.x)(l.count - 1) + CELL, area.max.y));
     let bars = Rect::from_min_max(pos2(first_x, area.min.y + 3.0), pos2(columns.max.x, area.max.y - 3.0));
     let lane_id = Id::unique("step_grid_lane");
     let resp = ui.interact(columns, lane_id, Sense::CLICK | Sense::DRAG);
