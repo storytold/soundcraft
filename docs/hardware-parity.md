@@ -65,7 +65,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | Plugin delay compensation | ✅ | ✅ | Bounces of a bus that an aux returns onto are compensated like the main mix (#246). |
 | Disk streaming of long sources | ✅ | 🟡 | Recorded, linked and reopened PCM WAV and AIFF files (up to 64 channels), and linked mono PCM MXF, play from disk when they are at the session's rate and hold 2²³ samples or more, all channels together. A test keeps opening and mixing long recordings from loading them whole. A file imported as a copy is decoded whole until the session is reopened, unless it is too long for memory. Not on the web |
 | Track count (Ultimate: 2,048 voices) | ✅ | 🟡 | `cargo xtask bench` measures it: 105 to 145 tracks of the demo song, plugins included, mix in time at best: each buffer of 256 samples at 48 kHz counts with its fastest time of three passes (four runs on Windows, Core i7-8700K, with other builds running, 2026-12-23). 16 mono recordings of 10 minutes open and mix in 94 MiB |
-| Real-time audio thread discipline | ✅ | ✅ | No blocking/allocation in steady state, audio-thread-aware logger |
+| Real-time audio thread discipline | ✅ | ✅ | No blocking/allocation in steady state, audio-thread-aware logger. On Windows (WASAPI) the audio threads ask for real-time priority |
 | Freeze / commit to save CPU | ✅ | 🟡 | `track.commit` renders; `track.freeze` only sets a flag (no CPU saved) |
 | GPU-accelerated UI | — | ✅ (wgpu/glow via eframe) | llvmpipe X11 issue #107 |
 
@@ -74,6 +74,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-23 | minor | `cargo xtask bench` measures track count and memory (#3107); disk streaming of long recordings updated to what is there |
+| 2026-12-23 | minor | Windows (WASAPI): the audio threads ask for real-time priority, so a busy computer causes fewer dropouts (#3144) |
 | 2026-12-11 | minor | MIDI input devices can be switched off with `setup.midi_input_devices` as in Setup › Playback Engine (#1753) |
 | 2026-12-08 | minor | Latency reporting: the Playback Engine, `ui.audio_device` and `setup.playback_engine` show the input and output latency cpal reports; record offset compensation remains |
 | 2026-11-25 | minor | Choosing the playback and input device verified on macOS; the Playback Engine shows a choice made by command; buffer sizes 16–2048 verified on Core Audio; a size the driver does not take is reported with its range (#1757) |
