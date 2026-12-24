@@ -183,6 +183,41 @@ fn was_start(e: &Engine) -> i64 {
     clips(e, "Keys")[0].start
 }
 
+/// Conform to Tempo records how fast a clip's audio is. The clip that arrives follows the song as the exported one does, and
+/// one from a file without that, or with nonsense there, takes the song's tempo as its own.
+#[test]
+fn a_conformed_clip_of_a_clip_group_still_follows_the_tempo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kick.scgrp");
+    let conform_at = |e: &mut Engine, bpm: f64, clip: ClipId| {
+        e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clips": [clip]})).unwrap();
+        e.session().find_clip(clip).unwrap().1.stretch
+    };
+    let mut e = demo_engine();
+    let kick = clips(&e, "Kick")[0].id;
+    conform_at(&mut e, 120.0, kick);
+    assert_eq!(conform_at(&mut e, 60.0, kick), 2.0);
+    export(&mut e, &path, &[kick]);
+
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let import = |tempo: Value| {
+        let mut file = file.clone();
+        file["beside"][kick.0.to_string()]["tempo"] = tempo;
+        std::fs::write(&path, file.to_string()).unwrap();
+        let mut n = Engine::default();
+        n.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
+        let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+        let clip = placed(&n, &r)[0].id;
+        conform_at(&mut n, 90.0, clip)
+    };
+    let follows = conform_at(&mut e, 90.0, kick);
+    assert_eq!(import(file["beside"][kick.0.to_string()]["tempo"].clone()), follows);
+    for nonsense in [json!(null), json!(0.0), json!(-120.0)] {
+        assert_ne!(import(nonsense), follows);
+    }
+}
+
 /// A file edited by hand can hold any number.
 #[test]
 fn absurd_beats_and_performances_in_a_clip_group_do_no_harm() {
