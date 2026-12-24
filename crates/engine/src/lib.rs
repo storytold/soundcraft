@@ -557,6 +557,8 @@ pub struct Engine {
     /// True while `execute_merged` runs a command that continues the current gesture, whose
     /// step it will drop (see `update_merge_snapshot`).
     merge_continuing: bool,
+    /// Where linked controls held at the end of their range would be (see [`Engine::linked_moves`]).
+    linked_moves: cmd::LinkedMoves,
     /// While such a command runs, the gesture's `undo_before_zoom_cancel` backup, moved out of the
     /// gesture's saved start so the command can patch it along with the live snapshot.
     merge_backup: Option<Vec<HistoryEntry>>,
@@ -752,6 +754,7 @@ impl Engine {
             insert_edits_dropped: 0,
             staged_insert_edits: Vec::new(),
             merge_continuing: false,
+            linked_moves: Default::default(),
             merge_backup: None,
             tap_times: Vec::new(),
             tap_step: None,
@@ -1599,6 +1602,18 @@ impl Engine {
             change(Arc::make_mut(&mut backup.doc));
         }
         true
+    }
+
+    /// How far linked controls would have moved past the end of their range in the gesture the running command continues;
+    /// nothing in any other command. Give it back with [`Engine::keep_linked_moves`].
+    pub(crate) fn linked_moves(&mut self) -> cmd::LinkedMoves {
+        let moves = std::mem::take(&mut self.linked_moves);
+        if self.merge_continuing { moves } else { Default::default() }
+    }
+
+    pub(crate) fn keep_linked_moves(&mut self, moves: cmd::LinkedMoves) -> &Session {
+        self.linked_moves = moves;
+        self.session()
     }
 
     /// End a gesture started with `execute_merged`.
