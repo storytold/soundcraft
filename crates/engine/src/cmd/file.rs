@@ -15,8 +15,13 @@ use std::collections::BTreeSet;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo|<path of a saved template> (a template keeps its tracks, routing and settings, but no clips, at its own sample rate: a different `sample_rate` is refused; it keeps its own bit depth unless `bit_depth` is given)}", always, new_session),
-        cmd!(noundo "session.open", "Open Session...", ["File"], Some("Cmd+O"), "{path}", always, |e, p| {
+        cmd!(noundo "session.open", "Open Session...", ["File"], Some("Cmd+O"), "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.open", "`path` required"))?.to_string();
+            // Root confinement first, so a path outside the read root is refused as such (craft-contrib automation roots).
+            crate::file_access::check_read(&path).map_err(|err| bad("session.open", err))?;
+            if e.is_dirty() && !cmd::flag_param(p, "session.open", "replace")? {
+                return Err(bad("session.open", "the open session has unsaved changes: pass `replace: true` to discard them"));
+            }
             let missing = crate::io::open_session(e, &path)?;
             Ok(json!({"name": e.session().name, "tracks": e.session().tracks.len(), "missing": missing}))
         }),
@@ -137,14 +142,16 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             }
         ),
-        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target", always, bounce),
-        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo}", has_tracks, |e, p| {
+        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target; a warning and failed_plugins: [{plugin, track}] when plugins put out invalid audio and the rest was rendered without them", always, bounce),
+        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo} → files; a warning and failed_plugins as file.bounce_mix gives them, each with the files it is missing from", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
             let r = bounce_range(e, crate::io::BOUNCE_STEMS_ID, p)?;
             let opts = encode_options("file.bounce_stems", p, p.get("format"))?.with_dither(bool_or(p, "dither", true));
             let fold = fold_down_param(p, "file.bounce_stems")?;
-            let files = crate::io::bounce_stems_with(e, &dir, r, &opts, fold)?;
-            Ok(json!({"files": files}))
+            let (files, failed) = crate::io::bounce_stems_with(e, &dir, r, &opts, fold)?;
+            let mut reply = json!({"files": files});
+            crate::io::report_failed_plugins(&mut reply, &failed);
+            Ok(reply)
         }),
         cmd!(noundo "file.export_midi", "MIDI...", ["File", "Export"], None, "{path, tracks?, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("file.export_midi", "`path` required"))?.to_string();
@@ -775,6 +782,7 @@ fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
             o.insert("warning".into(), json!(w));
         }
     }
+    crate::io::report_failed_plugins(&mut out, &done.failed_plugins);
     Ok(out)
 }
 

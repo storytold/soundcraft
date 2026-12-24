@@ -143,7 +143,7 @@ impl GuiLink {
         let vt = GuiLink::vt(&g).ok_or_else(|| "this plugin has no editor".to_string())?;
         // The user closed the editor's host window since the last `idle` (which took the plugin
         // off resizes): free it and open a fresh one rather than reviving a closed window.
-        if g.created && g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+        if g.created && g.window.as_ref().is_some_and(|w| !w.is_open()) {
             GuiLink::close_gui(&mut g);
             if g.closing {
                 return Err("the editor is still closing".into());
@@ -336,7 +336,7 @@ impl GuiLink {
 
     pub fn is_open(&self) -> bool {
         let g = self.lock();
-        g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_visible)
+        g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_open)
     }
 
     /// Hides the host window of an embedded editor while SoundCraft asks something, or shows it
@@ -383,8 +383,9 @@ impl GuiLink {
                 w.service();
             }
             let resize = self.host.gui_resize.swap(0, Ordering::Relaxed);
+            // An editor whose window the user closed is freed below: it is not told a size any more.
             if resize != 0
-                && let Some(win) = &g.window
+                && let Some(win) = g.window.as_ref().filter(|w| w.is_open())
             {
                 let (w, h) = ((resize >> 32) as u32, resize as u32);
                 // The window notifications this resize causes are not user resizes.
@@ -403,7 +404,7 @@ impl GuiLink {
                     self.host.tell_size(w, h, false, || unsafe { f(g.plugin, w, h) });
                 }
             }
-            if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+            if g.window.as_ref().is_some_and(|w| !w.is_open()) {
                 // The user closed the embedded editor's host window: free the editor.
                 GuiLink::close_gui(&mut g);
             } else if self.host.gui_closed.swap(false, Ordering::Relaxed) {
