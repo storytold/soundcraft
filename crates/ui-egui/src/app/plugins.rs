@@ -367,13 +367,15 @@ impl SoundApp {
             },
         );
         // A gesture that ended is read once: a plugin that gave no state leaves its edit out of the session.
-        read.retain(|&(t, slot)| !states.iter().any(|(st, ss, _)| (*st, *ss) == (t, slot)));
+        // One that can't give a state at all has nothing to read: what its editor reported is all there is.
+        read.retain(|&(t, slot)| !states.iter().any(|(st, ss, _)| (*st, *ss) == (t, slot)) && p.reads_state(t, slot));
         self.finish_editor_capture(edits, states, &missed, read);
     }
 
     /// Stores a finished capture. Due instrument tracks missing from `states` (the plugin returned
     /// no state) persist their queued parameters without touching the stored blob. `unread` are the
-    /// slots whose plugin gave no state: the session lacks that edit, which opening a session asks about.
+    /// slots whose plugin gave no state, and whose edit the session doesn't hold in its parameters either:
+    /// opening a session asks about those.
     fn finish_editor_capture(
         &mut self,
         edits: Vec<soundcraft_playback::EditorEdit>,
@@ -382,12 +384,16 @@ impl SoundApp {
         unread: Vec<(TrackId, usize)>,
     ) {
         self.store_editor_changes(edits, states);
+        let queued = self.queued_instrument_tracks();
+        self.persist_queued_instrument_params(missed);
+        let left = self.queued_instrument_tracks();
         for k in unread {
-            if !self.editor_states_unread.contains(&k) {
+            // An instrument's queued parameters stored instead of its state are the edit, in the session.
+            let stored_instead = k.1 == soundcraft_mix::INSTRUMENT_SLOT && queued.contains(&k.0) && !left.contains(&k.0);
+            if !stored_instead && !self.editor_states_unread.contains(&k) {
                 self.editor_states_unread.push(k);
             }
         }
-        self.persist_queued_instrument_params(missed);
     }
 
     pub(crate) fn store_editor_changes(&mut self, edits: Vec<soundcraft_playback::EditorEdit>, states: soundcraft_playback::PluginStates) {

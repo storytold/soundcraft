@@ -648,6 +648,30 @@ mod tests {
         assert_eq!(h.state().dialogs.open_name(), Some("save_changes"));
     }
 
+    /// The keys the person gave stop playback and ask to quit while a session is read; the defaults no longer do.
+    #[test]
+    fn keys_the_person_gave_stop_playback_and_quit_while_a_session_is_read() {
+        let mut app = app();
+        app.run("ui.shortcut", json!({"command": "transport.toggle", "shortcut": "F9"})).unwrap();
+        app.run("ui.shortcut", json!({"command": "view.zoom_in", "shortcut": "Space"})).unwrap();
+        app.run("ui.shortcut", json!({"command": "app.quit", "shortcut": "Cmd+Alt+K"})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        let _tx = start(&mut app, Path::new("Song.scraft"));
+        let mut h = harness(app);
+        h.run_steps(2);
+        h.key_press(egui::Key::Space);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Q);
+        h.run_steps(2);
+        assert!(h.state().engine.transport.playing, "space");
+        assert!(h.state().dialogs.open_name().is_none() && !h.state().quit_requested, "quit {:?}", h.state().dialogs.open_name());
+        h.key_press(egui::Key::F9);
+        h.run_steps(2);
+        assert!(!h.state().engine.transport.playing && h.state().opening.busy());
+        h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::K);
+        h.run_steps(2);
+        assert!(h.state().dialogs.open_name() == Some("save_changes") || h.state().quit_requested);
+    }
+
     /// Backing out of Save As is backing out of quitting: the session being read opens after all.
     #[test]
     fn quitting_can_be_given_up_in_save_as() {
@@ -842,6 +866,38 @@ mod tests {
         tx.send(saved.read()).unwrap();
         step(&mut app);
         assert_eq!(app.dialogs.open_name(), Some("save_changes"));
+    }
+
+    /// The edit is in the session as the instrument's parameters, or a save took what it could: no question follows.
+    #[test]
+    fn a_plugin_edit_the_session_holds_in_its_parameters_or_a_save_took_is_not_asked_about() {
+        let saved = Saved::new("let-go-held");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let track = app.engine.session().track_by_name("Keys").unwrap().id;
+        let slot = soundcraft_mix::INSTRUMENT_SLOT;
+        let ends_without_state = |app: &mut SoundApp| {
+            app.editor_states.push((track, slot));
+            app.editor_poll_fixture = Some(Box::new(|pending| crate::editor_changes(pending, Vec::new(), Vec::new(), |_| false, |_| Vec::new())));
+            app.editor_poll_due = true;
+            app.apply_editor_edits();
+        };
+        app.run("mix.instrument_param", json!({"track": track.0, "param": "cutoff", "value": 1000})).unwrap();
+        app.run("session.save", json!({"path": saved.0.join("Mine.scraft"), "replace": true})).unwrap();
+        app.editor_instrument_params.push(crate::QueuedInstrumentParam {
+            track,
+            param: "cutoff".into(),
+            value: 1234.0,
+            session_at_queue: Some(1000.0),
+            generation: app.engine.state_generation(track, slot),
+        });
+        ends_without_state(&mut app);
+        assert!(app.editor_instrument_params.is_empty() && app.editor_states_unread.is_empty(), "the parameters were stored instead");
+        // With nothing else to hold the edit, the question is asked, and a save ends it.
+        app.run("session.save", json!({"path": saved.0.join("Mine.scraft"), "replace": true})).unwrap();
+        ends_without_state(&mut app);
+        assert_eq!(app.editor_states_unread, [(track, slot)]);
+        app.run("session.save", json!({"path": saved.0.join("Mine.scraft"), "replace": true})).unwrap();
+        assert!(app.editor_states_unread.is_empty());
     }
 
     #[test]
