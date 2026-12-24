@@ -7,8 +7,11 @@ use std::sync::Arc;
 
 /// Peaks of a small waveform.
 const SPOTS: usize = 128;
-/// Frames read at each spot of a long file. A longer file is not read whole: its small waveform
-/// shows how loud it is at [`SPOTS`] places.
+/// The longest file, in frames, that is read whole when it says its length: two minutes at 48 kHz,
+/// so that a door or a footstep in one shows. The small waveform of a longer one shows how loud it
+/// is at [`SPOTS`] places.
+const WHOLE_FRAMES: u64 = 48_000 * 60 * 2;
+/// The fewest frames looked at in each of those places.
 const AT_SPOT: u64 = 2048;
 /// The longest file, in frames, that is read whole though it doesn't say its length.
 const ENOUGH: u64 = 48_000 * 60 * 10;
@@ -46,7 +49,7 @@ fn read(path: &Path, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Resul
     let total = dec.length_known().then(|| dec.info().frames);
     let small = |level: f32| (level.clamp(-1.0, 1.0) * 127.0) as i8;
     let mut out = Vec::with_capacity(SPOTS);
-    if let Some(total) = total.filter(|n| *n > SPOTS as u64 * AT_SPOT) {
+    if let Some(total) = total.filter(|n| *n > WHOLE_FRAMES) {
         for i in 0..SPOTS as u64 {
             if !wanted() {
                 return Err("not wanted any more".into());
@@ -56,7 +59,8 @@ fn read(path: &Path, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Resul
             while left > 0 {
                 let Some(block) = dec.next_block().map_err(|e| e.to_string())? else { break };
                 let n = block.channels.iter().map(Vec::len).max().unwrap_or(0);
-                for x in block.channels.iter().flat_map(|c| c.iter().take(left)).filter(|x| x.is_finite()) {
+                // (all of a block that is longer: it is read already)
+                for x in block.channels.iter().flatten().filter(|x| x.is_finite()) {
                     (lo, hi) = (lo.min(*x), hi.max(*x));
                 }
                 left = left.saturating_sub(n.max(1));
@@ -87,7 +91,7 @@ mod tests {
     #[test]
     fn a_small_waveform_shows_which_part_of_a_file_is_loud() {
         let dir = tempfile::tempdir().unwrap();
-        for seconds in [1, 60] {
+        for seconds in [1, 800] {
             let n = 8_000 * seconds;
             let audio: Vec<f32> = (0..n).map(|i| if i >= n / 2 { 0.5 } else { 0.0 }).collect();
             let buffer = craft_audio::AudioBuffer { sample_rate: 8_000, channels: vec![vec![0.0; n], audio] };
@@ -103,5 +107,29 @@ mod tests {
         }
         std::fs::write(dir.path().join("bad.wav"), "RIFF").unwrap();
         assert!(Thumb::read(&dir.path().join("bad.wav"), None, || true).peaks.is_empty());
+    }
+
+    /// Hits of a tenth of a second, as in a recording of footsteps or doors.
+    #[test]
+    fn a_hit_in_a_file_shows_in_its_small_waveform() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut missed = Vec::new();
+        for seconds in [5, 10, 30, 60] {
+            let (n, hit) = (48_000 * seconds, 4_800);
+            // Ten files, each with one hit at another place.
+            for k in 0..10 {
+                let at = n / 10 * k + n / 17;
+                let audio: Vec<f32> = (0..n).map(|i| if (at..at + hit).contains(&i) { 0.9 } else { 0.0 }).collect();
+                let buffer = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![audio] };
+                let path = dir.path().join(format!("{seconds}-{k}.wav"));
+                std::fs::write(&path, craft_audio::encode(&buffer, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap())
+                    .unwrap();
+                if Thumb::read(&path, None, || true).peaks.iter().all(|(_, hi)| *hi == 0) {
+                    missed.push(seconds);
+                }
+            }
+        }
+        let count = |s: usize| missed.iter().filter(|m| **m == s).count();
+        assert!(missed.is_empty(), "flat lines of ten files each: 5 s {}, 10 s {}, 30 s {}, 60 s {}", count(5), count(10), count(30), count(60));
     }
 }

@@ -378,7 +378,10 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
         }
     });
     let file = |i: usize| entry(i).filter(|e| !e.2).map(|e| e.0.as_path());
-    app.workspace.thumbs.want(seen.clone().filter_map(file), ui.ctx());
+    // Where there is no room for them, the small waveforms are no work for the drive either.
+    if columns.iter().any(|(c, ..)| *c == Column::Waveform) {
+        app.workspace.thumbs.want(seen.clone().filter_map(file), ui.ctx());
+    }
     app.workspace.details.want(seen.filter_map(file), ui.ctx());
     if let Some(path) = chosen {
         choose(app, path);
