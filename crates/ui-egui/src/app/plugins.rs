@@ -313,8 +313,14 @@ impl SoundApp {
         self.ui.say(trying_note().to_string());
     }
 
+    /// Leaves out every pick that still waits, as going back in Undo History does.
+    pub(crate) fn drop_waiting_picks(&mut self) {
+        self.waiting_picks.clear();
+        self.settle_try_notes(taken_back_note());
+    }
+
     /// Once no pick waits any more, a status line or plugin panel that still says one does says `outcome` instead.
-    fn settle_try_notes(&mut self, outcome: &str) {
+    pub(super) fn settle_try_notes(&mut self, outcome: &str) {
         if self.waiting_picks.iter().any(|p| !p.render && p.epoch == self.doc_epoch) {
             return;
         }
@@ -409,9 +415,8 @@ impl SoundApp {
         let waited = self.undo_takes_back_pick();
         if waited {
             self.waiting_picks.pop();
-            let outcome = crate::localization::text("Taken back before it was done: the plugin is still being tried");
-            self.ui.say(outcome.to_string());
-            self.settle_try_notes(outcome);
+            self.ui.say(taken_back_note().to_string());
+            self.settle_try_notes(taken_back_note());
         }
         waited
     }
@@ -748,6 +753,11 @@ fn renders(id: &str) -> bool {
 /// What the status line and the plugin panels say while a pick waits for its plugin's try.
 pub(crate) fn trying_note() -> &'static str {
     crate::localization::text("Trying the plugin before its first use: it goes in when that's done")
+}
+
+/// What they say once such a pick was taken back.
+fn taken_back_note() -> &'static str {
+    crate::localization::text("Taken back before it was done: the plugin is still being tried")
 }
 
 /// Whether a helper process is trying `plugin`, started now when it is due.

@@ -6,6 +6,7 @@ impl SoundApp {
     /// one's pixels, so every replacement path bumps the epoch.
     pub(crate) fn document_replaced(&mut self) {
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
+        self.settle_try_notes("");
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
         self.export_edits.clear();

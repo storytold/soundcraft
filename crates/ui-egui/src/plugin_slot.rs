@@ -881,7 +881,7 @@ mod tests {
         let plugin = app.plugin_browser.plugins.iter().find(|p| !p.instrument()).unwrap().clone();
         let pick = |app: &mut crate::SoundApp, slot: usize| {
             let (p, at) = (plugin.clone(), crate::plugin_browser::Target::Insert(track, slot));
-            let insert = move |app: &mut crate::SoundApp| drop(crate::plugin_browser::insert_for(app, Some(at), &p, None));
+            let insert = move |app: &mut crate::SoundApp| assert!(crate::plugin_browser::insert_for(app, Some(at), &p, None));
             app.queue_pick("clap:tried", Some((track, slot)), Box::new(insert));
             app.plugin_browser.note.clone_from(&app.ui.status);
             assert!(super::take_note(app, &plugin.id, Some((track, slot))));
@@ -908,8 +908,11 @@ mod tests {
         assert_ne!(app.plugin_slot.note, waiting, "the slot was filled meanwhile");
 
         pick(&mut app, 2);
-        app.doc_epoch += 1;
-        app.run_tried_picks(|_| false);
+        app.drop_waiting_picks();
+        assert_ne!(app.plugin_slot.note, waiting, "a step in Undo History was chosen");
+
+        pick(&mut app, 2);
+        app.document_replaced();
         assert_eq!((app.plugin_slot.note.as_str(), app.ui.status == waiting), ("", false), "another session is open");
     }
 
