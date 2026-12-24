@@ -1321,7 +1321,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                             if let Err(error) = ns.media_catalog.validate() {
                                 return Some(Err(error.to_string()));
                             }
-                            app.engine.media_catalog = ns.media_catalog.clone();
+                            app.engine.set_media_catalog(ns.media_catalog.clone());
                             app.media.forget();
                         }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
