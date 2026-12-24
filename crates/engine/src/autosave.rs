@@ -1,7 +1,7 @@
 //! Crash-recovery copies of open sessions, one folder each, written in the background, and the
 //! recovery of the ones left behind with unsaved work.
 
-use crate::io::{Recording, open_session_linked, sanitize_name, take_file, take_header, take_part};
+use crate::io::{Recording, followed_from, open_session_linked, sanitize_name, take_file, take_header, take_part};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
 use soundcraft_model::{Session, SourceAudio, SourceId};
@@ -344,9 +344,10 @@ impl Autosave {
         let base = links.as_deref().and_then(Path::parent).and_then(|p| std::path::absolute(p).ok());
         let audio_dir = self.dir.join("Audio Files");
         let mut s = session.clone();
-        // Recovery opens the stored paths from the session file the autosave came from.
+        // Recovery opens the stored paths from the session file `links` names, and a full path also
+        // from the one being saved to.
         let home = links.clone().unwrap_or_else(|| self.dir.join(SESSION));
-        let opens = |path: &str| crate::io::stored_path(path, &home).is_ok();
+        let opens = |path: &str| crate::io::stored_path(path, followed_from(path, &home, origin.map(Path::new))).is_ok();
         let mut copies = BTreeMap::new();
         // Copies made in this write, by the audio they hold: sources sharing one decoded buffer
         // (a session may name one file under many ids) share one file.
@@ -547,7 +548,9 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     // The snapshot's own anchor, not the origin: a crash between replacing the two can leave the
     // origin of a later write beside this snapshot.
     let links = snapshot_links(&left.dir, left.origin.as_deref());
-    let mut missing = open_session_linked(&mut r, &session, links.as_deref().unwrap_or(&session))?;
+    // Even one saved since the autosave: its share is still one the user saves to.
+    let saved_to = left.origin.as_deref().map(Path::new);
+    let mut missing = open_session_linked(&mut r, &session, links.as_deref().unwrap_or(&session), saved_to)?;
     let mut s = r.session().clone();
     let mut keep_plan = None;
     let unfinished = unfinished_takes(e, left, links.as_deref().unwrap_or(&session), &s, &mut missing, &mut keep_plan);
@@ -1129,6 +1132,45 @@ mod tests {
         let mut again = Engine::default();
         assert_eq!(crate::io::open_session(&mut again, &third).unwrap(), Vec::<String>::new());
         assert_eq!(levels(&again), [0.5]);
+    }
+
+    /// Undo past a Save As to a network share leaves the folder on this computer, while links and
+    /// movies are still on the share. Recovery refuses them only where the session file saved to
+    /// would too: Windows follows that share, the other systems open no share path. (The share
+    /// here doesn't exist.)
+    #[test]
+    fn recovery_after_an_undo_past_save_as_follows_the_share_saved_to() {
+        let dir = Gone(folder("autosave-undone-share-link"));
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &dir.0.join("Old/Song.scraft").to_string_lossy()).unwrap();
+        let src = &mut e.session_mut().sources[0];
+        src.path = r"\\localhost\soundcraft-no-share\linked.wav".into();
+        src.reference.external = true;
+        let id = SourceId(e.session_mut().alloc());
+        e.session_mut().videos.push(soundcraft_model::VideoSource {
+            id,
+            name: "movie".into(),
+            path: r"\\localhost\soundcraft-no-share\movie.mov".into(),
+            width: 0,
+            height: 0,
+            frame_rate: 0.0,
+            duration: 0.0,
+            codec: String::new(),
+            offline: None,
+        });
+        let saved_to = r"\\localhost\soundcraft-no-share\Song.scraft";
+        e.path = Some(saved_to.into());
+
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let mut r = Engine::default();
+        let missing = recover(&mut r, &leftovers(&dir.0.join("Autosave"))[0]).unwrap();
+        assert_eq!(missing.len(), 2, "{missing:?}");
+        let refused = missing.iter().any(|m| m.contains("another computer"));
+        let there = crate::io::stored_path(r"\\localhost\soundcraft-no-share\movie.mov", Path::new(saved_to));
+        assert_eq!(refused, there.is_err(), "{missing:?}");
     }
 
     /// The folder saved in before can lie inside the new one. The recovered session, saved again,

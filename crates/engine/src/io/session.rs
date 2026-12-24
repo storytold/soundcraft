@@ -184,12 +184,13 @@ pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
 /// not fatal).
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
-    open_session_linked(e, path, path)
+    open_session_linked(e, path, path, None)
 }
 
 /// [`open_session`], following the media paths in it as if they were stored in the session file
 /// `links` (crash recovery: the session written beside the autosave, its paths from the original).
-pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> Result<Vec<String>> {
+/// `origin` is the session file it is saved to, for the full paths [`followed_from`] takes from it.
+pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path, origin: Option<&Path>) -> Result<Vec<String>> {
     let text = read_session_text(path)?;
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -199,7 +200,8 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     let mut order: Vec<_> = s.sources.iter_mut().collect();
     order.sort_by_key(|x| !samples.contains(&x.id));
     for src in order {
-        match reader.read(src, links, samples.contains(&src.id)) {
+        let from = followed_from(&src.path, links, origin);
+        match reader.read(src, from, samples.contains(&src.id)) {
             Ok(audio) => {
                 missing.extend(cut_short(src, &audio));
                 s.pool.insert(src.id, audio);
@@ -207,7 +209,7 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
             Err(err) => missing.push(err),
         }
     }
-    missing.extend(relink_videos(&mut s, links));
+    missing.extend(relink_videos(&mut s, links, origin));
     s.folder = Some(dir);
     e.replace_session(s);
     // Save writes back to `e.path`, which is text: a session at a name that isn't valid Unicode
@@ -217,6 +219,13 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
         e.message(format!("missing media: {m}"));
     }
     Ok(missing)
+}
+
+/// The session file to follow the stored path `stored` from: `links`, or `origin` for a full path that
+/// only opens from there. Full paths are followed onto the network share of the session file alone, and
+/// after Undo past a Save As the session being saved to can be on another share than `links`.
+pub(crate) fn followed_from<'a>(stored: &str, links: &'a Path, origin: Option<&'a Path>) -> &'a Path {
+    origin.filter(|o| Path::new(stored).is_absolute() && stored_path(stored, links).is_err() && stored_path(stored, o).is_ok()).unwrap_or(links)
 }
 
 /// Decode one source's audio file at the session rate.
@@ -1995,7 +2004,7 @@ mod open_tests {
                 offline: None,
             });
         }
-        let missing = relink_videos(&mut s, &session);
+        let missing = relink_videos(&mut s, &session, None);
         let got: Vec<(String, Option<String>)> = s.videos.iter().map(|v| (v.path.clone(), v.offline.clone())).collect();
         let at = |f: &str| dir.join(f).to_string_lossy().into_owned();
         assert_eq!(got[0], (stored_path("Movies/here.mov", &session).unwrap().to_string_lossy().into_owned(), None));
