@@ -87,6 +87,27 @@ fn bars_moved_or_pasted_together_stay_one_after_the_other_on_a_ticks_track() {
     }
 }
 
+/// Clips that touch still do at a tempo where their edges fall between two samples. A sample of overlap would make a
+/// crossfade of them, and Shuffle puts nothing between two clips that crossfade.
+#[test]
+fn midi_clips_that_touch_still_touch_after_they_move_together_to_another_tempo() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, _) = two_bars(true);
+        e.execute("event.tempo", &json!({"bpm": 97, "at": SLOW})).unwrap();
+        // Thirteen clips, cut at odd places.
+        for at in [10_007, 30_011, 50_021, 70_001, 81_013, 100_003, 111_119, 130_021, 141_233, 160_001, 171_717] {
+            e.execute("edit.separate", &json!({"tracks": ["Keys"], "at": at})).unwrap();
+        }
+        let ids: Vec<_> = clips(&e, 0).iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), 13);
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": SLOW, "length": SECOND})).unwrap();
+        e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        e.execute("edit.move_clips", &json!({"clips": ids, "to": SLOW + SECOND})).unwrap();
+        let moved: Vec<Clip> = clips(&e, 0).into_iter().filter(|c| ids.contains(&c.id)).collect();
+        assert!(moved.windows(2).all(|pair| pair[0].end() == pair[1].start), "{mode}: {:?}", moved.iter().map(Clip::range).collect::<Vec<_>>());
+    }
+}
+
 /// Nudging goes on from the selection, so that has to cover the clip at its new length: the next nudge would cut it in
 /// two otherwise.
 #[test]

@@ -64,11 +64,17 @@ impl TickSpan {
         let ticks = |at| t.tempo.samples_to_ticks_f(at, t.sr);
         // Not for a sample of rounding.
         let unless_same = |new: Samples, old: Samples| if new.abs_diff(old) <= 1 { old } else { new };
-        if s.track(track).is_some_and(|t| t.ticks_timebase) {
-            c.start = unless_same(t.sample_at(ticks(origin) + self.start), c.start);
-        }
-        let length = t.sample_at(ticks(c.start) + self.length).min(MAX_POSITION).saturating_sub(c.start);
-        let length = unless_same(length.max(1), c.length);
+        let old_end = c.end();
+        // Both edges are placed the same way, so clips that touched each other still do.
+        let from = if s.track(track).is_some_and(|t| t.ticks_timebase) {
+            let from = ticks(origin) + self.start;
+            c.start = unless_same(t.sample_at(from), c.start);
+            from
+        } else {
+            ticks(c.start)
+        };
+        let end = unless_same(t.sample_at(from + self.length), old_end).min(MAX_POSITION);
+        let length = end.saturating_sub(c.start).max(1);
         if length != c.length {
             c.length = length;
             c.sync_point = c.sync_point.min(length);
