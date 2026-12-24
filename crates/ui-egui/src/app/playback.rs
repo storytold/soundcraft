@@ -78,6 +78,7 @@ impl SoundApp {
                 None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
             }
             p.play(from, end, looped);
+            self.midi_playhead.located();
         } else {
             self.sim = Some((from, end, looped));
         }
@@ -1128,6 +1129,7 @@ impl SoundApp {
                         if let Some(p) = &self.player {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
                             p.play(at, None, None);
+                            self.midi_playhead.located();
                         }
                         if let Some(sim) = &mut self.sim {
                             *sim = (at, None, None);

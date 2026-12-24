@@ -60,6 +60,7 @@ impl Autosaver {
             failure: Arc::clone(&failure),
             folder: None,
             pending: None,
+            again: false,
             take_folders: Vec::new(),
             midi: Vec::new(),
             midi_passes: 0,
@@ -144,6 +145,8 @@ struct Writer {
     folder: Option<Autosave>,
     /// The newest session not written yet.
     pending: Option<(Arc<Session>, Option<String>, Option<Recording>)>,
+    /// `pending` was tried already and no folder could be made for it.
+    again: bool,
     /// Where the takes of the recording still running can be (see [`TAKE_FOLDERS`]).
     take_folders: Vec<PathBuf>,
     /// The MIDI of the running record pass, after that of stopped ones whose clips are in no written
@@ -179,6 +182,7 @@ impl Writer {
                         }
                     }
                     self.pending = Some((session, origin, recording));
+                    self.again = false;
                     for m in self.midi.iter_mut().filter(|m| m.placed) {
                         m.ended = true;
                         self.midi_held = self.midi_held.max(m.number);
@@ -237,6 +241,7 @@ impl Writer {
     fn write_pending(&mut self) {
         let Some((session, origin, recording)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
+        let again = std::mem::take(&mut self.again);
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             if self.folder.is_none() {
                 self.folder = Some(Autosave::create(&self.root, &session.name)?);
@@ -272,7 +277,16 @@ impl Writer {
             Err(_) => Err("internal error (see the log)".into()),
         };
         if let Err(e) = &self.written {
-            report(&self.failure, e.clone());
+            // Tried again every second, a failure is said once.
+            if !again {
+                report(&self.failure, e.clone());
+            }
+            // Without a folder nothing is kept, the MIDI being recorded neither, and no other change
+            // may come before Stop. So this one is tried until a folder can be made.
+            if self.folder.is_none() {
+                self.pending = Some((session, origin, recording));
+                self.again = true;
+            }
         } else if let Some(a) = &self.folder {
             self.midi_stale.extend(self.midi.iter().filter(|m| m.ended).map(|m| m.number));
             self.midi.retain(|m| !m.ended);
@@ -481,8 +495,14 @@ impl Autosave {
                 Err(err) => return Err(io_error(&dir, err)),
             }
         }
-        let lock = std::fs::File::create(dir.join(LOCK)).map_err(|err| io_error(&dir, err))?;
-        lock.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
+        let lock = std::fs::File::create(dir.join(LOCK))
+            .map_err(|err| io_error(&dir, err))
+            .and_then(|lock| lock.try_lock().map(|()| lock).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display()))))
+            .inspect_err(|_| {
+                // It is tried again: don't leave a folder behind each time.
+                let _ = std::fs::remove_file(dir.join(LOCK));
+                let _ = std::fs::remove_dir(&dir);
+            })?;
         Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false, anchor: None, midi: 0 })
     }
 
@@ -2440,6 +2460,34 @@ mod tests {
         drop(w);
     }
 
+    /// No autosave folder could be made when Record was pressed (the drive was away). Nothing changes in
+    /// the session until Stop, and still the notes are kept as soon as it can be made.
+    #[test]
+    fn midi_is_kept_once_a_folder_can_be_made() {
+        let dir = Gone(folder("autosave-midi-late-folder"));
+        let root = dir.0.join("Autosave");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(&root, "in the way").unwrap();
+        let e = Engine::default();
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() }));
+        w.begin_midi(MidiRecording { start: 0, punch: None, looped: None, devices: Vec::new(), inputs: Vec::new() });
+        w.midi_played(vec![MidiTakeEvent { at: 10, device: 0, status: 0x90, data1: 60, data2: 100 }], 20);
+        assert!(w.flush().is_err());
+        std::thread::sleep(INTERVAL + Duration::from_millis(300));
+        assert_eq!(w.failure(), None, "said once, not with every try");
+        std::fs::remove_file(&root).unwrap();
+        let kept = || {
+            let folder = std::fs::read_dir(&root).ok()?.flatten().next()?.path();
+            Some(midi_log::read(&folder, 0).first()?.1.len())
+        };
+        let started = Instant::now();
+        while kept() != Some(1) {
+            assert!(started.elapsed() < Duration::from_secs(20), "the notes were never written");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Where a pass stopped is written down however soon that is after the last write, so that a key held
     /// to Stop comes back whole while the clips can't be saved. When that write fails it is tried again
     /// though nothing else happens in the session, and after it worked the file is left alone.
@@ -3112,6 +3160,7 @@ mod tests {
                 failure: Arc::clone(&failure),
                 folder: None,
                 pending,
+                again: false,
                 take_folders: Vec::new(),
                 midi: Vec::new(),
                 midi_passes: 0,
