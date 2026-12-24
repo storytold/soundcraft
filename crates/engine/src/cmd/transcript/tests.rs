@@ -85,6 +85,58 @@ fn removing_a_model_leaves_other_files_alone() {
     assert!(folder.join("notes.txt").exists(), "a file the catalogue does not list was deleted");
 }
 
+/// The default model's folder with what a cut-off download leaves in it, and two files that only
+/// look like it. Returns the engine, the temporary folder, the model's folder, the leftovers and
+/// the others.
+fn engine_with_leftovers() -> (Engine, tempfile::TempDir, PathBuf, [PathBuf; 2], [PathBuf; 2]) {
+    let (mut e, _) = engine_with_clip(0);
+    let tmp = tempfile::tempdir().unwrap();
+    let m = models::find(models::DEFAULT_MODEL).unwrap();
+    let folder = models::model_dir(tmp.path(), m);
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = m.files[0].name;
+    let left = [folder.join(format!(".{file}.4711.0.part")), folder.join(".manifest.json.4711.1.tmp")];
+    let others = [folder.join(format!(".{file}.mine.0.part")), folder.join("take.4711.0.part")];
+    for path in left.iter().chain(&others) {
+        std::fs::write(path, b"12345").unwrap();
+    }
+    e.speech_models = Some(tmp.path().to_path_buf());
+    (e, tmp, folder, left, others)
+}
+
+#[test]
+fn removing_a_model_clears_what_a_cut_off_download_left() {
+    let (mut e, _tmp, _, left, others) = engine_with_leftovers();
+    let r = e.execute("transcript.remove_model", &json!({})).unwrap();
+    assert_eq!(r["freed"], 10, "both leftovers count as freed");
+    assert!(left.iter().all(|p| !p.exists()), "a leftover of a cut-off download stayed");
+    assert!(others.iter().all(|p| p.exists()), "a file no download made was deleted");
+}
+
+/// Another window or program may be downloading into the same folder: its files are not touched.
+#[test]
+fn a_running_download_keeps_its_temporary_files() {
+    let (mut e, _tmp, folder, left, _) = engine_with_leftovers();
+    let running = std::fs::File::create(folder.join(DOWNLOAD_LOCK)).unwrap();
+    running.try_lock().unwrap();
+    e.execute("transcript.remove_model", &json!({})).unwrap();
+    assert!(left.iter().all(|p| p.exists()), "Remove deleted a running download's files");
+    assert!(e.execute("transcript.download_model", &json!({})).is_err(), "a second download ran beside the first");
+    assert!(left.iter().all(|p| p.exists()), "a second download deleted the running one's files");
+}
+
+/// The link makes the download stop before it fetches anything, so nothing is asked of the network.
+#[cfg(unix)]
+#[test]
+fn the_next_download_clears_what_a_cut_off_one_left() {
+    let (mut e, tmp, folder, left, others) = engine_with_leftovers();
+    let m = models::find(models::DEFAULT_MODEL).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("nowhere"), folder.join(m.files[0].name)).unwrap();
+    assert!(e.execute("transcript.download_model", &json!({})).is_err());
+    assert!(left.iter().all(|p| !p.exists()), "a leftover of a cut-off download stayed");
+    assert!(others.iter().all(|p| p.exists()), "a file no download made was deleted");
+}
+
 /// A link with a model file's name is left alone and does not stop the rest from being removed,
 /// also when it leads outside the write roots.
 #[cfg(unix)]

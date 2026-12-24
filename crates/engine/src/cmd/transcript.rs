@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Speech Model",
             [],
             None,
-            "{model?: 'whisper-base'} — deletes a downloaded model's files (only the catalogue's own files)",
+            "{model?: 'whisper-base'} — deletes a downloaded model's files (only the catalogue's own files, and what a download that was cut off left of them)",
             always,
             remove_model
         ),
@@ -71,6 +71,31 @@ fn models_dir(e: &Engine, cmd: &str) -> Result<PathBuf> {
 fn check_model_read(dir: &Path, m: &models::ModelInfo) -> std::result::Result<(), String> {
     let folder = models::model_dir(dir, m);
     m.files.iter().try_for_each(|f| crate::file_access::check_read(folder.join(f.name)))
+}
+
+/// The file craft-asr keeps locked in a model's folder for as long as a download runs there.
+const DOWNLOAD_LOCK: &str = ".craft-asr-install.lock";
+
+/// Is `name` one of the temporary files craft-asr downloads `m` through: `.<file>.<process>.<n>.part`
+/// for a model file, `.manifest.json.<process>.<n>.tmp` for the record of where they came from? It
+/// removes them itself unless the app is closed or killed meanwhile.
+fn is_leftover(m: &models::ModelInfo, name: &str) -> bool {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let temporary = |base: &str, suffix: &str| {
+        name.strip_prefix('.')
+            .and_then(|n| n.strip_prefix(base))
+            .and_then(|n| n.strip_prefix('.'))
+            .and_then(|n| n.strip_suffix(suffix))
+            .and_then(|n| n.split_once('.'))
+            .is_some_and(|(process, n)| number(process) && number(n))
+    };
+    m.files.iter().any(|f| temporary(f.name, ".part")) || temporary("manifest.json", ".tmp")
+}
+
+/// Delete what downloads of `m` that were cut off left in `dir`, unless one is running there now.
+/// Returns the bytes freed.
+fn clear_leftovers(dir: &Path, m: &models::ModelInfo) -> Result<u64> {
+    crate::io::remove_leftovers(&models::model_dir(dir, m), DOWNLOAD_LOCK, |name| is_leftover(m, name))
 }
 
 fn model_param(cmd: &str, p: &Value) -> Result<&'static models::ModelInfo> {
@@ -160,6 +185,7 @@ impl DownloadJob {
         // verifies the files without fetching them and writes the record
         let recorded = !cfg!(feature = "speech-download") || crate::io::file_found(models::model_dir(&self.dir, m).join("manifest.json"));
         if !recorded || !models::installed(&self.dir, m) {
+            clear_leftovers(&self.dir, m).map_err(|err| bad(cmd, err.to_string()))?;
             fetch(&self.dir, m, &mut |done, total| {
                 let part = (done.min(total) * 1000).checked_div(total).unwrap_or(0) as u32;
                 self.done.store(part, Ordering::Relaxed);
@@ -194,11 +220,13 @@ fn fetch(_: &Path, _: &models::ModelInfo, _: &mut dyn FnMut(u64, u64)) -> std::r
 fn remove_model(e: &mut Engine, p: &Value) -> Result<Value> {
     let cmd = "transcript.remove_model";
     let m = model_param(cmd, p)?;
-    let dir = models::model_dir(&models_dir(e, cmd)?, m);
+    let models_dir = models_dir(e, cmd)?;
+    let dir = models::model_dir(&models_dir, m);
+    let left = clear_leftovers(&models_dir, m).map_err(|err| bad(cmd, err.to_string()))?;
     // only the catalogue's files and the download's provenance sidecar: nothing else in the folder
     let names: Vec<&str> = m.files.iter().map(|f| f.name).chain(["manifest.json"]).collect();
     let freed = crate::io::remove_named_files(&dir, &names).map_err(|err| bad(cmd, err.to_string()))?;
-    Ok(json!({"model": m.id, "freed": freed}))
+    Ok(json!({"model": m.id, "freed": freed + left}))
 }
 
 /// The recogniser a transcription uses: the engine's own [`Engine::transcriber`] when one is set
