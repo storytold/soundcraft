@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
-use soundcraft_model::{Clip, ClipContent};
+use soundcraft_model::{AutoParam, Clip, ClipContent};
 
 const SECOND: i64 = 48_000;
 /// Where the slow part starts.
@@ -140,4 +140,57 @@ fn a_midi_clip_snapped_to_the_next_one_at_a_slower_tempo_leaves_that_alone() {
     let there = clips(&e, SLOW);
     assert_eq!(there.get(1), next.first());
     assert_eq!((heard(&e, &there), there[0].end()), (4, there[1].start));
+}
+
+/// With Automation Follows Edit on, a ride stays with the notes it was made for: each note of a clip that is moved, copied,
+/// snapped or pasted to another tempo plays at the volume it had. The jump on the third beat stays a jump, and what the
+/// clip lands next to keeps its curve.
+#[test]
+fn automation_under_a_midi_clip_stays_with_its_notes_at_another_tempo() {
+    let volume = |e: &Engine, at: i64| {
+        let track = e.session().track_by_name("Keys").unwrap();
+        track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap().value_at(at, 0.0)
+    };
+    for how in ["move", "copy", "snap", "paste"] {
+        for ticks in [false, true] {
+            let (mut e, [first, second]) = two_bars(ticks);
+            e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+            let beat = SECOND / 2;
+            let ride = [(0, 0.0), (beat, -6.0), (2 * beat - 1, -6.0), (2 * beat, -20.0), (3 * beat, -12.0), (4 * beat - 1, -3.0)];
+            for (at, db) in ride {
+                e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+            }
+            for (at, db) in [(SLOW - 1, -9.0), (SLOW + 8 * SECOND, -9.0)] {
+                e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+            }
+            let was: Vec<f32> = (0..4).map(|n| volume(&e, n * beat)).collect();
+            match how {
+                "snap" => {
+                    e.execute("edit.clear", &json!({"clips": [second]})).unwrap();
+                    e.execute("midi.new_clip", &json!({"track": "Keys", "start": SLOW + 6 * SECOND, "length": SECOND})).unwrap();
+                    e.execute("edit.snap_next", &json!({"clips": [first]})).unwrap();
+                }
+                "paste" => {
+                    e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 2 * SECOND})).unwrap();
+                    e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+                }
+                _ => {
+                    e.execute("edit.move_clips", &json!({"clips": [first], "to": SLOW, "copy": how == "copy"})).unwrap();
+                }
+            }
+            let there = clips(&e, SLOW)[0].clone();
+            let heard = |e: &Engine, n: i64| volume(e, there.start + n * SECOND);
+            for n in 0..4 {
+                assert!((heard(&e, n) - was[n as usize]).abs() < 0.1, "{how}, ticks: {ticks}: note {n}: {} was {}", heard(&e, n), was[n as usize]);
+            }
+            assert!((volume(&e, there.start + 2 * SECOND - 3) - -6.0).abs() < 0.1, "{how}, ticks: {ticks}");
+            assert!((volume(&e, SLOW + 8 * SECOND) - -9.0).abs() < 0.1, "{how}, ticks: {ticks}");
+            if how == "move" {
+                // Back at the faster tempo, too.
+                e.execute("edit.move_clips", &json!({"clips": [first], "to": 0})).unwrap();
+                let back: Vec<f32> = (0..4).map(|n| volume(&e, n * beat)).collect();
+                assert!(back.iter().zip(&was).all(|(a, b)| (a - b).abs() < 0.1), "ticks: {ticks}: {back:?} was {was:?}");
+            }
+        }
+    }
 }
