@@ -18,7 +18,7 @@ pub use list::Column;
 use overview::Overview;
 use reader::Reader;
 use serde_json::json;
-use soundcraft_engine::file_access;
+use soundcraft_engine::{TransportRequest, file_access};
 use std::path::{Path, PathBuf};
 use thumbs::Thumb;
 
@@ -111,6 +111,19 @@ pub(crate) fn follow_folder(app: &mut SoundApp) {
     }
 }
 
+/// Follows a command that may have closed the window or turned to another folder, before the next command runs:
+/// a preview asked for earlier ends or never begins, one asked for later plays.
+pub(crate) fn after_command(app: &mut SoundApp) {
+    let closed = app.workspace.open && !app.ui.show_workspace;
+    if closed || app.workspace.dir != app.ui.workspace_dir {
+        app.engine.transport_requests.retain(|r| !matches!(r, TransportRequest::Preview { .. }));
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(app.engine.take_preview());
+        app.stop_preview();
+        follow(app);
+    }
+}
+
 fn stop(app: &mut SoundApp) {
     if app.workspace.previewing.is_some() {
         let _ = app.run("file.preview_stop", json!({}));
@@ -152,7 +165,7 @@ fn click(app: &mut SoundApp, path: &Path, is_dir: bool) {
 
 /// Chooses `path`, and plays it when that is asked for (Auto Play).
 fn choose(app: &mut SoundApp, path: &Path, is_dir: bool) {
-    if app.workspace.selected.as_deref() == Some(path) {
+    if app.workspace.selected.as_deref() == Some(path) && app.workspace.folder == is_dir {
         return;
     }
     stop(app);

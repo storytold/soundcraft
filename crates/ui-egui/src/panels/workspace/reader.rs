@@ -25,8 +25,9 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
-    /// Asks for it without opening the file's content.
+    /// Asks for it without opening the file's content. There is none of a file that may not be read.
     pub fn of(path: &Path) -> Option<Self> {
+        file_access::check_read(path).ok()?;
         let m = std::fs::metadata(path).ok()?;
         Some(Stamp { size: m.len(), time: m.modified().ok(), online: soundcraft_engine::io::kept_online(&m) })
     }
@@ -308,7 +309,7 @@ mod tests {
             reader.want(std::iter::once(path.as_path()), &ctx);
             until("the details never came", || reader.get(&path).is_some());
             let d = reader.get(&path).unwrap();
-            assert!(d.length == length && d.trouble.is_none(), "{d:?}");
+            assert!(d.length == length && d.stamp.is_some() == length.is_some() && d.trouble.is_none(), "{d:?}");
         }
     }
 
