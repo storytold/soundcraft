@@ -454,7 +454,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
             match check_track(&opened.preview, s.sample_rate.hz(), t) {
                 Ok(checked) => {
                     lines.add(&checked);
-                    json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":true})
+                    json!({"index":index,"name":name,"channels":channels,"clips":checked.edits.len(),"importable":true})
                 }
                 Err(e) => {
                     let problem = e.to_string();
