@@ -204,6 +204,8 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
     let has_path = job.params.get("path").and_then(Value::as_str).is_some();
     let idle = !app.imports.busy();
     match prepared {
+        // Read again in its turn, which copies it into the session.
+        Prepared::Ready(decoded) if lacks_copy(app, &decoded) => app.imports.queue.push_back(job),
         Prepared::Ready(decoded) if idle => place_ready(app, job, *decoded),
         Prepared::Ready(decoded) => {
             job.ready = Some(decoded);
@@ -222,6 +224,12 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
         }
         _ => app.imports.queue.push_back(job),
     }
+}
+
+/// Whether `decoded`, read while its file hovered, plays the original although the open session is saved
+/// and would have its own copy of a file that was picked: the original may be on a card about to be ejected.
+fn lacks_copy(app: &SoundApp, decoded: &soundcraft_engine::io::DecodedImport) -> bool {
+    decoded.plays_original() && app.engine.path.is_some()
 }
 
 /// Places `job`'s file from its audio, decoded already.
@@ -364,8 +372,9 @@ fn finish(app: &mut SoundApp) {
         return;
     }
     // What the decode started while hovering could not do, reading the file in its turn may: a file too long
-    // for memory is converted there. Its failure is the one that is shown.
-    if hovered && done.is_err() {
+    // for memory is converted there, and one that plays from disk is copied into a saved session. Its failure
+    // is the one that is shown.
+    if hovered && done.as_ref().map_or(true, |decoded| lacks_copy(app, decoded)) {
         app.imports.queue.push_front(job);
         return;
     }
@@ -557,6 +566,41 @@ mod tests {
         assert!(app.ui.status.starts_with("Imported hover-refused.wav"), "{}", app.ui.status);
         let s = app.engine.session();
         assert_eq!((s.tracks.len(), s.track(track).unwrap().clips().len()), (1, 1), "on the track it was dropped on");
+    }
+
+    /// A file long enough to play from disk is copied into a saved session when it is dropped, as when it is
+    /// picked, whether or not the decode started for its ghost is done: the original can go right after.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_long_file_dropped_on_a_saved_session_is_copied_into_it() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 9_000_000]] };
+        let wav = dir.path().join("long.wav");
+        std::fs::write(&wav, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let wav = wav.to_str().unwrap();
+        for ready in [true, false] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            let folder = dir.path().join(format!("session-{ready}"));
+            std::fs::create_dir(&folder).unwrap();
+            app.run("session.save", json!({"path": folder.join("s.soundcraft")})).unwrap();
+            let rate = app.engine.session().sample_rate.hz();
+            let decoded = soundcraft_engine::io::decode_import(wav, rate).unwrap();
+            assert!(decoded.plays_original(), "long enough to play from disk");
+            let prepared = if ready {
+                Prepared::Ready(Box::new(decoded))
+            } else {
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(Ok(decoded)).unwrap();
+                Prepared::Decoding { rate, rx }
+            };
+            place(&mut app, json!({"path": wav, "at": 480}), prepared);
+            settle(&mut app, &ctx);
+            assert!(app.ui.status.starts_with("Imported long.wav"), "{}", app.ui.status);
+            let s = app.engine.session();
+            let played = soundcraft_mix::streamed(s.pool.get(s.sources[0].id).unwrap()).expect("plays from disk");
+            assert!(played.path().starts_with(&folder), "plays {}", played.path().display());
+        }
     }
 
     /// Cancel lets go of a dropped file that is waiting for the decode started for its ghost, as of any other
