@@ -81,7 +81,7 @@ fn a_key_change_that_cannot_be_made_is_refused_and_changes_nothing() {
 #[test]
 fn of_two_key_changes_at_one_place_the_one_in_force_is_edited() {
     let mut engine = engine_with_keys();
-    engine.session_mut().key_signatures = vec![k(48000, "C major"), k(48000, "D major")];
+    engine.session_mut().key_signatures = vec![(48000, "C major".to_owned()), (48000, "D major".to_owned())];
     engine.execute("event.key_change_edit", &json!({"at": 48000, "key": "E major"})).unwrap();
     assert_eq!(keys(&engine), [k(48000, "C major"), k(48000, "E major")]);
 }
