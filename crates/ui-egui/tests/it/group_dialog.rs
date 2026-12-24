@@ -276,7 +276,7 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     h.get_by_role_and_label(Role::Button, "Save preset").click();
     h.run_steps(2);
     assert_eq!(preset_announcements(&h, SAVE_REFUSAL), 1, "the reopened dialog announces a new refusal");
-    h.state_mut().run("session.new", json!({})).unwrap();
+    h.state_mut().run("session.new", json!({"replace": true})).unwrap();
     h.state_mut().run("track.new", json!({"count": 1, "name": "Solo", "format": "mono"})).unwrap();
     let solo = h.state().engine.session().tracks[0].id.0;
     h.state_mut().run("edit.select", json!({"tracks": [solo], "exact": true})).unwrap();

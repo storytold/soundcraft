@@ -137,7 +137,12 @@ fn closing_the_session_or_quitting_drops_its_autosave() {
         let left = next.leftovers[0].clone();
         next.recover(&left);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "{end}");
-        next.run(end, json!({})).unwrap();
+        if end == "session.close" {
+            // A script or agent that closes without `replace` keeps the session and its autosave (#3446).
+            next.run(end, json!({})).unwrap_err();
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "{end} was refused");
+        }
+        next.run(end, json!({"replace": true})).unwrap();
         next.close_autosave();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "{end}");
     }

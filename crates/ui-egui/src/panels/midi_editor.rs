@@ -2535,7 +2535,7 @@ mod tests {
             }),
             ("editor closed", |r| r.app.ui.show_midi_editor = false),
             ("session replaced", |r| {
-                r.app.run("session.new", json!({})).unwrap();
+                r.app.run("session.new", json!({"replace": true})).unwrap();
             }),
             ("play", |r| {
                 r.app.run("transport.play", json!({})).unwrap();

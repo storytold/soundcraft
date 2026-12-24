@@ -235,7 +235,7 @@ fn midi_input_filter_confirmation_survives_undo_but_not_session_replacement() {
     let app = h.state_mut();
     app.framework_dialogs.set_json_field(&ctx, outgoing, "notes", json!(true)).unwrap();
     app.framework_dialogs.confirm_by_id(&ctx, outgoing);
-    app.run("session.new", json!({"template": "demo"})).unwrap();
+    app.run("session.new", json!({"template": "demo", "replace": true})).unwrap();
     app.engine.execute(COMMAND, &json!({"mode": "all_except", "kinds": []})).unwrap();
     menus::invoke_menu(app, COMMAND, "Setup > MIDI > MIDI Input Filter...");
     h.run_steps(4);

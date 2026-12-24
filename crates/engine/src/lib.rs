@@ -1942,7 +1942,7 @@ mod merge_tests {
         e.execute("mix.volume", &json!({"track": t.0, "db": -1.0})).unwrap();
         assert!(e.undo());
         assert!(e.can_redo());
-        e.execute_merged("session.new", &json!({}), "new").unwrap();
+        e.execute_merged("session.new", &json!({"replace": true}), "new").unwrap();
         assert!(!e.can_redo(), "Redo holds a document of the old session");
         assert!(!e.cancel_merge("new"));
     }

@@ -18,7 +18,7 @@ fn nothing_replaces_or_quits_a_session_while_it_records() {
     }
     assert!(e.execute("track.rename", &json!({"track": track, "name": "Take"})).is_ok(), "editing goes on");
     e.transport.recording = false;
-    assert!(e.execute("session.close", &json!({})).is_ok());
+    assert!(e.execute("session.close", &json!({"replace": true})).is_ok());
 }
 
 /// During a record pass the Track menu's commands that add, duplicate, delete, split, merge,

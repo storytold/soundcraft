@@ -1821,7 +1821,7 @@ mod tests {
         assert!(app.run("session.open", json!({"path": ""})).is_err());
         assert!(app.stopped_volume_overrides.contains(&id));
 
-        app.run("session.new", json!({})).unwrap();
+        app.run("session.new", json!({"replace": true})).unwrap();
         let new_id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("New"));
         assert_eq!(id, new_id, "exercise a track ID reused by the new session");
         let track = app.engine.session_mut().track_mut(new_id).unwrap();
