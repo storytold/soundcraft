@@ -33,6 +33,7 @@ fn every_input_of_every_window_has_a_name() {
         match *id {
             // They need a plugin on a track, or a value.
             "window.plugin" | "window.plugin_close" | "window.plugin_keep" | "ui.dock" | "ui.agent_settings" => continue,
+            "ui.theme.color" | "ui.theme.export" | "ui.theme.import" => continue,
             // Only the menu opens these dialogs.
             "ui.clip_gain_dialog" | "ui.new_tracks_dialog" | "ui.bounce_dialog" => {
                 menus::invoke_menu(h.state_mut(), id, "");

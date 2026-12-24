@@ -290,8 +290,18 @@ fn a_link_in_a_recovery_folder_is_not_followed() {
     std::fs::write(planted.join("lock"), "").unwrap();
     let secret = dir.join("secret.json");
     std::fs::write(&secret, json!({"name": "SECRET"}).to_string()).unwrap();
-    std::os::unix::fs::symlink(&secret, planted.join("session.scraft")).unwrap();
-    confine(AutomationRoots::new(&[&work], &[&work]).unwrap().as_ref(), || assert!(found(&mut session(&dir)).is_empty()));
+    std::fs::write(planted.join("session.scraft"), json!({"name": "Planted"}).to_string()).unwrap();
+    let listed = || confine(AutomationRoots::new(&[&work], &[&work]).unwrap().as_ref(), || found(&mut session(&dir)).len());
+    assert_eq!(listed(), 1, "plain files are listed");
+    for name in ["links", "take-folders.json", "session.scraft"] {
+        let _ = std::fs::remove_file(planted.join(name));
+        std::os::unix::fs::symlink(&secret, planted.join(name)).unwrap();
+        assert_eq!(listed(), 0, "{name}");
+        std::fs::remove_file(planted.join(name)).unwrap();
+        if name == "links" {
+            assert_eq!(listed(), 1, "without the link it is listed again");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

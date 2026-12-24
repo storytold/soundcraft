@@ -6,7 +6,7 @@ use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
 use soundcraft_playback::AudioConfig;
-use soundcraft_playback::devices::{AudioSystem, DeviceInfo};
+use soundcraft_playback::devices::{AudioSystem, DeviceInfo, open_name};
 use std::sync::{Arc, OnceLock};
 
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
@@ -292,8 +292,17 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.label(egui::RichText::new(n.start.to_string()).font(mono(11.0)));
                     ui.label(soundcraft_midi::note_name(n.pitch));
                     let mut v = i64::from(n.velocity);
-                    if ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity")).changed() {
-                        let _ = app.engine.execute("midi.note_edit", &json!({"clip": cid.0, "index": i, "velocity": v}));
+                    let velocity = ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
+                    let step = || format!("event_velocity:{}:{i}", cid.0);
+                    if velocity.changed() {
+                        let params = json!({"clip": cid.0, "index": i, "velocity": v});
+                        let _ = app.engine.execute_merged("midi.note_edit", &params, &step());
+                    }
+                    // Selecting typed text with the mouse is a drag too, but not the end of the edit. The step of
+                    // something else, such as an automation pass, goes on.
+                    let ended = velocity.lost_focus() || (velocity.drag_stopped() && !velocity.has_focus());
+                    if ended && app.engine.merge_key() == Some(step().as_str()) {
+                        app.engine.end_merge();
                     }
                     ui.label(n.length.to_string());
                     if crate::widgets::close_button(ui, "Delete note").clicked() {
@@ -556,6 +565,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     crate::docking::validate(&st.docking).and_then(|()| crate::docking::validate_mix(&st.mix_docking))?;
     st.configurations = app.ui.configurations.clone();
     st.theme = app.ui.theme;
+    st.custom_look = app.ui.custom_look.clone();
     // Language is a global preference like the theme: recalling a configuration keeps the current one.
     st.language = app.ui.language;
     st.show_preferences = app.ui.show_preferences;
@@ -606,7 +616,7 @@ fn chosen_system<'a>(systems: &'a [AudioSystem], cfg: &AudioConfig) -> Option<&'
 
 /// The device a config means (by name, else the system default).
 fn chosen_device<'a>(devices: &'a [DeviceInfo], name: Option<&str>) -> Option<&'a DeviceInfo> {
-    name.and_then(|n| devices.iter().find(|d| d.name == n)).or_else(|| devices.iter().find(|d| d.is_default))
+    name.and_then(|n| soundcraft_playback::devices::saved_device(devices, n)).or_else(|| devices.iter().find(|d| d.is_default))
 }
 
 /// Device picker with a Default entry and channel counts, labelled for accessibility.
@@ -803,7 +813,11 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Buffer size"));
             // The combo lists standard power-of-two sizes. `setup.playback_engine` does not round
             // onto this list: it keeps any integer 16..=8192, the same as `ui.audio_device`.
-            let buffers = out.map(DeviceInfo::buffer_sizes).unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
+            let session = app.engine.session().sample_rate.hz();
+            let wanted = [draft.sample_rate.unwrap_or(session), session];
+            let buffers = out
+                .map(|d| d.buffer_sizes(d.opening_rate(&wanted).unwrap_or(session)))
+                .unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
             number_combo(ui, "pe-buffer", "Buffer size", &mut draft.buffer_size, &buffers, "samples");
             ui.end_row();
         });
@@ -845,7 +859,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                         (None, Some(n)) => crate::localized_format!("Device default ({} samples)", n),
                         (None, None) => crate::localization::text("default buffer").to_string(),
                     };
-                    crate::localized_format!("{} · {} Hz · {} ch · {}", p.device_name, p.device_rate, p.device_channels, buf)
+                    let name = open_name(&p.device_name, &p.device_id, app.ui.audio.output.as_deref());
+                    crate::localized_format!("{} · {} Hz · {} ch · {}", name, p.device_rate, p.device_channels, buf)
                 }
             }));
             ui.end_row();
@@ -856,9 +871,15 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             }
             ui.label(crate::localization::text("Input"));
             ui.label(app.recorder.as_ref().map_or(crate::localization::text("opened on first record or monitor").to_string(), |r| {
-                crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
+                let name = open_name(&r.device_name, &r.device_id, app.ui.audio.input.as_deref());
+                crate::localized_format!("{} · {} Hz · {} ch", name, r.sample_rate, r.channels)
             }));
             ui.end_row();
+            if let Some(note) = input_buffer_note(app) {
+                ui.label("");
+                ui.label(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
+                ui.end_row();
+            }
             ui.label(crate::localization::text("Latency"));
             ui.label(latency_line(app));
             ui.end_row();
@@ -925,12 +946,12 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. Always returns the choice, the open device (with the
+/// the choice and reopens the devices. Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
-/// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size,
-/// and the `latency` the backend reports for the output and input (`{samples, ms}` each, the
-/// typical full-period report of the last half to one second; null when nothing was reported, the
-/// report was zero, or the stream was lost).
+/// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size
+/// (`input_buffer_note` for the open input), and the `latency` the backend reports for the output
+/// and input (`{samples, ms}` each, the typical full-period report of the last half to one second;
+/// null when nothing was reported, the report was zero, or the stream was lost).
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut changed = false;
@@ -955,12 +976,16 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     }
     let device = app.player().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
+        json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
     });
+    let input = app.recorder.as_ref().map(|r| json!({"name": r.device_name, "id": r.device_id}));
     let mut out = json!({
         "config": app.ui.audio,
         "device": device,
+        // The open input: null until the first record or monitor opens it.
+        "input_device": input,
         "buffer_note": buffer_note(app).map(|n| n.english()),
+        "input_buffer_note": input_buffer_note(app).map(|n| n.english()),
         "latency": latency_json(app),
     });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
@@ -1018,6 +1043,11 @@ fn buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNot
     )
 }
 
+/// The same for the open input.
+fn input_buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNote> {
+    app.recorder.as_ref()?.buffer_note(app.ui.audio.buffer_size)
+}
+
 /// The window's wording of a [`soundcraft_playback::devices::BufferNote`].
 fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
     use soundcraft_playback::devices::BufferNote;
@@ -1036,6 +1066,7 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
             crate::localized_format!("The device did not take {} samples; it runs at its default buffer.", want)
         }
         BufferNote::Rounded { want, running } => crate::localized_format!("The device runs at {} samples, not {}.", running, want),
+        BufferNote::Raised { want, used } => crate::localized_format!("The device was opened with {} samples, not {}.", used, want),
     }
 }
 
@@ -1043,11 +1074,12 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list);
 /// both go through [`audio_device_command`]. Delay compensation still goes through the engine
 /// command, and only after the device change has been accepted. The result is the open device:
-/// its name, the buffer actually in use (`buffer_size`: the chosen size, or on the device default
-/// the size the open stream runs at, null when it reports none), `buffer_default` (true when the
-/// output is open in Device default mode, with no fixed size chosen), a `buffer_note` when that is
-/// not the chosen size, its sample rate, the reported output and input `latency`, and delay
-/// compensation. `applied` is true only when an audio device is open.
+/// its name, the buffer actually in use (`buffer_size`: the size it was opened with, or on the
+/// device default the size the open stream runs at, null when it reports none), `buffer_default`
+/// (true when the output is open in Device default mode, with no fixed size chosen), a
+/// `buffer_note` when that is not the chosen size (`input_buffer_note` for the open input), its
+/// sample rate, the reported output and input `latency`, and delay compensation. `applied` is
+/// true only when an audio device is open.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -1081,9 +1113,12 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     Ok(json!({
         "applied": applied,
         "device": device,
+        // Which one is open when two have that name, or when the default replaced the chosen one.
+        "device_id": app.player.as_ref().map(|player| &player.device_id),
         "buffer_size": buffer_size,
         "buffer_default": buffer_default,
         "buffer_note": buffer_note(app).map(|n| n.english()),
+        "input_buffer_note": input_buffer_note(app).map(|n| n.english()),
         "sample_rate": sample_rate,
         "bit_depth": app.engine.session().bit_depth,
         "latency": latency_json(app),

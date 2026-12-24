@@ -74,6 +74,128 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     }
 }
 
+/// The tempo ruler: a flag and its tempo at each change. Double-click opens the Tempo Change
+/// dialog, dragging a flag moves its change, Alt-click removes it.
+fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, tl: Rect, row: Rect) {
+    let sr = s.sample_rate;
+    let mut last_label = f32::MIN;
+    // Where each change after the first can be grabbed: its flag and its tempo.
+    let mut flags: Vec<(Rect, Samples)> = Vec::new();
+    for ev in s.tempo.tempos() {
+        let at = s.tempo.tick_to_samples(ev.tick, sr);
+        let x = x_of(s, tl, at);
+        painter.add(Shape::convex_polygon(
+            vec![pos2(x, row.min.y + 3.0), pos2(x + 7.0, row.center().y), pos2(x, row.max.y - 3.0)],
+            Color32::from_rgb(220, 60, 50),
+            Stroke::NONE,
+        ));
+        let mut right = x + 9.0;
+        if x - last_label > 46.0 {
+            last_label = x;
+            let label = painter.text(
+                pos2(x + 10.0, row.center().y),
+                Align2::LEFT_CENTER,
+                format!("{}", (ev.bpm * 100.0).round() / 100.0),
+                bold(11.0),
+                Color32::from_rgb(230, 240, 230),
+            );
+            right = label.max.x;
+        }
+        if ev.tick > 0 {
+            flags.push((Rect::from_x_y_ranges(x - 3.0..=right, row.y_range()), at));
+        }
+    }
+    // The last one drawn is on top.
+    let flag_at = |p: egui::Pos2| flags.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, at)| *at);
+    let resp = ui.interact(row, ui.scope_id().with("tempo_ruler"), Sense::CLICK | Sense::DRAG);
+    tempo_drag(app, ui, s, tl, row, &resp, flag_at);
+    let Some(p) = resp.interact_pointer_pos() else { return };
+    if resp.clicked() && ui.input(|i| i.modifiers.alt) {
+        if let Some(at) = flag_at(p) {
+            let _ = app.run("event.tempo_remove", json!({"at": at}));
+        }
+    } else if resp.double_clicked() {
+        let at = snap(s, sample_at(s, tl, p.x).max(0));
+        let bpm = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(at, sr));
+        app.dialogs.set(crate::dialogs::Dialog::TempoChange { at, bpm });
+    }
+}
+
+/// A tempo change held on its ruler: its tempo, where it and the pointer started, where it would land, and
+/// whether the pointer has slid far enough sideways for it to follow.
+#[derive(Clone, Copy)]
+struct TempoGrab {
+    bpm: f64,
+    start: Samples,
+    from: Samples,
+    origin_x: f32,
+    slid: bool,
+    at: Samples,
+}
+
+/// What [`SoundApp::drag_origin`] holds while a tempo change is dragged.
+const TEMPO_DRAG: &str = "tempo change";
+
+/// The tempo of the tempo change drawn at `at`.
+fn tempo_change_at(s: &Session, at: Samples) -> Option<f64> {
+    s.tempo.tempos().iter().find(|x| s.tempo.tick_to_samples(x.tick, s.sample_rate) == at).map(|x| x.bpm)
+}
+
+/// Dragging a tempo change on its ruler, as [`marker_drag`] does a marker: a white flag shows where it
+/// lands (snapped to the grid), and the release moves it there with `event.tempo_move`.
+fn tempo_drag(
+    app: &mut SoundApp,
+    ui: &mut Ui,
+    s: &Session,
+    tl: Rect,
+    row: Rect,
+    resp: &egui::Response,
+    flag_at: impl Fn(egui::Pos2) -> Option<Samples>,
+) {
+    let key = ui.scope_id().with("tempo_drag");
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+        && let Some(start) = flag_at(origin)
+        && let Some(bpm) = tempo_change_at(s, start)
+    {
+        let grab = TempoGrab { bpm, start, from: sample_at(s, tl, origin.x), origin_x: origin.x, slid: false, at: start };
+        ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
+        app.drag_origin = Some((app.doc_epoch, TEMPO_DRAG.into()));
+    }
+    let Some(mut grab) = ui.ctx().memory(|mem| mem.data.get_temp::<TempoGrab>(key)) else { return };
+    // An Undo, a Redo or another session since the press: another change may now be where this one was.
+    if app.drag_origin.as_ref().is_none_or(|(doc, what)| *doc != app.doc_epoch || what != TEMPO_DRAG) {
+        ui.ctx().memory_mut(|mem| mem.data.remove::<TempoGrab>(key));
+        return;
+    }
+    // The release frame may carry no pointer position: the change lands where it was last shown.
+    if let Some(p) = resp.interact_pointer_pos() {
+        grab.slid |= (p.x - grab.origin_x).abs() >= MARKER_SLIDE;
+        grab.at = if grab.slid { snap(s, (grab.start + sample_at(s, tl, p.x) - grab.from).max(0)) } else { grab.start };
+    }
+    if resp.drag_stopped() || !resp.dragged() {
+        ui.ctx().memory_mut(|mem| mem.data.remove::<TempoGrab>(key));
+        app.drag_origin = None;
+        // Only the primary button's release drops it; Escape cancels.
+        let released = !ui.input(|i| i.key_pressed(egui::Key::Escape));
+        // A script may have put another tempo there meanwhile: that one isn't the one held.
+        let same = tempo_change_at(s, grab.start) == Some(grab.bpm);
+        if resp.drag_stopped_by(egui::PointerButton::Primary) && released && same && grab.at != grab.start {
+            let _ = app.run("event.tempo_move", json!({"from": grab.start, "to": grab.at}));
+        }
+        return;
+    }
+    ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
+    // Light on dark, so it stands out on the ruler's green in every theme.
+    let x = x_of(s, tl, grab.at);
+    let (top, bottom) = (row.min.y + 1.0, row.max.y - 1.0);
+    let painter = ui.painter().with_clip_rect(row);
+    painter.line_segment([pos2(x, top), pos2(x, bottom)], Stroke::new(5.0, Color32::BLACK));
+    let flag = vec![pos2(x, top + 1.0), pos2(x + 10.0, row.center().y), pos2(x, bottom - 1.0)];
+    painter.add(Shape::convex_polygon(flag, Color32::WHITE, Stroke::new(1.5, Color32::BLACK)));
+    painter.line_segment([pos2(x, top), pos2(x, bottom)], Stroke::new(2.0, Color32::WHITE));
+}
+
 /// A marker held on its ruler: which one, where it and the pointer started, where it would land,
 /// and whether the pointer has slid far enough sideways for it to follow.
 #[derive(Clone, Copy)]
@@ -86,7 +208,7 @@ struct MarkerGrab {
     at: Samples,
 }
 
-/// How far the pointer moves sideways before a dragged marker follows it in time.
+/// How far the pointer moves sideways before a dragged marker or tempo change follows it in time.
 const MARKER_SLIDE: f32 = 3.0;
 
 /// Dragging a marker on its ruler: a line shows where it lands (snapped to the grid), and the
@@ -127,6 +249,72 @@ fn marker_drag(app: &mut SoundApp, ui: &mut Ui, s: &Session, shown: &MarkerRow, 
     ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
     let x = x_of(s, tl, at);
     ui.painter().with_clip_rect(row).line_segment([pos2(x, row.min.y + 1.0), pos2(x, row.max.y - 1.0)], Stroke::new(2.0, Tokens::current().accent));
+}
+
+/// The timeline selection, which is the edit selection while the two are linked.
+fn timeline_selection(s: &Session) -> Range {
+    if s.edit.link_timeline_edit { s.edit.selection } else { s.edit.timeline_selection }
+}
+
+/// A primary-button drag along a timebase ruler: the sample under the press, where that was, and whether the pointer has
+/// moved sideways enough to select a range.
+#[derive(Clone, Copy)]
+struct RulerDrag {
+    /// The document the press was on (`SoundApp::doc_epoch`): a drag does not go on in another session.
+    document: u64,
+    from: Samples,
+    origin_x: f32,
+    slid: bool,
+}
+
+/// A click on a timebase ruler locates. A drag along it selects the range from the press to the pointer, on the grid in
+/// Grid mode, as the timeline selection. A press held in one place is a click however long it lasts.
+fn locate_or_select(app: &mut SoundApp, ui: &Ui, s: &Session, tl: Rect, resp: &egui::Response) {
+    let primary = egui::PointerButton::Primary;
+    let key = resp.id.with("ruler_drag");
+    if resp.drag_started_by(primary)
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+    {
+        let drag = RulerDrag { document: app.doc_epoch, from: sample_at(s, tl, origin.x).max(0), origin_x: origin.x, slid: false };
+        ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, drag));
+    }
+    let drag = ui.ctx().memory(|mem| mem.data.get_temp::<RulerDrag>(key));
+    // A session that replaced the one pressed on ends the drag: its anchor is a place in the old one.
+    let replaced = drag.is_some_and(|d| d.document != app.doc_epoch);
+    if replaced {
+        ui.ctx().memory_mut(|mem| mem.data.remove::<RulerDrag>(key));
+    }
+    let drag = drag.filter(|_| !replaced);
+    // Escape stops a drag too, but is not a release, not even in the frame of one: the range stays as it was last shown.
+    let released = resp.drag_stopped_by(primary) && !ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if resp.drag_stopped() {
+        ui.ctx().memory_mut(|mem| mem.data.remove::<RulerDrag>(key));
+    }
+    // A release, of a drag or of a click, is where the button came up, not where the pointer moved to after it in the same input.
+    let up = released || resp.clicked();
+    let Some(p) = (if up { super::drag::released_at(ui.ctx()) } else { None }).or_else(|| resp.interact_pointer_pos()) else { return };
+    let at = sample_at(s, tl, p.x).max(0);
+    let mut click = resp.clicked();
+    if let Some(mut drag) = drag
+        && (released || resp.dragged_by(primary))
+    {
+        drag.slid |= (p.x - drag.origin_x).abs() >= MARKER_SLIDE;
+        if drag.slid {
+            let (from, to) = (snap(s, drag.from), snap(s, at));
+            let range = Range::new(from.min(to), from.max(to));
+            // Always sent, also for the range shown: the command syncs the stored timeline range with the edit selection while
+            // they are linked, clears the selected clips and sources of a range selection, and starts the counters' stopped
+            // navigation again. It changes nothing in the document when the range is the same.
+            let _ = app.run("edit.select", json!({"start": range.start, "end": range.end, "timeline": true}));
+        }
+        click = released && !drag.slid;
+        if !released {
+            ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, drag));
+        }
+    }
+    if click {
+        let _ = app.run("transport.locate", json!({"at": at}));
+    }
 }
 
 /// A "nice" step in samples for ruler labels at the current zoom.
@@ -420,33 +608,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
         match id.as_str() {
             "tempo" => {
                 painter.rect_filled(row.shrink2(vec2(0.0, 1.0)), 0.0, t.tempo_ruler);
-                let tresp = ui.interact(row, ui.scope_id().with("tempo_ruler"), Sense::click());
-                if tresp.double_clicked()
-                    && let Some(p) = tresp.interact_pointer_pos()
-                {
-                    let at = snap(&s, sample_at(&s, tl, p.x).max(0));
-                    let bpm = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(at, sr));
-                    app.dialogs.set(crate::dialogs::Dialog::TempoChange { at, bpm });
-                }
-                let mut last_label = f32::MIN;
-                for ev in s.tempo.tempos() {
-                    let x = x_of(&s, tl, s.tempo.tick_to_samples(ev.tick, sr));
-                    painter.add(Shape::convex_polygon(
-                        vec![pos2(x, row.min.y + 3.0), pos2(x + 7.0, row.center().y), pos2(x, row.max.y - 3.0)],
-                        Color32::from_rgb(220, 60, 50),
-                        Stroke::NONE,
-                    ));
-                    if x - last_label > 46.0 {
-                        last_label = x;
-                        painter.text(
-                            pos2(x + 10.0, row.center().y),
-                            Align2::LEFT_CENTER,
-                            format!("{}", (ev.bpm * 100.0).round() / 100.0),
-                            bold(11.0),
-                            Color32::from_rgb(230, 240, 230),
-                        );
-                    }
-                }
+                tempo_ruler(app, ui, &painter, &s, tl, row);
             }
             "meter" => {
                 painter.rect_filled(row.shrink2(vec2(0.0, 1.0)), 0.0, t.meter_ruler);
@@ -496,6 +658,8 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     soundcraft_time::FrameRate::Fps25
                 };
                 timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, TimeFormat::Timecode, alt);
+                let resp = ui.interact(row, ui.scope_id().with(("ruler", id.as_str())), Sense::click_and_drag());
+                locate_or_select(app, ui, &s, tl, &resp);
             }
             "markers" | "markers2" | "markers3" | "markers4" | "markers5" | "chords" => {
                 marker_ruler(app, ui, &painter, &s, id, &RulerRow { tl, row, view, bottom: false });
@@ -503,19 +667,13 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             _ => {
                 if let Some(f) = fmt {
                     timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, f, s.frame_rate);
-                    // Clicking a timebase ruler locates.
                     let resp = ui.interact(row, ui.scope_id().with(("ruler", id.as_str())), Sense::click_and_drag());
-                    if (resp.clicked() || resp.dragged())
-                        && let Some(p) = resp.interact_pointer_pos()
-                    {
-                        let at = sample_at(&s, tl, p.x).max(0);
-                        let _ = app.run("transport.locate", json!({"at": at}));
-                    }
+                    locate_or_select(app, ui, &s, tl, &resp);
                 }
             }
         }
         if i == main {
-            let sel = s.edit.selection;
+            let sel = timeline_selection(&s);
             let (x0, x1) = (x_of(&s, tl, sel.start), x_of(&s, tl, sel.end));
             // The start's left half reaches out to the left of the timeline when the start is at its
             // edge (a new session: insertion at 0, scroll 0), so the clip widens by that much, over
