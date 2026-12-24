@@ -4286,6 +4286,25 @@ mod export_replacement_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A whole group written over the cut one since then is imported as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_clip_group_with_an_interrupted_exports_copy_beside_it_stays_as_it_is() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("newer-clip-group");
+        let path = dir.join("drums.scgrp");
+        let mut e = crate::demo::demo_engine();
+        let clip = e.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id.0;
+        e.execute("file.export_clip_groups", &serde_json::json!({"path": path, "clips": [clip]})).unwrap();
+        let newer = std::fs::read(&path).unwrap();
+        let m = std::fs::metadata(&path).unwrap();
+        std::fs::write(saving_backup(&path), encode_saving_copy(m.dev(), m.ino(), b"{ the old group", b"{ a new group")).unwrap();
+        let imported = e.execute("file.import_clip_groups", &serde_json::json!({"path": path}));
+        assert_eq!(std::fs::read(&path).unwrap(), newer, "the import leaves a whole group alone");
+        imported.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The same on the disk: an interrupted save is put back when the file is opened by its other
     /// spelling. Skipped where the scratch folder's disk tells the two apart.
     #[cfg(unix)]

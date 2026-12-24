@@ -140,11 +140,13 @@ fn plays(kind: TrackKind, lane: &[Clip]) -> bool {
 /// refused; otherwise it gets new tracks. Returns the ids of the placed clips.
 pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: Samples) -> Result<Vec<ClipId>> {
     let id = "file.import_clip_groups";
-    // An export that stopped partway over an old group left what that group held beside it.
-    crate::io::recover_interrupted_save(path)?;
-    let text = crate::io::read_text(path)?;
-    let mut file: GroupFile =
-        serde_json::from_str(&text).map_err(|err| EngineError::BadParams(id.into(), format!("not a clip group file: {err}")))?;
+    let read = || -> Result<GroupFile> {
+        let text = crate::io::read_text(path)?;
+        serde_json::from_str(&text).map_err(|err| EngineError::BadParams(id.into(), format!("not a clip group file: {err}")))
+    };
+    // An export that stopped partway over an old group left it cut short, which never parses, and what it held beside
+    // it. A whole group is read as it is.
+    let mut file = read().or_else(|_| crate::io::recover_interrupted_save(path).and_then(|()| read()))?;
     if file.format != FORMAT {
         return Err(EngineError::BadParams(id.into(), "not a SoundCraft clip group file".into()));
     }

@@ -459,16 +459,24 @@ fn export(app: &SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"path": path.display().to_string()}))
 }
 
-fn import(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
-    let path = path_param(p, "ui.theme.import")?;
-    // An export that stopped partway over an old theme left what that file held beside it.
-    soundcraft_engine::io::recover_interrupted_save(&path).map_err(|e| e.to_string())?;
-    soundcraft_engine::file_access::check_read(&path)?;
-    let file = std::fs::File::open(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+/// The theme in the file at `path`.
+fn read_theme(path: &std::path::Path) -> Result<ThemeDef, String> {
+    soundcraft_engine::file_access::check_read(path)?;
+    let file = std::fs::File::open(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     // One byte past the limit, so the parser reports a file that is too large instead of reading all of it.
     file.take(format::MAX_THEME_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    let theme = format::parse(&bytes).map_err(|e| format!("{} is not a theme file SoundCraft can read: {e}", path.display()))?.theme;
+    Ok(format::parse(&bytes).map_err(|e| format!("{} is not a theme file SoundCraft can read: {e}", path.display()))?.theme)
+}
+
+fn import(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    let path = path_param(p, "ui.theme.import")?;
+    // An export that stopped partway over an old theme left it cut short, which never parses, and what it held beside
+    // it. A whole theme is read as it is.
+    let theme = read_theme(&path).or_else(|_| {
+        soundcraft_engine::io::recover_interrupted_save(&path).map_err(|e| e.to_string())?;
+        read_theme(&path)
+    })?;
     let look = look_of(&theme);
     let taken = look.dark.len() + look.light.len();
     app.ui.custom_look = look;
