@@ -107,3 +107,17 @@ fn a_typed_value_gives_the_focus_back_to_the_button_that_opened_it() {
         assert_eq!(button(&h), Some(!mouse), "opened with the mouse: {mouse}");
     }
 }
+
+/// Every pan knob in the Mix window says which track it pans, and which side of a stereo track.
+#[test]
+fn no_two_pan_knobs_in_the_mix_window_have_the_same_name() {
+    let mut h = harness();
+    h.state_mut().run("window.mix", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    let named = |n: &egui_kittest::Node<'_>| n.accesskit_node().label().unwrap_or_default();
+    let knobs: Vec<String> = h.query_all_by_label_contains("(drag; double-click centres)").map(|n| named(&n)).collect();
+    let distinct: std::collections::BTreeSet<&String> = knobs.iter().collect();
+    assert!(distinct.len() > 2 && distinct.len() == knobs.len(), "{knobs:?}");
+    let tracks: Vec<String> = h.state().engine.session().tracks.iter().map(|t| format!("{} pan ", t.name)).collect();
+    assert!(knobs.iter().all(|k| tracks.iter().any(|t| k.starts_with(t))), "{knobs:?}");
+}
