@@ -54,12 +54,13 @@ User report #152: a saved instrument level does not reach the bounce.
 | Sidechain / key input | ✅ | ❌ | All three hosts |
 | ARA 2 (pitch/time editors in the timeline) | ✅ | ❌ | Menu leaves Track/Clip/Window ▸ ARA still missing |
 | Crash isolation | in-process (DSP on HDX) | in-process | Out-of-process hosting would beat Pro Tools |
-| Plugin delay reporting changes on the fly | ✅ | 🟡 | Aux insert latency bug #103 (PR #133). Offline renders follow a latency a hosted plugin finds once it runs (CLAP restart, VST3 asked between blocks, #1287); realtime playback doesn't follow it yet |
+| Plugin delay reporting changes on the fly | ✅ | 🟡 | Aux insert latency bug #103 (PR #133). Offline renders follow a latency a hosted plugin finds once it runs (CLAP restart, VST3 asked between blocks, #1287). Realtime playback follows built-ins, VST3 plugins that announce it, and CLAP plugins, which get the restart they ask for while they play (silent for that moment). Not yet: VST3 plugins that announce it late or never, and Audio Units |
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | trivial | Playback follows a CLAP plugin's latency change, and the other tracks stay lined up through a latency change, without a gap up to 4,095 samples (a jump past that starts with a short silence, and makes a longer line on the audio thread) |
 | 2026-12-23 | minor | Preset files of hosted VST3 and Audio Unit plugins are listed and loaded by command, or loaded from an insert's plugin window (#2688, part 1) |
 | 2026-12-22 | minor | Offline renders run hosted instruments on silence for a quarter of a second first, then wait as long in real time, so a note at the very start keeps its attack and is not cut off (#2958) |
 | 2026-12-22 | trivial | Audio Units are told when they render offline, as VST3 and CLAP plugins are |
