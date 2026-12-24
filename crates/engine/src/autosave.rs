@@ -48,8 +48,16 @@ impl Autosaver {
     pub fn new(root: PathBuf) -> Autosaver {
         let (tx, rx) = channel();
         let failure = Arc::new(Mutex::new(None));
-        let writer =
-            Writer { root, failure: Arc::clone(&failure), folder: None, pending: None, take_folders: Vec::new(), last: None, written: Ok(()) };
+        let writer = Writer {
+            root,
+            failure: Arc::clone(&failure),
+            folder: None,
+            previous: Vec::new(),
+            pending: None,
+            take_folders: Vec::new(),
+            last: None,
+            written: Ok(()),
+        };
         let thread = std::thread::Builder::new().name("soundcraft-autosave".into()).spawn(move || writer.run(&rx));
         if let Err(e) = &thread {
             report(&failure, format!("{STOPPED}: {e}"));
@@ -108,6 +116,8 @@ struct Writer {
     failure: Arc<Mutex<Option<String>>>,
     /// The open session's folder.
     folder: Option<Autosave>,
+    /// A missing directory may return after a successor has been created.
+    previous: Vec<Autosave>,
     /// The newest session not written yet.
     pending: Option<(Arc<Session>, Option<String>, Option<Recording>)>,
     /// Where the takes of the recording still running can be (see [`TAKE_FOLDERS`]).
@@ -121,7 +131,10 @@ impl Writer {
     fn run(mut self, jobs: &Receiver<Job>) {
         loop {
             let wait = match (&self.pending, self.last) {
+                // A failed lock check retains at most the latest edit. Retry only on a new
+                // edit, an explicit flush or shutdown, never in a background retry loop.
                 (None, _) => Duration::MAX,
+                (Some(_), _) if self.written.is_err() => Duration::MAX,
                 (Some(_), last) => last.map_or(Duration::ZERO, |t| INTERVAL.saturating_sub(t.elapsed())),
             };
             match jobs.recv_timeout(wait) {
@@ -134,6 +147,7 @@ impl Writer {
                         }
                     }
                     self.pending = Some((session, origin, recording));
+                    self.written = Ok(());
                 }
                 Ok(Job::Flush(reply)) => {
                     self.write_pending();
@@ -145,6 +159,11 @@ impl Writer {
                     }
                     self.pending = None;
                     self.take_folders.clear();
+                    for old in self.previous.drain(..) {
+                        if !keep {
+                            old.discard();
+                        }
+                    }
                     self.written = Ok(());
                     if let Some(a) = self.folder.take()
                         && !keep
@@ -164,12 +183,20 @@ impl Writer {
     fn write_pending(&mut self) {
         let Some((session, origin, recording)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
+        let mut locked = false;
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             // Keep the previous folder and its lock if the drive is temporarily unavailable.
             if !self.folder.as_mut().map(Autosave::ensure_locked).transpose()?.unwrap_or(false) {
-                self.folder = Some(Autosave::create(&self.root, &session.name)?);
+                let next = Autosave::create(&self.root, &session.name)?;
+                if let Some(mut old) = self.folder.replace(next) {
+                    // Retain ownership only, never cached audio references from an old generation.
+                    old.copies.clear();
+                    old.stamps.clear();
+                    self.previous.push(old);
+                }
             }
             let Some(a) = &mut self.folder else { return Ok(()) };
+            locked = true;
             // Before the plan, so a crash in between never leaves a plan without its folders.
             if let Some(r) = &recording {
                 // (JSON holds no name that isn't UTF-8: a folder left out costs its takes, not the autosave)
@@ -188,6 +215,22 @@ impl Writer {
                 }
             }
             a.write(&session, origin.as_deref(), recording.as_ref())?;
+            // Retire reachable predecessors only once a new snapshot is committed.
+            #[cfg(any(unix, windows))]
+            self.previous.retain_mut(|old| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if old.directory.as_file().metadata().is_ok_and(|m| m.nlink() == 0) {
+                        return false;
+                    }
+                }
+                if old.still_ours().unwrap_or(false) {
+                    old.discard_owned();
+                    return false;
+                }
+                true
+            });
             // Only now, and only when no plan is left on disk: until then it still needs them.
             if recording.is_none() && !a.recording {
                 self.take_folders.clear();
@@ -199,6 +242,9 @@ impl Writer {
             Err(_) => Err("internal error (see the log)".into()),
         };
         if let Err(e) = &self.written {
+            if !locked {
+                self.pending = Some((session, origin, recording));
+            }
             report(&self.failure, e.clone());
         }
     }
@@ -445,10 +491,43 @@ impl Autosave {
         })
     }
 
+    #[cfg(any(unix, windows))]
+    fn new_lock(dir: &Path) -> Result<std::fs::File> {
+        // A scanner may open LOCK as soon as it appears, even during repair of a
+        // populated folder. Publish the already locked file without replacing a winner.
+        let staged = tempfile::NamedTempFile::new_in(dir).map_err(|err| io_error(dir, err))?;
+        staged.as_file().try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
+        staged.persist_noclobber(dir.join(LOCK)).map_err(|err| io_error(dir, err.error))
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn new_lock(dir: &Path) -> Result<std::fs::File> {
         let lock = std::fs::File::create_new(dir.join(LOCK)).map_err(|err| io_error(dir, err))?;
         lock.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
         Ok(lock)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn check_lock(&self) -> Result<bool> {
+        Self::owns_lock(&self.dir, self.lock.as_ref())
+    }
+
+    #[cfg(any(unix, windows))]
+    fn owns_lock(dir: &Path, lock: Option<&std::fs::File>) -> Result<bool> {
+        use same_file::Handle;
+        let path = dir.join(LOCK);
+        let regular = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta.is_file(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(io_error(&path, err)),
+        };
+        if regular && let Some(file) = lock {
+            let held = file.try_clone().and_then(Handle::from_file).map_err(|err| io_error(&path, err))?;
+            if Handle::from_path(&path).map_err(|err| io_error(&path, err))? == held {
+                return Ok(true);
+            }
+        }
+        Err(EngineError::Io(format!("{}: autosave lock changed", path.display())))
     }
 
     #[cfg(any(unix, windows))]
@@ -466,16 +545,20 @@ impl Autosave {
         if !self.still_ours()? {
             return Ok(false);
         }
-        if self.dir.join(LOCK).is_file() {
-            return Ok(true);
-        }
         #[cfg(any(unix, windows))]
         {
-            self.lock = Some(Self::new_lock(&self.dir)?);
+            if !self.check_lock()? {
+                // The missing entry may still be held open by our old handle.
+                self.lock = None;
+                self.lock = Some(Self::new_lock(&self.dir)?);
+                if !self.still_ours()? || !self.check_lock()? {
+                    return Err(EngineError::Io(format!("{}: autosave folder changed", self.dir.display())));
+                }
+            }
             Ok(true)
         }
         #[cfg(not(any(unix, windows)))]
-        Ok(false)
+        Ok(self.dir.join(LOCK).is_file())
     }
 
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
@@ -610,14 +693,28 @@ impl Autosave {
 
     /// Delete the folder: the session closed with nothing left to recover.
     fn discard(mut self) {
+        self.discard_owned();
+    }
+
+    fn discard_owned(&mut self) {
         #[cfg(any(unix, windows))]
-        if !self.still_ours().unwrap_or(false) {
+        if !self.ensure_locked().unwrap_or(false) {
             return;
         }
         // The session first: killed halfway, a folder that lost only its origin would be offered
         // as unsaved work without a file.
+        #[cfg(unix)]
+        let _ = rustix::fs::unlinkat(self.directory.as_file(), SESSION, rustix::fs::AtFlags::empty());
+        #[cfg(not(unix))]
         let _ = std::fs::remove_file(self.dir.join(SESSION));
-        self.lock = None;
+        #[cfg(any(unix, windows))]
+        if !self.still_ours().unwrap_or(false) || !self.check_lock().unwrap_or(false) {
+            return;
+        }
+        #[cfg(not(unix))]
+        {
+            self.lock = None;
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -642,6 +739,12 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
     for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path()) {
         let Ok(lock) = std::fs::OpenOptions::new().write(true).open(dir.join(LOCK)) else { continue };
         if lock.try_lock().is_err() {
+            continue;
+        }
+        // We may have opened the old lock just before it was unlinked. Acquiring
+        // that stale handle does not authorize scanning or deleting a live folder.
+        #[cfg(any(unix, windows))]
+        if !Autosave::owns_lock(&dir, Some(&lock)).unwrap_or(false) {
             continue;
         }
         let origin = std::fs::read_to_string(dir.join(ORIGIN)).ok().filter(|o| !o.is_empty());
@@ -1278,6 +1381,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scanners_never_find_a_live_snapshot_while_its_lock_is_repaired() {
+        let dir = Gone(folder("repair-scan"));
+        let root = dir.0.join("Autosave");
+        let mut active = Autosave::create(&root, "Open").unwrap();
+        active.write(&Session::default(), None, None).unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..400 {
+                        assert!(leftovers(&root).is_empty());
+                    }
+                });
+            }
+            start.wait();
+            for _ in 0..128 {
+                std::fs::remove_file(active.dir.join(LOCK)).unwrap();
+                assert!(active.ensure_locked().unwrap());
+                assert!(active.check_lock().unwrap());
+            }
+        });
+        drop(active);
+        assert_eq!(leftovers(&root).len(), 1);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_foreign_replacement_lock_blocks_writes_and_discard() {
+        let dir = Gone(folder("foreign-lock"));
+        let root = dir.0.join("Autosave");
+        let mut e = Engine::default();
+        let saver = Autosaver::new(root.clone());
+        saver.write(e.session_arc(), None, None);
+        saver.flush().unwrap();
+        let active = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let previous = std::fs::read(active.join(SESSION)).unwrap();
+        std::fs::remove_file(active.join(LOCK)).unwrap();
+        let other = std::fs::File::create_new(active.join(LOCK)).unwrap();
+        other.try_lock().unwrap();
+        assert!(Autosave::new_lock(&active).is_err(), "an existing lock cannot be overwritten");
+        e.session_mut().comments = "must wait".into();
+        saver.write(e.session_arc(), None, None);
+        assert!(saver.flush().is_err());
+        assert_eq!(std::fs::read(active.join(SESSION)).unwrap(), previous);
+        drop(other);
+        assert!(saver.flush().is_err(), "even an unlocked replacement is not ours");
+        saver.close(false);
+        saver.flush().unwrap();
+        assert_eq!(std::fs::read(active.join(SESSION)).unwrap(), previous);
+    }
+
+    #[test]
+    fn flush_retries_the_newest_snapshot_after_the_root_returns() {
+        let dir = Gone(folder("retry-root"));
+        let root = dir.0.join("Autosave");
+        let away = dir.0.join("Away");
+        let mut e = Engine::default();
+        let saver = Autosaver::new(root.clone());
+        saver.write(e.session_arc(), None, None);
+        saver.flush().unwrap();
+        std::fs::rename(&root, &away).unwrap();
+        std::fs::write(&root, b"unavailable").unwrap();
+        for text in ["first", "latest"] {
+            e.session_mut().comments = text.into();
+            saver.write(e.session_arc(), None, None);
+            assert!(saver.flush().is_err());
+        }
+        std::fs::remove_file(&root).unwrap();
+        std::fs::rename(away, &root).unwrap();
+        saver.flush().unwrap();
+        drop(saver);
+        let mut recovered = Engine::default();
+        recover(&mut recovered, &leftovers(&root)[0]).unwrap();
+        assert_eq!(recovered.session().comments, "latest");
+    }
+
     #[test]
     fn losing_only_the_lock_keeps_the_same_recovery_folder_until_discard() {
         let dir = Gone(folder("lost-lock"));
@@ -1292,6 +1474,28 @@ mod tests {
         saver.write(e.session_arc(), None, None);
         saver.flush().unwrap();
         assert!(active.join(LOCK).is_file());
+        assert!(leftovers(&root).is_empty());
+        saver.close(false);
+        saver.flush().unwrap();
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_returned_predecessor_is_still_owned_after_a_successful_replacement() {
+        let dir = Gone(folder("returning-predecessor"));
+        let root = dir.0.join("Autosave");
+        let away = dir.0.join("Away");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        let saver = Autosaver::new(root.clone());
+        saver.write(e.session_arc(), None, None);
+        saver.flush().unwrap();
+        let old = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        std::fs::rename(&old, &away).unwrap();
+        e.session_mut().name = "New name".into();
+        saver.write(e.session_arc(), None, None);
+        saver.flush().unwrap();
+        std::fs::rename(&away, &old).unwrap();
         assert!(leftovers(&root).is_empty());
         saver.close(false);
         saver.flush().unwrap();
@@ -2762,6 +2966,7 @@ mod tests {
                 root: dir.0.join("Writer"),
                 failure: Arc::clone(&failure),
                 folder: None,
+                previous: Vec::new(),
                 pending,
                 take_folders: Vec::new(),
                 last: None,
