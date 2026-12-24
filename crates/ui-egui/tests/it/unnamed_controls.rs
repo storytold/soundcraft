@@ -73,3 +73,37 @@ fn a_volume_is_typed_in_the_mix_window_without_the_mouse() {
     h.run_steps(3);
     assert!(volume(&h) < before && (volume(&h) + 20.0).abs() < 0.01, "{}", volume(&h));
 }
+
+/// Typed in without the mouse, the button has the focus again, and one long press of Enter counts once. After a click
+/// the keys are the session's again.
+#[test]
+fn a_typed_value_gives_the_focus_back_to_the_button_that_opened_it() {
+    let held = |h: &mut Harness<'_, SoundApp>, pressed| {
+        h.event(egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(3);
+    };
+    for mouse in [false, true] {
+        let mut h = harness();
+        h.state_mut().run("window.mix", json!({"value": true})).unwrap();
+        h.run_steps(4);
+        let name = "Type Snare volume";
+        let button = |h: &Harness<'_, SoundApp>| h.query_by_role_and_label(Role::Button, name).map(|n| n.accesskit_node().is_focused());
+        if mouse {
+            let pos = h.get_by_role_and_label(Role::Button, name).rect().center();
+            h.event(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            }
+            h.run_steps(3);
+        } else {
+            h.get_by_role_and_label(Role::Button, name).focus();
+            h.run_steps(1);
+            (0..4).for_each(|_| held(&mut h, true));
+            held(&mut h, false);
+        }
+        assert_eq!(button(&h), None, "the field is open");
+        (0..4).for_each(|_| held(&mut h, true));
+        held(&mut h, false);
+        assert_eq!(button(&h), Some(!mouse), "opened with the mouse: {mouse}");
+    }
+}
