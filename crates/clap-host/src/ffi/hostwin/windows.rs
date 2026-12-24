@@ -514,10 +514,10 @@ mod tests {
                 sizer.set_target(Some(target), true);
                 window.set_sizer(&sizer);
                 {
-                    // As the link opens an editor: the `WM_SIZE` of the first show is not a user
-                    // resize, so the close comes from the resize below.
+                    // Showing a new window sends WM_SIZE, which is not a user resize either.
                     let _applying = sizer.applying();
                     window.set_resizable(true);
+                    // A new window is hidden: show it, so that the close has something to hide.
                     window.raise();
                 }
                 assert!(window.is_open(), "the window is open before it is closed");
