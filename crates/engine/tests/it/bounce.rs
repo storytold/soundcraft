@@ -321,6 +321,44 @@ fn a_silent_tracks_stem_stays_silent_when_another_track_sends_pre_fader_to_a_sha
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Solo Safe keeps a track playing while another is soloed. In stems it has a file of its own, so it stays out of
+/// the others, in a folder or not.
+#[test]
+fn a_solo_safe_track_stays_out_of_the_other_stems() {
+    let mut e = soundcraft_engine::Engine::default();
+    let sr = e.session().sample_rate.hz();
+    let frames = sr as usize / 4;
+    let samples: Vec<f32> = (0..frames).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()).collect();
+    let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
+    let s = e.session_mut();
+    let folder = s.add_track(soundcraft_model::TrackKind::Folder, soundcraft_model::ChannelFormat::Stereo, Some("Group"));
+    let group = s.add_bus("Group", soundcraft_model::ChannelFormat::Stereo);
+    s.track_mut(folder).unwrap().mixer.input = soundcraft_model::Route::Bus(group);
+    s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Quiet"));
+    let source = soundcraft_engine::io::add_source(s, "tone", audio, None, FileFormat::Wav);
+    for name in ["Loose", "Grouped"] {
+        let id = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, frames as i64);
+        soundcraft_engine::edit::place_clip(s, id, clip);
+        let t = s.track_mut(id).unwrap();
+        t.mixer.solo_safe = true;
+        if name == "Grouped" {
+            t.folder = Some(folder);
+            t.mixer.output = soundcraft_model::Route::Bus(group);
+        }
+    }
+    let dir = scratch("bounce-stems-solo-safe");
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    let files = bounce_stems(&e, &dir.to_string_lossy(), Range::new(0, frames as i64), &opts).unwrap();
+    let peak_of = |name: &str| {
+        let path = files.iter().find(|f| f.ends_with(&format!("{name}.wav"))).unwrap();
+        craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.peak()
+    };
+    assert_eq!(peak_of("Quiet"), 0.0);
+    assert!(peak_of("Loose") > 0.01 && peak_of("Grouped") > 0.01);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An aux that makes sound of its own (a Signal Generator insert) and sends pre-fader to a return
 /// is solo-muted in every stem that does not feed it, so it must not put its signal into them.
 #[test]
