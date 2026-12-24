@@ -402,7 +402,7 @@ fn a_host_cmd_shift_period_turns_all_notes_off_and_does_not_nudge() {
     }
 }
 
-/// Cmd+. (Ctrl+. off macOS) cancels the record take (Pro Tools p.789), also under Commands Keyboard
+/// Cmd+. (Ctrl+. off macOS) cancels the record take, also under Commands Keyboard
 /// Focus, where a bare `.` nudges.
 #[test]
 fn cmd_period_cancels_the_take_and_does_not_nudge() {

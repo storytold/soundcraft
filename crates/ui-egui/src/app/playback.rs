@@ -502,9 +502,8 @@ impl SoundApp {
     }
 
     /// Cmd+. (Ctrl+. off macOS). While recording it stops and discards the take: its files leave
-    /// the disk, no clip or playlist is added and nothing reaches the undo history (Pro Tools
-    /// p.789 and p.820); in Loop Record every pass of it goes (p.800). Destructive Record does not
-    /// allow it (p.789). Otherwise it is Stop (p.1895, All Transport Buttons Off).
+    /// the disk, no clip or playlist is added and nothing reaches the undo history; in Loop Record
+    /// every pass of it goes. Destructive Record does not allow it. Otherwise it is Stop.
     fn cancel_take(&mut self) {
         if !self.engine.transport.recording {
             self.stop_play();
@@ -1788,7 +1787,7 @@ mod tests {
 
     const OSES: [egui::os::OperatingSystem; 2] = [egui::os::OperatingSystem::Mac, egui::os::OperatingSystem::Windows];
 
-    /// Pro Tools p.789: Cmd+. (Ctrl+. on Windows) while recording discards the take: its audio
+    /// Cmd+. (Ctrl+. on Windows) while recording discards the take: its audio
     /// leaves the disk, no clip reaches the playlist, and there is nothing to undo.
     #[test]
     fn cmd_period_while_recording_stops_and_discards_the_take() {
@@ -1806,7 +1805,7 @@ mod tests {
         }
     }
 
-    /// Pro Tools p.800 step 8: in Loop Record, Cmd+. cancels every take of the pass, so no
+    /// In Loop Record, Cmd+. cancels every take of the pass, so no
     /// playlist is added for them either.
     #[test]
     fn cmd_period_in_loop_record_discards_every_pass() {
@@ -1826,7 +1825,7 @@ mod tests {
         }
     }
 
-    /// Without a take under way Cmd+. is Stop (Pro Tools p.1895, All Transport Buttons Off).
+    /// Without a take under way Cmd+. is Stop.
     #[test]
     fn cmd_period_while_only_playing_stops() {
         for os in OSES {
@@ -1837,7 +1836,7 @@ mod tests {
         }
     }
 
-    /// Pro Tools p.789: canceling is prohibited in Destructive Record mode. The take goes on, and
+    /// Canceling is not allowed in Destructive Record mode. The take goes on, and
     /// the status line says why.
     #[test]
     fn cmd_period_in_destructive_record_keeps_recording_and_says_why() {
