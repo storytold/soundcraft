@@ -87,6 +87,73 @@ fn export_session_text_needs_replace_to_overwrite() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The exports and a track preset write over an existing file only with `replace: true`.
+#[test]
+fn exports_need_replace_to_overwrite() {
+    let dir = std::env::temp_dir().join(format!("sc-export-replace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+    e.execute("edit.select", &json!({"tracks": ["Kick"], "clips": [clip.0]})).unwrap();
+    for (id, written) in [
+        ("file.export_midi", "midi"),
+        ("file.export_sibelius", "score"),
+        ("file.send_to_sibelius", "sent"),
+        ("file.print_score", "page"),
+        // This one adds its extension to a name that has none.
+        ("file.export_clip_groups", "clips.scgrp"),
+        ("track.save_preset", "preset"),
+    ] {
+        let file = dir.join(written);
+        let path = file.with_extension("");
+        e.execute(id, &json!({"path": path})).unwrap();
+        std::fs::write(&file, "keep me").unwrap();
+        let err = e.execute(id, &json!({"path": path})).unwrap_err();
+        assert!(err.to_string().contains("replace: true"), "{id}: {err}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep me", "{id}");
+        e.execute(id, &json!({"path": path, "replace": true})).unwrap();
+        assert_ne!(std::fs::read(&file).unwrap(), b"keep me", "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A clip group's audio goes to a folder that another group can share, where the same source has the same file
+/// name. What is there stays, and audio that is there already isn't written again.
+#[test]
+fn exporting_a_clip_group_leaves_the_audio_of_another_alone() {
+    let dir = std::env::temp_dir().join(format!("sc-export-group-audio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+    let mut export = |name: &str, replace: bool| {
+        e.execute("file.export_clip_groups", &json!({"path": dir.join(name), "clips": [clip.0], "replace": replace})).unwrap()
+    };
+    let audio = || std::fs::read_dir(dir.join("Take Audio")).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>();
+    export("Take.scgrp", false);
+    let [wav] = audio().try_into().unwrap();
+    export("Take.scgrp", true);
+    assert_eq!(audio(), std::slice::from_ref(&wav));
+    std::fs::write(&wav, "another group's audio").unwrap();
+    export("Take.out", false);
+    assert_eq!(std::fs::read(&wav).unwrap(), b"another group's audio");
+    let import = |name: &str| Engine::default().execute("file.import_clip_groups", &json!({"path": dir.join(name), "at": 0}));
+    assert!(import("Take.out").is_ok(), "the group doesn't name the audio it wrote");
+    assert!(import("Take.scgrp").is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without a path a score goes to a temporary file of the session's name, which the next one replaces.
+#[test]
+fn a_score_sent_without_a_path_goes_to_the_same_file_again() {
+    let mut e = crate::demo::demo_engine();
+    e.session_mut().name = format!("sc-send-score-{}", std::process::id());
+    let first = e.execute("file.send_to_sibelius", &json!({})).unwrap();
+    assert_eq!(e.execute("file.send_to_sibelius", &json!({})).unwrap(), first);
+    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+}
+
 #[test]
 fn import_audio_honours_new_tracks() {
     let dir = std::env::temp_dir().join(format!("sc-import-new-tracks-{}", std::process::id()));
@@ -290,6 +357,36 @@ fn session_open_reports_missing_media() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Missing audio is named by its old folder in the saved copy. A folder whose name isn't Unicode can't be
+/// written as text without naming another file, so that save is refused and nothing is written.
+#[test]
+fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
+    #[cfg(unix)]
+    let name: std::ffi::OsString = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"old-\xff").to_os_string();
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x6F, 0xD800]);
+    #[cfg(not(any(unix, windows)))]
+    return;
+    let root = std::env::temp_dir().join(format!("soundcraft-save-non-unicode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mut e, _) = tone_engine();
+    e.execute("session.save_as", &json!({"path": root.join("old").join("S.scraft").to_string_lossy()})).unwrap();
+    let old = root.join(name);
+    if std::fs::rename(root.join("old"), &old).is_err() {
+        // The file system takes no such name here.
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    remove_media(&old);
+    let mut r = Engine::default();
+    crate::io::open_session(&mut r, old.join("S.scraft")).unwrap();
+    let copy = root.join("new").join("S.scraft");
+    let err = crate::io::save_session_copy(&r, &copy.to_string_lossy()).unwrap_err();
+    assert!(err.to_string().contains("not valid Unicode"), "{err}");
+    assert!(!copy.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn saving_a_session_without_audio_creates_its_folder() {
     let dir = std::env::temp_dir().join(format!("soundcraft-new-folder-{}", std::process::id()));
@@ -332,6 +429,30 @@ fn same_named_clips_export_as_separate_files() {
     wavs.sort();
     assert_eq!(wavs, vec!["Take-2.wav".to_string(), "Take.wav".to_string()]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_exported_clip_does_not_contain_a_clip_that_overlaps_it() {
+    let (mut e, track) = tone_engine();
+    let first = e.session().tracks[0].clips()[0].id;
+    let src = e.session().tracks[0].clips()[0].source().unwrap();
+    let second = e.session_mut().new_clip_id();
+    // pushed directly: place_clip would trim the first clip, and overlaps come from imports and takes over locked clips
+    let overlapping = soundcraft_model::Clip::audio(second, "other", src, 0, 2_400, 4_800);
+    if let Some(pl) = e.session_mut().track_mut(soundcraft_model::TrackId(track)).and_then(|t| t.playlist_mut()) {
+        pl.clips.push(overlapping);
+        pl.sort();
+    }
+    e.session_mut().find_clip_mut(first).unwrap().name = "Alone".into();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    e.execute("file.export_clips", &json!({"dir": dir.to_string_lossy(), "clips": [first.0]})).unwrap();
+    let bytes = std::fs::read(dir.join("Alone.wav")).unwrap();
+    let (_, decoded) = craft_audio::decode(&bytes, None).unwrap();
+    let expected: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+    let got = &decoded.channels[0];
+    assert_eq!(got.len(), expected.len());
+    assert!(got.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-3), "overlapping clip leaked into the file");
 }
 
 #[test]
@@ -1366,4 +1487,151 @@ fn selected_tracks_as_new_session_drops_the_markers_of_tracks_it_leaves_out() {
     assert!(markers.iter().all(|m| m.name != "Left"), "a left-out track's marker is dropped");
     assert!(markers.iter().any(|m| m.name == "Kept" && m.track == Some(kept)), "a kept track's marker stays on it");
     assert!(markers.iter().any(|m| m.name == "Song" && m.track.is_none()), "ruler markers stay");
+}
+
+fn ltc_wav(dir: &std::path::Path, name: &str, rate: soundcraft_time::FrameRate, seconds: f64) -> String {
+    let sample_rate = soundcraft_time::SampleRate::HZ_48000;
+    let mut encoder = soundcraft_ltc::Encoder::new(sample_rate, rate, -20.0).unwrap();
+    encoder.start(soundcraft_time::Timecode::parse("01:00:00:00").unwrap()).unwrap();
+    let mut samples = vec![0.0; (sample_rate.as_f64() * seconds) as usize];
+    encoder.fill(&mut samples);
+    let buffer = AudioBuffer { sample_rate: sample_rate.hz(), channels: vec![samples] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    let path = dir.join(name);
+    std::fs::write(&path, craft_audio::encode(&buffer, &options).unwrap()).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn read_ltc_reads_a_generated_file() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 1.0);
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav, "rate": "30"})).unwrap();
+    assert!(read["frames_seen"].as_u64().unwrap() >= 25, "{read}");
+    assert_eq!(read["rate"], "30");
+    assert_eq!(read["parity_errors"], 0);
+    assert_eq!(read["directions"], json!(["forward"]));
+    assert!(read["first"].as_str().unwrap().starts_with("01:00:00:"), "{read}");
+    assert!(!read["frames"].as_array().unwrap().is_empty());
+    assert_eq!(read["truncated"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_auto_detects_the_rate() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-auto-rate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc25.wav", soundcraft_time::FrameRate::Fps25, 2.0);
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav})).unwrap();
+    assert_eq!(read["rate"], "25", "{read}");
+    assert_eq!(read["parity_errors"], 0, "{read}");
+    assert!(read["frames_seen"].as_u64().unwrap() >= 40, "{read}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_auto_detects_the_rate_of_a_short_file() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-auto-short-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc25.wav", soundcraft_time::FrameRate::Fps25, 0.2);
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav})).unwrap();
+    assert_eq!(read["rate"], "25", "{read}");
+    assert_eq!(read["parity_errors"], 0, "{read}");
+    assert!(read["frames_seen"].as_u64().unwrap() >= 3, "{read}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_rejects_an_invalid_channel() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-channel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 1.0);
+    let mut e = Engine::default();
+    for channel in [json!(-1), json!(1.5), json!("0")] {
+        let err = e.execute("file.read_ltc", &json!({"path": wav, "channel": channel})).unwrap_err();
+        assert!(format!("{err}").contains("channel"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_rejects_an_invalid_speed() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-speed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 1.0);
+    let mut e = Engine::default();
+    for speed in [json!("2"), json!(null)] {
+        let err = e.execute("file.read_ltc", &json!({"path": wav, "speed": speed})).unwrap_err();
+        assert!(format!("{err}").contains("speed"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_checks_its_parameters_before_reading_the_file() {
+    let mut e = Engine::default();
+    let missing = std::env::temp_dir().join(format!("sc-ltc-missing-{}.wav", std::process::id())).to_string_lossy().into_owned();
+    for (key, value) in [("channel", json!(-1)), ("speed", json!("2")), ("rate", json!("12"))] {
+        let err = e.execute("file.read_ltc", &json!({"path": missing, key: value})).unwrap_err();
+        assert!(format!("{err}").contains(key), "{err}");
+    }
+}
+
+#[test]
+fn read_ltc_bytes_refuses_a_file_past_the_byte_limit() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("data.bin");
+    std::fs::write(&file, [0u8; 16]).unwrap();
+    let path = file.to_string_lossy().into_owned();
+    assert_eq!(super::read_ltc_bytes(&path, 16).unwrap().len(), 16, "a file of exactly the limit is read");
+    assert_eq!(super::read_ltc_bytes(&path, 17).unwrap().len(), 16);
+    let err = super::read_ltc_bytes(&path, 15).unwrap_err();
+    assert!(format!("{err}").contains("too large"), "{err}");
+    assert!(super::read_ltc_bytes(&dir.join("missing.wav").to_string_lossy(), 16).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_finds_no_frames_in_plain_audio() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-tone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = tone_wav(&dir, "tone.wav");
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav, "rate": "30"})).unwrap();
+    assert_eq!(read["frames_seen"], 0, "{read}");
+    assert!(read["first"].is_null());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_reports_reverse_direction() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-reverse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 2.0);
+    let bytes = std::fs::read(&path).unwrap();
+    let (info, buffer) = craft_audio::decode(&bytes, Some("wav")).unwrap();
+    let mut samples = buffer.channels.first().cloned().unwrap_or_default();
+    samples.reverse();
+    let reversed_buffer = AudioBuffer { sample_rate: info.sample_rate, channels: vec![samples] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    let reversed = dir.join("reversed.wav");
+    std::fs::write(&reversed, craft_audio::encode(&reversed_buffer, &options).unwrap()).unwrap();
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": reversed.to_string_lossy(), "rate": "30"})).unwrap();
+    assert!(read["frames_seen"].as_u64().unwrap() > 20, "{read}");
+    assert!(read["directions"].as_array().unwrap().iter().any(|value| value == "reverse"), "{read}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
