@@ -1,3 +1,4 @@
+use super::gain_line::SLIDE;
 use super::layout::{sample_at, x_of};
 use super::{Align2, AutoParam, Color32, Pos2, Rect, Samples, Session, Shape, Stroke, Tokens, Track, TrackKind, pos2, regular};
 
@@ -57,9 +58,14 @@ fn auto_y(lane: Rect, (lo, hi): (f32, f32), v: f32) -> f32 {
 }
 
 /// The value a breakpoint gets that was `start` and is dragged up by `up` points. One that lies outside the range the
-/// lane shows is not pulled into it.
+/// lane shows is drawn at the lane's edge: it keeps its value until it is clearly dragged into the range, and then
+/// follows the pointer from that edge.
 pub(super) fn dragged_value(lane: Rect, (lo, hi): (f32, f32), start: f32, up: f32) -> f32 {
-    (start + up * (hi - lo) / (lane.height() - 8.0)).clamp(lo.min(start), hi.max(start))
+    let drawn = start.clamp(lo, hi);
+    if drawn != start && up * (drawn - start).signum() < SLIDE {
+        return start;
+    }
+    (drawn + up * (hi - lo) / (lane.height() - 8.0)).clamp(lo, hi)
 }
 
 /// The automation a track's lane draws: its view's, or volume on the tracks that always show it.

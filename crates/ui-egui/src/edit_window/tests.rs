@@ -2230,6 +2230,26 @@ fn dragging_a_breakpoint_sideways_keeps_its_value() {
 }
 
 #[test]
+fn a_breakpoint_below_what_the_lane_shows_follows_the_pointer_up_into_it() {
+    let (mut h, track, [_, b], _) = breakpoints_over_a_clip("grabber");
+    let (at, _) = volume_points(&h, track)[1];
+    // A fader that is all the way down.
+    h.state_mut().engine.execute("automation.set_point", &json!({"track": track.0, "param": "volume", "at": at, "value": -144.0})).unwrap();
+    h.run_steps(2);
+    let (s, i) = (h.state().engine.session_arc(), h.state().edit_layout.rows.iter().position(|(id, _)| *id == track.0).unwrap());
+    let t = s.track(track).unwrap();
+    let lane = lane_rect(&s, t, row(&h, i), timeline(&h));
+    let bottom = pos2(b.x, lane.max.y - 4.0);
+    drag(&mut h, bottom, bottom + vec2(0.0, 20.0));
+    assert_eq!(volume_points(&h, track)[1], (at, -144.0), "dragged further down, it stays as it is");
+    drag(&mut h, bottom, pos2(b.x, lane.center().y));
+    let (lo, hi) = super::automation::lane_range(t, &AutoParam::Volume);
+    let (time, value) = volume_points(&h, track)[1];
+    assert_eq!(time, at);
+    assert!((value - (lo + hi) / 2.0).abs() < 1.0, "let go in the middle of the lane: {value} dB of {lo} to {hi}");
+}
+
+#[test]
 fn alt_click_on_a_breakpoint_deletes_it() {
     for tool in ["smart", "grabber", "pencil"] {
         let (mut h, track, [_, b], clips) = breakpoints_over_a_clip(tool);
