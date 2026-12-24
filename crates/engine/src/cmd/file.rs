@@ -56,6 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             } else {
                 crate::io::replace_file(&file.with_extension("scraft.tmp"), &file, text.as_bytes())?;
             }
+            e.wrote_other_session(&file);
             Ok(json!({"path": file}))
         }),
         cmd!("session.comments", "Session Comments", [], None, "{comments}", always, |e, p| {
@@ -135,6 +136,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let only = if p.get("tracks").is_some() || p.get("track").is_some() { Some(tracks_param(e, "file.export_midi", p)?) } else { None };
             let bytes = crate::io::export_midi(e, only.as_deref())?;
             crate::io::write_file(&path, &bytes)?;
+            e.wrote_other_session(std::path::Path::new(&path));
             Ok(json!({"path": path, "bytes": bytes.len()}))
         }),
         cmd!(
@@ -152,6 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if let Some(path) = str_param(p, "path") {
                 refuse_replacing(e, "file.export_session_text", std::path::Path::new(path), p)?;
                 crate::io::write_file(path, text.as_bytes())?;
+                e.wrote_other_session(std::path::Path::new(path));
             }
             Ok(json!({"text": text}))
         }),
@@ -177,6 +180,7 @@ pub fn specs() -> Vec<CommandSpec> {
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
             let mut tmp = crate::Engine::new(s);
             let (_, why) = crate::io::save_session_warned(&mut tmp, &path)?;
+            e.wrote_other_session(&crate::io::session_file(&path));
             Ok(with_warning(json!({"path": path}), &why))
         }),
         cmd!(noundo "file.export_sibelius", "MusicXML...", ["File", "Export"], None, "{path, tracks?, replace?: false} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {
@@ -220,6 +224,7 @@ pub fn specs() -> Vec<CommandSpec> {
             refuse_replacing(e, "file.export_clip_groups", &crate::io::written_file("file.export_clip_groups", &path), p)?;
             let ids = clip_ids_param(e, p);
             let n = crate::clip_group_file::export(e, &ids, &path)?;
+            e.wrote_other_session(&crate::clip_group_file::with_extension(&path));
             Ok(json!({"path": path, "clips": n}))
         }),
         cmd!(
@@ -849,6 +854,7 @@ fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> 
         None => std::env::temp_dir().join(format!("{}.{ext}", crate::io::sanitize_name(&setup.title))).to_string_lossy().to_string(),
     };
     crate::io::write_file(&path, text.as_bytes())?;
+    e.wrote_other_session(std::path::Path::new(&path));
     let measures = parts.iter().map(|p| p.measures.len()).max().unwrap_or(0);
     Ok(json!({"path": path, "parts": parts.len(), "measures": measures}))
 }
