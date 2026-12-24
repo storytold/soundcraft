@@ -1,7 +1,7 @@
 //! More View menu commands: Edit-window column views, extra rulers, marker displays, clip
 //! display options, waveform styles, expanded sends, transport views and other view toggles.
 //! Every setting is saved with the session in `edit.flags` (or `edit.rulers` for rulers).
-use super::{CommandSpec, always, str_param};
+use super::{CommandSpec, always, bad, str_param};
 
 use super::more_util::{exclusive_flag, set_flags, toggle_flag, unused};
 use crate::{Engine, Result, cmd};
@@ -192,6 +192,16 @@ pub fn specs() -> Vec<CommandSpec> {
         flag!("view.transport_ableton_link", "Tempo Sync", ["View", "Transport"], "view.transport.ableton_link"),
         flag!("view.transport_output_meters", "Output Meters", ["View", "Transport"], "view.transport.output_meters"),
         flag!("view.transport_expanded", "Expanded", ["View", "Transport"], "view.transport.expanded"),
+        cmd!(noundo "view.groups_display", "Display Groups", [], None, "{show: all|edit|mix} — which groups the Groups list shows: all, or those linking edits or mix controls", always, |e, p| {
+            let show = str_param(p, "show");
+            let Some(show @ ("all" | "edit" | "mix")) = show else {
+                return Err(bad("view.groups_display", "`show` must be all, edit or mix"));
+            };
+            let s = e.session_mut();
+            s.edit.set_flag("groups_display_edit", show == "edit");
+            s.edit.set_flag("groups_display_mix", show == "mix");
+            Ok(json!({"show": show}))
+        }),
         cmd!(query "view.flags", "View Flags", [], None, "{prefix?} — lists the view/option flags that are on", always, |e, p| {
             let pre = str_param(p, "prefix").unwrap_or("");
             let f: Vec<&String> = e.session().edit.flags.iter().filter(|f| f.starts_with(pre)).collect();
@@ -213,7 +223,7 @@ fn set_ruler(rulers: &mut Vec<String>, id: &str, vis: bool) {
     }
 }
 
-fn toggle_ruler(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
+pub(super) fn toggle_ruler(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
     let s = e.session_mut();
     let shown = s.edit.rulers.iter().any(|x| x == id);
     let vis = p.get("visible").and_then(Value::as_bool).unwrap_or(!shown);
@@ -292,5 +302,16 @@ mod tests {
         assert_eq!(e.session().edit.rulers.len(), RULERS.len());
         e.execute("view.ruler_minimal", &json!({})).unwrap();
         assert_eq!(e.session().edit.rulers, vec!["min_secs".to_string(), "markers".to_string()]);
+    }
+
+    #[test]
+    fn a_ruler_that_is_shown_again_takes_its_place_among_the_others() {
+        let mut e = Engine::default();
+        e.execute("view.ruler_all", &json!({})).unwrap();
+        for ruler in ["samples", "key", "markers"] {
+            e.execute("view.ruler", &json!({"ruler": ruler, "visible": false})).unwrap();
+            e.execute("view.ruler", &json!({"ruler": ruler, "visible": true})).unwrap();
+            assert_eq!(e.session().edit.rulers, RULERS, "after {ruler}");
+        }
     }
 }
