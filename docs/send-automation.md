@@ -42,8 +42,10 @@ Bus age metadata is rebuilt with each block and introduces no new dynamic collec
 known contribution ages retain a shared source clock. A sum of differently delayed contributors
 has no single source age; mixed or overflowing age metadata retains the earlier render-position
 clock for these send readers. This preserves the existing mixed-routing policy and does not
-claim complete graph delay compensation. Empty bus inputs use zero upstream age. When delay
-compensation is off, a known path still accounts for its actual processor delay.
+claim complete graph delay compensation. While nothing goes into its bus, an Aux keeps the
+upstream age of what went in last, which it may still be playing. That age is zero until something
+goes in, and again after a stop, a seek, or while the Aux is inactive, which leave nothing to play.
+When delay compensation is off, a known path still accounts for its actual processor delay.
 
 No reader goes back past the position the transport was last moved to. Sound from before a seek
 or a loop's jump that a processor still holds takes the values at the new position. While the

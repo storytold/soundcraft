@@ -117,6 +117,55 @@ fn a_curve_acts_where_it_is_drawn_behind_a_plugin_that_is_late() {
     });
 }
 
+/// What a return still plays then is as late as what went in last.
+#[test]
+fn a_curve_of_a_return_acts_where_it_is_drawn_when_nothing_goes_into_it_any_more() {
+    let mut m = mix();
+    let silent = (JUMP + 2 * BLOCK) as i64;
+    let send = m.session.track_mut(m.vox).unwrap().lane_mut(&AutoParam::SendLevel(0));
+    send.set_point(silent - 1, 0.0);
+    send.set_point(silent, -144.0);
+    // It holds the sound from around the jump until long after the send went silent.
+    let aux = m.session.track_mut(m.aux).unwrap();
+    aux.mixer.inserts[0] = Some(delay(2 * LATE));
+    let volume = aux.lane_mut(&AutoParam::Volume);
+    volume.set_point(JUMP as i64 - 1, -60.0);
+    volume.set_point(JUMP as i64, 0.0);
+    let mut late = m.session.clone();
+    late.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(LATE));
+    let [want, got] = [&m.session, &late].map(|s| render_range(s, Range::new(0, LEN as i64), BLOCK));
+    assert!(want[0][JUMP] > want[0][JUMP - 1] + 0.05, "the jump is heard");
+    assert_eq!(differs(&want, &got), None);
+}
+
+/// Stopping empties the return, too. What it plays then with nothing going into it, a tone of its own, is not late.
+#[test]
+fn a_curve_of_a_return_acts_where_it_is_drawn_when_nothing_went_into_it_since_a_stop() {
+    let mut m = mix();
+    m.session.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(LATE));
+    let aux = m.session.track_mut(m.aux).unwrap();
+    aux.mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    let volume = aux.lane_mut(&AutoParam::Volume);
+    volume.set_point(JUMP as i64 - 1, -60.0);
+    volume.set_point(JUMP as i64, 0.0);
+    let mut muted = m.session.clone();
+    muted.track_mut(m.vox).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    let [want, got] = [false, true].map(|played_before| {
+        let mut eng = MixEngine::new(48_000.0, BLOCK);
+        let mut out = vec![vec![0.0f32; BLOCK]; 2];
+        if played_before {
+            eng.render(&m.session, 0, BLOCK, &mut out);
+            eng.reset();
+        }
+        for at in [JUMP - BLOCK, JUMP] {
+            eng.render(&muted, at as i64, BLOCK, &mut out);
+        }
+        out
+    });
+    assert!(want.iter().flatten().any(|x| x.abs() > 0.05), "the tone is heard");
+    assert_eq!(differs(&want, &got), None);
+}
+
 /// The level of a send is read at every sample, so it may move anywhere in a block, by any delay.
 #[test]
 fn a_moving_send_level_acts_where_it_is_drawn_behind_a_plugin_that_is_late() {

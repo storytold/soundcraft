@@ -18,11 +18,10 @@ pub(crate) enum SignalAge {
 }
 
 impl SignalAge {
-    pub(crate) fn input(self) -> Self {
-        match self {
-            Self::Empty => Self::Known(0),
-            other => other,
-        }
+    /// The age of what an Aux gets from a bus of this age. When nothing goes into the bus, the Aux still plays what went
+    /// in before, which is as late as in the `last` block.
+    pub(crate) fn input(self, last: Self) -> Self {
+        if self == Self::Empty { last } else { self }
     }
 
     pub(crate) fn delayed(self, frames: usize) -> Self {

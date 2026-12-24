@@ -11,10 +11,10 @@ use super::*;
 #[test]
 fn known_bus_ages_accumulate_and_mixed_ages_keep_the_legacy_clock() {
     let mut bus = SignalAge::Empty;
-    assert_eq!(bus.input(), SignalAge::Known(0));
+    assert_eq!(bus.input(SignalAge::Known(48)), SignalAge::Known(48));
     bus.include(SignalAge::Known(71));
     bus.include(SignalAge::Known(71));
-    assert_eq!(bus, SignalAge::Known(71));
+    assert_eq!(bus.input(SignalAge::Known(48)), SignalAge::Known(71));
     let aux_pre = bus.delayed(23);
     let aux_post = aux_pre.delayed(48);
     assert_eq!(aux_pre, SignalAge::Known(94));

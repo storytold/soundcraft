@@ -432,9 +432,7 @@ impl MixEngine {
             s.chase = true;
             s.fader_db = None;
             s.live.clear();
-            s.align.clear();
-            s.align_pre.clear();
-            s.out_extra.clear();
+            s.forget_delay();
             s.lfe.reset();
             for fx in s.clip_fx.values_mut() {
                 fx.reset();

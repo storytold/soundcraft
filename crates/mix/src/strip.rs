@@ -288,7 +288,9 @@ impl DelayLine {
 
 impl Strip {
     /// Empty the delay-compensation lines (no allocation), so what they hold is never played: the live input of a track that stopped hearing it.
+    /// Nothing that came in late is left then.
     pub(crate) fn forget_delay(&mut self) {
+        self.input_age = SignalAge::Known(0);
         self.align.clear();
         self.align_pre.clear();
         self.out_extra.clear();
@@ -541,7 +543,7 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
     if let Route::Bus(b) = &t.mixer.input
         && let Some(src) = busses.get(b)
     {
-        let input_age = src.age.input();
+        let input_age = src.age.input(strip.input_age);
         let (ns, nd) = (src.buf.len(), strip.buf.len());
         let dst_fmt = strip_format(t, nd);
         let m = if src.fmt == dst_fmt && ns == nd {
