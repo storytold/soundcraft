@@ -57,7 +57,23 @@ impl SoundApp {
             .map_or_else(Vec::new, |player| current_states(&self.engine, player.capture_states(), |track, slot| player.state_generation(track, slot)))
     }
 
+    /// An edit made in a plugin's editor since the last poll is taken before a copy is made, as
+    /// for any other save: the copy would otherwise hold the newer state under an older queued
+    /// value. The poll is the one the frame makes anyway. Without a player there is nothing to
+    /// read, and the queued values stay queued.
+    pub(crate) fn take_editor_edits_for_export(&mut self) {
+        #[cfg(test)]
+        let polling = self.player.is_some() || self.editor_poll_fixture.is_some();
+        #[cfg(not(test))]
+        let polling = self.player.is_some();
+        if polling {
+            self.editor_poll_due = true;
+            self.apply_editor_edits();
+        }
+    }
+
     pub(crate) fn run_detached_export(&mut self, id: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.take_editor_edits_for_export();
         let result = self.export_engine().execute(id, params).map_err(|error| error.to_string());
         if let Err(error) = &result {
             self.ui.status = crate::localization::error_text(error);
