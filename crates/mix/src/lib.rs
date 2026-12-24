@@ -926,7 +926,14 @@ impl MixEngine {
         let transport = transport_at(s, pos, !self.monitor_only, self.recording);
         // The tracks and Aux returns in the main mix wait for the slowest.
         let mut age = send_automation::SignalAge::Known(0).delayed(self.track_latency + self.aux_latency);
-        for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
+        for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master) {
+            if t.inactive {
+                // Nothing measures it now: its last reading would stay on the strip.
+                if let Some(m) = self.meters.get_mut(&t.id) {
+                    m.reset_levels();
+                }
+                continue;
+            }
             if let Some(strip) = self.strips.get_mut(&t.id) {
                 for (dst, src) in strip.buf.iter_mut().zip(self.main.iter()) {
                     if let (Some(d), Some(sr)) = (dst.get_mut(..frames), src.get(..frames)) {

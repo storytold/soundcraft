@@ -4975,3 +4975,23 @@ fn the_master_meter_shows_the_gain_reduction_of_its_inserts() {
     assert!((shown(master, false) - track).abs() < 4.0);
     assert_eq!(shown(master, true), 0.0, "bypassed");
 }
+
+#[test]
+fn a_master_made_inactive_shows_no_level_and_no_gain_reduction() {
+    let (mut s, _) = session_with_dc(0.9, 48_000);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    let mut compressor = Insert::new("compressor");
+    compressor.params.insert("threshold".into(), -40.0);
+    compressor.params.insert("ratio".into(), 10.0);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(compressor);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let mut shown = |s: &Session| {
+        eng.render(s, 0, 512, &mut out);
+        (eng.meters[&master].peak[0], eng.meters[&master].gain_reduction_db)
+    };
+    let (peak, reduction) = shown(&s);
+    assert!(peak > 0.0 && reduction > 0.0, "{peak} {reduction}");
+    s.track_mut(master).unwrap().inactive = true;
+    assert_eq!(shown(&s), (0.0, 0.0));
+}
