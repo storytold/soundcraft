@@ -169,6 +169,8 @@ fn every_tool_window_closes_before_the_one_behind_it() {
         escape(&mut h);
         if shown(&h, title) || !shown(&h, "Transport") {
             wrong.push(title);
+            // A window left open would be in the way of the next one.
+            h = harness();
             h.state_mut().ui.show_transport = true;
             h.run_steps(3);
         }
@@ -212,6 +214,7 @@ fn a_held_escape_acts_once() {
     h.run_steps(2);
     assert!(h.ctx.dragged_id().is_some(), "the window is being dragged");
     hold(&mut h);
+    assert!(h.ctx.dragged_id().is_none(), "the Escape ended the drag");
     let after_drag = [shown(&h, "Transport"), shown(&h, "Big Counter")];
     assert_eq!((left.iter().filter(|w| **w).count(), after_drag), (1, [true, true]), "windows left after a hold, and after a hold that ends a drag");
 }
