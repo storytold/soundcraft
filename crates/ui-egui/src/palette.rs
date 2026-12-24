@@ -28,8 +28,9 @@ struct Command {
     shortcut: Option<&'static str>,
 }
 
-/// Commands that act on one plugin slot, which the palette has no way to ask for.
-const NEEDS_SLOT: [&str; 2] = ["ui.plugin_slot", "ui.plugin_thumbnail"];
+/// Commands that need a plugin or its slot, which the palette has no way to ask for. `ui.plugin_slot` isn't one: without
+/// a slot it opens Insert Plugin for the selected track.
+const NEEDS_SLOT: [&str; 2] = ["mix.insert", "ui.plugin_thumbnail"];
 
 /// The engine commands, then the UI commands; an id listed twice keeps its first row. Commands whose
 /// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`, or a menu item not available yet) and those in
