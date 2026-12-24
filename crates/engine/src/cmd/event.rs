@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Quantize...",
             ["Event", "MIDI Operations"],
             Some("Alt+0"),
-            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?} — 960 ticks per quarter note",
+            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?} — 960 ticks per quarter note → {notes, note_map, left_in_place?}; left_in_place counts the notes kept where they were because their grid line is outside the clip, and is left out when it is 0",
             has_selection,
             quantize
         ),
@@ -494,8 +494,8 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Quantizes the notes of a clip to the session's beat: the grid counts from the start of the bar the clip begins in, as
 /// a clip can begin anywhere in a bar after a split, a trim or a recording. One that begins less than half a grid step
-/// ahead of a bar counts from that bar. A note the grid would take out of the clip, where it does not play, stays where
-/// it is, and so do the notes outside it. Returns how many notes of the clip stayed.
+/// ahead of a bar counts from that bar. A note the grid would take out of the clip, before its start or where it does not
+/// play, stays where it is, and so do the notes the clip hides past its end. Returns how many notes that play stayed.
 fn quantize_in_clip(notes: &mut [soundcraft_midi::Note], clip: ClipPlace, tempo: &TempoMap, sr: SampleRate, opts: &QuantizeOptions) -> usize {
     let start = tempo.samples_to_ticks(clip.range.start, sr);
     let bar = tempo.bar_beat_at_tick(start).bar;
@@ -504,7 +504,7 @@ fn quantize_in_clip(notes: &mut [soundcraft_midi::Note], clip: ClipPlace, tempo:
     // Counted from the next bar the clip begins before 0, where notes can't be: two steps on, the grid is the same.
     let into_bar = if to_next < into_bar.min(opts.grid_ticks / 2) { opts.grid_ticks.saturating_mul(2).saturating_sub(to_next) } else { into_bar };
     let plays = |n: &soundcraft_midi::Note| {
-        n.start >= 0 && tempo.tick_to_samples(start.saturating_add(soundcraft_mix::delayed_tick(n.start, clip.delay)), sr) < clip.range.end
+        tempo.tick_to_samples(start.saturating_add(soundcraft_mix::delayed_tick(n.start, clip.delay)), sr) < clip.range.end
     };
     let before = notes.to_vec();
     for n in notes.iter_mut() {
@@ -515,7 +515,8 @@ fn quantize_in_clip(notes: &mut [soundcraft_midi::Note], clip: ClipPlace, tempo:
     for (n, old) in notes.iter_mut().zip(&before) {
         n.start = n.start.saturating_sub(into_bar);
         let played = plays(old);
-        if !played || !plays(n) {
+        // As the mixer does, a note before the clip's start plays at it; a grid line there is outside the clip all the same.
+        if !played || n.start < 0 || !plays(n) {
             stayed += usize::from(played);
             *n = *old;
         }
