@@ -359,6 +359,11 @@ fn a_note_hidden_past_the_clips_end_is_no_step() {
     e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().length = end;
     assert_eq!(e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["rows"], json!([]));
     assert_eq!(set(&mut e, clip, 60, 15, true)["added"], 1, "the step gets a note that sounds");
+    // As far out as a note can be.
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": i64::MAX, "length_ticks": 1})).unwrap();
+    assert_eq!(set(&mut e, clip, 60, 0, true)["added"], json!(1));
+    let rows = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["rows"].clone();
+    assert_eq!(rows[0]["steps"].as_array().map(Vec::len), Some(2), "only the two steps set here: {rows}");
 }
 
 #[test]

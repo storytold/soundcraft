@@ -44,9 +44,12 @@ impl Layout {
     /// near. So a pattern whose hits lie one step apart keeps one hit per step, wherever its clip starts. None for a note
     /// outside the clip, which does not sound, or past the last step.
     fn step_at(&self, tick: i64) -> Option<i64> {
+        if !(0..self.span).contains(&tick) {
+            return None;
+        }
         let at = tick - self.origin;
         let nearest = (at + (self.len - 1) / 2).div_euclid(self.len).clamp(0, self.steps - 1);
-        ((0..self.span).contains(&tick) && at < self.steps * self.len).then_some(nearest)
+        (at < self.steps * self.len).then_some(nearest)
     }
 
     /// Where the note of a step starts and how long it is: the step itself, without the part before the clip.
