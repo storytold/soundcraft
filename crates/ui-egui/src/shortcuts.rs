@@ -375,7 +375,7 @@ fn run_shortcut(app: &mut SoundApp, id: &str) {
     }
 }
 
-/// Select All, Clear and Cut with the pointer over a MIDI editor stay inside the clip it has open,
+/// Select All, Clear and Cut with the pointer over a MIDI editor, or a Step Sequencer cell or fret focused, stay inside the clip it has open,
 /// whatever else is selected: the other clips are out of sight there. False when `id` is another
 /// command, or no editor with a clip is under the pointer.
 fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
@@ -383,8 +383,12 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
     if !matches!(id, "edit.select_all" | "edit.clear" | "edit.cut") {
         return false;
     }
-    let docked = midi_dock_drawn(app) && midi_dock_has_pointer(app);
-    if !docked && !event_list_has_pointer(app) {
+    // (the MIDI Event List can float over the docked editor)
+    let listed = event_list_has_pointer(app);
+    let on_screen = app.ui.mix_separate || app.ui.window == MainWindow::Edit;
+    let grid = app.docking_context.as_ref().is_some_and(|c| crate::panels::step_grid_has_keyboard(c) || crate::panels::fret_has_keyboard(c));
+    let docked = !listed && on_screen && midi_dock_drawn(app) && (grid || midi_dock_has_pointer(app));
+    if !docked && !listed {
         return false;
     }
     let Some(open) = target_clip(app) else { return false };
@@ -402,7 +406,7 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
         let only = if whole { json!({"clips": [open]}) } else { json!({"tracks": [track], "start": part.start, "end": part.end, "exact": true}) };
         let _ = app.run("edit.select", only);
     }
-    let _ = app.run(id, json!({}));
+    let _ = app.run(id, json!({"clips": [open], "start": part.start, "end": part.end}));
     // In Shuffle the next clip moves into the gap: the next Delete must not take it as well.
     if target_clip(app).is_some_and(|next| selected_part(app, next).is_some()) {
         let _ = app.run("edit.select", json!({"start": part.start}));
@@ -793,7 +797,9 @@ fn commands_focus(app: &mut SoundApp, key: Key, shift: bool) -> bool {
         }
         _ => return false,
     };
-    let _ = app.run(id, json!({}));
+    if !edit_open_midi_clip(app, id) {
+        let _ = app.run(id, json!({}));
+    }
     true
 }
 

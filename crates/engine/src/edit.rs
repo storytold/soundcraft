@@ -97,21 +97,21 @@ pub fn separate_at(s: &mut Session, track: TrackId, at: Samples) -> usize {
 /// [`separate_at`], giving the piece after `at` the next Auto Rename name only when `auto_name`
 /// returns true for it. Any other piece keeps the clip's name, and its scheme does not count up.
 pub fn separate_at_if(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Clip) -> bool) -> usize {
-    split_at(s, track, at, auto_name, true)
+    split_at(s, track, at, auto_name, |c| !locked(c))
 }
 
 /// [`separate_at`], splitting time- and edit-locked clips too. For the Event time operations, which
 /// move the whole timeline, locked clips included.
 pub fn separate_all_at(s: &mut Session, track: TrackId, at: Samples) -> usize {
-    split_at(s, track, at, |_| true, false)
+    split_at(s, track, at, |_| true, |_| true)
 }
 
-fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Clip) -> bool, skip_locked: bool) -> usize {
+fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Clip) -> bool, which: impl Fn(&Clip) -> bool) -> usize {
     let tc_tempo = s.tempo.clone();
     let sr = s.sample_rate;
     let t = TimeCtx { tempo: &tc_tempo, sr };
     let mut ids = Vec::new();
-    let n_split = s.track(track).map_or(0, |tr| tr.clips().iter().filter(|c| at > c.start && at < c.end() && !(skip_locked && locked(c))).count());
+    let n_split = s.track(track).map_or(0, |tr| tr.clips().iter().filter(|c| at > c.start && at < c.end() && which(c)).count());
     for _ in 0..n_split {
         ids.push(s.new_clip_id());
     }
@@ -125,7 +125,7 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     for c in pl.clips.drain(..) {
         if at > c.start
             && at < c.end()
-            && !(skip_locked && locked(&c))
+            && which(&c)
             && let Some(id) = ids.pop()
             && let Some((l, mut r)) = split_clip(&c, at, id, t)
         {
@@ -256,6 +256,33 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
     if shuffle && !holds_locked(s, track, range) {
         let moved = ripple(s, track, range.end, -range.len());
         follow_automation(s, track, range.end, moved);
+    }
+    removed
+}
+
+/// Remove the clips `ids`, or the part of each inside `range`, and nothing that overlaps them. Time- and
+/// edit-locked ones stay whole, as in [`clear_range`]; Shuffle closes the holes as [`remove_clips`] does.
+/// Returns how many clips went.
+pub fn clear_clips(s: &mut Session, ids: &[ClipId], range: Option<Range>, shuffle: bool) -> usize {
+    let fresh = s.next_id;
+    let mut going = Vec::new();
+    for &id in ids {
+        let Some((track, span)) = s.find_clip(id).filter(|(_, c)| !locked(c)).map(|(t, c)| (t, c.range())) else { continue };
+        let Some(part) = range.map_or(Some(span), |r| span.intersect(&r)).filter(|p| !p.is_empty()) else { continue };
+        let mut piece = id;
+        if part.start > span.start {
+            piece = ClipId(s.next_id);
+            split_at(s, track, part.start, |_| true, |c| c.id == id);
+        }
+        if part.end < span.end {
+            split_at(s, track, part.end, |_| true, |c| c.id == piece);
+        }
+        going.push(piece);
+    }
+    let removed = remove_clips(s, &going, shuffle);
+    // A piece cut off only to be removed takes its part of the kept performance with it.
+    for id in going.iter().filter(|id| id.0 >= fresh) {
+        s.midi_originals.remove(&id.0);
     }
     removed
 }

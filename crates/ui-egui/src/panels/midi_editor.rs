@@ -2463,6 +2463,82 @@ mod tests {
         }
     }
 
+    /// With Commands Keyboard Focus on, a plain X is Cut too.
+    #[test]
+    fn the_single_key_cut_over_a_midi_editor_reaches_only_the_open_clip() {
+        for view in VIEWS {
+            let (mut rig, open) = second_clip_in(view, &[60]);
+            rig.app.run("edit.select_all", json!({})).unwrap();
+            rig.app.engine.session_mut().edit.keyboard_focus = "commands".into();
+            rig.frame(vec![]);
+            let before = other_clips(&rig, open);
+            press(&mut rig, egui::Key::X, Modifiers::NONE);
+            assert!(other_clips(&rig, open) == before, "{view}");
+            assert_eq!(pitches(&rig, open), None, "{view}: the open clip is cut");
+        }
+    }
+
+    /// Another clip that overlaps the open one on its own track is another clip all the same.
+    #[test]
+    fn delete_and_cut_over_a_midi_editor_leave_an_overlapping_clip_whole() {
+        for (key, modifiers) in [(egui::Key::Backspace, Modifiers::NONE), (egui::Key::X, Modifiers::COMMAND)] {
+            for part in [false, true] {
+                let (mut rig, open) = second_clip_in("step_grid", &[60]);
+                // The first clip now covers the first half of the open one.
+                rig.app.engine.session_mut().find_clip_mut(ClipId(rig.clip)).unwrap().start = 48_000;
+                if part {
+                    rig.app.run("edit.select", json!({"tracks": ["Keys"], "start": 96_000, "end": 120_000})).unwrap();
+                }
+                rig.frame(vec![]);
+                let before = other_clips(&rig, open);
+                press(&mut rig, key, modifiers);
+                let after = other_clips(&rig, open);
+                assert!(before.iter().all(|c| after.contains(c)), "{key:?}, part {part}");
+                let taken = rig.app.engine.session().track_by_name("Keys").unwrap().clips().iter().filter(|c| c.range().contains(100_000)).count();
+                assert_eq!(taken, 1, "{key:?}, part {part}: only the open clip gave way");
+            }
+        }
+    }
+
+    /// The MIDI Event List over the piano roll: keys there are the list's, so Select All selects its clip,
+    /// not the notes under it.
+    #[test]
+    fn select_all_over_an_event_list_in_front_of_the_piano_roll_is_the_lists() {
+        let (mut rig, open) = second_clip_in("piano_roll", &[60, 64]);
+        rig.app.ui.show_event_list = true;
+        rig.frame(vec![]);
+        rig.frame(vec![]);
+        let list = rig.ctx.memory(|m| m.area_rect(egui::Id::unique(crate::panels::windows::EVENT_LIST))).unwrap();
+        let body = rig.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("soundcraft-midi-body"))).unwrap();
+        // Onto the roll by its title bar, away from its close button.
+        let grip = pos2(list.left() + 60.0, list.top() + 10.0);
+        let to = grip + (body.center() - list.center());
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        rig.frame(vec![egui::Event::PointerMoved(grip)]);
+        rig.frame(vec![button(grip, true)]);
+        rig.frame(vec![egui::Event::PointerMoved(to)]);
+        rig.frame(vec![button(to, false)]);
+        let list = rig.ctx.memory(|m| m.area_rect(egui::Id::unique(crate::panels::windows::EVENT_LIST))).unwrap();
+        let over = list.intersect(body).center();
+        assert!(list.contains(over) && body.contains(over), "{list:?} {body:?}");
+        rig.app.midi.selected.clear();
+        rig.frame(vec![egui::Event::PointerMoved(over)]);
+        press(&mut rig, egui::Key::A, Modifiers::COMMAND);
+        assert_eq!(rig.app.engine.session().edit.selected_clips, [open]);
+        assert!(rig.app.midi.selected.is_empty(), "no notes behind the list");
+    }
+
+    /// In the Mix window the editor isn't on screen, whatever the pointer rests on.
+    #[test]
+    fn cut_in_the_mix_window_is_not_the_hidden_midi_editors() {
+        let (mut rig, open) = second_clip_in("step_grid", &[60]);
+        rig.app.run("edit.select_all", json!({})).unwrap();
+        rig.app.run("window.mix", json!({"value": true})).unwrap();
+        rig.frame(vec![]);
+        press(&mut rig, egui::Key::X, Modifiers::COMMAND);
+        assert!(other_clips(&rig, open).is_empty(), "everything that is selected is cut");
+    }
+
     /// Over the tracks Select All is still everything, and the editor stays on the clip it has open.
     #[test]
     fn select_all_over_the_tracks_keeps_the_open_clip_in_the_editor() {
