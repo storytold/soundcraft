@@ -536,8 +536,10 @@ impl TakeWriter {
                 .collect();
             match self.file.write_all(&bytes) {
                 Ok(()) => {
-                    self.summarize(now, channels);
+                    // Counted before anything else can go wrong: a file of no frames is removed.
+                    let from = self.frames;
                     self.frames += (now.len() / channels) as u64;
+                    self.summarize(now, channels, from);
                 }
                 Err(e) => self.fail(e),
             }
@@ -566,10 +568,10 @@ impl TakeWriter {
         }
     }
 
-    /// Add this take's channels of `block` to its live take.
-    fn summarize(&self, block: &[f32], channels: usize) {
+    /// Add this take's channels of `block`, which starts at frame `from` of its file, to its live take.
+    fn summarize(&self, block: &[f32], channels: usize, from: u64) {
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        for (f, n) in block.chunks_exact(channels).zip(self.before + self.frames..) {
+        for (f, n) in block.chunks_exact(channels).zip(self.before + from..) {
             let at = (n / LIVE_BLOCK as u64) as usize;
             for (blocks, &i) in live.iter_mut().zip(&self.inputs) {
                 let v = f.get(i).copied().unwrap_or(0.0);
@@ -978,6 +980,28 @@ mod tests {
         assert!(problem.as_deref().is_some_and(|e| e.contains("Gtr_01.wav")), "{problem:?}");
         assert!(r.trouble().is_none(), "Stop has said it");
         done.iter().for_each(|(_, path)| assert_eq!(decode(path), [vec![0.25; 480]], "{}", path.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A panic just after a block reached the file, while the live take is brought up to date, loses nothing of it: the
+    /// file is kept, and its header covers the block.
+    #[test]
+    fn a_panic_after_a_block_is_written_keeps_the_block() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-block-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Gtr_01.wav");
+        let mut take = TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+        // The live take can't count on from here.
+        take.before = u64::MAX;
+        let shared = Shared::new(CaptureRing::new(1 << 12));
+        shared.armed.store(true, Ordering::Release);
+        shared.capture(&[0.25; 480], &mut 0);
+        shared.armed.store(false, Ordering::Release);
+        let (done, problem) = write_takes(&shared, vec![take], 1);
+        assert!(problem.as_deref().is_some_and(|e| e.contains("internal error")), "{problem:?}");
+        assert_eq!(done, [(TrackId(1), path.clone())]);
+        assert!(std::fs::read(&path).unwrap().starts_with(&header(&path, 48_000, 1, 480).unwrap()));
+        assert_eq!(decode(&path), [vec![0.25; 480]]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
