@@ -788,9 +788,18 @@ mod tests {
             recorder.arm(plan, files).unwrap();
             let input: Vec<f32> = (0..FRAMES).flat_map(|frame| (0..inputs).map(move |i| sound(i, frame))).collect();
             let mut owed = 0;
-            // Blocks that end inside a frame, as when the ring is full, with time for the writer to take each one.
+            // Blocks that end inside a frame, as when the ring is full: each comes once the writer took the one before,
+            // and the last is still waiting at Stop.
+            let ring = &shared.ring;
             for block in input.chunks(inputs * 441 - 1) {
-                std::thread::sleep(Duration::from_millis(12));
+                let taken = || ring.tail.load(Ordering::Acquire) == ring.head.load(Ordering::Acquire);
+                assert!(
+                    (0..5_000).any(|_| taken() || {
+                        std::thread::sleep(Duration::from_millis(1));
+                        false
+                    }),
+                    "the writer takes every block"
+                );
                 shared.capture(block, &mut owed);
             }
             let (done, problem) = recorder.finish();
