@@ -20,6 +20,12 @@ fn bad(message: impl Into<String>) -> EngineError {
 }
 
 pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
+    // OMF is read only through the embedded reader, which the web build does not have: say so
+    // rather than let the external AAF reader fail on it.
+    #[cfg(target_arch = "wasm32")]
+    if Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("omf")) {
+        return Err(bad("OMF import is not available in the web build; open the file in the desktop app"));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let chosen = match embedded::analyze(path, media_dir, composition)? {
         embedded::Analysis::Embedded(preview) => return Ok(preview),
@@ -189,6 +195,14 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
     });
     let used: HashSet<String> = plan.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.source.clone())).collect();
     plan.sources.retain(|s| used.contains(&s.key));
+    // Each WAV must be a file in the media folder; preview hands back the folder's real path, which
+    // on a mapped drive names the share.
+    if plan.sources.iter().any(|m| m.file_reference.is_none()) {
+        let folder = crate::io::MediaFolder::new(media_dir)?;
+        for src in plan.sources.iter_mut().filter(|m| m.file_reference.is_none()) {
+            src.path = crate::io::media_file_path(&src.path, &folder)?;
+        }
+    }
     #[cfg(any(unix, windows))]
     for media in plan.sources.iter_mut().filter(|m| m.file_reference.is_some()) {
         media.path = linked::hint(engine, media, Path::new(media_dir))?;

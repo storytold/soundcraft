@@ -12,7 +12,7 @@ const SYNTH: &str = "clap:org.soundcraft.test.synth";
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
     let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 5);
+    assert_eq!(found.len(), 8);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
     assert_eq!(g.vendor, "SoundCraft tests");
@@ -24,6 +24,9 @@ fn scan_lists_both_fixture_plugins() {
     assert!(s.is_instrument);
     let global = soundcraft_clap_host::scan();
     assert!(global.iter().any(|d| d.id == GAIN) && global.iter().any(|d| d.id == SYNTH));
+    if std::env::var_os("CLAP_PATH").is_none() {
+        assert!(global.iter().all(|d| d.path.starts_with(dir)), "the harness scan reads no system folder: {global:?}");
+    }
 }
 
 #[test]
@@ -36,11 +39,34 @@ fn info_exposes_visible_params_with_names() {
     assert_eq!(ids, vec!["7", "3"], "hidden param 9 is skipped");
     let gain = info.param("7").unwrap();
     assert_eq!((gain.name, gain.min, gain.max, gain.default), ("Gain", 0.0, 2.0, 1.0));
+    assert!(gain.automatable);
     let mode = info.param("3").unwrap();
     assert_eq!(mode.unit, Unit::Choice);
-    assert_eq!(mode.choices, &["A", "B", "C"]);
+    assert!(!mode.automatable, "IS_STEPPED|IS_ENUM do not imply IS_AUTOMATABLE");
+    // Choice labels come from `value_to_text`, which is [main-thread]. Test threads are not the
+    // main thread on any platform, so the labels fall back to numbers here; the real labels are
+    // checked in `editor_main_thread`.
+    assert_eq!(mode.choices, &["0", "1", "2"], "test threads are not the main thread");
     // Cached: the same leaked info every time.
     assert!(std::ptr::eq(info, soundcraft_clap_host::plugin_info(GAIN).unwrap()));
+}
+
+#[test]
+fn only_a_mono_in_stereo_out_plugin_makes_stereo_from_mono() {
+    fixture_dir();
+    assert!(soundcraft_clap_host::mono_to_stereo("clap:org.soundcraft.test.mono_in"));
+    assert!(!soundcraft_clap_host::mono_to_stereo(GAIN), "stereo in and out");
+    assert!(!soundcraft_clap_host::mono_to_stereo(SYNTH), "no input");
+}
+
+#[test]
+fn parameter_text_is_refused_off_the_main_thread() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    // The standard harness never runs tests on the main thread, on any platform. The real round
+    // trip is in `editor_main_thread`.
+    assert_eq!(p.value_text("3", 1.0), None, "test threads are not the main thread");
+    assert_eq!(p.value_from_text("3", "b"), None, "test threads are not the main thread");
 }
 
 #[test]
@@ -286,4 +312,52 @@ fn editors_refuse_to_open_off_the_main_thread() {
     assert!(!ed.is_open());
     ed.close();
     p.close_editor();
+}
+
+#[test]
+fn setting_the_user_folders_keeps_folders_added_otherwise() {
+    let dir = fixture_dir();
+    soundcraft_clap_host::scan();
+    let user = PrivateDir::new("sc-clap-user-dirs");
+    let user = user.0.clone();
+    // The user's folders change (the engine sets them on every read of its marks), with a scan already done.
+    soundcraft_clap_host::set_search_dirs(vec![user.clone()]);
+    soundcraft_clap_host::set_search_dirs(Vec::new());
+    assert!(soundcraft_clap_host::search_dirs().1.iter().any(|d| d == dir), "the added folder is still searched");
+    assert!(soundcraft_clap_host::cached().unwrap_or_default().iter().any(|d| d.id == GAIN), "and its plugins still listed");
+}
+
+/// The plugins an added folder holds stay listed when another file is read again, even when that read fails.
+#[test]
+fn reading_another_file_again_keeps_the_added_folders_plugins() {
+    fixture_dir();
+    let junk = PrivateDir::new("sc-clap-junk");
+    let broken = junk.0.join("Broken.clap");
+    std::fs::write(&broken, b"not a plugin").unwrap();
+    assert!(soundcraft_clap_host::rescan_file(&broken).is_err());
+    assert!(soundcraft_clap_host::cached().unwrap_or_default().iter().any(|d| d.id == GAIN), "the fixture is still listed");
+}
+
+/// A folder only this test can write, made fresh (never one that was already there, which someone else could have
+/// filled with plugins) next to the test binary, and removed however the test ends.
+struct PrivateDir(std::path::PathBuf);
+
+impl PrivateDir {
+    fn new(prefix: &str) -> Self {
+        let exe = std::env::current_exe().expect("test binary path");
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
+        let d = exe.parent().expect("test binary folder").join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        #[cfg(unix)]
+        let made = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&d);
+        #[cfg(not(unix))]
+        let made = std::fs::DirBuilder::new().create(&d);
+        made.unwrap_or_else(|e| panic!("cannot make the fresh folder {}: {e}", d.display()));
+        PrivateDir(d)
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }

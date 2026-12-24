@@ -1,5 +1,5 @@
 use egui::accesskit::Role;
-use egui::{Event, Id, Modifiers, PointerButton, Pos2, Rect, vec2};
+use egui::{Event, Id, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_dsp::ParamInfo;
@@ -138,8 +138,7 @@ fn alt_click_returns_a_plugin_window_choice_to_its_default_without_opening_the_l
     let (mut h, kick) = kick_eq();
     let slope = param("eq_7band", "hpf_slope");
     assert_ne!(slope.default, slope.max);
-    let row = h.get_by_label("HPF Slope").rect();
-    let combo = h.query_all_by_role(Role::ComboBox).map(|n| n.rect()).find(|r| (r.center().y - row.center().y).abs() < 4.0).unwrap();
+    let combo = h.get_by_role_and_label(Role::ComboBox, "HPF Slope").rect();
     let steps = undo_steps(&h);
     alt_press(&mut h, combo.center(), 0.0);
     assert_eq!(insert_param(&h, kick, 0, slope), slope.default, "Alt-click did not return HPF Slope to its default");
@@ -347,6 +346,268 @@ fn alt_click_after_typing_in_the_clip_effects_gain_box_is_its_own_undo_step() {
     assert_eq!(undo_steps(&h), steps + 2, "the typed value and the Alt-click are not two undo steps");
     h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(read(&h), Some(-12.0), "Undo did not bring back the typed gain");
+}
+
+/// The Clip Effects window on Kick's audio clip, and the key of the clip's Threshold in the session.
+fn kick_clip_effects() -> (Harness<'static, SoundApp>, String) {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let clip = app.engine.session().track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
+    app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    app.ui.show_clip_effects = true;
+    (harness(app), format!("clip_fx.{}.comp.threshold", clip.0))
+}
+
+fn stored(h: &Harness<'_, SoundApp>, key: &str) -> Option<f64> {
+    h.state().engine.session().edit.values.get(key).copied()
+}
+
+fn undo(h: &mut Harness<'_, SoundApp>) {
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+}
+
+/// A drag along `rail`, `from` and `to` as parts of its length.
+fn drag_along(h: &mut Harness<'_, SoundApp>, rail: Rect, from: f32, to: f32) {
+    let at = |along: f32| pos2(egui::lerp(rail.x_range(), along), rail.center().y);
+    move_to(h, at(from));
+    press(h, at(from), true, Modifiers::NONE);
+    for k in 1..=4u8 {
+        move_to(h, at(egui::lerp(from..=to, f32::from(k) / 4.0)));
+    }
+    press(h, at(to), false, Modifiers::NONE);
+    h.run_steps(2);
+}
+
+/// A drag is no click, so a value box that is open for typing keeps the keyboard while a slider of the window is dragged.
+#[test]
+fn each_drag_of_a_clip_effects_slider_is_an_undo_step_while_a_value_box_is_open() {
+    let (mut h, key) = kick_clip_effects();
+    let [input, threshold] = ["Input", "Threshold"].map(|name| h.get_by_role_and_label(Role::Slider, name).rect());
+    let open = value_box(&h, input);
+    plain_click(&mut h, open);
+    let steps = undo_steps(&h);
+    let values = [0.8, 0.5].map(|from| {
+        drag_along(&mut h, threshold, from, from - 0.2);
+        stored(&h, &key)
+    });
+    assert!(h.query_by(|n| n.is_focused()).is_some_and(|n| n.rect().contains(open)), "the value box is still open");
+    assert!(values[1] < values[0], "{values:?}");
+    assert_eq!(undo_steps(&h), steps + 2, "each drag is an undo step");
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), values[0]);
+}
+
+#[test]
+fn a_drag_of_the_slider_whose_value_was_just_typed_is_an_undo_step_of_its_own() {
+    let (mut h, key) = kick_clip_effects();
+    let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();
+    let open = value_box(&h, rail);
+    plain_click(&mut h, open);
+    h.event(Event::Text("-12".into()));
+    h.run_steps(2);
+    assert_eq!(stored(&h, &key), Some(-12.0));
+    drag_along(&mut h, rail, 0.3, 0.2);
+    assert_ne!(stored(&h, &key), Some(-12.0));
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), Some(-12.0));
+}
+
+/// A slider reached with Tab has the keyboard itself, also while it is dragged.
+#[test]
+fn each_drag_of_a_clip_effects_slider_that_has_the_keyboard_is_an_undo_step() {
+    let (mut h, key) = kick_clip_effects();
+    let slider = h.get_by_role_and_label(Role::Slider, "Threshold");
+    let rail = slider.rect();
+    slider.focus();
+    h.run_steps(2);
+    let steps = undo_steps(&h);
+    let values = [0.8, 0.5].map(|from| {
+        drag_along(&mut h, rail, from, from - 0.2);
+        assert!(h.get_by_role_and_label(Role::Slider, "Threshold").is_focused());
+        stored(&h, &key)
+    });
+    assert_eq!(undo_steps(&h), steps + 2, "each drag is an undo step");
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), values[0]);
+}
+
+#[test]
+fn an_arrow_key_after_a_drag_is_an_undo_step_of_its_own() {
+    let (mut h, key) = kick_clip_effects();
+    let slider = h.get_by_role_and_label(Role::Slider, "Threshold");
+    let rail = slider.rect();
+    slider.focus();
+    h.run_steps(2);
+    drag_along(&mut h, rail, 0.8, 0.6);
+    let dragged = stored(&h, &key);
+    h.key_press(egui::Key::ArrowLeft);
+    h.run_steps(2);
+    assert_ne!(stored(&h, &key), dragged);
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), dragged);
+}
+
+#[test]
+fn a_drag_with_a_value_box_open_during_an_automation_pass_joins_its_undo_step() {
+    let (mut h, key) = kick_clip_effects();
+    h.state_mut().run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
+    let [input, threshold] = ["Input", "Threshold"].map(|name| h.get_by_role_and_label(Role::Slider, name).rect());
+    let open = value_box(&h, input);
+    plain_click(&mut h, open);
+    let (steps, before) = (undo_steps(&h), stored(&h, &key));
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(10);
+    assert_eq!(undo_steps(&h), steps + 1, "the pass writes automation");
+    drag_along(&mut h, threshold, 0.8, 0.6);
+    assert_ne!(stored(&h, &key), before);
+    h.run_steps(10);
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(4);
+    assert_eq!(undo_steps(&h), steps + 1);
+}
+
+#[test]
+fn a_value_typed_in_a_clip_effects_box_is_one_undo_step_also_with_digits_selected_with_the_mouse() {
+    let (mut h, key) = kick_clip_effects();
+    let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();
+    let open = value_box(&h, rail);
+    let before = stored(&h, &key);
+    plain_click(&mut h, open);
+    h.event(Event::Text("-12".into()));
+    h.run_steps(2);
+    assert_eq!(stored(&h, &key), Some(-12.0));
+    let field = h.query_all_by_role(Role::SpinButton).map(|n| n.rect()).find(|r| r.contains(open)).unwrap();
+    let (from, to) = (field.right_center() - vec2(2.0, 0.0), field.left_center() + vec2(2.0, 0.0));
+    move_to(&mut h, from);
+    press(&mut h, from, true, Modifiers::NONE);
+    for k in 1..=4u8 {
+        move_to(&mut h, from.lerp(to, f32::from(k) / 4.0));
+    }
+    press(&mut h, to, false, Modifiers::NONE);
+    h.event(Event::Text("-9".into()));
+    h.run_steps(2);
+    assert_eq!(stored(&h, &key), Some(-9.0), "the text that was selected is replaced");
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), before);
+}
+
+/// A fast click presses and lets go within one frame.
+#[test]
+fn a_value_typed_in_a_clip_effects_box_is_one_undo_step_also_with_a_fast_click_in_it() {
+    let (mut h, key) = kick_clip_effects();
+    let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();
+    let open = value_box(&h, rail);
+    let before = stored(&h, &key);
+    plain_click(&mut h, open);
+    h.event(Event::Text("-1".into()));
+    h.run_steps(2);
+    let button = |pressed| Event::PointerButton { pos: open, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false)]);
+    h.run_steps(1);
+    h.key_press(egui::Key::End);
+    h.event(Event::Text("2".into()));
+    h.run_steps(2);
+    assert_eq!(stored(&h, &key), Some(-12.0));
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), before);
+}
+
+#[test]
+fn a_drag_of_a_clip_effects_slider_is_one_undo_step_also_with_another_button_pressed_during_it() {
+    let (mut h, key) = kick_clip_effects();
+    let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();
+    let before = stored(&h, &key);
+    let at = |x: f32| rail.left_center() + vec2(x, 0.0);
+    let secondary = |pressed| Event::PointerButton { pos: at(40.0), button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    move_to(&mut h, at(20.0));
+    press(&mut h, at(20.0), true, Modifiers::NONE);
+    move_to(&mut h, at(40.0));
+    let halfway = stored(&h, &key);
+    h.event(secondary(true));
+    move_to(&mut h, at(60.0));
+    assert!(halfway != before && stored(&h, &key) != halfway, "the drag goes on");
+    press(&mut h, at(60.0), false, Modifiers::NONE);
+    h.event(secondary(false));
+    h.run_steps(2);
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), before);
+}
+
+/// A slow frame can hold the release of one drag and the press of the next.
+#[test]
+fn a_drag_that_begins_in_the_frame_the_last_one_ended_is_an_undo_step_of_its_own() {
+    let (mut h, key) = kick_clip_effects();
+    let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();
+    let at = |x: f32| rail.left_center() + vec2(x, 0.0);
+    let button = |pressed| Event::PointerButton { pos: at(40.0), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let steps = undo_steps(&h);
+    move_to(&mut h, at(20.0));
+    press(&mut h, at(20.0), true, Modifiers::NONE);
+    move_to(&mut h, at(40.0));
+    let first = stored(&h, &key);
+    h.input_mut().events.extend([button(false), button(true)]);
+    h.run_steps(1);
+    move_to(&mut h, at(60.0));
+    press(&mut h, at(60.0), false, Modifiers::NONE);
+    h.run_steps(2);
+    assert_ne!(stored(&h, &key), first);
+    assert_eq!(undo_steps(&h), steps + 2, "each drag is an undo step");
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), first);
+}
+
+#[test]
+fn typing_after_a_press_in_the_box_in_the_frame_a_drag_ended_is_an_undo_step_of_its_own() {
+    let (mut h, key) = kick_clip_effects();
+    let rail = h.get_by_role_and_label(Role::Slider, "Threshold").rect();
+    let open = value_box(&h, rail);
+    plain_click(&mut h, open);
+    let at = rail.left_center() + vec2(20.0, 0.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let end = at + vec2(20.0, 0.0);
+    move_to(&mut h, at);
+    press(&mut h, at, true, Modifiers::NONE);
+    move_to(&mut h, end);
+    let dragged = stored(&h, &key);
+    h.input_mut().events.extend([button(end, false), Event::PointerMoved(open), button(open, true)]);
+    h.run_steps(1);
+    press(&mut h, open, false, Modifiers::NONE);
+    h.event(Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
+    h.event(Event::Text("-7".into()));
+    h.run_steps(2);
+    assert_eq!(stored(&h, &key), Some(-7.0));
+    undo(&mut h);
+    assert_eq!(stored(&h, &key), dragged);
+}
+
+/// A slow frame can hold the release of a drag and the text typed after it.
+#[test]
+fn text_typed_in_the_frame_a_drag_ended_is_an_undo_step_with_what_is_typed_next() {
+    for (open_name, param) in [("Threshold", "comp.threshold"), ("Input", "eq.input_gain")] {
+        let (mut h, key) = kick_clip_effects();
+        let typed_key = key.replace("comp.threshold", param);
+        let [rail, open_rail] = ["Threshold", open_name].map(|name| h.get_by_role_and_label(Role::Slider, name).rect());
+        let open = value_box(&h, open_rail);
+        plain_click(&mut h, open);
+        let steps = undo_steps(&h);
+        let at = |x: f32| rail.left_center() + vec2(x, 0.0);
+        move_to(&mut h, at(20.0));
+        press(&mut h, at(20.0), true, Modifiers::NONE);
+        move_to(&mut h, at(40.0));
+        let (dragged, before) = (stored(&h, &key), stored(&h, &typed_key));
+        h.input_mut().events.extend([
+            Event::PointerButton { pos: at(40.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND },
+            Event::Text("-1".into()),
+        ]);
+        h.run_steps(2);
+        h.key_press(egui::Key::End);
+        h.event(Event::Text("2".into()));
+        h.run_steps(2);
+        assert_eq!(stored(&h, &typed_key), Some(-12.0), "{open_name}");
+        assert_eq!(undo_steps(&h), steps + 2, "{open_name}: the drag, and what was typed");
+        undo(&mut h);
+        assert_eq!((stored(&h, &key), stored(&h, &typed_key)), (dragged, before), "{open_name}");
+    }
 }
 
 /// An Alt-click on a clip effects slider during an automation pass joins the pass's undo step:
