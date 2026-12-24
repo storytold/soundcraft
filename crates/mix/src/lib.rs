@@ -1125,7 +1125,9 @@ impl MixEngine {
             if gain <= 0.0 {
                 continue;
             }
-            dst.age.include(age);
+            // A monitored input did not wait, but the aux on its bus goes by the tracks that did.
+            let skipped = if strip.listening { self.track_latency.saturating_sub(strip.latency) } else { 0 };
+            dst.age.include(age.delayed(skipped));
             let src = with_level(moving, clock, frames, tap, &mut self.send_buf);
             let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
                 .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
@@ -1212,13 +1214,13 @@ impl MixEngine {
         };
         let (dst, dst_fmt) = match &t.mixer.output {
             Route::Main => (&mut self.main, self.main_fmt),
-            Route::Bus(b) => match self.busses.get_mut(b) {
-                Some(d) => {
-                    d.age.include(strip.send_post_age.delayed(strip.out_extra.len));
-                    (&mut d.buf, d.fmt)
-                }
-                None => return,
-            },
+            Route::Bus(b) => {
+                // As for the sends above.
+                let skipped = if strip.listening { self.bus_latency(*b).saturating_sub(strip.latency) } else { 0 };
+                let Some(d) = self.busses.get_mut(b) else { return };
+                d.age.include(strip.send_post_age.delayed(strip.out_extra.len + skipped));
+                (&mut d.buf, d.fmt)
+            }
             _ => return,
         };
         let clock = blk.clock(strip.send_post_age.delayed(out_delay));

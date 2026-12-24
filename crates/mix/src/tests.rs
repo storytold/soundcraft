@@ -5603,3 +5603,49 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert!((top - front).abs() < 0.01, "top {top} front {front}");
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
+
+/// An input heard on a bus did not wait, but the aux there still reads its automation with the tracks that did.
+#[test]
+fn a_monitored_input_leaves_its_aux_automation_with_the_played_tracks() {
+    for (way, returned) in [("send", false), ("output", false), ("output", true)] {
+        let falls_at = |monitored: bool| {
+            let mut s = Session::default();
+            s.edit.click = false;
+            s.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 9000]] })));
+            let [bus, other] = ["Verb", "Echo"].map(|name| s.add_bus(name, ChannelFormat::Mono));
+            let [played, input, latent] = [(); 3].map(|()| s.add_track(TrackKind::Audio, ChannelFormat::Mono, None));
+            let clip = Clip::audio(s.new_clip_id(), "dc", SourceId(900), 0, 0, 9000);
+            s.track_mut(played).unwrap().playlist_mut().unwrap().clips.push(clip);
+            for t in [played, input] {
+                let mixer = &mut s.track_mut(t).unwrap().mixer;
+                let send = |b| Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Bus(b)) });
+                mixer.output = if way == "output" { Route::Bus(bus) } else { Route::None };
+                mixer.sends[0] = if way == "send" { send(bus) } else { None };
+                mixer.sends[1] = if returned { send(other) } else { None };
+            }
+            s.track_mut(input).unwrap().mixer.input_monitor = monitored;
+            s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+            s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+            let points = [(4000, 0.0), (4001, -144.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value });
+            s.track_mut(aux).unwrap().lane_mut(&AutoParam::Volume).points = points.to_vec();
+            if returned {
+                let echo = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+                let mixer = &mut s.track_mut(echo).unwrap().mixer;
+                (mixer.input, mixer.output) = (Route::Bus(other), Route::Bus(bus));
+                mixer.inserts[0] = Some(Insert::new("maximizer"));
+            }
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.input = vec![vec![0.0; 512]];
+            let mut heard = Vec::new();
+            for b in 0..12 {
+                let mut out = vec![vec![0.0f32; 512]; 2];
+                eng.render(&s, b * 512, 512, &mut out);
+                heard.extend_from_slice(&out[0]);
+            }
+            let start = heard.iter().position(|x| x.abs() > 0.1).unwrap();
+            start + heard[start..].iter().position(|x| x.abs() < 0.1).unwrap()
+        };
+        assert_eq!(falls_at(true), falls_at(false), "{way}, another aux returns onto the bus: {returned}");
+    }
+}
