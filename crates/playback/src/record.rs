@@ -570,6 +570,9 @@ impl TakeWriter {
 
     /// Add this take's channels of `block`, which starts at frame `from` of its file, to its live take.
     fn summarize(&self, block: &[f32], channels: usize, from: u64) {
+        // Tests: a bug here, which panics in a release build too.
+        #[cfg(test)]
+        assert!(self.before < u64::MAX, "a bug in the take writer");
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         for (f, n) in block.chunks_exact(channels).zip(self.before + from..) {
             let at = (n / LIVE_BLOCK as u64) as usize;
@@ -991,7 +994,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Gtr_01.wav");
         let mut take = TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
-        // The live take can't count on from here.
+        // What `summarize` panics at in tests.
         take.before = u64::MAX;
         let shared = Shared::new(CaptureRing::new(1 << 12));
         shared.armed.store(true, Ordering::Release);
