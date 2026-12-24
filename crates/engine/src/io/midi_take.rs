@@ -4,7 +4,7 @@ use super::{Clip, Engine, Range, Samples, Session, TrackId, TrackKind};
 use soundcraft_midi::ops::QuantizeOptions;
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
 use soundcraft_model::{ClipId, MidiInput, Route};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A MIDI message played during a record pass, at its timeline position; or, with the status
 /// [`MidiTakeEvent::LOST`], the point where the input queues dropped events; or, with
@@ -227,6 +227,10 @@ fn recorded_sequence(
     for (key, open) in down {
         close(&mut seq, key, open, stop_at.map_or(end_tick, tick), 64, round, stop_at.unwrap_or(range.end));
     }
+    // Everything played before the transport starts is at the start of the pass. A key tapped there
+    // and pressed again would end its own longer note a tick later: that one stands for both.
+    let longer: HashSet<_> = seq.notes.iter().filter(|n| n.length > 1).map(|n| (n.channel, n.pitch, n.start)).collect();
+    seq.notes.retain(|n| n.length > 1 || !longer.contains(&(n.channel, n.pitch, n.start)));
     seq.sort();
     seq
 }
@@ -680,7 +684,12 @@ mod tests {
         let s = Session::default();
         let range = Range::new(0, 96_000);
         let q = 24_000;
-        let cases: [(&str, Vec<MidiTakeEvent>, Vec<(u8, u8, i64, i64, u8, u8)>); 7] = [
+        let cases: [(&str, Vec<MidiTakeEvent>, Vec<(u8, u8, i64, i64, u8, u8)>); 8] = [
+            (
+                "tapped and then held before the transport starts: the held note, which the tap would cut off",
+                vec![ev(0, 0, 0x90, 60, 90), ev(0, 0, 0x80, 60, 0), ev(0, 0, 0x90, 60, 100), ev(q, 0, 0x80, 60, 10)],
+                vec![(0, 60, 0, 960, 100, 10)],
+            ),
             (
                 "the same key again without a release: the first note ends where the second starts",
                 vec![ev(0, 0, 0x90, 60, 100), ev(q, 0, 0x90, 60, 90), ev(2 * q, 0, 0x80, 60, 0)],

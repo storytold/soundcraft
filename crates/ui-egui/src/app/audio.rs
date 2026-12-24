@@ -41,6 +41,11 @@ impl SoundApp {
 
     /// Open the input device once (for recording and input monitoring) and feed the player.
     pub(super) fn ensure_input(&mut self) {
+        // A test that stands in for the input opens no real one.
+        #[cfg(test)]
+        if self.arm_in_test.is_some() {
+            return;
+        }
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }

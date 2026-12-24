@@ -2842,6 +2842,170 @@ fn what_is_played_after_record_is_in_the_take_before_the_audio_thread_hears_of_t
     assert!(rec.is_empty(), "{rec:?}");
 }
 
+/// The take of a pass begun from stop at 48 000 whose start and Play the audio thread reads late,
+/// `apart` callbacks from each other: (status, key, position).
+fn take_of_a_slow_start(apart: usize) -> Vec<(u8, u8, Samples)> {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    // The playhead was left somewhere else by an earlier playback.
+    tx.send(Cmd::Play { from: 96_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 59, 100]);
+    feed.set_clock(2_000);
+    feed.begin_pass_from(48_000);
+    // Two callbacks run before they hear of the pass.
+    feed.set_clock(3_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x80, 60, 0]);
+    feed.receive(0, &[0x90, 62, 100]);
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    for _ in 0..apart {
+        st.fill(&mut out, 2);
+        feed.receive(0, &[0x90, 64, 100]);
+    }
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.set_clock(24_000);
+    feed.receive(0, &[0x80, 62, 0]);
+    st.fill(&mut out, 2);
+    let pass = feed.end_pass();
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Recording(false, pass)).unwrap();
+    st.fill(&mut out, 2);
+    // After the pass nothing goes into its take, also with the transport stopped.
+    feed.set_clock(48_000);
+    feed.receive(0, &[0x90, 65, 100]);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    rec.iter().map(|e| (e.status, e.data1, e.at)).collect()
+}
+
+#[test]
+fn what_is_played_after_record_and_before_the_transport_starts_is_at_the_start_of_the_take() {
+    let at = 48_000;
+    for apart in [0, 1] {
+        let rec = take_of_a_slow_start(apart);
+        let (last, early) = rec.split_last().expect("the take holds the notes");
+        let mut keys = vec![(0x90, 60, at), (0x80, 60, at), (0x90, 62, at)];
+        keys.extend(std::iter::repeat_n((0x90, 64, at), apart));
+        assert_eq!(early, keys, "the key from before Record stays out, {apart} callbacks between Record and Play");
+        assert_eq!((last.0, last.1), (0x80, 62));
+        assert!(last.2 > at, "played once the transport ran: {last:?}");
+    }
+}
+
+/// Play and Stop read by one callback and the end of the pass by the next: it never ran either.
+#[test]
+fn a_pass_whose_end_is_read_a_callback_after_its_stop_never_ran() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    feed.begin_pass_from(48_000);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    let pass = feed.end_pass();
+    tx.send(Cmd::Recording(false, pass)).unwrap();
+    st.fill(&mut out, 2);
+    assert!(feed.stopped_before_it_ran());
+}
+
+#[test]
+fn a_pass_stopped_before_the_audio_thread_heard_of_it_ends_at_its_start() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    tx.send(Cmd::Play { from: 96_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    feed.set_clock(1_000);
+    feed.begin_pass_from(48_000);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    // The key arrives after the callback has looked at the queue, with the commands waiting.
+    let keys = Arc::clone(&feed);
+    let mut once = Some(());
+    st.before_commands = Some(Box::new(move || {
+        if once.take().is_some() {
+            keys.receive(0, &[0x90, 60, 100]);
+        }
+    }));
+    let pass = feed.end_pass();
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Recording(false, pass)).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(feed.stopped_at(pass), Some(48_000), "not where the playhead stood before");
+    assert_eq!(feed.stopped_rendered_at(pass), Some(48_000), "nor how far that one had got");
+    assert!(feed.stopped_before_it_ran());
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.data1, e.at)).collect::<Vec<_>>(), [(60, 48_000)]);
+}
+
+/// The heard position is still at the start then, an output latency behind.
+#[test]
+fn a_pass_stopped_within_the_first_output_latency_has_left_its_start() {
+    let (mut st, tx, feed) = latent_keyboard_session(9_600);
+    feed.begin_pass_from(48_000);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    let pass = feed.end_pass();
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Recording(false, pass)).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(feed.stopped_at(pass), Some(48_000));
+    assert!(!feed.stopped_before_it_ran());
+}
+
+#[test]
+fn a_loss_in_a_pass_begun_from_stop_while_the_queue_is_being_read_is_in_the_take() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    feed.set_clock(1_000);
+    let ui = Arc::clone(&feed);
+    let mut once = Some(());
+    st.before_capture = Some(Box::new(move || {
+        if once.take().is_some() {
+            ui.begin_pass_from(48_000);
+            let _ = tx.send(Cmd::Recording(true, 0));
+            let _ = tx.send(Cmd::Play { from: 48_000, end: None, looped: None });
+            ui.receive(0, &[0x90, 60, 100]);
+            ui.port_lost(0);
+        }
+    }));
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let rec: Vec<_> = rec.iter().map(|e| (e.status, e.at)).collect();
+    assert_eq!(rec, [(0x90, 48_000), (midi::RecordedMidi::LOST, 48_000)], "the key ends where its keyboard went");
+}
+
+#[test]
+fn a_pass_the_old_audio_engine_never_heard_of_records_nothing_in_the_next_one() {
+    let (mut st, _tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    feed.begin_pass_from(48_000);
+    feed.end_pass();
+    feed.forgive_passes();
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert!(rec.is_empty(), "{rec:?}");
+}
+
 #[test]
 fn an_overflow_before_stop_is_in_the_take_when_the_port_closes_after_it() {
     let (mut st, tx, feed, ..) = keyboard_session();
