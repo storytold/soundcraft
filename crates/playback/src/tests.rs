@@ -1,4 +1,5 @@
 use super::*;
+use soundcraft_dsp::ParamAdmission;
 
 #[path = "../../clap-host/tests/common/mod.rs"]
 mod clap_fixture;
@@ -1392,6 +1393,71 @@ fn a_refused_state_is_kept_when_playing_gives_the_plugin_its_stored_parameters()
     assert!(side.capture_states().is_empty(), "only played");
     side.states.insert((t, 0), Box::new(|| Some(gain_state(1.5))));
     assert_eq!(side.capture_states(), vec![(t, 0, gain_state(1.5))], "the user's");
+}
+
+/// A plugin that takes this many parameter changes with one block, as a hosted one does when its queue is full.
+struct FewAtOnce {
+    plugin: Box<dyn Plugin>,
+    room: usize,
+    queue: Vec<(String, f32)>,
+    blocks: usize,
+}
+
+impl Plugin for FewAtOnce {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.plugin.info()
+    }
+    fn prepare(&mut self, rate: f32, block: usize, channels: usize) {
+        self.plugin.prepare(rate, block, channels);
+    }
+    fn reset(&mut self) {
+        self.plugin.reset();
+    }
+    fn set_param(&mut self, id: &str, value: f32) -> bool {
+        self.admit_param(id, value) == ParamAdmission::Accepted
+    }
+    fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        if self.param(id).is_none() {
+            return ParamAdmission::Rejected;
+        }
+        if self.queue.len() == self.room {
+            return ParamAdmission::Retry;
+        }
+        self.queue.push((id.to_string(), value));
+        ParamAdmission::Accepted
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.plugin.param(id)
+    }
+    fn process(&mut self, _: &mut [Vec<f32>], _: usize) {
+        self.blocks += 1;
+        assert!(self.blocks < 10, "one block after another, for ever");
+        for (id, value) in self.queue.drain(..) {
+            self.plugin.set_param(&id, value);
+        }
+    }
+}
+
+/// What came with a later block looked like the user's work, and the next save replaced the stored state. A big synth
+/// reports hundreds of parameters when a preset is picked in its window.
+#[test]
+fn a_plugin_that_refused_its_state_gets_all_stored_parameters_when_one_block_takes_only_some() {
+    use soundcraft_model::Insert;
+    // With no room at all it gets none, and is not asked for ever.
+    for room in [0, 1, 2] {
+        let (_, audio, _tx) = tone_session();
+        let mut s = (*audio.session).clone();
+        let mut ins = Insert::new("compressor");
+        let stored = [("threshold", -30.0), ("ratio", 7.0), ("attack", 20.0)];
+        ins.params.extend(stored.map(|(id, value)| (id.to_string(), value)));
+        ins.params.insert("of an older version".into(), 1.0);
+        s.tracks[0].mixer.inserts[0] = Some(ins);
+        let spec = soundcraft_mix::InstanceSpec { track: s.tracks[0].id, slot: 0, id: "compressor".into(), ch: 2, state: None, impulse: None };
+        let mut plugin = FewAtOnce { plugin: soundcraft_dsp::create("compressor").unwrap(), room, queue: Vec::new(), blocks: 0 };
+        callback::play_stored_params(&mut plugin, &s, &spec);
+        let has = stored.iter().filter(|(id, value)| plugin.param(id) == Some(*value)).count();
+        assert_eq!(has, if room == 0 { 0 } else { stored.len() }, "{room} at once");
+    }
 }
 
 /// FredApps' case on #659: a slot's instance held state A, was edited to B (read back and stored),

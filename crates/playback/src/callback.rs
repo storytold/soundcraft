@@ -5,6 +5,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
+use soundcraft_dsp::ParamAdmission;
 use soundcraft_dsp::offline::LiveKernel;
 use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
 use soundcraft_model::{TrackKind, TrackPlugins};
@@ -1520,16 +1521,19 @@ pub(crate) enum Refused {
 }
 
 /// Gives a plugin that refused its stored state the parameters stored beside it, before the audio thread has it. CLAP and
-/// VST3 plugins take them with a block only. So its state is the one it plays with before its editor can open, and any
-/// other state after that is the user's work.
-fn play_stored_params(plugin: &mut dyn Plugin, s: &Session, spec: &soundcraft_mix::InstanceSpec) {
+/// VST3 plugins take them with a block only, and only so many with one. So its state is the one it plays with before its
+/// editor can open, and any other state after that is the user's work.
+pub(crate) fn play_stored_params(plugin: &mut dyn Plugin, s: &Session, spec: &soundcraft_mix::InstanceSpec) {
     let slot = u8::try_from(spec.slot).unwrap_or(soundcraft_model::INSTRUMENT_AUTO_SLOT);
-    if let Some(ins) = s.track(spec.track).and_then(|t| t.plugin_at(slot)) {
-        for (id, value) in &ins.params {
-            plugin.set_param(id, *value);
+    let mut left: Vec<_> = s.track(spec.track).and_then(|t| t.plugin_at(slot)).into_iter().flat_map(|ins| &ins.params).collect();
+    loop {
+        let before = left.len();
+        left.retain(|(id, value)| plugin.admit_param(id, **value) == ParamAdmission::Retry);
+        plugin.process(&mut vec![vec![0.0; BLOCK]; spec.ch], BLOCK);
+        if left.is_empty() || left.len() == before {
+            break; // It has them all, or takes no more of them.
         }
     }
-    plugin.process(&mut vec![vec![0.0; BLOCK]; spec.ch], BLOCK);
 }
 
 /// UI-thread bookkeeping of the third-party instances the audio thread holds.
