@@ -1106,7 +1106,11 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         cached
     };
     // Instantiate once to learn the parameters (VST3 exposes them only on a live controller).
-    let built = instantiate_raw(id).map(|(_, info)| info);
+    let built = instantiate_raw(id).map(|(inst, info)| {
+        // It may have posted messages as it started: it waits like any other copy.
+        drop(crate::ffi::Hosted::new(inst));
+        info
+    });
     keep_provisional_on_failure(&mut registry().lock().unwrap_or_else(PoisonError::into_inner), id, cached, built)
 }
 

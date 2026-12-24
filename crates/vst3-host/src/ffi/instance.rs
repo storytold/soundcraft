@@ -596,7 +596,7 @@ const MAX_WAITING: usize = 256;
 
 struct Dropped {
     inst: Instance,
-    /// Dropped on the UI thread, in this one of its [`ROUNDS`] (0: on another thread, so it goes the next time).
+    /// Dropped in this one of the UI thread's [`ROUNDS`] (0: before the first, so it goes the next time).
     round: u64,
 }
 
@@ -675,14 +675,15 @@ impl Drop for Hosted {
         let inst = unsafe { ManuallyDrop::take(&mut self.inst) };
         // Messages that a plugin posted to a window of its own are delivered between two frames. Those still on their way
         // to the copy a bounce just used would find it gone, and take the app down.
-        let round = if super::window::on_main_thread() { ROUNDS.load(Ordering::Relaxed) } else { 0 };
-        let waits = if super::window::on_main_thread() { round > 0 && !inst.editor.has_window() } else { true };
+        let here = super::window::on_main_thread();
+        let round = ROUNDS.load(Ordering::Relaxed);
+        let waits = !here || (round > 0 && !inst.editor.has_window());
         // (else it goes here and now)
         if waits && inst.editor.leave_for_main(self.made_on_ui) {
             let mut list = dropped();
             list.push(Dropped { inst, round });
             // The one that has waited longest goes now, as it did before any waited.
-            let over = round > 0 && list.len() > MAX_WAITING;
+            let over = here && round > 0 && list.len() > MAX_WAITING;
             let oldest = over.then(|| list.iter().position(|d| d.round > 0 && !d.inst.editor.busy())).flatten().map(|i| list.remove(i));
             // Not under the lock: a plugin may take its time.
             drop(list);

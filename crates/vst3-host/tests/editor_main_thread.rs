@@ -89,6 +89,8 @@ fn a_plugin_dropped_on_another_thread_goes_on_this_one(gain: &str) {
             soundcraft_vst3_host::shutdown();
         } else {
             soundcraft_vst3_host::release_dropped();
+            assert!(!end(common::take_fixture_calls()), "what it posted just before is delivered first");
+            soundcraft_vst3_host::release_dropped();
         }
         assert!(end(common::take_fixture_calls()), "stopped here, at exit: {at_exit}");
     }
