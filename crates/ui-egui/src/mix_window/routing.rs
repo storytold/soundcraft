@@ -203,7 +203,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
             assign_route(app, ui, id, input, value);
             ui.close();
         } else if let Some((destination, _)) = picked.and_then(|i| tracks.get(i.checked_sub(visible.len())?)) {
-            let _ = app.run("track.route_to_track", json!({"track": id.0, "destination": destination.0}));
+            assign_to_track(app, ui, id, *destination);
             ui.close();
         }
         ui.separator();
@@ -250,7 +250,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         return;
     }
     if !input && let Some(destination) = track_submenu(app, ui, id) {
-        let _ = app.run("track.route_to_track", json!({"track": id.0, "destination": destination.0}));
+        assign_to_track(app, ui, id, destination);
         ui.close();
     }
     if ui.button(crate::localization::text("new bus...")).clicked() {
@@ -328,6 +328,30 @@ fn assign_route(app: &mut SoundApp, ui: &Ui, id: TrackId, input: bool, value: &s
     }
 }
 
+/// Routes the clicked track's output into the track `destination` through a bus, or that of more tracks by the keys
+/// held, as [`assign_route`] does for a bus.
+fn assign_to_track(app: &mut SoundApp, ui: &Ui, id: TrackId, destination: TrackId) {
+    let reach = route_reach(ui.input(|i| i.modifiers)).0;
+    let reached = track_targets(app.engine.session(), id, reach, destination);
+    let ids: Vec<u64> = reached.tracks.iter().map(|t| t.0).collect();
+    match app.run("track.route_to_track", json!({"tracks": ids, "destination": destination.0})) {
+        Ok(_) if reach == Reach::One => {}
+        Ok(_) => {
+            app.ui.status = route_summary(false, &reached, None);
+            app.ui.announcement = app.ui.status.clone();
+            app.ui.announcements += 1;
+        }
+        Err(e) => app.ui.status = crate::localization::error_text(&e),
+    }
+}
+
+/// The tracks whose outputs a pick of the track `destination` reaches: those a bus would go to, but for the tracks it
+/// already feeds, and itself.
+fn track_targets(s: &Session, clicked: TrackId, reach: Reach, destination: TrackId) -> Reached {
+    let looped = s.tracks.iter().map(|t| t.id).filter(|t| soundcraft_engine::cmd::route_to_track_refusal(s, *t, destination).is_some());
+    targets(s, clicked, reach, false, "", false, &looped.collect())
+}
+
 /// Whether `value` picks a hardware input: a bus may have a name like "In 3" too.
 fn is_hardware_input(s: &Session, input: bool, value: &str) -> bool {
     input && value.starts_with("In ") && s.bus_by_name(value).is_none()
@@ -362,16 +386,25 @@ struct Reached {
 /// The tracks a pick reaches. The clicked track always takes the pick and comes first, as a new bus
 /// takes the format of the first track; the others follow in session order:
 /// - a hardware input goes to audio tracks and a bus to aux tracks, the kinds that play them;
-///   "none" goes to both. An output also goes to instrument tracks and routing folders. A folder's
-///   input stays: it is the bus its members play into, and another would silence them;
+///   "none" goes to both. An output also goes to instrument tracks, MIDI tracks that play an instrument
+///   and routing folders. A folder's input stays: it is the bus its members play into, and another
+///   would silence them;
 /// - a bus skips the tracks it would feed back into, directly or through other tracks;
 /// - inputs counting up go on from the clicked track to the audio tracks below it; those above keep theirs,
 ///   and so do those out of view, so that the next track in view gets the next input.
 fn route_targets(s: &Session, clicked: TrackId, reach: Reach, input: bool, value: &str, count_up: bool) -> Reached {
+    let looped = s.bus_by_name(value).map(|b| tracks_in_loop(s, b.id, input)).unwrap_or_default();
+    targets(s, clicked, reach, input, value, count_up, &looped)
+}
+
+/// [`route_targets`], given the tracks the pick would feed back into.
+fn targets(s: &Session, clicked: TrackId, reach: Reach, input: bool, value: &str, count_up: bool, looped: &HashSet<TrackId>) -> Reached {
     let hardware = is_hardware_input(s, input, value);
     let from_bus = input && !hardware && !value.eq_ignore_ascii_case("none");
-    let looped = s.bus_by_name(value).map(|b| tracks_in_loop(s, b.id, input)).unwrap_or_default();
     let mut reached = Reached { tracks: vec![clicked], ..Reached::default() };
+    if reach == Reach::One {
+        return reached;
+    }
     let from = if count_up { s.tracks.iter().position(|t| t.id == clicked).unwrap_or(0) } else { 0 };
     if reach == Reach::Selected {
         reached.above = s.tracks.iter().take(from).filter(|t| s.edit.selected_tracks.contains(&t.id)).count();
@@ -384,7 +417,8 @@ fn route_targets(s: &Session, clicked: TrackId, reach: Reach, input: bool, value
             TrackKind::Audio => !from_bus,
             TrackKind::Aux => !hardware,
             TrackKind::Instrument | TrackKind::Folder => !input,
-            TrackKind::Master | TrackKind::Midi | TrackKind::Vca | TrackKind::Video => false,
+            TrackKind::Midi => !input && t.instrument.is_some(),
+            TrackKind::Master | TrackKind::Vca | TrackKind::Video => false,
         };
         if !takes {
             reached.unfit += usize::from(reach == Reach::Selected);
@@ -592,6 +626,50 @@ mod route_target_tests {
         let verb = app.engine.session().track_by_name("Verb").unwrap().id.0;
         app.run("mix.send", json!({"track": verb, "slot": 0, "bus": "Late"})).unwrap();
         assert_eq!(reached(&app, "Gtr", Reach::All, false, "Send", false).1.loops, 2);
+    }
+
+    #[test]
+    fn a_midi_track_takes_an_output_once_it_plays_an_instrument() {
+        let mut app = app();
+        add(&mut app, "Lead", "midi");
+        let all = |app: &SoundApp, input, value| reached(app, "Vox", Reach::All, input, value, false).0.contains(&"Lead".to_string());
+        assert!(!all(&app, false, "main"), "it makes no sound of its own");
+        let lead = app.engine.session().track_by_name("Lead").unwrap().id.0;
+        app.run("mix.instrument", json!({"track": lead, "plugin": "subtractive_synth"})).unwrap();
+        assert!(all(&app, false, "main"));
+        assert!(!all(&app, true, "In 2"), "its input is a MIDI device");
+    }
+
+    /// Verb feeds Echo, so Verb can take the tracks and Echo can't be sent back into it.
+    #[test]
+    fn a_track_picked_as_the_output_takes_every_track_the_keys_reach() {
+        let mut app = app();
+        add(&mut app, "Echo", "aux");
+        set(&mut app, "Verb", "output", "Late");
+        set(&mut app, "Echo", "input", "Late");
+        let id = |app: &SoundApp, name: &str| app.engine.session().track_by_name(name).unwrap().id;
+        let (vox, bass, verb) = (id(&app, "Vox"), id(&app, "Bass"), id(&app, "Verb"));
+        let output = |app: &SoundApp, t: TrackId| app.engine.session().track(t).unwrap().mixer.output.clone();
+        let pick = |app: &mut SoundApp, modifiers: Modifiers| {
+            let raw = egui::RawInput { events: vec![egui::Event::ModifiersChanged(modifiers)], ..Default::default() };
+            let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
+            ctx.run_ui(raw, |ui| assign_to_track(app, ui, vox, verb)).textures_delta.clear();
+        };
+        app.engine.session_mut().edit.selected_tracks = vec![vox, bass, verb];
+        let (main, steps) = (output(&app, bass), app.engine.undo_history().len());
+        pick(&mut app, Modifiers::NONE);
+        assert_eq!(output(&app, bass), main, "a plain click routes the clicked track alone");
+        app.run("edit.undo", json!({})).unwrap();
+        pick(&mut app, Modifiers::ALT | Modifiers::SHIFT);
+        let bus = app.engine.session().track(verb).unwrap().mixer.input.clone();
+        assert_eq!((output(&app, vox), output(&app, bass)), (bus.clone(), bus.clone()));
+        assert_ne!(output(&app, id(&app, "Gtr")), bus, "Gtr isn't selected");
+        assert_eq!(app.ui.status, "Set the output of 2 tracks; 1 skipped: the bus would feed back into itself");
+        assert_eq!(app.engine.undo_history().len(), steps + 1);
+        // All tracks: Echo hears Verb, so only one way round.
+        assert_eq!(track_targets(app.engine.session(), vox, Reach::All, id(&app, "Echo")).loops, 1);
+        assert_eq!(track_targets(app.engine.session(), vox, Reach::All, verb).loops, 2);
     }
 
     #[test]
