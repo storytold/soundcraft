@@ -191,6 +191,14 @@ impl SoundApp {
         }
     }
 
+    /// Undo took the pass back: a parameter is written again only once it is grabbed again.
+    pub(crate) fn rest_params(&mut self) {
+        self.touched_params.retain(|_, p| p.held);
+        for p in self.touched_params.values_mut() {
+            (p.fresh, p.grabbed, p.latched, p.muted) = (false, false, false, true);
+        }
+    }
+
     /// Whether the pass wrote a plugin lane, so Stop has it to finish.
     pub(crate) fn params_written(&self) -> bool {
         self.touched_params.values().any(|p| p.latched)
@@ -679,6 +687,78 @@ mod tests {
         frames(&mut app, 20);
         stop(&mut app);
         assert!(lane(&app, kick, THRESHOLD).unwrap().points.iter().all(|p| p.value != -5.0));
+    }
+
+    /// Undo while the pass still runs takes a knob's ride back for good, and Redo brings it back whole.
+    #[test]
+    fn undo_during_the_pass_takes_the_knobs_ride_back() {
+        for (mode, held) in [("touch", true), ("latch", true), ("latch", false), ("write", true), ("write", false)] {
+            let (mut app, kick, sec) = playing(mode);
+            // Undo may ask the plugin first. Without a player, that would look like a closed editor, which holds nothing.
+            app.editor_poll_fixture = Some(Box::new(|_| (Vec::new(), Vec::new(), Vec::new())));
+            let before = lane(&app, kick, THRESHOLD);
+            frames(&mut app, 20);
+            let grabbed = app.engine.transport.position;
+            turn(&mut app, kick, -20.0, true);
+            frames(&mut app, 4);
+            turn(&mut app, kick, -20.0, held);
+            frames(&mut app, 4);
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(lane(&app, kick, THRESHOLD), before, "{mode}, held {held}");
+            if held {
+                turn(&mut app, kick, -20.0, true);
+            }
+            frames(&mut app, 20);
+            if held {
+                assert_eq!(lane(&app, kick, THRESHOLD), before, "{mode}: still held from before the Undo");
+                turn(&mut app, kick, -20.0, false);
+                frames(&mut app, 2);
+            }
+            let again = app.engine.transport.position;
+            turn(&mut app, kick, -5.0, true);
+            frames(&mut app, 10);
+            assert_eq!(at(&app, kick, grabbed + sec / 10), OLD, "{mode}, held {held}");
+            assert_eq!(at(&app, kick, again), OLD, "{mode}, held {held}");
+            assert_eq!(at(&app, kick, app.engine.transport.position), -5.0, "{mode}, held {held}: grabbed again");
+            stop(&mut app);
+        }
+    }
+
+    /// The delay before a ridden plugin changes, and another edit comes before the pass writes again.
+    #[test]
+    fn a_ride_closed_by_an_edit_follows_a_changed_delay() {
+        for (first, then) in [(0, 4), (4, 0), (4, 8)] {
+            let (mut app, kick, sec) = playing("latch");
+            for i in 1..160 {
+                app.run("automation.set_point", json!({"track": kick.0, "param": THRESHOLD, "at": i * sec / 10, "value": OLD})).unwrap();
+            }
+            let late = |d: Samples| if d == 0 { 0 } else { sec / d };
+            app.meter_snapshot.tracks.entry(kick).or_default().late.inserts[1] = late(first);
+            let grabbed = app.engine.transport.position;
+            turn(&mut app, kick, -20.0, true);
+            frames(&mut app, 20);
+            app.meter_snapshot.tracks.entry(kick).or_default().late.inserts[1] = late(then);
+            let end = app.engine.transport.position - late(then);
+            app.run("mix.mute", json!({"track": "Snare", "value": true})).unwrap();
+            for pos in (grabbed - late(first) + sec / 10..end + sec).step_by(701) {
+                assert_eq!(at(&app, kick, pos), if pos <= end { -20.0 } else { OLD }, "{first} to {then}: {} after the edit", pos - end);
+            }
+        }
+    }
+
+    /// The copy gets the ride as it would be after Stop: nothing of the pass finishes it later.
+    #[test]
+    fn a_plugin_copied_during_a_ride_takes_a_finished_curve_along() {
+        let (mut app, kick, sec) = playing("latch");
+        turn(&mut app, kick, -20.0, true);
+        frames(&mut app, 10);
+        app.run("mix.insert_transfer", json!({"track": kick.0, "slot": 1, "to_track": kick.0, "to_slot": 3, "copy": true})).unwrap();
+        let copied = app.engine.transport.position;
+        frames(&mut app, 10);
+        stop(&mut app);
+        let copy = lane(&app, kick, "plugin:d:threshold").unwrap();
+        assert_eq!([copy.value_at(copied, 0.0), copy.value_at(copied + 1, 0.0), copy.value_at(copied + sec, 0.0)], [-20.0, OLD, OLD]);
+        assert_eq!(at(&app, kick, copied + 1), -20.0, "the ride itself goes on");
     }
 
     /// The wrap is seen in the same frame as the move: nothing of that hold is from the old round.

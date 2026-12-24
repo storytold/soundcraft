@@ -440,6 +440,10 @@ pub(crate) struct WritePass {
     /// The pass has written a point: the pass and what is dragged during it stay one undo step
     /// until Stop, through rounds where nothing is touched.
     pub(crate) wrote: bool,
+    /// Undo took back what the pass wrote: until Stop, these tracks, which were in Write then, write a
+    /// fader only once it is touched again, or Undo wouldn't last there. One put in another mode is
+    /// taken off, so choosing Write again writes at once. `None` without such an Undo.
+    pub(crate) resting: Option<std::collections::HashSet<TrackId>>,
 }
 
 /// What an automation pass holds for one send: its entries in [`WritePass`] and whether Latch has it touched.
