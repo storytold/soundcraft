@@ -267,6 +267,46 @@ fn a_copied_ride_reaches_its_last_value_at_a_faster_tempo() {
     assert!((volume.value_at(copy.end - 1, 0.0) - -3.0).abs() < 0.1);
 }
 
+/// At a faster tempo a pasted clip gets shorter. The curve behind it, past the end of the selection that the paste leaves,
+/// stays as it was.
+#[test]
+fn a_paste_at_a_faster_tempo_leaves_the_curve_behind_it_alone() {
+    let (mut e, _) = two_bars(false);
+    e.execute("event.tempo", &json!({"bpm": 240, "at": SLOW})).unwrap();
+    e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+    let after = SLOW + 3 * SECOND / 2;
+    for (at, db) in [(0, -12.0), (2 * SECOND - 1, -3.0), (after, -20.0), (after + 1_000, -9.0)] {
+        e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+    }
+    e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 2 * SECOND})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+    assert!(e.session().edit.selection.end < after, "{:?}", e.session().edit.selection);
+    let track = e.session().track_by_name("Keys").unwrap();
+    let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+    assert!((volume.value_at(after, 0.0) - -20.0).abs() < 0.1, "{:?}", volume.points);
+}
+
+/// A clip copied to a slower tempo gets longer. A locked clip that it reaches there stays, and keeps its automation.
+#[test]
+fn a_copy_that_reaches_a_locked_clip_leaves_that_clips_automation() {
+    let (mut e, [first, _]) = two_bars(false);
+    e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+    let held = SLOW + 3 * SECOND;
+    e.execute("midi.new_clip", &json!({"track": "Keys", "start": held, "length": SECOND})).unwrap();
+    let locked = json!(clips(&e, held)[0].id);
+    for (at, db) in [(0, -12.0), (2 * SECOND - 1, -3.0), (held, -20.0), (held + SECOND - 1, -9.0)] {
+        e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+    }
+    e.execute("clip.edit_lock", &json!({"clips": [locked]})).unwrap();
+    e.execute("edit.move_clips", &json!({"clips": [first], "to": SLOW, "copy": true})).unwrap();
+    let track = e.session().track_by_name("Keys").unwrap();
+    let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+    assert!((volume.value_at(SLOW, 0.0) - -12.0).abs() < 0.1, "the copy brings its own: {:?}", volume.points);
+    for (at, db) in [(held, -20.0), (held + SECOND - 1, -9.0)] {
+        assert!((volume.value_at(at, 0.0) - db).abs() < 0.1, "{:?}", volume.points);
+    }
+}
+
 /// Nudge doesn't close gaps, in Shuffle either, so the clip fits the tempo there as in the other modes.
 #[test]
 fn a_midi_clip_nudged_in_shuffle_keeps_its_notes_at_a_slower_tempo() {
