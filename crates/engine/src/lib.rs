@@ -10,6 +10,7 @@ mod audition;
 pub mod autosave;
 pub mod catalog;
 pub mod catalog_more;
+mod clip_effects;
 pub mod clip_group_file;
 pub mod cmd;
 pub mod demo;
@@ -67,6 +68,7 @@ pub(crate) fn plugin_sources(t: &Track) -> impl Iterator<Item = soundcraft_model
     track_plugins(t).filter_map(|plugin| plugin.sample)
 }
 
+pub use clip_effects::ClipEffects;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use soundcraft_model as model;
 pub use soundcraft_model::{LivePlugins, LiveSlot};
@@ -195,6 +197,8 @@ pub struct Clipboard {
     /// Visible duration at copy time. An ordinary paste keeps the underlying clip's trim handles,
     /// whereas merging materializes only its selected MIDI events, even after a tempo change.
     pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
+    /// The Clip Effects of the copied clips that have any, as they were at the copy.
+    pub effects: std::collections::BTreeMap<soundcraft_model::ClipId, ClipEffects>,
     pub automation: Vec<Vec<soundcraft_model::AutomationLane>>,
     /// Per track, the curve of each lane with breakpoints as it played over the copied range, its
     /// edge values included (Cut and Copy only). Automation Follows Edit pastes it outside Shuffle;
@@ -285,6 +289,10 @@ impl Clipboard {
     /// Store one track of range-relative clips and capture the source tempo before a paste.
     pub(crate) fn push_clips(&mut self, session: &Session, range_start: Samples, clips: Vec<Clip>) {
         for clip in &clips {
+            let effects = ClipEffects::of(session, clip.id);
+            if effects != ClipEffects::default() {
+                self.effects.insert(clip.id, effects);
+            }
             if matches!(clip.content, soundcraft_model::ClipContent::Midi { .. }) {
                 let start = range_start.saturating_add(clip.start);
                 let end = start.saturating_add(clip.length);
@@ -293,6 +301,15 @@ impl Clipboard {
             }
         }
         self.tracks.push(clips);
+    }
+
+    /// Give each clip of `s` pasted from one of `copied` the Clip Effects that one was copied with.
+    pub(crate) fn give_effects(&self, s: &mut Session, copied: &[Clip], pasted: &[soundcraft_model::ClipId]) {
+        for (clip, new) in copied.iter().zip(pasted) {
+            if let Some(effects) = self.effects.get(&clip.id) {
+                effects.give(s, *new);
+            }
+        }
     }
 
     /// An empty clipboard for material copied from `range`.
@@ -599,6 +616,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
+    movie: Option<MovieOffer>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
     live_plugins: Option<Box<dyn LivePlugins>>,
     /// Whether a command may load a temporary plugin instance to read parameter text (see
@@ -719,6 +738,24 @@ pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.transport.counters", true);
 }
 
+/// The movie handed over with [`Engine::offer_movie`].
+enum MovieOffer {
+    Waiting(Box<io::PreparedMovie>),
+    /// `file.import_video` did not place it: it is not of the file the command named, as that file is now.
+    Refused,
+}
+
+/// How `file.import_video` gets its movie ([`Engine::take_movie`]).
+pub(crate) enum OfferedMovie {
+    /// Handed over, and prepared from the file as it still is: placed.
+    Ready(Box<io::PreparedMovie>),
+    /// Handed over, but for another rate, from another file or from a version of it that is gone: refused. The
+    /// command runs on the UI thread then, and reads nothing.
+    Stale,
+    /// Nothing was handed over (the CLI, MCP, a script): the command reads the file itself.
+    None,
+}
+
 impl Engine {
     pub fn new(mut session: Session) -> Self {
         install_panic_hook();
@@ -780,6 +817,7 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            movie: None,
             live_plugins: None,
             temporary_plugins: true,
             serial: next_session_serial(),
@@ -862,9 +900,42 @@ impl Engine {
         self.refreshed.take()
     }
 
-    /// Drops audio offered for imports that never ran (the command failed or was not sent).
+    /// Drops what was offered for imports that never ran (the command failed or was not sent).
     pub fn drop_offered_imports(&mut self) {
         self.imports.clear();
+        self.movie = None;
+    }
+
+    /// Hands over a movie [`io::prepare_movie`] read off the UI thread. Until it is placed or dropped
+    /// ([`Engine::drop_offered_imports`]), `file.import_video` only places: this movie, if it was prepared at the
+    /// session's rate from the file the command names and that file was not written since, or none. Whatever the
+    /// path names by then, no file is read. The command still checks the path may be read.
+    pub fn offer_movie(&mut self, m: io::PreparedMovie) {
+        self.movie = Some(MovieOffer::Waiting(Box::new(m)));
+    }
+
+    /// The movie handed over, if it is of the file at `path` as that is now. One that is not stays refused until it
+    /// is dropped, so that a command which finds nothing to place never takes the call for a direct one.
+    pub(crate) fn take_movie(&mut self, path: &std::path::Path) -> OfferedMovie {
+        match self.movie.take() {
+            None => OfferedMovie::None,
+            // The clip plays the picture from the file: a movie read from another version of it is not placed.
+            Some(MovieOffer::Waiting(movie))
+                if movie.rate == self.session().sample_rate.hz() && movie.key == io::file_key(path) && movie.read_from_the_file_as_it_is(path) =>
+            {
+                OfferedMovie::Ready(movie)
+            }
+            Some(_) => {
+                self.movie = Some(MovieOffer::Refused);
+                OfferedMovie::Stale
+            }
+        }
+    }
+
+    /// Whether `file.import_video` refused the movie handed over, because the file is another one than was read or
+    /// was written since. The app then reads the file again on its worker.
+    pub fn offered_movie_was_refused(&self) -> bool {
+        matches!(self.movie, Some(MovieOffer::Refused))
     }
 
     /// The offered audio of the file at `path`, if it was decoded for the session's current rate
@@ -1190,7 +1261,7 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode, view, Options settings and live input flags.
+    /// Restore the previous document while retaining current edit mode, tool, view, Options settings and live input flags.
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
@@ -1214,7 +1285,7 @@ impl Engine {
         true
     }
 
-    /// Restore the next document while retaining current edit mode, view, Options settings and live input flags.
+    /// Restore the next document while retaining current edit mode, tool, view, Options settings and live input flags.
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
@@ -1236,21 +1307,21 @@ impl Engine {
         true
     }
 
-    /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all), nor the
-    /// MIDI Editor's view, tool and the other tracks it shows.
+    /// Undo and Redo never change the Edit tool, the Edit mode or its settings (Shuffle Lock above all),
+    /// nor the MIDI Editor's view, tool and the other tracks it shows.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
         let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID];
         let values = cmd::MIDI_EDITOR_KEPT_BY_UNDO;
         let reference = cmd::midi_reference_kept_by_undo(from, &self.doc);
         let ed = &self.doc.edit;
-        if ed.edit_mode != from.edit.edit_mode
+        if (ed.tool, ed.edit_mode) != (from.edit.tool, from.edit.edit_mode)
             || flags.iter().any(|f| ed.flag(f) != from.edit.flag(f))
             || values.iter().any(|k| ed.values.get(*k) != from.edit.values.get(*k))
             || !reference.is_empty()
         {
             let ed = &mut Arc::make_mut(&mut self.doc).edit;
-            ed.edit_mode = from.edit.edit_mode;
+            (ed.tool, ed.edit_mode) = (from.edit.tool, from.edit.edit_mode);
             for f in flags {
                 ed.set_flag(f, from.edit.flag(f));
             }
@@ -1286,18 +1357,34 @@ impl Engine {
         (want, current)
     }
 
-    /// Undo and Redo revert edits, not the view: the horizontal zoom, the scroll and Zoom Toggle
-    /// (with the heights it fitted, which live outside the document) stay as they are now. Track
-    /// heights, the waveform zoom and zoom presets follow the restored document.
+    /// Undo and Redo revert edits, not the view: the horizontal zoom, the scroll, Zoom Toggle (with
+    /// the heights it fitted, which live outside the document) and what the `view.*` commands
+    /// without an undo step set stay as they are now. Track heights, the waveform zoom and zoom
+    /// presets follow the restored document.
     fn keep_view(&mut self, from: &Session) {
+        /// How the flags of the View menu's switches start.
+        const SWITCHES: [&str; 4] = ["view.", "edit_view.", "expanded_send.", "waveform."];
+        let is_switch = |flag: &String| SWITCHES.iter().any(|start| flag.starts_with(start));
         let (now, then) = (&from.edit, &self.doc.edit);
-        if now.zoom.samples_per_px == then.zoom.samples_per_px && now.zoom.scroll == then.zoom.scroll && now.zoom_toggle == then.zoom_toggle {
-            return;
+        let want = soundcraft_model::EditState {
+            zoom: ZoomState { samples_per_px: now.zoom.samples_per_px, scroll: now.zoom.scroll, ..then.zoom },
+            zoom_toggle: now.zoom_toggle.clone(),
+            rulers: now.rulers.clone(),
+            main_counter: now.main_counter,
+            sub_counter: now.sub_counter,
+            grid: now.grid,
+            grid_lines: now.grid_lines,
+            grid_clips_markers: now.grid_clips_markers,
+            grid_follow_main: now.grid_follow_main,
+            nudge: now.nudge,
+            nudge_follow_main: now.nudge_follow_main,
+            flags: then.flags.iter().filter(|f| !is_switch(f)).chain(now.flags.iter().filter(|f| is_switch(f))).cloned().collect(),
+            ..then.clone()
+        };
+        // Copy only when some setting has to change, so shared snapshots stay shared.
+        if want != *then {
+            Arc::make_mut(&mut self.doc).edit = want;
         }
-        let ed = &mut Arc::make_mut(&mut self.doc).edit;
-        ed.zoom.samples_per_px = now.zoom.samples_per_px;
-        ed.zoom.scroll = now.zoom.scroll;
-        ed.zoom_toggle.clone_from(&now.zoom_toggle);
     }
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track
@@ -1345,6 +1432,8 @@ impl Engine {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }
+        // The clips that the edit took out leave no Clip Effects behind. Undo has them in `before`.
+        clip_effects::forget_gone(&before, &mut self.doc);
         let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
         self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, before: from, after: to, height_boundaries: Vec::new() });
         let excess = self.undo.len().saturating_sub(self.history_limit);

@@ -753,6 +753,53 @@ fn undo_and_redo_leave_the_view_alone() {
     assert_ne!(clips(&e, t), cut, "undo reverted the cut");
 }
 
+/// The View settings and the tool make no undo step, so Undo and Redo of an edit leave them as set.
+#[test]
+fn undo_and_redo_leave_the_view_settings_and_the_tool_alone() {
+    let edit = |e: &Engine| serde_json::to_value(&e.session().edit).unwrap();
+    let is_setting = |s: &&soundcraft_engine::cmd::CommandSpec| s.journal && !s.undoable && (s.id == "edit.tool" || s.id.starts_with("view."));
+    let settings: Vec<_> = soundcraft_engine::command_specs().iter().filter(is_setting).collect();
+    assert!(!settings.is_empty());
+    for spec in settings {
+        let values = match spec.id {
+            "edit.tool" => vec![json!({"tool": "pencil"})],
+            "view.ruler" => vec![json!({"ruler": "timecode"})],
+            "view.main_counter" | "view.sub_counter" => vec![json!({"format": "timecode"})],
+            "view.grid" => vec![json!({"format": "clips_markers"}), json!({"follow_main": true})],
+            "view.nudge" => vec![json!({"value": "1/16"}), json!({"follow_main": true})],
+            "view.groups_display" => vec![json!({"show": "edit"}), json!({"show": "mix"})],
+            _ => vec![json!({})],
+        };
+        // Where a new session has what the command sets, the one that sets the opposite runs first.
+        let opposite = match spec.id {
+            "view.edit_minimal" => Some("view.edit_all"),
+            "view.expanded_sends_none" => Some("view.expanded_sends_all"),
+            "view.waveform_peak" => Some("view.waveform_power"),
+            "view.zoom_toggle_cancel" => Some("view.zoom_toggle"),
+            _ => None,
+        };
+        for (value, step) in values.iter().flat_map(|v| [(v, "undo"), (v, "redo")]) {
+            let (mut e, t, _) = engine("slip");
+            run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+            if let Some(id) = opposite {
+                run(&mut e, id, json!({}));
+            }
+            run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
+            assert!(step == "undo" || e.undo());
+            let (was, clips_were) = (edit(&e), clips(&e, t));
+            run(&mut e, spec.id, value.clone());
+            let set = edit(&e);
+            assert_ne!(set, was, "{} {value} changes a setting", spec.id);
+            assert!(if step == "undo" { e.undo() } else { e.redo() });
+            assert_ne!(clips(&e, t), clips_were, "the cut moves");
+            let now = edit(&e);
+            for (k, v) in set.as_object().unwrap().iter().filter(|&(k, v)| was[k.as_str()] != *v) {
+                assert_eq!(now[k.as_str()], *v, "{k} stays as {} {value} set it, after {step}", spec.id);
+            }
+        }
+    }
+}
+
 /// The height the Edit window draws track `t` at.
 fn shown(e: &Engine, t: TrackId) -> Option<TrackHeight> {
     e.session().track(t).map(|tr| e.shown_height(tr))
