@@ -144,24 +144,26 @@ impl SoundApp {
 
     /// Why `id` can't run while a session is being opened, if it can't.
     fn refused_while_opening(&mut self, id: &str) -> Option<String> {
-        if !self.opening.busy() {
+        if !self.opening.pending() {
             return None;
         }
         // The new session would cut a take short, and a save could replace the file being read.
         // (the save before quitting goes ahead: the other session isn't opened after it)
         let quitting = self.dialogs.saves_to_quit() && !self.remote_request;
-        if id == "transport.record" || (id.starts_with("session.save") && !quitting) {
+        let save = id.starts_with("session.save");
+        if self.opening.busy() && (id == "transport.record" || (save && !quitting)) {
             self.ui.say(crate::opening::wait_for_it().into());
             return Some(self.ui.status.clone());
         }
-        // An agent's edit would land in the session about to be replaced.
+        // An agent's edit would land in the session about to be replaced, whether it asks for it or
+        // queued the input that does (a click in a dialog).
         // (some commands write to the session without an undo step)
+        let agent = self.remote_request || crate::control::gesture_pending(self);
         let writes =
             ["session.", "track.", "clip.", "mix.", "midi.", "event.", "setup.", "options.", "video."].iter().any(|group| id.starts_with(group));
-        let edits =
-            matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable || (c.journal && writes));
-        (self.remote_request && edits)
-            .then(|| "a session is being opened: wait until `ui.inspect` reports `opening` as null, or run `session.open.cancel`".into())
+        let edits = matches!(id, "edit.undo" | "edit.redo" | "mix.insert_state" | "transport.record")
+            || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable || (c.journal && writes && !save));
+        (agent && edits).then(|| "a session is being opened: wait until `ui.inspect` reports `opening` as null, or run `session.open.cancel`".into())
     }
 
     /// Stores the live settings of the plugins `id` makes again (moved, given a preset, or on a track it makes stereo).

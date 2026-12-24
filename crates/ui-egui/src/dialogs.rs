@@ -21,6 +21,7 @@ mod strip_silence;
 #[cfg(test)]
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
+pub(crate) use files::ask_before_replacing;
 pub(crate) use files::opened;
 pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, default_dir, open_pending_session, path_dialog, templates_folder};
@@ -602,6 +603,14 @@ impl Dialogs {
     /// Whether the save that is asked for is the one before quitting.
     pub(crate) fn saves_to_quit(&self) -> bool {
         self.after_save.as_ref().is_some_and(|(id, _)| id == "app.quit")
+    }
+
+    /// Closes the question about saving that `id` waits for, and lets go of `id`.
+    pub(crate) fn drop_question(&mut self, id: &str) {
+        if matches!(&self.open, Some(Dialog::SaveChanges { then }) if then.0 == id) {
+            self.open = None;
+        }
+        self.after_save.take_if(|(then, _)| then == id);
     }
 
     /// Open the dialog for a command; false when it opens none: the command has no dialog, or nothing to show in it, or
@@ -1656,7 +1665,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         if then == "app.quit" {
             crate::opening::cancel(app);
         }
-        if let Err(e) = run_then(app, &then, params) {
+        if let Err(e) = run_then(app, &then, params, true) {
             app.ui.status = crate::localization::error_text(&e);
         }
     }
@@ -1676,7 +1685,7 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
         crate::import::start(app, params);
         return d.floats();
     }
-    match run_then(app, cmd, params) {
+    match run_then(app, cmd, params, matches!(d, Dialog::SaveChanges { .. })) {
         Ok(v) => report(app, cmd, &v),
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
@@ -1704,13 +1713,13 @@ fn number_params(cmd: &str, key: &str, value: f64) -> Value {
     if key == "by_seconds" { json!({"by": {"seconds": value}}) } else { json!({key: value}) }
 }
 
-/// Runs a dialog's command, or what `SaveChanges` carries on with.
-fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
+/// Runs a dialog's command, or what `SaveChanges` carries on with (`answering`).
+fn run_then(app: &mut SoundApp, cmd: &str, params: Value, answering: bool) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
         open_pending_session(app);
         return Ok(Value::Null);
     }
-    crate::opening::run(app, cmd, params)
+    if answering { crate::opening::answer(app, cmd, params) } else { crate::opening::run(app, cmd, params) }
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).

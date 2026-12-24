@@ -351,12 +351,14 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
 /// What still works while a session is being opened: Space stops playback, and Quit asks as ever.
 fn stop_or_quit(app: &mut SoundApp, ctx: &egui::Context) {
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    // A scripted press can arrive marked as a repeat (see [`handle`]).
+    let scripted = app.scripted_key_press_indices();
     let pressed: Vec<(Key, Modifiers)> = ctx.input(|i| {
-        let press = |e: &egui::Event| match e {
-            egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
+        let press = |(index, e): (usize, &egui::Event)| match e {
+            egui::Event::Key { key, pressed: true, repeat, modifiers, .. } if !repeat || scripted.contains(&index) => Some((*key, *modifiers)),
             _ => None,
         };
-        i.events.iter().filter_map(press).collect()
+        i.events.iter().enumerate().filter_map(press).collect()
     });
     for (key, mods) in pressed {
         if key == Key::Space && mods.is_none() {

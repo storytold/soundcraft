@@ -50,8 +50,9 @@ struct Queued {
     params: Value,
     roots: Option<Roots>,
     /// The document (`SoundApp::doc_epoch`) the import was aimed at, when it names a place in it (a track a file
-    /// was dropped on): it is dropped rather than placed in a session opened meanwhile, whose tracks can have
-    /// the same ids. `None` goes to whichever session is open, as a picked file always did.
+    /// was dropped on) or waited for that session to open: it is dropped rather than placed in a session opened
+    /// meanwhile, whose tracks can have the same ids. `None` goes to whichever session is open, as a picked file
+    /// always did.
     doc: Option<u64>,
     /// The file's audio, when it was decoded already (while it hovered) but an earlier import was still running or
     /// waiting: it is placed in its turn, without reading the file again.
@@ -135,6 +136,18 @@ impl Imports {
             return true;
         }
         !self.queue.is_empty()
+    }
+
+    /// How many files wait their turn.
+    pub(crate) fn waiting(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Aims the files queued after the first `from` at the document `doc`.
+    pub(crate) fn aim_from(&mut self, from: usize, doc: u64) {
+        for job in self.queue.iter_mut().skip(from) {
+            job.doc = Some(doc);
+        }
     }
 
     /// Stops the file importing now and drops the ones waiting. A conversion stops and removes

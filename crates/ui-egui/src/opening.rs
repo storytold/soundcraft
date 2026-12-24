@@ -32,9 +32,9 @@ pub struct Opening {
     /// Files opened meanwhile (given on the command line or dropped), for after it, with the
     /// folders in force when each was asked for.
     after: Vec<(PathBuf, Option<Arc<AutomationRoots>>)>,
-    /// The session open when the last read was asked for ([`soundcraft_engine::Engine::session_serial`]):
-    /// while it still is, the files in `after` have nowhere to go.
-    leaving: u64,
+    /// The session the last read was opened as ([`soundcraft_engine::Engine::session_serial`]), for
+    /// the files in `after` to follow it into. `None` while it is read or asked about.
+    installed: Option<u64>,
     /// The session read last, while a question about the open one's changes holds it back.
     asked: Option<Asked>,
 }
@@ -52,8 +52,10 @@ struct Asked {
 
 type Stamp = (std::time::SystemTime, u64);
 
-/// When `path` last changed, and its size.
+/// When `path` last changed, and its size. A path that may not be read is not looked up: looking
+/// up a network path would contact that host.
 fn stamp(path: &Path) -> Option<Stamp> {
+    file_access::check_read(path).ok()?;
     let file = std::fs::metadata(path).ok()?;
     Some((file.modified().ok()?, file.len()))
 }
@@ -71,6 +73,8 @@ struct Job {
     progress: Arc<OpenProgress>,
     /// `None` until a cancelled read lets this one start.
     worker: Option<Worker>,
+    /// The question about the open session's changes was asked and answered: it is not asked again.
+    answered: bool,
 }
 
 impl Opening {
@@ -85,6 +89,9 @@ impl Opening {
 
     /// What `ui.inspect` reports: null, or how far the session being opened got.
     pub(crate) fn inspect(&self) -> Value {
+        if let Some(asked) = &self.asked {
+            return json!({"path": asked.path, "phase": "save_question", "files_done": null, "files": null, "progress": 1.0});
+        }
         let Some(job) = &self.job else { return Value::Null };
         let sources = job.progress.sources();
         json!({
@@ -108,6 +115,16 @@ impl Opening {
 /// Runs `id`, reading the session on a worker when it opens one. Null when it is still being read:
 /// [`step`] finishes it.
 pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
+    start_opening(app, id, params, false)
+}
+
+/// As [`run`], for what the question about the open session's changes carries on with: only this
+/// takes the session read before the question, and the folders it was asked for with.
+pub(crate) fn answer(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
+    start_opening(app, id, params, true)
+}
+
+fn start_opening(app: &mut SoundApp, id: &str, params: Value, answering: bool) -> Result<Value, String> {
     let path = match id {
         "session.open" => params.get("path").and_then(Value::as_str).map(PathBuf::from),
         "session.revert" => app.engine.path.clone().map(PathBuf::from),
@@ -120,18 +137,22 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     if crate::bounce::refuses_session_switch(app) {
         return Err(app.ui.status.clone());
     }
-    let asked = app.opening.asked.take_if(|a| a.id == id && a.path == path);
-    let now = stamp(&path);
-    let (roots, worker) = match asked {
-        Some(a) => {
-            let same = a.stamp.is_some() && a.stamp == now;
-            (a.roots, a.loaded.filter(|_| same).map(already_read))
-        }
+    let asked = app.opening.asked.take().filter(|a| answering && a.id == id && a.path == path);
+    let answered = asked.is_some();
+    // Files still waiting were for an open this one takes the place of.
+    if !answered {
+        app.opening.after.clear();
+    }
+    // An agent's click on the question lends it no folders but the agent's own: it reads afresh.
+    let (roots, held) = match asked.filter(|_| file_access::current().is_none()) {
+        Some(a) => (a.roots, a.loaded.zip(a.stamp)),
         None => (file_access::current(), None),
     };
-    app.opening.leaving = app.engine.session_serial();
-    app.opening.job =
-        Some(Job { id: id.to_owned(), params, path, stamp: now, roots, leaving: app.engine.session_arc(), progress: Arc::default(), worker });
+    let now = file_access::confine(roots.as_ref(), || stamp(&path));
+    let worker = held.filter(|(_, was)| Some(*was) == now).map(|(loaded, _)| already_read(loaded));
+    app.opening.installed = None;
+    let leaving = app.engine.session_arc();
+    app.opening.job = Some(Job { id: id.to_owned(), params, path, stamp: now, roots, leaving, progress: Arc::default(), worker, answered });
     if let Some(done) = advance(app, QUICK) {
         if done.is_err() {
             app.opening.after.clear();
@@ -177,18 +198,26 @@ pub fn step(app: &mut SoundApp) {
     }
     // (an answer that lets the session in has taken it by now)
     app.opening.asked = None;
+    let installed = app.opening.installed.take();
     if app.opening.after.is_empty() {
         return;
     }
     let after = std::mem::take(&mut app.opening.after);
     // The question was cancelled, so the new session didn't open: they were for that one too.
-    if app.engine.session_serial() == app.opening.leaving {
+    let Some(installed) = installed else {
         app.ui.say(cancelled().into());
+        return;
+    };
+    // Another session has replaced it already: they are not for that one.
+    if installed != app.engine.session_serial() {
         return;
     }
     for (path, roots) in after {
         let open = app.engine.session_serial();
+        let queued = app.imports.waiting();
         file_access::confine(roots.as_ref(), || crate::dialogs::open_path(app, &path));
+        // An import that has to wait its turn stays with this session.
+        app.imports.aim_from(queued, app.doc_epoch);
         // The rest were for a session that didn't open.
         let session = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("scraft"));
         if session && !app.opening.pending() && !asking(app) && app.engine.session_serial() == open {
@@ -218,7 +247,7 @@ fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> 
         // No thread to spare: open it on this one rather than not at all.
         None => None,
     };
-    let Job { id, params, path, stamp, roots, leaving, .. } = app.opening.job.take()?;
+    let Job { id, params, path, stamp, roots, leaving, answered, .. } = app.opening.job.take()?;
     let name = file_name(&path);
     let mut loaded = None;
     match read {
@@ -231,11 +260,14 @@ fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> 
         None => {}
     }
     // A knob still held in a plugin's own window: the session takes what it changed so far.
+    let mut unread = false;
     if !app.editor_states.is_empty() || !app.editor_instrument_params.is_empty() {
-        app.capture_plugin_states();
+        let failed = app.capture_plugin_states_checked();
+        // Its change is in no document to compare, so it is asked about all the same.
+        unread = !answered && app.editor_states.iter().any(|slot| failed.contains(slot));
     }
     // Changes made since it was asked for (by a plugin's own window, an agent) are not lost.
-    if app.engine.edited_since(&leaving) && crate::dialogs::ask_to_save(app, &id, &params) {
+    if (unread || app.engine.edited_since(&leaving)) && crate::dialogs::ask_before_replacing(app, &id, &params, unread) {
         app.opening.asked = Some(Asked { id, path, roots, loaded, stamp });
         return Some(Ok(Value::Null));
     }
@@ -248,6 +280,9 @@ fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> 
     }
     let done = file_access::confine(roots.as_ref(), || app.run(&id, params));
     app.engine.drop_offered_session();
+    if done.is_ok() {
+        app.opening.installed = Some(app.engine.session_serial());
+    }
     Some(done)
 }
 
@@ -264,11 +299,17 @@ fn spawn(engine: &soundcraft_engine::Engine, job: &Job) -> Option<Worker> {
     Some(rx)
 }
 
-/// Stops opening the session: the open one stays. False when none is being opened.
+/// Stops opening the session, also one that is read and asked about: the open one stays. False
+/// when none is being opened.
 pub fn cancel(app: &mut SoundApp) -> bool {
-    let Some(job) = app.opening.job.take() else { return false };
-    job.progress.cancel();
-    app.opening.stopping.extend(job.worker);
+    if let Some(job) = app.opening.job.take() {
+        job.progress.cancel();
+        app.opening.stopping.extend(job.worker);
+    } else if let Some(asked) = app.opening.asked.take() {
+        app.dialogs.drop_question(&asked.id);
+    } else {
+        return false;
+    }
     // They were for the session that no longer opens.
     app.opening.after.clear();
     app.ui.say(cancelled().into());
@@ -357,7 +398,6 @@ mod tests {
     /// `app` in the middle of opening `song`, read by whoever holds the sender.
     fn start(app: &mut SoundApp, song: &Path) -> Sender<Result<LoadedSession, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
-        app.opening.leaving = app.engine.session_serial();
         app.opening.job = Some(Job {
             id: "session.open".into(),
             params: json!({"path": song}),
@@ -367,6 +407,7 @@ mod tests {
             leaving: app.engine.session_arc(),
             progress: Arc::default(),
             worker: Some(rx),
+            answered: false,
         });
         tx
     }
@@ -468,7 +509,7 @@ mod tests {
         // Don't Save opens what was read, without reading it again: its audio is gone from the disk by now.
         std::fs::remove_dir_all(saved.0.join("Audio Files")).unwrap();
         app.dialogs.open = None;
-        let opened = run(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
+        let opened = answer(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
         assert_eq!(opened["missing"], json!([]));
         assert!(app.engine.session().track_by_name("Kick").is_some());
     }
@@ -491,14 +532,14 @@ mod tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         let mut app = question(AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap());
         app.dialogs.open = None;
-        let _ = run(&mut app, "session.open", json!({"path": saved.song()}));
+        let _ = answer(&mut app, "session.open", json!({"path": saved.song()}));
         settle(&mut app);
         assert!(app.engine.session().track_by_name("Mine").is_some(), "an answer let an agent out of its folders");
 
         let mut app = question(None);
         app.run("session.save", json!({"path": saved.song(), "replace": true})).unwrap();
         app.dialogs.open = None;
-        run(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
+        answer(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
         settle(&mut app);
         assert!(app.engine.session().track_by_name("Mine").is_some(), "the file from before the save was opened");
 
@@ -511,9 +552,76 @@ mod tests {
         std::fs::write(saved.song(), text.replace("\"Mine\"", "\"Theirs\"")).unwrap();
         step(&mut app);
         app.dialogs.open = None;
-        run(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
+        answer(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
         settle(&mut app);
         assert!(app.engine.session().track_by_name("Theirs").is_some(), "the file from before the other program's save was opened");
+    }
+
+    /// `app` with a change made while `saved` was read, so it asks about it before opening.
+    fn asked(saved: &Saved) -> SoundApp {
+        let mut app = app();
+        let tx = start(&mut app, &saved.song());
+        app.run("track.new", json!({"name": "Mine"})).unwrap();
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"));
+        app
+    }
+
+    /// The switch is still to come while the question is up, so agents wait, and can call it off.
+    #[test]
+    fn an_agent_cannot_edit_while_the_question_about_the_open_session_is_up() {
+        let saved = Saved::new("asked-agent");
+        let mut app = asked(&saved);
+        assert_eq!(app.opening.inspect()["phase"], "save_question");
+        app.remote_request = true;
+        for edit in ["track.new", "edit.undo", "session.new", "transport.record"] {
+            assert!(app.run(edit, json!({})).unwrap_err().contains("being opened"), "{edit}");
+        }
+        app.remote_request = false;
+        // Nor by the input it queued, which runs in a later pass.
+        app.synthetic_batch = Some(Vec::new());
+        assert!(app.run("track.new", json!({})).unwrap_err().contains("being opened"));
+        app.synthetic_batch = None;
+        app.remote_request = true;
+        assert_eq!(app.run("session.open.cancel", json!({})).unwrap()["cancelled"], true);
+        assert!(app.dialogs.open.is_none() && app.opening.inspect().is_null());
+        app.run("track.new", json!({})).unwrap();
+    }
+
+    /// A new request, not the answer to the question, reads the session for itself.
+    #[test]
+    fn only_the_answer_takes_the_session_read_before_the_question() {
+        let saved = Saved::new("only-answer");
+        let mut app = asked(&saved);
+        std::fs::remove_dir_all(saved.0.join("Audio Files")).unwrap();
+        app.dialogs.open = None;
+        app.run("edit.undo", json!({})).unwrap();
+        let opened = run(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
+        assert_ne!(opened["missing"], json!([]), "what was read for the question was used");
+    }
+
+    #[test]
+    fn a_file_held_for_a_session_goes_into_no_other() {
+        let saved = Saved::new("no-other");
+        let wav = extra(&saved);
+        // The question is cancelled, and another session opens before the next frame.
+        let mut app = asked(&saved);
+        crate::dialogs::open_path(&mut app, &wav);
+        app.dialogs.open = None;
+        app.run("session.new", json!({})).unwrap();
+        settle(&mut app);
+        assert!(app.engine.session().sources.is_empty(), "it followed a cancelled open");
+        // It did open, and is replaced while the file still waits to be imported.
+        let mut app = self::app();
+        let tx = start(&mut app, &saved.song());
+        crate::dialogs::open_path(&mut app, &wav);
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert!(app.imports.busy());
+        app.run("session.new", json!({})).unwrap();
+        settle(&mut app);
+        assert!(app.engine.session().sources.is_empty(), "it followed its session into the next");
     }
 
     /// Space and Quit work while a session is read; the editing shortcuts don't.
