@@ -192,6 +192,8 @@ fn opening_a_session_looks_for_its_moved_recordings_in_the_background() {
     assert!(!h.state().engine.is_dirty());
     h.get_by_label("Linked Media");
     h.state_mut().run("session.new", json!({})).unwrap();
+    // The search that a new session asks for is over then, so it is the import's own that finds the recording.
+    h.run_steps(1);
     h.state_mut().run("file.import_session_data", json!({"path":session})).unwrap();
     assert!(!online(h.state()));
     settle(&mut h, "imported recording", online);
@@ -409,9 +411,15 @@ fn linked_media_reports_a_background_read_failure() {
     h.state_mut().run("file.import_audio", json!({"path": take, "link": true})).unwrap();
     let broken = Arc::new(AtomicBool::new(false));
     let fail = broken.clone();
-    let audio = soundcraft_mix::open_streamed_mono(&take, 48_000, 4800, move |_, n| {
-        if fail.load(Ordering::Relaxed) { Err("verification failed".into()) } else { Ok(vec![0.25; n]) }
-    })
+    let audio = soundcraft_mix::open_streamed_mono(
+        &take,
+        48_000,
+        4800,
+        move |_, n| {
+            if fail.load(Ordering::Relaxed) { Err("verification failed".into()) } else { Ok(vec![0.25; n]) }
+        },
+        None,
+    )
     .unwrap();
     let stream = soundcraft_mix::streamed(&audio).unwrap();
     let session = h.state_mut().engine.session_mut();

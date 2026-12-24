@@ -5,7 +5,7 @@ use crate::ffi::{AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Ins
 use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use vst3::ComWrapper;
 
 /// Largest block we set a plugin up for.
@@ -14,6 +14,41 @@ const MAX_BLOCK: usize = 1 << 16;
 const MAX_CHANNELS: usize = 64;
 /// An `unsynced` slot with no value waiting (a NaN pattern, which `set_param` never stores).
 const SYNCED: u64 = u64::MAX;
+/// An [`EditorEdits`] slot with no value waiting (a NaN pattern, which the editor never stores).
+const NO_EDIT: u32 = u32::MAX;
+
+/// Edits made in the plugin's own window, on their way to its processor: the controller only tells
+/// the host about them. The editor puts them in on the UI thread and the next block takes them out,
+/// without locks. The latest edit of a parameter wins.
+struct EditorEdits {
+    any: AtomicBool,
+    /// The plain value per parameter (same order as `ids`; the bits of an `f32`, or [`NO_EDIT`]).
+    values: Box<[AtomicU32]>,
+}
+
+impl EditorEdits {
+    fn new(params: usize) -> Self {
+        EditorEdits { any: AtomicBool::new(false), values: (0..params).map(|_| AtomicU32::new(NO_EDIT)).collect() }
+    }
+
+    fn put(&self, i: usize, value: f32) {
+        if let Some(e) = self.values.get(i) {
+            e.store(value.to_bits(), Ordering::Relaxed);
+            self.any.store(true, Ordering::Release);
+        }
+    }
+
+    fn take(&self, i: usize) -> Option<f32> {
+        let bits = self.values.get(i)?.swap(NO_EDIT, Ordering::Relaxed);
+        (bits != NO_EDIT).then(|| f32::from_bits(bits))
+    }
+
+    fn clear(&self) {
+        for i in 0..self.values.len() {
+            self.take(i);
+        }
+    }
+}
 
 /// How a SoundCraft parameter value maps to the VST3 normalized value.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,6 +83,7 @@ pub struct Vst3Plugin {
     /// of an `f64`, or [`SYNCED`]). `set_param` may run on the audio thread, so it never calls the
     /// controller; the state reader, which already does, hands them over first.
     unsynced: Arc<[AtomicU64]>,
+    edits: Arc<EditorEdits>,
     /// The call order of each parameter's last host write (same order as `ids`; 0 before any), so
     /// a resend of the values keeps its place among the controller points queued meanwhile.
     written: Vec<u64>,
@@ -107,6 +143,7 @@ impl Vst3Plugin {
             known: Vec::with_capacity(ids.len()),
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
+            edits: Arc::new(EditorEdits::new(ids.len())),
             written: vec![0; ids.len()],
             notes: Vec::with_capacity(EVENT_CAP),
             midi_map: Vec::new(),
@@ -221,6 +258,7 @@ impl Vst3Plugin {
             }
         }
         self.pending.clear();
+        self.edits.clear();
         // A controller point queued before the load would overwrite the loaded value.
         self.controls.clear();
         // The loaded state is the latest write of every value.
@@ -245,6 +283,45 @@ impl Vst3Plugin {
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
                 let order = self.written.get(i).copied().unwrap_or(0);
                 self.pending.push((id, n, order));
+            }
+        }
+    }
+
+    /// Sets the `i`th parameter from the next block on. False when there is none.
+    fn set_value(&mut self, i: usize, value: f32) -> bool {
+        let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
+        let v = pi.clamp(value);
+        if let Some(slot) = self.values.get_mut(i) {
+            *slot = v;
+        }
+        if let Some(k) = self.known.get_mut(i) {
+            *k = true;
+        }
+        let Some(n) = self.normalized_from_plain(i, v) else { return true };
+        if let Some(u) = self.unsynced.get(i) {
+            u.store(n.to_bits(), Ordering::Relaxed);
+        }
+        let order = self.next_call();
+        if let Some(w) = self.written.get_mut(i) {
+            *w = order;
+        }
+        if let Some(e) = self.pending.iter_mut().find(|(pid, ..)| *pid == vid) {
+            (e.1, e.2) = (n, order);
+        } else if self.pending.len() < self.pending.capacity() {
+            self.pending.push((vid, n, order));
+        }
+        true
+    }
+
+    /// Sends the processor what was changed in the plugin's own window since the last block. The
+    /// session may store the same edit and send it once more, or not store it at all (an
+    /// instrument's parameter it doesn't hold).
+    fn apply_edits(&mut self) {
+        if self.edits.any.swap(false, Ordering::Acquire) {
+            for i in 0..self.ids.len() {
+                if let Some(v) = self.edits.take(i) {
+                    self.set_value(i, v);
+                }
             }
         }
     }
@@ -328,9 +405,18 @@ fn keep_releases(notes: &mut Vec<NoteEvent>) {
     }
 }
 
-/// Copy `n` frames from `start` of the host buffers into the plugin's input `port` (mono sources
-/// fill every port channel).
+/// Copy `n` frames from `start` of the host buffers into the plugin's input `port` (a mono source
+/// fills every port channel; a mono port takes the average of the first two).
 fn feed_input(inputs: &mut BusBuffers, port: usize, io: &[Vec<f32>], ch: usize, (start, n): (usize, usize)) {
+    if ch >= 2 && inputs.channels(port) == 1 {
+        let side = |c: usize| io.get(c).and_then(|s| s.get(start..start + n));
+        if let (Some(l), Some(r), Some(dst)) = (side(0), side(1), inputs.channel_mut(port, 0).and_then(|d| d.get_mut(..n))) {
+            for ((d, a), b) in dst.iter_mut().zip(l).zip(r) {
+                *d = 0.5 * (a + b);
+            }
+        }
+        return;
+    }
     for c in 0..inputs.channels(port) {
         let src = io.get(c.min(ch - 1)).and_then(|s| s.get(start..start + n));
         if let (Some(src), Some(dst)) = (src, inputs.channel_mut(port, c).and_then(|d| d.get_mut(..n))) {
@@ -407,28 +493,9 @@ impl Plugin for Vst3Plugin {
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
-        let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
-        let v = pi.clamp(value);
-        if let Some(slot) = self.values.get_mut(i) {
-            *slot = v;
-        }
-        if let Some(k) = self.known.get_mut(i) {
-            *k = true;
-        }
-        let Some(n) = self.normalized_from_plain(i, v) else { return true };
-        if let Some(u) = self.unsynced.get(i) {
-            u.store(n.to_bits(), Ordering::Relaxed);
-        }
-        let order = self.next_call();
-        if let Some(w) = self.written.get_mut(i) {
-            *w = order;
-        }
-        if let Some(e) = self.pending.iter_mut().find(|(pid, ..)| *pid == vid) {
-            (e.1, e.2) = (n, order);
-        } else if self.pending.len() < self.pending.capacity() {
-            self.pending.push((vid, n, order));
-        }
-        true
+        // An edit from the plugin's window that no block took yet is older than this value.
+        self.edits.take(i);
+        self.set_value(i, value)
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -473,6 +540,7 @@ impl Plugin for Vst3Plugin {
         if frames == 0 || ch == 0 {
             return;
         }
+        self.apply_edits();
         if self.inst.host().latency_changed.swap(false, Ordering::Relaxed) {
             self.latency = self.inst.latency() as usize;
         }
@@ -527,6 +595,12 @@ impl Plugin for Vst3Plugin {
     }
 
     fn idle(&mut self) {
+        // Offline render blocks have no UI idle: deliver the conn proxy queues here (#1358).
+        // `deliver_conn` runs the delivery on the main thread only — `IConnectionPoint::notify`
+        // is a UI-thread call — so an offline render must be driven there.
+        if let Some(link) = self.inst.editor() {
+            link.deliver_conn();
+        }
         // A new latency is announced with `restartComponent(kLatencyChanged)`, which some plugins
         // send from a timer of their own, long after they started using it (LSP): ask instead.
         if self.inst.is_active() {
@@ -623,6 +697,7 @@ impl Plugin for Vst3Plugin {
             units: self.ids.iter().map(|id| units.remove(id).unwrap_or_default()).collect(),
             ids: self.ids.clone(),
             maps: self.maps.clone(),
+            edits: Arc::clone(&self.edits),
         }))
     }
 
@@ -653,6 +728,7 @@ struct Vst3Editor {
     units: Vec<String>,
     ids: Vec<u32>,
     maps: Vec<Mapping>,
+    edits: Arc<EditorEdits>,
 }
 
 impl Vst3Editor {
@@ -703,6 +779,7 @@ impl PluginEditor for Vst3Editor {
         for (vid, n) in self.host.take_edits() {
             let Some(i) = self.ids.iter().position(|&x| x == vid) else { continue };
             if let (Some(p), Some(v)) = (self.info.params.get(i), self.plain(i, n)) {
+                self.edits.put(i, v);
                 out.push((p.id.to_string(), v));
             }
         }

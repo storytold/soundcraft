@@ -416,6 +416,11 @@ fn quantize_opts(s: &Session) -> QuantizeOptions {
     }
 }
 
+/// How Input Quantize treats recorded notes, when it is on.
+pub(crate) fn input_quantize_options(s: &Session) -> Option<QuantizeOptions> {
+    s.edit.flag("midi.input_quantize").then(|| quantize_opts(s))
+}
+
 fn midi_target(e: &Engine, p: &Value, id: &str) -> Result<TrackId> {
     if let Some(t) = track_param(e, id, p, "track")? {
         return if e.session().track(t).is_some_and(|x| x.kind.is_midi()) {
@@ -512,13 +517,16 @@ fn performance(e: &mut Engine, p: &Value, flatten: bool) -> Result<Value> {
     Ok(json!({"clips": n}))
 }
 
+/// A MIDI track offset stays within this many seconds either way.
+pub const MIDI_OFFSET_SECONDS: f64 = 10.0;
+
 fn midi_offsets(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.midi_track_offsets";
     let t = track_param(e, id, p, "track")?;
     let off = position_param(e, id, p, "offset")?;
     let s = e.session_mut();
     if let (Some(t), Some(o)) = (t, off) {
-        let lim = s.sample_rate.samples(10.0);
+        let lim = s.sample_rate.samples(MIDI_OFFSET_SECONDS);
         s.edit.values.insert(format!("midi.offset.{}", t.0), o.clamp(-lim, lim) as f64);
     }
     let all: Vec<Value> = s

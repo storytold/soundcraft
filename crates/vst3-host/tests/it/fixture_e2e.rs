@@ -15,7 +15,7 @@ fn id_of(name: &str) -> String {
 fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let dir = fixture_dir();
     let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 7, "{found:?}");
+    assert_eq!(found.len(), 9, "{found:?}");
     let g = found.iter().find(|d| d.name == "Fixture Gain").unwrap();
     // `uid()` lays out the first 8 bytes differently on Windows (COM GUID order).
     let want = if cfg!(windows) { "vst3:001D0A5C111122223333444455556666" } else { "vst3:5C0A1D00111122223333444455556666" };
@@ -32,6 +32,9 @@ fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     assert!(s.is_instrument);
     let global = soundcraft_vst3_host::scan();
     assert!(global.iter().any(|d| d.id == g.id) && global.iter().any(|d| d.id == s.id));
+    if std::env::var_os("VST3_PATH").is_none() {
+        assert!(global.iter().all(|d| d.path.starts_with(dir)), "the harness scan reads no system folder: {global:?}");
+    }
 }
 
 #[test]
@@ -76,18 +79,23 @@ fn identity_mapped_param_text_is_read_on_the_main_thread_only() {
     assert_eq!((level.min, level.max, level.unit), (0.0, 1.0, Unit::Db));
     let mut p = soundcraft_vst3_host::instantiate_plugin(&id).unwrap();
     let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
-    if cfg!(any(target_os = "macos", windows, unix)) {
-        assert_eq!(ed.value_text("13", 0.375), None, "test threads are not the main thread");
-        assert_eq!(soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375), None, "the engine path too");
-        assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", "\u{2212}6.0 dB"), None);
-    } else {
-        assert_eq!(ed.value_text("13", 0.375).as_deref(), Some("\u{2212}6.0 dB"));
-        let shown = soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375).expect("level text");
-        let back = soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &shown).expect("round trip");
-        assert!((back - 0.375).abs() < 1e-6, "{shown} -> {back}");
-    }
+    // libtest workers are never the registered UI thread, on any platform (registration is
+    // process-wide, so this binary must not register one); the positive case runs on the real
+    // main thread in `editor_main_thread`.
+    assert_eq!(ed.value_text("13", 0.375), None, "test threads are not the registered UI thread");
+    assert_eq!(soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375), None, "the engine path too");
+    assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", "\u{2212}6.0 dB"), None);
     assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &"x".repeat(257)), None, "over 256 scalars is refused before the plugin parse");
     assert_eq!(ed.value_from_text("13", &"x".repeat(257)), None, "over 256 scalars is refused before the editor parse");
+}
+
+/// The halves introduce themselves by message as they are connected; the controller has no parameters before that.
+#[test]
+fn a_controller_introduced_by_a_message_has_its_parameters() {
+    let id = id_of("Fixture Gain");
+    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    assert!(p.set_param("7", 1.5), "a value the song stores reaches the plugin");
+    assert_eq!(soundcraft_vst3_host::plugin_info(&id).unwrap().params.len(), 5);
 }
 
 #[test]
@@ -101,6 +109,22 @@ fn idle_reads_a_latency_the_plugin_has_not_announced_yet() {
     assert_eq!(p.latency(), 3, "no restartComponent came");
     p.idle();
     assert_eq!(p.latency(), 16);
+}
+
+#[test]
+fn a_plugin_that_takes_mono_in_with_stereo_out_makes_stereo_from_mono() {
+    let mono_in = id_of("Fixture Mono In");
+    assert!(soundcraft_vst3_host::mono_to_stereo(&mono_in));
+    assert!(!soundcraft_vst3_host::mono_to_stereo(&id_of("Fixture Gain")), "it takes the same width in and out");
+    assert!(!soundcraft_vst3_host::mono_to_stereo(&id_of("Fixture Synth")), "no input");
+    assert!(!soundcraft_vst3_host::mono_to_stereo(&id_of("Fixture Any Layout")), "accepting every layout says nothing");
+    // On a stereo strip it runs in that layout, and hears both sides.
+    let mut p = soundcraft_vst3_host::create(&mono_in).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64], vec![0.5f32; 64]];
+    p.process(&mut io, 64);
+    assert!(io[0][32] > 0.0, "the right input is heard");
+    assert!(io[0][32] > io[1][32], "its two sides differ: {} {}", io[0][32], io[1][32]);
 }
 
 #[test]
@@ -301,13 +325,15 @@ fn many_instances_create_and_drop_cleanly() {
 }
 
 /// Smoke test against whatever real VST3 plugins are installed (none are required): scan, then
-/// instantiate, prepare and process each one briefly. Set `SOUNDCRAFT_VST3_SMOKE=1` to run it.
+/// instantiate, prepare and process each one briefly. Set `SOUNDCRAFT_VST3_SMOKE=1` to run it, on its
+/// own: it turns the system folders back on.
 #[test]
 fn installed_plugins_smoke() {
     if std::env::var_os("SOUNDCRAFT_VST3_SMOKE").is_none() {
         return;
     }
-    for d in soundcraft_vst3_host::scan() {
+    soundcraft_vst3_host::set_system_folders(true);
+    for d in soundcraft_vst3_host::rescan() {
         eprintln!("found {} ({}) {:?} [{}] at {}", d.name, d.vendor, d.category, d.sub_categories.join("|"), d.path.display());
         let info = soundcraft_vst3_host::plugin_info(&d.id);
         eprintln!(
@@ -595,6 +621,43 @@ fn a_value_the_plugin_stops_reporting_after_a_state_load_is_not_sent_again() {
     p.reactivate().unwrap();
     assert_eq!(block(&mut p), 1.5, "the loaded value");
     set_fixture_gain_hidden(false);
+}
+
+/// An edit in the plugin's own window (`performEdit`) reaches the processor, and so a saved state,
+/// without the session: that doesn't hold every parameter of an instrument.
+#[test]
+fn an_edit_in_the_plugins_window_reaches_the_processor() {
+    use soundcraft_dsp::Plugin;
+    let mut p = fixture_gain();
+    let mut state = p.state_reader().unwrap();
+    assert_eq!(block(&mut p), 0.5, "before the window's edits are read");
+    // The fixture's controller reports an edit of its gain to 1.8 when it is set up.
+    assert_eq!(p.editor().unwrap().idle(), [("7".to_string(), 1.8)]);
+    assert_eq!(block(&mut p), 1.8);
+    assert_eq!(p.param("7"), Some(1.8));
+    let mut reopened = fixture_gain();
+    assert!(reopened.load_state(&state.save_state().unwrap()));
+    assert_eq!(block(&mut reopened), 1.8, "saved with the state");
+}
+
+/// What the host does after an edit in the plugin's window wins: a value it sets, or a state.
+#[test]
+fn an_edit_in_the_plugins_window_does_not_undo_what_the_host_does_after_it() {
+    use soundcraft_dsp::Plugin;
+    let mut p = fixture_gain();
+    p.set_param("7", 1.5);
+    block(&mut p);
+    let state = p.save_state().unwrap();
+    for load in [false, true] {
+        let mut p = fixture_gain();
+        assert_eq!(p.editor().unwrap().idle().len(), 1);
+        if load {
+            assert!(p.load_state(&state));
+        } else {
+            p.set_param("7", 1.5);
+        }
+        assert_eq!(block(&mut p), 1.5, "loading a state: {load}");
+    }
 }
 
 /// The resend after a reactivation is the host value written before a controller point that came
