@@ -641,14 +641,13 @@ fn preview_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     // Judged by where the transport will be once the requests before this one have run.
     use crate::TransportRequest as R;
-    let records = e.transport_requests.iter().fold(e.transport.recording, |records, r| match r {
-        R::HalfSpeed => true,
-        // (it ends a recording that runs)
-        R::Record => !records,
+    let runs = e.transport_requests.iter().fold(e.transport.recording, |runs, r| match r {
+        // (a second Record ends the take, and playback goes on)
+        R::HalfSpeed | R::Record => true,
         R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
-        _ => records,
+        _ => runs,
     });
-    if super::midi::plays_on(e) || records {
+    if super::midi::plays_on(e) || runs {
         return Err(bad("file.preview_audio", "stop playback first"));
     }
     let file = std::path::Path::new(path);

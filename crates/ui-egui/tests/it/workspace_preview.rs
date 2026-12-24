@@ -308,6 +308,35 @@ fn a_command_that_turns_to_another_folder_ends_the_preview_and_the_search() {
     app.run("file.preview_audio", serde_json::json!({"path": dir.path().join("Bass.wav")})).unwrap();
     h.run_steps(3);
     assert!(sounding(&h), "{}", h.state().ui.status);
+    // One asked for right before it doesn't.
+    let app = h.state_mut();
+    app.run("file.preview_stop", serde_json::json!({})).unwrap();
+    app.run("file.preview_audio", serde_json::json!({"path": dir.path().join("Bass.wav")})).unwrap();
+    app.run("ui.set", serde_json::json!({"workspace_dir": drums})).unwrap();
+    h.run_steps(3);
+    assert!(!sounding(&h));
+}
+
+/// Hidden, the app draws no windows, and closes this one all the same.
+#[test]
+fn a_command_that_closes_the_window_ends_the_preview_also_while_the_app_is_hidden() {
+    let (mut h, dir) = workspace(60);
+    for reopened in [false, true] {
+        h.state_mut().run("window.workspace", serde_json::json!({})).unwrap();
+        h.run_steps(2);
+        let bass = dir.path().join("Bass.wav");
+        h.state_mut().run("file.preview_audio", serde_json::json!({"path": bass})).unwrap();
+        h.run_steps(2);
+        assert!(sounding(&h), "{}", h.state().ui.status);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.run("window.workspace_close", serde_json::json!({})).unwrap();
+        if reopened {
+            app.run("window.workspace", serde_json::json!({})).unwrap();
+        }
+        app.logic(&ctx);
+        assert!(!sounding(&h));
+    }
 }
 
 /// Thousands of files don't slow the window: only the rows on screen are drawn, and the last one is reached all the same.

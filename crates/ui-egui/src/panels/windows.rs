@@ -584,6 +584,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     crate::docking::cancel_replaced_state(app, &st);
     app.engine.set_history_limit(st.undo_levels);
     app.ui = st;
+    super::workspace::after_command(app);
     Ok(())
 }
 

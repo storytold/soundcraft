@@ -1759,7 +1759,13 @@ fn previewing_a_file_leaves_the_session_and_undo_alone() {
     assert!(e.execute("file.preview_audio", &json!({"path": flac})).is_err());
     use crate::TransportRequest as R;
     let range = R::PlayRange(soundcraft_time::Range::new(0, 48_000));
-    for (asked, plays) in [(vec![range], false), (vec![R::Record], false), (vec![R::Record, R::Stop], true), (vec![R::Stop, R::Record], false)] {
+    for (asked, plays) in [
+        (vec![range], false),
+        (vec![R::Record], false),
+        (vec![R::Record, R::Stop], true),
+        (vec![R::Record, R::Record], false),
+        (vec![R::Stop, R::Record], false),
+    ] {
         let said = format!("{asked:?}");
         e.transport_requests = asked;
         assert_eq!(e.execute("file.preview_audio", &json!({"path": flac})).is_ok(), plays, "{said}");
@@ -1773,13 +1779,26 @@ fn previewing_a_file_leaves_the_session_and_undo_alone() {
 #[test]
 fn only_a_large_wav_that_plays_in_blocks_is_looked_into() {
     let dir = fresh_dir("preview-large-wav");
-    let path = dir.join("Long.wav");
     let (large, most) = (128u32 << 20, 16u64 << 20);
-    // PCM, then A-law, and a file that is no audio at all. Nearly all of each takes no room on the disk.
-    for (tag, bits, opens, fault) in [(1u16, 16u16, true, false), (6, 8, false, false), (0, 0, false, true)] {
+    // PCM, then A-law, a file that is no audio at all, and PCM after a long chunk of something else. Nearly all of
+    // each takes no room on the disk.
+    for (name, tag, bits, opens, fault, before) in [
+        ("Long.wav", 1u16, 16u16, true, false, 0u32),
+        ("Long.rf64", 1, 16, true, false, 0),
+        ("Long.wav", 6, 8, false, false, 0),
+        ("Long.wav", 0, 0, false, true, 0),
+        ("Long.wav", 1, 16, false, false, 20 << 20),
+    ] {
+        let path = dir.join(name);
         let mut bytes = b"RIFF".to_vec();
         bytes.extend((large - 8).to_le_bytes());
-        bytes.extend(b"WAVEfmt ");
+        bytes.extend(b"WAVE");
+        if before > 0 {
+            bytes.extend(b"JUNK");
+            bytes.extend(before.to_le_bytes());
+            bytes.resize(bytes.len() + before as usize, 0);
+        }
+        bytes.extend(b"fmt ");
         bytes.extend(18u32.to_le_bytes());
         for v in [tag, 1] {
             bytes.extend(v.to_le_bytes());
@@ -1790,7 +1809,7 @@ fn only_a_large_wav_that_plays_in_blocks_is_looked_into() {
             bytes.extend(v.to_le_bytes());
         }
         bytes.extend(b"data");
-        bytes.extend((large - 46).to_le_bytes());
+        bytes.extend((large - bytes.len() as u32 - 4).to_le_bytes());
         if fault {
             bytes.fill(b'?');
         }
