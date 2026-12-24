@@ -311,6 +311,7 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     });
     let text = serde_json::to_string_pretty(&preset).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_file(&path, text.as_bytes())?;
+    e.wrote_other_session(std::path::Path::new(&path));
     let mut notes = Vec::new();
     if !incomplete.is_empty() {
         notes.push(format!("saved without the sampler's sample, which has no audio in this session: load {} again", incomplete.join(", ")));

@@ -8,7 +8,7 @@ use egui::{Align2, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::io::StripNames;
-use soundcraft_model::{BitDepthSetting, Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
+use soundcraft_model::{BitDepthSetting, BusId, Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
@@ -72,9 +72,11 @@ pub enum Dialog {
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
     MemoryLocation(Box<memory_location::Location>),
     // An Input or Output selector's Rename…: `bus` renames the bus called `old`, otherwise the output path.
-    // `origin` is the selector it was opened from, which gets the focus back when it closes.
+    // `origin` is the selector it was opened from, which gets the focus back when it closes. `bus_id` is the bus a send's
+    // menu picked: OK renames that bus by the name it has then, and the dialog closes if the bus is gone.
     RenamePath {
         bus: bool,
+        bus_id: Option<BusId>,
         old: String,
         name: String,
         origin: egui::Id,
@@ -277,6 +279,8 @@ pub struct Dialogs {
     after_save: Option<(String, Value)>,
     /// Import Audio's choice to link its file instead of copying it.
     link_audio: bool,
+    /// The bit depth Export Clips as Files writes.
+    pub clip_bit_depth: String,
     /// The Media Folder Import Audio copies its file to, instead of into the session.
     import_folder: Option<std::path::PathBuf>,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
@@ -419,7 +423,12 @@ impl Dialogs {
 
     /// Rename… on the Input or Output selector `origin`: renames the bus (`bus`) or output path called `old`.
     pub fn open_rename_path(&mut self, bus: bool, old: &str, origin: egui::Id) {
-        self.set(Dialog::RenamePath { bus, old: old.to_string(), name: old.to_string(), origin });
+        self.set(Dialog::RenamePath { bus, bus_id: None, old: old.to_string(), name: old.to_string(), origin });
+    }
+
+    /// Rename… on a send's menu: renames bus `id`, called `old`, however it is called when OK is pressed.
+    pub fn open_rename_bus(&mut self, id: BusId, old: &str, origin: egui::Id) {
+        self.set(Dialog::RenamePath { bus: true, bus_id: Some(id), old: old.to_string(), name: old.to_string(), origin });
     }
 
     /// The selector the open Rename… on a path was opened from.
@@ -720,7 +729,10 @@ impl Dialogs {
                 Dialog::Loop { by: LoopBy::Count, count: 4, length: length.clone(), format, start: clip.start, filled: (length, exact) }
             }
             _ => match path_dialog(id, &home, &name) {
-                Some(d) => d,
+                Some(d) => {
+                    self.clip_bit_depth = "24".into();
+                    d
+                }
                 None => return false,
             },
         };
@@ -901,6 +913,15 @@ fn import_folder(_: &mut SoundApp, _: &mut egui::Ui) -> Option<std::path::PathBu
     None
 }
 
+fn bit_depth_combo(ui: &mut egui::Ui, bit_depth: &mut String) {
+    let selected = crate::localized_format!("{b}-bit", b = bit_depth);
+    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(selected).show_ui(ui, |ui| {
+        for b in ["16", "24", "32f"] {
+            ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
+        }
+    });
+}
+
 /// The path prompt's form; the command to run once it is confirmed.
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
@@ -915,6 +936,10 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         } else if let Some(folder) = import_folder(app, ui) {
             params["media_folder"] = json!(folder);
         }
+    }
+    if cmd == "file.export_clips" {
+        bit_depth_combo(ui, &mut app.dialogs.clip_bit_depth);
+        params["bit_depth"] = json!(app.dialogs.clip_bit_depth);
     }
     let mut picked = None;
     // Import Audio picks several files at once; every other open dialog takes one.
@@ -1048,7 +1073,17 @@ fn strip_silence_form(
 /// Puts what a dialog's command did on the status line, where its result says more than "done".
 fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
     if cmd == "file.export_clips" {
-        app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
+        let dir = v["dir"].as_str().unwrap_or_default();
+        app.ui.say(if v["clipped"].as_u64().unwrap_or(0) == 0 {
+            crate::localized_format!("Exported {} clip(s) to {}", v["written"], dir)
+        } else {
+            crate::localized_format!(
+                "Exported {} clip(s) to {}. Cut off at full scale: {}. Choose 32f-bit to keep the level.",
+                v["written"],
+                dir,
+                v["clipped"]
+            )
+        });
     } else if (v["incomplete_samples"].is_array() || v["missing_samples"].is_array())
         && let Some(warning) = v["warning"].as_str()
     {
@@ -1304,11 +1339,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                                 ui.selectable_value(format, f, f.container().name());
                             }
                         });
-                        egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
-                            for b in ["16", "24", "32f"] {
-                                ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
-                            }
-                        });
+                        bit_depth_combo(ui, bit_depth);
                     });
                     ui.horizontal(|ui| {
                         let label = ui.label(crate::localization::text("Sample Rate"));
@@ -1345,7 +1376,17 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                 }
                 Dialog::ClipGain { .. } => {} // Drawn as its own modal above.
-                Dialog::RenamePath { bus, old, name, .. } => action = rename_path_action(ui, *bus, old, name, enter),
+                Dialog::RenamePath { bus, bus_id, old, name, .. } => {
+                    // A bus picked by id is renamed by the name it has now; one that is gone closes the dialog.
+                    let current = match bus_id {
+                        Some(id) => app.engine.session().bus(*id).map(|b| b.name.clone()),
+                        None => Some(old.clone()),
+                    };
+                    match current {
+                        Some(current) => action = rename_path_action(ui, *bus, old, &current, name, enter),
+                        None => keep = false,
+                    }
+                }
                 Dialog::ClearClips { clips, sources, message, shown, plugins } => {
                     ui.set_max_width(340.0);
                     // The question this pass draws: what a Remove in the next pass answers, even when this one rewords it.
@@ -1995,14 +2036,17 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
 }
 
 /// The Rename Bus or Rename Output dialog's body: the setup.io rename it submits. OK stays
-/// disabled while the name is empty or unchanged, since the engine would refuse either.
-fn rename_path_action(ui: &mut egui::Ui, bus: bool, old: &str, name: &mut String, enter: bool) -> Option<(String, Value)> {
+/// disabled while the name is empty or unchanged, since the engine would refuse either. A
+/// stored name with surrounding spaces counts as unchanged until the text is edited, so
+/// confirming it untouched does not trim it. `old` is the name the dialog opened with and `current` the name the path
+/// has now, which the rename addresses.
+fn rename_path_action(ui: &mut egui::Ui, bus: bool, old: &str, current: &str, name: &mut String, enter: bool) -> Option<(String, Value)> {
     name_field(ui, name);
     let new_name = name.trim();
-    let ready = !new_name.is_empty() && new_name != old;
+    let ready = !new_name.is_empty() && new_name != old && name.as_str() != old;
     let action_name = if bus { "rename_bus" } else { "rename_output" };
     dialog_buttons(ui, "OK", enter, ready, false, true)
-        .then(|| ("setup.io".into(), json!({"action": action_name, "name": old, "new_name": new_name})))
+        .then(|| ("setup.io".into(), json!({"action": action_name, "name": current, "new_name": new_name})))
 }
 
 /// Set once a dialog's name field has taken the focus; a dialog's first frame clears it.
