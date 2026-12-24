@@ -847,6 +847,10 @@ mod tests {
         assert!(volume(&app) < before, "Redo is still there");
         app.run_chosen("edit.undo", json!({}));
         assert_eq!(volume(&app), before, "with no pick waiting, Undo takes back an edit again");
+
+        app.queue_pick("clap:tried", Some((t, 0)), Box::new(insert));
+        crate::shortcuts::commands_focus(&mut app, egui::Key::Z, false);
+        assert_eq!((app.waiting_picks.len(), volume(&app)), (0, before), "Z in Commands Keyboard Focus does the same");
     }
 
     /// A bounce asked for by a script right after a pick has the plugin in it. One the user started keeps waiting.
