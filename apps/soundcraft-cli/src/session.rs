@@ -6,8 +6,8 @@ use soundcraft_engine::{Engine, EngineError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Runs one command. A command of the desktop window (`window.plugin`, say) says it needs the
-/// open window, which runs it, rather than that it is unknown.
+/// Runs one command. A command only the open window can carry out (`window.plugin` or
+/// `transport.record`, say) says it needs the window, rather than that it is unknown or `{}`.
 fn execute(e: &mut Engine, id: &str, params: &Value) -> Result<Value, EngineError> {
     if soundcraft_engine::cmd::needs_window(id) {
         return Err(EngineError::Disabled(

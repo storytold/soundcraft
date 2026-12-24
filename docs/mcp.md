@@ -220,6 +220,8 @@ Resources: `soundcraft://session` (full session JSON), `soundcraft://commands`.
 ## Conventions
 
 - Programmatic calls never open dialogs; empty params act on the current selection.
+- Headless, nothing plays or records: `transport.play`, `transport.record` and the other commands that
+  start either fail and say they need the open window. `bounce_mix` renders without it.
 - Positions: samples, `{"seconds": x}`, or `"bars_beats:5|1|000"`-style strings.
 - Tracks by name or id; clips by id.
 - Use `mix.plugin_params` through `execute` to discover parameter ids and metadata for an insert or instrument, including hosted plugins without an editor.

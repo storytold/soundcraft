@@ -54,6 +54,13 @@ Synth to other tracks. The WAV contains the resulting session mix. With neither 
 release or effects to decay, add `--start 0 --end 12.5`, replacing `12.5` with an end time in seconds
 that extends far enough past the last note.
 
+## Commands that need the open window
+
+There is no audio device here, so nothing can play or record. The commands that start playback or
+recording (`transport.play`, `transport.record`, `edit.play_timeline` and so on) fail and say they need
+the open window, as `window.plugin` does. `soundcraft-cli app` sends them to a running app. To render
+a session without the window, use `--bounce`.
+
 ## Output and exit codes
 
 Results go to standard output, as JSON where a program is meant to read them. `info` (on an audio
