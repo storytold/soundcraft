@@ -814,7 +814,7 @@ impl SoundApp {
     /// `back`, at `step`: see [`Self::cut_glides`]. Returns false if the glide had already ended.
     fn cut_glide(&mut self, t: TrackId, param: &str, lane: &soundcraft_model::AutomationLane, back: Samples, step: Samples) -> bool {
         let last = step.saturating_sub(1);
-        let Some(p) = soundcraft_model::AutoParam::parse(param).filter(|_| back >= step) else { return false };
+        let Some(p) = soundcraft_model::parse_auto_param(param).filter(|_| back >= step) else { return false };
         // Nothing is written for a send that was taken out during the pass: see [`Self::curve_before`].
         let Some(level) = self.level_before(t, param) else { return false };
         let reached = self.engine.session().track(t).and_then(|tr| tr.lane(&p)).map_or(level, |l| l.value_at(last, level));

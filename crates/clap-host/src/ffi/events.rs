@@ -94,6 +94,18 @@ pub(super) fn queue_report(queue: &mut Vec<Report>, report: Report) -> bool {
     fits
 }
 
+/// Queues a report as it comes from the plugin. Unlike in [`hand_over`] an end can't wait here: without room, it
+/// takes the place of the first begin. A control not known to be held is better than one held for good.
+fn take_report(queue: &mut Vec<Report>, report: Report) {
+    if !queue_report(queue, report)
+        && matches!(report, Report::End(_))
+        && let Some(i) = queue.iter().position(|r| matches!(r, Report::Begin(..)))
+    {
+        queue.remove(i);
+        queue.push(report);
+    }
+}
+
 /// Moves the reports to the queue the UI reads. Values that don't fit are dropped. Begins and ends wait
 /// for the next block, with all that came after them: an end before its begin would leave it held.
 pub(super) fn hand_over(reports: &mut Vec<Report>, queue: &mut Vec<Report>) {
@@ -288,7 +300,7 @@ pub(super) unsafe extern "C" fn out_events_try_push(list: *const clap_output_eve
     // SAFETY: `ctx` is null or the `ReportSink` on `process`'s stack frame, alive and borrowed by
     // nobody else for the duration of the plugin call.
     if let Some(sink) = unsafe { ((*list).ctx as *mut ReportSink<'_>).as_mut() } {
-        queue_report(sink.queue, sink.host_set.note(report));
+        take_report(sink.queue, sink.host_set.note(report));
     }
     true
 }
@@ -336,7 +348,7 @@ pub(super) unsafe extern "C" fn ostream_write(stream: *const clap_ostream, buffe
 
 #[cfg(test)]
 mod tests {
-    use super::{HostSet, Report, hand_over, queue_report};
+    use super::{HostSet, Report, hand_over, queue_report, take_report};
 
     #[test]
     fn a_begin_has_the_hosts_value_unless_the_plugin_gave_one_since() {
@@ -363,6 +375,17 @@ mod tests {
         assert_eq!((queue.len(), queue.capacity()), (full, full));
         assert_eq!(queue.last(), Some(&Report::End(1_001)));
         assert!((1..=id).all(|id| queue.contains(&Report::End(id))));
+    }
+
+    #[test]
+    fn an_end_finds_room_among_controls_that_are_all_still_held() {
+        let mut queue = Vec::with_capacity(100);
+        for id in 0..200 {
+            take_report(&mut queue, Report::Begin(id, None));
+        }
+        let full = queue.capacity();
+        take_report(&mut queue, Report::End(1_001));
+        assert_eq!((queue.len(), queue.capacity(), queue.last()), (full, full, Some(&Report::End(1_001))));
     }
 
     #[test]

@@ -153,6 +153,7 @@ fn transfer(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     e.replace_plugin_state(to, soundcraft_mix::INSTRUMENT_SLOT);
+    e.note_lanes_moved(to, soundcraft_mix::INSTRUMENT_SLOT);
     Ok(json!({"track": to}))
 }
 

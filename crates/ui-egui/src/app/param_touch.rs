@@ -460,6 +460,53 @@ mod tests {
         }
     }
 
+    /// An instrument on its own track in Touch, and its first knob: its id, its lane's id, its default
+    /// and another value.
+    fn synth(app: &mut SoundApp, name: &str) -> (TrackId, String, String, f32, f32) {
+        let t = TrackId(app.run("track.new", json!({"name": name, "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap());
+        app.run("mix.automation_mode", json!({"tracks": [name], "mode": "touch"})).unwrap();
+        let info = soundcraft_dsp::plugin_info(&app.engine.session().track(t).unwrap().instrument.as_ref().unwrap().plugin).unwrap();
+        let p = info.params.iter().find(|p| p.choices.is_empty() && p.automatable).unwrap();
+        (t, p.id.to_string(), format!("plugin:instrument:{}", p.id), p.default, if p.default == p.max { p.min } else { p.max })
+    }
+
+    /// Turns an instrument's knob to `value` for `n` frames; the button stays down.
+    fn turn_synth(app: &mut SoundApp, t: TrackId, knob: &str, value: f32, n: usize) {
+        app.pointer_down = true;
+        app.touch_panel_param(t, INSTRUMENT_SLOT, knob, value);
+        app.run("mix.instrument_param", json!({"track": t.0, "param": knob, "value": value})).unwrap();
+        frames(app, n);
+    }
+
+    #[test]
+    fn stop_cuts_the_glide_of_an_instruments_knob_too() {
+        let (mut app, _, _) = playing("touch");
+        let (t, knob, id, default, moved) = synth(&mut app, "Synth");
+        turn_synth(&mut app, t, &knob, moved, 10);
+        app.pointer_down = false;
+        frames(&mut app, 2);
+        let end = stop(&mut app);
+        assert_eq!(lane(&app, t, &id).unwrap().value_at(end + 1, 0.0), default, "back on the old value after Stop");
+    }
+
+    /// As for an insert: its lane may even have a point where the pass wrote last.
+    #[test]
+    fn a_moved_instruments_lane_is_its_own_also_with_a_point_where_the_ride_was() {
+        let (mut app, _, _) = playing("touch");
+        let (t, knob, id, _, moved) = synth(&mut app, "Synth");
+        let (other, ..) = synth(&mut app, "Other");
+        turn_synth(&mut app, t, &knob, moved, 4);
+        let last = *app.write_pass.last.values().next().unwrap();
+        app.run("automation.set_point", json!({"track": other.0, "param": id, "at": last, "value": moved})).unwrap();
+        app.run("mix.instrument_transfer", json!({"track": other.0, "to_track": t.0})).unwrap();
+        let brought = lane(&app, t, &id);
+        assert_eq!(brought.as_ref().unwrap().points.len(), 1);
+        app.pointer_down = false;
+        frames(&mut app, 4);
+        stop(&mut app);
+        assert_eq!(lane(&app, t, &id), brought);
+    }
+
     /// The plugin is replaced and the loop wraps, or the playhead is moved, before the pass writes again.
     #[test]
     fn a_plugin_replaced_just_before_the_playhead_jumps_gets_nothing_of_the_ride() {
