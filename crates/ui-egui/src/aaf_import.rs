@@ -17,6 +17,8 @@ pub struct ImportState {
     selected: Vec<bool>,
     filter: String,
     absolute: bool,
+    /// Bring in the composition's markers, when it has any.
+    markers: bool,
     offset: String,
     error: Option<String>,
     busy: Option<Receiver<Result<Value, String>>>,
@@ -35,6 +37,7 @@ impl Default for ImportState {
             selected: Vec::new(),
             filter: String::new(),
             absolute: true,
+            markers: true,
             offset: "0".into(),
             error: None,
             busy: None,
@@ -47,6 +50,7 @@ impl ImportState {
     pub fn set_path(&mut self, path: String) {
         self.media_dir = std::path::Path::new(&path).parent().map_or(String::new(), |p| p.display().to_string());
         self.path = path;
+        self.markers = true;
         self.composition.clear();
         self.compositions.clear();
         self.invalidate();
@@ -60,6 +64,7 @@ impl ImportState {
         }
         self.composition.clear();
         self.compositions.clear();
+        self.markers = true;
         self.invalidate();
     }
     /// Drops the current preview and any analysis still running, whose plan would belong to the
@@ -70,7 +75,7 @@ impl ImportState {
         self.error = None;
     }
     pub fn inspect(&self) -> Value {
-        json!({"open":self.open,"path":self.path,"media_dir":self.media_dir,"busy":self.busy.is_some(),"preview":self.preview,"selected":self.selected,"error":self.error,"report":self.report})
+        json!({"open":self.open,"path":self.path,"media_dir":self.media_dir,"busy":self.busy.is_some(),"preview":self.preview,"selected":self.selected,"markers":self.markers,"error":self.error,"report":self.report})
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn analyze(&mut self, ctx: &egui::Context, engine: &soundcraft_engine::Engine) {
@@ -150,7 +155,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if state.pending {
         state.pending = false;
         let indices: Vec<_> = state.selected.iter().enumerate().filter_map(|(i, on)| on.then_some(i)).collect();
-        let params = json!({"plan":state.preview.as_ref().and_then(|v|v.get("plan")),"media_dir":state.media_dir,"selected":indices,"media":"copy","mapping":if state.absolute{"absolute"}else{"relative"},"offset_samples":state.offset.parse::<i64>().ok()});
+        let params = json!({"plan":state.preview.as_ref().and_then(|v|v.get("plan")),"media_dir":state.media_dir,"selected":indices,"media":"copy","mapping":if state.absolute{"absolute"}else{"relative"},"offset_samples":state.offset.parse::<i64>().ok(),"markers":state.markers});
         match app.run("file.import_aaf", params) {
             Ok(v) => {
                 state.report = Some(v);
@@ -240,7 +245,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                     ui.add_space(8.0);
                     ui.label(RichText::new("Initial import scope").strong());
-                    if embedded { ui.small(crate::localization::text("Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations.")); } else { ui.small("New tracks and editable clips. Clip gain, automation, parametric fades, video, plugins and routing are not transferred. Existing playlists are not replaced."); }
+                    if embedded { ui.small(crate::localization::text("Clip gain, gain lines, fades and markers are transferred. See the import warnings for effects and approximations.")); } else { ui.small("New tracks and editable clips. Clip gain, automation, parametric fades, video, plugins and routing are not transferred. Existing playlists are not replaced."); }
                 });
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
@@ -280,6 +285,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         });
                     });
                     ui.label(format!("{} tracks selected",state.selected.iter().filter(|x|**x).count()));
+                    if let Some(n)=preview.as_ref().and_then(|p|p["markers"].as_u64()).filter(|n|*n>0) {
+                        ui.checkbox(&mut state.markers,crate::localized_format!("Import markers ({n})",n=n));
+                    }
                 });
             });
             ui.separator();
@@ -306,6 +314,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     tracks = report["tracks"].as_array().map_or(0, Vec::len),
                     sources = report["sources"].as_u64().unwrap_or(0)
                 ));
+                if let Some(n) = report["markers"].as_u64().filter(|n| *n > 0) {
+                    ui.label(crate::localized_format!("Markers: {n}", n = n));
+                }
                 ui.label("Clips remain editable. Use Save Session to collect copied media.");
                 if ui.button("Go to first imported clip").clicked()
                     && let Some(at) = report["first_clip_sample"].as_i64()
@@ -438,6 +449,28 @@ mod tests {
         app.aaf_import.selected = vec![true; 3];
         frame(&mut app);
         assert_eq!(app.aaf_import.selected, [true, false, true]);
+    }
+    /// The window offers the markers only when the AAF has some, and imports them unless told not to.
+    #[test]
+    fn markers_are_offered_when_the_aaf_has_some() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.aaf_import.open = true;
+        app.aaf_import.preview = Some(json!({"plan": {"embedded_aaf": {}}, "markers": 0}));
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size([1400.0, 900.0])
+            // The window's text fields have no names yet (#2980).
+            .with_accessibility_check(false)
+            .build_ui_state(|ui, app: &mut SoundApp| show(app, ui.ctx()), app);
+        h.run_steps(3);
+        assert!(h.query_by_label("Import markers (0)").is_none());
+        h.state_mut().aaf_import.preview = Some(json!({"plan": {"embedded_aaf": {}}, "markers": 2}));
+        h.run_steps(3);
+        assert!(h.state().aaf_import.markers, "on unless told not to");
+        h.get_by_label("Import markers (2)").click();
+        h.run_steps(3);
+        assert!(!h.state().aaf_import.markers);
     }
     #[test]
     fn menu_opens_preview_but_programmatic_import_does_not_open_a_dialog() {

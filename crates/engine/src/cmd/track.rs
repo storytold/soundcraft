@@ -327,7 +327,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
+            "{tracks?, input: none|bus name|hardware name, hardware?: true takes a hardware name even if a bus has it; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -693,6 +693,7 @@ fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let body = json!({"format": ATTRIBUTE_PRESET_FORMAT, "version": ATTRIBUTE_PRESET_VERSION, "name": name, "attributes": attributes});
     let text = serde_json::to_string_pretty(&body).map_err(|err| crate::EngineError::Io(err.to_string()))?;
     crate::io::write_file_replacing(&path, text.as_bytes())?;
+    e.wrote_other_session(std::path::Path::new(&path));
     Ok(json!({"path": path, "name": name, "attributes": attributes}))
 }
 
@@ -2054,13 +2055,16 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let tracks = tracks_required(e, "track.route", p)?;
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
     let create_bus = bool_or(p, "create_bus", true);
-    let mut r = parse_route(e.session(), &v);
+    // `hardware` says the name is a hardware input, so a bus of the same name does not take it.
+    let hardware = input && bool_or(p, "hardware", false) && !v.is_empty() && built_in_route(&v).is_none();
+    let mut r = if hardware { Route::Hardware(v.clone()) } else { parse_route(e.session(), &v) };
     if input {
         midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
     }
     let s = e.session_mut();
     if let Route::Hardware(name) = &r
         && create_bus
+        && !hardware
         && !name.to_ascii_lowercase().starts_with("in ")
         // A MIDI input (device and channel) of a MIDI or instrument track, see `MidiInput`.
         && !name.starts_with("MIDI:")
@@ -2153,6 +2157,25 @@ mod tests {
         // The audio track alone still takes it.
         e.execute("track.input", &json!({"tracks": [audio], "input": "Return"})).unwrap();
         assert!(matches!(e.session().track(TrackId(audio)).unwrap().mixer.input, Route::Bus(_)));
+    }
+
+    /// With `hardware` the name is a hardware input whatever busses there are; without it a bus of that name is taken.
+    #[test]
+    fn a_hardware_input_is_taken_over_a_bus_of_its_name_when_asked_for() {
+        let mut e = Engine::default();
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "In 4"})).unwrap();
+        let bus = e.session().bus_by_name("In 4").unwrap().id;
+        let t = e.execute("track.new", &json!({"name": "Vox"})).unwrap()["tracks"][0].as_u64().unwrap();
+        for (input, hardware, expected) in [
+            ("In 4", true, Route::Hardware("In 4".into())),
+            ("In 4", false, Route::Bus(bus)),
+            ("Mic", true, Route::Hardware("Mic".into())),
+            ("none", true, Route::None),
+        ] {
+            e.execute("track.input", &json!({"tracks": [t], "input": input, "hardware": hardware})).unwrap();
+            assert_eq!(e.session().track(TrackId(t)).unwrap().mixer.input, expected, "{input}, hardware: {hardware}");
+        }
+        assert_eq!(e.session().busses.len(), 1, "no bus is made for a hardware input");
     }
 
     /// New Aux tracks start Solo Safe, so a solo leaves effect returns and submixes audible.
