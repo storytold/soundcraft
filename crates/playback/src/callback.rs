@@ -1292,6 +1292,8 @@ pub(crate) struct Side {
     /// Slots `prepare` was to give a new instance of the plugin they already run but could not:
     /// the audio thread must stop playing the old one (see [`Side::take_failed`]).
     failed: Vec<(TrackId, usize)>,
+    /// The transport runs, as of the last [`super::Player::idle`].
+    pub(crate) playing: bool,
 }
 
 /// How long after a plugin's window opens its reports are still the plugin's own.
@@ -1331,6 +1333,7 @@ impl Side {
             old_sessions: None,
             tracks: HashSet::new(),
             failed: Vec::new(),
+            playing: false,
         }
     }
 
@@ -1431,7 +1434,12 @@ impl Side {
             let set_here = set_unread || heard.set.is_some_and(|at| at.elapsed() < AFTER_SET);
             // A plugin that hands its edits over with a block has nothing to read until one runs. Its
             // first report may be the values it loaded with, so that one isn't waited for.
-            heard.set_unread = set_unread && heard.reported && edits.is_empty() && e.edits_come_with_a_block();
+            let waits = set_unread && heard.reported && e.edits_come_with_a_block();
+            if waits && self.playing {
+                // Its blocks run now: what moved with the value comes in the next moment.
+                heard.set = Some(std::time::Instant::now());
+            }
+            heard.set_unread = waits && !self.playing && edits.is_empty();
             heard.reported |= !edits.is_empty();
             let from_window = ((is_open || heard.was_open) && settled) || heard.closed_unread;
             heard.closed_unread = from_window && !is_open && edits.is_empty() && e.edits_come_with_a_block();

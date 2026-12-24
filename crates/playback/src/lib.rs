@@ -591,6 +591,7 @@ impl Player {
     pub fn idle(&self) -> Vec<EditorEdit> {
         let mut side = self.side();
         side.collect_garbage();
+        side.playing = self.shared.playing.load(Ordering::Relaxed);
         side.editor_edits()
     }
 
