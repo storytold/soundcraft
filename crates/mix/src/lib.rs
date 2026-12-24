@@ -668,7 +668,12 @@ impl MixEngine {
         }
         for b in &s.busses {
             let n = b.format.channels().clamp(1, MAX_CHANNELS);
-            let bus = self.busses.entry(b.id).or_insert_with(|| BusBuf { fmt: b.format, buf: Vec::new(), age: send_automation::SignalAge::Empty });
+            let bus = self.busses.entry(b.id).or_insert_with(|| BusBuf {
+                fmt: b.format,
+                buf: Vec::new(),
+                age: send_automation::SignalAge::Empty,
+                resting_age: send_automation::SignalAge::Empty,
+            });
             bus.fmt = b.format;
             if bus.buf.len() != n {
                 bus.buf = vec![vec![0.0; mb]; n];
@@ -868,7 +873,7 @@ impl MixEngine {
             st.clip_fx.retain(|&clip, _| clips::stored_clip_fx_params(s, clip).is_some());
         }
         for b in self.busses.values_mut() {
-            b.age = send_automation::SignalAge::Empty;
+            (b.age, b.resting_age) = (send_automation::SignalAge::Empty, send_automation::SignalAge::Empty);
             for c in b.buf.iter_mut() {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
@@ -1130,7 +1135,7 @@ impl MixEngine {
             if gain <= 0.0 {
                 continue;
             }
-            dst.age.include(age);
+            dst.include(age, strip.resting);
             let src = with_level(moving, clock, frames, tap, &mut self.send_buf);
             let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
                 .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
@@ -1216,7 +1221,7 @@ impl MixEngine {
             Route::Main => (&mut self.main, self.main_fmt),
             Route::Bus(b) => match self.busses.get_mut(b) {
                 Some(d) => {
-                    d.age.include(strip.send_post_age.delayed(strip.out_extra.len));
+                    d.include(strip.send_post_age.delayed(strip.out_extra.len), strip.resting);
                     (&mut d.buf, d.fmt)
                 }
                 None => return,

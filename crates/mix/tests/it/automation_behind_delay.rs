@@ -348,3 +348,95 @@ fn the_meters_tell_how_late_the_sound_is_at_the_fader_and_at_the_sends() {
     assert_eq!(late(m.aux)[0], 2);
     assert_eq!(late(m.master)[0], 3);
 }
+
+/// The track and its return in a folder, whose volume jumps.
+fn in_a_folder() -> Mix {
+    let mut m = mix();
+    let s = &mut m.session;
+    let bus = Route::Bus(s.add_bus("Stem", ChannelFormat::Stereo));
+    let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Stem"));
+    let f = s.track_mut(folder).unwrap();
+    f.mixer.input = bus.clone();
+    let volume = f.lane_mut(&AutoParam::Volume);
+    volume.set_point(JUMP as i64 - 1, -60.0);
+    volume.set_point(JUMP as i64, 0.0);
+    for id in [m.vox, m.aux] {
+        s.track_mut(id).unwrap().mixer.output = bus.clone();
+    }
+    m
+}
+
+/// A return that nothing is sent to has no say in where the curves of its folder act: the track in there plays on.
+#[test]
+fn a_curve_of_a_folder_acts_where_it_is_drawn_also_with_a_return_in_it_that_gets_nothing() {
+    let mut m = in_a_folder();
+    m.session.track_mut(m.vox).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    for by_send in [false, true] {
+        let mut prompt = m.session.clone();
+        if by_send {
+            let mixer = &mut prompt.track_mut(m.aux).unwrap().mixer;
+            let mut send = SendSlot::new(std::mem::replace(&mut mixer.output, Route::Main));
+            send.level_db = 0.0;
+            mixer.sends[0] = Some(send);
+        }
+        let mut late = prompt.clone();
+        late.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(LATE));
+        let [want, got] = [&prompt, &late].map(|s| render_range(s, Range::new(0, LEN as i64), BLOCK));
+        assert!(want[0][JUMP] > want[0][JUMP - 1] + 0.05, "the jump is heard");
+        assert_eq!(differs(&want, &got), None, "the return plays into the folder by a send: {by_send}");
+    }
+}
+
+/// Plays `s` from the start, block by block. Before each block, `edit` gets its position and may change the session.
+fn play(mut s: Session, edit: impl Fn(usize, &mut Session)) -> Vec<Vec<f32>> {
+    let mut eng = MixEngine::new(48_000.0, BLOCK);
+    let mut heard = vec![Vec::new(); 2];
+    for at in (0..LEN).step_by(BLOCK) {
+        edit(at, &mut s);
+        let mut out = vec![vec![0.0f32; BLOCK]; 2];
+        eng.render(&s, at as i64, BLOCK, &mut out);
+        heard.iter_mut().zip(out).for_each(|(h, o)| h.extend(o));
+    }
+    heard
+}
+
+/// The return keeps the delay of what went in last. When the plugin that made it late is switched off, the track isn't late
+/// any more, and the curves of the folder go by the track.
+#[test]
+fn a_curve_of_a_folder_acts_where_it_is_drawn_after_a_late_plugin_is_switched_off_beside_a_silent_return() {
+    let mut m = in_a_folder();
+    for id in [m.vox, m.aux] {
+        m.session.track_mut(id).unwrap().mixer.inserts[0] = Some(delay(LATE));
+    }
+    let [want, got] = [0, 2 * LATE].map(|off_from| {
+        play(m.session.clone(), |at, s| {
+            let vox = &mut s.track_mut(m.vox).unwrap().mixer;
+            vox.inserts[0].as_mut().unwrap().bypass = at >= off_from;
+            vox.sends[0].as_mut().unwrap().mute = at >= 2 * LATE;
+        })
+    });
+    let [want, got] = [want, got].map(|heard| heard.iter().map(|c| c[JUMP..].to_vec()).collect::<Vec<_>>());
+    assert!(want[0][LEN - JUMP - 1] > want[0][0] + 0.05, "the jump is heard");
+    assert_eq!(differs(&want, &got), None);
+}
+
+/// When nothing else plays into the folder, its curves go by the return. This one plays a tone of its own, which a plugin
+/// makes late from some block on.
+#[test]
+fn a_curve_of_a_folder_acts_where_it_is_drawn_when_only_a_return_that_gets_nothing_plays_into_it() {
+    let mut m = in_a_folder();
+    let vox = &mut m.session.track_mut(m.vox).unwrap().mixer;
+    (vox.output, vox.mute) = (Route::Main, true);
+    let aux = &mut m.session.track_mut(m.aux).unwrap().mixer;
+    (aux.inserts[0], aux.inserts[1]) = (Some(Insert::new("signal_generator")), Some(delay(LATE)));
+    // The folder waits as long as its slowest return.
+    let [want, got] = [(LEN, 0), (2 * LATE, 2 * LATE)].map(|(late_from, by)| {
+        let heard = play(m.session.clone(), |at, s| {
+            s.track_mut(m.aux).unwrap().mixer.inserts[1].as_mut().unwrap().bypass = at < late_from;
+        });
+        heard.iter().map(|c| c[by + JUMP - BLOCK..by + LEN - 2 * LATE].to_vec()).collect::<Vec<_>>()
+    });
+    let loudest = |sound: &[f32]| sound.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(loudest(&want[0][BLOCK..]) > loudest(&want[0][..BLOCK]) + 0.05, "the jump is heard");
+    assert_eq!(differs(&want, &got), None);
+}
