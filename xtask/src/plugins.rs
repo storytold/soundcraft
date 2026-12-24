@@ -196,11 +196,13 @@ impl Plugin {
     }
 
     /// What SoundCraft warned of about this plugin. The rest is about other files, which every
-    /// process that looks for plugins warns of again, or is a plugin's own text.
+    /// process that looks for plugins warns of again, is a plugin's own text, or is about something
+    /// that didn't keep the plugin from being used: a slow scan, a delay that didn't settle, or a
+    /// scan helper that ended badly after its answer.
     fn warning(&self, warned: &[String]) -> Option<String> {
         let id = self.id.split_once(':').map_or(self.id.as_str(), |(_, id)| id);
         let own = |w: &&String| {
-            let text = !w.starts_with("clap plugin: ") && !w.ends_with(" to scan") && !unsettled(w);
+            let text = !w.starts_with("clap plugin: ") && !w.ends_with(" to scan") && !w.ends_with("its answer is used") && !unsettled(w);
             text && (w.contains(id) || w.starts_with("a plugin's ") || (!self.path.is_empty() && w.contains(&self.path)))
         };
         warned.iter().find(own).map(|w| without_folders(w, self))
@@ -850,6 +852,10 @@ mod tests {
         let about = |w: &str| p.warning(&["cannot load VST3 plugin /plugins/ours/other.vst3: bad file".into(), w.into()]);
         assert_eq!(about("VST3 plugin /elsewhere/b.vst3 took 5.0 s to scan"), None);
         assert_eq!(about("clap plugin: vst3:1 licensed to somebody"), None);
+        // The hosts' two messages for a scan helper that answered and then ended badly.
+        let file = "plugin /plugins/ours/a.vst3 answered the scan";
+        assert_eq!(about(&format!("VST3 {file}, then ended abnormally (exit code 3); its answer is used")), None);
+        assert_eq!(about(&format!("CLAP {file} but did not exit within 10 s; stopped, its answer is used")), None);
         assert_eq!(about("vst3:1: it can't start").as_deref(), Some("vst3:1: it can't start"));
         assert_eq!(about("cannot load VST3 plugin /plugins/ours/a.vst3: bad file").as_deref(), Some("cannot load VST3 plugin …/a.vst3: bad file"));
         let ended = Ended::Fine(String::new(), vec!["vst3:1: it can't start".into()]);
