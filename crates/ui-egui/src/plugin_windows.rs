@@ -234,7 +234,8 @@ impl SoundApp {
     /// replies are.
     pub(crate) fn editor_report(&self, at: Slot) -> (&'static str, Option<String>) {
         let Some(p) = &self.player else { return ("unavailable", Some("there is no audio engine to run the plugin".into())) };
-        if self.pending_editors.contains(&at) {
+        let hosted = slot_plugin(self, at).is_some_and(|plugin| soundcraft_mix::is_third_party(&plugin));
+        if hosted && self.pending_editors.contains(&at) {
             return ("pending", Some("the audio engine is still taking the last change; ask again in a moment".into()));
         }
         if p.editor_open(at.0, at.1) {
@@ -242,18 +243,24 @@ impl SoundApp {
         }
         if !p.has_editor(at.0, at.1) {
             // The player keeps no record of most built-in plugins, which always load.
-            let hosted = slot_plugin(self, at).is_some_and(|plugin| soundcraft_mix::is_third_party(&plugin));
             return if hosted && p.state_generation(at.0, at.1).is_none() {
                 ("unavailable", Some("the plugin is not loaded".into()))
             } else {
                 ("none", Some("the plugin has no editor of its own".into()))
             };
         }
-        if let Some(reason) = p.editor_error(at.0, at.1) {
-            return ("failed", Some(reason));
-        }
+        let error = p.editor_error(at.0, at.1);
+        // Before a failure: the editor stays shut until the user asks for it, whatever became of the last try.
         if p.state_refused(at.0, at.1) {
-            return ("held", Some("the plugin refused its saved settings, and opening its editor could replace them".into()));
+            let mut reason = "the plugin refused its saved settings, and opening its editor could replace them".to_string();
+            if let Some(error) = error {
+                reason.push_str("; it didn't open when asked to: ");
+                reason.push_str(&error);
+            }
+            return ("held", Some(reason));
+        }
+        if let Some(reason) = error {
+            return ("failed", Some(reason));
         }
         ("closed", None)
     }
@@ -410,7 +417,8 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "{track: id|name, slot: 0..|\"a\"..|\"instrument\", keep?: bool} — show the slot's plugin window: in the reusable ",
             "window (replacing what it showed, given as `replaced`), or with keep:true in a kept one; an open window comes to ",
             "the front. Needs the open window. Reply: {track, slot, window: \"reusable\"|\"kept\", replaced, windows: [{track, slot, window}], ",
-            "editor: \"open\"|\"none\" (the plugin has none)|\"failed\"|\"closed\" (by the user)|\"pending\" (opens in a moment)|\"held\" ",
+            "editor: \"open\"|\"none\" (the plugin has none)|\"failed\"|\"closed\" (the window was already open and its editor isn't: ",
+            "the user closed it, or the plugin was loaded again; close the window and open it again to get it back)|\"pending\" (opens in a moment)|\"held\" ",
             "(it refused its saved settings)|\"unavailable\" (not loaded), editor_reason: string|null}"
         ),
         "window.plugin_close" => {

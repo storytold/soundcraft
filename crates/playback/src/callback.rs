@@ -1656,8 +1656,12 @@ impl Side {
 
     pub(crate) fn open_editor(&mut self, key: (TrackId, usize)) -> Result<(), String> {
         let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no editor (or it is not loaded)".to_string())?;
+        let raised = e.is_open();
         if let Err(reason) = e.open() {
-            self.editor_errors.insert(key, reason.clone());
+            // An editor that didn't come forward had still opened: once it closes, this isn't why.
+            if !raised {
+                self.editor_errors.insert(key, reason.clone());
+            }
             return Err(reason);
         }
         self.editor_errors.remove(&key);

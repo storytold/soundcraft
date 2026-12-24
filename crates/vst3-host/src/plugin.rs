@@ -690,6 +690,11 @@ impl PluginEditor for Vst3Editor {
         self.link.is_open()
     }
 
+    /// A controller says that it has no view only when asked for one, so this turns false then.
+    fn has_window(&self) -> bool {
+        !self.link.viewless()
+    }
+
     fn idle(&mut self) -> Vec<(String, f32)> {
         self.link.idle();
         let mut out = Vec::new();

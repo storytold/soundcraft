@@ -408,7 +408,8 @@ pub trait PluginEditor: Send {
         None
     }
     /// Whether this handle can open a window. Parameter-only handles (an Audio Unit without a
-    /// Cocoa view) return false so the UI does not offer an editor button.
+    /// Cocoa view, a VST3 plugin that gave no view when asked to open) return false so the UI does
+    /// not offer an editor button.
     fn has_window(&self) -> bool {
         true
     }

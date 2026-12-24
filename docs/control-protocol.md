@@ -218,10 +218,12 @@ editor closes when the slot leaves the window (Hide All Floating
 Windows included) and comes forward with it. `window.plugin` says what became of that editor in
 `editor`, with the reason in `editor_reason` (null when there is nothing to explain): `"open"`,
 `"none"` (the plugin has no editor of its own), `"failed"` (it has one that couldn't open),
-`"closed"` (the slot's window was already open and the user had closed the editor), `"pending"` (the
-session just changed, so the editor opens in a moment: send the command again to see), `"held"` (the
-plugin refused its saved settings, and its editor waits for the user to ask) or `"unavailable"` (no
-audio engine, or the plugin isn't loaded). The slot's SoundCraft window opens in every case.
+`"closed"` (the slot's window was already open and its editor isn't: the user closed it, or the
+plugin was loaded again since, as after a change of audio device or track width; close the window
+and open it again to get it back), `"pending"` (the session just changed, so the editor opens in a
+moment: send the command again to see), `"held"` (the plugin refused its saved settings, and its
+editor waits for the user to ask) or `"unavailable"` (no audio engine, or the plugin isn't loaded).
+The slot's SoundCraft window opens in every case.
 
 Note audition: `midi.audition {"track":"Keys","note":60,"on":true}` plays one note on a MIDI or
 instrument track's instrument, as pressing a piano key, a fret or a note in the MIDI Editor does; the
