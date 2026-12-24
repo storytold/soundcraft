@@ -1534,7 +1534,10 @@ fn a_missing_plugins_lane_is_edited_by_its_id() {
     let stored = AutoParam::Plugin { slot: 0, param: "7".into() };
     {
         let tr = e.session_mut().track_mut(t).unwrap();
-        tr.mixer.inserts[0] = Some(Insert::new("clap:vendor.missing"));
+        let mut missing = Insert::new("clap:vendor.missing");
+        // Write to Current writes the value the session holds; without one it skips the lane.
+        missing.params.insert("7".into(), 0.75);
+        tr.mixer.inserts[0] = Some(missing);
         tr.lane_mut(&stored).set_point(0, 0.5);
     }
     let points =
@@ -1552,7 +1555,7 @@ fn a_missing_plugins_lane_is_edited_by_its_id() {
     let pasted = e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 100})).unwrap();
     assert!(pasted["points"].as_u64().unwrap() > 0, "{pasted}");
     let all = points(&e).unwrap();
-    assert!(all.iter().any(|p| p.0 == 40) && all.iter().any(|p| p.0 >= 100), "{all:?}");
+    assert!(all.contains(&(40, 0.75)) && all.iter().any(|p| p.0 >= 100), "{all:?}");
     assert_eq!(plugin_lanes(&e, t), vec![(0, "7".to_string())], "no other lane is made");
 
     // A name is not resolved without metadata, so it does not clear the id lane.
@@ -3112,6 +3115,152 @@ fn the_reply_reports_the_width_the_strip_processes() {
     let format = |name: &str| r["inserted"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["format"].as_str().unwrap().to_string();
     assert_eq!(format("Synth"), ChannelFormat::Stereo.label());
     assert_eq!(format("Vox"), ChannelFormat::Mono.label());
+}
+
+/// Anchors around a write on a plugin parameter come from the insert. A key the insert does not
+/// store uses the default the plugin reports, which is not 0 for this generator, and a stored
+/// value still wins over that default. Nothing here is written onto the plugin.
+#[test]
+fn an_unstored_plugin_param_anchors_a_write_at_its_reported_default() {
+    let info = soundcraft_dsp::plugin_info("signal_generator").unwrap();
+    let reported = info.params.iter().find(|p| p.id == "level").unwrap().default;
+    let stored = reported * 0.5;
+    assert!((reported - 0.0).abs() > 1.0 && (stored - reported).abs() > 1.0 && (stored - 0.0).abs() > 1.0, "{reported}");
+    let mut s = Session::default();
+    let open = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let held = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(open).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    let mut with = Insert::new("signal_generator");
+    with.params.insert("level".into(), stored);
+    s.track_mut(held).unwrap().mixer.inserts[0] = Some(with);
+    s.edit.selection = Range::new(100, 200);
+    let mut e = Engine::new(s);
+    let anchors = |e: &Engine, t: TrackId| {
+        let param = AutoParam::parse("plugin:a:level").unwrap();
+        let lane = e.session().track(t).unwrap().lane(&param).unwrap();
+        let before = lane.points.iter().find(|p| p.at < 100).unwrap().value;
+        let after = lane.points.iter().find(|p| p.at > 200).unwrap().value;
+        (before, after)
+    };
+    e.execute("automation.write_range", &json!({ "track": open.0, "param": "plugin:a:level", "start": 100, "end": 200, "value": stored })).unwrap();
+    let (before, after) = anchors(&e, open);
+    assert!((before - reported).abs() < 1e-3 && (after - reported).abs() < 1e-3, "unstored anchors {before} {after}, reported {reported}");
+    e.execute("automation.write_range", &json!({ "track": held.0, "param": "plugin:a:level", "start": 100, "end": 200, "value": reported })).unwrap();
+    let (before, after) = anchors(&e, held);
+    assert!((before - stored).abs() < 1e-3 && (after - stored).abs() < 1e-3, "stored anchors {before} {after}, stored {stored}, reported {reported}");
+}
+
+/// Write, Trim and Glide to Current leave a lane on a plugin parameter the insert doesn't store
+/// alone: its current value is the plugin's own setting, not the default the plugin reports
+/// (#2917). A stored value is still written.
+#[test]
+fn to_current_commands_skip_a_plugin_param_the_insert_does_not_store() {
+    const TO_CURRENT: [&str; 5] = [
+        "automation.write_to_current",
+        "edit.automation_trim_to_current",
+        "edit.automation_glide_to_current",
+        "edit.automation_trim_to_all",
+        "edit.automation_glide_to_all",
+    ];
+    let stored = 0.3;
+    let hosted = "clap:test.not.installed";
+    let mut s = Session::default();
+    let open = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let held = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(open).unwrap().mixer.inserts[0] = Some(Insert::new(hosted));
+    let mut with = Insert::new(hosted);
+    with.params.insert("level".into(), stored);
+    s.track_mut(held).unwrap().mixer.inserts[0] = Some(with);
+    for t in [open, held] {
+        s.track_mut(t).unwrap().view = "plugin:a:level".into();
+    }
+    s.edit.selection = Range::new(100, 200);
+    let mut e = Engine::new(s);
+    let param = AutoParam::parse("plugin:a:level").unwrap();
+    let lane = |e: &Engine, t: TrackId| e.session().track(t).unwrap().lane(&param).map(|l| l.points.clone()).unwrap_or_default();
+
+    let r = e.execute("automation.write_to_current", &json!({"tracks": [open.0, held.0]})).unwrap();
+    assert_eq!((&r["lanes"], &r["skipped"]), (&json!(1), &json!(1)), "the reply says a lane was skipped");
+    assert!(lane(&e, open).is_empty(), "nothing written for the unstored key: {:?}", lane(&e, open));
+    assert!(lane(&e, held).iter().any(|p| (p.value - stored).abs() < 1e-3), "the stored value is written: {:?}", lane(&e, held));
+
+    // A lane the user drew on the unstored key stays as drawn through Trim and Glide to Current.
+    e.execute("automation.write_range", &json!({"track": open.0, "param": "plugin:a:level", "start": 100, "end": 200, "value": stored})).unwrap();
+    let drawn = lane(&e, open);
+    // An edit to redo: a call that skips every lane changes nothing, so it adds no undo step and
+    // keeps Redo.
+    e.execute("mix.mute", &json!({"track": open.0})).unwrap();
+    assert!(e.undo());
+    let steps = e.undo_history().len();
+    for id in TO_CURRENT {
+        let r = e.execute(id, &json!({"tracks": [open.0], "start": 100, "end": 200})).unwrap();
+        assert_eq!((&r["lanes"], &r["skipped"]), (&json!(0), &json!(1)), "{id} counts it as skipped");
+        assert_eq!(lane(&e, open), drawn, "{id} leaves the lane alone");
+        assert_eq!(e.undo_history().len(), steps, "{id} adds no undo step");
+    }
+    assert!(e.redo(), "the mute can still be redone");
+
+    // A lane left on an empty slot has no current value either: no zeroes are written into it.
+    e.session_mut().track_mut(open).unwrap().mixer.inserts[0] = None;
+    for id in TO_CURRENT {
+        e.execute(id, &json!({"tracks": [open.0], "start": 100, "end": 200})).unwrap();
+        assert_eq!(lane(&e, open), drawn, "{id} leaves the lane of an empty slot alone");
+    }
+}
+
+/// Write to Current still writes a lane whose current value is known: a value stored for the
+/// track's instrument, and a built-in plugin's default, which is what it plays with.
+#[test]
+fn write_to_current_takes_an_instruments_stored_value_and_a_built_in_default() {
+    let reported = soundcraft_dsp::plugin_info("signal_generator").unwrap().param("level").unwrap().default;
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    let mut inst = Insert::new("clap:test.not.installed");
+    inst.params.insert("7".into(), 0.3);
+    tr.instrument = Some(inst);
+    let mut e = Engine::new(s);
+    for (view, want) in [("plugin:instrument:7", 0.3), ("plugin:a:level", reported)] {
+        e.session_mut().track_mut(t).unwrap().view = view.into();
+        let r = e.execute("automation.write_to_current", &json!({"tracks": [t.0], "start": 100, "end": 200})).unwrap();
+        assert_eq!(r["lanes"], 1, "{view}");
+        let param = soundcraft_model::parse_auto_param(view).unwrap();
+        let v = e.session().track(t).unwrap().lane(&param).map(|l| l.value_at(150, f32::NAN)).unwrap();
+        assert!((v - want).abs() < 1e-3, "{view}: {v}, not {want}");
+    }
+}
+
+/// Trim and Glide to Current change the lane the track shows, also when that is a parameter of its
+/// instrument, and leave the volume alone. One the session doesn't store is skipped.
+#[test]
+fn trim_and_glide_to_current_take_the_instrument_lane_on_show() {
+    let shown = soundcraft_model::parse_auto_param("plugin:instrument:7").unwrap();
+    for id in ["edit.automation_trim_to_current", "edit.automation_glide_to_current"] {
+        for stored in [true, false] {
+            let mut s = Session::default();
+            let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+            let tr = s.track_mut(t).unwrap();
+            let mut inst = Insert::new("clap:test.not.installed");
+            if stored {
+                inst.params.insert("7".into(), 0.3);
+            }
+            tr.instrument = Some(inst);
+            tr.view = "plugin:instrument:7".into();
+            tr.mixer.volume_db = 0.0;
+            tr.lane_mut(&AutoParam::Volume).set_point(0, -10.0);
+            tr.lane_mut(&shown).set_point(0, 0.9);
+            let volume = tr.lane(&AutoParam::Volume).cloned();
+            let drawn = tr.lane(&shown).cloned();
+            let mut e = Engine::new(s);
+            let r = e.execute(id, &json!({"tracks": [t.0], "start": 100, "end": 200})).unwrap();
+            let tr = e.session().track(t).unwrap();
+            assert_eq!(tr.lane(&AutoParam::Volume).cloned(), volume, "{id}, stored {stored}: the volume lane is not on show");
+            assert_eq!(tr.lane(&shown).cloned() != drawn, stored, "{id}, stored {stored}: the lane on show changes when it has a value to go to");
+            let counts = if stored { (json!(1), json!(0)) } else { (json!(0), json!(1)) };
+            assert_eq!((r["lanes"].clone(), r["skipped"].clone()), counts, "{id}, stored {stored}");
+        }
+    }
 }
 
 /// Inserting on many tracks takes parameter text like a single insert, and refuses `params` that

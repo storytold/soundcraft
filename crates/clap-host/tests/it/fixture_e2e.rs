@@ -291,6 +291,13 @@ fn state_saves_and_restores_into_a_new_instance() {
     assert!(!q.load_state(&[0xff; 16]), "NaN gain rejected by the plugin");
     assert!(!q.load_state(&[0u8; 4096]));
     assert_eq!(q.param("7"), Some(1.5));
+    // A value read before a load says nothing about the loaded state.
+    let mut unreadable = blob.clone();
+    unreadable[8..].copy_from_slice(&0.5f64.to_le_bytes());
+    assert!(q.load_state(&unreadable));
+    assert_eq!((q.param("7"), q.param("3")), (Some(1.5), None), "the plugin reports no mode");
+    assert!(q.set_param("3", 1.0));
+    assert_eq!(q.param("3"), Some(1.0), "a value the session sets is known again");
     // Plugins without clap.state.
     let mut s = soundcraft_clap_host::create(SYNTH).unwrap();
     assert!(s.save_state().is_none());

@@ -408,7 +408,8 @@ unsafe extern "C" fn params_get_value(p: *const clap_plugin, id: clap_id, out: *
     let v = match id {
         7 if !f.synth => f.gain,
         12 if f.synth => f.gain,
-        3 => f.mode,
+        // A state can hold a mode between the steps, which has no value to report.
+        3 if f.mode.fract() == 0.0 => f.mode,
         9 => 0.0,
         _ => return false,
     };

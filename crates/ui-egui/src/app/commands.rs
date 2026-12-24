@@ -132,6 +132,37 @@ impl SoundApp {
         }
     }
 
+    /// Say on the status line, and through its live region, that Write, Trim or Glide to Current left
+    /// lanes alone: it would otherwise look like it worked, or like nothing happened.
+    fn explain_skipped_lanes(&mut self, result: &Value) {
+        let n = result["skipped"].as_u64().unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        self.ui.status = if n == 1 {
+            crate::localization::text("1 plugin automation lane skipped: the session holds no current value for it").into()
+        } else {
+            crate::localized_format!("{n} plugin automation lanes skipped: the session holds no current value for them", n = n)
+        };
+        self.ui.announce_status();
+    }
+
+    /// After command `id` succeeded, say on the status line what its result alone doesn't show.
+    fn explain_result(&mut self, id: &str, params: &Value, result: &Value) {
+        match id {
+            "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(result),
+            "edit.paste" => self.announce_paste(result),
+            "mix.load_plugin_preset" => self.reopen_loaded_editors(id, params),
+            "track.group_suspend_all" => self.announce_group_suspension(),
+            "edit.fades_create" => self.report_fades(result),
+            "edit.invert_clip_mute" => self.announce_clip_mute_inversion(result),
+            "automation.write_to_current" | "automation.write_to_all" => self.explain_skipped_lanes(result),
+            c if c.starts_with("edit.automation_trim") || c.starts_with("edit.automation_glide") => self.explain_skipped_lanes(result),
+            "edit.consolidate" => self.explain_video_only_consolidate(params, result),
+            _ => {}
+        }
+    }
+
     /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
     /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
     /// still waits in its plan.
@@ -374,16 +405,7 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
-                match id {
-                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
-                    "edit.paste" => self.announce_paste(&v),
-                    "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
-                    "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
-                    "track.group_suspend_all" => self.announce_group_suspension(),
-                    "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
-                    "edit.fades_create" => self.report_fades(&v),
-                    _ => {}
-                }
+                self.explain_result(id, &params, &v);
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }

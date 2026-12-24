@@ -1333,13 +1333,17 @@ fn shared_free_slot<'a>(tracks: impl Iterator<Item = &'a soundcraft_model::Track
     free.iter().position(|n| *n == best)
 }
 
-/// The plugin with its default parameters and any `params` given, checked before anything changes.
+/// The plugin with any `params` given, checked before anything changes, on top of its default
+/// parameters for a built-in one. A hosted plugin keeps its own initial state for the rest: the
+/// defaults it reports need not be what it loads with (#2681).
 /// `at` is the one track and slot it goes to; parameter text is then parsed by the live instance
 /// there when the app has the same plugin loaded. Many tracks have no single instance to ask.
 fn new_insert(e: &mut Engine, p: &Value, info: &soundcraft_dsp::PluginInfo, rate: f32, at: Option<(TrackId, usize)>) -> Result<Insert> {
     let mut ins = Insert::new(info.id);
-    for pi in info.params {
-        ins.params.insert(pi.id.to_string(), pi.default);
+    if !soundcraft_mix::is_third_party(info.id) {
+        for pi in info.params {
+            ins.params.insert(pi.id.to_string(), pi.default);
+        }
     }
     if let Some(params) = p.get("params") {
         let obj = params.as_object().ok_or_else(|| bad("mix.insert", "`params` must be an object"))?;
@@ -2224,7 +2228,8 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
-/// The static (non-automated) value of a parameter on a track.
+/// The static (non-automated) value of a parameter on a track. A plugin parameter the insert
+/// does not store uses the default the plugin reports. That default is not written onto the plugin.
 pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
     match param {
         AutoParam::Volume => tr.mixer.volume_db,
@@ -2243,6 +2248,21 @@ pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> 
                 .unwrap_or(0.0)
         }),
     }
+}
+
+/// The value Write, Trim and Glide to Current take for `param` on `tr`. `None` for a lane on an
+/// empty slot, and for a hosted plugin's parameter the session doesn't store: its current value is
+/// the plugin's own setting, and the default the plugin reports needn't be it, so those commands
+/// leave such a lane alone rather than fill it with a value the user never had (#2917). A built-in
+/// plugin does start from its default.
+pub(crate) fn stored_current(tr: &soundcraft_model::Track, param: &AutoParam) -> Option<f32> {
+    if let AutoParam::Plugin { slot, param: key } = param {
+        let ins = tr.plugin_at(*slot)?;
+        if soundcraft_mix::is_third_party(&ins.plugin) && !ins.params.contains_key(key) {
+            return None;
+        }
+    }
+    Some(current_value(tr, param))
 }
 
 fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -2300,8 +2320,10 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
     let cmd = "automation.write_to_current";
     let tracks = tracks_required(e, cmd, p)?;
     let r = range_param(e, cmd, p)?;
+    // What to write is settled first: only a real change may touch the session, so a call that
+    // skips every lane leaves no undo step and keeps Redo.
+    let (mut writes, mut skipped) = (Vec::new(), 0);
     // The shown lane may name a plugin parameter. Existing lanes are already stored keys.
-    let mut plan = Vec::with_capacity(tracks.len());
     for t in &tracks {
         let tr = e.session().track(*t).ok_or_else(|| bad(cmd, "no track"))?;
         let params = if all {
@@ -2322,18 +2344,23 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
             validate_automation_target(e, cmd, &[*t], &lane)?;
             vec![lane]
         };
-        plan.push((*t, params));
-    }
-    let s = e.session_mut();
-    for (t, params) in &plan {
-        if let Some(tr) = s.track_mut(*t) {
-            for param in params {
-                let v = current_value(tr, param);
-                tr.lane_mut(param).write_range(r.start, r.end, v, v);
+        for param in params {
+            match stored_current(tr, &param) {
+                Some(v) => writes.push((*t, v, param)),
+                None => skipped += 1,
             }
         }
     }
-    Ok(json!({}))
+    let lanes = writes.len();
+    if lanes > 0 {
+        let s = e.session_mut();
+        for (t, v, param) in writes {
+            if let Some(tr) = s.track_mut(t) {
+                tr.lane_mut(&param).write_range(r.start, r.end, v, v);
+            }
+        }
+    }
+    Ok(json!({"lanes": lanes, "skipped": skipped}))
 }
 
 /// Clip-gain envelope value in dB. An empty envelope contributes nothing, and the last point holds.

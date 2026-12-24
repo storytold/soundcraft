@@ -26,6 +26,10 @@ pub struct AuPlugin {
     /// Audio Unit id of each `info.params` entry (same order).
     ids: Vec<u32>,
     values: Vec<f32>,
+    /// Whether each of `values` came from the plugin (read at creation or after a state load, or
+    /// set by us). One the plugin could not report holds the reported default for display, and
+    /// `param` does not pass it off as the plugin's own value.
+    known: Vec<bool>,
     /// Pending MIDI, kept sorted by time. Never grows past `EVENT_CAP`.
     events: Vec<MidiEvent>,
     held: [bool; 128],
@@ -50,12 +54,15 @@ impl AuPlugin {
                 })
             })
             .collect();
-        let values = info.params.iter().zip(&ids).map(|(p, &id)| inst.get_param(id).map_or(p.default, |v| p.clamp(v))).collect();
+        let read: Vec<Option<f32>> = info.params.iter().zip(&ids).map(|(p, &id)| inst.get_param(id).map(|v| p.clamp(v))).collect();
+        let known = read.iter().map(Option::is_some).collect();
+        let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
         AuPlugin {
             inst,
             info,
             ids,
             values,
+            known,
             events: Vec::with_capacity(EVENT_CAP),
             held: [false; 128],
             has_input,
@@ -91,13 +98,23 @@ impl AuPlugin {
         Ok(link)
     }
 
-    /// Re-reads every parameter value from the unit (after a state load).
+    /// Re-reads every parameter value from the unit (after a state load). One it doesn't report
+    /// now is no longer known: `prepare` would send the one from before the load over the state.
     fn refresh_values(&mut self) {
-        for ((slot, p), &id) in self.values.iter_mut().zip(self.info.params).zip(&self.ids) {
-            if let Some(v) = self.inst.get_param(id) {
+        for (((slot, k), p), &id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
+            let read = self.inst.get_param(id);
+            if let Some(v) = read {
                 *slot = p.clamp(v);
             }
+            *k = read.is_some();
         }
+    }
+
+    /// What `prepare` sends again, so a re-initialized unit matches the session: every value but
+    /// those the unit could never report. For these there is only the reported default, and
+    /// sending it would overwrite the unit's own value.
+    fn known_values(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.ids.iter().zip(&self.values).zip(&self.known).filter(|&(_, &known)| known).map(|((&id, &v), _)| (id, v))
     }
 
     /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
@@ -130,8 +147,15 @@ impl Plugin for AuPlugin {
                 self.tail = 0;
             }
         }
-        // Re-send every value so a re-initialized unit matches the session.
-        for (&id, &v) in self.ids.iter().zip(&self.values) {
+        // A unit may only report its values once initialized: read the ones it could not report
+        // at creation, so the re-send below does not push reported defaults onto it.
+        for (((slot, k), p), &id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
+            if !*k && let Some(v) = self.inst.get_param(id) {
+                *slot = p.clamp(v);
+                *k = true;
+            }
+        }
+        for (id, v) in self.known_values() {
             self.inst.set_param(id, v);
         }
     }
@@ -157,12 +181,15 @@ impl Plugin for AuPlugin {
         if let Some(slot) = self.values.get_mut(i) {
             *slot = v;
         }
+        if let Some(k) = self.known.get_mut(i) {
+            *k = true;
+        }
         true
     }
 
     fn param(&self, id: &str) -> Option<f32> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
-        self.values.get(i).copied()
+        self.known.get(i).copied().unwrap_or(false).then(|| self.values.get(i).copied()).flatten()
     }
 
     fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
@@ -411,5 +438,60 @@ impl PluginEditor for AuEditor {
         let i = self.info.params.iter().position(|p| p.id == id)?;
         let value = self.link.param_value(*self.ids.get(i)?)?;
         Some(self.info.params.get(i)?.clamp(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soundcraft_dsp::{Category, ParamInfo, Taper, Unit};
+
+    /// A parameter the unit can't report, also once initialized, is not sent its reported default
+    /// by `prepare`; once the session sets it, it is.
+    #[test]
+    fn prepare_sends_no_default_for_a_parameter_the_unit_cannot_report() {
+        let four = |c: &[u8; 4]| u32::from_be_bytes(*c);
+        let Ok(inst) = Instance::new(four(b"aufx"), four(b"lpas"), four(b"appl"), true) else {
+            eprintln!("AULowpass not installed; skipping");
+            return;
+        };
+        // AULowpass has parameters 0 (cutoff) and 1 (resonance), and none with the other id.
+        const fn param(id: &'static str) -> ParamInfo {
+            ParamInfo {
+                id,
+                name: "P",
+                min: 0.0,
+                max: 20_000.0,
+                default: 500.0,
+                unit: Unit::Hz,
+                taper: Taper::Linear,
+                choices: &[],
+                automatable: true,
+            }
+        }
+        static PARAMS: [ParamInfo; 2] = [param("0"), param("4242")];
+        static INFO: PluginInfo = PluginInfo {
+            id: "au:test",
+            name: "Test",
+            short_name: "Test",
+            category: Category::Eq,
+            params: &PARAMS,
+            is_instrument: false,
+            audiosuite: false,
+        };
+        let mut p = AuPlugin::new(inst, &INFO, true, false);
+        p.prepare(48_000.0, 512, 2);
+        let sent = |p: &AuPlugin| p.known_values().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(sent(&p), [0], "only the parameter the unit reports");
+        assert!(!p.set_param("4242", 700.0));
+        assert_eq!(sent(&p), [0], "a value the unit refused is not sent again");
+        // As after a value a unit took for a parameter it doesn't report.
+        p.known = vec![true, true];
+        assert_eq!(sent(&p), [0, 4242], "a value the session set is sent again");
+        let state = p.save_state().expect("the unit saves its state");
+        assert!(p.load_state(&state));
+        assert_eq!(p.param("4242"), None, "the unit doesn't report it after the load");
+        p.prepare(48_000.0, 512, 2);
+        assert_eq!(sent(&p), [0], "the value from before a state load is not sent over the state");
     }
 }
