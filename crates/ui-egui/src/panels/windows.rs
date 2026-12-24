@@ -87,7 +87,8 @@ pub(super) fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui:
     }
     // The title is translated for display, but the id keeps the English source so a language
     // switch does not move or resize the window.
-    egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size).show(ctx, body);
+    let shown = egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size).show(ctx, body);
+    super::escape::window(ctx, &shown, open);
 }
 
 fn automation(app: &mut SoundApp, ctx: &egui::Context) {
@@ -374,7 +375,7 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("Workspace"))
+    let shown = egui::Window::new(crate::localization::text("Workspace"))
         .id(egui::Id::unique("Workspace"))
         .open(&mut open)
         .default_size(vec2(460.0, 420.0))
@@ -429,6 +430,7 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
                 egui::RichText::new(crate::localization::text("Double-click to import audio/MIDI at the insertion point or open a session.")).small(),
             );
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_workspace = open;
 }
 

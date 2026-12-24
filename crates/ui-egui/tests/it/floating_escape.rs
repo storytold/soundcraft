@@ -7,6 +7,7 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
 
 type AppHarness = Harness<'static, SoundApp>;
@@ -135,4 +136,47 @@ fn a_drag_takes_the_escape_before_the_windows() {
     h.run_steps(2);
     escape(&mut h);
     assert!(!shown(&h, "Transport"), "with the drag over, Escape closes the window on top");
+}
+
+/// Any other tool window over Transport takes the Escape, so Transport, which it may cover, never closes in its place.
+#[test]
+fn every_tool_window_closes_before_the_one_behind_it() {
+    let mut h = harness();
+    h.state_mut().ui.show_transport = true;
+    h.run_steps(3);
+    let mut wrong = Vec::new();
+    for (command, title) in [
+        ("window.automation", "Automation"),
+        ("window.beat_detective", "Beat Analysis"),
+        ("window.import_aaf", "Import Session Data — AAF"),
+        ("window.loudness", "Loudness"),
+        ("window.midi_ops", "MIDI Operations"),
+        ("window.renderer", "Renderer"),
+        ("window.rtp", "MIDI Real-Time Properties"),
+        ("window.score", "Score Editor"),
+        ("window.tempo_ops", "Tempo Operations"),
+        ("window.time_ops", "Time Operations"),
+        ("window.ui_customization", "Appearance"),
+        ("window.video", "Video"),
+        ("window.video_universe", "Video Universe"),
+        ("window.workspace", "Workspace"),
+    ] {
+        h.state_mut().run(command, json!({})).unwrap();
+        h.run_steps(3);
+        raise(&mut h, title);
+        assert!(shown(&h, title) && shown(&h, "Transport"), "{title} is up over Transport");
+        escape(&mut h);
+        if shown(&h, title) || !shown(&h, "Transport") {
+            wrong.push(title);
+            h.state_mut().ui.show_transport = true;
+            h.run_steps(3);
+        }
+    }
+    h.state_mut().ui.audiosuite = Some("normalize".into());
+    h.run_steps(3);
+    escape(&mut h);
+    if h.state().ui.audiosuite.is_some() || !shown(&h, "Transport") {
+        wrong.push("AudioSuite");
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }

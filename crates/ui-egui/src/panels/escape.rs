@@ -1,5 +1,6 @@
-//! Escape closes the topmost floating tool window (Transport, Big Counter, a plugin, Send, Output, About, Session
-//! Info), one per press, unless a menu, a text field, a drag, a dialog, Preferences or Search takes it.
+//! Escape closes the topmost floating tool window, one per press, unless a menu, a text field, a drag, a dialog,
+//! Preferences or Search takes it. Every such window calls [`window`] after its `show`: one that doesn't would let
+//! Escape close a window behind it.
 
 use crate::SoundApp;
 use egui::{Context, Id, InnerResponse, LayerId};

@@ -70,13 +70,14 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
+    let shown = egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
         .id(egui::Id::unique("Appearance"))
         .open(&mut open)
         .default_size(vec2(700.0, 540.0))
         .min_size(vec2(520.0, 380.0))
         .resizable(true)
         .show(ctx, |ui| body(app, ui));
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.extra.show_ui_customization = open;
 }
 
