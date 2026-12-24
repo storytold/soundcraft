@@ -295,7 +295,7 @@ impl MixEngine {
             main: vec![vec![0.0; max_block]; MAIN_CHANNELS],
             main_fmt: ChannelFormat::Stereo,
             meters: HashMap::new(),
-            main_meter: StripMeter::default(),
+            main_meter: StripMeter::with_channels(0),
             lfe_lowpass_hz: 0.0,
             loudness: None,
             main_loudness: Loudness::default(),
@@ -564,15 +564,14 @@ impl MixEngine {
         changed
     }
 
-    /// Bring plugin instances in line with the session (creates/destroys as needed). Allocates;
-    /// call outside the realtime thread when the document changes, or let `render` do it.
-    pub fn sync(&mut self, s: &Session) {
-        let mb = self.max_block;
+    /// Gives the main mix the format of the session. A host does it before the audio thread gets a new engine, which
+    /// then has no need to.
+    pub fn fit_main(&mut self, s: &Session) {
         let main_ch = main_channels(s);
         let fmt = s.main_format();
         let resized = self.main.len() != main_ch;
         if resized {
-            self.main = vec![vec![0.0; mb]; main_ch];
+            self.main = vec![vec![0.0; self.max_block]; main_ch];
         }
         if resized || fmt != self.main_fmt {
             // Another main format is another programme: what was measured no longer applies, and
@@ -582,6 +581,17 @@ impl MixEngine {
             self.reset_loudness();
             self.weigh_loudness();
         }
+    }
+
+    /// Bring plugin instances in line with the session (creates/destroys as needed). Allocates;
+    /// call outside the realtime thread when the document changes, or let `render` do it.
+    pub fn sync(&mut self, s: &Session) {
+        let mb = self.max_block;
+        let main_ch = main_channels(s);
+        if self.external && self.main.len() != main_ch {
+            self.offered.made_here();
+        }
+        self.fit_main(s);
         let mut cx = SlotCtx {
             sr: self.sample_rate,
             mb,
@@ -613,12 +623,11 @@ impl MixEngine {
                 cx.offered.made_here();
                 Strip::new()
             });
-            if strip.buf.len() != ch {
-                // Clip effects, like the inserts below, are made for a number of channels.
-                strip.clip_fx.clear();
-            }
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
-                if cx.external {
+                if let Some(mut room) = cx.offered.width(t.id, ch) {
+                    strip.move_to(&mut room);
+                    cx.offered.hand_back_strip(room);
+                } else if cx.external {
                     cx.offered.made_here();
                     strip.make_room(ch, mb);
                 } else {
@@ -746,7 +755,8 @@ impl MixEngine {
     /// also call it right after swapping sessions so slots are filled before playback starts.
     pub fn ensure_synced(&mut self, s: &Session) {
         let key = structure_key(s);
-        if key != self.synced {
+        let resynced = key != self.synced;
+        if resynced {
             self.sync(s);
             if key != self.ordered {
                 if !self.offered.order(key, &mut self.order) {
@@ -756,6 +766,14 @@ impl MixEngine {
                 self.ordered = key;
             }
             self.synced = key;
+        }
+        self.offered.place_clip_fx(s, &mut self.strips);
+        if resynced {
+            // Clip effects, like the inserts, are made for a number of channels.
+            for strip in self.strips.values_mut() {
+                let ch = strip.buf.len();
+                strip.clip_fx.retain(|_, fx| fx.channels() == ch);
+            }
         }
     }
 
@@ -886,8 +904,11 @@ impl MixEngine {
         // Clip effects that were all removed must not come back with their old state when one is set again,
         // so they go at once, whatever their track does: its clip may not play, or it may hear its input.
         // Bypassed ones stay, so switching them on again makes no plugins.
-        for st in self.strips.values_mut() {
-            st.clip_fx.retain(|&clip, _| clips::stored_clip_fx_params(s, clip).is_some());
+        // The clip effects made ahead are already without them.
+        if !self.offered.clip_fx_current {
+            for st in self.strips.values_mut() {
+                st.clip_fx.retain(|&clip, _| clips::stored_clip_fx_params(s, clip).is_some());
+            }
         }
         for b in self.busses.values_mut() {
             b.age = send_automation::SignalAge::Empty;

@@ -181,6 +181,8 @@ pub(crate) struct Strip {
     pub(crate) fader_db: Option<FaderEnd>,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
+    /// How many clip effects this strip had to make or drop itself.
+    pub(crate) clip_fx_made: usize,
     clipbuf: Vec<Vec<f32>>,
     /// Total latency of the active inserts (samples).
     pub(crate) latency: usize,
@@ -323,6 +325,19 @@ impl DelayLine {
     pub(crate) fn clear(&mut self) {
         self.held = 0;
     }
+
+    /// Goes on in the rings of `other`, empty ones for another number of channels, with what this line holds. Rings
+    /// that grew stay: `reserve` gives them the channels then. Allocates and frees nothing.
+    fn move_to(&mut self, other: &mut DelayLine) {
+        let ring = |line: &DelayLine| line.bufs.first().map_or(0, Vec::len);
+        if ring(self) != ring(other) {
+            return;
+        }
+        for (mine, theirs) in self.bufs.iter_mut().zip(&mut other.bufs) {
+            std::mem::swap(mine, theirs);
+        }
+        std::mem::swap(&mut self.bufs, &mut other.bufs);
+    }
 }
 
 impl Strip {
@@ -337,6 +352,7 @@ impl Strip {
     /// would first need during playback.
     pub(crate) fn make_room(&mut self, ch: usize, mb: usize) {
         self.buf = vec![vec![0.0; mb]; ch];
+        self.clipbuf = vec![vec![0.0; mb]; ch];
         self.scratch.resize(self.scratch.len().max(mb), 0.0);
         for copies in [&mut self.pre, &mut self.outbuf] {
             copies.clear();
@@ -345,6 +361,18 @@ impl Strip {
         for line in [&mut self.align, &mut self.align_pre, &mut self.out_extra] {
             line.reserve(ch);
         }
+    }
+
+    /// Takes the buffers of `room`, a strip made for another number of channels, and leaves it its own. Allocates and
+    /// frees nothing.
+    pub(crate) fn move_to(&mut self, room: &mut Strip) {
+        std::mem::swap(&mut self.buf, &mut room.buf);
+        std::mem::swap(&mut self.clipbuf, &mut room.clipbuf);
+        std::mem::swap(&mut self.pre, &mut room.pre);
+        std::mem::swap(&mut self.outbuf, &mut room.outbuf);
+        self.align.move_to(&mut room.align);
+        self.align_pre.move_to(&mut room.align_pre);
+        self.out_extra.move_to(&mut room.out_extra);
     }
 
     pub(crate) fn new() -> Self {
@@ -365,6 +393,7 @@ impl Strip {
             gr: 0.0,
             fader_db: None,
             clip_fx: HashMap::new(),
+            clip_fx_made: 0,
             clipbuf: Vec::new(),
             latency: 0,
             input_age: SignalAge::Known(0),
@@ -595,8 +624,9 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
                 }
                 zero_buf(&mut strip.clipbuf, frames);
                 render_clip(s, clip, pos, frames, &mut strip.clipbuf, &mut strip.scratch);
+                let new = usize::from(!strip.clip_fx.contains_key(&clip.id.0));
                 let fx = strip.clip_fx.entry(clip.id.0).or_insert_with(|| ClipFx::new(s.sample_rate.as_f64() as f32, nch));
-                fx.configure(params);
+                strip.clip_fx_made = strip.clip_fx_made.wrapping_add(new + fx.configure(params));
                 fx.process(&mut strip.clipbuf, frames);
                 for (d, c) in strip.buf.iter_mut().zip(strip.clipbuf.iter()) {
                     for (x, y) in d.iter_mut().zip(c.iter()).take(frames) {

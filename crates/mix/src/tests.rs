@@ -2621,7 +2621,12 @@ fn parts_made_ahead_sound_like_the_engines_own() {
     });
     let mut maker = PartsMaker::default();
     let mut second = None;
-    for step in 0..60_i64 {
+    let third = add(&mut s);
+    let clip = s.track(first).unwrap().clips()[0].id.0;
+    let set = |s: &mut Session, param: &str, value: f64| {
+        s.edit.values.insert(format!("clip_fx.{clip}.{param}"), value);
+    };
+    for step in 0..80_i64 {
         match step {
             10 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("compressor")),
             15 => second = Some(add(&mut s)),
@@ -2629,6 +2634,17 @@ fn parts_made_ahead_sound_like_the_engines_own() {
             25 => s.track_mut(aux).unwrap().mixer.inserts[2] = Some(Insert::new("room_reverb")),
             35 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("pitch_shifter")),
             45 => s.tracks.retain(|t| Some(t.id) != second),
+            // Clip effects: a gain, an EQ next to it, a compressor, the EQ gone, all of them gone.
+            50 => set(&mut s, "gain", -6.0),
+            52 => set(&mut s, "eq.output_gain", 6.0),
+            54 => set(&mut s, "comp.threshold", -30.0),
+            56 => s.edit.values.retain(|k, _| !k.contains(".eq.")),
+            // Another width, also of the clip's effects, while the track waits for a later one.
+            58 => s.track_mut(first).unwrap().mixer.inserts[0] = None,
+            60 => s.track_mut(third).unwrap().mixer.inserts[0] = Some(Insert::new("pitch_shifter")),
+            62 => s.track_mut(first).unwrap().format = ChannelFormat::Mono,
+            66 => s.track_mut(first).unwrap().format = ChannelFormat::Stereo,
+            70 => s.edit.values.clear(),
             _ => {}
         }
         if let Some((parts, now)) = maker.parts(&s, 48_000.0, 512, &[], &[]) {
@@ -2646,6 +2662,53 @@ fn parts_made_ahead_sound_like_the_engines_own() {
     }
     assert_eq!(engines[0].parts_made_here(), 0);
     assert!(engines[1].parts_made_here() > 0);
+}
+
+/// Edits that are taken back before the audio thread sees them change nothing, also not what a clip's effects are in the
+/// middle of.
+#[test]
+fn an_edit_taken_back_within_a_block_leaves_the_clip_effects_playing() {
+    type Edit = fn(&mut Session, TrackId);
+    let edits: [(&str, Edit); 4] = [
+        ("another width", |s, t| s.track_mut(t).unwrap().format = ChannelFormat::Stereo),
+        ("no effects", |s, _| s.edit.values.clear()),
+        ("no clip", |s, t| s.track_mut(t).unwrap().playlist_mut().unwrap().clips.clear()),
+        ("no track", |s, t| s.tracks.retain(|x| x.id != t)),
+    ];
+    for (what, edit) in edits {
+        let mut s = Session::default();
+        s.pool.insert(SourceId(906), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] })));
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let clip = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "x", SourceId(906), 0, 0, 48_000));
+        for (param, value) in [("eq.output_gain", -20.0), ("comp.threshold", -40.0)] {
+            s.edit.values.insert(format!("clip_fx.{}.{param}", clip.0), value);
+        }
+        let mut other = s.clone();
+        edit(&mut other, t);
+        let [plain, edited] = [false, true].map(|with_edit| {
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.set_external_instances(true);
+            let mut maker = PartsMaker::default();
+            let mut out = vec![vec![0.0; 512]; 2];
+            for block in 0..20 {
+                let there_and_back = [&other, &s];
+                let sent = if with_edit && block == 19 { &there_and_back[..] } else { &there_and_back[1..] };
+                for s in sent {
+                    if let Some((parts, now)) = maker.parts(s, 48_000.0, 512, &[], &[]) {
+                        assert!(eng.offer(parts).is_none());
+                        maker = now;
+                    }
+                }
+                eng.render(&s, block * 512, 512, &mut out);
+                eng.take_offered(&mut offers());
+            }
+            assert_eq!(eng.parts_made_here(), 0, "{what}");
+            out
+        });
+        assert!(plain[0].iter().any(|x| *x != 0.0));
+        assert_eq!(edited, plain, "{what}");
+    }
 }
 
 /// An engine that was offered more than it keeps gives the parts back and goes on with its own.
