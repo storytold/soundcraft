@@ -180,6 +180,9 @@ pub struct MidiFeed {
     pass_end: AtomicI64,
     /// When the last record pass was begun ([`Self::begin_pass`]); `i64::MIN` before the first.
     pass_begin: AtomicI64,
+    /// Where the transport starts for the last pass begun, when it was begun from stop
+    /// ([`Self::begin_pass_from`]); `i64::MIN` for one begun while the transport was running.
+    pass_start: AtomicI64,
     /// A pass was begun whose start command the audio thread has not read yet.
     begin_pending: AtomicBool,
     /// When each port last had an event dropped by the full queue, by the place of its bit in
@@ -214,6 +217,7 @@ impl Default for MidiFeed {
             passes: AtomicU64::new(0),
             pass_end: AtomicI64::new(i64::MAX),
             pass_begin: AtomicI64::new(i64::MIN),
+            pass_start: AtomicI64::new(i64::MIN),
             begin_pending: AtomicBool::new(false),
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             stop_at: AtomicI64::new(0),
@@ -445,7 +449,19 @@ impl MidiFeed {
     /// While the transport is already running, what arrives from here on belongs to the pass,
     /// also when the audio thread takes it in before it reads that command.
     pub fn begin_pass(&self) {
-        // The time first: whoever sees the pass as begun also sees when.
+        self.begin_pass_at(i64::MIN);
+    }
+
+    /// UI thread: like [`Self::begin_pass`], for a pass that starts the transport at `start`.
+    /// The audio thread may take a while to start it: what is played meanwhile belongs to the
+    /// pass and goes to its start.
+    pub fn begin_pass_from(&self, start: Samples) {
+        self.begin_pass_at(start);
+    }
+
+    fn begin_pass_at(&self, start: i64) {
+        // Place and time first: whoever sees the pass as begun also sees where and when.
+        self.pass_start.store(start, Ordering::Release);
         self.pass_begin.store(self.now(), Ordering::Release);
         self.begin_pending.store(true, Ordering::Release);
     }
@@ -460,6 +476,12 @@ impl MidiFeed {
     /// Audio thread: whether a pass was begun whose start command has not been read yet.
     pub(crate) fn begin_pending(&self) -> bool {
         self.begin_pending.load(Ordering::Acquire)
+    }
+
+    /// Audio thread: where the transport starts for the pass last begun; `None` when it was
+    /// running already.
+    pub(crate) fn pass_start(&self) -> Option<Samples> {
+        Some(self.pass_start.load(Ordering::Acquire)).filter(|at| *at != i64::MIN)
     }
 
     /// Audio thread: the command that starts the pass was read.
@@ -539,8 +561,9 @@ impl MidiFeed {
     }
 
     /// The audio engine that owed the passes ended so far is gone (another one takes the feed):
-    /// nothing is owed any more.
+    /// nothing is owed any more, and a pass it never heard of does not begin in the next one.
     pub fn forgive_passes(&self) {
+        self.begin_pending.store(false, Ordering::Release);
         self.pass_end.store(i64::MAX, Ordering::Release);
         self.captures_done.fetch_max(self.passes.load(Ordering::Acquire), Ordering::AcqRel);
     }

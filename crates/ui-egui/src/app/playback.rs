@@ -250,11 +250,15 @@ impl SoundApp {
     /// recording).
     fn begin_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>) {
         self.lost_shown = 0;
-        self.begin_midi_take();
+        let already_playing = self.is_playing();
+        let e = self.engine.session().edit.clone();
+        let sel = e.selection;
+        let (pre, post) = if e.pre_post_roll { (e.pre_roll, e.post_roll) } else { (0, 0) };
+        let from = (sel.start - pre).max(0);
+        self.begin_midi_take((!already_playing).then_some(from));
         if let Some(p) = &self.player {
             p.set_recording(true);
         }
-        let already_playing = self.is_playing();
         self.engine.transport.recording = true;
         self.record_heard_lag = 0;
         if already_playing {
@@ -267,10 +271,6 @@ impl SoundApp {
             self.plan_recording(takes, None);
             return;
         }
-        let e = self.engine.session().edit.clone();
-        let sel = e.selection;
-        let (pre, post) = if e.pre_post_roll { (e.pre_roll, e.post_roll) } else { (0, 0) };
-        let from = (sel.start - pre).max(0);
         // Loop recording needs a selection the transport will loop: one too short for that is
         // recorded as a punch, like any other selection. Pre-roll plays once, before the first
         // pass, and the passes start at the selection.
