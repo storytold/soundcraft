@@ -504,10 +504,11 @@ fn read_take_file(path: &Path, hz: u32, stream: bool) -> Result<TakeFile, Engine
 }
 
 /// The length at the session's rate `hz` of `frames` recorded at `rate`, and whether they are resampled.
+/// Not `resampled_len`, which ends at the longest audio a conversion in memory gives: a take longer
+/// than that goes on in its next file ([`take_file_samples`]).
 fn session_len(frames: u64, rate: u32, hz: u32) -> (Samples, bool) {
     let resampled = rate != hz && rate > 0;
-    let frames = usize::try_from(frames).unwrap_or(usize::MAX);
-    let len = if resampled { soundcraft_dsp::offline::resampled_len(frames, rate, hz) } else { frames };
+    let len = if resampled { soundcraft_dsp::offline::converted_len(frames, rate, hz) } else { frames };
     (i64::try_from(len).unwrap_or(i64::MAX), resampled)
 }
 

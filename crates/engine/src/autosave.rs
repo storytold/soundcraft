@@ -1515,6 +1515,37 @@ mod tests {
         }
     }
 
+    /// Whether a loop take is long enough to keep goes by its whole length, also when it was recorded
+    /// at another rate and is longer than one conversion gives: the take goes on in a next file there.
+    #[test]
+    fn a_long_loop_take_at_another_rate_whose_drive_was_away_keeps_its_plan() {
+        use crate::io::{Stop, Take, finish_recording_keeping};
+        let dir = folder("autosave-managed-long-loop");
+        let _gone = Gone(dir.clone());
+        let media = dir.join("Stage");
+        std::fs::create_dir_all(&media).unwrap();
+        let mut e = Engine::default();
+        e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        let track = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let vox = soundcraft_model::TrackId(track);
+        let take = managed_take(&media, "Vox_01.wav", &[0.5; 400], &[400]);
+        std::fs::rename(&take, dir.join("aside.wav")).unwrap();
+        // A loop of four hours at the session's 48 kHz, recorded at 44.1 kHz.
+        let plan = Recording {
+            start: 0,
+            pass: Some(4 * 3_600 * 48_000),
+            punch: None,
+            rate: 44_100,
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+        };
+        let mut kept = |minutes: u64| {
+            let recorded = Some(minutes * 60 * 44_100);
+            finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())], Stop::Asked, recorded).1.is_some()
+        };
+        assert!(kept(150), "stopped past the middle of the pass: recovery has it to place");
+        assert!(!kept(110), "stopped before the middle: discarded");
+    }
+
     /// A first loop pass that went on in a second file Stop couldn't read keeps its plan, and
     /// recovery places the rest where it was recorded.
     #[test]
