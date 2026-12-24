@@ -29,6 +29,7 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod localization;
+pub mod look;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
 pub mod menus;
@@ -56,7 +57,7 @@ use soundcraft_model::TrackId;
 use soundcraft_playback::record::Trouble;
 use soundcraft_playback::{OutputTrouble, Player};
 use soundcraft_time::{Range, Samples};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 
 pub use control::ControlRequest;
@@ -241,6 +242,8 @@ pub struct UiState {
     pub language: localization::Language,
     /// Appearance (`ui.theme`): dark by default, light or follow the system on request.
     pub theme: theme::ThemeMode,
+    /// The user's own colours over SoundCraft's theme (`ui.theme.color`, Window › UI Customization).
+    pub custom_look: look::CustomLook,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
     pub window_size: [f32; 2],
@@ -350,6 +353,7 @@ impl Default for UiState {
             configurations: Vec::new(),
             language: localization::Language::default(),
             theme: theme::ThemeMode::Dark,
+            custom_look: look::CustomLook::default(),
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,
@@ -639,6 +643,9 @@ pub struct SoundApp {
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
     pub gesture: Option<Gesture>,
+    /// Tracks whose static fader value should remain visible while stopped. Playback clears
+    /// these so Read automation takes control again.
+    pub(crate) stopped_volume_overrides: HashSet<TrackId>,
     pub edit_layout: edit_window::EditLayout,
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,
@@ -744,6 +751,8 @@ pub struct SoundApp {
     /// A plugin just picked or moved, opened once the audio engine has its instance (see
     /// [`DeferredOpen`]).
     pub(crate) pending_open: Option<DeferredOpen>,
+    /// Plugin editors a loaded preset closes, to open again.
+    pub(crate) reopening: Vec<DeferredOpen>,
     /// Slots whose window was shown before the audio engine had their plugin's instance: the
     /// plugin's own editor opens once it does, if the window is still open.
     pub(crate) pending_editors: Vec<(TrackId, usize)>,
@@ -765,8 +774,11 @@ pub struct SoundApp {
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.
     system_fonts: bool,
-    /// The palette last applied to the context (light?), so visuals are set only on a change.
-    theme_applied: Option<bool>,
+    /// The palette last applied to the context (light?, and the custom look's generation), so visuals are set only
+    /// on a change.
+    theme_applied: Option<(bool, u64)>,
+    /// The custom look this app last put in force; see [`SoundApp::sync_look`].
+    look_applied: look::CustomLook,
     /// The OS theme Follow System uses, as `before_input` read it, and the frame (`cumulative_frame_nr`) it is for. None
     /// when that hook ran in Dark or Light, which read no OS theme.
     frame_os_theme: Option<(u64, Option<egui::Theme>)>,
@@ -785,6 +797,8 @@ pub struct SoundApp {
     pub quit_requested: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
+    /// Where playback started, was moved to or came round to: an automation pass writes nothing before it.
+    write_start: Samples,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).
     touched: std::collections::HashSet<TrackId>,
     /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is

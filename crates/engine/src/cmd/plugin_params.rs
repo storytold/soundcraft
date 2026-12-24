@@ -23,20 +23,20 @@ pub fn specs() -> Vec<CommandSpec> {
     )]
 }
 
-fn nonnegative_integer(p: &Value, key: &str, default: usize) -> Result<usize> {
+fn nonnegative_integer(cmd: &str, p: &Value, key: &str, default: usize) -> Result<usize> {
     match p.get(key) {
         None => Ok(default),
         Some(value) => {
-            value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(CMD, format!("`{key}` must be a non-negative integer")))
+            value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(cmd, format!("`{key}` must be a non-negative integer")))
         }
     }
 }
 
-fn pagination(p: &Value) -> Result<(usize, usize)> {
-    let offset = nonnegative_integer(p, "offset", 0)?;
-    let limit = nonnegative_integer(p, "limit", DEFAULT_LIMIT)?;
+pub(super) fn pagination(cmd: &str, p: &Value) -> Result<(usize, usize)> {
+    let offset = nonnegative_integer(cmd, p, "offset", 0)?;
+    let limit = nonnegative_integer(cmd, p, "limit", DEFAULT_LIMIT)?;
     if !(1..=MAX_LIMIT).contains(&limit) {
-        return Err(bad(CMD, "`limit` must be an integer from 1 through 1000"));
+        return Err(bad(cmd, "`limit` must be an integer from 1 through 1000"));
     }
     Ok((offset, limit))
 }
@@ -175,7 +175,7 @@ fn plugin_params(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(value.to_lowercase())
         }
     };
-    let (offset, limit) = pagination(p)?;
+    let (offset, limit) = pagination(CMD, p)?;
     let probe = match p.get("probe") {
         None => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(CMD, "`probe` must be a boolean"))?,
@@ -387,9 +387,9 @@ mod tests {
 
     #[test]
     fn pagination_defaults_to_200_and_rejects_null_and_numeric_strings() {
-        assert_eq!(pagination(&json!({})), Ok((0, DEFAULT_LIMIT)));
+        assert_eq!(pagination(CMD, &json!({})), Ok((0, DEFAULT_LIMIT)));
         for params in [json!({"offset": null}), json!({"offset": "2"}), json!({"limit": null}), json!({"limit": "200"})] {
-            assert!(pagination(&params).is_err(), "accepted {params}");
+            assert!(pagination(CMD, &params).is_err(), "accepted {params}");
         }
     }
 

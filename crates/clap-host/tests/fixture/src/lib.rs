@@ -177,6 +177,8 @@ unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
             return false;
         }
     }
+    #[cfg(windows)]
+    window::post(p as usize);
     true
 }
 
@@ -187,6 +189,8 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
     assert!(!f.gui_created || f.gui_thread != Some(std::thread::current().id()), "plugin destroyed with its GUI alive");
     let data = unsafe { (*p).plugin_data } as *mut Fx;
     drop(unsafe { Box::from_raw(data) });
+    #[cfg(windows)]
+    window::gone(p as usize);
 }
 
 unsafe extern "C" fn activate(p: *const clap_plugin, sr: f64, min: u32, max: u32) -> bool {
@@ -207,6 +211,8 @@ unsafe extern "C" fn deactivate(p: *const clap_plugin) {
     let f = unsafe { fx(p) };
     assert!(!f.processing, "deactivate while processing");
     f.active = false;
+    #[cfg(windows)]
+    window::post(p as usize);
 }
 
 unsafe extern "C" fn start_processing(p: *const clap_plugin) -> bool {
@@ -801,3 +807,63 @@ unsafe extern "C" fn entry_get_factory(id: *const c_char) -> *const c_void {
 #[unsafe(no_mangle)]
 pub static clap_entry: clap_plugin_entry =
     clap_plugin_entry { clap_version: CLAP_VERSION, init: Some(entry_init), deinit: Some(entry_deinit), get_factory: Some(entry_get_factory) };
+
+/// One hidden window for all instances, to which each posts work to finish on the main thread, as
+/// many plugins do on Windows. A message for an instance that is gone ends the process.
+#[cfg(windows)]
+mod window {
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::sync::{LazyLock, Mutex};
+
+    type Handle = *mut c_void;
+    type Procedure = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        #[rustfmt::skip]
+        fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Handle, menu: Handle, instance: Handle, param: Handle) -> Handle;
+        fn CallWindowProcW(old: isize, window: Handle, message: u32, w: usize, l: isize) -> isize;
+        fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
+        fn PostMessageW(window: Handle, message: u32, w: usize, l: isize) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut Handle) -> i32;
+    }
+
+    const WM_APP: u32 = 0x8000;
+    const GWLP_WNDPROC: i32 = -4;
+
+    static ALIVE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+    /// The window, and the procedure of the system class it is made from.
+    static WINDOW: LazyLock<(usize, isize)> = LazyLock::new(|| unsafe {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let null = std::ptr::null_mut();
+        let mut this = null;
+        // The module this code is in, found by an address, without counting a reference.
+        GetModuleHandleExW(4 | 2, procedure as Procedure as *const c_void, &mut this);
+        let h = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, null, null, this, null);
+        (h as usize, SetWindowLongPtrW(h, GWLP_WNDPROC, procedure as Procedure as isize))
+    });
+
+    unsafe extern "system" fn procedure(window: Handle, message: u32, w: usize, l: isize) -> isize {
+        if message == WM_APP {
+            let alive = ALIVE.lock().unwrap().as_ref().is_some_and(|a| a.contains(&w));
+            assert!(alive, "a message for a plugin that is gone");
+            return 0;
+        }
+        unsafe { CallWindowProcW(WINDOW.1, window, message, w, l) }
+    }
+
+    pub fn post(instance: usize) {
+        ALIVE.lock().unwrap().get_or_insert_default().insert(instance);
+        unsafe { PostMessageW(WINDOW.0 as Handle, WM_APP, instance, 0) };
+    }
+
+    pub fn gone(instance: usize) {
+        if let Some(a) = ALIVE.lock().unwrap().as_mut() {
+            a.remove(&instance);
+        }
+    }
+}

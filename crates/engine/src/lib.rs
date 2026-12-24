@@ -189,6 +189,11 @@ pub struct Clipboard {
     /// whereas merging materializes only its selected MIDI events, even after a tempo change.
     pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
     pub automation: Vec<Vec<soundcraft_model::AutomationLane>>,
+    /// Per track, the curve of each lane with breakpoints as it played over the copied range, its
+    /// edge values included (Cut and Copy only). Automation Follows Edit pastes it outside Shuffle;
+    /// Shuffle pastes and the other automation pastes use `automation`, which holds only the
+    /// breakpoints inside the range.
+    pub automation_curves: Vec<Vec<soundcraft_model::AutomationLane>>,
     /// Copy Special › Clip Gain: per track, (offset from the copied range start, dB) breakpoints.
     pub clip_gain: Vec<Vec<(Samples, f32)>>,
     /// Copy Special › Clip Effects: clip-effect settings (`param` → value) of the first copied clip.
@@ -525,6 +530,8 @@ pub struct Engine {
     dirty: bool,
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
+    /// Whether the session's file no longer holds `saved`: a command replaced it with something else.
+    file_replaced: bool,
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
@@ -653,13 +660,22 @@ impl ZoomFit {
 /// fitted height goes back; one the user set by hand while the toggle was on stays.
 fn open_with_zoom_toggle_off(s: &mut Session) {
     let Some(back) = s.edit.zoom_toggle.take() else { return };
-    s.edit.zoom.samples_per_px = back.samples_per_px.clamp(0.25, 1_000_000.0);
-    s.edit.zoom.scroll = back.scroll.clamp(0, soundcraft_time::MAX_POSITION);
+    // [`open_with_view_in_range`] runs next, so these need no limits of their own.
+    (s.edit.zoom.samples_per_px, s.edit.zoom.scroll) = (back.samples_per_px, back.scroll);
     for (id, h) in back.heights {
         if let Some(t) = s.track_mut(id).filter(|t| matches!(t.height, TrackHeight::Fit(_))) {
             t.height = h;
         }
     }
+}
+
+/// A session opens at a zoom and scroll the view commands could have set. A damaged file can hold
+/// others: far zoomed out, every clip falls on the same pixel, and at no height waveforms are flat.
+fn open_with_view_in_range(s: &mut Session) {
+    let z = &mut s.edit.zoom;
+    z.samples_per_px = z.samples_per_px.clamp(cmd::view::MIN_SPP, cmd::view::MAX_SPP);
+    z.waveform_zoom = z.waveform_zoom.clamp(cmd::view::MIN_WAVEFORM_ZOOM, cmd::view::MAX_WAVEFORM_ZOOM);
+    z.scroll = z.scroll.clamp(0, soundcraft_time::MAX_POSITION);
 }
 
 /// Options > Monitor Input on Record-Enabled Tracks always starts off: a saved "on" is ignored,
@@ -696,6 +712,7 @@ impl Engine {
         no_input::upgrade_legacy_inputs(&mut session);
         folders::normalize_folder_order(&mut session);
         open_with_zoom_toggle_off(&mut session);
+        open_with_view_in_range(&mut session);
         open_with_armed_input_monitoring_off(&mut session);
         let doc = Arc::new(session);
         Engine {
@@ -721,6 +738,7 @@ impl Engine {
             path: None,
             revision: 1,
             dirty: false,
+            file_replaced: false,
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
@@ -886,6 +904,13 @@ impl Engine {
         Arc::make_mut(&mut self.doc)
     }
 
+    /// The versions of the session Undo and Redo can bring back.
+    pub(crate) fn past_sessions(&mut self) -> impl Iterator<Item = &mut Arc<Session>> {
+        let displaced =
+            self.merge_start.iter_mut().flat_map(|m| m.redo.iter_mut().chain(&mut m.evicted).chain(m.undo_before_zoom_cancel.iter_mut().flatten()));
+        self.undo.iter_mut().chain(&mut self.redo).chain(displaced).map(|entry| &mut entry.doc)
+    }
+
     /// Changes what media is online, in the session and in every version of it Undo, Redo and the
     /// saved state hold: a recording found after the fact is not an edit, and undoing one must not
     /// lose it again.
@@ -899,10 +924,8 @@ impl Engine {
             true
         };
         let clean = Arc::ptr_eq(&self.saved, &self.doc);
-        let displaced =
-            self.merge_start.iter_mut().flat_map(|m| m.redo.iter_mut().chain(&mut m.evicted).chain(m.undo_before_zoom_cancel.iter_mut().flatten()));
-        for entry in self.undo.iter_mut().chain(&mut self.redo).chain(displaced) {
-            update(&mut entry.doc);
+        for doc in self.past_sessions() {
+            update(doc);
         }
         let changed = update(&mut self.doc);
         if clean {
@@ -930,6 +953,7 @@ impl Engine {
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
+        open_with_view_in_range(&mut s);
         open_with_armed_input_monitoring_off(&mut s);
         if s.edit.link_timeline_edit {
             s.edit.timeline_selection = s.edit.selection;
@@ -955,6 +979,7 @@ impl Engine {
         self.file_audio.borrow_mut().clear();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
+        self.file_replaced = false;
         self.serial = next_session_serial();
     }
 
@@ -979,8 +1004,12 @@ impl Engine {
     }
 
     /// Whether the document changed since it was opened or saved. Selecting, locating and zooming
-    /// don't count, and undoing back to the saved state makes it clean again.
+    /// don't count, and undoing back to the saved state makes it clean again, unless its file was
+    /// replaced since ([`Self::wrote_other_session`]).
     pub fn is_dirty(&self) -> bool {
+        if self.file_replaced {
+            return true;
+        }
         if !self.dirty {
             return false;
         }
@@ -992,8 +1021,19 @@ impl Engine {
         self.dirty_at.set((self.revision, dirty));
         dirty
     }
+    /// Call after writing something other than this whole session to `file`. If that is the file
+    /// this session was opened from or saved to, only a save brings the rest back.
+    /// In the browser a save is a download, which replaces nothing.
+    pub(crate) fn wrote_other_session(&mut self, file: &std::path::Path) {
+        if !cfg!(target_arch = "wasm32") && self.path.as_ref().is_some_and(|own| io::same_path(std::path::Path::new(own), file)) {
+            self.file_replaced = true;
+            // (the app autosaves on a new revision)
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
     pub fn mark_clean(&mut self) {
         self.dirty = false;
+        self.file_replaced = false;
         self.saved = Arc::clone(&self.doc);
     }
 
@@ -1091,6 +1131,13 @@ impl Engine {
     /// command itself would refuse.
     pub fn plugin_slots_moved(&self, id: &str, params: &serde_json::Value) -> Vec<(TrackId, usize)> {
         cmd::plugin_slots_moved(self, id, params)
+    }
+
+    /// The plugin slots whose plugins command `id` would copy, replace or remove with `params`
+    /// without moving them, so a host can store their live state first: a copy is made from it, and
+    /// Undo brings a replaced or removed plugin back with it. Empty for any other command.
+    pub fn plugin_slots_taken(&self, id: &str, params: &serde_json::Value) -> Vec<(TrackId, usize)> {
+        cmd::plugin_slots_taken(self, id, params)
     }
 
     /// The documents other than the live one that can still come back: those Undo and Redo hold

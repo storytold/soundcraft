@@ -106,6 +106,12 @@ pub struct NewInstance {
 }
 
 impl NewInstance {
+    /// For one made from another state than the one stored: that state holds these stored values.
+    pub fn has(&mut self, values: &[(&'static str, f32)]) {
+        let values = values.iter().map(|(id, v)| ((*id).to_string(), *v)).collect();
+        self.values = Arc::new(LiveValues::new(self.plugin.info().params, values));
+    }
+
     /// Notes which of the values stored for this slot of `s` the plugin has from the state stored
     /// there, which it was made from.
     pub(crate) fn settle(&mut self, s: &Session, track: TrackId, slot: usize) {
