@@ -50,6 +50,7 @@ impl SoundApp {
     /// Takes in what is held in the plugins' own editors. Call before the edits that came with it
     /// reach the session, while that still has each parameter's earlier value.
     pub(crate) fn note_editor_gestures(&mut self, gestures: Vec<(TrackId, usize, soundcraft_dsp::ParamGesture)>) {
+        self.prune_linked_echoes();
         let mut held = std::collections::HashSet::new();
         for (t, slot, g) in gestures {
             // From the editor of an instance this slot has since been given a new one for.
@@ -642,6 +643,19 @@ mod tests {
         frames(&mut app, 20);
         stop(&mut app);
         assert!(lane(&app, kick, THRESHOLD).unwrap().points.iter().all(|p| p.value != -5.0));
+    }
+
+    /// The session moved off the linked value: a click back to it is a hand's.
+    #[test]
+    fn a_click_to_a_value_linked_before_is_a_hand() {
+        let (mut app, kick, _) = playing("latch");
+        let now = app.clock_now();
+        app.linked_echoes.record((kick, 1, "threshold".into()), -5.0, now);
+        app.run("mix.insert_param", json!({"track": kick.0, "slot": 1, "param": "threshold", "value": -8.0})).unwrap();
+        turn(&mut app, kick, -5.0, false);
+        frames(&mut app, 4);
+        stop(&mut app);
+        assert!(lane(&app, kick, THRESHOLD).unwrap().points.iter().any(|p| p.value == -5.0));
     }
 
     #[test]
