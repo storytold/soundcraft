@@ -903,6 +903,12 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     let _ = crate::dialogs::run_or_ask(app, id, params);
 }
 
+/// The Time Operations window on `op`: nothing changes until Apply is pressed.
+fn open_time_op(app: &mut SoundApp, op: &str) {
+    app.ops.time_op = op.into();
+    app.ui.show_time_ops = true;
+}
+
 /// What a menu item does that [`SoundApp::run`] cannot do for it, for a shortcut the person gave its command as well.
 /// Returns true when handled.
 fn menu_only(app: &mut SoundApp, id: &str) -> bool {
@@ -910,6 +916,10 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         CLIP_GAIN_DIALOG_COMMAND => {
             let _ = invoke_clip_gain_dialog(app);
         }
+        // Where the song starts, or how much time to insert, is chosen in the Time Operations window. A selection
+        // already says how much, so Insert Time takes that.
+        "event.move_song_start" => open_time_op(app, "move song start"),
+        "event.insert_time" if app.engine.session().edit.selection.is_empty() => open_time_op(app, "insert"),
         // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
         "ui.new_tracks_dialog" => {
             let _ = app.dialogs.open_for_command(&app.engine, "track.new");
