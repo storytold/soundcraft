@@ -77,8 +77,11 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.say(status);
     app.bounce = None;
     // A held native close was canceled by the window host. Request it again only on success,
-    // through the normal unsaved-changes path. On failure keep the window open to show the error.
+    // through the normal unsaved-changes path, unless Save Changes was answered already: that
+    // answer quits. On failure keep the window open to show the error.
+    let decided = std::mem::take(&mut app.bounce_close_decided);
     if std::mem::take(&mut app.bounce_close_pending) && succeeded {
+        app.quit_requested |= decided;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 }

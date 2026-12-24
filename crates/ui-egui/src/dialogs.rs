@@ -1532,6 +1532,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if let Some((cmd, params)) = action {
         keep = run_dialog_action(app, &d, &cmd, params);
     }
+    // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
+    if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
+        app.ui.say(crate::localization::text("Wait for the bounce to finish publishing: nothing was saved and the session stays open").to_owned());
+    }
     if saving
         && let Some((then, params)) = app.dialogs.after_save.take()
         && !app.engine.is_dirty()
@@ -1591,6 +1595,8 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
     }
     // Save Changes can be answered after a publication began: the quit waits for it, like a window close.
     if cmd == "app.quit" && crate::bounce::defer_close(app) {
+        // Don't Save was the answer: the quit that follows the write doesn't ask again.
+        app.bounce_close_decided = true;
         return Ok(Value::Null);
     }
     app.run(cmd, params)
@@ -2222,6 +2228,31 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(app.dialogs.after_save.is_none());
         assert_eq!(app.engine.session().tracks.len(), tracks);
+    }
+
+    /// Don't Save, answered while the mix is being written, quits once it is written: the question is not asked again.
+    #[test]
+    fn dont_save_answered_during_publication_quits_without_asking_again() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.run("track.new", json!({})).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        crate::bounce::start(&mut app, &json!({"path": dir.path().join("Mix.wav"), "start": 0, "end": 1024}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !app.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
+            assert!(app.bounce.is_some() && std::time::Instant::now() < deadline, "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+        }
+        assert!(run_then(&mut app, "app.quit", json!({})).is_ok());
+        assert!(!app.quit_requested, "the quit waits for the write");
+        let mut closed = false;
+        while app.bounce.is_some() {
+            assert!(std::time::Instant::now() < deadline, "{}", app.ui.status);
+            let out = ctx.run_logic(&egui::RawInput::default(), |ctx| crate::bounce::step(&mut app, ctx));
+            closed |= out.viewport_commands.get(&egui::ViewportId::ROOT).is_some_and(|v| v.iter().any(|c| matches!(c, egui::ViewportCommand::Close)));
+        }
+        assert!(closed, "the close was not sent after the write");
+        assert!(app.quit_requested, "the answer was ignored: the window would ask again");
     }
 
     /// Windows and Linux chords cover every editable field and row action.

@@ -731,6 +731,8 @@ pub struct SoundApp {
     record_hint: Option<(f64, &'static str)>,
     pub quit_requested: bool,
     pub(crate) bounce_close_pending: bool,
+    /// The held close was answered in Save Changes (Don't Save): it quits without asking again.
+    pub(crate) bounce_close_decided: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).
