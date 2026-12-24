@@ -225,6 +225,14 @@ impl SoundApp {
             .into();
             return;
         }
+        if audio_tracks && self.player.as_ref().is_some_and(soundcraft_playback::Player::output_pending) {
+            // The input would be opened here, on the UI thread, through the audio system the
+            // output is still waiting on (#2222).
+            self.ui.say(crate::localization::text("Cannot record: the audio output device has not answered yet.").into());
+            // This says that the device has not answered: the notice of it would only take this one's place.
+            self.output_wait_said = true;
+            return;
+        }
         if audio_tracks {
             self.ensure_input();
         }
