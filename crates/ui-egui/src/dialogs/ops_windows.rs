@@ -641,6 +641,44 @@ mod tests {
         assert_eq!(rtp_params(RtpChanged::default(), &ops), None, "no control moved, no command");
     }
 
+    /// The menu items that need a value open the window on their own operation. Before, they ran without one and failed.
+    #[test]
+    fn time_operation_menu_items_open_the_window_on_their_operation() {
+        use egui_kittest::kittest::Queryable;
+        for (leaf, op) in [("Move Song Start...", "move song start"), ("Insert Time...", "insert")] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"kind": "audio"})).unwrap();
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::point(96_000);
+            app.ops.time_op = "cut".into();
+            let before = app.engine.undo_history();
+            let path = format!("Event > Time Operations > {leaf}");
+            let id = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()).unwrap();
+            crate::menus::invoke_menu(&mut app, &id, &path);
+            assert!(app.ui.show_time_ops, "{leaf}");
+            assert_eq!(app.ops.time_op, op);
+            assert_eq!(app.engine.undo_history(), before, "nothing changes before Apply");
+            let mut h = egui_kittest::Harness::builder()
+                .with_context_setup(crate::framework::install_headless)
+                .build_ui_state(|ui, app: &mut SoundApp| time_ops(app, ui.ctx()), app);
+            h.run_steps(2);
+            h.get_by_label("Apply").click();
+            h.run_steps(2);
+            assert_eq!(h.state().engine.undo_history().len(), before.len() + 1, "{leaf}");
+        }
+    }
+
+    /// With time selected, Insert Time knows how much to insert and does it at once.
+    #[test]
+    fn insert_time_from_the_menu_takes_the_selection() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"kind": "audio"})).unwrap();
+        app.run("markers.add", json!({"name": "Verse", "start": 96_000})).unwrap();
+        app.engine.session_mut().edit.selection = soundcraft_time::Range::new(0, 48_000);
+        crate::menus::invoke_menu(&mut app, "event.insert_time", "Event > Time Operations > Insert Time...");
+        assert!(!app.ui.show_time_ops);
+        assert_eq!(app.engine.session().markers[0].start, 144_000);
+    }
+
     /// The form reads the target's own values when the window opens or the selection changes.
     #[test]
     fn the_rtp_form_shows_the_target_tracks_values() {

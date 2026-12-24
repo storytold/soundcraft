@@ -862,6 +862,18 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = invoke_clip_gain_dialog(app);
         return;
     }
+    // Where the song starts, or how much time to insert, is chosen in the Time Operations window. A selection
+    // already says how much, so Insert Time takes that.
+    let time_op = match id {
+        "event.move_song_start" => Some("move song start"),
+        "event.insert_time" if app.engine.session().edit.selection.is_empty() => Some("insert"),
+        _ => None,
+    };
+    if let Some(op) = time_op {
+        app.ops.time_op = op.into();
+        app.ui.show_time_ops = true;
+        return;
+    }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
