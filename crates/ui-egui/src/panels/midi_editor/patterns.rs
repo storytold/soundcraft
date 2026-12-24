@@ -631,11 +631,30 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, editor: Rect) {
 /// A pattern command that names no clip is about the one the editor has open. The engine doesn't know which that is
 /// while the selection reaches several, as after Select All.
 pub(crate) fn name_open_clip(app: &SoundApp, id: &str, params: &mut serde_json::Value) {
-    if !matches!(id, "midi.pattern_previous" | "midi.pattern_next" | "midi.pattern_new" | "midi.pattern_duplicate") {
+    let names_none = params.get("clip").is_none()
+        && match id {
+            "midi.pattern_previous" | "midi.pattern_next" | "midi.pattern_new" | "midi.pattern_duplicate" => true,
+            "midi.patterns" => params.get("track").is_none(),
+            _ => false,
+        };
+    if !names_none {
         return;
     }
+    if params.is_null() {
+        *params = json!({});
+    }
     if let (Some(clip), Some(p)) = (super::target_clip(app), params.as_object_mut()) {
-        p.entry("clip").or_insert_with(|| json!(clip));
+        p.insert("clip".into(), json!(clip));
+    }
+}
+
+/// `midi.patterns` calls the clip the editor has open the current one, for the same reason.
+pub(crate) fn mark_open_clip(app: &SoundApp, id: &str, reply: &mut Value) {
+    if id == "midi.patterns"
+        && let Some(open) = super::target_clip(app)
+        && reply["patterns"].as_array().is_some_and(|all| all.iter().any(|p| p["clip"] == json!(open)))
+    {
+        reply["current"] = json!(open);
     }
 }
 

@@ -323,6 +323,7 @@ impl SoundApp {
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.hand_off_audition(id, &mut v);
+                midi_editor::patterns::mark_open_clip(self, id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {

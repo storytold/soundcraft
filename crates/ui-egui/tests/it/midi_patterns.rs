@@ -253,6 +253,21 @@ fn after_select_all_alt_down_goes_on_from_the_open_pattern() {
     }
 }
 
+/// The list says the pattern the editor has open is the current one, also after Select All and without parameters.
+#[test]
+fn a_script_gets_the_open_pattern_as_the_current_one() {
+    let (mut h, ids) = harness("piano_roll");
+    press_with(&mut h, Key::ArrowDown, Modifiers::ALT);
+    h.state_mut().run("edit.select_all", json!({})).unwrap();
+    h.run_steps(3);
+    for params in [json!({}), serde_json::Value::Null] {
+        assert_eq!(h.state_mut().run("midi.patterns", params).unwrap()["current"], json!(ids[1]));
+    }
+    h.state_mut().run("midi.pattern_next", serde_json::Value::Null).unwrap();
+    h.run_steps(3);
+    assert_eq!(edited(&h), Some(ids[2]));
+}
+
 #[test]
 fn alt_down_is_left_alone_while_typing_and_with_the_editor_closed() {
     let (mut h, ids) = harness("piano_roll");
