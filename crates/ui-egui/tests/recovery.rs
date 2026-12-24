@@ -190,6 +190,13 @@ fn a_replacement_process_gets_the_unsaved_work_or_the_saved_session() {
     assert_eq!(app.prepare_graphics_restart(), GraphicsRestartSave::NoChanges);
     assert_eq!(app.hand_over_session(), Some(SessionHandover::Open(app.engine.path.clone().unwrap().into())));
 
+    // Only an autosave newer than the session file is offered, and here both land on one tick of the clock.
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10))
+        .unwrap();
     app.run("track.new", json!({"name": "Bass"})).unwrap();
     app.prepare_graphics_restart();
     let Some(SessionHandover::Recover(kept)) = app.hand_over_session() else { panic!("unsaved work is recovered") };
