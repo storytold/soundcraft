@@ -240,14 +240,20 @@ impl Finder {
     }
 
     /// The file at `path`, when it holds the MXF recording `identity` names. `None` when it isn't
-    /// that recording: nothing is there, it isn't an MXF or it holds another recording. An error
-    /// when a file there can't be read, so the caller can't tell whether it is the recording.
+    /// that recording: there is no path, nothing is there, it isn't an MXF or it holds another
+    /// recording. An error when the path may not be read, or a file there can't be, so the caller
+    /// can't tell whether it is the recording.
     fn open_recording(&self, identity: &MediaIdentity, path: &Path) -> Result<Option<super::RegularFile>> {
         let MediaIdentity::Mxf { file_package_umid, .. } = identity else { return Ok(None) };
+        // An AAF hint the host refused to look up is empty.
+        if path.as_os_str().is_empty() {
+            return Ok(None);
+        }
         let file = match self.open_candidate(path) {
             Ok(file) => file,
-            // Gone, or a link to nothing, by the time it was opened.
-            Err(_) if matches!(path.try_exists(), Ok(false)) => return Ok(None),
+            // Gone, or a link to nothing, by the time it was opened. A path that may not be read
+            // isn't looked up again: its refusal stands.
+            Err(_) if file_access::check_read(path).is_ok() && matches!(path.try_exists(), Ok(false)) => return Ok(None),
             Err(err) => return Err(err),
         };
         match mxf::open(&file) {
@@ -691,6 +697,22 @@ mod tests {
         let finder = Finder::for_import(&Engine::default(), dir.path());
         assert!(finder.open_candidate(&path).is_ok());
         assert!(finder.check_opened(&path, other.as_file()).is_err());
+    }
+
+    #[test]
+    fn a_path_that_may_not_be_read_is_not_taken_for_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (inside, outside) = (dir.path().join("inside"), dir.path().join("outside"));
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let roots = file_access::AutomationRoots::new(&[&inside], &[]).unwrap();
+        let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
+        let finder = Finder::new(&Engine::default());
+        file_access::confine(roots.as_ref(), || {
+            assert!(finder.open_recording(&identity, &outside.join("take.mxf")).is_err());
+            assert!(finder.open_recording(&identity, &inside.join("take.mxf")).unwrap().is_none());
+            assert!(finder.open_recording(&identity, Path::new("")).unwrap().is_none());
+        });
     }
 
     #[test]
