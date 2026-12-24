@@ -167,9 +167,12 @@ impl SoundApp {
 
     /// The state the session holds in each of `slots`.
     pub(super) fn plugin_states_in(&self, slots: &[(soundcraft_model::TrackId, usize)]) -> StoredStates {
-        let mut states = self.stored_plugin_states();
-        states.retain(|at, _| slots.contains(at));
-        states
+        let held = |&(track, slot): &(soundcraft_model::TrackId, usize)| {
+            let t = self.engine.session().track(track)?;
+            let insert = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
+            Some(((track, slot), insert?.state_bytes()))
+        };
+        slots.iter().filter_map(held).collect()
     }
 
     /// Notes the states a width change just stored from live plugins, with what the session held there `before`.
@@ -179,7 +182,14 @@ impl SoundApp {
             if let (Some(was), Some(read)) = (before.get(&at), read)
                 && was.as_ref() != Some(&read)
             {
-                self.replaced_states.insert(at, (read, was.clone()));
+                // Each stays: Undo can go back past several width changes. The same settings read again go back to
+                // what they replaced last.
+                let kept = self.replaced_states.entry(at).or_default();
+                kept.retain(|(earlier, _)| *earlier != read);
+                kept.push((read, was.clone()));
+                // No step further back can need one.
+                let excess = kept.len().saturating_sub(self.engine.history_limit);
+                kept.drain(..excess);
             }
         }
     }
@@ -194,10 +204,8 @@ impl SoundApp {
         let mut restored = false;
         for (at, now) in held {
             // Noted for longer: Undo can bring the state read back to a plugin that refuses it at any width.
-            if let Some((read, was)) = self.replaced_states.get(&at)
-                && now.as_ref() == Some(read)
-            {
-                let was = was.clone();
+            let was = self.replaced_states.get(&at).and_then(|kept| kept.iter().find(|(read, _)| now.as_ref() == Some(read)));
+            if let Some(was) = was.map(|(_, was)| was.clone()) {
                 self.restore_plugin_state(at, was.as_deref());
                 restored = true;
             }
