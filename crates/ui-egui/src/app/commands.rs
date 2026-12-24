@@ -304,8 +304,10 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
+        let ridden = self.close_ride_before(id);
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
+                self.rest_if_undone(id, &ridden);
                 self.hand_off_audition(id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);

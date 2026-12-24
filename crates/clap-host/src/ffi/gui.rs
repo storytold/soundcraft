@@ -353,8 +353,8 @@ impl GuiLink {
 
     /// Main-thread housekeeping: runs a requested `on_main_thread`, restarts a plugin that asked
     /// for it (its new latency counts from there), follows the plugin's
-    /// show/hide/closed requests, and returns the parameter edits reported since the last call.
-    pub fn idle(&self) -> Vec<(u32, f64)> {
+    /// show/hide/closed requests, and returns what was reported about parameters since the last call.
+    pub fn idle(&self) -> Vec<super::events::Report> {
         if !on_main_thread() {
             return Vec::new();
         }

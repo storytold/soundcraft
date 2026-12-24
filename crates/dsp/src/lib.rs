@@ -14,6 +14,7 @@
 //! Audio is planar `f32`: `io[channel][frame]`.
 
 pub mod biquad;
+mod gestures;
 pub mod meter;
 pub mod offline;
 mod osc;
@@ -25,6 +26,7 @@ pub mod spectrum;
 mod util;
 pub mod view;
 
+pub use gestures::{GestureTracker, ParamGesture, RawGesture};
 pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
@@ -404,6 +406,13 @@ pub trait PluginEditor: Send {
     /// returns parameter edits made in the editor as `(param id, value)` in SoundCraft units (ids
     /// and ranges of [`PluginInfo::params`]).
     fn idle(&mut self) -> Vec<(String, f32)>;
+    /// The parameters someone is moving in the editor now, and those let go since the last call.
+    /// Call after [`Self::idle`]. Automation is recorded from these: a value the plugin changes by
+    /// itself is reported by `idle` only. An editor that can't tell the two apart (an Audio Unit's,
+    /// for now) returns none.
+    fn gestures(&mut self) -> Vec<ParamGesture> {
+        Vec::new()
+    }
     /// True once after the plugin said its state changed in a way its parameters don't show
     /// (CLAP `state.mark_dirty`), so the session stores the new state.
     fn state_changed(&mut self) -> bool {

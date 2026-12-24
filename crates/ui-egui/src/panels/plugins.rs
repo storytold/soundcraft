@@ -345,6 +345,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         let curve = matches!(p.taper, soundcraft_dsp::Taper::Curve(_));
                         let moved = fence || (x - v).abs() > f32::EPSILON || (curve && x != v);
                         if moved {
+                            // A whole-number slider also rounds a value a command left between two.
+                            if !whole || x != v.round() {
+                                app.touch_panel_param(tid, slot, p.id, x);
+                            }
                             let applied = if instrument {
                                 app.engine
                                     .execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge())

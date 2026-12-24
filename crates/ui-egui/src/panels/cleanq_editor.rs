@@ -344,7 +344,7 @@ fn send(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], merge: Option<&str>) 
         None => {
             // A step of its own, left open for the next frame: a sweep this edit ends puts its
             // solo back there, and that belongs to the same Undo.
-            app.engine.end_merge();
+            end_gesture(app);
             app.keep_merge = true;
             let key = merge_key(cx, &format!("edit-{}", app.engine.revision));
             app.engine.execute_merged("mix.insert_params", &p, &key)
@@ -388,6 +388,8 @@ fn params_merged(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], key: &str) {
 
 /// Ends the gesture in progress, so the next change is an undo step of its own.
 fn end_gesture(app: &mut SoundApp) {
+    // An automation pass writes into this step too: its ride ends in it first.
+    app.close_ride();
     app.engine.end_merge();
 }
 
@@ -641,14 +643,12 @@ fn top_bar(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, bar: Rect)
     let u = button(ui, ur, &c, Btn::new("").edge(widgets::Edge::Left).name(tr("Undo")));
     glyphs::turn_arrow(ui.painter(), ur, false, widgets::ink(&c, &u, false));
     if u.clicked() {
-        end_gesture(app);
-        app.engine.undo();
+        let _ = app.run("edit.undo", json!({}));
     }
     let r = button(ui, rr, &c, Btn::new("").edge(widgets::Edge::Right).name(tr("Redo")));
     glyphs::turn_arrow(ui.painter(), rr, true, widgets::ink(&c, &r, false));
     if r.clicked() {
-        end_gesture(app);
-        app.engine.redo();
+        let _ = app.run("edit.redo", json!({}));
     }
     take(BTN_GAP);
     let (ab, abc) = (take(28.0), take(38.0));
@@ -663,10 +663,7 @@ fn top_bar(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, bar: Rect)
     let byp = cx.ins.bypass;
     let byp_r = take_r(widgets::pref_w(ui, "Byp", 18.0));
     if button(ui, byp_r, &c, Btn::new("Byp").on(byp).warn().name(tr("Byp, bypass"))).clicked() {
-        end_gesture(app);
-        if let Err(e) = app.engine.execute("mix.insert_bypass", &json!({"track": cx.tid.0, "slot": cx.slot, "value": !byp})) {
-            app.ui.status = e.to_string();
-        }
+        let _ = app.run("mix.insert_bypass", json!({"track": cx.tid.0, "slot": cx.slot, "value": !byp}));
     }
     take_r(BTN_GAP);
     let inv = pv(cx.ins, "invert") > 0.5;

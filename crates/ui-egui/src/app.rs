@@ -13,9 +13,11 @@ mod control;
 mod files;
 mod input;
 mod midi;
+pub(crate) mod param_touch;
 mod playback;
 mod plugins;
 
+pub(crate) use param_touch::ParamTouches;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 pub(crate) use plugins::LinkEchoes;
@@ -162,6 +164,7 @@ impl SoundApp {
             touched: std::collections::HashSet::new(),
             keep_merge: false,
             touched_sends: std::collections::HashSet::new(),
+            touched_params: ParamTouches::default(),
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),

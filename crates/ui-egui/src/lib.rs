@@ -420,6 +420,12 @@ pub(crate) struct WritePass {
     pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
     /// Where each lane being written started: its pin to the old curve sits one sample before.
     pub(crate) began: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
+    /// Which plugin had last brought its lanes to the slot of each plugin lane when the pass started
+    /// writing it (see [`soundcraft_engine::Engine::lanes_moved`]): with another since, the lane is
+    /// not the one this pass rides.
+    pub(crate) lanes_moved: std::collections::HashMap<(TrackId, String), u64>,
+    /// Where each lane was last written: with no point there, someone else has rewritten it since.
+    pub(crate) last: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
     /// A fader still held when the loop wrapped writes nothing until it is let go and grabbed again.
     pub(crate) held_over_wrap: bool,
     /// Lanes let go of in Touch this round: the curve they had before, and where their glide back
@@ -431,9 +437,15 @@ pub(crate) struct WritePass {
     /// What the pass held for a send that another send took the slot of, by track, slot and the generation the send
     /// had: Undo can bring that send back, and the pass then goes on with it.
     pub(crate) parked: std::collections::HashMap<(TrackId, usize, u64), SendPass>,
+    /// Lanes whose ride an edit closed since the last write, and where (see [`SoundApp::close_ride`]).
+    pub(crate) closed: Vec<((TrackId, String), soundcraft_time::Samples)>,
     /// The pass has written a point: the pass and what is dragged during it stay one undo step
     /// until Stop, through rounds where nothing is touched.
     pub(crate) wrote: bool,
+    /// Undo took back what the pass wrote: until Stop, these tracks, which were in Write then, write a
+    /// fader only once it is touched again, or Undo wouldn't last there. One put in another mode is
+    /// taken off, so choosing Write again writes at once. `None` without such an Undo.
+    pub(crate) resting: Option<std::collections::HashSet<TrackId>>,
 }
 
 /// What an automation pass holds for one send: its entries in [`WritePass`] and whether Latch has it touched.
@@ -827,6 +839,8 @@ pub struct SoundApp {
     keep_merge: bool,
     /// Sends whose level was touched during this pass (Touch/Latch writing), as (track, slot).
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
+    /// Plugin parameters moved by hand, for the same passes.
+    touched_params: app::ParamTouches,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.
     last_write_at: Samples,
     /// How the lanes an automation pass writes end: the curve each had before it was written.

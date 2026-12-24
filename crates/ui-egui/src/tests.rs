@@ -580,7 +580,9 @@ fn a_written_point_is_where_the_sound_is_that_the_control_acts_on() {
         s.track_mut(vox).unwrap().mixer.sends[slot] = Some(send);
     }
     let fader = |fader| Late { fader, ..Late::default() };
-    for (track, late) in [(vox, Late { fader: 300, pre_fader_sends: 100, post_fader_sends: 500 }), (keys, fader(200)), (parked, fader(100))] {
+    for (track, late) in
+        [(vox, Late { fader: 300, pre_fader_sends: 100, post_fader_sends: 500, ..Late::default() }), (keys, fader(200)), (parked, fader(100))]
+    {
         s.track_mut(track).unwrap().mixer.vca = Some(vca.0);
         app.meter_snapshot.tracks.insert(track, StripMeter { late, ..StripMeter::default() });
     }
@@ -3183,6 +3185,121 @@ fn a_write_pass_leaves_the_track_in_latch() {
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
 }
 
+fn kick_lane(app: &SoundApp) -> soundcraft_model::AutomationLane {
+    app.engine.session().track_by_name("Kick").unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap().clone()
+}
+
+/// Undo while a fader ride is still being written takes it back for good; Redo brings all of it back, with its end.
+#[test]
+fn undo_during_a_fader_ride_lasts_and_redo_brings_the_ride_back_whole() {
+    for (mode, held) in [("touch", true), ("latch", true), ("latch", false), ("write", true), ("write", false)] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        let (old, steps) = (kick_lane(&app), app.engine.undo_history().len());
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 10);
+        // In Write the pass began with Play, and is one step with the ride.
+        assert_eq!(app.engine.undo_history().len(), steps + usize::from(mode == "write"));
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 20);
+        if !held {
+            let_go(&mut app);
+            play_frames(&mut app, 4);
+        }
+        let undone_at = app.engine.transport.position;
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(kick_lane(&app), old, "{mode}, held {held}");
+        play_frames(&mut app, 20);
+        assert_eq!(kick_lane(&app), old, "{mode}, held {held}: it stays undone while playing");
+        assert_eq!(app.engine.undo_history().len(), steps, "{mode}, held {held}");
+        app.run("edit.redo", json!({})).unwrap();
+        play_frames(&mut app, 4);
+        let_go(&mut app);
+        stop_pass(&mut app);
+        assert_eq!([kick_volume(&app, 2 * sec), kick_volume(&app, undone_at)], [-30.0; 2], "{mode}, held {held}");
+        assert_eq!(kick_volume(&app, undone_at + 1), -10.0, "{mode}, held {held}: the redone ride ends where Undo came");
+    }
+}
+
+/// After an Undo the next grab is a ride of its own: its own undo step, on the old curve.
+#[test]
+fn a_fader_grabbed_again_after_undo_rides_from_there() {
+    for mode in ["touch", "latch", "write"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        let old = kick_lane(&app);
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 20);
+        app.run("edit.undo", json!({})).unwrap();
+        let_go(&mut app);
+        play_frames(&mut app, 20);
+        let again = app.engine.transport.position;
+        grab_fader(&mut app, kick, -5.0);
+        play_frames(&mut app, 20);
+        let_go(&mut app);
+        let end = stop_pass(&mut app);
+        assert_eq!(kick_volume(&app, again), -10.0, "{mode}: the old curve up to the grab");
+        assert_eq!(kick_volume(&app, end - sec / 4 * i64::from(mode == "touch")), -5.0, "{mode}");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(kick_lane(&app), old, "{mode}: one step");
+    }
+}
+
+/// Another edit in the middle of a ride splits it into two undo steps. Each one ends on the old curve, and the ride
+/// itself has no gap at the edit.
+#[test]
+fn an_edit_during_a_ride_leaves_every_undo_step_with_a_whole_ride() {
+    for mode in ["latch", "write"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        let old = kick_lane(&app);
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 20);
+        let_go(&mut app);
+        app.run("mix.mute", json!({"track": "Snare", "value": true})).unwrap();
+        let muted_at = app.engine.transport.position;
+        play_frames(&mut app, 20);
+        for at in muted_at - 5..muted_at + 5 {
+            assert_eq!(kick_volume(&app, at), -30.0, "{mode}: no gap at {}", at - muted_at);
+        }
+        let first_part = |app: &SoundApp, what: &str| {
+            assert_eq!([kick_volume(app, 3 * sec / 2), kick_volume(app, muted_at)], [-30.0; 2], "{mode}, {what}");
+            assert_eq!([kick_volume(app, muted_at + 1), kick_volume(app, 7 * sec)], [-10.0; 2], "{mode}, {what}: then the old curve");
+        };
+        app.run("edit.undo", json!({})).unwrap();
+        first_part(&app, "the ride after the mute undone");
+        play_frames(&mut app, 10);
+        first_part(&app, "still playing");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(!app.engine.session().track_by_name("Snare").unwrap().mixer.mute);
+        first_part(&app, "the mute undone");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(kick_lane(&app), old, "{mode}");
+        play_frames(&mut app, 10);
+        stop_pass(&mut app);
+        assert_eq!(kick_lane(&app), old, "{mode}, after Stop");
+    }
+}
+
+/// Undo of another edit, made since the ride's last write, leaves the ride running.
+#[test]
+fn undo_of_another_edit_lets_the_ride_go_on() {
+    let (mut app, kick, sec) = kick_ride("latch");
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 20);
+    let_go(&mut app);
+    app.run("mix.mute", json!({"track": "Snare", "value": true})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    let undone_at = app.engine.transport.position;
+    play_frames(&mut app, 20);
+    let end = stop_pass(&mut app);
+    assert_eq!([kick_volume(&app, undone_at + 1), kick_volume(&app, end), kick_volume(&app, end + 1)], [-30.0, -30.0, -10.0]);
+}
+
 /// Looping in Latch: each round writes only where it is touched; at the loop end the curve steps back
 /// to what was there, and the latched value is not carried across the wrap.
 #[test]
@@ -4247,4 +4364,113 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
         |e: &soundcraft_engine::Engine| e.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
     assert_eq!(cutoff(&part), Some(440.0));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After an Undo during a Write pass, the tracks that were in Write wait for a touch, and the status line says so. A
+/// track that is put in Write after that writes at once, as Write always does.
+#[test]
+fn a_track_put_in_write_after_the_undo_writes_at_once() {
+    let (mut app, kick, sec) = kick_ride("write");
+    let old = kick_lane(&app);
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    app.ui.status.clear();
+    app.run("edit.undo", json!({})).unwrap();
+    play_frames(&mut app, 10);
+    assert_eq!(kick_lane(&app), old);
+    assert!(app.ui.status.contains("Write"), "the user is told: {:?}", app.ui.status);
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "latch"})).unwrap();
+    play_frames(&mut app, 2);
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
+    let on = app.engine.transport.position;
+    play_frames(&mut app, 10);
+    let fader = app.engine.session().track(kick).unwrap().mixer.volume_db;
+    assert_eq!(kick_volume(&app, on + sec / 5), fader, "Write chosen again writes");
+    assert_ne!(fader, -10.0);
+}
+
+/// Undo can bring a track back to Write. Nobody chose that, so the curve an Undo just brought back stays.
+#[test]
+fn undo_back_to_write_does_not_write_over_the_curve() {
+    let (mut app, _, sec) = kick_ride("write");
+    let old = kick_lane(&app);
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "latch"})).unwrap();
+    play_frames(&mut app, 2);
+    app.run("edit.undo", json!({})).unwrap();
+    let kick = app.engine.session().track_by_name("Kick").unwrap();
+    assert_eq!(kick.mixer.automation_mode, soundcraft_model::AutomationMode::Write);
+    play_frames(&mut app, 10);
+    assert_eq!(kick_lane(&app), old);
+}
+
+/// Undo during a second ride from the same start lasts too: the first ride has its points in the same places.
+#[test]
+fn undo_during_a_second_ride_over_the_first_lasts() {
+    for mode in ["touch", "latch", "write"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        let mut old = kick_lane(&app);
+        for (from, to) in [(-30.0, -20.0), (-5.0, -3.0)] {
+            app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": mode})).unwrap();
+            app.run("transport.locate", json!({"at": sec})).unwrap();
+            app.run("transport.play", json!({})).unwrap();
+            for db in [from, to] {
+                grab_fader(&mut app, kick, db);
+                play_frames(&mut app, 10);
+            }
+            if from == -5.0 {
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(kick_lane(&app), old, "{mode}");
+                play_frames(&mut app, 10);
+                assert_eq!(kick_lane(&app), old, "{mode}: it stays undone while playing");
+            }
+            let_go(&mut app);
+            stop_pass(&mut app);
+            old = kick_lane(&app);
+        }
+    }
+}
+
+/// An edit elsewhere in the middle of a ride: the player never gets the old curve at the playhead.
+#[test]
+fn an_edit_during_a_ride_does_not_let_the_old_level_through() {
+    for mode in ["touch", "latch", "write"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 20);
+        app.run("mix.mute", json!({"track": "Snare", "value": true})).unwrap();
+        for frame in 0..4 {
+            // The player gets the session between these two.
+            app.handle_transport(1.0 / 60.0);
+            let heard = kick_volume(&app, app.engine.transport.position);
+            assert!(heard < -29.0, "{mode}: {heard} dB {frame} frames after the mute");
+            app.write_automation();
+        }
+    }
+}
+
+/// A selection in the middle of a ride ends the ride's undo step without being one: that step still gets the ride's end.
+#[test]
+fn a_selection_during_a_ride_leaves_its_undo_step_with_a_whole_ride() {
+    for mode in ["touch", "latch", "write"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        let old = kick_lane(&app);
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 20);
+        app.run("edit.select", json!({"start": 0, "end": sec})).unwrap();
+        play_frames(&mut app, 20);
+        assert_eq!(kick_volume(&app, app.engine.transport.position), -30.0, "{mode}: the ride goes on");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!([kick_volume(&app, 3 * sec / 2), kick_volume(&app, 7 * sec)], [-30.0, -10.0], "{mode}: the first part, then the old curve");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(kick_lane(&app), old, "{mode}");
+    }
 }

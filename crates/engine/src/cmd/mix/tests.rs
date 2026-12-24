@@ -2472,10 +2472,15 @@ fn inserts_that_change_places_keep_their_automation() {
     e.session_mut().track_mut(id).unwrap().lane_mut(&AutoParam::Plugin { slot: 4, param: "threshold".into() }).set_point(400, -50.0);
     let gate = lanes(&e, "Gtr", 4);
     e.execute("track.view", &json!({"tracks": ["Gtr"], "view": "plugin:b:ratio"})).unwrap();
+    let seen = [1, 4].map(|k| e.lanes_moved(id, k));
     e.execute("mix.insert_move", &json!({"track": "Gtr", "from": "b", "to": "e"})).unwrap();
     assert_eq!(insert_at(&e, "Gtr", 4), Some(b));
     assert_eq!((lanes(&e, "Gtr", 4), lanes(&e, "Gtr", 1)), (gtr, gate));
     assert_eq!(view_of(&e, "Gtr"), "plugin:e:ratio", "the shown lane follows its insert");
+    let moved = [1, 4].map(|k| e.lanes_moved(id, k));
+    assert!(moved[0] != seen[0] && moved[1] != seen[1], "a ride written before belongs to neither slot now");
+    e.execute("mix.insert_move", &json!({"track": "Gtr", "from": "c", "to": "d"})).unwrap();
+    assert_eq!([2, 3].map(|k| e.lanes_moved(id, k)), [0, 0], "nothing moved between empty slots");
 }
 
 /// Nothing is taken out of a slot that is empty: a curve a script wrote for it stays.

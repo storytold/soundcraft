@@ -110,6 +110,11 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
             }
         }
         if !change.params.is_empty() {
+            for (id, value) in &change.params {
+                if let Some(value) = value.as_f64() {
+                    app.touch_panel_param(tid, slot, id, value as f32);
+                }
+            }
             // If the engine no longer owns the merge, keep the plotted restoration as an ordinary change.
             match app.engine.execute_merged("mix.insert_params", &json!({"track": tid.0, "slot": slot, "params": change.params}), &merge) {
                 Ok(_) if change.what == "move" => moving.start = moving.start.or(Some(stored)),
