@@ -732,4 +732,33 @@ mod tests {
             .join()
             .expect("test thread");
     }
+
+    static LET_GO: Mutex<Option<Arc<GuiLink>>> = Mutex::new(None);
+    static ADJUSTS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Another thread lets go of the plugin while it is in here.
+    unsafe extern "C" fn adjust_while_let_go(_p: *const clap_plugin, _w: *mut u32, _h: *mut u32) -> bool {
+        ADJUSTS.fetch_add(1, Ordering::Relaxed);
+        if let Some(link) = LET_GO.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let other = Arc::clone(&link);
+            let waits = std::thread::spawn(move || other.leave_for_main(true)).join();
+            assert!(waits.is_ok_and(|w| w) && link.busy(), "it can't be destroyed in here");
+        }
+        true
+    }
+
+    /// A plugin let go while it negotiates a user resize waits until that call returned, and takes no resize after it.
+    #[test]
+    fn a_plugin_let_go_during_a_user_resize_waits_and_takes_no_more() {
+        let plugin = std::ptr::NonNull::<clap_plugin>::dangling().as_ptr().cast_const();
+        let link = Arc::new(GuiLink::default());
+        let sizer = Arc::new(GuiSizer::new(400, 300));
+        sizer.set_target(Some(SizeTarget { plugin, adjust_size: Some(adjust_while_let_go), set_size: Some(accept_size) }), true);
+        link.lock().sizer = Some(Arc::clone(&sizer));
+        *LET_GO.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&link));
+        sizer.user_resized(500.0, 350.0, |_, _| {});
+        assert!(!link.busy(), "the next pass takes it");
+        sizer.user_resized(600.0, 450.0, |_, _| {});
+        assert_eq!(ADJUSTS.load(Ordering::Relaxed), 1, "a resize still reaches it");
+    }
 }
