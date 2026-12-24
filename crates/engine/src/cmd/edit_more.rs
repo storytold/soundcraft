@@ -544,7 +544,13 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
             let hosts = merge_hosts(s, *t, Range::new(pos, sample_end), want_end);
             match hosts.first() {
                 Some(&(first, first_start)) => {
-                    if first_start > pos
+                    // A muted clip takes the notes that fall on it and doesn't grow over others, or those would be
+                    // silent. They get clips of their own.
+                    let mut beside = Vec::new();
+                    let apart = first_start > pos && s.find_clip(first).is_some_and(|(_, h)| h.muted);
+                    if apart {
+                        beside.push(Range::new(pos, first_start));
+                    } else if first_start > pos
                         && let Some(h) = s.find_clip_mut(first)
                     {
                         h.trim_start_to(pos);
@@ -562,9 +568,14 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         let next = hosts.get(i + 1).map(|(_, start)| *start);
                         let Some(h) = s.find_clip_mut(*hid) else { continue };
                         let host_tick = tempo.samples_to_ticks(h.start, sr);
-                        let from = if i == 0 { i64::MIN } else { host_tick };
-                        let to = next.map_or(i64::MAX, |start| tempo.samples_to_ticks(start, sr));
-                        let end = want_end.min(next.unwrap_or(Samples::MAX));
+                        let from = if i == 0 && !apart { i64::MIN } else { host_tick };
+                        let mut to = next.map_or(i64::MAX, |start| tempo.samples_to_ticks(start, sr));
+                        let mut end = want_end.min(next.unwrap_or(Samples::MAX));
+                        if h.muted && end > h.end() {
+                            beside.push(Range::new(h.end(), end));
+                            to = tempo.samples_to_ticks(h.end(), sr);
+                            end = h.end();
+                        }
                         let longer = end > h.end();
                         // Notes an earlier trim hid past the clip's end stay silent when it gets longer.
                         let last = tempo.samples_to_ticks(h.end(), sr);
@@ -577,6 +588,20 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         if longer {
                             h.trim_end_to(end);
                         }
+                    }
+                    for range in beside {
+                        let (from, to) = (tempo.samples_to_ticks(range.start, sr), tempo.samples_to_ticks(range.end, sr));
+                        let mut part = c.clone();
+                        part.start = range.start;
+                        part.trim_end_to(range.end);
+                        merge_events(&mut part, &pasted, paste_tick, from, from..to);
+                        let ClipContent::Midi { sequence } = &mut part.content else { continue };
+                        retain_midi_window(sequence, 0..to.saturating_sub(from));
+                        if sequence.notes.is_empty() && sequence.ctrls.is_empty() && sequence.sysex.is_empty() {
+                            continue;
+                        }
+                        part.id = s.new_clip_id();
+                        ops::place_clip(s, *t, part);
                     }
                     merged += 1;
                 }

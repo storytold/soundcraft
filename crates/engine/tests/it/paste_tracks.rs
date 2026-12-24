@@ -240,3 +240,37 @@ fn merge_midi_leaves_notes_hidden_past_a_clips_end_silent() {
     assert_eq!(played(&e, onto).iter().filter(|(_, pitch)| *pitch == 60).count(), 2, "both copied notes are there");
     assert_eq!(heard(&e), before);
 }
+
+/// The notes that fall beside a muted clip are heard: it takes only those that fall on it. In front of it the case is
+/// MaxFairwinds' (#3455).
+#[test]
+fn merge_midi_beside_a_muted_clip_is_heard() {
+    const BAR: i64 = 96_000;
+    let phrase = |pitch: u8, bars: i64| {
+        let note = |i| soundcraft_midi::Note { start: i * 960, length: 480, pitch, velocity: 100, release_velocity: 64, channel: 0 };
+        soundcraft_midi::Sequence { notes: (0..bars * 4).map(note).collect(), ..Default::default() }
+    };
+    let mut s = Session::default();
+    let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let (copied, there) = (s.new_clip_id(), s.new_clip_id());
+    // Three bars are copied. On the other track there is only a muted clip in bar 2.
+    ops::place_clip(&mut s, from, Clip::midi(copied, "copied", 0, 3 * BAR, phrase(60, 3)));
+    let mut muted = Clip::midi(there, "there", BAR, BAR, phrase(72, 1));
+    muted.muted = true;
+    ops::place_clip(&mut s, onto, muted);
+    let mut e = Engine::new(s);
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 3 * BAR})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+    let clips = e.session().track(onto).unwrap().clips();
+    let parts: Vec<_> = clips
+        .iter()
+        .map(|c| {
+            let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { panic!("a MIDI clip") };
+            let pasted: Vec<_> = sequence.notes.iter().filter(|n| n.pitch == 60).map(|n| n.start).collect();
+            (c.start / BAR, c.length / BAR, c.muted, pasted, sequence.notes.len())
+        })
+        .collect();
+    let bar = vec![0, 960, 1920, 2880];
+    assert_eq!(parts, [(0, 1, false, bar.clone(), 4), (1, 1, true, bar.clone(), 8), (2, 1, false, bar, 4)]);
+}
