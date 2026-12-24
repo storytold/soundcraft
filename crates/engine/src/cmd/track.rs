@@ -1323,6 +1323,10 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.move_to_new_folder", p)?;
     let name = str_param(p, "name").map(str::to_string);
     let s = e.session_mut();
+    // A folder keeps its own members, also when some of them are selected with it.
+    let roots = root_tracks(s, tracks.clone());
+    // Folders that hold each other, from a damaged session, have no root: they all move.
+    let tracks = if roots.is_empty() { tracks } else { roots };
     let first_idx = tracks.iter().filter_map(|t| s.track_index(*t)).min().unwrap_or(0);
     let fid = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some(name.as_deref().unwrap_or("Folder")));
     // Place the folder above its first member.
@@ -1338,9 +1342,10 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         f.mixer.input = Route::Bus(bus);
     }
     for t in &tracks {
+        let old_bus = s.track(*t).and_then(|track| track.folder).and_then(|parent| folder_bus(s, parent));
         if let Some(tr) = s.track_mut(*t) {
             tr.folder = Some(fid);
-            if tr.mixer.output == Route::Main {
+            if tr.mixer.output == Route::Main || Some(&tr.mixer.output) == old_bus.as_ref() {
                 tr.mixer.output = Route::Bus(bus);
             }
         }

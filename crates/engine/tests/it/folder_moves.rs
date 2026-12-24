@@ -344,6 +344,29 @@ fn a_new_folder_made_inside_a_folder_keeps_both_whole() {
 }
 
 #[test]
+fn a_track_moved_from_a_folder_to_a_new_one_plays_through_the_new_one() {
+    let mut e = session();
+    let own = json!({"track": "T2", "output": "Elsewhere"});
+    e.execute("track.output", &own).unwrap();
+    let elsewhere = output(&e, "T2");
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["T1", "T2"], "name": "New"})).unwrap();
+    assert_eq!(output(&e, "T1"), folder_bus(&e, "New"));
+    assert_eq!(output(&e, "T2"), elsewhere, "an output that was chosen by hand stays");
+    // The folder it left can go without taking its sound along.
+    e.execute("track.delete", &json!({"tracks": ["Folder 1"]})).unwrap();
+    assert_eq!(output(&e, "T1"), folder_bus(&e, "New"));
+}
+
+#[test]
+fn a_folder_selected_with_its_members_keeps_them_in_a_new_folder() {
+    let mut e = session();
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["Folder 1", "T1", "T3"], "name": "New"})).unwrap();
+    assert_blocks_whole(&e);
+    assert_eq!(["T1", "Folder 1", "T3"].map(|t| parent(&e, t).unwrap()), ["Folder 1", "New", "New"]);
+    assert_eq!(output(&e, "T1"), folder_bus(&e, "Folder 1"));
+}
+
+#[test]
 fn a_duplicated_folder_lands_after_all_its_members_even_when_the_order_is_split() {
     let mut e = session();
     // Folder 1, T3, T1, T2: a row that isn't a member sits among Folder 1's members.
