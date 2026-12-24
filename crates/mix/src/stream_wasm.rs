@@ -35,6 +35,10 @@ impl StreamedAudio {
         match self.0 {}
     }
 
+    pub fn decode_span(&self, _: u64, _: usize) -> Result<Vec<Vec<f32>>, String> {
+        match self.0 {}
+    }
+
     pub fn for_each_block(&self, _: &mut dyn FnMut(&[Vec<f32>]) -> Result<(), String>) -> Result<(), String> {
         match self.0 {}
     }
@@ -96,4 +100,8 @@ pub fn read_failures_since(_: &soundcraft_model::Session, _: soundcraft_time::Ra
 
 pub fn registry_misses() -> u64 {
     0
+}
+
+pub fn playback_reading() -> bool {
+    false
 }

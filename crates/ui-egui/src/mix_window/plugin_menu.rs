@@ -1,8 +1,10 @@
 use super::modifiers::{ALL_TRACKS, SELECTED_TRACKS};
-use super::{Color32, Rect, SoundApp, TrackId, Ui, json, pos2, vec2};
+use super::{Color32, Rect, SoundApp, TrackId, TrackKind, Ui, json, pos2, vec2};
 
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
-/// Bypass, removal, moving and copying, and the plugins by category and format.
+/// Bypass, removal, moving and copying, and the plugins by category and format. On an instrument
+/// or MIDI track it also offers the instruments, in a group of their own: picking one loads it as
+/// the track's instrument, as the Instrument section does.
 pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool) {
     plugin_menu_with_search(app, ui, id, slot, occupied, "plugin-search");
 }
@@ -10,18 +12,18 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
 /// [`plugin_menu`] with a search of its own, named `search_key`: two menus of one slot that can
 /// open straight after each other (its dot's list and its right-click menu) each start empty.
 pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool, search_key: &'static str) {
-    // On an instrument track the inserts also list instruments, whose picks go to the track's
-    // instrument slot — the menu is where a Pro Tools user looks for the VI (#372).
-    let instrument_track = app.engine.session().track(id).is_some_and(|t| t.kind == soundcraft_model::TrackKind::Instrument);
+    // On an instrument or MIDI track the inserts also list instruments, whose picks go to the
+    // track's instrument slot (#372, #2337).
+    let hosts_instrument = hosts_instrument(app, id);
     let mut search = MenuSearch::show(ui, egui::Id::unique((search_key, id.0, slot)), crate::localization::text("Search plugins…"));
     // The picker says how to reach more tracks, as its slot does: focus starts in this field.
     let mac = ui.ctx().os().is_mac();
-    let _ = ui.ctx().accesskit_node_builder(search.field_id(), |node| node.set_description(many_tracks_hint(mac)));
+    let _ = ui.ctx().accesskit_node_builder(search.field_id(), |node| node.set_description(many_tracks_hint(mac, hosts_instrument)));
     let marks = MenuMarks::for_menu(app, ui, search.id, search.opened);
     if search.typing() {
-        if let Some((plugin, instrument)) = plugin_search_kinds(ui, &mut search, instrument_track, true, &marks) {
+        if let Some((plugin, instrument)) = plugin_search_kinds(ui, &mut search, hosts_instrument, true, &marks) {
             if instrument {
-                run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
+                pick_insert_instrument(app, ui, id, &plugin);
             } else {
                 pick_insert(app, ui, id, slot, &plugin);
             }
@@ -48,7 +50,7 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         pick_insert(app, ui, id, slot, &plugin);
         return;
     }
-    if instrument_track {
+    if hosts_instrument {
         ui.menu_button(crate::localization::text("Instruments"), |ui| {
             let mut picked = None;
             for p in soundcraft_dsp::plugins().iter().filter(|p| p.is_instrument && !marks.hidden(p.id)) {
@@ -60,7 +62,7 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
                 picked = Some(p);
             }
             if let Some(plugin) = picked {
-                run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
+                pick_insert_instrument(app, ui, id, &plugin);
             }
         });
     }
@@ -106,8 +108,13 @@ struct Hosted {
 impl Hosted {
     /// The name with its vendor and format, so the builds of one plugin, and plugins of one name, are told apart.
     fn full_name(&self) -> String {
+        self.full_name_as(&self.name)
+    }
+
+    /// [`Self::full_name`], with `name` in place of the plugin's own.
+    fn full_name_as(&self, name: &str) -> String {
         let format = self.format;
-        if self.vendor.is_empty() { format!("{} ({format})", self.name) } else { format!("{} — {} ({format})", self.name, self.vendor) }
+        if self.vendor.is_empty() { format!("{name} ({format})") } else { format!("{name} — {} ({format})", self.vendor) }
     }
 }
 
@@ -369,6 +376,17 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     }
 }
 
+/// Loads the instrument picked in an insert's menu as the track's instrument, as the Instrument
+/// section does, and shows that section, where it now lives.
+fn pick_insert_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str) {
+    pick_instrument(app, id, plugin);
+    let loaded = app.engine.session().track(id).and_then(|t| t.instrument.as_ref()).is_some_and(|i| i.plugin == plugin);
+    if loaded && !app.ui.mix_views.iter().any(|v| v == "instruments") {
+        app.ui.mix_views.push("instruments".into());
+    }
+    ui.close();
+}
+
 /// Inserts the plugin picked in an insert's menu and, as DAWs do, opens it once the audio engine has
 /// it (`SoundApp::open_inserted`). With [`SELECTED_TRACKS`] or [`ALL_TRACKS`] held it goes in the
 /// same slot on the selected tracks (the clicked one too) or on every track instead, opens no
@@ -447,22 +465,47 @@ pub(crate) fn pick_instrument(app: &mut SoundApp, id: TrackId, plugin: &str) {
     }
 }
 
-/// How to insert on more tracks than the slot's own, as the slot and its picker describe it.
-pub(super) fn many_tracks_hint(mac: bool) -> String {
-    crate::localized_format!(
-        "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
-        selected = SELECTED_TRACKS.label(mac),
-        all = ALL_TRACKS.label(mac)
-    )
+/// Whether track `id` plays an instrument (an instrument or MIDI track), so its insert menu lists instruments too.
+pub(super) fn hosts_instrument(app: &SoundApp, id: TrackId) -> bool {
+    app.engine.session().track(id).is_some_and(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi))
+}
+
+/// How to insert on more tracks than the slot's own, as the slot and its picker describe it. A
+/// menu that also lists instruments (`instruments`) says those go on its own track only: an
+/// instrument is the track's one instrument, and the modifiers don't widen it.
+pub(super) fn many_tracks_hint(mac: bool, instruments: bool) -> String {
+    let (selected, all) = (SELECTED_TRACKS.label(mac), ALL_TRACKS.label(mac));
+    if instruments {
+        crate::localized_format!(
+            "Hold {selected} while choosing an effect to insert it on the selected tracks, {all} on all tracks. An instrument goes on this track only, as its instrument",
+            selected = selected,
+            all = all
+        )
+    } else {
+        crate::localized_format!(
+            "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
+            selected = selected,
+            all = all
+        )
+    }
 }
 
 /// The same hint for a slot, which a click doesn't honour: only the quick menu it opens with a right-click does.
-pub(super) fn quick_menu_many_tracks_hint(mac: bool) -> String {
-    crate::localized_format!(
-        "In the quick menu, hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
-        selected = SELECTED_TRACKS.label(mac),
-        all = ALL_TRACKS.label(mac)
-    )
+pub(super) fn quick_menu_many_tracks_hint(mac: bool, instruments: bool) -> String {
+    let (selected, all) = (SELECTED_TRACKS.label(mac), ALL_TRACKS.label(mac));
+    if instruments {
+        crate::localized_format!(
+            "In the quick menu, hold {selected} while choosing an effect to insert it on the selected tracks, {all} on all tracks. An instrument goes on this track only, as its instrument",
+            selected = selected,
+            all = all
+        )
+    } else {
+        crate::localized_format!(
+            "In the quick menu, hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
+            selected = selected,
+            all = all
+        )
+    }
 }
 
 /// The tracks a plugin picked from an insert's menu goes on.
@@ -606,15 +649,20 @@ fn plugin_search_kinds(
     let ids: Vec<&str> = order.iter().map(|&row| id_at(row)).collect();
     // The highlight stays on its plugin when a mark or a scan reorders the matches.
     search.follow(ui, &ids);
+    // A list that offers both kinds says which rows are instruments: those replace the track's one
+    // instrument instead of filling the slot.
+    let mark = |name: &str, instrument: bool| {
+        if instrument && include_effects { format!("{name} — {}", crate::localization::text("Instrument")) } else { name.to_string() }
+    };
     let picked = search.rows(ui, n, 320.0, |ui, i, highlighted| {
         let row = order[i];
         let side = side(row.instruments);
         if row.own {
             let p = side.built_in[row.index];
-            menu_row(ui, highlighted, &marks.label(p.id, p.name))
+            menu_row(ui, highlighted, &marks.label(p.id, &mark(p.name, row.instruments)))
         } else {
             let p = side.hosted[row.index];
-            menu_row(ui, highlighted, &marks.label(&p.id, &p.full_name()))
+            menu_row(ui, highlighted, &marks.label(&p.id, &p.full_name_as(&mark(&p.name, row.instruments))))
         }
     });
     if n == 0 {

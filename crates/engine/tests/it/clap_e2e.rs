@@ -418,8 +418,17 @@ fn a_lane_by_name_automates_a_hosted_instrument() {
     assert!((after - unity).abs() < 1e-4, "with the lane cleared the synth is back at its own value: {after} vs {unity}");
 }
 
+/// Held by the tests here that empty the list of plugins, look in it without waiting for a scan, or set the saved
+/// folders: the process shares them, and a scan of every file empties the list until it ends.
+fn own_catalog() -> std::sync::MutexGuard<'static, ()> {
+    static CATALOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A test that failed holding it leaves nothing the next one needs.
+    CATALOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn rescanning_one_plugin_of_a_format_switched_off_is_refused() {
+    let _catalog = own_catalog();
     install_fixture();
     let dir = std::env::temp_dir().join(format!("sc-clap-off-rescan-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -462,6 +471,7 @@ fn walked(dir: &Path) -> bool {
 /// next scan, so commands that promise not to load plugins don't.
 #[test]
 fn marks_and_settings_commands_never_scan_the_saved_folders() {
+    let _catalog = own_catalog();
     install_fixture();
     soundcraft_clap_host::scan();
     let settings = std::env::temp_dir().join(format!("sc-clap-no-scan-settings-{}", std::process::id()));
@@ -486,6 +496,7 @@ fn marks_and_settings_commands_never_scan_the_saved_folders() {
 /// the next scan, and a removed one's plugins leave the list without one.
 #[test]
 fn folder_settings_read_no_plugin_file() {
+    let _catalog = own_catalog();
     install_fixture();
     soundcraft_clap_host::scan();
     let settings = std::env::temp_dir().join(format!("sc-clap-folder-no-read-{}", std::process::id()));
@@ -510,6 +521,7 @@ fn folder_settings_read_no_plugin_file() {
 /// An agent's scan doesn't walk a saved folder outside its roots, though the settings it may read name it.
 #[test]
 fn an_agents_scan_skips_saved_folders_outside_its_roots() {
+    let _catalog = own_catalog();
     install_fixture();
     soundcraft_clap_host::scan();
     let settings = std::env::temp_dir().join(format!("sc-clap-roots-settings-{}", std::process::id()));
