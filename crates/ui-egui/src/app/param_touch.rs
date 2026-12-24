@@ -316,6 +316,38 @@ mod tests {
         }
     }
 
+    /// The delay before a plugin can change during playback, which moves the sound its knobs act on.
+    #[test]
+    fn a_ride_goes_on_and_ends_right_when_the_delay_before_it_changes() {
+        for mode in ["touch", "latch"] {
+            for (first, then) in [(0, 4), (4, 0), (4, 8)] {
+                let (mut app, kick, sec) = playing(mode);
+                let late = |d: Samples| if d == 0 { 0 } else { sec / d };
+                let delay = |app: &mut SoundApp, d| app.meter_snapshot.tracks.entry(kick).or_default().late.inserts[1] = late(d);
+                // The old curve has points all along, also in the part a shorter delay skips.
+                for i in 1..160 {
+                    app.run("automation.set_point", json!({"track": kick.0, "param": THRESHOLD, "at": i * sec / 10, "value": OLD})).unwrap();
+                }
+                delay(&mut app, first);
+                let grabbed = app.engine.transport.position;
+                turn(&mut app, kick, -20.0, true);
+                frames(&mut app, 20);
+                delay(&mut app, then);
+                frames(&mut app, 1);
+                let end = stop(&mut app) - late(then);
+                let step = sec / 10;
+                let mut pos = grabbed - late(first) + step;
+                while pos < end + sec {
+                    let want = if pos <= end { -20.0 } else { OLD };
+                    if (pos - end).abs() > step {
+                        assert_eq!(at(&app, kick, pos), want, "{mode}, {first} to {then}: {} after the stop", pos - end);
+                    }
+                    pos += step / 7;
+                }
+            }
+        }
+    }
+
     /// The replaced plugin's ride ends where the sound is, and the loop's end still gets the old curve.
     #[test]
     fn a_plugin_replaced_behind_a_late_one_ends_its_ride_where_its_sound_is() {

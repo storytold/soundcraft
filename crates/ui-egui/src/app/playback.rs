@@ -522,6 +522,7 @@ impl SoundApp {
             return;
         }
         let mut from = std::mem::replace(&mut self.last_write_at, if playing { pos } else { i64::MIN });
+        self.follow_delays(from);
         if let Some(round) = self.play_loop.filter(|_| playing && from != i64::MIN && pos < from) {
             self.end_round(round, from);
             from = i64::MIN;
@@ -829,6 +830,38 @@ impl SoundApp {
         let _ = self.engine.execute_merged("automation.set_point", &point, PASS);
     }
 
+    /// A plugin's delay changed since the last write, at `from`: the sound a lane acts on jumped on the timeline. The
+    /// part it jumped over keeps the last value written; after a jump back, the part not heard yet gets the curve from
+    /// before the pass again, for the ride to replace as it goes.
+    fn follow_delays(&mut self, from: Samples) {
+        if from == i64::MIN {
+            return;
+        }
+        let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();
+        for key in keys {
+            let Some(last) = self.write_pass.last.get(&key).copied() else { continue };
+            let (t, param) = &key;
+            let now = self.heard(*t, param, from);
+            if now == last {
+                continue;
+            }
+            let Some(p) = soundcraft_model::parse_auto_param(param) else { continue };
+            let Some(held) = self.engine.session().track(*t).and_then(|tr| tr.lane(&p)).map(|l| l.value_at(last, 0.0)) else { continue };
+            if now > last {
+                self.put_point(*t, param, now, held, last);
+            } else {
+                let clear = serde_json::json!({"track": t.0, "param": param, "start": now, "end": last.saturating_add(1)});
+                let _ = self.engine.execute_merged("automation.clear", &clear, PASS);
+                self.put_point(*t, param, now, held, i64::MIN);
+                let old = self.write_pass.writing.get(&key).map(|l| l.points.clone()).unwrap_or_default();
+                for pt in old.iter().filter(|pt| pt.at > now && pt.at <= last) {
+                    self.put_point(*t, param, pt.at, pt.value, i64::MIN);
+                }
+            }
+            self.write_pass.last.insert(key, now);
+        }
+    }
+
     /// Lanes no longer written while playing (a Touch fader let go): back to the curve they had
     /// before the pass, over [`TOUCH_RETURN`], and nothing after.
     fn release_lanes(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples, from: Samples) {
@@ -941,6 +974,7 @@ impl SoundApp {
     fn leave_pass(&mut self, at: Samples) {
         use soundcraft_model::AutomationMode as M;
         let mut from = std::mem::replace(&mut self.last_write_at, i64::MIN);
+        self.follow_delays(from);
         // The loop wrapped since the last write: that round ends at the loop end first.
         if let Some(round) = self.play_loop.filter(|_| from != i64::MIN && at < from) {
             self.end_round(round, from);
