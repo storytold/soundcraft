@@ -134,6 +134,44 @@ fn enter_toggles_the_step_through_the_command() {
     assert!(h.state().engine.can_undo(), "the toggle is an undoable engine edit");
 }
 
+/// Play/Stop moved to another key (#2080) plays from the grid by that key, and Space with no command left does not.
+#[test]
+fn a_key_given_to_play_plays_from_a_focused_cell() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "transport.toggle", "shortcut": "P"})).unwrap();
+    press(&mut h, Key::ArrowRight);
+    press(&mut h, Key::P);
+    assert!(h.state().is_playing(), "P starts playback from the grid");
+    assert_eq!(focused_label(&h), Some(format!("{KICK}, step 2")), "the cell keeps the focus");
+    press(&mut h, Key::P);
+    assert!(!h.state().is_playing(), "and stops it");
+    // Play and Stop have Space by default too: without them it has no command left.
+    for id in ["transport.play", "transport.stop"] {
+        h.state_mut().run("ui.shortcut", json!({"command": id, "shortcut": null})).unwrap();
+    }
+    press(&mut h, Key::Space);
+    assert!(!h.state().is_playing(), "Space was let go");
+    assert_eq!(notes(&h).len(), 1, "with no command it presses the focused cell, as on any control");
+}
+
+/// An arrow key that is held can come in the same pass as the key given to Play. A cell has no text to edit, so that key
+/// still plays. After Tab it may be meant for a field.
+#[test]
+fn a_key_given_to_play_plays_right_after_an_arrow_key() {
+    for (first, plays) in [(Key::ArrowRight, true), (Key::Tab, false)] {
+        let mut h = harness();
+        h.state_mut().run("ui.shortcut", json!({"command": "transport.toggle", "shortcut": "P"})).unwrap();
+        for key in [first, Key::P] {
+            h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(2);
+        assert_eq!(h.state().is_playing(), plays, "{first:?}, then P");
+        if plays {
+            assert_eq!(focused_label(&h), Some(format!("{KICK}, step 2")), "the arrow key moved on");
+        }
+    }
+}
+
 /// While a pattern is programmed Space stays Play/Stop, as everywhere else in the session: it never edits a step.
 #[test]
 fn space_on_a_focused_cell_plays_and_stops_and_leaves_the_step_alone() {
@@ -162,6 +200,54 @@ fn undo_and_redo_work_from_a_focused_cell() {
     h.run_steps(2);
     assert_eq!(notes(&h).len(), 1, "Redo brings it again");
     assert!(focused_label(&h).is_some(), "the cell keeps the focus");
+}
+
+/// Undo moved to another key (#2080) works from the grid by that key, and its default keys no longer undo there.
+#[test]
+fn a_key_given_to_undo_works_from_a_focused_cell() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "edit.undo", "shortcut": "Cmd+Alt+Shift+U"})).unwrap();
+    press(&mut h, Key::Enter);
+    assert_eq!(notes(&h).len(), 1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert_eq!(notes(&h).len(), 1, "the default keys were let go");
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT, Key::U);
+    h.run_steps(2);
+    assert!(notes(&h).is_empty(), "the new keys take the step back");
+    assert!(focused_label(&h).is_some(), "the cell keeps the focus");
+}
+
+/// With Shift held the system reports the character, `?` for the key a shortcut names `/`. Undo and Play given such keys
+/// work from the grid like any others.
+#[test]
+fn keys_reported_by_their_shifted_character_work_from_a_focused_cell() {
+    let slash = |h: &mut Harness<'_, SoundApp>| {
+        for pressed in [true, false] {
+            h.event(egui::Event::Key { key: Key::Questionmark, physical_key: Some(Key::Slash), pressed, repeat: false, modifiers: Modifiers::SHIFT });
+        }
+        h.run_steps(2);
+    };
+    let mut h = harness();
+    press(&mut h, Key::Enter);
+    assert_eq!(notes(&h).len(), 1);
+    h.state_mut().run("ui.shortcut", json!({"command": "edit.undo", "shortcut": "Shift+/"})).unwrap();
+    slash(&mut h);
+    assert!(notes(&h).is_empty(), "Shift+/ takes the step back");
+    h.state_mut().run("ui.shortcut", json!({"command": "transport.play", "shortcut": "Shift+/"})).unwrap();
+    slash(&mut h);
+    assert!(h.state().is_playing(), "and plays, once that has it");
+}
+
+/// Space given to a command that doesn't run from the grid is the cell's again: it sets the step, as on any focused
+/// control, and is not lost.
+#[test]
+fn space_given_to_another_command_sets_the_focused_step() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "Space"})).unwrap();
+    press(&mut h, Key::Space);
+    assert_eq!(notes(&h).len(), 1);
+    assert!(!h.state().ui.show_shortcuts && !h.state().is_playing());
 }
 
 /// Save works from a focused cell as Undo does (#2975).
