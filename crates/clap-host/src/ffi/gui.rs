@@ -296,10 +296,12 @@ impl GuiLink {
         if let Some(s) = g.sizer.take() {
             s.set_target(None, false);
         }
+        // SAFETY: `gui` is null or the plugin's static extension vtable. While a GUI is `created` the
+        // plugin exists, also one that is no longer `alive` to its handles (`leave_for_main`).
         if g.created
-            && let Some(f) = GuiLink::vt(g).and_then(|v| v.destroy)
+            && let Some(f) = unsafe { g.gui.as_ref() }.and_then(|v| v.destroy)
         {
-            // SAFETY: live plugin with a created GUI; destroyed exactly once.
+            // SAFETY: the plugin exists and has a created GUI; destroyed exactly once.
             unsafe { f(g.plugin) };
         }
         g.created = false;
@@ -484,6 +486,18 @@ impl GuiLink {
         // SAFETY: live plugin, main thread; `text` is NUL-terminated and `value` is writable.
         let ok = unsafe { f(g.plugin, id, text.as_ptr(), &mut value) };
         (ok && value.is_finite()).then_some(value)
+    }
+
+    /// The instance was dropped on another thread. Whether it must wait for the main thread to be
+    /// destroyed: it was made there, or has its GUI there. If so, its handles find it gone from now on.
+    pub(super) fn leave_for_main(&self, made_on_main: bool) -> bool {
+        let mut g = self.lock();
+        let wait = made_on_main || g.created;
+        if wait {
+            g.alive = false;
+            g.closing = g.created;
+        }
+        wait
     }
 
     /// Called by the instance before it destroys the plugin.

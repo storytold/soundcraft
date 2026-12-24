@@ -56,7 +56,38 @@ fn main() {
     assert_eq!(ed.value_from_text("13", "-6.0 dB"), None, "the plugin is gone");
     assert!(!ed.is_open());
     assert!(ed.open().is_err(), "the plugin is gone");
+    a_plugin_dropped_on_another_thread_goes_on_this_one(&gain);
     println!("editor_main_thread: ok");
+}
+
+/// Another thread lets go of a playing plugin (the audio device's thread, of its callback). Its
+/// handles find it gone at once, but it waits for the UI thread to stop and terminate it.
+fn a_plugin_dropped_on_another_thread_goes_on_this_one(gain: &str) {
+    use soundcraft_dsp::Plugin as _;
+    let end = |calls: Vec<String>| calls.iter().any(|c| c == "setActive(false)");
+    for at_exit in [false, true] {
+        let mut p = soundcraft_vst3_host::instantiate_plugin(gain).expect("instantiate");
+        p.prepare(48_000.0, 64, 2);
+        p.process(&mut [vec![0.5; 64], vec![0.5; 64]], 64);
+        let mut ed = p.editor().expect("editor handle");
+        common::take_fixture_calls();
+        let there = std::thread::spawn(move || {
+            drop(p);
+            soundcraft_vst3_host::release_dropped();
+            common::take_fixture_calls()
+        });
+        let there = there.join().expect("no panic");
+        assert!(there.is_empty(), "stopped on another thread: {there:?}");
+        assert_eq!(ed.param("7"), None, "the plugin is gone");
+        assert!(ed.open().is_err(), "the plugin is gone");
+        assert!(!end(common::take_fixture_calls()), "it waits for the UI thread to come by");
+        if at_exit {
+            soundcraft_vst3_host::shutdown();
+        } else {
+            soundcraft_vst3_host::release_dropped();
+        }
+        assert!(end(common::take_fixture_calls()), "stopped here, at exit: {at_exit}");
+    }
 }
 
 /// The view's size is probed without a window, and a resize is negotiated with the view.
