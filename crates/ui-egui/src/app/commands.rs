@@ -332,6 +332,7 @@ impl SoundApp {
                     "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     "edit.fades_create" => self.report_fades(&v),
+                    "track.merge_to_stereo" => self.report_merge(&v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
@@ -384,6 +385,36 @@ impl SoundApp {
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
         }
+    }
+
+    /// Says what Merge into Stereo couldn't take over from the two mono tracks, which can change how they sound.
+    fn report_merge(&mut self, v: &Value) {
+        let text = crate::localization::text;
+        let names = v["started_fresh"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|what| match what {
+            "level" => text("level"),
+            "pan" => text("pan"),
+            "mute" => text("mute"),
+            "solo" => text("solo"),
+            "polarity" => text("polarity"),
+            "trim" => text("trim"),
+            "vca" => text("VCA"),
+            "sends" => text("sends"),
+            "automation" => text("automation mode"),
+            _ => text("timebase"),
+        });
+        let fresh = names.collect::<Vec<_>>().join(", ");
+        let plugins = v["plugins_left_out"].as_u64().unwrap_or(0) > 0;
+        self.ui.say(match (fresh.is_empty(), plugins) {
+            (true, false) => return,
+            (true, true) => text("Merged into stereo without the plug-ins, which stay on the mono tracks").to_string(),
+            (false, false) => crate::localized_format!("Merged into stereo. Different on the two tracks, so not kept: {settings}", settings = fresh),
+            (false, true) => {
+                crate::localized_format!(
+                    "Merged into stereo without the plug-ins. Different on the two tracks, so not kept: {settings}",
+                    settings = fresh
+                )
+            }
+        });
     }
 
     /// Says when Create Fades made a crossfade shorter than the selection, or left a boundary

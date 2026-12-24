@@ -114,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge into Stereo",
             ["Track"],
             None,
-            "{tracks?: [two mono audio tracks]} — makes a stereo track below them with their clips rendered at the same times (clip gain, fades and mutes as heard; no inserts, faders or pan). The upper track is the left side, unless the names end in L and R. The mono tracks stay as they are",
+            "{tracks?: [two mono audio tracks]} — makes a stereo track below them with their clips rendered at the same times (clip gain, fades and mutes as heard). Mixer settings, sends and automation the two share are kept, and each side keeps its pan (hard left and right if both are centered); `started_fresh` lists what differed, and `plugins_left_out` counts the plug-ins, which stay on the mono tracks. The upper track is the left side, unless the names end in L and R. The mono tracks stay as they are",
             has_mono_pair,
             merge_to_stereo
         ),
@@ -1202,6 +1202,14 @@ fn merge_to_stereo(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let new = crate::io::merge_to_stereo(e, id, left, right, &name)?;
     let s = e.session_mut();
+    let mut fresh = Vec::new();
+    let mut plugins = 0;
+    if let (Some(l), Some(r)) = (s.track(left).cloned(), s.track(right).cloned())
+        && let Some(track) = s.track_mut(new)
+    {
+        fresh = super::merge_strip::join(track, &l, &r);
+        plugins = [l, r].iter().flat_map(|t| t.mixer.inserts.iter().flatten()).count();
+    }
     // In the lower track's folder, and through its output, which is the bus of a folder that sums its tracks.
     let (folder, output) = s.track(lower).map_or((None, Route::Main), |t| (t.folder, t.mixer.output.clone()));
     if let Some(from) = s.track_index(new) {
@@ -1213,7 +1221,7 @@ fn merge_to_stereo(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     s.edit.selected_tracks = vec![new];
     s.edit.selected_clips.clear();
-    Ok(json!({"track": new, "left": left, "right": right}))
+    Ok(json!({"track": new, "left": left, "right": right, "started_fresh": fresh, "plugins_left_out": plugins}))
 }
 
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {

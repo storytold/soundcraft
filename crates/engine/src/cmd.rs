@@ -24,6 +24,7 @@ mod file;
 mod health;
 pub(crate) mod impulse;
 mod instrument;
+mod merge_strip;
 mod midi;
 mod mix;
 pub(crate) mod more_util;
