@@ -18,9 +18,10 @@ pub struct Imports {
     #[cfg(not(target_arch = "wasm32"))]
     running: Option<Running>,
     /// Cancelled imports whose workers are still stopping: closing the app waits for them, so a
-    /// conversion removes its part file instead of being cut off mid-write.
+    /// conversion removes its part file instead of being cut off mid-write. Each is kept with the
+    /// folder it converts into: a file it has written there is removed when its result is dropped.
     #[cfg(not(target_arch = "wasm32"))]
-    stopping: Vec<Worker>,
+    stopping: Vec<(Worker, Option<std::path::PathBuf>)>,
 }
 
 /// How long closing the app waits for import workers to stop. A conversion stops within a block;
@@ -77,7 +78,7 @@ impl Drop for Imports {
     fn drop(&mut self) {
         self.cancel();
         let deadline = std::time::Instant::now() + STOP_WAIT;
-        for rx in self.stopping.drain(..) {
+        for (rx, _) in self.stopping.drain(..) {
             // What arrives is dropped unplaced, which removes a converted file.
             let _ = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
         }
@@ -108,21 +109,24 @@ impl Imports {
     }
 
     /// Whether writing `destination` could meet an import: a file the running or a waiting one
-    /// reads, or a WAV in the folder the running one converts into. A Media Folder copy takes a new,
-    /// unique name and never replaces a file, so only what it reads counts.
+    /// reads, or a WAV in the folder the running one, or a cancelled one still stopping, converts
+    /// into (a cancelled one removes what it wrote when its result is dropped). A Media Folder copy
+    /// takes a new, unique name and never replaces a file, so only what it reads counts.
     pub(crate) fn uses(&self, destination: &Path) -> bool {
-        let reads = |job: &Queued| {
-            let one = job.params.get("path");
-            let several = job.params.get("paths").and_then(Value::as_array);
-            one.into_iter().chain(several.into_iter().flatten()).filter_map(Value::as_str).any(|p| same_bounce_file(destination, Path::new(p)))
-        };
+        let reads = |job: &Queued| reads_file(&job.params, destination);
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(r) = &self.running
-            && !r.cancelled
         {
             let wav = destination.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
-            let converting = wav && r.converts_into.as_deref().zip(destination.parent()).is_some_and(|(dir, parent)| same_bounce_file(parent, dir));
-            if converting || reads(&r.job) {
+            let converts = |dir: &Option<std::path::PathBuf>| {
+                wav && dir.as_deref().zip(destination.parent()).is_some_and(|(dir, parent)| same_bounce_file(parent, dir))
+            };
+            if self.stopping.iter().any(|(_, dir)| converts(dir)) {
+                return true;
+            }
+            if let Some(r) = &self.running
+                && !r.cancelled
+                && (converts(&r.converts_into) || reads(&r.job))
+            {
                 return true;
             }
         }
@@ -136,7 +140,7 @@ impl Imports {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = self.running.take() {
             r.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            self.stopping.push(r.rx);
+            self.stopping.push((r.rx, r.converts_into));
         }
     }
 
@@ -151,11 +155,28 @@ impl Imports {
     }
 }
 
+/// Whether an import asked for with `params` reads `destination`.
+fn reads_file(params: &Value, destination: &Path) -> bool {
+    let one = params.get("path");
+    let several = params.get("paths").and_then(Value::as_array);
+    one.into_iter().chain(several.into_iter().flatten()).filter_map(Value::as_str).any(|p| same_bounce_file(destination, Path::new(p)))
+}
+
+/// Whether a bounce is on its way to replacing a file `params` asks to import: it would read the
+/// mix, not the file it was asked for. The status line says so.
+fn refuse_bounce_destination(app: &mut SoundApp, params: &Value) -> bool {
+    let conflict = app.bounce.as_ref().is_some_and(|job| reads_file(params, job.path()));
+    if conflict {
+        app.ui.say(crate::localization::text("A bounce is writing that file: import it when the bounce has finished").to_owned());
+    }
+    conflict
+}
+
 /// Imports the audio file `params["path"]` names (the `file.import_audio` params) in the
 /// background; several `paths` queue one import each. Anything else (no path, the browser) runs the command now.
 pub fn start(app: &mut SoundApp, params: Value) {
     // While a bounce renders the file waits in the queue ([`step`]); publication holds it off.
-    if crate::bounce::refuse_during_publication(app) {
+    if crate::bounce::refuse_during_publication(app) || refuse_bounce_destination(app, &params) {
         return;
     }
     // Several picked files: one queue entry each, so they decode one at a time and the app stays responsive.
@@ -275,7 +296,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
 #[cfg(not(target_arch = "wasm32"))]
 fn finish(app: &mut SoundApp) {
     // Workers that were cancelled: drop what they sent (unplaced), once they have stopped.
-    app.imports.stopping.retain(|rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    app.imports.stopping.retain(|(rx, _)| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
     // Another session was opened meanwhile, or the rate changed: what is running is for a session
     // that is gone. Stop it now (a conversion stops within a block and removes its file) and
     // queue it first again, to decode for the session open now once the worker has stopped.
@@ -288,7 +309,7 @@ fn finish(app: &mut SoundApp) {
         if let Some(r) = app.imports.running.take() {
             r.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             app.imports.queue.push_front(r.job);
-            app.imports.stopping.push(r.rx);
+            app.imports.stopping.push((r.rx, r.converts_into));
         }
         return;
     }
@@ -510,7 +531,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let (still_running, rx) = std::sync::mpsc::channel();
-        app.imports.stopping.push(rx);
+        app.imports.stopping.push((rx, None));
         start(&mut app, json!({"path": tone_wav("after-cancel.wav")}));
         step(&mut app, &ctx);
         assert!(app.imports.running.is_none(), "a second decode started");
@@ -538,6 +559,35 @@ mod tests {
         assert!(app.imports.uses(&folder.join("long.wav")));
         assert!(!app.imports.uses(&folder.join("long.mp3")));
         assert!(!app.imports.uses(&std::env::temp_dir().join("long.wav")));
+    }
+
+    /// A cancelled conversion that has written its file removes it when its result is dropped, so
+    /// the folder stays reserved until it is gone.
+    #[test]
+    fn a_cancelled_conversion_still_reserves_the_wavs_in_its_folder() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let folder = std::env::temp_dir().join("Audio Files");
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.imports.stopping.push((rx, Some(folder.clone())));
+        assert!(app.imports.uses(&folder.join("long.wav")));
+        assert!(!app.imports.uses(&folder.join("long.mp3")));
+        assert!(!app.imports.uses(&std::env::temp_dir().join("long.wav")));
+    }
+
+    /// An import asked for while a bounce renders would read the mix, not its file, if the bounce
+    /// replaces it before the import starts.
+    #[test]
+    fn a_file_a_bounce_is_writing_is_not_queued_for_import() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let dir = tempfile::tempdir().unwrap();
+        let (mix, other) = (dir.path().join("Mix.wav"), dir.path().join("Other.wav"));
+        assert!(crate::bounce::start(&mut app, &json!({"path": mix, "start": 0, "end": 1024})));
+        assert!(app.bounce.is_some(), "{}", app.ui.status);
+        start(&mut app, json!({"path": mix}));
+        start(&mut app, json!({"paths": [other.clone(), mix]}));
+        assert!(!app.imports.busy(), "a file the bounce writes was queued");
+        start(&mut app, json!({"path": other}));
+        assert!(app.imports.busy(), "a file the bounce leaves alone waits in the queue");
     }
 
     #[test]

@@ -39,8 +39,9 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     let publishing = job.is_publishing();
     // A quit already accepted before this slice must not acquire a new publication
     // reservation. Dropping the cancellable render preserves the previous destination
-    // and lets the host honor the accepted quit without changing its save disposition.
-    if app.quit_requested && !publishing {
+    // and lets the host honor the accepted quit without changing its save disposition. The browser
+    // page stays open after Quit and never clears the flag, so there it must not cancel bounces.
+    if !cfg!(target_arch = "wasm32") && app.quit_requested && !publishing {
         app.bounce = None;
         app.ui.say(crate::localization::text("Bounce cancelled").to_owned());
         return;
@@ -105,10 +106,21 @@ pub(crate) fn defer_close(app: &mut SoundApp) -> bool {
     true
 }
 
+/// Is a desktop publication writing `path`? Another writer onto any other file doesn't meet it.
+pub(crate) fn publishing_to(app: &SoundApp, path: &std::path::Path) -> bool {
+    app.bounce.as_ref().is_some_and(|job| job.is_publishing() && soundcraft_engine::io::same_bounce_file(job.path(), path))
+}
+
 /// Apply the same publication hold to programmatic commands and menu invocations. Stopping
 /// playback writes nothing the publication could meet, so it isn't held.
 pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result<Value, String>> {
-    let stops_playback = matches!(id, "transport.stop" | "transport.pause") || (id == "transport.toggle" && app.is_playing());
+    // A Toggle while playing is a Stop: asked as a Toggle, it would start playback again when a Stop
+    // already waiting in the transport queue is applied first.
+    if id == "transport.toggle" && publishing(app) && app.is_playing() {
+        app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Stop);
+        return Some(Ok(serde_json::json!({})));
+    }
+    let stops_playback = matches!(id, "transport.stop" | "transport.pause");
     if !stops_playback && refuse_during_publication(app) {
         return Some(Err(app.ui.status.clone()));
     }

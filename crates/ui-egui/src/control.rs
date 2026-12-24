@@ -978,7 +978,13 @@ pub fn drain_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
             shot.fail(why);
             continue;
         }
-        if shot.path.is_some() && crate::bounce::publishing(app) {
+        // Only a file the publication is writing is held off: the frame is captured and can't be
+        // taken again, so one bound for any other file is written.
+        let meets_publication = shot
+            .path
+            .as_deref()
+            .is_some_and(|p| file_access::confine(shot.roots.as_ref(), || crate::bounce::publishing_to(app, std::path::Path::new(p))));
+        if meets_publication {
             shot.fail("Wait for the bounce to finish publishing");
             continue;
         }

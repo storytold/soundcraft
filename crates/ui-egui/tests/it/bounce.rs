@@ -193,6 +193,8 @@ fn publishing_refuses_link_import_and_competing_export_until_the_worker_is_joine
     for command in ["transport.stop", "transport.pause", "transport.toggle"] {
         assert!(app.run(command, json!({})).is_ok(), "{command}");
     }
+    // A Toggle behind a Stop that is waiting must not start playback again: it is a Stop too.
+    assert!(!app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::TogglePlay)));
     app.engine.transport.playing = false;
     assert!(app.run("transport.toggle", json!({})).is_err());
     assert!(app.run("transport.play", json!({})).is_err());
