@@ -274,7 +274,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let mut may_edit = false;
     // The presses seen so far that stay in the input, for `take_key` to step over.
     let mut kept: Vec<(Key, Modifiers)> = Vec::new();
-    for event in events {
+    for (n, event) in events.iter().copied().enumerate() {
         let Some((key, physical, mods, repeat)) = event else {
             may_edit = true;
             continue;
@@ -284,6 +284,13 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // behind it, and the focus state read above no longer applies.
         // So does one that opened Search, wherever the focus was.
         if shortcuts_held(app) || !search_before && app.ui.show_search {
+            // A control that had the keyboard does not get them either: it would act on a key meant for the window
+            // that has just opened.
+            if wants_keys {
+                for (key, _, mods, _) in events[n..].iter().flatten() {
+                    take_key(ctx, *key, *mods, kept.iter().filter(|press| **press == (*key, *mods)).count());
+                }
+            }
             break;
         }
         let history = note_grid && matches!(command_for(key, mods, mac), Some("edit.undo" | "edit.redo"));

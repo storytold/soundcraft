@@ -556,8 +556,11 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
         return Some(0.0);
     }
     if resp.dragged() {
-        let fine = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-        let dy = resp.drag_delta().y / slot.height() * if fine { 0.1 } else { 1.0 };
+        // `drag_delta` accumulates from the drag start. Apply only this frame's movement because
+        // `db` is already the value committed by the preceding frame; otherwise a held fader
+        // keeps reapplying the old movement and fights Touch/Latch automation.
+        let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.command || i.modifiers.ctrl));
+        let dy = dy / slot.height() * if fine { 0.1 } else { 1.0 };
         let np = (pos - dy).clamp(0.0, 1.0);
         return Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0));
     }
@@ -979,7 +982,7 @@ pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, on: &mut bool, label: &str) 
 mod tests {
     use super::{clip_gain_from_pos, clip_gain_to_pos};
     use egui::accesskit::Role;
-    use egui::{Event, Modifiers, PointerButton, Pos2};
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
@@ -1179,6 +1182,33 @@ mod tests {
         for db in [-144.0, -90.0, -36.0, -12.5, 0.0, 6.0, 36.0] {
             assert!((clip_gain_from_pos(clip_gain_to_pos(db)) - db).abs() < 0.01, "{db}");
         }
+    }
+
+    /// A fader receives its updated value every frame. Its drag is therefore incremental: after
+    /// a pointer move, holding still must not apply that same movement again.
+    #[test]
+    fn holding_a_fader_still_does_not_reapply_the_drag_delta() {
+        let r = Rect::from_min_size(Pos2::new(20.0, 20.0), vec2(40.0, 240.0));
+        let mut h = Harness::new_ui_state(
+            move |ui, db: &mut f32| {
+                if let Some(next) = super::fader(ui, r, *db, egui::Id::unique("held fader"), "Level") {
+                    *db = next;
+                }
+            },
+            0.0,
+        );
+        h.run();
+        let at = h.get_by_role_and_label(egui::accesskit::Role::Slider, "Level").rect().center();
+        h.event(Event::PointerMoved(at));
+        h.run();
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+        h.event(Event::PointerMoved(at + vec2(0.0, -20.0)));
+        h.run();
+        let after_move = *h.state();
+        assert!(after_move > 0.0, "the pointer movement changes the fader before it is held still");
+        h.run_steps(3);
+        assert_eq!(*h.state(), after_move, "a stationary held fader keeps its last value");
     }
 }
 
@@ -1486,6 +1516,27 @@ pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(
     if egui::Popup::is_id_open(ctx, popup_id) && egui::Popup::position_of_id(ctx, popup_id).is_none() {
         popup = popup.anchor(resp.rect);
     }
+    show_menu(resp, popup, popup_id, by_key, give_back, add_contents);
+}
+
+/// The menu a press of the button `resp` opens, by the pointer or by Enter or Space, with the
+/// keyboard and focus rules of [`context_menu`]. Opened by the pointer it leaves the focus alone until an
+/// arrow key is pressed, so Space still plays after a choice made with the pointer.
+pub fn button_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
+    let by_key = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary);
+    let popup_id = egui::Popup::default_response_id(resp);
+    show_menu(resp, egui::Popup::menu(resp), popup_id, by_key, give_back, add_contents);
+    let ctx = &resp.ctx;
+    let arrow = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp));
+    if arrow && egui::Popup::is_id_open(ctx, popup_id) && !crate::framework::widget_has_keyboard(ctx) {
+        // For the next pass: in this one egui would go on from the first item to the second.
+        ctx.data_mut(|d| d.insert_temp(popup_id.with("focus_first"), true));
+        ctx.request_repaint();
+    }
+}
+
+fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key: bool, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
+    let ctx = &resp.ctx;
     // `resp` registered for the focus before the menu existed, so moving the focus "next" finds nothing after it,
     // and a menu's first frame takes no input: on its first frame that does, its first enabled item takes the focus.
     let pending = popup_id.with("focus_first");
