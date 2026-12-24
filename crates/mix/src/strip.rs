@@ -73,6 +73,9 @@ pub(crate) struct PluginSlot {
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
     /// (and the compensation reallocations that go with it) on every stop or seek (#919).
     pub(crate) retried: bool,
+    /// The last block went past the plugin (bypassed, inactive or failed), so what it still holds is
+    /// old sound. See [`PluginSlot::plays`].
+    skipped: bool,
     /// The pool audio last handed to the plugin with `load_impulse` (effects that play an impulse
     /// response).
     pub(crate) impulse: Option<Arc<SourceAudio>>,
@@ -96,8 +99,20 @@ impl PluginSlot {
             solo_sent: None,
             failed: false,
             retried: false,
+            skipped: false,
             impulse: None,
         }
+    }
+
+    /// Whether `ins` processes this block. The first block after some that went past the plugin
+    /// starts it from silence: a delay or reverb would otherwise play on with the sound it held
+    /// when it was bypassed.
+    pub(crate) fn plays(&mut self, ins: &soundcraft_model::Insert) -> bool {
+        let plays = ins.active && !ins.bypass && !self.failed;
+        if std::mem::replace(&mut self.skipped, !plays) && plays {
+            self.plugin.reset();
+        }
+        plays
     }
 }
 
@@ -627,7 +642,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     let mut send_age = input_age.delayed(inst_latency);
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
-        if !ins.active || ins.bypass || slot.failed {
+        if !slot.plays(ins) {
             continue;
         }
         apply_params(slot, ins, t, i, pos);
