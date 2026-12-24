@@ -726,14 +726,15 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
     draw_notes(app, &painter, &g, base);
     let tool = MidiEditorTool::current(&s);
-    note_pointer(app, ui, &g, (track, cid), tool, s.edit.tool == Tool::Pencil, &roll_label);
+    // The playhead's tick from the clip's start, while it plays inside the clip.
+    let playhead =
+        if app.is_playing() { playhead_tick(app.position(), (clip.start, clip.end()), |at| s.tempo.samples_to_ticks(at, sr)) } else { None };
+    note_pointer(app, ui, &g, (track, cid), tool, s.edit.tool == Tool::Pencil, (&roll_label, playhead));
     piano_keys(app, ui, &g, track);
     note_keys(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
     // The playhead, over the roll and the velocity lane, while it is inside the clip.
-    if app.is_playing()
-        && let Some(tick) = playhead_tick(app.position(), (clip.start, clip.end()), |at| s.tempo.samples_to_ticks(at, sr))
-    {
+    if let Some(tick) = playhead {
         let x = g.x_of(tick);
         let colour = crate::edit_window::playhead_colour(&t, app.engine.transport.recording);
         let (painter, line) = (ui.painter().with_clip_rect(roll.union(vel)), [pos2(x, roll.min.y), pos2(x, vel.max.y)]);
@@ -750,6 +751,14 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 /// round to the clip's first or last tick.
 fn playhead_tick<S: PartialOrd + Copy>(position: S, (start, end): (S, S), ticks: impl Fn(S) -> i64) -> Option<i64> {
     (start <= position && position < end).then(|| ticks(position) - ticks(start))
+}
+
+/// The playhead's place in the clip as bar and beat, counted from 1 at the clip's start in 4/4 as
+/// the roll's grid is.
+fn playhead_text(tick: i64) -> String {
+    let (bar_ticks, beat_ticks) = (TICKS_PER_QUARTER * 4, TICKS_PER_QUARTER);
+    let (bar, beat) = (tick.div_euclid(bar_ticks) + 1, tick.rem_euclid(bar_ticks) / beat_ticks + 1);
+    crate::localized_format!("Playhead at bar {bar}, beat {beat} of the clip", bar = bar, beat = beat)
 }
 
 /// The reference tracks shown behind `edited_track`'s clip.
@@ -1263,12 +1272,17 @@ fn note_pointer(
     (track, cid): (TrackId, ClipId),
     tool: MidiEditorTool,
     edit_pencil: bool,
-    label: &str,
+    (label, playhead): (&str, Option<i64>),
 ) {
     let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, label));
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Canvas, true, label);
+        // The playhead is state of the roll, read from its node; it is never announced.
+        info.current_text_value = playhead.map(playhead_text);
+        info
+    });
     if tool == MidiEditorTool::Erase {
         // The tool changed during a Select move, trim or box: drop it, so it can't be committed later.
         app.midi.drag = None;
@@ -2255,6 +2269,15 @@ mod tests {
         assert!(mid > 0 && mid < 960);
         assert_eq!(playhead_tick(clip.1 - 1, clip, ticks), Some(959), "the last sample the clip plays");
         assert!(playhead_tick(clip.1, clip, ticks).is_none(), "at the clip's end, which it does not play");
+    }
+
+    #[test]
+    fn the_roll_names_the_playhead_by_bar_and_beat() {
+        let q = TICKS_PER_QUARTER;
+        assert_eq!(playhead_text(0), playhead_text(q - 1), "one beat reads the same");
+        assert_ne!(playhead_text(0), playhead_text(q), "the next beat reads differently");
+        assert_ne!(playhead_text(0), playhead_text(q * 4), "the next bar reads differently");
+        assert_ne!(playhead_text(q), playhead_text(q * 5), "the same beat of another bar reads differently");
     }
 
     #[test]
