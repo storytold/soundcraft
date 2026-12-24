@@ -274,10 +274,6 @@ fn add_recording_in(
 ) -> Placed {
     let before = e.session_arc();
     let hz = e.session().sample_rate.hz();
-    // A take placed while the transport runs on (a punch-out) is decoded into memory: opening a
-    // stream registers it under the lock the audio thread reads every stream through, and a
-    // buffer it can't take that lock for plays silence. Once stopped, a long take streams.
-    let stream = !e.transport.playing;
     let recorded: Vec<PathBuf> = takes.iter().map(|(_, path)| path.clone()).collect();
     let mut tracks: Vec<(TrackId, Vec<PathBuf>)> = Vec::new();
     for (tid, path) in takes {
@@ -290,7 +286,7 @@ fn add_recording_in(
     // one, each file's length is read from its header first; a file is loaded once the take is
     // laid out and it holds a kept span, one file at a time, so a punch on a take of several files
     // loads no more than the files it keeps. A file long enough to stream, at the session's rate,
-    // plays from disk when `stream` allows ([`load_take`]); any other is decoded into memory.
+    // plays from disk ([`load_take`]), also when the transport runs on; any other is decoded into memory.
     let every_file_placed = pass.is_none() && punch.is_none();
     let mut out = Vec::new();
     let mut unused = Vec::new();
@@ -328,7 +324,7 @@ fn add_recording_in(
             // Without a link, the file as it is now: a capture recovery finds already published
             // is under its published name, not the capture's.
             let path = link.as_ref().map_or_else(|| take_file(&path).0, |l| PathBuf::from(&l.path));
-            let read = if every_file_placed { read_take_file(&path, hz, stream && in_place) } else { measure_take_file(&path, hz) };
+            let read = if every_file_placed { read_take_file(&path, hz, in_place) } else { measure_take_file(&path, hz) };
             // Where the files after an unreadable one go depends on its length: the take ends there.
             match read {
                 Ok(file) => {
@@ -342,7 +338,7 @@ fn add_recording_in(
             }
         }
         let all_read = files.len() == count;
-        let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, pass, punch, stream);
+        let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, pass, punch);
         let failed = !problems.is_empty() || !placing.is_empty();
         if managed && failed && linked && (pass.is_none() || clips.is_empty()) {
             retry.push(tid);
@@ -406,7 +402,7 @@ fn decode_take(path: &Path, hz: u32) -> Result<(AudioBuffer, bool), EngineError>
 /// A file at the session's rate that holds enough to stream (a PCM WAV or AIFF, as a saved
 /// session's long files are opened) plays from disk, so a long take is not held in memory once
 /// it is placed; any other is decoded whole, converted to `hz` when it was recorded at another
-/// rate. Without `stream` every file is decoded.
+/// rate. Without `stream`, for a take its session has yet to save, every file is decoded.
 fn load_take(path: &Path, hz: u32, stream: bool) -> Result<(Arc<SourceAudio>, bool), EngineError> {
     injected_read_failure(path)?;
     // (a file that can't be streamed, or opened, is decoded: that reports what is wrong with it)
@@ -492,7 +488,6 @@ fn place_take(
     start: Samples,
     pass: Option<Samples>,
     punch: Option<Range>,
-    stream: bool,
 ) -> (Vec<soundcraft_model::ClipId>, Vec<PathBuf>, Vec<String>) {
     let mut problems = Vec::new();
     // A track deleted while it recorded gets nothing: none of its files is placed from.
@@ -530,7 +525,7 @@ fn place_take(
         }
         let read = match file.audio {
             Some(audio) => Ok(audio),
-            None => load_take(&file.path, hz, stream && !file.unsaved).map(|(audio, _)| audio),
+            None => load_take(&file.path, hz, !file.unsaved).map(|(audio, _)| audio),
         };
         let audio = match read {
             Ok(audio) => audio,
@@ -1186,7 +1181,7 @@ mod record_tests {
         let measured = |f: &PathBuf| measure_take_file(f, 48_000).unwrap();
         let mut take: Vec<_> = files.iter().map(measured).collect();
         std::fs::remove_file(&files[2]).unwrap();
-        let (clips, _, problems) = place_take(e.session_mut(), vox, std::mem::take(&mut take), 0, None, Some(Range::new(100, 500)), true);
+        let (clips, _, problems) = place_take(e.session_mut(), vox, std::mem::take(&mut take), 0, None, Some(Range::new(100, 500)));
         assert_eq!((clips.len(), problems), (2, Vec::<String>::new()), "the third file is outside the punch: never read");
         assert_eq!(heard(&e, vox), [vec![0.1, 0.2]]);
 
@@ -1195,7 +1190,7 @@ mod record_tests {
         write_take_of(&files[2], 300, 0.3);
         let take: Vec<_> = files.iter().map(measured).collect();
         std::fs::remove_file(&files[1]).unwrap();
-        let (clips, _, problems) = place_take(e.session_mut(), vox, take, 0, None, Some(Range::new(100, 800)), true);
+        let (clips, _, problems) = place_take(e.session_mut(), vox, take, 0, None, Some(Range::new(100, 800)));
         assert_eq!(clips.len(), 1, "the take ends at the file that can't be decoded");
         assert!(problems.len() == 1 && problems[0].contains("Vox_01-2.wav"), "{problems:?}");
         assert_eq!(heard(&e, vox), [vec![0.1]]);
@@ -1270,27 +1265,26 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A take placed while the transport runs on (a punch-out) is decoded into memory, however
-    /// long, so no stream is opened under the audio thread; the same take placed once stopped
-    /// streams.
+    /// A long take placed while the transport runs on (a punch-out) plays from its file, as one
+    /// placed once stopped does, and isn't read into memory first.
     #[test]
-    fn a_take_placed_while_playing_is_decoded() {
+    fn a_take_placed_while_playing_streams() {
         let dir = std::env::temp_dir().join(format!("soundcraft-take-playing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Audio Files/Vox_01.wav");
         write_take(&path, 20_000);
         let _threshold = super::super::session::StreamThreshold::set(1 << 12);
-        let mut e = Engine::default();
-        let vox = armed(&mut e, "Vox", "mono", "In 1");
-        e.transport.playing = true;
         let plan = Recording { start: 0, pass: None, punch: Some(Range::new(5_000, 9_000)), rate: 48_000, takes: Vec::new() };
-        place_recording(&mut e, &plan, vec![(vox, path.clone())]);
-        let (src, streamed) = last_take(&e);
-        assert!(!streamed && !src.unsaved && src.frames == 20_000, "{src:?}");
-        e.execute("edit.undo", &json!({})).unwrap();
-        e.transport.playing = false;
-        place_recording(&mut e, &plan, vec![(vox, path)]);
-        assert!(last_take(&e).1, "once stopped the take streams");
+        let place = |playing: bool| {
+            let mut e = Engine::default();
+            let vox = armed(&mut e, "Vox", "mono", "In 1");
+            e.transport.playing = playing;
+            place_recording(&mut e, &plan, vec![(vox, path.clone())]);
+            let (src, streamed) = last_take(&e);
+            assert!(streamed && !src.unsaved && src.frames == 20_000, "playing {playing}: {src:?}");
+            soundcraft_mix::render_range(e.session(), Range::new(0, 12_000), 1_024)
+        };
+        assert_eq!(place(true), place(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

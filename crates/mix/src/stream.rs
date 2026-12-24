@@ -33,7 +33,8 @@ const WORKER_PERIOD: std::time::Duration = std::time::Duration::from_millis(4);
 /// How long [`cue_streams`] reads cued blocks on the calling thread before it leaves the rest to
 /// the worker: every stream's first cued block is read whatever it takes.
 const CUE_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
-/// Times the audio thread tries the two views of a stream's cache before it plays silence.
+/// Times the audio thread tries the two views of a stream's cache, or the two copies of the
+/// stream registry, before it plays silence.
 const VIEW_TRIES: usize = 8;
 
 type Block = Arc<Vec<Vec<f32>>>;
@@ -555,7 +556,60 @@ impl Reader<'_> {
 
 type Streams = Vec<(Weak<SourceAudio>, Arc<StreamedAudio>)>;
 
-static STREAMS: RwLock<Streams> = RwLock::new(Vec::new());
+/// Every open stream, in two copies with the same entries. A change is made to one copy and then
+/// to the other, so a stream is opened or released during playback without the audio thread, which
+/// never waits, missing the ones it plays: while one copy is being changed the other is readable.
+struct Registry {
+    copies: [RwLock<Streams>; 2],
+    /// Held for a whole change: two at once could each keep one of the copies busy.
+    changing: Mutex<()>,
+}
+
+impl Registry {
+    const fn new() -> Registry {
+        Registry { copies: [RwLock::new(Vec::new()), RwLock::new(Vec::new())], changing: Mutex::new(()) }
+    }
+
+    /// The streams, for any thread but the audio thread.
+    fn read(&self) -> RwLockReadGuard<'_, Streams> {
+        self.copies[0].read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The streams, for the audio thread: whichever copy is readable. A change that moves on to
+    /// the other copy between two tries leaves the one before it readable, hence more than two.
+    fn try_read(&self) -> Option<RwLockReadGuard<'_, Streams>> {
+        (0..VIEW_TRIES).find_map(|n| match self.copies[n & 1].try_read() {
+            Ok(streams) => Some(streams),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        })
+    }
+
+    fn add(&self, stub: &Arc<SourceAudio>, st: &Arc<StreamedAudio>) {
+        let _changing = lock(&self.changing);
+        for copy in &self.copies {
+            copy.write().unwrap_or_else(PoisonError::into_inner).push((Arc::downgrade(stub), Arc::clone(st)));
+        }
+    }
+
+    /// Releases the streams whose source was dropped. Their memory is freed here, with nothing
+    /// locked.
+    fn reap(&self) {
+        let dead = |streams: &Streams| streams.iter().any(|(w, _)| w.strong_count() == 0);
+        if !dead(&self.read()) {
+            return;
+        }
+        // (declared first, so it is freed last: closing a file on a slow drive holds up no other change)
+        let mut gone: Streams = Vec::new();
+        let _changing = lock(&self.changing);
+        for copy in &self.copies {
+            let mut streams = copy.write().unwrap_or_else(PoisonError::into_inner);
+            gone.extend(streams.extract_if(.., |(w, _)| w.strong_count() == 0));
+        }
+    }
+}
+
+static STREAMS: Registry = Registry::new();
 static WORKER: Mutex<bool> = Mutex::new(false);
 
 #[cfg(test)]
@@ -573,22 +627,6 @@ fn ensure_worker() -> bool {
         *started = std::thread::Builder::new().name("soundcraft-stream".into()).spawn(worker).is_ok();
     }
     *started
-}
-
-fn reap(registry: &RwLock<Streams>) {
-    // The audio thread's `try_read` fails while a writer holds or waits for the lock, so the
-    // write lock is taken only when a source was dropped.
-    let dead = |streams: &Streams| streams.iter().any(|(w, _)| w.strong_count() == 0);
-    if !dead(&registry.read().unwrap_or_else(PoisonError::into_inner)) {
-        return;
-    }
-    let gone = {
-        let mut streams = registry.write().unwrap_or_else(PoisonError::into_inner);
-        let (live, gone): (Streams, Streams) = std::mem::take(&mut *streams).into_iter().partition(|(w, _)| w.strong_count() > 0);
-        *streams = live;
-        gone
-    };
-    drop(gone);
 }
 
 /// Blocks that offline reads of the streamed sources in `s` could not get from their files.
@@ -655,7 +693,7 @@ pub fn streamed(audio: &SourceAudio) -> Option<Arc<StreamedAudio>> {
     if !is_stub(audio) {
         return None;
     }
-    find(&STREAMS.read().unwrap_or_else(PoisonError::into_inner), audio)
+    find(&STREAMS.read(), audio)
 }
 
 /// Frames per channel of `audio`, streamed or in memory.
@@ -689,10 +727,10 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
 /// every stream's first block before any stream's next one, for up to [`CUE_READ_BUDGET`]; the
 /// worker reads the rest, the most urgent first.
 pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::Samples]) {
-    // The registry is let go of before any file is read: a registry writer waiting meanwhile
-    // would keep the audio thread from every stream.
+    // The registry is let go of before any file is read, so a stream being opened or released
+    // meanwhile doesn't wait for the disk.
     let cued: Vec<(Arc<StreamedAudio>, u64)> = {
-        let Ok(streams) = STREAMS.read() else { return };
+        let streams = STREAMS.read();
         if streams.is_empty() {
             return;
         }
@@ -741,9 +779,8 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
 }
 
 fn worker_step() {
-    reap(&STREAMS);
-    let live: Vec<Arc<StreamedAudio>> =
-        STREAMS.read().unwrap_or_else(PoisonError::into_inner).iter().filter(|(w, _)| w.strong_count() > 0).map(|(_, s)| Arc::clone(s)).collect();
+    STREAMS.reap();
+    let live: Vec<Arc<StreamedAudio>> = STREAMS.read().iter().filter(|(w, _)| w.strong_count() > 0).map(|(_, s)| Arc::clone(s)).collect();
     // Tier by tier: every stream's most urgent missing block is read before any stream's next
     // one, so many streams starting at once each get their next block in time. Each tier asks
     // again what is wanted, so a stream that starts or moves meanwhile is served in the next.
@@ -973,13 +1010,13 @@ fn register(
     if !ensure_worker() {
         return Ok(None);
     }
-    reap(&STREAMS);
-    STREAMS.write().unwrap_or_else(PoisonError::into_inner).push((Arc::downgrade(&stub), st));
+    STREAMS.reap();
+    STREAMS.add(&stub, &st);
     Ok(Some(stub))
 }
 
-/// Samples the audio thread played as silence because the stream registry was being changed (a
-/// file registered or released) when it looked a streamed source up. The stream itself cannot be
+/// Samples the audio thread played as silence because neither copy of the stream registry was
+/// readable when it looked a streamed source up. The stream itself cannot be
 /// reached then, so these misses are counted here instead of on it.
 static REGISTRY_MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -1019,7 +1056,7 @@ pub(crate) fn hint_upcoming(s: &soundcraft_model::Session, clip: &soundcraft_mod
     if !crate::on_audio_thread() {
         return;
     }
-    let Ok(streams) = STREAMS.try_read() else { return };
+    let Some(streams) = STREAMS.try_read() else { return };
     if let Some((_, st)) = streams.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), &**audio) && w.strong_count() > 0) {
         st.hint(u64::try_from(offset).unwrap_or(0), false);
     }
@@ -1032,14 +1069,14 @@ pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn Fn
         return false;
     }
     if !crate::on_audio_thread() {
-        // Keep only the stream alive while disk I/O runs. A waiting registry writer can otherwise
-        // prevent the audio callback from looking up even unrelated streams.
+        // Keep only the stream alive while disk I/O runs, not the registry: a stream being opened
+        // or released would otherwise wait for the disk.
         let Some(st) = streamed(audio) else { return false };
         let mut reader = st.reader(false);
         each(&mut |ch, x| reader.at(ch, x));
         return true;
     }
-    let Ok(streams) = STREAMS.try_read() else {
+    let Some(streams) = STREAMS.try_read() else {
         // The audio thread never waits for the lock: the span plays as silence, counted.
         each(&mut |_, _| {
             REGISTRY_MISSES.fetch_add(1, Ordering::Relaxed);
@@ -1350,7 +1387,7 @@ mod tests {
         // opens meanwhile, so its address names this stream only.
         let weak = Arc::downgrade(&st);
         drop(st);
-        let held = || STREAMS.read().unwrap().iter().any(|(_, s)| std::ptr::eq(Arc::as_ptr(s), weak.as_ptr()));
+        let held = || STREAMS.read().iter().any(|(_, s)| std::ptr::eq(Arc::as_ptr(s), weak.as_ptr()));
         assert!(held());
         drop(stub);
         worker_step();
@@ -1382,27 +1419,89 @@ mod tests {
         assert!(open_streamed(&path, 48_000, 0).unwrap().is_some(), "a later open streams again");
     }
 
-    /// While the stream registry is being changed, the audio thread does not wait for it: a
-    /// streamed clip plays silence for that span, and every sample of it is counted as a miss.
+    /// Every test shares the one registry: held by the test that keeps both copies busy, and by one
+    /// that counts the misses of that.
+    static BOTH_COPIES: Mutex<()> = Mutex::new(());
+
+    /// Renders `range` of `disk` as the audio thread, once, and says how many samples it played as
+    /// silence because the registry was busy.
+    fn render_once(disk: &Session, t: TrackId, range: Range) -> (Vec<Vec<f32>>, u64) {
+        let disk = disk.clone();
+        std::thread::spawn(move || {
+            crate::mark_audio_thread();
+            let out = render_clips(&disk, t, range);
+            (out, REGISTRY_MISSES_HERE.with(std::cell::Cell::get))
+        })
+        .join()
+        .unwrap()
+    }
+
+    /// The audio thread does not wait for a registry it can't read either copy of: a streamed clip
+    /// plays silence for that span, and every sample of it is counted as a miss.
     #[test]
     fn a_busy_registry_plays_silence_that_is_counted() {
         let dir = Scratch::new("busy");
         let (path, _) = write_wav(&dir.0, BitDepth::Int16, "wav", EncodeFormat::Wav);
         let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
         let (disk, t) = session(Arc::clone(&stub));
-        let range = Range::new(100, 100 + 512);
-        let before = registry_misses();
-        let out = {
-            let _busy = STREAMS.write().unwrap_or_else(PoisonError::into_inner);
-            std::thread::spawn(move || {
-                crate::mark_audio_thread();
-                render_clips(&disk, t, range)
-            })
-            .join()
-            .unwrap()
+        let (out, missed) = {
+            let _alone = lock(&BOTH_COPIES);
+            let _changing = lock(&STREAMS.changing);
+            let _busy = STREAMS.copies.each_ref().map(|copy| copy.write().unwrap_or_else(PoisonError::into_inner));
+            render_once(&disk, t, Range::new(100, 100 + 512))
         };
         assert!(out.iter().flatten().all(|&v| v == 0.0));
-        assert!(registry_misses() >= before + 512, "each silent sample of the clip is counted");
+        assert!(missed >= 512, "each silent sample of the clip is counted");
+    }
+
+    /// A stream opened or released during playback holds one copy of the registry at a time, and
+    /// a clip playing meanwhile sounds as it should through the other.
+    #[test]
+    fn a_registry_being_changed_plays_on() {
+        let dir = Scratch::new("changing");
+        let (path, mem) = write_wav(&dir.0, BitDepth::Int16, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let st = streamed(&stub).unwrap();
+        st.store(0, st.read_block(0).unwrap());
+        let (disk, t) = session(stub);
+        let (memory, m) = session(mem);
+        let range = Range::new(100, 100 + 512);
+        let want = render_clips(&memory, m, range);
+        assert!(want.iter().flatten().any(|&v| v != 0.0));
+        let _changing = lock(&STREAMS.changing);
+        for copy in &STREAMS.copies {
+            let _busy = copy.write().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(render_once(&disk, t, range), (want.clone(), 0));
+        }
+    }
+
+    /// The audio thread reaches the streams it plays however many others are opened and released
+    /// meanwhile.
+    #[test]
+    fn streams_opened_and_released_while_playing_miss_no_sample() {
+        let dir = Scratch::new("churn");
+        let (path, _) = write_wav(&dir.0, BitDepth::Int16, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let (disk, t) = session(stub);
+        let _alone = lock(&BOTH_COPIES);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    drop(open_streamed(&path, 48_000, 0).unwrap());
+                }
+            });
+            let player = scope.spawn(|| {
+                crate::mark_audio_thread();
+                for n in 0..20_000 {
+                    render_clips(&disk, t, Range::new(n % 1_000, n % 1_000 + 64));
+                }
+                REGISTRY_MISSES_HERE.with(std::cell::Cell::get)
+            });
+            let missed = player.join();
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(missed.unwrap(), 0);
+        });
     }
 
     /// Two clips that start a loop from different places of one source both keep their cued
@@ -1556,30 +1655,31 @@ mod tests {
         assert_eq!(st.misses(), before);
     }
 
-    /// The worker's pass over the registry takes its write lock only to release a dropped
-    /// source, so while every source is alive it never holds the audio thread's `try_read` off.
+    /// The worker's pass over the registry locks it only to release a dropped source, from both
+    /// copies: while every source is alive it waits for no reader.
     #[test]
     fn a_worker_pass_with_nothing_to_release_leaves_the_registry_readable() {
         let dir = Scratch::new("reap-read");
         let (path, _) = write_wav(&dir.0, BitDepth::Int16, "wav", EncodeFormat::Wav);
         let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
-        let st = streamed(&stub).unwrap();
-        let registry: RwLock<Streams> = RwLock::new(vec![(Arc::downgrade(&stub), Arc::clone(&st))]);
+        let registry = Registry::new();
+        registry.add(&stub, &streamed(&stub).unwrap());
+        let sizes = || registry.copies.each_ref().map(|copy| copy.read().unwrap().len());
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let reading = registry.read().unwrap();
+            let reading = registry.copies.each_ref().map(|copy| copy.read().unwrap());
             scope.spawn(|| {
-                reap(&registry);
+                registry.reap();
                 let _ = done.send(());
             });
-            // A pass that wanted the write lock would wait here until the read guard is dropped.
+            // A pass that wanted a write lock would wait here until the read guards are dropped.
             assert!(finished.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "the pass waited on a reader");
             drop(reading);
         });
-        assert_eq!(registry.read().unwrap().len(), 1, "a live source is kept");
+        assert_eq!(sizes(), [1, 1], "a live source is kept");
         drop(stub);
-        reap(&registry);
-        assert!(registry.read().unwrap().is_empty(), "a dropped source is released");
+        registry.reap();
+        assert_eq!(sizes(), [0, 0], "a dropped source is released");
     }
 
     fn one_clip_tracks(s: &mut Session, clips: &[(i64, i64)]) -> Vec<TrackId> {
