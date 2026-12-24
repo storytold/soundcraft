@@ -624,7 +624,7 @@ fn take_folders(left: &Leftover) -> Vec<PathBuf> {
 /// recorder rewrites the header only every second, so a crash leaves up to a second uncovered.
 /// Only a regular file in one of `folders` that starts with the header the recorder writes is
 /// touched.
-fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32) -> std::io::Result<u64> {
+pub(crate) fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32) -> std::io::Result<u64> {
     let refuse = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
     if !std::fs::symlink_metadata(file)?.file_type().is_file() {
         return Err(refuse("not a regular file"));

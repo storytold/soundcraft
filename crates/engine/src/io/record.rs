@@ -196,6 +196,7 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// from because the pre-roll, a punch or a loop keeps none of it isn't one of them, nor is one
 /// whose placed files recovery couldn't tell from the rest (one kept in memory, or a loop pass).
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
+    cover_unfinished(plan, &takes);
     let mut placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[]);
     let unused = std::mem::take(&mut placed.unused);
     let retry = std::mem::take(&mut placed.retry);
@@ -227,6 +228,28 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
         }
     }
     (placed, kept)
+}
+
+/// Makes the header of each take file that holds more audio than its header says cover all of it, as
+/// recovery does: the take writer hit a bug before it wrote the last one. Placed by the old length,
+/// the take would lose its end, and a file no pass or punch keeps any of would be removed with
+/// that audio in it.
+fn cover_unfinished(plan: &Recording, takes: &[(TrackId, PathBuf)]) {
+    for (track, path) in takes {
+        let Some(take) = plan.takes.iter().find(|t| t.track == *track) else { continue };
+        let (file, _) = take_file(path);
+        let frame = (take.channels.max(1) as u64).saturating_mul(4);
+        let (Ok(info), Ok(meta)) = (probe_file(&file), std::fs::metadata(&file)) else { continue };
+        let Ok(header) = take_header(path, plan.rate, u16::try_from(take.channels).unwrap_or(u16::MAX), 0) else { continue };
+        let holds = meta.len().saturating_sub(header.len() as u64) / frame;
+        if holds <= info.frames {
+            continue;
+        }
+        let folder: Vec<PathBuf> = file.parent().and_then(|d| std::fs::canonicalize(d).ok()).into_iter().collect();
+        if let Err(err) = crate::autosave::repair_take(path, &file, &folder, take.channels, plan.rate) {
+            log::warn!("recording: {}: the end of the take is not in its header: {err}", file.display());
+        }
+    }
 }
 
 /// Turn recorded take files into clips at `start`, as one undo step ("Record"); each file is the
