@@ -4011,6 +4011,24 @@ fn a_cancelled_drag_a_slow_press_another_button_and_another_tool_leave_everythin
 }
 
 #[test]
+fn a_take_deleted_during_its_drag_does_not_let_the_next_one_in() {
+    let (mut h, lane) = a_take("grid", "smart");
+    let s = h.state_mut().engine.session_mut();
+    let mut next = Clip { id: s.new_clip_id(), ..s.tracks[0].playlists[1].clips[0].clone() };
+    next.name = "next".into();
+    s.tracks[0].playlists.push(soundcraft_model::Playlist { name: "Take 3".into(), clips: vec![next] });
+    h.run_steps(2);
+    let (before, to) = (main_playlist(&h), lane.center() + vec2(200.0, 0.0));
+    start_drag(&mut h, lane.center());
+    h.hover_at(to);
+    h.run_steps(2);
+    h.state_mut().run("track.playlist_delete_unused", json!({"playlists": [{"track": "Vocal", "index": 1, "name": "Take 2"}]})).unwrap();
+    h.drop_at(to);
+    h.run_steps(2);
+    assert_eq!(main_playlist(&h), before);
+}
+
+#[test]
 fn a_click_or_enter_on_a_take_uses_the_selection_there_or_else_the_clip() {
     for way in ["a click", "a click that slips off the lane", "Enter"] {
         let (mut h, lane) = a_take("slip", "smart");

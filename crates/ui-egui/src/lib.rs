@@ -472,6 +472,8 @@ pub enum Gesture {
     Comp {
         track: TrackId,
         playlist: usize,
+        /// The playlist's name: a command may give its index to another one during the drag.
+        name: String,
         /// Where the press was, in points: the range starts once the pointer is too far to the side of it for a click.
         from_x: f32,
         anchor: Samples,

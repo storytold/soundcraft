@@ -132,9 +132,12 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
-    if matches!(app.gesture, Some(Gesture::Comp { .. })) && crate::framework::take_escape(ctx) {
-        app.gesture = None;
-        return;
+    if let Some(Gesture::Comp { track, playlist, name, .. }) = &app.gesture {
+        let take = s.track(*track).and_then(|t| t.playlists.get(*playlist));
+        if take.is_none_or(|p| p.name != *name) || crate::framework::take_escape(ctx) {
+            app.gesture = None;
+            return;
+        }
     }
     let p = ctx.pointer_latest_pos();
     // A button may be down again since the release, pressed in the same input.
