@@ -152,13 +152,13 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         i.events.iter().filter_map(note_command).collect()
     });
     let has = |key| pressed.contains(&key);
+    let press = |i: &egui::InputState, key, fits: fn(egui::Modifiers) -> bool| pressed_for_itself(i, key, mac, fits).is_some();
+    let plain = |m: egui::Modifiers| m.is_none();
     let (range_start, range_end, open_menu) = ui.input(|i| {
-        let m = i.modifiers;
-        let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
         (
-            plain && pressed_for_itself(i, egui::Key::I, mac),
-            plain && pressed_for_itself(i, egui::Key::O, mac),
-            (plain && pressed_for_itself(i, egui::Key::Menu, mac)) || (m.shift && !m.command && !m.alt && pressed_for_itself(i, egui::Key::F10, mac)),
+            press(i, egui::Key::I, plain),
+            press(i, egui::Key::O, plain),
+            press(i, egui::Key::Menu, plain) || press(i, egui::Key::F10, |m| m.shift && !m.command && !m.alt),
         )
     });
     // I and O set the range's ends at the pointer.
@@ -191,14 +191,12 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     }
     // Alt+Left/Right shortens or lengthens by a grid step; +/- move by the Edit window's Nudge value.
     let (shorter, longer, back, forward) = ui.input(|i| {
-        let m = i.modifiers;
-        let alt = m.alt && !m.command && !m.shift;
-        let plain = !m.alt && !m.command && !m.ctrl && !m.shift;
+        let alt = |m: egui::Modifiers| m.alt && !m.command && !m.shift;
         (
-            alt && pressed_for_itself(i, egui::Key::ArrowLeft, mac),
-            alt && pressed_for_itself(i, egui::Key::ArrowRight, mac),
-            plain && pressed_for_itself(i, egui::Key::Minus, mac),
-            plain && (pressed_for_itself(i, egui::Key::Plus, mac) || pressed_for_itself(i, egui::Key::Equals, mac)),
+            press(i, egui::Key::ArrowLeft, alt),
+            press(i, egui::Key::ArrowRight, alt),
+            press(i, egui::Key::Minus, plain),
+            press(i, egui::Key::Plus, plain) || press(i, egui::Key::Equals, plain),
         )
     });
     let action = if shorter {

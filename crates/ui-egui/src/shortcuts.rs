@@ -1178,9 +1178,11 @@ fn given_to_command(Press { key, physical, mods }: Press, mac: bool) -> bool {
     rebound_for(rebound_key(key, physical, mods, mac), mods, mac).is_some()
 }
 
-/// Whether `key` was pressed in this pass, auto-repeats included, with keys that were not given to a command.
-pub(crate) fn pressed_for_itself(i: &egui::InputState, key: Key, mac: bool) -> bool {
-    i.events.iter().filter_map(Press::of).any(|(press, _)| press.key == key && !given_to_command(press, mac))
+/// The modifiers `key` was pressed with in this pass, auto-repeats included, if they fit and the keys were not given to a
+/// command. The pass's own modifiers are those at its end: a quick Shift+Up can have let go of Shift by then.
+pub(crate) fn pressed_for_itself(i: &egui::InputState, key: Key, mac: bool, fits: impl Fn(Modifiers) -> bool) -> Option<Modifiers> {
+    let own = |(press, _): (Press, bool)| (press.key == key && fits(press.mods) && !given_to_command(press, mac)).then_some(press.mods);
+    i.events.iter().filter_map(Press::of).find_map(own)
 }
 
 /// Whether the MIDI editor takes this press for its notes: paste and split with the pointer on the roll, as that is where

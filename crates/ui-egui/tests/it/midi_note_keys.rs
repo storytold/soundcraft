@@ -555,3 +555,37 @@ fn delete_given_to_clear_still_deletes_the_notes() {
     assert_eq!(clips_after, clips);
     assert_eq!(notes(&after).len(), notes(&before).len() - 2);
 }
+
+/// A quick Shift+Up can let go of Shift before the frame ends: it is still Shift+Up, also with Up given to a command.
+#[test]
+fn a_shift_let_go_in_the_same_frame_still_counts() {
+    for given in [false, true] {
+        let mut h = harness();
+        if given {
+            h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "Up"})).unwrap();
+        }
+        let at = roll(&h).center();
+        send(&mut h, Event::PointerMoved(at));
+        let selected = |h: &Harness<'_, SoundApp>| -> Vec<_> { h.state().midi.selected.iter().map(|&i| notes(&clip(h).0)[i].pitch).collect() };
+        let before = selected(&h);
+        h.input_mut().events.push(Event::ModifiersChanged(Modifiers::SHIFT));
+        h.input_mut().events.push(Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT });
+        send(&mut h, Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(2);
+        let octave: Vec<_> = before.iter().map(|p| p + 12).collect();
+        assert_eq!(selected(&h), octave, "Up given to a command: {given}");
+        assert!(!h.state().ui.show_shortcuts);
+    }
+}
+
+/// The browser reports Cmd+X as a Cut event besides the key press: given to a command, neither cuts the notes.
+#[test]
+fn a_cut_event_of_keys_given_to_a_command_leaves_the_notes_alone() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "Cmd+X"})).unwrap();
+    let (before, _) = clip(&h);
+    h.input_mut().events.push(Event::Cut);
+    press(&mut h, Key::X, Modifiers::COMMAND);
+    assert!(h.state().ui.show_shortcuts, "the command runs");
+    assert_eq!(notes(&clip(&h).0), notes(&before));
+}

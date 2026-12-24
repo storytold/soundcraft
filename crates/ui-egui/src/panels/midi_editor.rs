@@ -1766,28 +1766,23 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
     if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) && !note_drag_held(app, ui) {
-        let (all, up, down, left, right, shift) = ui.input(|i| {
-            let arrows = !i.modifiers.alt && !i.modifiers.command && !i.modifiers.ctrl;
-            let pressed = |key| pressed_for_itself(i, key, mac);
+        let (all, up, down, left, right) = ui.input(|i| {
+            let press = |key, fits: fn(Modifiers) -> bool| pressed_for_itself(i, key, mac, fits);
+            let arrow = |m: Modifiers| !m.alt && !m.command && !m.ctrl;
+            let plain = |m: Modifiers| m.is_none();
             (
-                i.modifiers.command && pressed(egui::Key::A),
-                arrows && pressed(egui::Key::ArrowUp),
-                arrows && pressed(egui::Key::ArrowDown),
-                arrows && !i.modifiers.shift && pressed(egui::Key::ArrowLeft),
-                arrows && !i.modifiers.shift && pressed(egui::Key::ArrowRight),
-                i.modifiers.shift,
+                press(egui::Key::A, |m| m.command).is_some(),
+                press(egui::Key::ArrowUp, arrow),
+                press(egui::Key::ArrowDown, arrow),
+                press(egui::Key::ArrowLeft, plain).is_some(),
+                press(egui::Key::ArrowRight, plain).is_some(),
             )
         });
         if all {
             app.midi.selected = (0..sequence.notes.len()).collect();
         }
-        let semi = if up {
-            1
-        } else if down {
-            -1
-        } else {
-            0
-        } * if shift { 12 } else { 1 };
+        let step = |m: Modifiers| if m.shift { 12 } else { 1 };
+        let semi = up.map(step).or(down.map(|m| -step(m))).unwrap_or(0);
         let ticks = if right {
             grid_ticks
         } else if left {
