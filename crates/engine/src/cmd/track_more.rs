@@ -491,11 +491,14 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Points `ins`, a preset's plugin that plays a source of the session it was saved in, at the source
 /// here with the audio `saved` describes ([`describe_source`]). Without one it plays nothing, and
-/// `missing` gets the name (`unnamed` where the preset has none).
-fn rebind(e: &Engine, ins: &mut Insert, saved: Option<&Value>, unnamed: &str, missing: &mut Vec<String>) {
-    ins.sample = saved.and_then(|x| find_source(e, x));
-    if ins.sample.is_none() {
-        push_new(missing, saved.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or(unnamed));
+/// `missing` gets the name (`unnamed` where the preset has none). A plugin plays from memory: audio
+/// the session streams from its file is loaded whole, as opening a session does for its plugins.
+fn rebind(e: &mut Engine, ins: &mut Insert, saved: Option<&Value>, unnamed: &str, missing: &mut Vec<String>) {
+    let found = saved.and_then(|x| find_source(e, x)).and_then(|id| Some((id, soundcraft_mix::whole(e.session().pool.get(id)?).ok()?)));
+    ins.sample = found.as_ref().map(|(id, _)| *id);
+    match found {
+        Some((id, audio)) => e.session_mut().pool.insert(id, audio),
+        None => push_new(missing, saved.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or(unnamed)),
     }
 }
 
@@ -533,14 +536,21 @@ fn audio_fingerprint(channels: &[Vec<f32>], sample_rate: u32) -> String {
     format!("{h:016x}")
 }
 
-/// The source in `s` whose audio, decoded and in the pool, has fingerprint `want`. Only audio of
+/// The sources in `s` with audio of `channels` channels and a length in frames that `fits`: those in
+/// memory first, then those the session streams, whose file has to be read to know their samples.
+fn sources_of_size(s: &Session, channels: usize, fits: impl Fn(usize) -> bool) -> Vec<(SourceId, &std::sync::Arc<soundcraft_model::SourceAudio>)> {
+    let audio = s.sources.iter().filter_map(|x| Some((x.id, s.pool.get(x.id)?)));
+    let mut found: Vec<_> = audio.filter(|(_, a)| a.buffer.channels.len() == channels && fits(soundcraft_mix::source_frames(a))).collect();
+    found.sort_by_key(|(_, a)| soundcraft_mix::streamed(a).is_some());
+    found
+}
+
+/// The source in `s` whose audio, as the session plays it, has fingerprint `want`. Only audio of
 /// the same length and channel count is fingerprinted, so a long session isn't read through.
-fn find_audio(s: &soundcraft_model::Session, want: &str, frames: usize, channels: usize) -> Option<soundcraft_model::SourceId> {
-    s.sources
-        .iter()
-        .filter_map(|x| Some((x.id, s.pool.get(x.id)?)))
-        .filter(|(_, a)| a.buffer.frames() == frames && a.buffer.channels.len() == channels)
-        .find(|(_, a)| audio_fingerprint(&a.buffer.channels, a.buffer.sample_rate) == want)
+fn find_audio(s: &Session, want: &str, frames: usize, channels: usize) -> Option<SourceId> {
+    sources_of_size(s, channels, |n| n == frames)
+        .into_iter()
+        .find(|(_, a)| soundcraft_mix::whole(a).is_ok_and(|a| audio_fingerprint(&a.buffer.channels, a.buffer.sample_rate) == want))
         .map(|(id, _)| id)
 }
 
@@ -598,10 +608,12 @@ fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(
     let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
     let (_, buf) = craft_audio::decode(&bytes, ext.as_deref()).ok()?;
     let frames = buf.frames() as u64;
-    let (played, at) = (&audio.buffer.channels, s.sample_rate.hz());
-    if buf.channels.len() != played.len() || !same_length(frames, buf.sample_rate, audio.buffer.frames() as u64, at) {
+    let at = s.sample_rate.hz();
+    if buf.channels.len() != audio.buffer.channels.len() || !same_length(frames, buf.sample_rate, soundcraft_mix::source_frames(audio) as u64, at) {
         return None;
     }
+    let audio = soundcraft_mix::whole(audio).ok()?;
+    let played = &audio.buffer.channels;
     // Converted to the session's rate the way loading it was (`io::at_rate`, `io::add_source`).
     let still = if buf.sample_rate != at && buf.sample_rate > 0 {
         same_samples(&soundcraft_dsp::offline::resample(&buf.channels, buf.sample_rate, at), played)
@@ -625,13 +637,11 @@ fn same_length(frames: u64, rate: u32, at: u64, at_rate: u32) -> bool {
 /// The source in `e`'s session whose file holds audio with fingerprint `want` at its own rate
 /// ([`file_fingerprint`]). Only sources as long as that audio and with its channel count have their
 /// file read.
-fn find_file_audio(e: &Engine, want: &str, frames: u64, rate: u32, channels: usize) -> Option<soundcraft_model::SourceId> {
+fn find_file_audio(e: &Engine, want: &str, frames: u64, rate: u32, channels: usize) -> Option<SourceId> {
     let s = e.session();
     let at_rate = s.sample_rate.hz();
-    s.sources
-        .iter()
-        .filter_map(|x| Some((x.id, s.pool.get(x.id)?)))
-        .filter(|(_, a)| a.buffer.channels.len() == channels && same_length(frames, rate, a.buffer.frames() as u64, at_rate))
+    sources_of_size(s, channels, |n| same_length(frames, rate, n as u64, at_rate))
+        .into_iter()
         .find(|(id, _)| file_fingerprint(e, *id).is_some_and(|(got, ..)| got == want))
         .map(|(id, _)| id)
 }

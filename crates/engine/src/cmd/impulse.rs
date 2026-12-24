@@ -415,8 +415,24 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// The session at `path`, opened with all audio that no plugin plays streamed from its file, as
+    /// long audio is.
+    fn opened_streaming(path: &str) -> Engine {
+        let _threshold = crate::io::StreamThreshold::set(1);
+        let mut e = Engine::default();
+        e.execute("session.open", &json!({"path": path})).unwrap();
+        e
+    }
+
+    /// Whether the session streams the source called `name` from its file.
+    fn streams(e: &Engine, name: &str) -> bool {
+        let source = e.session().sources.iter().find(|s| s.name == name).unwrap();
+        soundcraft_mix::streamed(e.session().pool.get(source.id).unwrap()).is_some()
+    }
+
     /// In the session that saved it, a preset brings its response back after the reverb was given
-    /// another one, and after the session was saved and opened again; on an Aux too.
+    /// another one, and after the session was saved and opened again, also when it streams the
+    /// response that no plugin plays any more; on an Aux too.
     #[test]
     fn a_track_preset_brings_its_response_back_in_its_own_session() {
         let d = dir("preset-own");
@@ -425,21 +441,26 @@ mod tests {
         wav(&room, 96_000, vec![click(48_000, 24_000, 0.8)]);
         wav(&hall, 48_000, vec![click(24_000, 6_000, 0.8)]);
         let (mut e, t) = with_rooms(&d, &room, &hall);
+        let through_both = loudest(&e, 1).0;
         let preset = d.join("preset.json");
         e.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t})).unwrap();
         e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": hall.to_string_lossy()})).unwrap();
+        assert_ne!(loudest(&e, 1).0, through_both);
         e.execute("track.new", &json!({"kind": "aux"})).unwrap();
         let aux = e.session().tracks.last().unwrap().id.0;
         let session = d.join("film.scraft").to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": session})).unwrap();
         let mut again = Engine::default();
         again.execute("session.open", &json!({"path": session})).unwrap();
-        for e in [&mut e, &mut again] {
+        let mut streaming = opened_streaming(&session);
+        assert!(streams(&streaming, "room") && !streams(&again, "room"));
+        for e in [&mut e, &mut again, &mut streaming] {
             for t in [t, aux] {
                 let r = load_preset(e, &preset, t);
                 assert_eq!(held(e, t), [Some("room"), Some("hall")], "{r}");
                 assert!(r.get("missing_samples").is_none(), "{r}");
             }
+            assert_eq!(loudest(e, 1).0, through_both, "the track is heard through both again");
         }
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -473,6 +494,19 @@ mod tests {
         a.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t})).unwrap();
         let r = load_preset(&mut b, &preset, fresh);
         assert_eq!(held(&b, fresh)[0], Some("room"), "{r}");
+        assert!(r.get("missing_samples").is_none(), "{r}");
+
+        // And in one at the file's own rate, which streams it for a clip.
+        let mut c = Engine::default();
+        c.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        c.execute("file.import_audio", &json!({"path": room.to_string_lossy()})).unwrap();
+        let session = d.join("96000.scraft").to_string_lossy().into_owned();
+        c.execute("session.save_as", &json!({"path": session})).unwrap();
+        let mut c = opened_streaming(&session);
+        assert!(streams(&c, "room"));
+        let track = c.session().tracks.last().unwrap().id.0;
+        let r = load_preset(&mut c, &preset, track);
+        assert_eq!(held(&c, track)[0], Some("room"), "{r}");
         assert!(r.get("missing_samples").is_none(), "{r}");
         std::fs::remove_dir_all(&d).unwrap();
     }
