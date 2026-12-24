@@ -87,7 +87,7 @@ mod stream;
 mod strip;
 mod threads;
 
-use automation::{Level, apply_gain, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_gain, transport_at, volume_level, with_level};
+use automation::{Level, apply_gain_span, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_gain, transport_at, volume_level, with_level};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
     is_third_party, made_outside, param_text_on_this_thread,
@@ -107,7 +107,7 @@ pub use offline::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use overview::{BuiltOverview, Keep, OverviewStore};
 pub use pan::itu_stereo_fold;
-use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
+use pan::{PanSpec, apply_matrix_span, build_matrix};
 use routing::{processing_order, solo_muted_tracks, structure_fingerprint};
 pub use routing::{reads_bus, solo_mutes};
 pub use stream::playback_reading;
@@ -1010,7 +1010,7 @@ impl MixEngine {
                 let clock = blk.clock(age);
                 let level = volume_level(t);
                 let ramp = fader_ramp(&mut strip.fader_db, [level, Level::Fixed(0.0)], clock, frames);
-                copy_with_gain(&[level, ramp], clock, frames, f32::INFINITY, &strip.buf, &mut self.main);
+                copy_with_gain(&[level, ramp], clock, 0..frames, f32::INFINITY, &strip.buf, &mut self.main);
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, 0.0);
                 m.plugin_failures = strip.failures;
@@ -1095,8 +1095,6 @@ impl MixEngine {
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
-        // While stopped (monitoring only) the position stands still, and the level of a send with it.
-        let level_frames = if self.monitor_only { 1 } else { frames };
         // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
         // are gated at the same frames, or the low-pass would ring on into the mute.
         let track_muted = strip::mute_automation_at(t);
@@ -1105,79 +1103,12 @@ impl MixEngine {
             let clock = gate.delayed(delay);
             track_muted.as_ref().map(|muted| move |i: usize| muted(clock.at(i)))
         };
-        for (i, snd) in t.mixer.sends.iter().enumerate() {
-            let Some(snd) = snd else { continue };
-            // Mute, a muted VCA master and solo-in-place silence what comes after the fader: a
-            // pre-fader send taps the signal before them and keeps sending.
-            if strip.muted && !snd.pre_fader {
-                continue;
-            }
-            let tap = if snd.pre_fader { &strip.pre } else { &strip.buf };
-            let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
-            let clock = blk.clock(age);
-            let Route::Bus(b) = &snd.target else { continue };
-            let Some(dst) = self.busses.get_mut(b) else { continue };
-            let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
-            let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
-            if mute.is_none() && snd.mute {
-                continue;
-            }
-            let (gain, moving) = send_gain(t, i, snd.level_db, clock, level_frames);
-            if gain <= 0.0 {
-                continue;
-            }
-            // A monitored input did not wait, but the aux on its bus goes by the tracks that did.
-            let skipped = if strip.heard_whole_block() { self.track_latency.saturating_sub(strip.latency) } else { 0 };
-            dst.age.include(age.delayed(skipped));
-            let src = with_level(moving, clock, frames, tap, &mut self.send_buf);
-            let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
-                .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
-                .flatten();
-            if let Some(pan) = pan {
-                send_automation::apply_mono_stereo(src, frames, &mut dst.buf, gain, law, clock, pan, mute);
-                continue;
-            }
-            // Mono sends use the send's own pan; stereo sends go straight to L/R.
-            let stereo = if src.len() == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
-            let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
-            let spec = PanSpec { stereo, surround };
-            // With the session's LFE low-pass on, the panner's LFE send goes through it apart.
-            let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst.fmt, dst.buf.len(), &spec, law)).flatten();
-            let m = match &lfe_send {
-                Some(split) => split.rest,
-                None => build_matrix(src_fmt, src.len(), dst.fmt, dst.buf.len(), &spec, law),
-            };
-            let filtered = match (&lfe_send, strip.lfe.sends.get_mut(i)) {
-                (Some(split), Some(feed)) => {
-                    feed.aim(lfe::bus_number(b));
-                    // The low-pass keeps what went through, so it hears the signal without the level.
-                    feed.filter(lfe_hz, sample_rate, tap, 0..frames, &split.gains);
-                    apply_gain(moving.as_slice(), clock, frames, SEND_LEVEL_MAX_DB, &mut feed.buf);
-                    // A pre-fader send taps the strip before the mute and keeps sending.
-                    if !snd.pre_fader
-                        && let Some(muted) = muted_at(strip.align.len)
-                    {
-                        feed.gate(0..frames, muted);
-                    }
-                    Some((&feed.buf, lfe::onto(split.channel)))
-                }
-                _ => None,
-            };
-            if let Some(mute) = mute {
-                // The filtered send is gated by the same mute, read with a cursor of its own.
-                if let Some((feed, onto)) = filtered
-                    && let Some(mute) = send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))
-                {
-                    send_automation::apply_gated(feed, frames, &mut dst.buf, &onto, gain, clock, mute);
-                }
-                send_automation::apply_gated(src, frames, &mut dst.buf, &m, gain, clock, mute);
-            } else {
-                if let Some((feed, onto)) = filtered {
-                    apply_matrix(feed, frames, &mut dst.buf, &onto, gain);
-                }
-                apply_matrix(src, frames, &mut dst.buf, &m, gain);
-            }
-        }
+        // A block that a punch edge splits: its input frames were heard without a wait, so what is
+        // read after the alignment (pan, sends, mutes) follows them at their own time, and the
+        // rest of the block at the lined-up time.
+        let heard = if strip.heard_whole_block() { 0..0 } else { strip.heard.start.min(frames)..strip.heard.end.min(frames) };
+        let spans = [(0..heard.start, false), (heard.clone(), true), (heard.end..frames, false)];
+        self.route_sends(t, strip, blk, &spans);
         let out_delay = match &t.mixer.output {
             Route::Main | Route::Bus(_) => strip.out_extra.len,
             _ => 0,
@@ -1222,38 +1153,145 @@ impl MixEngine {
             }
             _ => return,
         };
-        let clock = blk.clock(strip.send_post_age.delayed(out_delay));
-        let mut start = 0;
-        while start < frames {
-            let (at, end) = pan_segment(t, clock, start, frames);
-            let spec = PanSpec { stereo: pan_pair(t, src.len(), at), surround: t.mixer.surround.as_ref() };
-            let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law)).flatten();
-            match lfe_send {
-                Some(split) => {
-                    apply_matrix_span(src, start..end, dst, &split.rest, 1.0);
-                    // An output moved to another destination takes none of the old one's audio along.
-                    strip.lfe.out.aim(out_to);
-                    strip.lfe.out.filter(lfe_hz, sample_rate, src, start..end, &split.gains);
-                    // A strip is silent from the block that muted it to the block that unmuted it,
-                    // and its output that many frames later as its alignment delays are long: the
-                    // feed follows it.
-                    let delay = strip.align.len + out_delay;
-                    let automated = muted_at(delay);
-                    if strip.lfe.mutes.any() || automated.is_some() {
-                        let mutes = &strip.lfe.mutes;
-                        let muted = |i: usize| mutes.at(i, delay) || automated.as_ref().is_some_and(|at| at(i));
-                        strip.lfe.out.gate(start..end, muted);
+        let lined_up = blk.clock(strip.send_post_age.delayed(out_delay));
+        // The input frames of a split block passed both delays.
+        let heard_clock = blk.clock(strip.send_post_age.sooner(strip.align.len));
+        for (span, live) in nonempty(&spans) {
+            let clock = if live { heard_clock } else { lined_up };
+            let mut start = span.start;
+            while start < span.end {
+                let (at, end) = pan_segment(t, clock, start, span.end);
+                let spec = PanSpec { stereo: pan_pair(t, src.len(), at), surround: t.mixer.surround.as_ref() };
+                let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law)).flatten();
+                match lfe_send {
+                    Some(split) => {
+                        apply_matrix_span(src, start..end, dst, &split.rest, 1.0);
+                        // An output moved to another destination takes none of the old one's audio along.
+                        strip.lfe.out.aim(out_to);
+                        strip.lfe.out.filter(lfe_hz, sample_rate, src, start..end, &split.gains);
+                        // A strip is silent from the block that muted it to the block that unmuted it,
+                        // and its output that many frames later as its alignment delays are long: the
+                        // feed follows it.
+                        let delay = if live { 0 } else { strip.align.len + out_delay };
+                        let automated = muted_at(delay);
+                        if strip.lfe.mutes.any() || automated.is_some() {
+                            let mutes = &strip.lfe.mutes;
+                            let muted = |i: usize| mutes.at(i, delay) || automated.as_ref().is_some_and(|at| at(i));
+                            strip.lfe.out.gate(start..end, muted);
+                        }
+                        apply_matrix_span(&strip.lfe.out.buf, start..end, dst, &lfe::onto(split.channel), 1.0);
                     }
-                    apply_matrix_span(&strip.lfe.out.buf, start..end, dst, &lfe::onto(split.channel), 1.0);
+                    None => {
+                        let m = build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law);
+                        apply_matrix_span(src, start..end, dst, &m, 1.0);
+                    }
                 }
-                None => {
-                    let m = build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law);
-                    apply_matrix_span(src, start..end, dst, &m, 1.0);
-                }
+                start = end;
             }
-            start = end;
         }
     }
+
+    /// The strip's sends, for [`MixEngine::route_strip_feeds`]: each of the block's `spans` is
+    /// read at its own time (`true` for the input frames of a block a punch edge splits).
+    fn route_sends(&mut self, t: &Track, strip: &mut Strip, blk: Block, spans: &[(std::ops::Range<usize>, bool); 3]) {
+        let src_fmt = strip_format(t, strip.buf.len());
+        let law = self.pan_law;
+        let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
+        let track_muted = strip::mute_automation_at(t);
+        let gate = strip.clock;
+        let muted_at = |delay: usize| {
+            let clock = gate.delayed(delay);
+            track_muted.as_ref().map(|muted| move |i: usize| muted(clock.at(i)))
+        };
+        for (i, snd) in t.mixer.sends.iter().enumerate() {
+            let Some(snd) = snd else { continue };
+            // Mute, a muted VCA master and solo-in-place silence what comes after the fader: a
+            // pre-fader send taps the signal before them and keeps sending.
+            if strip.muted && !snd.pre_fader {
+                continue;
+            }
+            let tap = if snd.pre_fader { &strip.pre } else { &strip.buf };
+            let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
+            let aligned_by = if snd.pre_fader { strip.align_pre.len } else { strip.align.len };
+            let Route::Bus(b) = &snd.target else { continue };
+            let Some(dst) = self.busses.get_mut(b) else { continue };
+            let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
+            let mut aged = false;
+            for (span, live) in nonempty(spans) {
+                let clock = blk.clock(if live { age.sooner(aligned_by) } else { age });
+                let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(span.start))).flatten();
+                if mute.is_none() && snd.mute {
+                    continue;
+                }
+                // While stopped (monitoring only) the position stands still, and the level of a send with it.
+                let level_span = if self.monitor_only { span.start..span.start + 1 } else { span.clone() };
+                let (gain, moving) = send_gain(t, i, snd.level_db, clock, level_span);
+                if gain <= 0.0 {
+                    continue;
+                }
+                if !aged {
+                    aged = true;
+                    // A monitored input did not wait, but the aux on its bus goes by the tracks
+                    // that did. A split block is already lined up by its age.
+                    let skipped = if strip.heard_whole_block() { self.track_latency.saturating_sub(strip.latency) } else { 0 };
+                    dst.age.include(age.delayed(skipped));
+                }
+                let src = with_level(moving, clock, span.clone(), tap, &mut self.send_buf);
+                let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
+                    .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(span.start)))
+                    .flatten();
+                if let Some(pan) = pan {
+                    send_automation::apply_mono_stereo(src, span, &mut dst.buf, gain, law, clock, pan, mute);
+                    continue;
+                }
+                // Mono sends use the send's own pan; stereo sends go straight to L/R.
+                let stereo = if src.len() == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
+                let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
+                let spec = PanSpec { stereo, surround };
+                // With the session's LFE low-pass on, the panner's LFE send goes through it apart.
+                let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst.fmt, dst.buf.len(), &spec, law)).flatten();
+                let m = match &lfe_send {
+                    Some(split) => split.rest,
+                    None => build_matrix(src_fmt, src.len(), dst.fmt, dst.buf.len(), &spec, law),
+                };
+                let filtered = match (&lfe_send, strip.lfe.sends.get_mut(i)) {
+                    (Some(split), Some(feed)) => {
+                        feed.aim(lfe::bus_number(b));
+                        // The low-pass keeps what went through, so it hears the signal without the level.
+                        feed.filter(lfe_hz, sample_rate, tap, span.clone(), &split.gains);
+                        apply_gain_span(moving.as_slice(), clock, span.clone(), SEND_LEVEL_MAX_DB, &mut feed.buf);
+                        // A pre-fader send taps the strip before the mute and keeps sending.
+                        if !snd.pre_fader
+                            && let Some(muted) = muted_at(if live { 0 } else { strip.align.len })
+                        {
+                            feed.gate(span.clone(), muted);
+                        }
+                        Some((&feed.buf, lfe::onto(split.channel)))
+                    }
+                    _ => None,
+                };
+                if let Some(mute) = mute {
+                    // The filtered send is gated by the same mute, read with a cursor of its own.
+                    if let Some((feed, onto)) = filtered
+                        && let Some(mute) = send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(span.start))
+                    {
+                        send_automation::apply_gated(feed, span.clone(), &mut dst.buf, &onto, gain, clock, mute);
+                    }
+                    send_automation::apply_gated(src, span, &mut dst.buf, &m, gain, clock, mute);
+                } else {
+                    if let Some((feed, onto)) = filtered {
+                        apply_matrix_span(feed, span.clone(), &mut dst.buf, &onto, gain);
+                    }
+                    apply_matrix_span(src, span, &mut dst.buf, &m, gain);
+                }
+            }
+        }
+    }
+}
+
+/// The spans of `spans` that have frames.
+fn nonempty(spans: &[(std::ops::Range<usize>, bool); 3]) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> + '_ {
+    spans.iter().filter(|(span, _)| !span.is_empty()).map(|(span, live)| (span.clone(), *live))
 }
 
 std::thread_local! {

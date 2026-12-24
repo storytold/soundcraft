@@ -3,7 +3,7 @@
 //! adopts a fake under a clap:test.* id via MixEngine::adopt.
 
 use super::*;
-use crate::automation::send_level;
+use crate::automation::{apply_gain, send_level};
 use craft_audio::AudioBuffer;
 use soundcraft_model::{AutomationMode, Insert, Mixer, SourceAudio, SourceId};
 use std::sync::Arc;
@@ -5221,6 +5221,60 @@ fn a_punch_in_inside_a_block_keeps_the_clip_lined_up_until_the_input_starts() {
     assert!(input < -0.05, "the input is heard in the punch");
     for (i, x) in heard.iter().enumerate().take(8 * 512).skip(in_at) {
         assert!((x - input).abs() < 1e-6, "sample {i}, in the punch: {x}, want the input's {input} without a wait");
+    }
+}
+
+/// In a block a punch-out splits, the input frames play without a wait, so what is read after the
+/// alignment follows them at their own time, as in a block that is all input: the track's pan on
+/// its output, and its send's level. Both move at the same sample inside those frames.
+#[test]
+fn the_pan_and_sends_of_an_input_up_to_a_punch_out_inside_a_block_move_at_its_own_time() {
+    let lat = soundcraft_dsp::create("maximizer").unwrap().latency();
+    assert!(lat > 0, "test needs a latent plugin");
+    let moves_at = 4 * 512 + 128;
+    let out_at = 4 * 512 + 448;
+    for by_send in [false, true] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        s.edit.click = false;
+        s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+        let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+        let armed = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let bus = s.add_bus("B", ChannelFormat::Stereo);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        let t = s.track_mut(armed).unwrap();
+        t.mixer.input = Route::Hardware("In 1".into());
+        t.mixer.record_arm = true;
+        if by_send {
+            // The send goes silent where it moves.
+            t.mixer.output = Route::None;
+            t.mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+            let l = t.lane_mut(&AutoParam::SendLevel(0));
+            l.set_point(0, 0.0);
+            l.set_point(moves_at as i64 - 1, 0.0);
+            l.set_point(moves_at as i64, -144.0);
+        } else {
+            // The pan goes from hard left to hard right where it moves.
+            let l = t.lane_mut(&AutoParam::Pan(0));
+            l.set_point(0, -1.0);
+            l.set_point(moves_at as i64 - 1, -1.0);
+            l.set_point(moves_at as i64, 1.0);
+        }
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.recording = true;
+        eng.punch = Some(Range::new(512, out_at as i64));
+        let mut left = Vec::new();
+        for b in 0..6 {
+            eng.input = vec![vec![0.5; 512]];
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            eng.render(&s, b * 512, 512, &mut out);
+            left.extend_from_slice(&out[0]);
+        }
+        assert!(left[moves_at - 1].abs() > 0.05, "before the move the input is heard on the left (by send: {by_send})");
+        let late: Vec<_> = (moves_at..out_at).filter(|&i| left[i].abs() > 1e-6).collect();
+        assert!(late.is_empty(), "by send: {by_send}: the move comes late, at {:?}..{:?} ({} samples)", late.first(), late.last(), late.len());
     }
 }
 
