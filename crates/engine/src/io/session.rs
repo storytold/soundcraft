@@ -5,7 +5,7 @@ use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos};
 use super::overviews::Overviews;
 use super::{
     Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
-    write_session,
+    write_session, write_session_at,
 };
 
 /// Save the session to `path` (a `.scraft` file). Audio that only exists in memory is written
@@ -179,7 +179,27 @@ pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, false).map(|(_, n, _)| n)
+    save_session_copy_to(e, super::session_file(path))
+}
+
+/// Save to the same resolved name checked by the command, including an extensionless file that
+/// may disappear between the replace confirmation and the write.
+pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<usize> {
+    let bad = |message: &str| EngineError::BadParams("session.save_copy".into(), message.into());
+    crate::file_access::check_write(&file).map_err(EngineError::Io)?;
+    // Traversal under a missing folder may acquire a different meaning when the writer creates
+    // it; refuse ambiguous paths before creating any directories. An existing alias is resolved
+    // normally by the destination comparison.
+    if file.components().any(|c| matches!(c, std::path::Component::ParentDir)) && file.parent().is_some_and(|parent| !super::folder_resolves(parent))
+    {
+        return Err(bad("choose a destination without parent traversal through a missing folder"));
+    }
+    if let Some(open) = e.path.as_deref().map(Path::new)
+        && (super::same_save_destination(open, &file) || super::same_save_destination(open, &file.with_extension("scraft.tmp")))
+    {
+        return Err(bad("choose a destination other than the open session"));
+    }
+    write_session_at(e.session(), file, false).map(|(_, n, _)| n)
 }
 
 /// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
@@ -2311,4 +2331,27 @@ mod pipe_tests {
         assert_eq!(opened.unwrap(), [fifo.display().to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn save_session_copy_writes_the_exact_checked_extensionless_path() {
+    // The extensionless file is chosen while it exists. If it disappears before writing, the
+    // normal path resolver would otherwise redirect this copy over the open .scraft file.
+    let dir = std::env::temp_dir().join(format!("soundcraft-copy-resolved-path-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let open = dir.join("Song.scraft");
+    let extensionless = dir.join("Song");
+    let mut e = Engine::default();
+    save_session(&mut e, open.to_str().unwrap()).unwrap();
+    let before = std::fs::read(&open).unwrap();
+    std::fs::write(&extensionless, b"old copy").unwrap();
+    let resolved = super::session_file(extensionless.to_str().unwrap());
+    assert_eq!(resolved, extensionless);
+    std::fs::remove_file(&extensionless).unwrap();
+    assert_eq!(super::session_file(extensionless.to_str().unwrap()), open);
+    save_session_copy_to(&e, resolved).unwrap();
+    assert!(extensionless.is_file());
+    assert_eq!(std::fs::read(&open).unwrap(), before);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
