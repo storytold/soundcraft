@@ -294,6 +294,59 @@ pub(crate) fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// A search of folders for files: what it left out, and how many more entries it may look at.
+pub(crate) struct FolderWalk {
+    pub left: usize,
+    pub truncated: bool,
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+impl FolderWalk {
+    /// The files with extension `ext` in `folder` and up to eight folders down.
+    pub(crate) fn files_below(&mut self, folder: &Path, ext: &str) -> Vec<PathBuf> {
+        let (mut files, mut folders) = (Vec::new(), vec![(folder.to_path_buf(), 0)]);
+        while let Some((folder, depth)) = folders.pop() {
+            let listed = crate::file_access::check_read(&folder).and_then(|()| std::fs::read_dir(&folder).map_err(|e| e.to_string()));
+            let entries = match listed {
+                Ok(entries) => entries,
+                Err(why) => {
+                    self.skipped.push((folder, why));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let read = entry.and_then(|entry| Ok((entry.path(), entry.file_type()?)));
+                let (path, kind) = match read {
+                    Ok(read) => read,
+                    Err(why) => {
+                        self.skipped.push((folder.clone(), why.to_string()));
+                        continue;
+                    }
+                };
+                if self.left == 0 {
+                    self.truncated = true;
+                    return files;
+                }
+                self.left -= 1;
+                if kind.is_dir() {
+                    if depth < 8 {
+                        folders.push((path, depth + 1));
+                    } else {
+                        self.skipped.push((path, "more than eight folders down".into()));
+                    }
+                } else if let Some(why) = kind.is_symlink().then(|| crate::file_access::check_read(&path).err()).flatten() {
+                    self.skipped.push((path, why));
+                } else if kind.is_symlink() && path.is_dir() {
+                    self.skipped.push((path, "a link to a folder: give `folder` to look there".into()));
+                } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+}
+
 /// A Media Folder may be on a disconnected drive. Reject a known non-directory,
 /// checking the caller's read scope before inspecting the path.
 #[cfg(any(unix, windows))]
@@ -1377,6 +1430,8 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         let mut solo = s.clone();
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
+            // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
+            t.mixer.solo_safe &= matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         }
         // A pre-fader send keeps sending when its track is soloed out, so another track's
         // send would put its signal into this stem through a shared return. Clearing the
@@ -1442,11 +1497,18 @@ impl From<StripNames> for soundcraft_model::AutoName {
 pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> Result<usize> {
     let s = e.session();
     make_dir(dir)?;
+    // A muted clip is exported with its audio, not as silence.
+    let mut heard = s.clone();
+    for id in ids {
+        if let Some(c) = heard.find_clip_mut(*id) {
+            c.muted = false;
+        }
+    }
     let mut names = ClipNames::default();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
         // Only this clip is rendered, so a clip overlapping it on the track is not mixed in.
-        let audio = render_track_checked(s, t, c.range(), &c.name, |s, t, r| soundcraft_mix::render_one_clip(s, t, *id, r))?;
+        let audio = render_track_checked(&heard, t, c.range(), &c.name, |s, t, r| soundcraft_mix::render_one_clip(s, t, *id, r))?;
         let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
         let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).map_err(|err| EngineError::Io(err.to_string()))?;
         let stem = sanitize_name(&c.name);
@@ -1924,7 +1986,7 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
     }
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let full = |p: &Path| if p.as_os_str().is_empty() { Path::new(".").canonicalize() } else { p.canonicalize() };
     a == b || matches!((full(a), full(b)), (Ok(x), Ok(y)) if x == y)
 }
