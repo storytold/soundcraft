@@ -225,6 +225,14 @@ impl SoundApp {
 
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
+        // Every direct control command takes this path. Do not let one adopt media or open
+        // another writer onto the reserved destination while the modal's worker is publishing.
+        // Releasing a sounding MIDI note is not a document edit or a file write. A timed
+        // audition can expire while publication is holding the rest of the commands.
+        let releasing_audition = id == "midi.audition" && params.get("on").and_then(Value::as_bool) == Some(false);
+        if !releasing_audition && let Some(result) = bounce::publication_command(self, id) {
+            return result;
+        }
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
@@ -320,6 +328,7 @@ impl SoundApp {
                 if id == "media.configure" {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
                     self.media.forget();
+                    self.recent_changed = true;
                 } else if id == "file.import_session_data" {
                     self.media.search_after_import(self.engine.session(), sources_before);
                 }
