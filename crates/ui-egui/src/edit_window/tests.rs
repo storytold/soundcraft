@@ -995,6 +995,10 @@ fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
     };
     match what {
         "a selection" => from_lane(with("selector", "audio"), vec2(180.0, 200.0)),
+        "a take" => {
+            let (h, lane) = a_take("slip", "smart");
+            (h, lane.left_center() + vec2(110.0, 0.0), lane.left_center() + vec2(290.0, 0.0))
+        }
         "a zoom" => from_lane(with("zoom", "audio"), vec2(180.0, 0.0)),
         "a new MIDI clip" => from_lane(with("pencil", "midi"), vec2(180.0, 0.0)),
         "a breakpoint" => {
@@ -1065,7 +1069,7 @@ fn straight(_: Pos2, to: Pos2) -> Vec<egui::Event> {
 #[test]
 fn a_drag_ends_where_the_button_is_let_go_in_a_slow_frame_too() {
     let and_on = |at, to| [straight(at, to), vec![egui::Event::PointerMoved(to + vec2(30.0, 30.0))]].concat();
-    let mut drags = vec!["a selection", "a zoom", "a new MIDI clip", "a breakpoint", "a pencil stroke"];
+    let mut drags = vec!["a selection", "a take", "a zoom", "a new MIDI clip", "a breakpoint", "a pencil stroke"];
     drags.extend(["a clip's start", "a clip's end", "a clip", "a fade", "a clip's gain"]);
     drags.retain(|what| dragged(what, and_on, true) != dragged(what, straight, false));
     assert_eq!(drags, [""; 0], "these end elsewhere");
@@ -3903,6 +3907,142 @@ fn the_selection_edge_shows_on_alternate_playlist_lanes() {
     let lines = edge_lines(&h);
     assert!(lines.iter().any(|p| main.contains(*p)), "the edge shows on the main lane");
     assert!(lines.iter().any(|p| p.y > main.max.y), "the edge shows on the alternate lane under it: {lines:?}");
+}
+
+/// A track in Playlists view with one take under its main playlist, each of them one clip; and the take's lane.
+fn a_take(mode: &str, tool: &str) -> (Harness<'static, SoundApp>, Rect) {
+    let mut h = harness(1);
+    let tl = timeline(&h);
+    let s = h.state_mut().engine.session_mut();
+    let len = sample_at(s, tl, tl.max.x);
+    let clip = |s: &mut Session, name: &str| Clip { name: name.into(), ..test_clip(s.new_clip_id().0, 0, len) };
+    let (main, take) = (clip(s, "main"), clip(s, "take"));
+    let track = s.tracks.first_mut().unwrap();
+    (track.view, track.active_playlist, track.name) = ("playlists".into(), 0, "Vocal".into());
+    track.playlists[0].clips.push(main);
+    track.playlists.push(soundcraft_model::Playlist { name: "Take 2".into(), clips: vec![take] });
+    h.state_mut().run("edit.mode", json!({"mode": mode})).unwrap();
+    h.state_mut().run("edit.tool", json!({"tool": tool})).unwrap();
+    h.run_steps(3);
+    let lane = Rect::from_x_y_ranges(tl.x_range(), row(&h, 0).max.y - super::layout::LANE_H..=row(&h, 0).max.y);
+    (h, lane)
+}
+
+/// What the main playlist of `a_take` plays: the clips by where they start.
+fn main_playlist(h: &Harness<SoundApp>) -> Vec<(String, Samples, Samples)> {
+    let mut clips: Vec<_> = h.state().engine.session().tracks[0].clips().iter().map(|c| (c.name.clone(), c.start, c.end())).collect();
+    clips.sort_by_key(|c| c.1);
+    clips
+}
+
+/// `a_take`'s main playlist once it plays the take in `r`.
+fn with_the_take_in(r: Range, end: Samples) -> Vec<(String, Samples, Samples)> {
+    vec![("main".into(), 0, r.start), ("take".into(), r.start, r.end), ("main".into(), r.end, end)]
+}
+
+#[test]
+fn a_drag_across_a_take_puts_that_part_in_the_main_playlist() {
+    for (from, to) in [(110.0, 430.0), (430.0, 110.0)] {
+        let (mut h, lane) = a_take("grid", "smart");
+        let (s, tl, before) = (h.state().engine.session_arc(), timeline(&h), main_playlist(&h));
+        // The pointer may leave the lane on the way.
+        let (from, to) = (pos2(tl.min.x + from, lane.center().y), pos2(tl.min.x + to, lane.min.y - 60.0));
+        let on_grid = |p: Pos2| super::input::snap(&s, sample_at(&s, tl, p.x));
+        let part = Range::new(on_grid(from).min(on_grid(to)), on_grid(from).max(on_grid(to)));
+        drag(&mut h, from, to);
+        assert_eq!(main_playlist(&h), with_the_take_in(part, before[0].2));
+        assert_eq!(h.state().engine.session().edit.selection, part, "the part stays selected");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(main_playlist(&h), before, "one Undo takes it back");
+    }
+}
+
+#[test]
+fn a_cancelled_drag_a_slow_press_another_button_and_another_tool_leave_everything_alone() {
+    let (mut h, lane) = a_take("grid", "selector");
+    let main = h.state().engine.session().tracks[0].clips()[0].id.0;
+    h.state_mut().run("edit.select", json!({"clips": [main]})).unwrap();
+    // The selected range stays where the clip was.
+    h.state_mut().run("edit.move_clips", json!({"clips": [main], "by": 1000})).unwrap();
+    let now = |h: &Harness<SoundApp>| {
+        let ed = &h.state().engine.session().edit;
+        (main_playlist(h), ed.selected_tracks.clone(), ed.selection, ed.selected_clips.clone())
+    };
+    let on_grid = |h: &Harness<SoundApp>, x: f32| {
+        let (s, tl) = (h.state().engine.session_arc(), timeline(h));
+        super::layout::x_of(&s, tl, super::input::snap(&s, sample_at(&s, tl, x)))
+    };
+    let (before, from, to) = (now(&h), lane.center(), lane.center() + vec2(200.0, 0.0));
+    start_drag(&mut h, from);
+    h.hover_at(to);
+    h.run_steps(2);
+    let edges: Vec<f32> = edge_lines(&h).iter().filter(|p| lane.contains(**p)).map(|p| p.x).collect();
+    for end in [from.x, to.x] {
+        assert!(edges.iter().any(|x| (x - on_grid(&h, end)).abs() < 1.5), "the dragged range shows on the take: {edges:?}");
+    }
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    h.hover_at(to + vec2(50.0, 0.0));
+    h.drop_at(to);
+    h.run_steps(2);
+    assert_eq!(now(&h), before, "Escape during the drag");
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 64.0})).unwrap();
+    h.run_steps(1);
+    let line = on_grid(&h, from.x);
+    drag(&mut h, pos2(line + 1.0, from.y), pos2(line + 11.0, from.y));
+    assert_eq!(now(&h), before, "a drag that ends on the grid line it began on");
+    h.hover_at(from);
+    h.drag_at(from);
+    h.run_steps(60);
+    h.hover_at(from + vec2(4.0, 0.0));
+    h.drop_at(from + vec2(4.0, 0.0));
+    h.run_steps(2);
+    assert_eq!(now(&h), before, "a press held too long for a click");
+    for right in
+        [button(from, egui::PointerButton::Secondary, true), egui::Event::PointerMoved(to), button(to, egui::PointerButton::Secondary, false)]
+    {
+        h.event(right);
+        h.run_steps(1);
+    }
+    assert_eq!(now(&h), before, "the right button");
+    h.state_mut().run("edit.tool", json!({"tool": "zoom"})).unwrap();
+    drag(&mut h, from, to);
+    assert_eq!(now(&h), before, "the Zoomer");
+}
+
+#[test]
+fn a_click_or_enter_on_a_take_uses_the_selection_there_or_else_the_clip() {
+    for way in ["a click", "a click that slips off the lane", "Enter"] {
+        let (mut h, lane) = a_take("slip", "smart");
+        let press = |h: &mut Harness<SoundApp>| match way {
+            "a click" => click(h, lane.center()),
+            "Enter" => {
+                h.get_by_role_and_label(Role::Button, "Take 2, alternate playlist of Vocal").focus();
+                h.run_steps(1);
+                h.key_press(egui::Key::Enter);
+                h.run_steps(2);
+            }
+            _ => {
+                let at = pos2(lane.center().x, lane.min.y + 1.0);
+                drag(h, at, at + vec2(2.0, -3.0));
+            }
+        };
+        let (end, mid) = (main_playlist(&h)[0].2, sample_at(h.state().engine.session(), timeline(&h), lane.center().x));
+        let part = Range::new(mid - end / 8, mid + end / 8);
+        let track = h.state().engine.session().tracks[0].id.0;
+        h.state_mut().run("edit.select", json!({"tracks": [track], "start": part.start, "end": part.end})).unwrap();
+        press(&mut h);
+        assert_eq!(main_playlist(&h), with_the_take_in(part, end), "the selection, with {way}");
+        h.state_mut().run("edit.select", json!({"start": part.start})).unwrap();
+        press(&mut h);
+        assert_eq!(main_playlist(&h), [("take".to_owned(), 0, end)], "the whole clip, with {way}");
+        assert!(announced(&h, "Copied 1 clip to the main playlist"), "{way}");
+        if way == "Enter" {
+            h.state_mut().run("edit.select", json!({"start": end})).unwrap();
+            press(&mut h);
+            assert!(announced(&h, "No clip there: the main playlist stays as it is"));
+        }
+    }
 }
 
 /// The edit cursor stands still beside the moving playback line while playing: in both themes

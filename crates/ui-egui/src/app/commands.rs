@@ -30,6 +30,16 @@ impl SoundApp {
         });
     }
 
+    /// Say on the status line, and through its live region, what a take gave the main playlist, which has neither the
+    /// pointer nor the focus.
+    fn announce_promotion(&mut self, v: &Value) {
+        self.ui.say(match v["clips"].as_array().map_or(0, Vec::len) {
+            0 => crate::localization::text("No clip there: the main playlist stays as it is").to_owned(),
+            1 => crate::localized_format!("Copied 1 clip to the main playlist"),
+            n => crate::localized_format!("Copied {n} clips to the main playlist", n = n),
+        });
+    }
+
     /// Say on the status line, and through its live region, that a paste left automation out. A
     /// paste that left nothing out says nothing.
     fn announce_paste(&mut self, v: &Value) {
@@ -377,6 +387,7 @@ impl SoundApp {
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
                     "edit.paste" => self.announce_paste(&v),
+                    "track.playlist_promote" => self.announce_promotion(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "track.group_suspend_all" => self.announce_group_suspension(),

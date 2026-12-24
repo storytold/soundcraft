@@ -2,12 +2,12 @@ use super::automation::draw_automation;
 use super::clips::{ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
 use super::drag::move_lane_preview;
 use super::header::{header_column, track_header};
-use super::input::lane_interaction;
+use super::input::{lane_interaction, snap};
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
 use super::track_markers::{marker_lane, marker_lane_height};
 use super::{
-    Align2, AutoParam, Clip, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops,
-    pos2, regular, rgb, vec2,
+    Align2, AutoParam, Clip, Gesture, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Tool, Track, TrackHeight, TrackId, TrackKind, Ui,
+    json, ops, pos2, regular, rgb, vec2,
 };
 
 /// How see-through a clip drag draws the clips it carries, so the lane under them still shows.
@@ -396,7 +396,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let cut_of = clip_cuts(&clips);
     // Empty lane inside the time selection gets a neutral veil; clips draw over it in their own
     // selected colours.
-    if let Some(span) = selection_span(&s, track, tl, lane) {
+    if let Some(span) = selection_span(app, &s, track, tl, lane) {
         draw_selection_veil(
             &painter,
             &t,
@@ -447,7 +447,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         draw_automation(&painter, &s, track, &p, tl, lane);
     }
     // The time selection's edge on this track, over the clips (see `draw_clip` for their colours).
-    if let Some(span) = selection_span(&s, track, tl, lane) {
+    if let Some(span) = selection_span(app, &s, track, tl, lane) {
         draw_selection_edge(&painter, &t, lane, span);
     }
     let strip = crate::dialogs::strip_silence_rectangles(app, ui.ctx());
@@ -465,13 +465,20 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
 }
 
+/// The time selection as `track` shows it, `None` if empty: while a drag goes across one of its takes, that range.
+pub(super) fn shown_selection(app: &SoundApp, s: &Session, track: &Track) -> Option<Range> {
+    let range = match app.gesture {
+        Some(Gesture::Comp { track: of, anchor, to: Some(to), .. }) if of == track.id => Range::new(anchor.min(to), anchor.max(to)),
+        _ if s.edit.selected_tracks.contains(&track.id) => s.edit.selection,
+        _ => return None,
+    };
+    (!range.is_empty()).then_some(range)
+}
+
 /// Where the time selection lies on `track`'s lane, as unclipped x positions: `None` unless the
 /// track is selected and the selection is not empty and shows on the lane.
-pub(super) fn selection_span(s: &Session, track: &Track, tl: Rect, lane: Rect) -> Option<(f32, f32)> {
-    let sel = s.edit.selection;
-    if sel.is_empty() || !s.edit.selected_tracks.contains(&track.id) {
-        return None;
-    }
+pub(super) fn selection_span(app: &SoundApp, s: &Session, track: &Track, tl: Rect, lane: Rect) -> Option<(f32, f32)> {
+    let sel = shown_selection(app, s, track)?;
     let (x0, x1) = (x_of(s, tl, sel.start), x_of(s, tl, sel.end));
     (x1.min(lane.max.x) > x0.max(lane.min.x)).then_some((x0, x1))
 }
@@ -540,11 +547,16 @@ fn draw_selection_veil(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1)
     }
 }
 
-/// Alternate playlists as lanes under the main one; clicking a clip promotes it (comping).
+/// Alternate playlists as lanes under the main one; dragging across one, or clicking a clip, promotes that part (comping).
 fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, main_h: f32, tl: Rect) {
     let t = Tokens::current();
     let s = app.engine.session_arc();
     let mut y = row.min.y + main_h;
+    let drags = matches!(s.edit.tool, Tool::Smart | Tool::Selector | Tool::Grabber) && !app.edit_layout.middle_pan_frame;
+    let source = match app.gesture {
+        Some(Gesture::Comp { track: from, playlist, to: Some(_), .. }) if from == track.id => Some(playlist),
+        _ => None,
+    };
     for (i, pl) in track.playlists.iter().enumerate() {
         if i == track.active_playlist {
             continue;
@@ -561,8 +573,9 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
         let cut_of = clip_cuts(&pl.clips);
         // The selection shows on every lane of a selected track: clicking inside it here promotes
-        // that range of this take.
-        let span = selection_span(&s, track, tl, lane);
+        // that range of this take. During a drag, the other takes are greyed out.
+        let other = source.is_some_and(|from| from != i);
+        let span = selection_span(app, &s, track, tl, lane).filter(|_| !other);
         if let Some(span) = span {
             draw_selection_veil(
                 &painter,
@@ -581,28 +594,52 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
                 &ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane, backdrop: t.playlist_lane },
                 c,
                 cut_of(c),
-                false,
+                other,
             );
         }
         if let Some(span) = span {
             draw_selection_edge(&painter, &t, lane, span);
         }
-        let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click());
-        if resp.clicked()
-            && let Some(p) = resp.interact_pointer_pos()
-        {
-            let at = sample_at(&s, tl, p.x);
-            let sel = s.edit.selection;
-            let range = if !sel.is_empty() && sel.contains(at) {
-                Some((sel.start, sel.end))
-            } else {
-                pl.clips.iter().find(|c| c.range().contains(at)).map(|c| (c.start, c.end()))
-            };
-            if let Some((a, b)) = range {
-                let _ = app.run("track.playlist_promote", json!({"track": track.id.0, "playlist": i, "start": a, "end": b}));
-            }
+        let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click_and_drag());
+        resp.widget_info(|| {
+            let name = crate::localized_format!("{playlist}, alternate playlist of {track}", playlist = pl.name, track = track.name);
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
+        });
+        if resp.has_focus() {
+            crate::widgets::focus_ring(&painter, lane.shrink(3.0));
         }
-        resp.on_hover_text(crate::localization::text("Click a take (or the selection) to promote it to the main playlist"));
+        if drags && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        if drags
+            && resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(p) = ui.input(|i| i.pointer.press_origin())
+        {
+            let anchor = snap(&s, sample_at(&s, tl, p.x).max(0));
+            app.gesture = Some(Gesture::Comp { track: track.id, playlist: i, from_x: p.x, anchor, to: None });
+        }
+        if resp.clicked() {
+            let sel = s.edit.selection;
+            // Pressed from the keyboard, the lane acts at the edit selection.
+            let at = resp.interact_pointer_pos().map_or(sel.start, |p| sample_at(&s, tl, p.x));
+            let (start, end) = if !sel.is_empty() && sel.contains(at) {
+                (sel.start, sel.end)
+            } else {
+                // With no clip there, the command changes nothing and says so.
+                pl.clips.iter().find(|c| c.range().contains(at)).map_or((at, at.saturating_add(1)), |c| (c.start, c.end()))
+            };
+            let _ = app.run("track.playlist_promote", json!({"track": track.id.0, "playlist": i, "start": start, "end": end}));
+        }
+        let mut hints = vec![crate::localization::text("Click a take (or the selection) to promote it to the main playlist")];
+        if drags {
+            hints.insert(0, crate::localization::text("Drag across a take to use that part in the main playlist"));
+        }
+        resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(hints.join(". ")));
+        resp.on_hover_ui(|ui| {
+            for hint in hints {
+                ui.label(hint);
+            }
+        });
         y += LANE_H;
     }
 }

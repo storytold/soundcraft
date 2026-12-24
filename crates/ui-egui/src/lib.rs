@@ -468,6 +468,15 @@ pub enum Gesture {
         /// A range a Shift-press inside the selection keeps: the drag only grows it.
         hold: Option<soundcraft_time::Range>,
     },
+    /// A range dragged out on an alternate playlist's lane, which the main playlist takes on release.
+    Comp {
+        track: TrackId,
+        playlist: usize,
+        /// Where the press was, in points: the range starts once the pointer is too far to the side of it for a click.
+        from_x: f32,
+        anchor: Samples,
+        to: Option<Samples>,
+    },
     MoveClips(edit_window::ClipDrag),
     TrimStart {
         clip: soundcraft_model::ClipId,
