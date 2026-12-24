@@ -796,8 +796,10 @@ pub struct SoundApp {
     /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is
     /// live, so the next frame keeps it one undo step; taken every frame, so it lapses by itself.
     keep_merge: bool,
-    /// The wheel is turning a fader or knob, as of the last UI pass: that control counts as held.
+    /// The wheel is turning a fader or knob, as of the last UI pass: its undo step stays open.
     wheel_turning: bool,
+    /// The window whose wheel holds the fader in `gesture`, until that wheel rests.
+    wheel_holds: Option<egui::ViewportId>,
     /// Sends whose level was touched during this pass (Touch/Latch writing), as (track, slot).
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.

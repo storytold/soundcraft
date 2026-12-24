@@ -7,7 +7,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
 use soundcraft_model::AutoParam;
-use soundcraft_ui_egui::SoundApp;
+use soundcraft_ui_egui::{Gesture, SoundApp};
 use std::cell::{Cell, RefCell};
 
 const FADER: &str = "Channel 1 level";
@@ -226,11 +226,58 @@ fn a_ride_by_wheel_is_written_in_touch() {
     assert_eq!(points(&h), let_go, "Touch lets go once the wheel rests");
 }
 
+fn button(h: &mut App, at: Pos2, pressed: bool) {
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+}
+
+/// Presses the fader right after the wheel turned the pan knob, and drags it a little.
+fn drag_fader_after_wheeling_pan(h: &mut App) -> Pos2 {
+    let (knob, fader) = (pan_at(h), fader_at(h));
+    hover(h, knob);
+    lines(h, 1.0);
+    hover(h, fader);
+    button(h, fader, true);
+    h.step();
+    let to = fader + vec2(0.0, 30.0);
+    h.hover_at(to);
+    h.run_steps(2);
+    to
+}
+
+#[test]
+fn a_drag_begun_before_the_wheel_rests_stays_one_undo_step() {
+    let mut h = wheel_mix(TALL, 1);
+    let before = level(&h);
+    let at = drag_fader_after_wheeling_pan(&mut h);
+    let turned = pan(&h);
+    // The drag outlasts the wheel's rest.
+    for n in 1..=50 {
+        h.hover_at(at + vec2(0.0, n as f32));
+        h.step();
+    }
+    button(&mut h, at + vec2(0.0, 50.0), false);
+    rest(&mut h);
+    assert!(level(&h) < before);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!((level(&h), pan(&h)), (before, turned), "undo takes back the whole drag, and not the knob");
+}
+
+#[test]
+fn a_fader_let_go_is_not_held_by_the_wheel_that_turned_a_knob() {
+    let mut h = wheel_mix(TALL, 1);
+    let at = drag_fader_after_wheeling_pan(&mut h);
+    assert!(matches!(h.state().gesture, Some(Gesture::Fader { .. })));
+    button(&mut h, at, false);
+    h.run_steps(2);
+    assert!(h.state().gesture.is_none(), "well before the wheel has rested");
+}
+
 thread_local! {
     /// The Mix window's next events and its clock, and where its last pass drew Kick's fader.
     static MIX_EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static MIX_TIME: Cell<f64> = const { Cell::new(0.0) };
     static KICK: Cell<Option<Pos2>> = const { Cell::new(None) };
+    static KNOB: Cell<Option<Pos2>> = const { Cell::new(None) };
 }
 
 fn windows() -> egui::ViewportIdMap<ViewportInfo> {
@@ -250,52 +297,132 @@ fn render_mix(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
     };
     let mut output = ctx.run_ui(input, viewport.viewport_ui_cb);
     output.textures_delta.clear();
-    let nodes = output.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
-    if let Some(b) = nodes.iter().find(|(_, n)| n.label() == Some("Kick level")).and_then(|(_, n)| n.bounds()) {
-        KICK.set(Some(pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)));
+    for (label, seen) in [("Kick level", &KICK), (PAN, &KNOB)] {
+        if let Some(at) = place(&output, label) {
+            seen.set(Some(at));
+        }
     }
+}
+
+/// The middle of the first control with that label in a pass's accessibility tree.
+fn place(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+    let nodes = &output.platform_output.accesskit_update.as_ref()?.nodes;
+    let b = nodes.iter().find(|(_, n)| n.label() == Some(label))?.1.bounds()?;
+    Some(pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+}
+
+/// Both windows native, each with its own events and clock.
+struct Windows {
+    ctx: egui::Context,
+    app: SoundApp,
+    time: f64,
+}
+
+impl Windows {
+    fn new() -> Self {
+        let ctx = egui::Context::default();
+        soundcraft_ui_egui::framework::install_headless(&ctx);
+        ctx.enable_accesskit();
+        ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(render_mix);
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
+        app.run("ui.wheel_controls", json!({"enabled": true})).unwrap();
+        app.run("window.mix_separate", json!({"value": true})).unwrap();
+        Windows { ctx, app, time: 100.0 }
+    }
+
+    /// Runs `count` frames, the first with these events, and returns the main window's last output.
+    fn frames(&mut self, main: Vec<Event>, mix: Vec<Event>, count: usize) -> egui::FullOutput {
+        MIX_EVENTS.set(mix);
+        let mut events = main;
+        let mut last = egui::FullOutput::default();
+        for _ in 0..count {
+            self.time += 1.0 / 60.0;
+            MIX_TIME.set(self.time - 90.0);
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)));
+            let input =
+                RawInput { viewports: windows(), screen_rect, time: Some(self.time), events: std::mem::take(&mut events), ..Default::default() };
+            let app = &mut self.app;
+            last = self.ctx.run_ui(input, |ui| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            });
+            last.textures_delta.clear();
+        }
+        last
+    }
+}
+
+fn notch(y: f32) -> Vec<Event> {
+    vec![event(MouseWheelUnit::Line, vec2(0.0, y), Modifiers::NONE)]
+}
+
+#[test]
+fn a_notch_in_the_frame_a_drag_ends_in_does_not_join_its_undo_step() {
+    let mut w = Windows::new();
+    w.app.ui.output_window = w.app.engine.session().track_by_name("Kick").map(|t| t.id);
+    let main = w.frames(Vec::new(), Vec::new(), 6);
+    let fader = place(&main, "Kick output level").expect("the Output window's fader");
+    let level = |w: &Windows| w.app.engine.session().track_by_name("Kick").unwrap().mixer.volume_db;
+    let to = fader + vec2(0.0, 30.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    w.frames(vec![Event::PointerMoved(fader)], Vec::new(), 3);
+    w.frames(vec![button(fader, true)], Vec::new(), 2);
+    w.frames(vec![Event::PointerMoved(to)], Vec::new(), 2);
+    let dragged = level(&w);
+    let release = std::iter::once(button(to, false)).chain(notch(1.0)).collect();
+    w.frames(release, Vec::new(), 1);
+    w.frames(notch(1.0), Vec::new(), 40);
+    assert!(level(&w) > dragged, "the wheel turned the fader after the drag");
+    w.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(level(&w), dragged, "undo takes back the wheel alone");
+}
+
+#[test]
+fn a_knob_turned_in_the_mix_window_does_not_hold_the_main_windows_fader() {
+    let mut w = Windows::new();
+    w.app.ui.output_window = w.app.engine.session().track_by_name("Kick").map(|t| t.id);
+    let main = w.frames(Vec::new(), Vec::new(), 6);
+    let fader = place(&main, "Kick output level").expect("the Output window's fader");
+    let knob = KNOB.get().expect("a pan knob in the Mix window");
+    w.frames(vec![Event::PointerMoved(fader)], vec![Event::PointerMoved(knob)], 3);
+    let held = |w: &Windows| matches!(w.app.gesture, Some(Gesture::Fader { .. }));
+
+    w.frames(notch(-1.0), Vec::new(), 1);
+    w.frames(Vec::new(), notch(1.0), 6);
+    assert!(held(&w), "its own wheel has not rested yet");
+    for _ in 0..8 {
+        w.frames(Vec::new(), notch(-1.0), 6);
+    }
+    assert!(!held(&w), "it has now, though the knob still turns");
+
+    // Closing the Mix window in the middle of a turn lets go at once.
+    w.frames(Vec::new(), vec![Event::PointerMoved(KICK.get().unwrap())], 40);
+    w.frames(Vec::new(), notch(-1.0), 2);
+    assert!(held(&w));
+    soundcraft_ui_egui::mix_window::separate_closed(&mut w.app);
+    w.frames(Vec::new(), Vec::new(), 2);
+    assert!(!held(&w));
 }
 
 #[test]
 fn one_turn_is_one_undo_step_in_a_separate_mix_window() {
-    let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
-    ctx.enable_accesskit();
-    ctx.set_embed_viewports(false);
-    egui::Context::set_immediate_viewport_renderer(render_mix);
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
-    app.run("ui.wheel_controls", json!({"enabled": true})).unwrap();
-    app.run("window.mix_separate", json!({"value": true})).unwrap();
-    let mut time = 100.0;
-    let mut frames = |app: &mut SoundApp, events: Vec<Event>, count: usize| {
-        MIX_EVENTS.set(events);
-        for _ in 0..count {
-            time += 1.0 / 60.0;
-            MIX_TIME.set(time - 90.0);
-            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)));
-            ctx.run_ui(RawInput { viewports: windows(), screen_rect, time: Some(time), ..Default::default() }, |ui| {
-                app.logic(ui.ctx());
-                app.ui(ui);
-            })
-            .textures_delta
-            .clear();
-        }
-    };
-    frames(&mut app, Vec::new(), 6);
+    let mut w = Windows::new();
+    w.frames(Vec::new(), Vec::new(), 6);
     let at = KICK.get().expect("Kick's fader in the Mix window");
-    frames(&mut app, vec![Event::PointerMoved(at)], 3);
-    let level = |app: &SoundApp| app.engine.session().track_by_name("Kick").unwrap().mixer.volume_db;
-    let mut seen = vec![level(&app)];
+    w.frames(Vec::new(), vec![Event::PointerMoved(at)], 3);
+    let level = |w: &Windows| w.app.engine.session().track_by_name("Kick").unwrap().mixer.volume_db;
+    let mut seen = vec![level(&w)];
     for _ in 0..2 {
         for _ in 0..3 {
-            frames(&mut app, vec![event(MouseWheelUnit::Line, vec2(0.0, -1.0), Modifiers::NONE)], 6);
+            w.frames(Vec::new(), notch(-1.0), 6);
         }
-        frames(&mut app, Vec::new(), 40);
-        seen.push(level(&app));
+        w.frames(Vec::new(), Vec::new(), 40);
+        seen.push(level(&w));
     }
     assert!(seen[0] > seen[1] && seen[1] > seen[2], "{seen:?}");
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(level(&app), seen[1]);
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(level(&app), seen[0]);
+    w.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(level(&w), seen[1]);
+    w.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(level(&w), seen[0]);
 }

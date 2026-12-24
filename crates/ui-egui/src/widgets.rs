@@ -341,6 +341,8 @@ struct WheelRun {
     owner: Option<egui::Id>,
     /// The run began in this pass: the control under the pointer may take it.
     claimable: bool,
+    /// The run moved a fader in this pass.
+    moved_fader: bool,
     last: f64,
     /// Movement short of a whole step of the owner's scale, kept for the next event.
     rest: f32,
@@ -374,18 +376,22 @@ fn points_per_notch(ctx: &egui::Context) -> f32 {
 }
 
 /// Follows this viewport's wheel for the faders and knobs drawn after it in the pass; without it, or
-/// with `on` false (Preferences › Mixing), they leave the wheel alone. Returns whether a control's
-/// run just ended, which ends its undo step.
+/// with `on` false (Preferences › Mixing), they leave the wheel alone. A mouse button ends a run: what
+/// it presses is a gesture of its own. Returns whether a control's run just ended.
 pub(crate) fn begin_wheel(ctx: &egui::Context, on: bool) -> bool {
     let id = wheel_run_id(ctx);
     let per_line = points_per_notch(ctx);
     let before = ctx.data(|d| d.get_temp::<WheelRun>(id));
     let (now, turned) = ctx.input(|i| (i.time, i.events.iter().fold(Vec2::ZERO, |sum, e| sum + wheel_notches(e, per_line))));
     let moved = turned != Vec2::ZERO;
+    // The pass of a release too: a notch in it would join the drag's undo step.
+    let on = on && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
     let run = match before.filter(|r| on && now - r.last < WHEEL_REST) {
-        Some(r) => Some(WheelRun { claimable: false, last: if moved { now } else { r.last }, ..r }),
+        Some(r) => Some(WheelRun { claimable: false, moved_fader: false, last: if moved { now } else { r.last }, ..r }),
         // A swipe that starts out sideways scrolls sideways.
-        None => (on && moved).then_some(WheelRun { owner: None, claimable: turned.y.abs() > turned.x.abs(), last: now, rest: 0.0 }),
+        None => {
+            (on && moved).then_some(WheelRun { owner: None, claimable: turned.y.abs() > turned.x.abs(), moved_fader: false, last: now, rest: 0.0 })
+        }
     };
     ctx.data_mut(|d| match run {
         Some(run) => {
@@ -404,6 +410,11 @@ pub(crate) fn begin_wheel(ctx: &egui::Context, on: bool) -> bool {
 /// Whether a run of wheel turns on a fader or knob is on in this viewport.
 pub(crate) fn wheel_turning(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<WheelRun>(wheel_run_id(ctx))).is_some_and(|r| r.owner.is_some())
+}
+
+/// Whether the wheel moved a fader in this viewport in this pass.
+pub(crate) fn wheel_moved_fader(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<WheelRun>(wheel_run_id(ctx))).is_some_and(|r| r.moved_fader)
 }
 
 /// Whole steps the wheel turned the control `resp` this pass, at `coarse` steps a notch or `fine`
@@ -428,8 +439,7 @@ fn wheel_steps(ui: &Ui, resp: &Response, coarse: f32, fine: f32) -> f32 {
             egui::Event::MouseWheel { modifiers, .. } if modifiers.command || modifiers.ctrl => fine,
             _ => coarse,
         };
-        // A drag has the control to itself.
-        if i.pointer.any_down() { 0.0 } else { i.events.iter().map(|e| wheel_notches(e, per_line).y * steps(e)).sum::<f32>() }
+        i.events.iter().map(|e| wheel_notches(e, per_line).y * steps(e)).sum::<f32>()
     });
     // The margin takes ten tenths of a step as one, whatever their sum rounds to.
     let whole = (run.rest + 1e-3_f32.copysign(run.rest)).trunc();
@@ -692,7 +702,14 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
         return Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0));
     }
     let to = wheel_db(db, wheel_steps(ui, &resp, 10.0, 1.0));
-    (to != db).then_some(to)
+    if to == db {
+        return None;
+    }
+    let run = wheel_run_id(ui.ctx());
+    if let Some(turned) = ui.data(|d| d.get_temp::<WheelRun>(run)) {
+        ui.data_mut(|d| d.insert_temp(run, WheelRun { moved_fader: true, ..turned }));
+    }
+    Some(to)
 }
 
 pub fn db_text(db: f32) -> String {

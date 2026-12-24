@@ -637,9 +637,35 @@ impl SoundApp {
         }
     }
 
-    /// Whether a fader can be held now: a mouse button is down, or the wheel is turning a control.
+    /// Whether the fader in `gesture` can be held now: a mouse button is down, or a wheel turns it.
     fn control_held(&self) -> bool {
-        self.pointer_down || self.wheel_turning
+        self.pointer_down || self.wheel_holds.is_some()
+    }
+
+    /// Before the faders and knobs of a window's pass: follows its wheel, and lets go of what a run
+    /// that ended was turning.
+    pub(crate) fn begin_wheel(&mut self, ctx: &egui::Context) {
+        let ended = crate::widgets::begin_wheel(ctx, self.ui.wheel_controls);
+        if ended && self.wheel_holds == Some(ctx.viewport_id()) {
+            self.wheel_holds = None;
+            self.write_pass.held_over_wrap = false;
+        }
+        if ctx.input(|i| i.pointer.any_down()) {
+            // A fader held from here on is held by the mouse.
+            self.wheel_holds = None;
+        }
+        // A drag in the main window has a step of its own by now.
+        if ended && !self.pointer_down {
+            self.end_idle_merge();
+        }
+    }
+
+    /// After them: notes whether this window's wheel is turning one, and which wheel holds the fader.
+    pub(crate) fn end_wheel(&mut self, ctx: &egui::Context) {
+        self.wheel_turning |= crate::widgets::wheel_turning(ctx);
+        if crate::widgets::wheel_moved_fader(ctx) {
+            self.wheel_holds = Some(ctx.viewport_id());
+        }
     }
 
     /// The lanes this pass writes now, each with its track's level and mode, by the rules of

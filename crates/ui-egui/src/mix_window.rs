@@ -73,11 +73,13 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         }
         // This window's own wheel, unless it is drawn inside the main window.
         let native = ui.ctx().viewport_id() == id;
-        if native && crate::widgets::begin_wheel(ui.ctx(), app.ui.wheel_controls) {
-            app.end_idle_merge();
+        if native {
+            app.begin_wheel(ui.ctx());
         }
         show(app, ui);
-        app.wheel_turning |= native && crate::widgets::wheel_turning(ui.ctx());
+        if native {
+            app.end_wheel(ui.ctx());
+        }
         // Embedded Mix shares the root pass and its floating controls. Only a native Mix
         // viewport has its own accessibility tree and needs to flush here.
         if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
