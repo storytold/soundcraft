@@ -17,6 +17,8 @@ craft-theme.workspace = true
 craft-window.workspace = true
 soundcraft-time.workspace = true
 craft-audio = { workspace = true, features = ["ui"] }
+# Whether a control request started before its sender gave up on it (`control::Dispatch`), on every target.
+craft-automation = { workspace = true, features = ["ui"] }
 soundcraft-midi.workspace = true
 soundcraft-dsp.workspace = true
 soundcraft-clap-host.workspace = true
