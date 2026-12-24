@@ -111,12 +111,12 @@ fn export_midi_holds_the_sustain_pedal_across_clips_that_touch() {
     split(&mut e, 72_000);
     assert_eq!(exported(&e), [(10, true), (3840, false)]);
 
-    // With a gap after the first piece, it is let go there.
+    // Over a gap it stays down too, as it does when the song plays.
     let mut e = song(Some(3500));
     split(&mut e, 48_000);
     let second = e.session().tracks[0].clips()[1].id;
     e.execute("edit.move_clips", &json!({"clip": second.0, "by": 24_000})).unwrap();
-    assert_eq!(exported(&e)[..2], [(10, true), (1920, false)]);
+    assert_eq!(exported(&e), [(10, true), (4460, false)]);
 }
 
 #[test]
@@ -171,4 +171,33 @@ fn midi_bounce_respects_tick_positions_at_different_tempos() {
         assert!(peak(sr * 6 + sr / 10, sr * 6 + sr * 4 / 10) > 0.001, "{bpm}: late note");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn the_exported_file_plays_the_pedal_after_a_gap() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind};
+    let mut e = Engine::default();
+    let made = e.execute("track.new", &json!({"kind": "instrument", "name": "Pedal", "instrument": "subtractive_synth"})).unwrap();
+    let clip = e.execute("midi.new_clip", &json!({"track": made["tracks"][0], "start": 0, "length": 96_000})).unwrap()["clip"].clone();
+    for (pitch, start) in [(60, 100), (67, 2500)] {
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 200})).unwrap();
+    }
+    let (track, id) = (e.session().tracks[0].id, e.session().tracks[0].clips()[0].id);
+    if let soundcraft_model::ClipContent::Midi { sequence } = &mut e.session_mut().find_clip_mut(id).unwrap().content {
+        sequence.ctrls = [(10, 127), (3700, 0)].map(|(tick, value)| CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(64), value }).to_vec();
+    }
+    // Cut between the notes, and the second piece a second later: its note is at 4420 to 4620, the pedal goes up at 5620.
+    soundcraft_engine::edit::separate_at(e.session_mut(), track, 48_000);
+    let second = e.session().tracks[0].clips()[1].id;
+    e.execute("edit.move_clips", &json!({"clip": second.0, "by": 48_000})).unwrap();
+
+    let mut file = Engine::default();
+    let bytes = soundcraft_engine::io::export_midi(&e, None).unwrap();
+    soundcraft_engine::io::import_midi_bytes(&mut file, &bytes, 0, true).unwrap();
+    let loud = |e: &Engine| {
+        let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(0, 5600 * 25), 512);
+        out[0][4700 * 25..].iter().fold(0.0f32, |a, x| a.max(x.abs()))
+    };
+    let (song, file) = (loud(&e), loud(&file));
+    assert!(file > 0.5 * song, "after the second note: song {song}, file {file}");
 }

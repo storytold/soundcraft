@@ -112,27 +112,13 @@ pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: b
     Ok(out)
 }
 
-/// Lets go of a sustain pedal still held where the clips of a track end. `spans` are the start and end ticks of the
-/// clips. A clip that begins where another ends, or before, plays on with the pedal as it is, as after a split.
-fn release_sustain(ctrls: &mut Vec<soundcraft_midi::CtrlEvent>, mut spans: Vec<(i64, i64)>) {
-    spans.sort_unstable();
-    let mut ends: Vec<i64> = Vec::new();
-    for (start, end) in spans {
-        match ends.last_mut() {
-            Some(last) if start <= *last => *last = end.max(*last),
-            _ => ends.push(end),
-        }
-    }
-    let mut pedals: Vec<_> = ctrls.iter().filter(|c| c.kind == soundcraft_midi::CtrlKind::Cc(64)).copied().collect();
+/// Lets go of a sustain pedal still held at `end`, where the last clip of a track ends. Between clips it stays as it is,
+/// as when the track plays.
+fn release_sustain(ctrls: &mut Vec<soundcraft_midi::CtrlEvent>, end: i64) {
+    let mut pedals: Vec<_> = ctrls.iter().filter(|c| c.kind == soundcraft_midi::CtrlKind::Cc(64) && c.tick < end).copied().collect();
     pedals.sort_by_key(|c| c.tick);
-    let mut pedals = pedals.into_iter().peekable();
-    for end in ends {
-        let mut held = std::collections::BTreeMap::new();
-        while let Some(c) = pedals.next_if(|c| c.tick < end) {
-            held.insert(c.channel, c);
-        }
-        ctrls.extend(held.into_values().filter(|c| c.value >= 64).map(|c| soundcraft_midi::CtrlEvent { tick: end, value: 0, ..c }));
-    }
+    let last: std::collections::BTreeMap<_, _> = pedals.into_iter().map(|c| (c.channel, c)).collect();
+    ctrls.extend(last.into_values().filter(|c| c.value >= 64).map(|c| soundcraft_midi::CtrlEvent { tick: end, value: 0, ..c }));
 }
 
 /// Export MIDI clips as a format-1 SMF. `only` limits the file to those tracks.
@@ -152,7 +138,7 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
     }
     for t in chosen {
         let mut seq = soundcraft_midi::Sequence::default();
-        let mut spans = Vec::new();
+        let mut end = 0;
         for c in t.clips() {
             if let ClipContent::Midi { sequence } = &c.content {
                 let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
@@ -175,10 +161,10 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
                     ev.tick = ev.tick.saturating_add(base);
                     seq.ctrls.push(ev);
                 }
-                spans.push((base, clip_end));
+                end = end.max(clip_end);
             }
         }
-        release_sustain(&mut seq.ctrls, spans);
+        release_sustain(&mut seq.ctrls, end);
         seq.sort();
         smf.tracks.push(soundcraft_midi::SmfTrack { name: t.name.clone(), sequence: seq });
     }
