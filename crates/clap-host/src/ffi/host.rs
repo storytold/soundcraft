@@ -17,6 +17,8 @@ pub(crate) struct HostState {
     pub params_rescan: AtomicBool,
     /// The plugin replaced its parameter values itself (`CLAP_PARAM_RESCAN_VALUES`: a preset).
     pub values_replaced: AtomicBool,
+    /// Whether the plugin is active, and whose turn it is to say so.
+    pub activation: super::activation::Activation,
     /// `clap_host_state.mark_dirty`.
     pub dirty: AtomicBool,
     /// `clap_host_gui` requests, serviced by the editor's `idle` on the main thread.
@@ -44,6 +46,7 @@ impl Default for HostState {
             latency_changed: AtomicBool::new(false),
             params_rescan: AtomicBool::new(false),
             values_replaced: AtomicBool::new(false),
+            activation: super::activation::Activation::default(),
             dirty: AtomicBool::new(false),
             gui_closed: AtomicBool::new(false),
             gui_destroyed: AtomicBool::new(false),
