@@ -56,7 +56,7 @@ use soundcraft_model::TrackId;
 use soundcraft_playback::record::Trouble;
 use soundcraft_playback::{OutputTrouble, Player};
 use soundcraft_time::{Range, Samples};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 
 pub use control::ControlRequest;
@@ -230,6 +230,11 @@ pub struct UiState {
     pub show_video: bool,
     pub show_video_universe: bool,
     pub video_burn_in: bool,
+    /// The Video window is an OS window of its own (Window › Video in Separate Window), full screen or not,
+    /// at the place it was last left: `[x, y, width, height]` in points.
+    pub video_separate: bool,
+    pub video_fullscreen: bool,
+    pub video_window_rect: Option<[f32; 4]>,
     pub workspace_dir: String,
     pub configurations: Vec<(String, Value)>,
     /// Interface language (`ui.language`).
@@ -338,6 +343,9 @@ impl Default for UiState {
             show_video: false,
             show_video_universe: false,
             video_burn_in: false,
+            video_separate: false,
+            video_fullscreen: false,
+            video_window_rect: None,
             workspace_dir: String::new(),
             configurations: Vec::new(),
             language: localization::Language::default(),
@@ -403,9 +411,30 @@ pub(crate) struct WritePass {
     /// to it ends. Stop or the loop end cuts a glide still running, and a lane grabbed again
     /// returns to that same curve.
     pub(crate) returning: Vec<((TrackId, String), soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
+    /// Each send slot's `Engine::send_generation` as the pass last saw a send in it: a different one is another send.
+    pub(crate) send_gens: std::collections::HashMap<(TrackId, usize), u64>,
+    /// What the pass held for a send that another send took the slot of, by track, slot and the generation the send
+    /// had: Undo can bring that send back, and the pass then goes on with it.
+    pub(crate) parked: std::collections::HashMap<(TrackId, usize, u64), SendPass>,
     /// The pass has written a point: the pass and what is dragged during it stay one undo step
     /// until Stop, through rounds where nothing is touched.
     pub(crate) wrote: bool,
+}
+
+/// What an automation pass holds for one send: its entries in [`WritePass`] and whether Latch has it touched.
+#[derive(Default)]
+pub(crate) struct SendPass {
+    pub(crate) writing: Option<soundcraft_model::AutomationLane>,
+    pub(crate) level: Option<f32>,
+    pub(crate) began: Option<soundcraft_time::Samples>,
+    pub(crate) returning: Vec<(soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
+    pub(crate) touched: bool,
+}
+
+impl SendPass {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.writing.is_none() && self.level.is_none() && self.began.is_none() && self.returning.is_empty() && !self.touched
+    }
 }
 
 /// An in-progress mouse gesture in the Edit window.
@@ -610,6 +639,9 @@ pub struct SoundApp {
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
     pub gesture: Option<Gesture>,
+    /// Tracks whose static fader value should remain visible while stopped. Playback clears
+    /// these so Read automation takes control again.
+    pub(crate) stopped_volume_overrides: HashSet<TrackId>,
     pub edit_layout: edit_window::EditLayout,
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,
@@ -618,6 +650,7 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
     pub(crate) focus_mix: bool,
+    pub(crate) video_window: video_window::SeparateState,
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
@@ -669,6 +702,8 @@ pub struct SoundApp {
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
     /// Where a dropped audio file loads into a track's sampler (last frame's rects).
     pub sample_drop_targets: Vec<(egui::Rect, TrackId)>,
+    /// Where audio files dragged in from outside land in the Edit window, and the one hovering.
+    pub(crate) file_drops: edit_window::file_drop::FileDrops,
     /// How far to the front each of `sample_drop_targets` and `impulse_drop_targets` is drawn, in
     /// their order: of targets that overlap, the one in front takes a drop.
     pub(crate) sample_drop_fronts: Vec<usize>,
@@ -720,6 +755,13 @@ pub struct SoundApp {
     /// mid-drag) moves nothing.
     pub(crate) drag_origin: Option<(u64, String)>,
     last_rev: u64,
+    /// The auditions playback was last given (`Engine::auditions_rev`).
+    last_audition_rev: u64,
+    /// The auditions a plugin editor started while a button is down (their ids); they stop in the
+    /// first frame with no button down, even if the editor is gone or the insert moved.
+    pub(crate) held_auditions: Vec<u64>,
+    /// The plugin windows open last frame, so one that closed stops its audition.
+    shown_plugin_windows: Vec<(TrackId, usize)>,
     /// `Engine::state_generation_count` as of the last session handed to the player.
     last_gen_count: u64,
     fonts_ready: bool,
@@ -748,6 +790,9 @@ pub struct SoundApp {
     pub arrange_request: bool,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).
     touched: std::collections::HashSet<TrackId>,
+    /// Set by a panel for each frame a gesture with no button held (a run of wheel turns) is
+    /// live, so the next frame keeps it one undo step; taken every frame, so it lapses by itself.
+    keep_merge: bool,
     /// Sends whose level was touched during this pass (Touch/Latch writing), as (track, slot).
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.

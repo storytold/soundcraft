@@ -8,7 +8,7 @@ use egui::{Align2, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::io::StripNames;
-use soundcraft_model::{BitDepthSetting, Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
+use soundcraft_model::{BitDepthSetting, BusId, Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
@@ -72,9 +72,11 @@ pub enum Dialog {
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
     MemoryLocation(Box<memory_location::Location>),
     // An Input or Output selector's Rename…: `bus` renames the bus called `old`, otherwise the output path.
-    // `origin` is the selector it was opened from, which gets the focus back when it closes.
+    // `origin` is the selector it was opened from, which gets the focus back when it closes. `bus_id` is the bus a send's
+    // menu picked: OK renames that bus by the name it has then, and the dialog closes if the bus is gone.
     RenamePath {
         bus: bool,
+        bus_id: Option<BusId>,
         old: String,
         name: String,
         origin: egui::Id,
@@ -246,6 +248,16 @@ pub(crate) const MIDI_FILTER_CHOICES: [(&str, &str); 8] = [
     ("realtime", "System Realtime"),
 ];
 
+/// Open the dialog for command `id` from a click in a window. A command that must wait for the take being recorded
+/// opens none: it is run so the engine refuses it, and the status line says why. False when no dialog opened.
+pub(crate) fn open_or_refuse(app: &mut SoundApp, id: &str) -> bool {
+    if app.engine.blocked_while_recording(id) {
+        let _ = app.run(id, json!({}));
+        return false;
+    }
+    app.dialogs.open_for_command(&app.engine, id)
+}
+
 /// The mode and checkboxes shown for the current recording policy, including legacy per-kind edits.
 fn midi_filter_selection(s: &Session) -> (&'static str, [bool; 8]) {
     let filtered = MIDI_FILTER_CHOICES.map(|(key, _)| s.edit.flag(&format!("midi.filter.{key}")));
@@ -409,7 +421,12 @@ impl Dialogs {
 
     /// Rename… on the Input or Output selector `origin`: renames the bus (`bus`) or output path called `old`.
     pub fn open_rename_path(&mut self, bus: bool, old: &str, origin: egui::Id) {
-        self.set(Dialog::RenamePath { bus, old: old.to_string(), name: old.to_string(), origin });
+        self.set(Dialog::RenamePath { bus, bus_id: None, old: old.to_string(), name: old.to_string(), origin });
+    }
+
+    /// Rename… on a send's menu: renames bus `id`, called `old`, however it is called when OK is pressed.
+    pub fn open_rename_bus(&mut self, id: BusId, old: &str, origin: egui::Id) {
+        self.set(Dialog::RenamePath { bus: true, bus_id: Some(id), old: old.to_string(), name: old.to_string(), origin });
     }
 
     /// The selector the open Rename… on a path was opened from.
@@ -582,9 +599,13 @@ impl Dialogs {
         true
     }
 
-    /// Open the dialog for a command; false when it opens none: the command has no dialog, or nothing to show in it. A
-    /// pending Save-then-continue action is then left in place.
+    /// Open the dialog for a command; false when it opens none: the command has no dialog, or nothing to show in it, or
+    /// must wait for the take being recorded (running it then says why). A pending Save-then-continue action is then left
+    /// in place.
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
+        if e.blocked_while_recording(id) {
+            return false;
+        }
         let pending = self.after_save.take();
         let opened = self.open_command_dialog(e, id);
         if !opened {
@@ -1343,7 +1364,17 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                 }
                 Dialog::ClipGain { .. } => {} // Drawn as its own modal above.
-                Dialog::RenamePath { bus, old, name, .. } => action = rename_path_action(ui, *bus, old, name, enter),
+                Dialog::RenamePath { bus, bus_id, old, name, .. } => {
+                    // A bus picked by id is renamed by the name it has now; one that is gone closes the dialog.
+                    let current = match bus_id {
+                        Some(id) => app.engine.session().bus(*id).map(|b| b.name.clone()),
+                        None => Some(old.clone()),
+                    };
+                    match current {
+                        Some(current) => action = rename_path_action(ui, *bus, old, &current, name, enter),
+                        None => keep = false,
+                    }
+                }
                 Dialog::ClearClips { clips, sources, message, shown, plugins } => {
                     ui.set_max_width(340.0);
                     // The question this pass draws: what a Remove in the next pass answers, even when this one rewords it.
@@ -1993,14 +2024,17 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
 }
 
 /// The Rename Bus or Rename Output dialog's body: the setup.io rename it submits. OK stays
-/// disabled while the name is empty or unchanged, since the engine would refuse either.
-fn rename_path_action(ui: &mut egui::Ui, bus: bool, old: &str, name: &mut String, enter: bool) -> Option<(String, Value)> {
+/// disabled while the name is empty or unchanged, since the engine would refuse either. A
+/// stored name with surrounding spaces counts as unchanged until the text is edited, so
+/// confirming it untouched does not trim it. `old` is the name the dialog opened with and `current` the name the path
+/// has now, which the rename addresses.
+fn rename_path_action(ui: &mut egui::Ui, bus: bool, old: &str, current: &str, name: &mut String, enter: bool) -> Option<(String, Value)> {
     name_field(ui, name);
     let new_name = name.trim();
-    let ready = !new_name.is_empty() && new_name != old;
+    let ready = !new_name.is_empty() && new_name != old && name.as_str() != old;
     let action_name = if bus { "rename_bus" } else { "rename_output" };
     dialog_buttons(ui, "OK", enter, ready, false, true)
-        .then(|| ("setup.io".into(), json!({"action": action_name, "name": old, "new_name": new_name})))
+        .then(|| ("setup.io".into(), json!({"action": action_name, "name": current, "new_name": new_name})))
 }
 
 /// Set once a dialog's name field has taken the focus; a dialog's first frame clears it.
@@ -3169,5 +3203,128 @@ mod tests {
         assert!(app.engine.session().track(kick).is_some());
         dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
         assert!(app.engine.session().track(kick).is_none(), "a fresh Enter deletes");
+    }
+
+    /// The track being recorded stays through the pass: Track › New, Duplicate and Delete open no
+    /// dialog and do nothing, and an undo that would remove the track (here: undoing its creation)
+    /// is refused. The take is placed at Stop, and the creation can be undone after it.
+    #[test]
+    fn the_track_being_recorded_stays_until_the_pass_stops() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let keys = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording);
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
+        app.handle_transport(0.5);
+        for id in ["track.new", "track.duplicate", "track.delete"] {
+            assert!(!app.dialogs.open_for_command(&app.engine, id), "{id}: no dialog");
+            assert!(app.run(id, json!({"tracks": [keys.0]})).is_err(), "{id}");
+        }
+        assert!(app.run("edit.undo", json!({})).is_err(), "undoing the track's creation waits for Stop");
+        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.engine.session().tracks.len(), 1);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert_eq!(app.engine.session().track(keys).map(|t| t.clips().len()), Some(1), "the take is placed");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.engine.session().track(keys).is_some_and(|t| t.clips().is_empty()), "the take is undone first");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.engine.session().tracks.is_empty(), "then the track");
+    }
+
+    /// A menu command that waits for the take, picked where its greyed-out item is not checked
+    /// (Search, or `ui.menu.invoke` from the control port), is refused as its shortcut is: New
+    /// Session and Open Session reach no save question, which would stop the take, and Track ›
+    /// New... opens no dialog; the take goes on and the status line says why. After Stop the menu
+    /// opens New Tracks again.
+    #[test]
+    fn a_blocked_menu_command_during_a_pass_leaves_the_take_running() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let keys = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        // A modified session: New and Open would ask whether to save it first.
+        app.run("track.rename", json!({"track": keys.0, "name": "Lead"})).unwrap();
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(0.0);
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.handle_transport(0.5);
+        for (id, path) in [
+            ("session.new", "File > New Session..."),
+            ("session.open", "File > Open Session..."),
+            ("ui.new_tracks_dialog", "Track > New..."),
+            ("track.create_click", "Track > Create Click Track"),
+        ] {
+            app.ui.status.clear();
+            crate::menus::invoke_menu(&mut app, id, path);
+            assert!(app.engine.transport.recording, "{id}: the take goes on");
+            assert!(app.dialogs.open.is_none(), "{id}: no dialog or save question");
+            assert!(app.ui.status.contains("stop recording first"), "{id}: {}", app.ui.status);
+        }
+        assert_eq!(app.engine.session().tracks.len(), 1);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        crate::menus::invoke_menu(&mut app, "ui.new_tracks_dialog", "Track > New...");
+        assert_eq!(app.dialogs.open_name(), Some("new_tracks"), "after Stop the menu opens New Tracks");
+    }
+
+    /// The New Tracks buttons and empty-area double-clicks open no dialog during a pass and say why on the status
+    /// line, without adding a track; after Stop they open New Tracks.
+    #[test]
+    fn a_new_tracks_click_during_a_pass_says_why_it_opens_nothing() {
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.engine.transport.recording = true;
+        app.ui.status.clear();
+        assert!(!open_or_refuse(&mut app, "track.new"));
+        assert!(app.dialogs.open.is_none());
+        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert!(app.engine.session().tracks.is_empty(), "no track was added");
+        app.engine.transport.recording = false;
+        assert!(open_or_refuse(&mut app, "track.new"));
+        assert_eq!(app.dialogs.open_name(), Some("new_tracks"));
+    }
+
+    /// A shortcut for a command that waits for the take (New Session, Open Session, New Tracks) is
+    /// refused during the pass, as its greyed-out menu item is: the take goes on, no dialog or
+    /// save question opens, and the status line says why. After Stop the shortcut opens its dialog.
+    #[test]
+    fn a_blocked_shortcut_during_a_pass_leaves_the_take_running() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Mac);
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let keys = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(0.0);
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.handle_transport(0.5);
+        let cmd = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
+        let cmd_shift = egui::Modifiers { shift: true, ..cmd };
+        for (k, mods, id) in [(egui::Key::N, cmd, "session.new"), (egui::Key::O, cmd, "session.open"), (egui::Key::N, cmd_shift, "track.new")] {
+            app.ui.status.clear();
+            let release = egui::Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers: mods };
+            dialog_frame(&ctx, &mut app, vec![key(k, mods), release]);
+            assert!(app.engine.transport.recording, "{id}: the take goes on");
+            assert!(app.dialogs.open.is_none(), "{id}: no dialog or save question");
+            assert!(app.ui.status.contains("stop recording first"), "{id}: {}", app.ui.status);
+        }
+        assert_eq!(app.engine.session().tracks.len(), 1);
+        assert!(app.engine.session().track(keys).is_some_and(|t| t.clips().is_empty()), "the take is not placed yet");
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::N, cmd)]);
+        assert!(matches!(app.dialogs.open, Some(Dialog::NewSession { .. })), "after Stop Cmd+N opens New Session");
     }
 }
