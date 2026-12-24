@@ -320,6 +320,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 } else if !instrument {
                                     app.correct_editor(tid, slot, p.id, now);
                                     app.restore_linked_editors(wrote.siblings, slot, p);
+                                } else {
+                                    app.instrument_value_set(tid);
                                 }
                             } else {
                                 x = before;
@@ -331,10 +333,13 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         let moved = fence || (x - v).abs() > f32::EPSILON || (curve && x != v);
                         if moved {
                             let applied = if instrument {
-                                app.engine
+                                let done = app
+                                    .engine
                                     .execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge())
                                     .ok()
-                                    .map(|_| (x, Vec::new()))
+                                    .map(|_| (x, Vec::new()));
+                                // Others the instrument moves along with this one are edits, not its own reports.
+                                done.inspect(|_| app.instrument_value_set(tid))
                             } else {
                                 app.edit_insert_param(tid, slot, p.id, x, &merge(), true)
                             };

@@ -3656,6 +3656,25 @@ fn an_edit_handed_over_after_the_window_closed_still_counts() {
     }
 }
 
+#[test]
+fn what_moves_with_a_value_set_while_stopped_counts_when_a_block_hands_it_over() {
+    let k = (TrackId(1), 0);
+    for with_a_block in [true, false] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let late = Arc::new(Mutex::new(Vec::new()));
+        side.add_editor(k, Box::new(Late(false, late.clone(), with_a_block)));
+        side.value_set(k);
+        for _ in 0..3 {
+            assert!(side.editor_edits().is_empty(), "stopped: nothing handed over yet");
+        }
+        side.heard.get_mut(&k).unwrap().set = std::time::Instant::now().checked_sub(OPENING * 2);
+        late.lock().unwrap().push(("7".to_string(), 0.25));
+        assert_eq!(side.editor_edits().len(), usize::from(with_a_block), "playing again");
+        late.lock().unwrap().push(("7".to_string(), 1.0));
+        assert!(side.editor_edits().is_empty(), "what follows is its own");
+    }
+}
+
 /// Reports what the test puts in; the last field says whether it does so with a block, as CLAP does.
 struct Late(bool, Arc<Mutex<Vec<(String, f32)>>>, bool);
 
