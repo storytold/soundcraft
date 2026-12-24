@@ -162,6 +162,7 @@ pub(crate) struct Timeline {
     pub(crate) late_transport_waiter: Option<std::thread::Thread>,
     timing_waiter: Option<std::thread::Thread>,
     revision_waiter: Option<std::thread::Thread>,
+    block_waiter: Option<std::thread::Thread>,
 }
 impl Default for Timeline {
     fn default() -> Self {
@@ -173,6 +174,7 @@ impl Default for Timeline {
             late_transport_waiter: None,
             timing_waiter: None,
             revision_waiter: None,
+            block_waiter: None,
         }
     }
 }
@@ -212,6 +214,10 @@ impl Timeline {
         {
             worker.unpark();
         }
+        // Armed only after a playing block's audio ran out with none after it.
+        if let Some(worker) = self.block_waiter.take() {
+            worker.unpark();
+        }
         // The worker arms this once, only after its bounded wait has expired.
         // Ordinary callbacks publish under their existing try_lock without signalling.
         if self.revision_waiter.is_some()
@@ -247,10 +253,14 @@ impl Timeline {
     pub(crate) fn wait_for_revision(&mut self) {
         self.revision_waiter.get_or_insert_with(std::thread::current);
     }
+    pub(crate) fn wait_for_block(&mut self) {
+        self.block_waiter.get_or_insert_with(std::thread::current);
+    }
     pub(crate) fn clear_waiters(&mut self) {
         self.revision_waiter = None;
         self.timing_waiter = None;
         self.late_transport_waiter = None;
+        self.block_waiter = None;
     }
     /// Most recent audible block and first future transition for this destination.
     pub(crate) fn read(&self, now: Instant, compensate: bool, offset_samples: i64) -> (Option<Presentation>, Option<Instant>) {
@@ -361,6 +371,12 @@ pub trait SyncEncoder: Send {
     /// All MIDI Notes Off: release now whatever this encoder holds on the device. Playback
     /// continues with the next update.
     fn panic(&mut self, _send: &mut dyn FnMut(&[u8])) {}
+    /// The audio stopped coming while playing (the device went away or stopped asking for
+    /// audio): end now whatever this encoder holds, and play on only from the next update as
+    /// after a stop.
+    fn output_lost(&mut self, send: &mut dyn FnMut(&[u8])) {
+        self.stop(send);
+    }
     fn remap(&mut self, _old: &Session, _new: &Session) {}
     fn error(&self) -> Option<&'static str> {
         None

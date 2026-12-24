@@ -73,7 +73,7 @@ fn active_port(offset: i64, compensate: bool) -> Port<FakePort> {
     Port {
         link: Some(FakePort::default()),
         retry: Instant::now(),
-        routes: [Some(Route { map: None, offset, compensate, encoder: Box::<Pulse>::default() })],
+        routes: [Some(Route { map: None, offset, compensate, encoder: Box::<Pulse>::default(), ran_out: None })],
         failure: None,
         future: Vec::new(),
         timing_epochs: [0; ROUTE_KINDS],
@@ -651,7 +651,8 @@ fn future_messages_wait_in_the_port_queue_without_blocking_other_ports() {
     let now = Instant::now();
     let later = Duration::from_secs(2);
     let view = View::default();
-    view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+    // Audio rendered past `later`: a block whose audio ran out would end what waits.
+    view.lock().unwrap().push(block(now, 0., 48_000. * 3., Duration::ZERO));
     let s = Session::default();
     let stats = Stats::default();
     let mut port = active_port(0, false);
@@ -671,7 +672,7 @@ fn a_full_deadline_queue_never_evicts_a_release() {
     let now = Instant::now();
     let later = Duration::from_secs(1);
     let view = View::default();
-    view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+    view.lock().unwrap().push(block(now, 0., 48_000. * 3., Duration::ZERO)); // Audio rendered past the second poll.
     let mut port = active_port(0, false);
     // More future events than the queue holds, every other one a Note-Off.
     let events: Vec<_> = (0..=QUEUE + 1).map(|i| (later, if i % 2 == 0 { vec![0x80, 60, 0] } else { vec![0xb0, 1, 1] })).collect();
@@ -699,7 +700,7 @@ fn a_deadline_queue_full_of_releases_takes_no_more_than_releases() {
     let now = Instant::now();
     let later = Duration::from_secs(1);
     let view = View::default();
-    view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+    view.lock().unwrap().push(block(now, 0., 48_000. * 3., Duration::ZERO)); // Audio rendered past the second poll.
     let mut port = active_port(0, false);
     // A full queue of releases, then a Note-On and a controller: no room for them.
     let mut events: Vec<_> = (0..QUEUE).map(|i| (later, vec![0x80, (i % 128) as u8, 0])).collect();
@@ -876,7 +877,7 @@ fn a_port_closed_because_its_label_moved_gets_the_notes_released_first() {
     let mut p = Port {
         link: Some(Link(1, wire.clone())),
         retry: now,
-        routes: [Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(Holding(Arc::default())) })],
+        routes: [Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(Holding(Arc::default())), ran_out: None })],
         failure: None,
         future: Vec::new(),
         timing_epochs: [0; ROUTE_KINDS],
@@ -909,7 +910,7 @@ fn the_encoders_hear_of_a_delivery_only_when_every_send_went_out() {
     let mut failing = Port {
         link: Some(Failing),
         retry: now,
-        routes: [Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(Holding(delivered.clone())) })],
+        routes: [Some(Route { map: None, offset: 0, compensate: false, encoder: Box::new(Holding(delivered.clone())), ran_out: None })],
         failure: None,
         future: Vec::new(),
         timing_epochs: [0; ROUTE_KINDS],
@@ -1203,4 +1204,75 @@ fn hardware_a_real_port_opened_for_a_removed_route_is_free_again() {
     drop(tx);
     handle.thread().unpark();
     handle.join().unwrap();
+}
+
+/// The audio device goes away during a long note, the way a real unplug reports it: the
+/// callback stops publishing and its thread ends, dropping the command receiver (cpal's WASAPI
+/// thread after a device error), and the app has not seen the failure yet (`watch_output` sees
+/// a device that stopped asking for audio only after 2 s, and a lost one on its next UI pass).
+/// The worker ends the note on its own: Note-Off, then sustain up, All Notes Off and All Sound
+/// Off on every channel, well within a second and a half.
+#[test]
+fn the_note_ends_when_the_audio_stops_coming_before_the_app_sees_the_failure() {
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    struct Wire(Sender<(Instant, Vec<u8>)>);
+    impl SyncPort for Wire {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            let _ = self.0.send((Instant::now(), bytes.to_vec()));
+            Ok(at)
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 480_000 };
+    let seq = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    let mut output = Output::default();
+    let ((tx, rx), (wire, sent)) = (channel(), channel());
+    let (view, stats) = (output.view.clone(), output.stats.clone());
+    let worker = std::thread::spawn(move || {
+        drive(view, Arc::new(s), rx, Default::default(), stats, move |_| Ok((Wire(wire.clone()), None)));
+    });
+    let sender = WorkerSender { tx, worker: worker.thread().clone() };
+    output.worker.replace((sender, worker));
+    // Compensated, as on WASAPI with a reported output latency.
+    output.set_routes(RouteKind::Notes, vec![("DIN".into(), 0)], true, crate::track_midi::TrackMidi::boxed);
+    // The callback: a 10 ms buffer every 10 ms, heard 10 ms after it is rendered, for 300 ms;
+    // then the device is gone and its thread ends with its command receiver.
+    let (audio, commands) = channel::<Cmd>();
+    let feed = output.view.clone();
+    let callback = std::thread::spawn(move || {
+        let start = Instant::now();
+        for i in 0..30u32 {
+            let at = start + Duration::from_millis(10) * i;
+            sleep_until(at);
+            feed.lock().unwrap().push(block(at, 480. * f64::from(i), 480., Duration::from_millis(10)));
+        }
+        drop(commands);
+    });
+    let wait = Duration::from_secs(4);
+    while sent.recv_timeout(wait).expect("the note starts").1 != [0x90, 60, 100] {}
+    callback.join().unwrap();
+    let gone = Instant::now();
+    // The Stop the transport gets once the failure is seen goes nowhere: no callback runs.
+    output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
+    let mut got = Vec::new();
+    while let Ok((at, m)) = sent.recv_timeout(Duration::from_millis(1500).saturating_sub(gone.elapsed())) {
+        assert!(at.duration_since(gone) < Duration::from_millis(1500));
+        got.push(m);
+    }
+    let off = got.iter().position(|m| m[..] == [0x80, 60, 0]).expect("a Note-Off for the sounding note within 1.5 s");
+    for channel in 0..16u8 {
+        for controller in [64, 123, 120] {
+            let at = got.iter().position(|m| m[..] == [0xb0 | channel, controller, 0]);
+            assert!(at.is_some_and(|at| at > off), "controller {controller} 0 on channel {} after the Note-Off: {got:02x?}", channel + 1);
+        }
+    }
+    assert!(!got.iter().any(|m| m[0] & 0xf0 == 0x90 && m[2] > 0), "no note starts again on the stale timeline: {got:02x?}");
+    // A callback that comes back (here from the start again) plays on from its block.
+    output.view.lock().unwrap().push(Presentation { pass: 2, ..block(Instant::now(), 0., 960., Duration::ZERO) });
+    while sent.recv_timeout(Duration::from_millis(500)).expect("the worker wakes for the new block").1 != [0x90, 60, 100] {}
+    drop(output);
 }

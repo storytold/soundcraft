@@ -346,6 +346,9 @@ struct Route {
     offset: i64,
     compensate: bool,
     encoder: Box<dyn SyncEncoder>,
+    /// The playing block (by when it is heard) whose audio ran out with no block after it: the
+    /// encoder's notes were ended then, and it waits for a new block.
+    ran_out: Option<Instant>,
 }
 struct Port<C> {
     link: Option<C>,
@@ -450,6 +453,37 @@ impl<C: SyncPort> Port<C> {
                 let keep = |e: &Event| e.route != route_index || e.transport == transport;
                 self.future.retain(keep);
                 pending.retain(keep);
+                if b.playing {
+                    // No block came after this one's audio: the device went away or stopped
+                    // asking for audio, and the Stop the app sends once it sees that reaches no
+                    // callback. End the notes now rather than when the app notices (a stalled
+                    // device only after seconds), and play on only from a new block.
+                    // From the end as heard without the port offset, which may move it earlier.
+                    let offset = Duration::from_secs_f64(r.offset.unsigned_abs() as f64 / b.sample_rate.as_f64());
+                    let ran_out = b.instant_for(b.limit) + AUDIO_RAN_OUT + offset;
+                    if now >= ran_out {
+                        if r.ran_out != Some(b.heard_at) {
+                            r.ran_out = Some(b.heard_at);
+                            self.future.retain(|e| e.route != route_index || releases(&e.bytes[..e.len]));
+                            pending.retain(|e| e.route != route_index || releases(&e.bytes[..e.len]));
+                            log::warn!("MIDI output {name}: no audio for {AUDIO_RAN_OUT:?} while playing; notes ended");
+                            r.encoder.output_lost(&mut |m| pending.extend(Event::new(route_index, transport, now, m)));
+                        }
+                        // Woken by the next block, should the callback come back. Armed under
+                        // the lock, then read again: a block published since the read above is
+                        // looked at at once.
+                        let mut timeline = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        timeline.wait_for_block();
+                        if timeline.read(now, r.compensate, r.offset).0.is_none_or(|newer| newer.heard_at != b.heard_at) {
+                            soon(now);
+                        }
+                        drop(timeline);
+                        self.waiting_for_timing = true;
+                        continue;
+                    }
+                    soon(ran_out);
+                }
+                r.ran_out = None;
                 let session = match &r.map {
                     Some(rev) if rev.generation == b.generation => &*rev.doc,
                     None if unversioned && b.generation == 0 => session,
@@ -534,6 +568,12 @@ fn clear_route<C: SyncPort>(name: &str, port: &mut Port<C>, index: usize, stats:
         route.encoder.stop(&mut |msg| send_now(name, port, msg, stats));
     }
 }
+/// How long past the end of the last block's audio (as heard without the port offset) a playing
+/// transport may go without another block before its notes are ended. Longer than the longest
+/// device buffer (8192 frames at 44.1 kHz, 186 ms) and a late or skipped publication; a live
+/// callback publishes the next block before the last one's audio ends.
+const AUDIO_RAN_OUT: Duration = Duration::from_millis(500);
+
 /// Below this, the last stretch of a wait is one plain sleep.
 const FINE_SLEEP: Duration = Duration::from_micros(200);
 
@@ -762,7 +802,7 @@ fn drive_ports<C: SyncPort>(
                             clear_route(&n, p, index, &stats);
                         }
                         let encoder = make(&n);
-                        set_route(&mut ports, index, n, Route { map: None, offset: o, compensate: c, encoder });
+                        set_route(&mut ports, index, n, Route { map: None, offset: o, compensate: c, encoder, ran_out: None });
                     }
                 }
                 Update::Panic(messages) => {
