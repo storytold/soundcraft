@@ -584,7 +584,7 @@ fn programs(o: &Options) -> Result<(PathBuf, Result<PathBuf, String>), String> {
     };
     let app = match (&o.app, &o.cli) {
         (Some(app), _) if app == Path::new("none") => Err("--app none was given".into()),
-        (Some(app), _) => Ok(whole(app)?),
+        (Some(app), _) => Ok(program_of(whole(app)?)),
         (None, None) => Ok(build("soundcraft")?),
         (None, Some(_)) => ["soundcraft", "SoundCraft"]
             .iter()
@@ -593,6 +593,12 @@ fn programs(o: &Options) -> Result<(PathBuf, Result<PathBuf, String>), String> {
             .ok_or_else(|| "there is no SoundCraft beside the named soundcraft-cli; name one with --app".into()),
     };
     Ok((cli, app))
+}
+
+/// The program of `app`, which is a folder on macOS when it is named as Finder shows it.
+fn program_of(app: PathBuf) -> PathBuf {
+    let inside = app.join("Contents/MacOS/SoundCraft");
+    if inside.is_file() { inside } else { app }
 }
 
 /// `program` from an optimized build.

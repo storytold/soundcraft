@@ -47,7 +47,7 @@ impl App {
         let said = |ended: Ended| match ended {
             Ended::Error(why, _) => why,
             Ended::Crashed(how) => format!("it ended by itself ({how}); it needs a screen to open its window on"),
-            Ended::Fine(..) | Ended::TimedOut => "it didn't answer in time".into(),
+            Ended::Fine(..) | Ended::TimedOut => "it didn't answer in time; it needs a screen to open its window on".into(),
         };
         let mut app = Running::start(r, &exe, "sound.scraft", timeout).map_err(said)?;
         let device = app.ask("audio.health", &json!({})).map_err(said)?["silent"] == false;
@@ -133,7 +133,8 @@ impl<'a> Running<'a> {
         c.args(["--control", "0"]).arg(r.file(session)).env("CRAFT_VERSIONS_FILE", r.file(VERSIONS));
         c.stdin(Stdio::null()).stdout(file(&out)?).stderr(file(&r.file("app-err.txt"))?);
         let child = c.spawn().map_err(|e| failed(format!("SoundCraft can't be started: {e}")))?;
-        let mut app = Self { r, child, port: String::new(), token: String::new(), timeout, until: Instant::now() + timeout };
+        // Without a screen it can wait for one instead of ending (macOS), so this part never gets the time of a scan.
+        let mut app = Self { r, child, port: String::new(), token: String::new(), timeout, until: Instant::now() + timeout.min(r.timeout) };
         // The app says where it listens, and then opens the session.
         while app.token.is_empty() {
             app.pause()?;
@@ -142,6 +143,7 @@ impl<'a> Running<'a> {
                 (app.port, app.token) = (port, token);
             }
         }
+        app.step();
         while app.ask("session.inspect", &json!({}))?["tracks"].as_array().is_none_or(Vec::is_empty) {
             app.pause()?;
         }
@@ -278,7 +280,7 @@ fn played(health: &Value, status: &str) -> String {
         return "yes, without a device".into();
     }
     let count = |key: &str| health["health"][key].as_u64().unwrap_or(0);
-    let (blocks, late) = (count("callbacks"), count("late_callbacks").max(count("xruns")));
+    let (blocks, late) = (count("callbacks"), count("late_callbacks").max(count("xruns")).min(count("callbacks")));
     // One in a hundred is what a busy computer does by itself, and one alone where long blocks make fewer than that.
     if late > 1 && late * 100 > blocks { format!("late: {late} of {blocks} blocks") } else { "yes".into() }
 }
