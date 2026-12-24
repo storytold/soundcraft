@@ -209,6 +209,13 @@ impl CopyStamp {
     fn reads_same(&self, path: &Path) -> bool {
         std::fs::symlink_metadata(path).ok().and_then(|m| Self::from_metadata(&m)).as_ref() == Some(self)
     }
+
+    /// Cleanup is allowed only while the file still matches the copy we wrote.
+    fn remove_if_unchanged(&self, path: &Path) {
+        if self.reads_same(path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Pick an unused name, including when another program has created a file at the
@@ -317,7 +324,9 @@ impl Autosave {
                     // Only remove completed copies this write created. A failed exclusive create
                     // could mean another file already occupies its name; leave that file alone.
                     for (done, _) in fresh.iter().take(k) {
-                        let _ = std::fs::remove_file(audio_dir.join(done));
+                        if let Some(stamp) = stamps.get(done) {
+                            stamp.remove_if_unchanged(&audio_dir.join(done));
+                        }
                     }
                     return Err(err);
                 }
@@ -330,9 +339,10 @@ impl Autosave {
         write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
         for (_, name) in std::mem::replace(&mut self.copies, copies).into_values() {
             // Don't remove a stale candidate that has been replaced outside the autosaver.
-            let path = audio_dir.join(&name);
-            if !self.copies.values().any(|(_, kept)| *kept == name) && self.stamps.get(&name).is_some_and(|stamp| stamp.reads_same(&path)) {
-                let _ = std::fs::remove_file(path);
+            if !self.copies.values().any(|(_, kept)| *kept == name)
+                && let Some(stamp) = self.stamps.get(&name)
+            {
+                stamp.remove_if_unchanged(&audio_dir.join(name));
             }
         }
         self.stamps = stamps;
@@ -785,8 +795,11 @@ pub fn create_unique_folder(parent: &Path, prefix: &str) -> std::io::Result<Path
 fn write_new_copy(path: &Path, bytes: &[u8]) -> std::io::Result<Option<CopyStamp>> {
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        let stamp = f.metadata().ok().and_then(|m| CopyStamp::from_metadata(&m));
         drop(f);
-        let _ = std::fs::remove_file(path);
+        if let Some(stamp) = stamp {
+            stamp.remove_if_unchanged(path);
+        }
         return Err(err);
     }
     Ok(f.metadata().ok().and_then(|m| CopyStamp::from_metadata(&m)))
@@ -949,7 +962,7 @@ mod tests {
         a.write(e.session(), None, None).unwrap();
         let stored_path = |a: &Autosave| {
             let mut r = Engine::default();
-            open_session(&mut r, &a.dir.join(SESSION)).unwrap();
+            open_session(&mut r, a.dir.join(SESSION)).unwrap();
             PathBuf::from(&r.session().sources[0].path)
         };
         let first = stored_path(&a);
@@ -976,6 +989,23 @@ mod tests {
         let mut r = Engine::default();
         assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
         assert_eq!(levels(&r), [0.5]);
+    }
+
+    #[test]
+    fn cleanup_removes_unchanged_copies_but_keeps_replacements() {
+        let dir = Gone(folder("autosave-copy-cleanup"));
+        std::fs::create_dir(&dir.0).unwrap();
+        let unchanged = dir.0.join("unchanged.wav");
+        let changed = dir.0.join("changed.wav");
+        let unchanged_stamp = write_new_copy(&unchanged, b"copy").unwrap().unwrap();
+        let changed_stamp = write_new_copy(&changed, b"copy").unwrap().unwrap();
+        // Replace a completed copy before its cleanup, as can happen while a later copy fails.
+        std::fs::remove_file(&changed).unwrap();
+        std::fs::write(&changed, b"replacement").unwrap();
+        unchanged_stamp.remove_if_unchanged(&unchanged);
+        changed_stamp.remove_if_unchanged(&changed);
+        assert!(!unchanged.exists());
+        assert_eq!(std::fs::read(&changed).unwrap(), b"replacement");
     }
 
     /// Recovering again from an autosave whose session was saved since (one kept to place a take
