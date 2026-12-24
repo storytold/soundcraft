@@ -83,6 +83,9 @@ impl MediaCatalog {
 
 /// Searches the Media Folders off the UI thread.
 pub fn start(app: &mut SoundApp, ctx: &egui::Context) {
+    if crate::bounce::refuses_session_switch(app) {
+        return;
+    }
     let refresh = match Refresh::new(&app.engine) {
         Ok(refresh) => refresh,
         Err(e) => {
@@ -110,6 +113,9 @@ pub fn start(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Takes in a finished search. Called once a frame from `logic`.
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
+    if app.bounce.is_some() {
+        return;
+    }
     // A search that began before the session was opened didn't look for what it is missing.
     if !app.media.scanning()
         && let Some(search) = app.media.look_for_missing.take()

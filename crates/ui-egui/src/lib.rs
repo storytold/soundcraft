@@ -813,6 +813,9 @@ pub struct SoundApp {
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
     pub quit_requested: bool,
+    pub(crate) bounce_close_pending: bool,
+    /// The held close was answered in Save Changes (Don't Save): it quits without asking again.
+    pub(crate) bounce_close_decided: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
     /// Where playback started, was moved to or came round to: an automation pass writes nothing before it.

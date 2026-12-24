@@ -155,6 +155,8 @@ impl SoundApp {
             sim: None,
             record_hint: None,
             quit_requested: false,
+            bounce_close_pending: false,
+            bounce_close_decided: false,
             arrange_request: false,
             write_start: 0,
             touched: std::collections::HashSet::new(),

@@ -162,6 +162,9 @@ impl SoundApp {
     /// its answer quits the app.
     pub fn close_path(&mut self, ctx: &egui::Context) {
         embed::logic(ctx, || {
+            if crate::bounce::defer_close(self) {
+                return CloseDecision::Hold;
+            }
             if self.quit_requested || !crate::dialogs::ask_to_save(self, "app.quit", &serde_json::json!({})) {
                 CloseDecision::Close
             } else {
