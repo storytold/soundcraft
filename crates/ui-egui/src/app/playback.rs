@@ -109,6 +109,7 @@ impl SoundApp {
                     None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
                 }
                 p.locate(at);
+                self.midi_playhead.located();
             }
             if let Some(sim) = &mut self.sim {
                 sim.0 = at;

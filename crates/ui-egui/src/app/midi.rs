@@ -237,6 +237,13 @@ impl PassPlayhead {
         self.last = Some(now);
         self.looped.filter(|_| self.ahead).map_or(now, |l| l.end)
     }
+
+    /// The playhead was moved: where it goes on, even further back, is no new round, and the engine puts
+    /// no mark in the take any more for one it went round before.
+    pub(crate) fn located(&mut self) {
+        self.last = None;
+        self.ahead = false;
+    }
 }
 
 /// Whether the end of a record pass waits for the audio engine's answer: there is an engine
@@ -356,6 +363,14 @@ mod tests {
         }
         let release = |t: &mut Vec<RecordedMidi>| t.extend([entry(on_loop.end, RecordedMidi::WRAP), entry(71_000, 0x80)]);
         assert_eq!(noted.collect(&mut take, release, || 72_000), 72_000);
+        // The user goes back inside the loop, and once more just after it went round.
+        for back in [55_000, 60_000] {
+            noted.located();
+            for at in [back, back + 1_000] {
+                assert_eq!(noted.collect(&mut take, |_| (), || at), at, "a jump is no round");
+            }
+            assert_eq!(noted.collect(&mut take, |_| (), || 48_500), on_loop.end);
+        }
     }
 
     #[test]
