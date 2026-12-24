@@ -1,7 +1,10 @@
 use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
-use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
+use super::live_midi::{
+    AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, instrument_live_while_stopped,
+    midi_thru,
+};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::send_automation::{Clock, SignalAge};
@@ -134,6 +137,16 @@ pub(crate) struct Strip {
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
     pub(crate) muted: bool,
+    /// The track's Mute lane silenced every frame of the last block (its audio and its
+    /// pre-fader tap), though `muted` stays false: nothing of the strip reached a bus.
+    pub(crate) mute_gated: bool,
+    /// While the engine runs only for hosted instruments: this strip is on such an instrument's
+    /// route (its own track, or an aux or folder reading a bus it feeds). Set every block then.
+    pub(crate) on_instrument_route: bool,
+    /// The last block left this strip silent off an instrument's route.
+    pub(crate) silenced: bool,
+    /// What muted this strip on an instrument's route in the last block, if anything.
+    pub(crate) route_muted: RouteMute,
     /// Reads the track's lanes at the time of the sound its fader gets in this block.
     pub(crate) clock: Clock,
     pub(crate) gr: f32,
@@ -308,6 +321,10 @@ impl Strip {
             restore_controllers: false,
             clips_played: false,
             muted: false,
+            mute_gated: false,
+            on_instrument_route: false,
+            silenced: false,
+            route_muted: RouteMute::Open,
             clock: Clock::from(0),
             gr: 0.0,
             fader_db: None,
@@ -413,6 +430,8 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) audition: &'a [Audition],
     pub(crate) audition_lost: bool,
     pub(crate) monitor_only: bool,
+    /// Stopped and kept running only for hosted instruments ([`crate::MixEngine::instruments_only`]).
+    pub(crate) instruments_only: bool,
     pub(crate) recording: bool,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
@@ -445,7 +464,20 @@ impl ArmedInput {
     }
 }
 
-/// The block being rendered: where it starts, its length, and whether the solo mutes the strip it is for.
+/// What closed a strip's route while the stopped engine runs for hosted instruments.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RouteMute {
+    /// Not muted (or not on an instrument's route).
+    Open,
+    /// Its own mute, solo or a VCA's: the fader is down and its post-fader sends are skipped;
+    /// its pre-fader sends keep sending.
+    Fader,
+    /// Its Mute lane closed the whole block: the audio after the fader is silenced and no send
+    /// is skipped; its pre-fader sends keep sending.
+    Lane,
+}
+
+/// The block being rendered: where it starts, its length, and whether any track is soloed.
 #[derive(Clone, Copy)]
 pub(crate) struct Block {
     pub(crate) pos: Samples,
@@ -648,18 +680,26 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 *x = 0.5 * (*x + *y);
             }
         }
-        if contain_failure(inst, &mut strip.buf, frames) {
+        let processing_failed = inst.plugin.processing_failed();
+        if processing_failed {
+            zero_buf(&mut strip.buf, frames);
+            inst.failed = true;
+        }
+        if processing_failed || contain_failure(inst, &mut strip.buf, frames) {
             strip.failures.record(INSTRUMENT_SLOT);
         }
         // After an audition's tail, a stopped track goes on rendering while its instrument, or the
         // inserts and auxes after it, are still heard, so a long release rings out instead of
         // freezing where it was cut and sounding again with the next audition. When that ends,
-        // this block is faded out and the instrument reset.
+        // this block is faded out and the instrument reset. A hosted instrument that stays live
+        // while stopped is exempt: what is still sounding can be a key held on its own keyboard,
+        // which this host never sees, and the continuing render already lets it decay naturally.
         if strip.live.auditioning() {
             let peak = loudest(&strip.buf, frames);
             let sr = s.sample_rate.as_f64();
             let limits = ((sr * AUDITION_QUIET_SECS) as usize, (sr * AUDITION_RING_CAP_SECS) as usize);
-            if strip.live.audition_rendered(!live.monitor_only, peak, frames, limits) {
+            let audition_over = strip.live.audition_rendered(!live.monitor_only, peak, frames, limits);
+            if audition_over && !instrument_live_while_stopped(t) {
                 let step = 1.0 / frames.max(1) as f32;
                 for c in strip.buf.iter_mut() {
                     for (i, x) in c.iter_mut().take(frames).enumerate() {
@@ -724,7 +764,11 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
         apply_params(slot, ins, t, i, blk.clock(send_age).at(0));
         slot.plugin.set_transport(transport);
         slot.plugin.process(&mut strip.buf, frames);
-        if contain_failure(slot, &mut strip.buf, frames) {
+        let processing_failed = slot.plugin.processing_failed();
+        if processing_failed {
+            slot.failed = true;
+        }
+        if contain_failure(slot, &mut strip.buf, frames) || processing_failed {
             strip.failures.record(i);
             continue;
         }
@@ -775,9 +819,11 @@ pub(crate) fn mute_automation_at(t: &Track) -> Option<impl Fn(Samples) -> bool +
 /// Track mute automation gates the audio after the fader without splitting processor blocks. The
 /// pre-fader tap is taken before the mute, so pre-fader sends keep sending, as with the static mute.
 /// Keep the existing curve interpolation, first-lane and mode policy. The lane is read by the
-/// fader's clock.
+/// fader's clock. Records in `strip.mute_gated` whether it silenced the whole block.
 fn gate_mute_automation(t: &Track, strip: &mut Strip, frames: usize) {
+    let mut every_frame = false;
     if let Some(muted) = mute_automation_at(t) {
+        every_frame = frames > 0;
         for i in 0..frames {
             if muted(strip.clock.at(i)) {
                 for channel in strip.buf.iter_mut() {
@@ -785,8 +831,47 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, frames: usize) {
                         *sample = 0.0;
                     }
                 }
+            } else {
+                every_frame = false;
             }
         }
+    }
+    strip.mute_gated = every_frame;
+}
+
+/// Whether `strip` holds a working instance of `t`'s hosted instrument, one that keeps
+/// processing while stopped ([`instrument_live_while_stopped`]). A stored instrument without one
+/// (a plugin that is not installed, or one that failed) has nothing to keep running.
+pub(crate) fn hosted_instrument_working(t: &Track, strip: &Strip) -> bool {
+    instrument_live_while_stopped(t)
+        && strip.instrument.as_ref().is_some_and(|i| !i.failed && i.plugin.ready() && t.instrument.as_ref().is_some_and(|w| w.plugin == i.id))
+}
+
+/// Clear the audio history of every insert instance on the strip. Used when a stopped
+/// instruments-only route closes: inserts are skipped while the route is closed, so without this
+/// their frozen tails would reappear when it opens again.
+pub(crate) fn reset_insert_history(strip: &mut Strip) {
+    for slot in strip.plugins.iter_mut().flatten() {
+        slot.plugin.reset();
+    }
+}
+
+/// Bookkeeping for a strip that does not feed the stopped instruments-only output this block.
+/// The first such block drops what its delay compensation still holds and the history inserts
+/// would otherwise keep frozen while they are skipped.
+pub(crate) fn close_instrument_route(strip: &mut Strip) {
+    // Nothing of this strip reaches a bus, so it takes no part in a bus's signal age, and
+    // its gain-reduction meter rests.
+    strip.gr = 0.0;
+    strip.send_pre_age = SignalAge::Empty;
+    strip.send_post_age = SignalAge::Empty;
+    // What its delay compensation still holds from before would play after the silence
+    // starts: let it go. Zeros go in from now on, so once is enough.
+    if !strip.silenced {
+        strip.align.clear();
+        strip.align_pre.clear();
+        strip.out_extra.clear();
+        reset_insert_history(strip);
     }
 }
 
@@ -812,7 +897,31 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     let mut ends_on_input = false;
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
+    // Kept running only for hosted instruments: a strip off their route is silent, its inserts
+    // too (a generator there must not start sounding because an instrument was loaded).
+    let mut silent = live.instruments_only && !strip.on_instrument_route;
+    if silent {
+        // Live notes left from before (monitoring stopped, or the instrument went away) end
+        // here: nothing else would release them, and they would keep the track sounding. Live
+        // controllers (a bend, a mod wheel) are let go as when a track stops playing live input,
+        // so the next block that runs the instrument sets them again from the clips; without
+        // that a bend would still be on it when the track is armed again.
+        if strip.live.touched() {
+            match &mut strip.instrument {
+                Some(i) => {
+                    i.plugin.all_notes_off();
+                    if strip.live.release(i.plugin.as_mut()) {
+                        strip.restore_controllers = true;
+                    }
+                }
+                None => strip.live.clear(),
+            }
+        }
+        close_instrument_route(strip);
+    }
+    strip.silenced = silent;
     match t.kind {
+        _ if silent => {}
         // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
         TrackKind::Audio
             if !live.input.is_empty()
@@ -845,19 +954,37 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         // The strip is already zeroed.
         TrackKind::Audio if t.mixer.record_arm && live.armed_input == ArmedInput::Input => {}
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
-        // doing so, to release its notes), and one the editor auditions a note on.
+        // doing so, to release its notes), one the editor auditions a note on, and a hosted
+        // instrument whose own keyboard plays and whose editor responds (#1600). The clips stay
+        // silent either way.
         TrackKind::Instrument | TrackKind::Midi
             if live.monitor_only
                 && !midi_thru(t)
                 && !strip.live.touched()
                 && !strip.live.auditioning()
-                && !live.audition.iter().any(|a| a.track == t.id) => {}
+                && !live.audition.iter().any(|a| a.track == t.id)
+                && !instrument_live_while_stopped(t) => {}
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
         }
         TrackKind::Instrument | TrackKind::Midi => render_instrument(s, t, strip, live, blk, &transport),
         _ => {}
+    }
+    // Route eligibility was computed before the instrument ran. If it failed in this block,
+    // close the route now too: an insert must not refill the cleared buffer or send it onward
+    // for one more block. A successfully silent instrument is not a failure and leaves the
+    // inserts and routing active.
+    if !silent
+        && live.instruments_only
+        && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi)
+        && strip.instrument.as_ref().is_some_and(|i| i.failed)
+    {
+        zero_buf(&mut strip.buf, frames);
+        strip.on_instrument_route = false;
+        silent = true;
+        close_instrument_route(strip);
+        strip.silenced = true;
     }
     strip.listening = ends_on_input;
     let trim = db_to_gain(t.mixer.trim_db) * if t.mixer.phase_invert { -1.0 } else { 1.0 };
@@ -866,9 +993,14 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             c.iter_mut().take(frames).for_each(|x| *x *= trim);
         }
     }
-    run_inserts(t, strip, blk, &transport, input_age);
-    if strip.live.auditioning() {
-        strip.live.hear(loudest(&strip.buf, frames));
+    if silent {
+        // The delay compensation stays as it is, so nothing shifts when monitoring starts.
+        note_insert_latency(t, strip, blk, input_age);
+    } else {
+        run_inserts(t, strip, blk, &transport, input_age);
+        if strip.live.auditioning() {
+            strip.live.hear(loudest(&strip.buf, frames));
+        }
     }
     strip.muted = t.mixer.mute || soloed_out;
     if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {

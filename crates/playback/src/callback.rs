@@ -6,7 +6,7 @@ use super::{
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
 use soundcraft_dsp::offline::LiveKernel;
-use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
+use soundcraft_mix::{INSTRUMENT_SLOT, LiveMidi, instrument_live_while_stopped, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
 use std::sync::{Mutex, TryLockError, Weak};
 
@@ -155,7 +155,7 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
-    fn new(
+    pub(crate) fn new(
         session: Arc<Session>,
         instances: Vec<PreparedInstance>,
         failed: Vec<(TrackId, usize)>,
@@ -202,6 +202,9 @@ pub(crate) struct AudioState {
     /// the next frame out, and the frames. The last one is the frame before `next`.
     pub(crate) pending_len: usize,
     read: f64,
+    /// The previous callback's output was the stopped instruments-only mode. A change either way
+    /// invalidates frames rendered under the previous monitoring decision.
+    instruments_only_output: bool,
     line: line::Line,
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
@@ -317,6 +320,23 @@ fn new_engine(sr: f32) -> MixEngine {
     m
 }
 
+/// The plugin id of a track's hosted instrument when that instrument is eligible to keep the
+/// stopped engine running.
+fn live_instrument_id(t: &soundcraft_model::Track) -> Option<&str> {
+    instrument_live_while_stopped(t).then(|| t.instrument.as_ref().map(|i| i.plugin.as_str())).flatten()
+}
+
+/// Whether the session change retires a hosted instrument that was eligible in `old`: its track
+/// or instrument went away, it became ineligible, or another plugin took the slot. A same-plugin
+/// state replacement keeps the same id here; it is caught through its prepared instance or its
+/// failed replacement instead.
+fn retires_live_instrument(old: &Session, new: &Session) -> bool {
+    old.tracks.iter().any(|t| {
+        let Some(id) = live_instrument_id(t) else { return false };
+        !new.tracks.iter().any(|n| n.id == t.id && live_instrument_id(n) == Some(id))
+    })
+}
+
 impl AudioState {
     pub(crate) fn new(
         rx: Receiver<Cmd>,
@@ -352,6 +372,7 @@ impl AudioState {
             pending: vec![vec![0.0; BLOCK]; nch],
             pending_len: 0,
             read: 0.0,
+            instruments_only_output: false,
             line: line::Line::new(nch),
             device_rate,
             input: None,
@@ -464,6 +485,7 @@ impl AudioState {
                 #[cfg(test)]
                 Cmd::Session(s, instances, auditions) => {
                     changed = true;
+                    let instrument_retired = instances.iter().any(|p| p.slot == INSTRUMENT_SLOT) || retires_live_instrument(&self.session, &s);
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
                         self.mix.set_auditions(old.auditions());
@@ -485,6 +507,9 @@ impl AudioState {
                     }
                     self.fold = fold_gains(&s);
                     let old = std::mem::replace(&mut self.session, s);
+                    if instrument_retired && self.instruments_only_output {
+                        self.drop_waiting();
+                    }
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
                     }
@@ -566,6 +591,9 @@ impl AudioState {
 
     fn install_publication(&mut self, publication: &mut Publication) {
         let Some(session) = publication.session.take() else { return };
+        let instrument_retired = publication.instances.iter().any(|p| p.slot == INSTRUMENT_SLOT)
+            || publication.failed.iter().any(|(_, slot)| *slot == INSTRUMENT_SLOT)
+            || retires_live_instrument(&self.session, &session);
         let rate_changed = (session.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5;
         let layout_changed = session.main_format() != self.session.main_format();
         // Put displaced resources in the control-owned slot *before* any plugin call.
@@ -594,6 +622,11 @@ impl AudioState {
             self.mix.set_auditions(a);
         }
         publication.retired = self.mix.take_retired();
+        if instrument_retired && self.instruments_only_output {
+            // Frames already rendered by the retired instrument are not part of the
+            // stopped output any more, even when another instrument keeps it awake.
+            self.drop_waiting();
+        }
         self.unsent.forget(&publication.gone);
         self.forget_shared.extend_from_slice(&publication.gone);
         self.forget_meters();
@@ -1200,8 +1233,27 @@ impl AudioState {
             self.input_unread = !self.input.as_ref().is_none_or(|ring| ring.keep_latest(session_frames, session_rate));
         }
         let monitoring = midi_live || auditioning || audio_monitoring;
-        if !self.playing && !monitoring {
+        // A working hosted instrument keeps the stopped engine running too, so its own keyboard
+        // plays and its editor responds (#1600). With nothing monitored only those instruments
+        // sound then, not the rest of the monitor mix.
+        let instruments = !self.playing && !monitoring && self.mix.hosted_instrument_live(&self.session);
+        self.mix.instruments_only = instruments;
+        let instruments_only_output = !self.playing && instruments;
+        let was_instruments_only_output = self.instruments_only_output;
+        if instruments_only_output != was_instruments_only_output {
+            // Frames still queued were rendered under the previous output mode. They are not
+            // part of the one that starts here.
+            self.drop_waiting();
+        }
+        self.instruments_only_output = instruments_only_output;
+        let awake = monitoring || instruments;
+        if !self.playing && !awake {
             self.drop_midi();
+            if was_instruments_only_output {
+                // The routes kept alive for the last hosted instrument close without another
+                // render: clear their insert history before the callback goes idle.
+                self.mix.close_instrument_routes(&self.session);
+            }
             // Tracks that were hearing their input drop what their delay compensation still
             // holds of it, so monitoring that starts again does not replay it; others keep theirs.
             self.mix.forget_live_input();
@@ -1225,8 +1277,8 @@ impl AudioState {
             self.drop_midi();
         }
         for (i, frame) in out.chunks_mut(channels).enumerate() {
-            self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), monitoring);
-            let sounding = self.playing || monitoring;
+            self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), awake);
+            let sounding = self.playing || awake;
             if sounding {
                 self.line.aim(self.read, step, ahead);
                 self.read += step;

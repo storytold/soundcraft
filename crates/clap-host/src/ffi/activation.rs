@@ -45,6 +45,9 @@ pub(crate) struct Activation {
     taken: AtomicBool,
     pub(super) active: AtomicBool,
     pub(super) processing: AtomicBool,
+    /// `start_processing` refused. Sticky until a host reset or reactivation, so the processor is
+    /// not called again in the meantime.
+    pub(super) processing_failed: AtomicBool,
     /// The owner deactivated the plugin or a restart failed, until it is activated again. Unlike
     /// `active`, an ordinary restart leaves this alone.
     pub(super) off: AtomicBool,
@@ -107,6 +110,7 @@ impl Turn {
             return Err(ClapError::Process("activate failed".into()));
         }
         self.0.activation.active.store(true, Ordering::Relaxed);
+        self.0.activation.processing_failed.store(false, Ordering::Relaxed);
         self.0.activation.off.store(false, Ordering::Relaxed);
         Ok(())
     }

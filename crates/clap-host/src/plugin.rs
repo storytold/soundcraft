@@ -328,6 +328,14 @@ impl Plugin for ClapPlugin {
         self.latency = self.inst.latency() as usize;
     }
 
+    fn ready(&self) -> bool {
+        self.max_block != 0 && self.inst.is_active() && !self.inst.processing_failed()
+    }
+
+    fn processing_failed(&self) -> bool {
+        self.inst.processing_failed()
+    }
+
     fn set_offline(&mut self, offline: bool) {
         // A short offline render cannot defer part of its initial parameter map to another
         // block: there may be no next block. Before prepare, reserve enough for every listed
@@ -389,7 +397,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        if self.max_block == 0 {
+        if self.max_block == 0 || self.inst.processing_failed() {
             return;
         }
         let ch = self.channels.min(io.len());

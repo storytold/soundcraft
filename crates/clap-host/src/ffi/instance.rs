@@ -354,6 +354,11 @@ impl Instance {
         self.state.activation.active.load(Ordering::Relaxed)
     }
 
+    /// Whether `start_processing` refused since the last reset or activation.
+    pub fn processing_failed(&self) -> bool {
+        self.state.activation.processing_failed.load(Ordering::Relaxed)
+    }
+
     /// The plugin stays inactive until something activates it: this is not just a restart under way.
     pub fn is_off(&self) -> bool {
         self.state.activation.off.load(Ordering::Relaxed)
@@ -395,6 +400,8 @@ impl Instance {
 
     /// During a turn of this thread's.
     fn reset_now(&mut self) {
+        // A host reset is also the retry point for a processor that refused to start.
+        self.state.activation.processing_failed.store(false, Ordering::Relaxed);
         if self.is_active()
             && let Some(f) = self.vt().reset
         {
@@ -421,6 +428,9 @@ impl Instance {
         if self.state.activation.reset_wanted.swap(false, Ordering::Relaxed) {
             self.reset_now();
         }
+        if self.processing_failed() {
+            return Err(ClapError::Process("start_processing failed".into()));
+        }
         if !self.state.activation.processing.load(Ordering::Relaxed) {
             let ok = match self.vt().start_processing {
                 // SAFETY: valid, active instance.
@@ -428,6 +438,7 @@ impl Instance {
                 None => true,
             };
             if !ok {
+                self.state.activation.processing_failed.store(true, Ordering::Relaxed);
                 return Err(ClapError::Process("start_processing failed".into()));
             }
             self.state.activation.processing.store(true, Ordering::Relaxed);
