@@ -91,7 +91,7 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         let move_id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
         let mut moving = ui.data(|d| d.get_temp::<MoveState>(move_id)).unwrap_or_default();
         moving.split |= change.what == "move" && moving.start.is_some() && app.engine.merge_key() != Some(merge.as_str());
-        let stored = [Some(band.freq), band.gain].map(|id| id.map_or(0.0, &value));
+        let stored = [Some(band.freq), band.gain].map(|id| id.map_or(0.0, value));
         let returned = change.what == "move" && change.ends && moving.start.is_some_and(|start| change.lands_at(band, stored, start));
         if (escaped || returned) && !moving.split {
             let selection = app.engine.session().edit.selection;
