@@ -96,6 +96,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.audio_load", "Audio Load", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
+    ("ui.shortcut", "Set Keyboard Shortcut", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
@@ -490,8 +491,8 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let (enabled, checked) = item_state(app, &n.path, id.as_deref());
     let label = live_label(app, id.as_deref()).unwrap_or_else(|| crate::localization::text(&n.label).to_string());
     let label = if checked { format!("✔ {label}") } else { label };
-    let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or("");
-    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
+    let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or_default();
+    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(&shortcut, ui.ctx().os().is_mac()));
     let response = ui.add_enabled(enabled, btn);
     let response = if says_not_available_yet(&n.path, id.as_deref()) {
         response.on_disabled_hover_text(crate::localization::text("Not available yet."))
@@ -584,6 +585,21 @@ fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'stati
     command
         .or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
         .or_else(|| unavailable_solo_mode(path).then_some((path, SOLO_MODE_UNAVAILABLE)))
+}
+
+/// What is missing for engine command `id`, which [`NOT_IMPLEMENTED`] lists.
+pub(crate) fn not_implemented(id: &str) -> Option<&'static str> {
+    NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| *why)
+}
+
+/// The `window.*` command that opens the window of engine command `id`, when only its menu item opens one: the engine
+/// command, run by itself, returns the window's state (or, for Beat Analysis, runs without its window). Found by the
+/// menu item's path, the command's menu and label; Beat Analysis is "Event > Beat Detective" in the menu.
+pub(crate) fn window_command_of(id: &str) -> Option<&'static str> {
+    let command = soundcraft_engine::find_command(id)?;
+    let path =
+        if id == "event.beat_detective" { "Event > Beat Detective".to_owned() } else { format!("{} > {}", command.menu.join(" > "), command.label) };
+    MENU_WINDOWS.iter().find(|(p, w)| *p == path && w.starts_with("window.") && *w != id).map(|(_, w)| *w)
 }
 
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
@@ -705,7 +721,7 @@ fn unavailable_solo_mode(path: &str) -> bool {
 }
 
 /// Parameters implied by the menu item a command was reached through.
-fn params_for(path: &str, id: &str) -> Value {
+pub(crate) fn params_for(path: &str, id: &str) -> Value {
     let leaf = path.rsplit(" > ").next().unwrap_or("");
     match id {
         "view.ruler" => json!({"ruler": ruler_id(leaf)}),
@@ -761,7 +777,7 @@ fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
 }
 
 /// Menu items that open a SoundCraft window when clicked (programmatic calls still run the command).
-const MENU_WINDOWS: &[(&str, &str)] = &[
+pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
     ("File > Import > Session Data...", "file.import_aaf"),
     ("Setup > Hardware...", "window.playback_engine"),
@@ -779,9 +795,9 @@ const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Event > Step Sequencer", "window.step_grid"),
 ];
 
-/// The shortcut of an engine or window command.
-pub fn shortcut_for(id: &str) -> Option<&'static str> {
-    soundcraft_engine::find_command(id).map_or_else(|| UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
+/// The shortcut an engine or window command has now: the one the person set, else its default.
+pub fn shortcut_for(id: &str) -> Option<String> {
+    crate::keymap::shortcut_of(id)
 }
 
 pub(crate) fn track_activation_label(session: &Session, targets: impl IntoIterator<Item = TrackId>) -> &'static str {
@@ -869,59 +885,65 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
-    if id == CLIP_GAIN_DIALOG_COMMAND {
-        let _ = invoke_clip_gain_dialog(app);
-        return;
-    }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
-    if id == "track.playlist_delete_unused" {
-        crate::dialogs::delete_playlists::say_none(app);
-        return;
-    }
-    // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
-    if id == "ui.new_tracks_dialog" {
-        let _ = app.dialogs.open_for_command(&app.engine, "track.new");
-        return;
-    }
-    if id == "ui.bounce_dialog" {
-        let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
-        return;
-    }
-    if id == "view.zoom_toggle" {
-        // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
-        crate::edit_window::zoom_toggle_to_track_area(app);
+    if menu_only(app, id) {
         return;
     }
     let params = params_for(path, id);
     let _ = crate::dialogs::run_or_ask(app, id, params);
 }
 
-/// Keyboard shortcut for a dialog command, or one that would close a modified session: open its
-/// dialog. Returns true when handled; false for a command that must wait for the take being recorded.
+/// What a menu item does that [`SoundApp::run`] cannot do for it, for a shortcut the person gave its command as well.
+/// Returns true when handled.
+fn menu_only(app: &mut SoundApp, id: &str) -> bool {
+    match id {
+        CLIP_GAIN_DIALOG_COMMAND => {
+            let _ = invoke_clip_gain_dialog(app);
+        }
+        // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
+        "ui.new_tracks_dialog" => {
+            let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+        }
+        "ui.bounce_dialog" => {
+            let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
+        }
+        "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
+        // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
+        "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
+        _ => return false,
+    }
+    true
+}
+
+/// Keyboard shortcut for a dialog command, one that would close a modified session, or one only its menu item can do:
+/// open its dialog, or do it. Returns true when handled, also when the command must wait for the take being recorded.
 pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
+    // Keys saved for one of these before it was refused (or typed into the state): the menu item says it is not available.
+    if let Some(why) = not_implemented(id) {
+        app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = id, why = crate::localization::text(why));
+        return true;
+    }
+    // The command of an item that opens a window does so from the window command, as the menu item does.
+    if let Some(window) = window_command_of(id) {
+        let _ = app.run(window, json!({"value": true}));
+        return true;
+    }
     if id == "file.import_aaf" {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
     }
-    // A command that waits for the take is greyed out in its menu; its shortcut runs it so the engine refuses it
-    // with the reason, and never reaches the save question, which would stop the take.
-    if app.engine.blocked_while_recording(id) {
-        return false;
-    }
-    if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
+    // A command that waits for the take is greyed out in its menu; its shortcut has the engine refuse it with the
+    // reason, and never reaches a dialog or the save question, which would stop the take.
+    if refuse_while_recording(app, id).is_some() {
         return true;
     }
-    if id == "track.playlist_delete_unused" {
-        crate::dialogs::delete_playlists::say_none(app);
-        return true;
-    }
-    crate::dialogs::ask_to_save(app, id, &json!({}))
+    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || menu_only(app, id) || crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
-fn wants_dialog(id: &str) -> bool {
+pub(crate) fn wants_dialog(id: &str) -> bool {
     DIALOG_COMMANDS.contains(&id) || id == "file.score_setup" || crate::dialogs::takes_path(id)
 }
 
@@ -957,10 +979,13 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
-/// The commands that are kept beside the window they act on: a plugin's window, and the Video window. `None` for
-/// any other id.
+/// The commands that are kept beside the window they act on: a plugin's window, the Video window, and Keyboard
+/// Shortcuts with `ui.shortcut`. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    crate::plugin_windows::command(app, id, p).or_else(|| crate::video_window::command(app, id, p))
+    crate::plugin_windows::command(app, id, p)
+        .or_else(|| crate::video_window::command(app, id, p))
+        .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
+        .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
 }
 
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
@@ -1121,7 +1146,6 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             result
         }
         "window.io_setup" => toggle(&mut app.ui.show_io_setup),
-        "window.shortcuts" => toggle(&mut app.ui.show_shortcuts),
         "window.color_palette" => toggle(&mut app.ui.show_color_palette),
         "window.color_palette_hold" => {
             let was = app.ui.color_palette_hold;
@@ -1312,8 +1336,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                     }
                 }
                 match serde_json::from_value::<crate::UiState>(cur) {
-                    Ok(ns) => {
-                        if let Err(error) = crate::docking::validate(&ns.docking).and_then(|()| crate::docking::validate_mix(&ns.mix_docking)) {
+                    Ok(mut ns) => {
+                        if let Err(error) = crate::docking::validate(&ns.docking)
+                            .and_then(|()| crate::docking::validate_mix(&ns.mix_docking))
+                            .and_then(|()| crate::panels::keyboard_shortcuts::check_state(app, &mut ns, p.get("shortcuts").is_some()))
+                        {
                             return Some(Err(error));
                         }
                         #[cfg(any(unix, windows))]
@@ -1321,7 +1348,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                             if let Err(error) = ns.media_catalog.validate() {
                                 return Some(Err(error.to_string()));
                             }
-                            app.engine.media_catalog = ns.media_catalog.clone();
+                            app.engine.set_media_catalog(ns.media_catalog.clone());
                             app.media.forget();
                         }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
@@ -1329,7 +1356,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         // The palette's Hold and what it colours aren't saved with the settings, so the round trip
                         // drops them; keep them across the patch.
                         let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
-                        app.ui = ns;
+                        crate::panels::keyboard_shortcuts::put_state(app, ns, p.get("shortcuts").is_some());
                         (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
@@ -1623,6 +1650,23 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(!app.engine.is_dirty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A change saved for the engine twin of a window command (the keys were given before they were refused) opens the
+    /// window, as the menu item does; one for a command whose feature is not built says so and runs nothing.
+    #[test]
+    fn keys_saved_for_a_windows_twin_open_the_window_and_for_an_unbuilt_feature_say_so() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert!(!app.ui.show_playback_engine && !app.ui.show_time_ops && !app.ui.show_beat_detective);
+        for id in ["setup.hardware", "event.time_ops_window", "event.beat_detective"] {
+            assert!(invoke_shortcut_dialog(&mut app, id), "{id}");
+        }
+        assert!(app.ui.show_playback_engine && app.ui.show_time_ops && app.ui.show_beat_detective);
+
+        let before = app.engine.session().edit.flag("options.midi_live_mode");
+        assert!(invoke_shortcut_dialog(&mut app, "options.midi_live_mode"));
+        assert!(app.ui.status.contains("isn't available yet"), "{}", app.ui.status);
+        assert_eq!(app.engine.session().edit.flag("options.midi_live_mode"), before, "nothing ran");
     }
 
     #[test]
