@@ -1561,6 +1561,20 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
     assert!(compared > 5, "the sweep compares the built-in effects ({compared} pass the fixture through)");
 }
 
+/// The input goes on at `level`, a callback of `frames` before each callback, until the monitor
+/// starts (it waits for a reserve first): the first callback that is not silent.
+fn first_heard(st: &mut AudioState, ring: &record::InputRing, level: f32, frames: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; frames * 2];
+    for _ in 0..32 {
+        ring.push(&vec![level; frames]);
+        st.fill(&mut out, 2);
+        if out.iter().any(|x| x.abs() > 1e-6) {
+            return out;
+        }
+    }
+    panic!("the input is never heard");
+}
+
 #[test]
 fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
     use soundcraft_model::{ChannelFormat, TrackKind};
@@ -1584,15 +1598,17 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
     let mut out = vec![0.0f32; 4096];
     st.fill(&mut out, 2);
     assert!(!shared.playing.load(Ordering::Relaxed));
-    ring.push(&[0.5; 4096]);
+    // The input keeps coming: fewer than three blocks are not enough to start reading from.
+    for _ in 0..3 {
+        ring.push(&[0.5; 4096]);
+    }
     st.fill(&mut out, 2);
     assert!(out.iter().all(|x| x.abs() < 1e-6), "armed alone: the input is not heard (#42)");
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_none_or(|m| m.peak[0] < 1e-6), "nor metered");
     let mut s = (*st.session).clone();
     s.track_mut(t).unwrap().mixer.input_monitor = true;
     tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
-    ring.push(&[0.1; 4096]);
-    st.fill(&mut out, 2);
+    let out = first_heard(&mut st, &ring, 0.1, 2048);
     assert!(out.iter().any(|x| x.abs() > 0.05), "input-monitored: the input is heard");
     assert!(out.iter().all(|x| x.abs() < 0.2), "fresh input only: the unmonitored 0.5 was dropped, not queued");
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_some_and(|m| m.peak[0] > 0.05), "and metered");
@@ -1620,9 +1636,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
     let ring = record::InputRing::new(1, 48_000);
     tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
-    let mut out = vec![0.0f32; 4096];
-    ring.push(&[0.5; 4096]);
-    st.fill(&mut out, 2);
+    let out = first_heard(&mut st, &ring, 0.5, 2048);
     assert!(!shared.playing.load(Ordering::Relaxed));
     assert!(out.iter().any(|x| x.abs() > 0.1), "armed, option on: the input is heard");
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_some_and(|m| m.peak[0] > 0.1), "and metered");
@@ -1649,9 +1663,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
     let ring = record::InputRing::new(1, 48_000);
     tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
-    let mut out = vec![0.0f32; 768 * 2];
-    ring.push(&[0.5; 4096]);
-    st.fill(&mut out, 2);
+    let mut out = first_heard(&mut st, &ring, 0.5, 768);
     assert!(out.iter().any(|x| x.abs() > 0.3), "monitored: the input is heard");
     let mut off = (*st.session).clone();
     off.track_mut(t).unwrap().mixer.input_monitor = false;
@@ -1660,15 +1672,13 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
     assert!(out.iter().all(|x| x.abs() < 1e-6), "unmonitored: silence");
     off.track_mut(t).unwrap().mixer.input_monitor = true;
     tx.send(Cmd::Session(Arc::new(off), Vec::new(), None)).unwrap();
-    ring.push(&[0.1; 4096]);
-    st.fill(&mut out, 2);
+    let out = first_heard(&mut st, &ring, 0.1, 768);
     assert!(out.iter().any(|x| x.abs() > 0.05), "monitored again: the input is heard");
     assert!(out.iter().all(|x| x.abs() < 0.2), "and only the fresh input, not the 0.5 rendered before");
 }
 
-/// Input the device queued while nothing read it (after the last clear while stopped, or past a
-/// clear skipped because the device held the lock) is dropped when monitoring turns on: only the
-/// newest callback's worth is heard, not the older input in front of it.
+/// Input the device queued while nothing read it is dropped when monitoring turns on: only the
+/// newest is heard, not the older input in front of it.
 #[test]
 fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
     use soundcraft_model::{ChannelFormat, TrackKind};
@@ -1690,13 +1700,13 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
     let mut out = vec![0.0f32; 2048 * 2];
     st.fill(&mut out, 2);
     assert!(out.iter().all(|x| x.abs() < 1e-6), "unmonitored: silence");
-    // The device goes on queuing input after that callback's clear: older input, then the newest.
+    // The device goes on queuing input after that callback: older input, then the newest.
     ring.push(&[0.5; 8192]);
     ring.push(&[0.1; 2048]);
     let mut on = (*st.session).clone();
     on.track_mut(t).unwrap().mixer.input_monitor = true;
     tx.send(Cmd::Session(Arc::new(on), Vec::new(), None)).unwrap();
-    st.fill(&mut out, 2);
+    let out = first_heard(&mut st, &ring, 0.1, 2048);
     assert!(out.iter().any(|x| x.abs() > 0.05), "monitored: the input is heard");
     assert!(out.iter().all(|x| x.abs() < 0.2), "only the newest input, not the 0.5 queued before it");
 }
@@ -1726,9 +1736,9 @@ fn monitor_session(
     (st, tx, ring, s, t)
 }
 
-/// In a session at twice the device rate, monitoring that starts again keeps a whole callback of
-/// the newest input: the callback's device frames are counted in session frames before trimming,
-/// so the input lasts to the end of the callback instead of running out halfway.
+/// In a session at twice the device rate, monitoring that starts again starts on enough of the
+/// newest input: the callback's device frames are counted in session frames, so the input lasts
+/// to the end of the callback instead of running out halfway.
 #[test]
 fn monitoring_turned_on_in_a_mixed_rate_session_keeps_a_whole_callback_of_input() {
     let (mut st, tx, ring, mut s, t) = monitor_session(96_000, 48_000);
@@ -1738,7 +1748,7 @@ fn monitoring_turned_on_in_a_mixed_rate_session_keeps_a_whole_callback_of_input(
     ring.push(&[0.1; 1024]);
     s.track_mut(t).unwrap().mixer.input_monitor = true;
     tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
-    st.fill(&mut out, 2);
+    let out = first_heard(&mut st, &ring, 0.1, 512);
     let left: Vec<f32> = out.iter().step_by(2).copied().collect();
     assert!(left.iter().all(|x| *x < 0.2), "only the newest input, not the 0.5 queued before it");
     // The last frame or two read past the newest input: interpolation needs the frame after it.
@@ -1752,19 +1762,37 @@ fn monitoring_turned_on_in_a_mixed_rate_session_goes_on_into_the_next_callback()
     let (mut st, tx, ring, mut s, t) = monitor_session(96_000, 48_000);
     let mut out = vec![0.0f32; 512 * 2];
     st.fill(&mut out, 2);
-    ring.push(&[0.1; 4096]);
+    ring.push(&[0.5; 512]);
     s.track_mut(t).unwrap().mixer.input_monitor = true;
     tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
-    st.fill(&mut out, 2);
-    ring.push(&[0.1; 512]);
-    st.fill(&mut out, 2);
-    // The ring holds a frame back to interpolate with, so one is missing at the end of the first callback.
-    let missing = out.iter().step_by(2).filter(|x| **x < 0.04).count();
-    assert!(missing <= 2, "{missing} frames of the second callback are without input");
+    first_heard(&mut st, &ring, 0.1, 512);
+    for callback in 2..10 {
+        ring.push(&[0.1; 512]);
+        st.fill(&mut out, 2);
+        let missing = out.iter().step_by(2).filter(|x| **x < 0.04).count();
+        assert_eq!(missing, 0, "frames of callback {callback} are without input");
+    }
 }
 
-/// When stale input cannot be trimmed because the device holds the ring's lock, the monitor reads
-/// silence, not the stale frames; once trimming succeeds only the newest input is heard.
+/// A device callback longer than the output's scratch buffer (8192 frames) is filled in parts, with
+/// no input arriving between them: monitoring starts once there is enough for all of them, not for
+/// the first, and does not run dry in the last.
+#[test]
+fn monitoring_lasts_through_a_device_callback_filled_in_parts() {
+    let (mut st, tx, ring, mut s, t) = monitor_session(48_000, 48_000);
+    s.track_mut(t).unwrap().mixer.input_monitor = true;
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    let mut out = vec![0.0f32; 2 * 3 * 8192];
+    for _ in 0..6 {
+        (0..3 * 8192 / 512).for_each(|_| ring.push(&[0.5; 512]));
+        out.chunks_mut(2 * 8192).for_each(|part| st.fill_part(part, 2, 3 * 8192));
+    }
+    assert!(out.iter().all(|x| x.abs() > 0.1), "the input is heard to the end of the callback");
+    assert_eq!(ring.underruns(), 0);
+}
+
+/// Stale input is dropped before the first read, whatever the input callback is doing: the monitor
+/// reads silence, not the stale frames; once enough new input is there only that is heard.
 #[test]
 fn monitor_input_is_silent_until_stale_input_is_trimmed() {
     let (mut st, tx, ring, mut s, t) = monitor_session(48_000, 48_000);
@@ -1773,12 +1801,9 @@ fn monitor_input_is_silent_until_stale_input_is_trimmed() {
     ring.push(&[0.5; 4096]);
     s.track_mut(t).unwrap().mixer.input_monitor = true;
     tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
-    ring.busy.store(true, Ordering::Relaxed);
     st.fill(&mut out, 2);
-    assert!(out.iter().all(|x| x.abs() < 1e-6), "trimming failed: silence, not the stale input");
-    ring.busy.store(false, Ordering::Relaxed);
-    ring.push(&[0.1; 1024]);
-    st.fill(&mut out, 2);
+    assert!(out.iter().all(|x| x.abs() < 1e-6), "no new input yet: silence, not the stale input");
+    let out = first_heard(&mut st, &ring, 0.1, 512);
     assert!(out.iter().any(|x| x.abs() > 0.05), "trimmed: the input is heard");
     assert!(out.iter().all(|x| x.abs() < 0.2), "and only the newest, not the stale 0.5");
 }
@@ -1817,6 +1842,38 @@ fn the_armed_input_option_turned_on_again_does_not_replay_delayed_input() {
         st.fill(&mut out, 2);
         assert!(out.iter().all(|x| x.abs() < 1e-6), "on again with a silent input: none of the old 0.5 replayed");
     }
+}
+
+/// With 64-frame callbacks a read leaves about 150 frames of input in the ring. When nothing
+/// listens any more they are dropped: one new input block during the pause does not bring them
+/// back as the first thing heard later.
+#[test]
+fn monitoring_that_resumes_does_not_replay_the_input_from_before_the_pause() {
+    let (mut st, tx, ring, mut s, t) = monitor_session(48_000, 48_000);
+    let mut monitor = |on: bool| {
+        s.track_mut(t).unwrap().mixer.input_monitor = on;
+        tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
+    };
+    let mut out = vec![0.0f32; 2 * 64];
+    monitor(true);
+    for _ in 0..4 {
+        ring.push(&[0.5; 64]);
+    }
+    st.fill(&mut out, 2);
+    assert!(out.iter().any(|x| *x > 0.1), "the input is heard");
+    monitor(false);
+    st.fill(&mut out, 2);
+    assert!(out.iter().all(|x| *x == 0.0), "nothing listens");
+    // One block of input with the other sign arrives during the pause, then monitoring resumes.
+    ring.push(&[-0.5; 64]);
+    monitor(true);
+    st.fill(&mut out, 2);
+    assert!(out.iter().all(|x| *x < 0.1), "the input from before the pause is heard again");
+    for _ in 0..4 {
+        ring.push(&[-0.5; 64]);
+        st.fill(&mut out, 2);
+    }
+    assert!(out.iter().all(|x| *x < 0.1) && out.iter().any(|x| *x < -0.1), "the new input is heard");
 }
 
 /// A stopped engine with one record-enabled instrument track and a MIDI feed with one open port.
@@ -1878,7 +1935,10 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
     tx.send(Cmd::Recording(true, 1)).unwrap();
     tx.send(Cmd::Punch(Some(punch))).unwrap();
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
-    ring.push(&[0.6; 4096]);
+    // Fewer than three blocks are not enough to start reading from.
+    for _ in 0..3 {
+        ring.push(&[0.6; 4096]);
+    }
     st.fill(&mut out, 2);
     for (at, x) in out.iter().step_by(2).enumerate() {
         let want = if punch.contains(at as i64) { input } else { clip };
