@@ -478,7 +478,7 @@ pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) ->
         return Err(EngineError::Io(format!("{path}: the session cannot preserve this linked path")));
     }
     let identity = super::managed::identify(&full, folders);
-    let loaded = super::managed::load(&full, identity.as_ref(), None, rate, false)?;
+    let loaded = super::managed::load(&full, identity.as_ref(), None, super::managed::Want::streamed(rate))?;
     Ok(DecodedImport {
         key: file_key(&full),
         rate,
@@ -493,6 +493,66 @@ pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) ->
 
 pub(super) fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat, u64) {
     (FileFormat::of(info), info.bwf.as_ref().map_or(0, |b| stamp_at_rate(b.time_reference, info.sample_rate, rate)))
+}
+
+/// A movie read off the UI thread: what its picture is and its soundtrack decoded, resampled to a session rate and
+/// given its waveform peaks, or why either is missing. Everything a movie import costs except placing the clips.
+/// The app makes it on a worker thread ([`prepare_movie`]) and hands it over with [`Engine::offer_movie`] before
+/// it runs `file.import_video`, which then only places.
+#[derive(Debug, Clone)]
+pub struct PreparedMovie {
+    pub(crate) key: PathBuf,
+    pub(crate) rate: u32,
+    /// The file's [`movie_stamp`](super::movie_stamp) before it was read: an offer is placed only while the file still has it.
+    pub(crate) stamp: Option<super::MovieStamp>,
+    pub(crate) picture: std::result::Result<soundcraft_video::MovieInfo, String>,
+    pub(crate) audio: Result<(craft_audio::AudioInfo, Arc<SourceAudio>)>,
+}
+
+impl PreparedMovie {
+    /// Whether the file has neither a readable picture nor audio: importing it fails.
+    pub fn is_empty(&self) -> bool {
+        self.picture.is_err() && self.audio.is_err()
+    }
+
+    /// Whether the file at `path` still has the stamp it had before this was read from it. A file that can no
+    /// longer be opened has none: placing an offer opens nothing, and a file closed to reading since is not imported.
+    pub(crate) fn read_from_the_file_as_it_is(&self, path: &Path) -> bool {
+        self.stamp.is_some() && self.stamp == super::movie_stamp(path)
+    }
+}
+
+/// The name a movie's soundtrack is imported under: the movie's, as an audio file.
+pub(crate) fn soundtrack_name(path: &str) -> String {
+    let stem = Path::new(path).file_stem().and_then(OsStr::to_str).unwrap_or("Video");
+    let ext = Path::new(path).extension().and_then(OsStr::to_str).unwrap_or("mp4").to_ascii_lowercase();
+    format!("{stem} audio.{}", if ext == "mov" { "mp4" } else { ext.as_str() })
+}
+
+/// Reads the movie at `path` and prepares it for a session at `rate`. Thread-safe and slow (the whole file is
+/// read and its soundtrack decoded): run it off the UI thread. Fails only when the file cannot be read.
+pub fn prepare_movie(path: &str, rate: u32) -> Result<PreparedMovie> {
+    // The file's name and stamp are taken before the read, name first: a file that changes while it is read has
+    // another stamp when it is placed, and a link pointed at another file meanwhile names another file by then, so
+    // the bytes read are never offered under the name of a file they are not of.
+    let key = super::file_key(Path::new(path));
+    let stamp = super::movie_stamp(Path::new(path));
+    let bytes = read_file(path)?;
+    Ok(PreparedMovie { key, stamp, ..prepare_movie_bytes(path, bytes, rate) })
+}
+
+/// [`prepare_movie`] for a movie already in memory.
+pub(crate) fn prepare_movie_bytes(path: &str, bytes: Vec<u8>, rate: u32) -> PreparedMovie {
+    let bytes: Arc<[u8]> = bytes.into();
+    let picture = soundcraft_video::Movie::open(Arc::clone(&bytes)).map(|m| m.info().clone()).map_err(|e| e.to_string());
+    let audio = decode_import_bytes(&soundtrack_name(path), &bytes, rate);
+    PreparedMovie { key: file_key(Path::new(path)), rate, stamp: None, picture, audio }
+}
+
+/// Place a prepared movie's soundtrack on a new audio track, as `import_audio_bytes` does.
+pub(crate) fn place_soundtrack(e: &mut Engine, path: &str, info: &craft_audio::AudioInfo, audio: Arc<SourceAudio>, at: Samples) -> Result<Value> {
+    let metadata = metadata(info, e.session().sample_rate.hz());
+    place_import(e, &soundtrack_name(path), metadata, audio, Some(path), None, at)
 }
 
 fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
