@@ -116,7 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 crate::io::import_video_bytes(e, &path, bytes, at)
             }
         ),
-        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target", always, bounce),
+        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac|mp3, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target", always, bounce),
         cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo}", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
             let r = bounce_range(e, "file.bounce_stems", p)?;
@@ -784,10 +784,9 @@ fn encode_options(name: &str, p: &Value, format: Option<&Value>) -> Result<craft
         None => "wav",
         Some(value) => value.as_str().ok_or_else(|| bad(name, "`format` must be a string"))?,
     };
-    let format = craft_audio::encode_format_for(format_name).ok_or_else(|| {
-        let supported = craft_audio::ENCODE_EXTENSIONS.join(", ");
-        bad(name, format!("cannot write `{format_name}` files (supported: {supported})"))
-    })?;
+    let format = craft_audio::encode_format_for(format_name)
+        .filter(|format| matches!(*format, craft_audio::EncodeFormat::Wav | craft_audio::EncodeFormat::Aiff | craft_audio::EncodeFormat::Flac))
+        .ok_or_else(|| bad(name, format!("cannot write `{format_name}` files (supported: wav, aiff, flac)")))?;
     Ok(craft_audio::EncodeOptions::new(format).with_bit_depth(bounce_bit_depth(name, p)?))
 }
 
