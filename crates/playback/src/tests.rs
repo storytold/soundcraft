@@ -4535,11 +4535,13 @@ fn prepared_path_pdc_retains_the_playing_reference_and_returns_old_storage() {
     let mut comp = Insert::new("compressor");
     comp.params.insert("lookahead".into(), 5.0);
     comp.params.insert("ratio".into(), 1.0);
-    second.inserts[0] = Some(comp);
+    second.inserts[0] = Some(comp.clone());
+    let effects = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    session.track_mut(effects).unwrap().mixer.inserts[0] = Some(comp);
 
     let shared = test_shared();
     let (tx, rx) = channel();
-    let (gtx, _grx) = channel();
+    let (gtx, grx) = channel();
     let start = Arc::new(session.clone());
     let mut state = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&start), 48_000.0, gtx);
     let prepare = |s: &Session| {
@@ -4561,9 +4563,21 @@ fn prepared_path_pdc_retains_the_playing_reference_and_returns_old_storage() {
     muted.mute = true;
     session.track_mut(reference).unwrap().mixer.sends[0] = Some(muted);
     prepare(&session);
-    tx.send(Cmd::Session(Arc::new(session), Vec::new(), None)).unwrap();
+    tx.send(Cmd::Session(Arc::new(session.clone()), Vec::new(), None)).unwrap();
     state.fill(&mut out, 2);
     assert!(out.iter().skip(1).step_by(2).all(|s| (*s - 0.125).abs() < 1e-4), "the callback did not erase delayed audio");
     let returned = shared.path_pdc.lock().unwrap().returned.take();
     assert!(returned.is_some(), "old buffers remain owned by the control-side mailbox");
+
+    let mut side = Side::new(48_000.0, grx);
+    for output in [Route::Main, Route::Bus(b0)] {
+        session.track_mut(vox).unwrap().mixer.output = output;
+        prepare(&session);
+        assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+        state.fill(&mut out, 2);
+        assert_eq!(state.mix.latency, 240);
+        assert!(out.iter().skip(1).step_by(2).all(|s| (*s - 0.125).abs() < 1e-4));
+        assert!(shared.path_pdc.lock().unwrap().returned.take().is_some());
+        side.collect_garbage();
+    }
 }

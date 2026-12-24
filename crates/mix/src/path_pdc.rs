@@ -188,9 +188,26 @@ impl PreparedPathPdc {
             }
             nodes.push(Node { track: t.id, input, first, end: edge_meta.len(), arrival: 0, intrinsic: 0 });
         }
-        // A lone nested tap already has well-defined pre/post and mixed-clock behavior.
-        // Only activate path alignment when distinct contributions rejoin across Aux layers.
-        if !lineages.iter().zip(depth).any(|(lineage, hops)| *lineage == Lineage::Mixed && hops >= 2) {
+        // Keep a directly routed chain prepared even while its input is empty or
+        // inactive. Moving the last source must not switch unrelated playing tracks
+        // to cold strip delays. Send-only taps keep their existing pre/post clocks.
+        let mut return_inputs = vec![false; buses.len() + 1];
+        for &i in &auxes {
+            let m = &s.tracks[i].mixer;
+            if matches!(m.output, Route::Main | Route::Bus(_))
+                && let Route::Bus(id) = m.input
+                && let Some(&input) = buses.get(&id)
+            {
+                return_inputs[input] = true;
+            }
+        }
+        let feeds_return = |route: &Route| matches!(route, Route::Bus(id) if buses.get(id).is_some_and(|&i| return_inputs[i]));
+        let chain = auxes.iter().any(|&i| {
+            let m = &s.tracks[i].mixer;
+            feeds_return(&m.output)
+                || (matches!(m.output, Route::Main | Route::Bus(_)) && m.sends.iter().flatten().any(|send| feeds_return(&send.target)))
+        });
+        if !chain && !lineages.iter().zip(depth).any(|(lineage, hops)| *lineage == Lineage::Mixed && hops >= 2) {
             return None;
         }
         let block = block.clamp(16, 16_384);

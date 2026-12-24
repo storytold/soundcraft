@@ -365,3 +365,76 @@ fn a_folders_send_return_lines_up_without_other_tracks() {
     }
     assert!(late.is_empty(), "(reference, ms, block, peaks), expected only {MARKER}: {late:?}");
 }
+
+#[test]
+fn routing_edits_and_undo_keep_the_reference_clock() {
+    let (mut original, _, _) = serial_session(SampleRate::HZ_48000);
+    // A changing reference detects repeated or skipped samples as well as silence.
+    let signal: Vec<_> = (0..FRAMES).map(|n| 0.1 + (n % 257) as f32 / 4096.0).collect();
+    let buffer = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; FRAMES], signal.clone()] };
+    original.pool.insert(SourceId(903), Arc::new(SourceAudio::new(buffer)));
+    let effects = original.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    original.track_mut(effects).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
+    let mut errors = Vec::new();
+    for edit in ["route", "delete", "inactive", "return inactive"] {
+        let mut changed = original.clone();
+        match edit {
+            "route" => changed.tracks[0].mixer.output = Route::Main,
+            "delete" => {
+                changed.tracks.remove(0);
+            }
+            "inactive" => changed.tracks[0].inactive = true,
+            _ => changed.tracks[2].inactive = true,
+        }
+        let mut mix = MixEngine::new(48_000.0, 64);
+        mix.set_path_pdc_controlled();
+        let mut out = vec![vec![0.0; 64]; 2];
+        for (start, session) in [(0, &original), (1024, &changed), (2048, &original)] {
+            mix.replace_path_pdc(PreparedPathPdc::prepare(session, 64));
+            if start != 0 {
+                mix.warm_path_pdc_on_edit();
+            }
+            let mut silent = 0;
+            let mut wrong = 0;
+            for pos in (start..start + 1024).step_by(64) {
+                mix.render(session, pos as i64, 64, &mut out);
+                for (i, &sample) in out[1].iter().enumerate() {
+                    if pos + i >= 240 {
+                        silent += usize::from(sample.abs() < 1e-5);
+                        wrong += usize::from((sample - signal[pos + i - 240]).abs() > 1e-5);
+                    }
+                }
+            }
+            if wrong > 0 {
+                errors.push((edit, start, silent, wrong, mix.latency));
+            }
+        }
+    }
+    assert!(errors.is_empty(), "edit, start, silent, wrong, latency: {errors:?}");
+}
+
+#[test]
+fn a_single_source_through_two_returns_stays_on_the_timeline() {
+    let mut late = Vec::new();
+    for kind in [TrackKind::Folder, TrackKind::Aux] {
+        for parallel in [false, true] {
+            let mut s = Session::default();
+            let source = click(&mut s, "One", SourceId(902), 0);
+            let input = s.add_bus("In", ChannelFormat::Stereo);
+            let next = s.add_bus("Next", ChannelFormat::Stereo);
+            s.track_mut(source).unwrap().mixer.output = Route::Bus(input);
+            let first = node(&mut s, kind, "First", input, if parallel { Route::Main } else { Route::Bus(next) });
+            s.track_mut(first).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
+            node(&mut s, kind, "Second", next, Route::Main);
+            if parallel {
+                send(&mut s, first, next, -6.0);
+            }
+            let output = render_range(&s, Range::new(0, FRAMES as i64), 256);
+            let at = peaks(&output[0], true);
+            if at != [MARKER] {
+                late.push((kind, parallel, at));
+            }
+        }
+    }
+    assert!(late.is_empty(), "kind, parallel, peaks: {late:?}");
+}
