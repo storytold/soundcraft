@@ -222,3 +222,21 @@ fn bad_parameters_are_refused_with_an_error() {
     assert!(e.execute("midi.step_grid", &json!({"clip": id})).is_err(), "an audio clip is not a step grid");
     assert!(e.execute("midi.step_set", &json!({"clip": id, "pitch": 60, "step": 0, "on": true})).is_err());
 }
+
+/// A step edit says where every note of the clip went, as the other note commands do, so a client
+/// holding note indices (the MIDI Editor's selection) can follow them (#2836).
+#[test]
+fn a_step_edit_maps_each_note_to_its_new_index() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 4, true);
+    set(&mut e, clip, 38, 8, true);
+    // Adding a note before both shifts them up by one.
+    let r = set(&mut e, clip, 36, 0, true);
+    assert_eq!(r["note_map"], json!([{"clip": clip, "new_of": [1, 2]}]));
+    // Clearing the first one shifts them back, and the cleared note maps to nothing.
+    let r = set(&mut e, clip, 36, 0, false);
+    assert_eq!(r["note_map"], json!([{"clip": clip, "new_of": [null, 0, 1]}]));
+    // A step edit that changes nothing has no map.
+    let r = set(&mut e, clip, 36, 0, false);
+    assert_eq!(r["note_map"], json!([]));
+}
