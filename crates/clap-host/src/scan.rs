@@ -90,20 +90,34 @@ pub fn find_bundles_within(dirs: &[PathBuf], keep: impl Fn(&Path) -> bool) -> Ve
     out
 }
 
-/// Adds the `.clap` at `p`: the files inside when it is only a folder of that name, else `p` itself. A folder
+/// Adds the `.clap` at `p`: the ones inside when it is only a folder of that name, else `p` itself. A folder
 /// with nothing to load is added too, so that a scan can say what is wrong with it.
 fn collect(p: PathBuf, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize, keep: &dyn Fn(&Path) -> bool) {
     let before = out.len();
     if p.is_dir() && !p.join("Contents").join("MacOS").exists() && keep(&p) {
-        // A link back to a folder it's in: everything there is found without it.
-        if p.is_symlink() && p.canonicalize().is_ok_and(|to| p.parent().is_some_and(|d| d.canonicalize().is_ok_and(|d| d.starts_with(to)))) {
-            return;
+        // With the plugin right there, what is in the folders next to it is its own: samples, maybe a great many.
+        let entries = std::fs::read_dir(&p).into_iter().flatten().flatten().take(*budget).map(|e| e.path());
+        let inside: Vec<PathBuf> = entries.filter(|q| is_clap_path(q) && q.exists() && !links_back(q)).collect();
+        if inside.is_empty() {
+            walk(&p, depth, out, budget, keep);
+        } else if depth <= MAX_DEPTH {
+            for q in inside {
+                if *budget == 0 || out.len() >= MAX_BUNDLES {
+                    break;
+                }
+                *budget -= 1;
+                collect(q, depth + 1, out, budget, keep);
+            }
         }
-        walk(&p, depth + 1, out, budget, keep);
     }
     if out.len() == before {
         out.push(p);
     }
+}
+
+/// `p` is a link to a folder it's in: everything there is found without it.
+fn links_back(p: &Path) -> bool {
+    p.is_symlink() && p.canonicalize().is_ok_and(|to| p.parent().is_some_and(|d| d.canonicalize().is_ok_and(|d| d.starts_with(to))))
 }
 
 fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize, keep: &dyn Fn(&Path) -> bool) {
@@ -120,7 +134,9 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize, ke
         // `metadata` follows symlinks (plugins are often symlinked in); errors are skipped.
         let Ok(md) = std::fs::metadata(&p) else { continue };
         if is_clap_path(&p) {
-            collect(p, depth, out, budget, keep);
+            if !links_back(&p) {
+                collect(p, depth + 1, out, budget, keep);
+            }
         } else if md.is_dir() && !(entry.file_type().is_ok_and(|t| t.is_symlink()) && !keep(&p)) {
             walk(&p, depth + 1, out, budget, keep);
         }
@@ -261,6 +277,42 @@ mod tests {
         std::os::unix::fs::symlink(".", d.join("Synth.clap/again.clap")).unwrap();
         std::os::unix::fs::symlink("../..", d.join("Synth.clap/more/up.clap")).unwrap();
         assert_eq!(find_bundles(std::slice::from_ref(&d)), vec![d.join("Synth.clap/Synth.clap")]);
+        // Chosen as the folder to search, such a link is the only way there.
+        std::fs::remove_dir_all(d.join("Synth.clap/more")).unwrap();
+        let link = d.join("Synth.clap/again.clap");
+        assert_eq!(find_bundles(std::slice::from_ref(&link)), vec![link.join("Synth.clap")]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The deepest folders searched are treated like the others.
+    #[test]
+    fn a_plugin_in_a_folder_of_its_name_is_found_as_deep_as_the_scan_goes() {
+        let d = tmp("deepest");
+        let deep = (1..MAX_DEPTH).fold(d.clone(), |p, i| p.join(i.to_string())).join("Synth.clap");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("Synth.clap"), b"x").unwrap();
+        assert_eq!(find_bundles(std::slice::from_ref(&d)), vec![deep.join("Synth.clap")]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The entries one scan may visit are shared by all search folders.
+    #[test]
+    fn a_plugins_own_samples_leave_the_scan_room_for_other_plugins() {
+        let d = tmp("own-samples");
+        let samples = d.join("a/Sampler.clap/samples");
+        std::fs::create_dir_all(&samples).unwrap();
+        for i in 0..20 {
+            std::fs::write(samples.join(format!("{i}.wav")), b"x").unwrap();
+        }
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        for file in ["a/Sampler.clap/Sampler.clap", "b/Synth.clap"] {
+            std::fs::write(d.join(file), b"x").unwrap();
+        }
+        let (mut out, mut budget) = (Vec::new(), 10);
+        for dir in ["a", "b"] {
+            walk(&d.join(dir), 0, &mut out, &mut budget, &|_| true);
+        }
+        assert_eq!(out, [d.join("a/Sampler.clap/Sampler.clap"), d.join("b/Synth.clap")]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
