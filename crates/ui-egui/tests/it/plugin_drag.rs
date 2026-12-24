@@ -36,8 +36,13 @@ fn engine_with(tracks: &[(&str, &str)]) -> soundcraft_engine::Engine {
 /// The centre of the widget whose accessible name starts with `label`. Not just holds it: on macOS
 /// the browser also lists the system's Audio Units, and "AUSampler, Apple" holds "Sampler, ".
 fn centre(h: &Harness<'_, SoundApp>, label: &str) -> Pos2 {
-    let node = h.get_by(|n| n.label().is_some_and(|l| l.starts_with(label)));
-    let b = node.accesskit_node().bounding_box().unwrap_or_else(|| panic!("{label} has no bounds"));
+    centre_where(h, label, |l| l.starts_with(label))
+}
+
+/// The centre of the widget whose accessible name passes `pick` (`what` names it in a failure).
+fn centre_where(h: &Harness<'_, SoundApp>, what: &str, pick: impl Fn(&str) -> bool) -> Pos2 {
+    let node = h.get_by(|n| n.label().is_some_and(|l| pick(&l)));
+    let b = node.accesskit_node().bounding_box().unwrap_or_else(|| panic!("{what} has no bounds"));
     egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
 }
 
@@ -152,10 +157,11 @@ fn an_instrument_given_again_to_its_track_keeps_its_settings() {
         h.state_mut().run("mix.instrument", json!({"track": track.0, "plugin": p.id, "params": {param.id: value}})).unwrap();
         h.state_mut().run("edit.select", json!({"tracks": [track.0]})).unwrap();
         h.run_steps(3);
-        let slot = centre(&h, "Instrument for Keys");
+        // (named by its plugin first)
+        let slot = centre_where(&h, "Instrument for Keys", |l| l.ends_with("Instrument for Keys"));
         let revision = h.state().engine.revision;
         if way == "slot menu" {
-            h.get_by_label("Instrument for Keys").click_secondary();
+            h.get_by_label_contains("Instrument for Keys").click_secondary();
             h.run_steps(3);
             h.event(Event::Text(p.name.to_string()));
             h.run_steps(3);
@@ -222,7 +228,9 @@ fn an_instrument_dropped_on_an_instrument_slot_becomes_the_instrument() {
     h.run_steps(2);
     let p = soundcraft_dsp::plugins().iter().copied().rfind(|p| p.is_instrument).unwrap();
     browse(&mut h, p.name);
-    let (from, to) = (centre(&h, &format!("{}, ", p.name)), centre(&h, "Instrument for Keys"));
+    // A filled instrument slot is named by its plugin first: "<plugin>, Instrument for Keys".
+    let slot = "Instrument for Keys";
+    let (from, to) = (centre(&h, &format!("{}, ", p.name)), centre_where(&h, slot, |l| l.ends_with(slot)));
     drag(&mut h, from, to);
     let instrument = h.state().engine.session().tracks[0].instrument.clone().map(|i| i.plugin);
     assert_eq!(instrument, Some(p.id.to_string()));
