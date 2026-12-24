@@ -1640,11 +1640,18 @@ mod tests {
         }
     }
 
-    /// Play Edit, Play Timeline and Half-Speed Playback give playback an end. A take goes on to Stop all the same.
+    /// Play Edit, Play Timeline and Half-Speed Playback give playback an end, and Play with a position moves it. A take goes
+    /// on to Stop all the same. Right behind Stop, they play.
     #[test]
     fn a_take_goes_on_past_the_commands_that_start_playback_over() {
         use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
-        for id in ["transport.play_selection", "edit.play_timeline", "transport.half_speed"] {
+        let commands = [
+            ("transport.play_selection", json!({})),
+            ("edit.play_timeline", json!({})),
+            ("transport.half_speed", json!({})),
+            ("transport.play", json!({"from": 57_600})),
+        ];
+        for (id, params) in commands {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
             let keys = app.engine.session().tracks[0].id;
@@ -1656,16 +1663,18 @@ mod tests {
             app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
             app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
             app.handle_transport(0.5);
-            let answer = app.run(id, json!({}));
+            let answer = app.run(id, params.clone());
             for _ in 0..4 {
                 app.handle_transport(0.5);
             }
             assert!(app.engine.transport.recording, "{id}: past the end of the selection");
             assert!(answer.is_err_and(|why| why.contains("stop recording first")), "{id}");
             app.run("transport.stop", json!({})).unwrap();
+            app.run(id, params).unwrap();
             app.handle_transport(0.0);
             let clips: Vec<_> = app.engine.session().track(keys).unwrap().clips().iter().map(|c| c.range()).collect();
             assert_eq!(clips, [Range::new(0, 120_000)], "{id}");
+            assert!(app.is_playing() && !app.engine.transport.recording, "{id}: right behind Stop");
         }
     }
 

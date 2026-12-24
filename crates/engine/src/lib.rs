@@ -1470,8 +1470,12 @@ impl Engine {
     /// recorded, or one whose take ended during the pass. Undoing an earlier step that leaves the
     /// tracks, such as the previous take, goes on.
     /// Play Edit, Play Timeline and Half-Speed Playback wait as well: they start playback over at a selection, and the take
-    /// would stop at its end.
+    /// would stop at its end. They join the requests that still wait for the host, so a take that one of those ends doesn't
+    /// hold them up.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
+        if matches!(id, "transport.play_selection" | "edit.play_timeline" | "transport.half_speed") {
+            return self.records_on();
+        }
         if !self.transport.recording {
             return false;
         }
@@ -1480,11 +1484,20 @@ impl Engine {
             "track.new" | "track.duplicate" | "track.delete" => true,
             "track.create_click" | "track.split_into_mono" | "track.extract_midi" | "track.move_to_new_folder" => true,
             "track.merge_to_stereo" | "track.commit" | "track.bounce" => true,
-            "transport.play_selection" | "edit.play_timeline" | "transport.half_speed" => true,
             "edit.undo" => self.undo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
             "edit.redo" => self.redo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
             _ => false,
         }
+    }
+
+    /// Whether a take runs once the requests already waiting for the host have run.
+    pub(crate) fn records_on(&self) -> bool {
+        use TransportRequest as R;
+        self.transport_requests.iter().fold(self.transport.recording, |recording, r| match r {
+            R::Record => !recording,
+            R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+            _ => recording,
+        })
     }
 
     /// Whether going to the document `to` would take away a track.

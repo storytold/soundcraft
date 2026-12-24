@@ -2,14 +2,17 @@
 //! host's audio engine (which may be absent when headless).
 use super::{CommandSpec, always, bad, f64_or, position_param};
 
-use crate::{Engine, Result, TransportRequest, cmd};
+use crate::{Engine, EngineError, Result, TransportRequest, cmd};
 use serde_json::{Value, json};
 use soundcraft_time::{MAX_POSITION, TempoMap, TimeFormat};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "transport.play", "Play", [], Some("Space"), "{from?: position}", always, |e, p| {
+        cmd!(noundo "transport.play", "Play", [], Some("Space"), "{from?: position} — with `from`, playback starts over there, so a recording has to be stopped first", always, |e, p| {
             if let Some(at) = position_param(e, "transport.play", p, "from")? {
+                if e.records_on() {
+                    return Err(EngineError::Disabled("transport.play".into(), "stop recording first".into()));
+                }
                 e.transport_requests.push(TransportRequest::PlayFrom(at.max(0)));
             } else {
                 e.transport_requests.push(TransportRequest::Play);
