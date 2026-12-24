@@ -1542,8 +1542,9 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             if !same_dir
                 && Path::new(&src.path).is_relative()
                 && let Some(f) = &from
+                // A Windows share reads as relative on other systems. Nothing here can open it, so it stays as it is.
+                && let Ok(original) = stored_path(&src.path, &f.join("session.scraft"))
             {
-                let original = stored_path(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?;
                 src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
             }
             // Opening this session file would refuse a path on another network share, so the audio

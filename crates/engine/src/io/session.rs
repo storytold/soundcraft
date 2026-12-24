@@ -948,6 +948,27 @@ mod save_tests {
         }
     }
 
+    /// A link this computer can't open (a Windows share, on a Mac) doesn't stop Save As into another folder: it
+    /// stays as it is, and the file stays missing.
+    #[test]
+    fn save_as_keeps_a_link_this_computer_can_not_open() {
+        let dir = Scratch::new("foreign-link");
+        let share = r"\\studio-nas\loops\away.wav";
+        let mut song = Session::default();
+        let tone = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
+        add_source(&mut song, "away", tone, Some(share), FileFormat::Wav);
+        song.sources[0].reference.external = true;
+        let first = dir.0.join("Song.scraft");
+        std::fs::write(&first, song.to_json().unwrap()).unwrap();
+        let mut e = Engine::default();
+        assert_eq!(open_session(&mut e, &first).unwrap().len(), 1);
+        let copy = dir.0.join("Other/Song.scraft").to_string_lossy().into_owned();
+        e.execute("session.save_as", &json!({"path": copy})).unwrap();
+        let mut again = Engine::default();
+        assert_eq!(open_session(&mut again, &copy).unwrap().len(), 1);
+        assert_eq!(again.session().sources[0].path, share);
+    }
+
     /// A linked file that lost its end since the session was opened (a copy to its share stopped halfway) is
     /// not saved as a file that goes silent there: its link stays and is named.
     #[cfg(not(target_arch = "wasm32"))]
