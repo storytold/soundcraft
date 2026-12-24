@@ -1136,15 +1136,12 @@ impl Out {
                 builder.permissions(std::fs::Permissions::from_mode(0o700));
             }
             let dir = builder.tempdir_in(parent)?;
-            // Staging remains private because the containing directory is private.
-            // Preserve the normal creation mode (filtered by umask) at publication.
-            let file_builder = &mut tempfile::Builder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file_builder.permissions(std::fs::Permissions::from_mode(0o666));
-            }
-            let file = file_builder.tempfile_in(dir.path())?;
+            // Staging remains private because the containing directory is private and unique, so a
+            // fixed name in it is safe. Opened like any new file, it gets the normal creation mode
+            // (filtered by umask), which it keeps at publication.
+            let staged = dir.path().join("bounce");
+            let opened = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&staged)?;
+            let file = tempfile::NamedTempFile::from_parts(opened, tempfile::TempPath::from_path(staged));
             crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
             Ok(Out::File(std::io::BufWriter::with_capacity(1 << 20, file), dir))
         }
