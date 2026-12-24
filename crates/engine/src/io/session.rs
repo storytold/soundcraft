@@ -70,7 +70,12 @@ fn separate_clashing_files(e: &mut Engine, file: &Path) {
     let mut collect = |doc: &Session| {
         for src in &doc.sources {
             if let Some((audio, path)) = doc.pool.get(src.id).zip(saved_here(src, dir)) {
-                named.entry(path).or_default().push((src.id, Arc::clone(audio)));
+                // A source unchanged across the history is one entry, so the comparison below is over
+                // the distinct (id, audio) pairs a path has.
+                let seen = named.entry(path).or_default();
+                if !seen.iter().any(|(id, a)| *id == src.id && Arc::ptr_eq(a, audio)) {
+                    seen.push((src.id, Arc::clone(audio)));
+                }
             }
         }
     };
