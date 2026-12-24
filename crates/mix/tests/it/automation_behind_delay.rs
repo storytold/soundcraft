@@ -285,17 +285,28 @@ fn the_meters_tell_how_late_the_sound_is_at_the_fader_and_at_the_sends() {
     for id in [m.vox, m.aux, m.master] {
         s.track_mut(id).unwrap().mixer.inserts[0] = Some(delay(LATE));
     }
-    let mut eng = MixEngine::new(48_000.0, BLOCK);
-    let mut out = vec![vec![0.0f32; BLOCK]; 2];
-    for block in 0..2 {
-        eng.render(s, (block * BLOCK) as i64, BLOCK, &mut out);
+    // Path compensation waits after the dry taps, at the destination.
+    // Strip fallback delays the dry audio before evaluating the sends.
+    for fallback in [false, true] {
+        let mut eng = MixEngine::new(48_000.0, BLOCK);
+        if fallback {
+            eng.set_path_pdc_controlled();
+        }
+        let mut out = vec![vec![0.0f32; BLOCK]; 2];
+        for block in 0..=LATE / BLOCK {
+            eng.render(s, (block * BLOCK) as i64, BLOCK, &mut out);
+            let late = |id| {
+                let late = eng.meters[&id].late;
+                [late.fader, late.pre_fader_sends, late.post_fader_sends]
+            };
+            let delay = LATE as i64;
+            assert_eq!(late(m.vox), [delay; 3]);
+            assert_eq!(late(dry), if fallback { [0, delay, delay] } else { [0; 3] });
+            // Before any sound reaches the return, the path clock knows only
+            // its own insert. The first arriving block also carries Vox's delay.
+            let upstream = if fallback || block * BLOCK >= LATE { delay } else { 0 };
+            assert_eq!(late(m.aux)[0], upstream + delay);
+            assert_eq!(late(m.master)[0], 3 * delay);
+        }
     }
-    let late = |id| {
-        let late = eng.meters[&id].late;
-        [late.fader, late.pre_fader_sends, late.post_fader_sends].map(|x| x / LATE as i64)
-    };
-    assert_eq!(late(m.vox), [1, 1, 1]);
-    assert_eq!(late(dry), [0, 1, 1]);
-    assert_eq!(late(m.aux)[0], 2);
-    assert_eq!(late(m.master)[0], 3);
 }

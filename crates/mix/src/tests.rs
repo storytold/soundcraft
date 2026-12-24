@@ -2082,6 +2082,12 @@ fn a_plugins_bogus_latency_is_capped() {
         eng.adopt(vec![PreparedInstance { track, slot: 0, id: "clap:test.latent".into(), ch: 1, plugin: Box::new(Latent(gain)) }]);
     }
     render_block(&mut eng, &s, 0);
+    // The two capped inserts reach Main in parallel. Their latencies do not add.
+    assert_eq!((eng.track_latency, eng.latency), (MAX_LATENCY, MAX_LATENCY));
+    // Without a prepared graph each strip stage is capped separately.
+    eng.set_path_pdc_controlled();
+    eng.replace_path_pdc(None);
+    render_block(&mut eng, &s, 512);
     assert_eq!((eng.track_latency, eng.latency), (MAX_LATENCY, 2 * MAX_LATENCY));
 }
 

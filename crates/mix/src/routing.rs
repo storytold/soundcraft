@@ -29,9 +29,10 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
             response.hash(&mut h);
             response.and_then(|id| s.pool.get(id)).map(|a| Arc::as_ptr(a) as usize).hash(&mut h);
         }
-        // Compensation edges are addressed by slot, including holes left by a move.
+        // Keep slot holes. The tap only selects new samples. Already mixed
+        // contributions in flight to the same destination keep their old gain.
         for slot in &t.mixer.sends {
-            slot.as_ref().map(|send| (&send.target, send.pre_fader)).hash(&mut h);
+            slot.as_ref().map(|send| &send.target).hash(&mut h);
         }
         t.instrument.as_ref().map(|x| x.plugin.as_str()).hash(&mut h);
         let sample = t.instrument.as_ref().and_then(|x| x.sample);

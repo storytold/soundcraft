@@ -4751,3 +4751,100 @@ fn a_muted_send_resizing_path_history_keeps_both_pending_pulses() {
     assert_eq!(control.len(), 4);
     assert_eq!(edited, control);
 }
+
+#[test]
+fn first_folder_and_undo_keep_the_playing_reference_continuous() {
+    use soundcraft_model::{Route, TrackKind};
+    let signal: Vec<_> = (0..10 * BLOCK).map(|i| 0.125 + (i % 251) as f32 / 4096.).collect();
+    let (mut folder, vox, _, _) = pdc_session(signal.clone());
+    folder.tracks[0].mixer.inserts[0] = folder.tracks[3].mixer.inserts[0].take();
+    folder.tracks.truncate(3);
+    folder.tracks[2].kind = TrackKind::Folder;
+    folder.tracks[2].mixer.output = Route::Main;
+    let mut plain = folder.clone();
+    plain.tracks.pop();
+    plain.track_mut(vox).unwrap().mixer.output = Route::Main;
+    let mut inactive = folder.clone();
+    inactive.tracks[2].inactive = true;
+    inactive.track_mut(vox).unwrap().mixer.output = Route::Main;
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000., grx);
+    let mut state = AudioState::new(rx, test_shared(), Arc::new(plain.clone()), 48_000., gtx);
+    let mut wrong = Vec::new();
+    for (n, session) in [&plain, &folder, &plain, &folder, &inactive, &folder, &plain].into_iter().enumerate() {
+        assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+        if n == 0 {
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        }
+        let mut out = vec![0.; 2 * BLOCK];
+        state.fill(&mut out, 2);
+        side.collect_garbage();
+        let misses = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(i, x)| {
+                let expected = (n * BLOCK + i).checked_sub(240).map_or(0., |at| signal[at]);
+                (x[1] - expected).abs() > 1e-5
+            })
+            .count();
+        if misses != 0 {
+            wrong.push((n, misses));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong reference samples by block {wrong:?}");
+}
+
+#[test]
+fn changing_the_send_tap_preserves_audio_already_in_flight() {
+    use soundcraft_model::{Route, SendSlot};
+    let (mut session, _, reference, bus) = pdc_session(vec![0.25; 8 * BLOCK]);
+    session.tracks[0].mixer.inserts[0] = session.tracks[3].mixer.inserts[0].take();
+    session.tracks.truncate(4);
+    let source = &mut session.track_mut(reference).unwrap().mixer;
+    source.output = Route::None;
+    source.volume_db = -6.;
+    let mut send = SendSlot::new(Route::Bus(bus));
+    send.level_db = 0.;
+    source.sends[0] = Some(send);
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000., grx);
+    let mut state = AudioState::new(rx, test_shared(), Arc::new(session.clone()), 48_000., gtx);
+    let mut wrong = Vec::new();
+    for n in 0..6 {
+        if n % 2 == 0 {
+            session.track_mut(reference).unwrap().mixer.sends[0].as_mut().unwrap().pre_fader = n == 2;
+            assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+        }
+        if n == 0 {
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        }
+        let mut out = vec![0.; 2 * BLOCK];
+        state.fill(&mut out, 2);
+        side.collect_garbage();
+        let misses = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(i, x)| {
+                let at = n * BLOCK + i;
+                let expected = if at < 240 {
+                    0.
+                } else if (2 * BLOCK..4 * BLOCK).contains(&(at - 240)) {
+                    0.25
+                } else {
+                    0.25 * 10f32.powf(-6. / 20.)
+                };
+                (x[1] - expected).abs() > 1e-5
+            })
+            .count();
+        if misses != 0 {
+            wrong.push((n, misses));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong send samples by block {wrong:?}");
+}

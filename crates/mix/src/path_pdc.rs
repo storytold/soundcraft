@@ -1,7 +1,7 @@
 //! Bounded path compensation for acyclic Aux/Folder graphs.
 use super::routing::{acyclic_aux_depths, processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
-use super::{BusId, ChannelFormat, Route, Session, TrackId, TrackKind, is_aux, is_live};
+use super::{BusId, ChannelFormat, Route, Session, TrackId, is_aux, is_live};
 use std::collections::HashMap;
 
 // Reserve in advance, including zero-delay edges; otherwise a later delay increase reads silence.
@@ -14,7 +14,6 @@ const MAX_NODES: usize = 1024;
 struct Key {
     track: TrackId,
     slot: usize,
-    pre_fader: bool,
     dest: Route,
     format: ChannelFormat,
 }
@@ -37,7 +36,7 @@ impl Ring {
         Self { pages, capacity, next: 0, valid: 0, discard_input: false }
     }
 
-    fn inherit(&mut self, old: &mut Self, delay: usize) {
+    fn inherit(&mut self, old: &mut Self) {
         if self.capacity == old.capacity {
             std::mem::swap(self, old);
             return;
@@ -49,15 +48,15 @@ impl Ring {
         // only the boundary fragments where the two rings wrap differently.
         let src_width = old.capacity.min(Self::PAGE);
         let dst_width = self.capacity.min(Self::PAGE);
-        // Keep all pending audio. Spare history that would split a page can
-        // stop at the previous page boundary instead of copying it at edit time.
+        // The next delay is solved after adoption and may grow. Preserve every
+        // available sample that fits. A page shared by both ends of the smaller
+        // ring must be copied in two fragments (together less than one page).
         let whole = if src_width == dst_width {
             let smaller = old.capacity.min(self.capacity);
             smaller - (Self::PAGE - old.next % Self::PAGE) % Self::PAGE
         } else {
             0
         };
-        self.valid = self.valid.min(whole.max(delay));
         let mut left = self.valid;
         let split = left > whole;
         while left > 0 {
@@ -144,24 +143,8 @@ struct Edge {
     dest: usize,
     src: usize,
     delay: usize,
+    warm_output: bool,
     ring: Ring,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lineage {
-    Empty,
-    One(TrackId),
-    Mixed,
-}
-
-impl Lineage {
-    fn join(self, next: Self) -> Self {
-        match (self, next) {
-            (Self::Empty, x) | (x, Self::Empty) => x,
-            (a, b) if a == b => a,
-            _ => Self::Mixed,
-        }
-    }
 }
 
 struct Node {
@@ -186,7 +169,6 @@ pub struct PreparedPathPdc {
     histories: HashMap<Key, usize>,
     edges: Vec<Edge>,
     scratch: Vec<Vec<f32>>,
-    warmed_on_edit: bool,
     pub(crate) main: usize,
 }
 
@@ -197,7 +179,13 @@ impl PreparedPathPdc {
     }
 
     pub(crate) fn warm_on_edit(&mut self) {
-        self.warmed_on_edit = true;
+        // Only newly routed outputs need a direct pass. A continuing output
+        // with partial history may still be in the initial transport preroll.
+        for edge in &mut self.edges {
+            if edge.key.slot == 0 && edge.ring.valid == 0 {
+                edge.warm_output = true;
+            }
+        }
     }
 
     /// Prepare graph indexes and reserve all sample storage outside the audio callback.
@@ -206,8 +194,6 @@ impl PreparedPathPdc {
             return None;
         }
         let auxes: Vec<_> = s.tracks.iter().enumerate().filter(|(_, t)| is_aux(t)).map(|(i, _)| i).collect();
-        // Refuse feedback before the forward pass. The depth below counts actual processed
-        // Aux/Folder strips on a contribution, not zero-based Aux-to-Aux dependency depth.
         acyclic_aux_depths(s, &auxes)?;
         let buses: HashMap<_, _> = s.busses.iter().enumerate().map(|(i, b)| (b.id, i + 1)).collect();
         if buses.len() != s.busses.len() {
@@ -217,17 +203,12 @@ impl PreparedPathPdc {
         let mut edge_meta = Vec::new();
         let mut total_channels = 0usize;
         let mut max_channels = 0;
-        let mut lineages = vec![Lineage::Empty; buses.len() + 1];
-        let mut depth = vec![0u16; buses.len() + 1];
-        let mut direct = vec![false; buses.len() + 1];
         for index in processing_order(s) {
             let t = s.tracks.get(index)?;
             if !is_live(t) {
                 continue;
             }
             let input = if is_aux(t) { if let Route::Bus(bus) = t.mixer.input { Some(*buses.get(&bus)?) } else { None } } else { None };
-            let lineage = if is_aux(t) { input.map_or(Lineage::Empty, |i| lineages[i]) } else { Lineage::One(t.id) };
-            let hops = input.map_or(0, |i| depth[i]) + u16::from(is_aux(t));
             let first = edge_meta.len();
             let routes = std::iter::once((0, &t.mixer.output))
                 .chain(t.mixer.sends.iter().enumerate().filter_map(|(i, slot)| slot.as_ref().map(|slot| (i + 1, &slot.target))));
@@ -238,52 +219,18 @@ impl PreparedPathPdc {
                     // Match route_strip_feeds: only bus sends and bus/main outputs contribute.
                     _ => continue,
                 };
-                // A folder's send can return alongside its own output even with one
-                // source. Give the send a distinct lineage until the paths meet.
-                let branch =
-                    if slot != 0 && t.kind == TrackKind::Folder && matches!(lineage, Lineage::One(_)) { Lineage::One(t.id) } else { lineage };
-                direct[target] |= slot == 0;
-                lineages[target] = lineages[target].join(branch);
-                if lineage != Lineage::Empty {
-                    depth[target] = depth[target].max(hops);
-                }
                 let ch = fmt.channels();
                 if ch == 0 || ch > super::MAX_CHANNELS {
                     return None;
                 }
                 total_channels = total_channels.checked_add(ch)?;
                 max_channels = max_channels.max(ch);
-                let pre_fader = slot != 0 && t.mixer.sends[slot - 1].as_ref().is_some_and(|s| s.pre_fader);
-                edge_meta.push((Key { track: t.id, slot, pre_fader, dest: dest.clone(), format: fmt }, target, nodes.len(), ch));
+                edge_meta.push((Key { track: t.id, slot, dest: dest.clone(), format: fmt }, target, nodes.len(), ch));
             }
             nodes.push(Node { track: t.id, input, first, end: edge_meta.len(), arrival: 0, intrinsic: 0 });
         }
-        // Keep a directly routed chain prepared even while its input is empty or
-        // inactive. Moving the last source must not switch unrelated playing tracks
-        // to cold strip delays. Send-only taps keep their existing pre/post clocks.
-        let mut main_return = false;
-        let mut return_inputs = vec![false; buses.len() + 1];
-        for &i in &auxes {
-            let m = &s.tracks[i].mixer;
-            if matches!(m.output, Route::Main | Route::Bus(_))
-                && let Route::Bus(id) = m.input
-                && let Some(&input) = buses.get(&id)
-            {
-                return_inputs[input] = true;
-                // Keep history on either side of wrapping a direct return in
-                // another folder, or deleting the last source from its input.
-                main_return |= !s.tracks[i].inactive && m.output == Route::Main && (direct[input] || lineages[input] == Lineage::Empty);
-            }
-        }
-        let feeds_return = |route: &Route| matches!(route, Route::Bus(id) if buses.get(id).is_some_and(|&i| return_inputs[i]));
-        let chain = auxes.iter().any(|&i| {
-            let m = &s.tracks[i].mixer;
-            feeds_return(&m.output)
-                || (matches!(m.output, Route::Main | Route::Bus(_)) && m.sends.iter().flatten().any(|send| feeds_return(&send.target)))
-        });
-        if !chain && !main_return && !lineages.iter().zip(depth).any(|(lineage, hops)| *lineage == Lineage::Mixed && hops >= 2) {
-            return None;
-        }
+        // Prepare even without returns. Adding the first folder or restoring the
+        // last one must not switch unrelated playback onto cold delay lines.
         let block = block.clamp(16, 16_384);
         let budget = FLOAT_BUDGET.checked_sub(max_channels.checked_mul(block)?)?;
         // Reserve less per edge in wide sessions, within the same fixed memory budget.
@@ -299,7 +246,10 @@ impl PreparedPathPdc {
         }
         let edge_indices = edge_meta.iter().enumerate().map(|(i, (k, _, _, _))| ((k.track, k.slot), i)).collect();
         let histories = edge_meta.iter().enumerate().map(|(i, (k, _, _, _))| (k.clone(), i)).collect();
-        let edges = edge_meta.into_iter().map(|(key, dest, src, ch)| Edge { key, dest, src, delay: 0, ring: Ring::new(ch, capacity) }).collect();
+        let edges = edge_meta
+            .into_iter()
+            .map(|(key, dest, src, ch)| Edge { key, dest, src, delay: 0, warm_output: false, ring: Ring::new(ch, capacity) })
+            .collect();
         Some(Self {
             key: structure_fingerprint(s),
             rate: s.sample_rate.hz(),
@@ -313,7 +263,6 @@ impl PreparedPathPdc {
             arrivals: vec![0; s.busses.len() + 1],
 
             scratch: vec![vec![0.; block]; max_channels],
-            warmed_on_edit: false,
             main: 0,
         })
     }
@@ -373,8 +322,8 @@ impl PreparedPathPdc {
         // zeroed when allocated and invalidated in-place on explicit transport resets.
         // A new send has no earlier contribution. Passing it through now and
         // reading it again from the ring would play its first transient twice.
-        let direct = self.warmed_on_edit && e.key.slot == 0;
-        let (shifted, warmup) = e.ring.add(e.delay, &self.scratch, dst, frames, direct);
+        let (shifted, warmup) = e.ring.add(e.delay, &self.scratch, dst, frames, e.warm_output);
+        e.warm_output &= e.ring.valid < e.delay;
         match (shifted, warmup) {
             (true, false) => source_age.delayed(e.delay),
             (false, true) => source_age,
@@ -394,8 +343,8 @@ impl PreparedPathPdc {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.warmed_on_edit = false;
         for e in &mut self.edges {
+            e.warm_output = false;
             e.ring.reset();
         }
     }
@@ -405,7 +354,7 @@ impl PreparedPathPdc {
         let node = &self.nodes[*self.tracks.get(&key.track)?];
         let mut matching = (node.first..node.end).filter(|&i| {
             let k = &self.edges[i].key;
-            k.slot != 0 && k.pre_fader == key.pre_fader && k.dest == key.dest && k.format == key.format
+            k.slot != 0 && k.dest == key.dest && k.format == key.format
         });
         let index = matching.next()?;
         matching.next().is_none().then_some(index)
@@ -420,8 +369,8 @@ impl PreparedPathPdc {
             let source =
                 old.histories.get(key).copied().or_else(|| if key.slot != 0 && self.sole_send(key) == Some(j) { old.sole_send(key) } else { None });
             if let Some(i) = source {
-                let previous = &mut old.edges[i];
-                self.edges[j].ring.inherit(&mut previous.ring, previous.delay);
+                self.edges[j].warm_output = old.edges[i].warm_output;
+                self.edges[j].ring.inherit(&mut old.edges[i].ring);
             }
         }
     }
@@ -435,25 +384,35 @@ mod tests {
     fn resized_history_keeps_wrapped_channels_and_monitor_resets() {
         for (from, to) in [(4096, 2048), (2048, 4096), (512, 2048), (2048, 512)] {
             let delay = from.min(to) - 1;
-            let n = from + 53;
-            let input: Vec<Vec<f32>> = [1., -1.].map(|sign| (1..=n).map(|i| sign * i as f32).collect()).into();
-            let mut old = Ring::new(2, from);
-            old.add(0, &input, &mut vec![vec![0.; n]; 2], n, false);
-            let mut resized = Ring::new(2, to);
-            resized.inherit(&mut old, delay);
-            let mut out = vec![vec![0.; delay]; 2];
-            resized.add(delay, &input, &mut out, delay, true);
-            for (actual, sent) in out.iter().zip(&input) {
-                assert_eq!(actual, &sent[n - delay..]);
-            }
+            for gap in [0, 64] {
+                let n = from + 53;
+                let input: Vec<Vec<f32>> = [1., -1.].map(|sign| (1..=n + gap).map(|i| sign * i as f32).collect()).into();
+                let mut old = Ring::new(2, from);
+                old.add(0, &input, &mut vec![vec![0.; n]; 2], n, false);
+                let mut resized = Ring::new(2, to);
+                // Raise latency at adoption or after another undelayed block.
+                resized.inherit(&mut old);
+                if gap != 0 {
+                    let next: Vec<_> = input.iter().map(|ch| ch[n..].to_vec()).collect();
+                    resized.add(0, &next, &mut vec![vec![0.; gap]; 2], gap, true);
+                    let mut replacement = Ring::new(2, to);
+                    replacement.inherit(&mut resized);
+                    resized = replacement;
+                }
+                let mut out = vec![vec![0.; delay]; 2];
+                resized.add(delay, &input, &mut out, delay, true);
+                for (actual, sent) in out.iter().zip(&input) {
+                    assert_eq!(actual, &sent[n + gap - delay..]);
+                }
 
-            resized.reset();
-            resized.discard_input = true;
-            let mut restored = Ring::new(2, from);
-            restored.inherit(&mut resized, delay);
-            let mut out = vec![vec![0.; delay]; 2];
-            restored.add(delay, &input, &mut out, delay, true);
-            assert!(out.iter().flatten().all(|&x| x == 0.));
+                resized.reset();
+                resized.discard_input = true;
+                let mut restored = Ring::new(2, from);
+                restored.inherit(&mut resized);
+                let mut out = vec![vec![0.; delay]; 2];
+                restored.add(delay, &input, &mut out, delay, true);
+                assert!(out.iter().flatten().all(|&x| x == 0.));
+            }
         }
     }
 

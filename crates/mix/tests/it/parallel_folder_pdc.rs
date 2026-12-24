@@ -526,19 +526,24 @@ fn wrapping_and_unwrapping_a_late_return_keeps_main_on_time() {
         let mut out = vec![vec![0.0; 64]; 2];
         let mut wrong = Vec::new();
         for pos in (0..3072).step_by(64) {
-            if pos == 1024 {
+            // Change the graph while the reference is still in preroll.
+            if pos == 64 {
+                s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+            } else if pos == 128 {
+                s = original.clone();
+            } else if pos == 1024 {
                 node(&mut s, TrackKind::Folder, "Outer", outer, Route::Main);
                 s.track_mut(late).unwrap().mixer.output = Route::Bus(outer);
             } else if pos == 2048 {
                 s = original.clone();
             }
-            if matches!(pos, 1024 | 2048) {
+            if matches!(pos, 64 | 128 | 1024 | 2048) {
                 mix.replace_path_pdc(PreparedPathPdc::prepare(&s, 64));
                 mix.warm_path_pdc_on_edit();
             }
             mix.render(&s, pos as i64, 64, &mut out);
             assert_eq!(mix.latency, 240);
-            wrong.extend((pos..pos + 64).filter(|&n| n >= 240 && (out[1][n - pos] - signal[n - 240]).abs() > 1e-5));
+            wrong.extend((pos..pos + 64).filter(|&n| (out[1][n - pos] - n.checked_sub(240).map_or(0., |at| signal[at])).abs() > 1e-5));
         }
         assert!(wrong.is_empty(), "{} misplaced samples from {:?} to {:?}", wrong.len(), wrong.first(), wrong.last());
     }
