@@ -2264,8 +2264,9 @@ fn a_pencil_click_on_a_plugin_lane_uses_the_plugin_range() {
     assert!((points[0].value + 12.0).abs() < 0.01, "{}", points[0].value);
 }
 
-#[test]
-fn a_pencil_stroke_replaces_the_breakpoints_under_it_in_one_undo_step() {
+/// The Pencil over the volume lane of a track with a breakpoint at -40 dB every ten points, and the height of the lane's
+/// centre.
+fn pencil_over_breakpoints() -> (Harness<'static, SoundApp>, TrackId, f32) {
     let mut engine = soundcraft_engine::demo::demo_engine();
     let kick = engine.session().track_by_name("Kick").unwrap().id;
     engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
@@ -2277,10 +2278,17 @@ fn a_pencil_stroke_replaces_the_breakpoints_under_it_in_one_undo_step() {
         h.state_mut().engine.execute("automation.set_point", &json!({"track": kick.0, "param": "volume", "at": at, "value": -40.0})).unwrap();
     }
     h.run_steps(2);
-    let before = volume_points(&h, kick);
     let s = h.state().engine.session_arc();
     let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
     let y = lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl).center().y;
+    (h, kick, y)
+}
+
+#[test]
+fn a_pencil_stroke_replaces_the_breakpoints_under_it_in_one_undo_step() {
+    let (mut h, kick, y) = pencil_over_breakpoints();
+    let tl = timeline(&h);
+    let before = volume_points(&h, kick);
     // Two strokes, so that the first one's undo step also shows not to take in the second.
     drag(&mut h, pos2(tl.min.x + 100.0, y), pos2(tl.min.x + 200.0, y));
     let first = volume_points(&h, kick);
@@ -2302,6 +2310,36 @@ fn a_pencil_stroke_replaces_the_breakpoints_under_it_in_one_undo_step() {
 fn a_pencil_stroke_that_goes_back_leaves_its_later_part() {
     let there_and_back = [(0, 1.0), (10, 1.0), (20, 1.0), (30, 1.0), (15, 2.0), (5, 2.0)];
     assert_eq!(super::drag::stroke_curve(&there_and_back).into_iter().collect::<Vec<_>>(), [(0, 1.0), (5, 2.0), (15, 2.0), (30, 1.0)]);
+}
+
+/// Drawn to the right and then, higher, back over its last part: there only the way back is left, no old breakpoint
+/// stays under the stroke, and one undo brings them all back.
+#[test]
+fn a_pencil_stroke_that_goes_back_is_written_over_its_earlier_part_in_one_undo_step() {
+    let (mut h, kick, y) = pencil_over_breakpoints();
+    let tl = timeline(&h);
+    let before = volume_points(&h, kick);
+    let there = (0..=8).map(|k| pos2(tl.min.x + 100.0 + 12.5 * k as f32, y));
+    let back = (0..=3).map(|k| pos2(tl.min.x + 192.5 - 12.5 * k as f32, y - 8.0));
+    let stroke: Vec<Pos2> = there.chain(back).collect();
+    h.hover_at(stroke[0]);
+    h.drag_at(stroke[0]);
+    for at in &stroke[1..] {
+        h.hover_at(*at);
+    }
+    h.drop_at(stroke[12]);
+    h.step();
+
+    let after = volume_points(&h, kick);
+    let (kept, drawn): (Vec<_>, Vec<_>) = after.into_iter().partition(|p| before.contains(p));
+    let [left, right] = [stroke[12], stroke[8]].map(|p| sample_at(h.state().engine.session(), tl, p.x));
+    let (start, there) = drawn[0];
+    assert!(start < left && there > -30.0, "{drawn:?}");
+    assert!(drawn.iter().all(|(at, db)| (*db > there) == (left..right).contains(at)), "{left}..{right}: {drawn:?}");
+    let around: Vec<_> = before.iter().filter(|(at, _)| *at < start || *at > right).copied().collect();
+    assert_eq!(kept, around, "only what is under the stroke goes");
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(volume_points(&h, kick), before, "one undo step");
 }
 
 /// A lane left behind by a replaced plug-in, as older versions saved it, is still drawn. A drag the engine
