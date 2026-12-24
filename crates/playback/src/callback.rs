@@ -1702,10 +1702,11 @@ impl Side {
         }
     }
 
-    /// Commands must never observe a later edit coalesced ahead of them.
+    /// Commands must never observe a later edit coalesced ahead of them. Do
+    /// not reclaim here: a slow destructor must not delay sending transport or
+    /// record-end. The existing idle and publication paths collect resources.
     pub(crate) fn seal_publication(&mut self) {
         self.coalescible = None;
-        self.collect_garbage();
     }
 
     pub(crate) fn publish_session(&mut self, tx: &Sender<Cmd>, session: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {

@@ -4008,3 +4008,25 @@ fn publication_keeps_band_auditions_with_their_session_and_through_a_rate_change
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(st.mix.auditions(), [None; soundcraft_mix::MAX_AUDITIONS]);
 }
+
+#[test]
+fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let initial = Arc::new(Session::default());
+    let old = Arc::downgrade(&initial);
+    let mut st = AudioState::new(rx, test_shared(), initial, 48_000.0, gtx);
+    assert!(side.publish_session(&tx, Arc::new(Session::default()), &StateGenerations::new(), None));
+    st.fill(&mut [0.0; 256], 2);
+    assert_eq!(old.strong_count(), 1);
+    // Stop and end_recording both seal before sending: no resource destructor
+    // should run at that barrier, even if an envelope is ready to reclaim.
+    side.seal_publication();
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Recording(false, 0)).unwrap();
+    assert_eq!(old.strong_count(), 1, "transport admission reclaimed the envelope");
+    st.fill(&mut [0.0; 256], 2);
+    side.collect_garbage();
+    assert_eq!(old.strong_count(), 0, "idle collection owns reclamation");
+}
