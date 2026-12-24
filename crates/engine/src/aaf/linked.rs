@@ -101,7 +101,8 @@ fn find(finder: &mut Finder, src: &Source, rate: u32) -> Result<(PathBuf, [u8; 3
         }
         Err(why) if !finder.enabled() => Err(why),
         Err(why) => {
-            let found = finder.find(identity, None).and_then(|(path, digest)| Ok((finder.load_aaf(src, &path, Some(digest), rate)?, path)));
+            let found =
+                finder.find_instead_of(identity, &path).and_then(|(path, digest)| Ok((finder.load_aaf(src, &path, Some(digest), rate)?, path)));
             let (loaded, path) = found.map_err(|err| bad(format!("{why}; {err}")))?;
             Ok((path, loaded.digest, loaded.audio))
         }
