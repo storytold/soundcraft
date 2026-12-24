@@ -223,6 +223,8 @@ pub struct NoteDrag {
     pub start: egui::Pos2,
     pub dx_ticks: i64,
     pub dy_semi: i64,
+    /// Alt (Option on macOS) is held: the move copies the notes and leaves them in place.
+    pub copy: bool,
 }
 
 /// The MIDI clip being edited: the first selected MIDI clip, else a MIDI clip under the insertion
@@ -1334,21 +1336,12 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
     let Roll { sequence, grid_ticks, .. } = *g;
     // Notes.
     let drag = app.midi.drag.clone();
+    // A move shifts every selected note by one delta, held back so the earliest stops at tick 0, as
+    // the engine applies it: draw the notes where the release will put them.
+    let move_dx = drag.as_ref().filter(|d| d.trim.is_none()).map_or(0, |d| shared_delta(&sequence.notes, &app.midi.selected, d.dx_ticks));
     let names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
     for (i, n) in sequence.notes.iter().enumerate() {
         let (mut st, mut ln, mut p) = (n.start, n.length, i32::from(n.pitch));
-        if let Some(d) = &drag
-            && (d.index == i || (d.trim.is_none() && app.midi.selected.contains(&i) && app.midi.selected.contains(&d.index)))
-        {
-            match d.trim {
-                Some(end) => (st, ln) = trimmed(st, ln, end, d.dx_ticks, grid_ticks, trim_room(&sequence.notes, i)),
-                None => {
-                    st = (st + d.dx_ticks).max(0);
-                    p = (p + d.dy_semi as i32).clamp(0, 127);
-                }
-            }
-        }
-        let r = g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0));
         let sel = app.midi.selected.contains(&i);
         let k = 0.45 + 0.55 * f32::from(n.velocity) / 127.0;
         let fill = if sel {
@@ -1356,6 +1349,22 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
         } else {
             Color32::from_rgb((f32::from(base.r()) * k) as u8, (f32::from(base.g()) * k) as u8, (f32::from(base.b()) * k) as u8)
         };
+        if let Some(d) = &drag
+            && (d.index == i || (d.trim.is_none() && sel && app.midi.selected.contains(&d.index)))
+        {
+            match d.trim {
+                Some(end) => (st, ln) = trimmed(st, ln, end, d.dx_ticks, grid_ticks, trim_room(&sequence.notes, i)),
+                None => {
+                    // A copy leaves the note where it is: draw it there, and the copy where it lands.
+                    if d.copy {
+                        painter.rect(g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0)), 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+                    }
+                    st = (st + move_dx).max(0);
+                    p = (p + d.dy_semi as i32).clamp(0, 127);
+                }
+            }
+        }
+        let r = g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0));
         painter.rect(r, 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
         if names && let Ok(pitch) = u8::try_from(p) {
             draw_note_name(painter, r, pitch, fill);
@@ -1387,6 +1396,23 @@ fn draw_note_name(painter: &egui::Painter, note: Rect, pitch: u8, fill: Color32)
     if name.size().x + NAME_PAD * 2.0 <= seen.width() {
         painter.with_clip_rect(seen).galley(pos2(seen.min.x + NAME_PAD, note.center().y - name.size().y / 2.0), name, ink);
     }
+}
+
+/// `dx` ticks for the `selected` notes as one move shifts them: held back so the earliest selected
+/// note stops at tick 0 and the notes keep their spacing (`midi.notes_move` does the same).
+fn shared_delta(notes: &[soundcraft_midi::Note], selected: &[usize], dx: i64) -> i64 {
+    selected.iter().filter_map(|&i| notes.get(i)).map(|n| n.start).min().map_or(dx, |earliest| dx.max(earliest.saturating_neg().min(0)))
+}
+
+/// Whether a copy drag of the selection by `dx` ticks and `dy` semitones adds any note, as the
+/// engine adds them: a copy held back at tick 0 or at the pitch range's edges onto its own note, or
+/// one that starts at or past the clip's end (`len_ticks`), is left out.
+fn moves_any(notes: &[soundcraft_midi::Note], selected: &[usize], dx: i64, dy: i64, len_ticks: i64) -> bool {
+    let dx = shared_delta(notes, selected, dx);
+    selected
+        .iter()
+        .filter_map(|&i| notes.get(i))
+        .any(|n| (dx != 0 || (i64::from(n.pitch) + dy).clamp(0, 127) != i64::from(n.pitch)) && n.start.saturating_add(dx).max(0) < len_ticks)
 }
 
 /// Pointer interaction on the roll: note and band selection, drags and clicks.
@@ -1424,7 +1450,7 @@ fn note_pointer(
             if !app.midi.selected.contains(&i) {
                 app.midi.selected = vec![i];
             }
-            app.midi.drag = Some(NoteDrag { index: i, trim, start: p, dx_ticks: 0, dy_semi: 0 });
+            app.midi.drag = Some(NoteDrag { index: i, trim, start: p, dx_ticks: 0, dy_semi: 0, copy: false });
         } else {
             app.midi.band = Some(p);
         }
@@ -1465,6 +1491,7 @@ fn note_pointer(
     {
         d.dx_ticks = g.snap((p.x - d.start.x) / px_per_tick);
         d.dy_semi = -((p.y - d.start.y) / ROW_H).round() as i64;
+        d.copy = ui.input(|i| i.modifiers.alt);
     }
     // egui ends the drag on Escape as on a release: drop it first, so it isn't committed.
     if app.midi.drag.is_some() && crate::framework::escape_pressed(ui.ctx()) {
@@ -1492,6 +1519,17 @@ fn note_pointer(
                         _ => Vec::new(),
                     };
                 }
+            }
+        } else if ui.input(|i| i.modifiers.alt) {
+            // Alt as it is on release decides: the frame that ends a drag is not a dragged frame.
+            // A copy drag that moves nothing sends no command, so no empty undo step.
+            if moves_any(&sequence.notes, &app.midi.selected, d.dx_ticks, d.dy_semi, g.len_ticks) {
+                let copied = app.run(
+                    "midi.notes_move",
+                    json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi, "copy": true}),
+                );
+                // The copies become the selection, at their indices after the engine's re-sort.
+                app.midi.selected = copied.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
             }
         } else if d.dx_ticks != 0 || d.dy_semi != 0 {
             let _ = app
@@ -2461,6 +2499,28 @@ mod tests {
             assert!(2.0 * trim_zone(width) < width, "a {width} pt note has a middle outside its trim zones");
         }
         assert!(trim_zone(400.0) > trim_zone(3.0), "wide notes get a larger zone than narrow ones");
+    }
+
+    #[test]
+    fn a_move_preview_holds_back_at_tick_zero_as_the_engine_does() {
+        let note = |start| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 };
+        let notes = [note(0), note(480), note(960)];
+        assert_eq!(shared_delta(&notes, &[0, 1], -480), 0, "the earliest selected note is already at 0");
+        let dx = shared_delta(&notes, &[1, 2], -960);
+        assert!(dx < 0 && 480 + dx == 0, "held back so the earliest selected note stops at 0: {dx}");
+        assert_eq!(shared_delta(&notes, &[1], 240), 240, "a move right is never held back");
+    }
+
+    #[test]
+    fn a_drag_held_back_at_the_edges_moves_nothing() {
+        let note = |pitch, start| soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 };
+        let notes = [note(60, 0), note(127, 480)];
+        assert!(!moves_any(&notes, &[0], -480, 0, 3840), "held at tick 0");
+        assert!(!moves_any(&notes, &[1], 0, 3, 3840), "held at the top pitch");
+        assert!(moves_any(&notes, &[0, 1], 0, 3, 3840), "one note still moves up");
+        assert!(moves_any(&notes, &[1], 0, -1, 3840));
+        assert!(!moves_any(&notes, &[1], 3360, 0, 3840), "the copy would start at the clip's end");
+        assert!(moves_any(&notes, &[0, 1], 3360, 0, 3840), "the first note's copy still lands in the clip");
     }
 
     #[test]
