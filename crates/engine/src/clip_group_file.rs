@@ -9,7 +9,7 @@ use craft_audio::EncodeOptions;
 use serde::{Deserialize, Serialize};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, ClipId, SourceId, TrackId, TrackKind};
-use soundcraft_time::Samples;
+use soundcraft_time::{Range, Samples};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -39,6 +39,8 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     let mut lanes: Vec<(usize, Vec<Clip>)> = Vec::new();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
+        // The group would come in without this clip.
+        crate::io::refuse_missing_clip(s, "file.export_clip_groups", c)?;
         let ti = s.tracks.iter().position(|x| x.id == t).unwrap_or(0);
         match lanes.iter_mut().find(|(i, _)| *i == ti) {
             Some((_, v)) => v.push(c.clone()),
@@ -71,7 +73,7 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
                 let bytes = craft_audio::encode(&buf.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
                 // As a session's audio is saved, never over other audio: another group's can be here, from a session
                 // whose source has the same name and id.
-                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes)?;
+                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes, &|_| false)?;
                 slot.insert(format!("{audio_dir_name}/{name}"));
             }
             lane.push(c);
@@ -166,10 +168,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     if file.lanes.is_empty() {
         return Ok(Vec::new());
     }
-    let src_rate = f64::from(file.sample_rate.max(1));
     let s = e.session_mut();
-    let ratio = f64::from(s.sample_rate.hz()) / src_rate;
-    let scale = |v: Samples| -> Samples { (v as f64 * ratio).round() as Samples };
     let sources: Vec<SourceId> = decoded
         .into_iter()
         .map(|(rel, buf)| {
@@ -179,12 +178,17 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
         .collect();
     let map: BTreeMap<u64, SourceId> = file_of.into_iter().filter_map(|(old, n)| Some((old, *sources.get(n)?))).collect();
     let below: Vec<_> = s.tracks.iter().skip_while(|t| Some(t.id) != first).map(|t| (t.id, t.kind)).collect();
-    let mut below = below.into_iter();
+    // The first track a later lane may take. A lane that finds no track below gets a new one and
+    // leaves this where it was, so the next lane still searches the same free tracks.
+    let mut next = 0;
     let mut placed = Vec::new();
     let group_id = s.alloc();
     for lane in file.lanes {
-        let target = match below.find(|(_, kind)| plays(*kind, &lane)) {
-            Some((t, _)) => t,
+        let target = match below.iter().enumerate().skip(next).find(|(_, (_, kind))| plays(*kind, &lane)) {
+            Some((i, (t, _))) => {
+                next = i + 1;
+                *t
+            }
             None => {
                 let channels = lane
                     .iter()
@@ -199,36 +203,36 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
         };
         let target_kind = s.track(target).map(|t| t.kind);
         let mut prepared = Vec::new();
+        let mut replaced = Vec::new();
+        let mut lane = lane;
+        crate::edit::drop_collapsed_at_rate(&mut lane, file.sample_rate, s.sample_rate.hz());
         for mut c in lane {
-            if let ClipContent::Audio { source, offset } = &mut c.content {
+            if let ClipContent::Audio { source, .. } = &mut c.content {
                 // A lane comes from one track; in a file edited by hand it may mix kinds, and the track plays one.
                 if target_kind != Some(TrackKind::Audio) {
                     continue;
                 }
                 let Some(n) = map.get(&source.0) else { continue };
                 *source = *n;
-                *offset = scale(*offset);
             } else if !matches!(c.content, ClipContent::Midi { .. }) || !target_kind.is_some_and(TrackKind::is_midi) {
                 continue;
             }
             c.id = s.new_clip_id();
-            c.start = at.saturating_add(scale(c.start.max(0)));
-            c.length = scale(c.length);
-            c.fade_in.len = scale(c.fade_in.len);
-            c.fade_out.len = scale(c.fade_out.len);
-            c.sync_point = scale(c.sync_point);
-            c.gain_env.iter_mut().for_each(|(at, _)| *at = scale(*at));
+            c.start = c.start.max(0);
+            let end = crate::edit::clip_at_rate(&mut c, file.sample_rate, s);
+            c.start = at.saturating_add(c.start);
             c.group = Some(group_id);
             // The file does not hold the Auto Rename schemes of the session it came from.
             c.auto_name = None;
             c.sanitize();
             placed.push(c.id);
+            replaced.push(Range::new(c.start, at.saturating_add(end).max(c.end())));
             prepared.push(c);
         }
         // Clear what was already on the track first, then add the whole lane at once, so clips of
         // the group that overlap each other (crossfades) keep their overlap.
-        for c in &prepared {
-            crate::edit::clear_range(s, target, c.range(), false);
+        for range in replaced {
+            crate::edit::clear_range(s, target, range, false);
         }
         if let Some(pl) = s.track_mut(target).and_then(|t| t.playlist_mut()) {
             pl.clips.extend(prepared);
@@ -319,6 +323,24 @@ mod tests {
         assert_eq!(names, ["Kick", "Between", "Snare"]);
         let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": "Kick"})).unwrap();
         assert_eq!(tracks_of(&e, &r), ["Kick", "Snare"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3409: a lane that finds no track below gets a new one, and the lanes after it still take
+    /// the free tracks that can play them.
+    #[test]
+    fn a_lane_with_no_track_below_leaves_the_free_tracks_to_the_next_lanes() {
+        let mut e = crate::demo::demo_engine();
+        let (dir, path) = group_of(&mut e, "unmatched", &["Kick", "Snare", "Keys"]);
+        // Lanes audio, MIDI, audio: the export orders them by track, so swap the last two.
+        let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file["lanes"].as_array_mut().unwrap().swap(1, 2);
+        std::fs::write(&path, file.to_string()).unwrap();
+        // With no instrument or MIDI track left, the MIDI lane finds nothing below.
+        e.execute("track.delete", &json!({"tracks": ["Keys", "Lead"]})).unwrap();
+        assert!(e.session().tracks.iter().all(|t| !t.kind.is_midi()), "no track can play the MIDI lane");
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": "Kick"})).unwrap();
+        assert_eq!(tracks_of(&e, &r), ["Kick", "Clip Group", "Snare"], "the last audio lane takes the next free audio track");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -580,6 +602,48 @@ mod tests {
         assert_eq!((c.length, c.fade_in.len, c.fade_out.len, c.sync_point), (20_000, 2000, 4000, 1000));
         assert_eq!(c.gain_env.iter().map(|&(at, _)| at).collect::<Vec<_>>(), vec![200, 8000]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Imports at 0 a group with one clip, which plays a 44.1 kHz file of 16 samples from `offset` to its end.
+    fn import_one(e: &mut crate::Engine, start: i64, offset: i64, params: serde_json::Value) {
+        let dir = std::env::temp_dir().join(format!("sc-grp-one-{start}-{offset}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.25; 16]] };
+        std::fs::write(dir.join("k.wav"), craft_audio::encode(&audio, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let content = json!({"Audio": {"source": 1, "offset": offset}});
+        let clip = json!({"id": 1, "name": "k", "start": start, "length": 16 - offset, "content": content});
+        let audio = json!({"1": "k.wav"});
+        let file = json!({"format": "soundcraft.clipgroup", "version": 1, "sample_rate": 44_100, "length": 17, "lanes": [[clip]], "audio": audio});
+        let path = dir.join("k.scgrp");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let mut params = params;
+        params["path"] = json!(path);
+        params["at"] = json!(0);
+        e.execute("file.import_clip_groups", &params).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The clip plays all 16 samples of its file from sample 1 on: with both ends rounded it would get 18 here, its file 17.
+    #[test]
+    fn a_clip_of_a_whole_file_fits_its_audio_at_another_sample_rate() {
+        let mut e = crate::Engine::default();
+        import_one(&mut e, 1, 0, json!({}));
+        assert_eq!(e.execute("session.audio_health", &json!({})).unwrap()["healthy"], true);
+    }
+
+    /// The clip takes the place of 11 samples here, and its file has only 10 for it.
+    #[test]
+    fn nothing_of_the_old_audio_is_left_at_the_end_of_an_imported_clip_at_another_sample_rate() {
+        let mut e = crate::Engine::default();
+        let s = e.session_mut();
+        let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("old"));
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 100]] };
+        let old = crate::io::add_source(s, "old", audio, None, soundcraft_model::FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "old", old, 0, 0, 100);
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+        import_one(&mut e, 0, 6, json!({"track": "old"}));
+        let clips = e.session().track(track).unwrap().clips();
+        assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(0, 10), (11, 100)]);
     }
 
     #[test]

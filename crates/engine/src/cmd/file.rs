@@ -7,8 +7,10 @@ use super::{
 use crate::io::ImportTo;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_ltc::Decoder;
 use soundcraft_model::{Session, TrackId, TrackKind};
-use soundcraft_time::SampleRate;
+use soundcraft_time::{FrameRate, SampleRate};
+use std::collections::BTreeSet;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -39,8 +41,9 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "session.save_copy", "Save Session Copy In...", ["File"], None, "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.save_copy", "`path` required"))?.to_string();
-            refuse_replacing(e, "session.save_copy", &crate::io::session_file(&path), p)?;
-            let written = crate::io::save_session_copy(e, &path)?;
+            let file = crate::io::session_file(&path);
+            refuse_replacing(e, "session.save_copy", &file, p)?;
+            let written = crate::io::save_session_copy_to(e, file)?;
             Ok(json!({"path": path, "audio_files_written": written}))
         }),
         cmd!(noundo "session.save_template", "Save As Template...", ["File"], None, "{path, replace?: false}", always, |e, p| {
@@ -57,6 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             } else {
                 crate::io::replace_file(&file.with_extension("scraft.tmp"), &file, text.as_bytes())?;
             }
+            e.wrote_other_session(&file);
             Ok(json!({"path": file}))
         }),
         cmd!("session.comments", "Session Comments", [], None, "{comments}", always, |e, p| {
@@ -78,27 +82,36 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             import_audio
         ),
-        cmd!("file.import_midi", "MIDI...", ["File", "Import"], Some("Cmd+Alt+I"), "{path, at?}", always, |e, p| {
-            let path = str_param(p, "path").ok_or_else(|| bad("file.import_midi", "`path` required"))?.to_string();
-            let at = position_param(e, "file.import_midi", p, "at")?.unwrap_or(0);
-            let bytes = crate::io::read_file(&path)?;
-            let tracks = crate::io::import_midi_bytes(e, &bytes, at, bool_or(p, "tempo_map", true))?;
-            let sysex_packets: usize = tracks
-                .iter()
-                .filter_map(|id| e.session().track(*id))
-                .flat_map(|t| t.clips())
-                .map(|c| match &c.content {
-                    soundcraft_model::ClipContent::Midi { sequence } => sequence.sysex.len(),
-                    _ => 0,
-                })
-                .sum();
-            let mut result = json!({"tracks": tracks});
-            if sysex_packets > 0 {
-                result["sysex_packets"] = json!(sysex_packets);
-                result["warnings"] = json!(["SysEx packets are retained for session saves and MIDI export; SysEx playback is not supported."]);
+        cmd!(
+            "file.import_midi",
+            "MIDI...",
+            ["File", "Import"],
+            Some("Cmd+Alt+I"),
+            "{path, at?, tempo_map?: true (false keeps the session's tempo and meter map)} — the result's `tempo_map_changed` says whether the file's tempo or meter changes replaced the session's",
+            always,
+            |e, p| {
+                let path = str_param(p, "path").ok_or_else(|| bad("file.import_midi", "`path` required"))?.to_string();
+                let at = position_param(e, "file.import_midi", p, "at")?.unwrap_or(0);
+                let bytes = crate::io::read_file(&path)?;
+                let before = e.session().tempo.clone();
+                let tracks = crate::io::import_midi_bytes(e, &bytes, at, bool_or(p, "tempo_map", true))?;
+                let sysex_packets: usize = tracks
+                    .iter()
+                    .filter_map(|id| e.session().track(*id))
+                    .flat_map(|t| t.clips())
+                    .map(|c| match &c.content {
+                        soundcraft_model::ClipContent::Midi { sequence } => sequence.sysex.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                let mut result = json!({"tracks": tracks, "tempo_map_changed": e.session().tempo != before});
+                if sysex_packets > 0 {
+                    result["sysex_packets"] = json!(sysex_packets);
+                    result["warnings"] = json!(["SysEx packets are retained for session saves and MIDI export; SysEx playback is not supported."]);
+                }
+                Ok(result)
             }
-            Ok(result)
-        }),
+        ),
         cmd!(
             "file.import_video",
             "Video...",
@@ -109,29 +122,28 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| {
                 let path = str_param(p, "path").ok_or_else(|| bad("file.import_video", "`path` required"))?.to_string();
                 let at = position_param(e, "file.import_video", p, "at")?.unwrap_or(0).max(0);
-                let bytes = crate::io::read_file(&path)?;
-                crate::io::import_video_bytes(e, &path, bytes, at)
+                // When the app's import queue handed a movie over (`Engine::offer_movie`), this only places it. A
+                // direct call reads the file. The path is checked the same way either way.
+                crate::file_access::check_read(std::path::Path::new(&path)).map_err(crate::EngineError::Io)?;
+                match e.take_movie(std::path::Path::new(&path)) {
+                    crate::OfferedMovie::Ready(movie) => crate::io::place_movie(e, &path, *movie, at),
+                    // The queue runs this on the UI thread, where reading the file would hold the window up. It
+                    // reads the file again on its worker.
+                    crate::OfferedMovie::Stale => Err(crate::EngineError::Io(format!("{path}: the file changed while it was being imported"))),
+                    crate::OfferedMovie::None => {
+                        let bytes = crate::io::read_file(&path)?;
+                        crate::io::import_video_bytes(e, &path, bytes, at)
+                    }
+                }
             }
         ),
         cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target", always, bounce),
         cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo}", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
-            let r = bounce_range(e, "file.bounce_stems", p)?;
-            let format_name = match p.get("format") {
-                None => "wav",
-                Some(value) => value.as_str().ok_or_else(|| bad("file.bounce_stems", "`format` must be a string"))?,
-            };
-            let format = craft_audio::encode_format_for(format_name).ok_or_else(|| {
-                let supported = craft_audio::ENCODE_EXTENSIONS.join(", ");
-                bad("file.bounce_stems", format!("cannot write `{format_name}` files (supported: {supported})"))
-            })?;
-            let bit_depth = match p.get("bit_depth").map(|b| b.to_string().trim_matches('"').to_string()).as_deref() {
-                Some("16") => craft_audio::BitDepth::Int16,
-                Some("32") | Some("32f") => craft_audio::BitDepth::Float32,
-                _ => craft_audio::BitDepth::Int24,
-            };
+            let r = bounce_range(e, crate::io::BOUNCE_STEMS_ID, p)?;
+            let opts = encode_options("file.bounce_stems", p, p.get("format"))?.with_dither(bool_or(p, "dither", true));
             let fold = fold_down_param(p, "file.bounce_stems")?;
-            let files = crate::io::bounce_stems_with(e, &dir, r, &craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(bool_or(p, "dither", true)), fold)?;
+            let files = crate::io::bounce_stems_with(e, &dir, r, &opts, fold)?;
             Ok(json!({"files": files}))
         }),
         cmd!(noundo "file.export_midi", "MIDI...", ["File", "Export"], None, "{path, tracks?, replace?: false}", always, |e, p| {
@@ -140,28 +152,41 @@ pub fn specs() -> Vec<CommandSpec> {
             let only = if p.get("tracks").is_some() || p.get("track").is_some() { Some(tracks_param(e, "file.export_midi", p)?) } else { None };
             let bytes = crate::io::export_midi(e, only.as_deref())?;
             crate::io::write_file(&path, &bytes)?;
+            e.wrote_other_session(std::path::Path::new(&path));
             Ok(json!({"path": path, "bytes": bytes.len()}))
         }),
+        cmd!(
+            query
+            "file.read_ltc",
+            "Read Linear Timecode...",
+            [],
+            None,
+            "{path, rate?: '30' (auto when omitted), channel?: 0, speed?: 1.0, max_frames?: 4096}",
+            always,
+            read_ltc
+        ),
         cmd!(noundo "file.export_session_text", "Session Info as Text...", ["File", "Export"], None, "{path?, replace?: false}", always, |e, p| {
             let text = crate::inspect::session_text(e);
             if let Some(path) = str_param(p, "path") {
                 refuse_replacing(e, "file.export_session_text", std::path::Path::new(path), p)?;
                 crate::io::write_file(path, text.as_bytes())?;
+                e.wrote_other_session(std::path::Path::new(path));
             }
             Ok(json!({"text": text}))
         }),
-        cmd!(noundo "file.export_clips", "Export Clips as Files...", [], Some("Cmd+Shift+K"), "{dir, clips?, format?: wav}", always, |e, p| {
+        cmd!(noundo "file.export_clips", "Export Clips as Files...", [], Some("Cmd+Shift+K"), "{dir, clips?, format?: wav|aiff|flac, bit_depth?: 16|24|32f} → written, and clipped: how many of the clips went over full scale and were cut off there (none in 32f)", always, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.export_clips", "`dir` required"))?.to_string();
             let ids = clip_ids_param(e, p);
             if ids.is_empty() {
                 return Err(bad("file.export_clips", "no clips selected"));
             }
+            let opts = encode_options("file.export_clips", p, p.get("format").filter(|v| !v.is_null()))?;
             for (t, c) in ids.iter().filter_map(|id| e.session().find_clip(*id)) {
                 let channels = e.session().track(t).map_or(1, |x| x.channels());
                 crate::io::refuse_longer(e.session(), "file.export_clips", &c.name, "export", c.length, crate::io::render_limit(channels))?;
             }
-            let n = crate::io::export_clips(e, &ids, &dir)?;
-            Ok(json!({"written": n, "dir": dir}))
+            let (written, clipped) = crate::io::export_clips(e, &ids, &dir, &opts)?;
+            Ok(json!({"written": written, "clipped": clipped, "dir": dir}))
         }),
         cmd!(noundo "file.export_selected_tracks_as_session", "Selected Tracks as New Session...", ["File", "Export"], None, "{path, tracks?, replace?: false}", has_selection, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("file.export_selected_tracks_as_session", "`path` required"))?.to_string();
@@ -170,8 +195,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let mut s = e.session().clone();
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
+            keep_used_media(&mut s);
             let mut tmp = crate::Engine::new(s);
             crate::io::save_session(&mut tmp, &path)?;
+            e.wrote_other_session(&crate::io::session_file(&path));
             Ok(json!({"path": path}))
         }),
         cmd!(noundo "file.export_sibelius", "MusicXML...", ["File", "Export"], None, "{path, tracks?, replace?: false} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {
@@ -215,6 +242,7 @@ pub fn specs() -> Vec<CommandSpec> {
             refuse_replacing(e, "file.export_clip_groups", &crate::io::written_file("file.export_clip_groups", &path), p)?;
             let ids = clip_ids_param(e, p);
             let n = crate::clip_group_file::export(e, &ids, &path)?;
+            e.wrote_other_session(&crate::clip_group_file::with_extension(&path));
             Ok(json!({"path": path, "clips": n}))
         }),
         cmd!(
@@ -240,7 +268,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(query "file.get_info", "Get Info...", ["File"], None, "{}", always, |e, _| Ok(crate::inspect::session(e, false))),
         #[cfg(any(unix, windows))]
-        cmd!(noundo "media.configure", "Media Catalog Settings", [], None, "{enabled, folders: [full path, ..], preferred?: one of the folders, record_to?: one of the folders} (this computer's Media Folders)", always, configure_media),
+        cmd!(noundo "media.configure", "Media Catalog Settings", [], None, "{enabled, folders: [full path, ..], preferred?: one of the folders, record_to?: one of the folders, forget_drives?: [folder, ..] (use these as they are now, also where the drive they were on is away)} (this computer's Media Folders)", always, configure_media),
         #[cfg(any(unix, windows))]
         cmd!(noundo "media.refresh", "Scan Media Folders", [], None, "{} — list the recordings in the Media Folders and bring online those the session is missing", always, |e, _| {
             let found = match e.take_refresh() {
@@ -264,6 +292,143 @@ pub(super) fn refuse_replacing(e: &Engine, id: &str, file: &std::path::Path, p: 
         return Err(bad(id, format!("{} already exists: pass `replace: true` to replace it", file.display())));
     }
     Ok(())
+}
+
+fn ltc_rate(e: &Engine, p: &Value, id: &str) -> Result<FrameRate> {
+    let rate = match p.get("rate") {
+        None => e.session().frame_rate,
+        Some(value) => {
+            let label = value.as_str().ok_or_else(|| bad(id, "`rate` must be a frame-rate label such as `30` or `29.97 Drop`"))?;
+            FrameRate::ALL
+                .into_iter()
+                .find(|rate| rate.label().eq_ignore_ascii_case(label))
+                .ok_or_else(|| bad(id, format!("unknown frame rate `{label}`")))?
+        }
+    };
+    if !soundcraft_ltc::is_supported(rate) {
+        return Err(bad(id, format!("LTC does not support {}", rate.label())));
+    }
+    Ok(rate)
+}
+
+fn detect_ltc_rate(channel: &[f32], sample_rate: SampleRate, speed: f64, fallback: FrameRate) -> FrameRate {
+    let window = &channel[..channel.len().min((sample_rate.as_f64() * 10.0) as usize)];
+    let mut best = fallback;
+    let mut best_count = 0usize;
+    let mut best_matches = false;
+    let mut rates = vec![fallback];
+    rates.extend(soundcraft_ltc::SUPPORTED_RATES.into_iter().filter(|rate| *rate != fallback));
+    for rate in rates {
+        let mut decoder = Decoder::new(sample_rate, rate);
+        decoder.set_speed(speed);
+        let mut count = 0usize;
+        decoder.push(window, |_| count = count.saturating_add(1));
+        // A higher hint can decode the same frames as the real rate. On a tie, prefer the
+        // candidate whose measured rate agrees with itself.
+        let matches = decoder.status().rate == Some(rate);
+        if count > best_count || (count == best_count && matches && !best_matches) {
+            best_count = count;
+            best = rate;
+            best_matches = matches;
+        }
+    }
+    best
+}
+
+/// The most bytes `file.read_ltc` reads from a file: 512 MiB, about an hour of 48 kHz mono 24-bit audio.
+const MAX_LTC_FILE_BYTES: u64 = 512 << 20;
+
+/// The bytes of the file at `path`, read no further than one byte past `limit`: a file of exactly
+/// `limit` bytes is read, a longer one (however it grew while being read) is refused.
+fn read_ltc_bytes(path: &str, limit: u64) -> Result<Vec<u8>> {
+    let bytes = crate::io::read_file_capped(path, limit)?;
+    if bytes.len() as u64 > limit {
+        return Err(EngineError::Io(format!("{path}: too large to read (at most {limit} bytes)")));
+    }
+    Ok(bytes)
+}
+
+fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "file.read_ltc";
+    let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
+    // Every parameter is checked before the file is read, so a bad request costs nothing.
+    let channel_index = match p.get("channel") {
+        None => 0,
+        Some(value) => usize::try_from(value.as_u64().ok_or_else(|| bad(id, "`channel` must be a non-negative integer"))?)
+            .map_err(|_| bad(id, "`channel` is out of range"))?,
+    };
+    let speed = match p.get("speed") {
+        None => 1.0,
+        Some(value) => value.as_f64().filter(|speed| speed.is_finite()).ok_or_else(|| bad(id, "`speed` must be a finite number"))?,
+    };
+    let speed = speed.clamp(0.25, 4.0);
+    let explicit_rate = if p.get("rate").is_some() { Some(ltc_rate(e, p, id)?) } else { None };
+    let max_frames = i64_or(p, "max_frames", 4096).clamp(1, 65_536) as usize;
+
+    let bytes = read_ltc_bytes(&path, MAX_LTC_FILE_BYTES)?;
+    let ext = std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str);
+    // Decoding stops at the import limit, so a capture that is short on bytes but long in samples
+    // (a compressed one) is refused instead of scanned.
+    let opts = craft_audio::DecodeOptions::default().with_max_samples(crate::io::MAX_IMPORT_SAMPLES as u64);
+    let (info, buffer) = craft_audio::decode_with(&bytes, ext, &opts).map_err(|err| match err {
+        craft_audio::AudioError::TooLarge(_) => {
+            EngineError::Io(format!("{path}: too large to read (at most {} samples): {err}", crate::io::MAX_IMPORT_SAMPLES))
+        }
+        _ => EngineError::Io(format!("{path}: {err}")),
+    })?;
+    let channel = buffer
+        .channels
+        .get(channel_index)
+        .ok_or_else(|| bad(id, format!("channel {channel_index} is outside the file's {} channels", buffer.num_channels())))?;
+    let sample_rate = SampleRate::new(info.sample_rate).map_err(|_| bad(id, "the file's sample rate is out of range"))?;
+    let rate = match explicit_rate {
+        Some(rate) => rate,
+        None => {
+            let fallback = if soundcraft_ltc::is_supported(e.session().frame_rate) { e.session().frame_rate } else { FrameRate::Fps30 };
+            detect_ltc_rate(channel, sample_rate, speed, fallback)
+        }
+    };
+
+    let mut decoder = Decoder::new(sample_rate, rate);
+    decoder.set_speed(speed);
+    let mut frames = Vec::new();
+    let mut first = None;
+    let mut last = None;
+    let mut count = 0u64;
+    let mut directions = std::collections::BTreeSet::new();
+    decoder.push(channel, |frame| {
+        count = count.saturating_add(1);
+        first.get_or_insert((frame.timecode, frame.rate));
+        last = Some((frame.timecode, frame.rate));
+        directions.insert(frame.direction.as_str());
+        if frames.len() < max_frames {
+            frames.push(json!({
+                "timecode": frame.timecode.format(frame.rate),
+                "rate": frame.rate.label(),
+                "direction": frame.direction.as_str(),
+                "sample": frame.sample,
+                "parity_ok": frame.parity_ok,
+                "measured_fps": frame.measured_fps,
+            }));
+        }
+    });
+    let status = decoder.status();
+    Ok(json!({
+        "path": path,
+        "sample_rate": info.sample_rate,
+        "channels": info.channels,
+        "frames_seen": count,
+        "first": first.map(|(timecode, rate)| timecode.format(rate)),
+        "last": last.map(|(timecode, rate)| timecode.format(rate)),
+        "rate": status.rate.map(|rate| rate.label()),
+        "directions": directions.into_iter().collect::<Vec<_>>(),
+        "parity_errors": status.parity_errors,
+        "errors": status.errors,
+        "locked": status.locked,
+        "speed": speed,
+        "frames": frames,
+        "truncated": count > max_frames as u64,
+    }))
 }
 
 fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -338,6 +503,32 @@ fn strip_to_template(s: &mut Session) {
     s.edit.selected_sources.clear();
 }
 
+/// Drops the audio, movies and MIDI performances that no clip on any playlist and no plugin of the
+/// session's tracks uses, as for a session made of some of another's tracks.
+fn keep_used_media(s: &mut Session) {
+    let clips: BTreeSet<_> = s.all_clips().map(|c| c.id).collect();
+    let schemes: BTreeSet<_> = s.all_clips().filter_map(|c| c.auto_name).collect();
+    let movies: BTreeSet<_> = s.all_clips().filter_map(|c| c.video_source()).collect();
+    // A warped clip plays a rendered file and goes back to the one it was rendered from.
+    let unwarped = s.all_clips().filter_map(|c| super::clip::warp_original(s, c.id)).map(|(src, ..)| src);
+    let played = s.all_clips().filter_map(|c| c.source()).chain(s.tracks.iter().flat_map(crate::plugin_sources));
+    let audio: BTreeSet<_> = played.chain(unwarped).collect();
+    for src in s.sources.iter().filter(|src| !audio.contains(&src.id)) {
+        // Not `remove`: that hands the audio back, and reads a recording played from disk whole for it.
+        s.pool.discard(src.id);
+    }
+    s.sources.retain(|src| audio.contains(&src.id));
+    s.videos.retain(|v| movies.contains(&v.id));
+    s.midi_originals.retain(|clip, _| clips.contains(&soundcraft_model::ClipId(*clip)));
+    s.auto_names.retain(|id, _| schemes.contains(id));
+    // As when a file is cleared from the Clip List: nothing is left for the room tone to play.
+    if s.room_tone.is_some_and(|t| !audio.contains(&t.source)) {
+        s.room_tone = None;
+    }
+    s.edit.selected_clips.retain(|c| clips.contains(c));
+    s.edit.selected_sources.retain(|f| audio.contains(f));
+}
+
 /// The session the template file at `path` starts, read with the checks and size limit any
 /// session has. It has no clips, media or folder, whatever the file holds. Markers, automation
 /// and the tempo map are kept in samples, so the template's own rate is kept: a different
@@ -360,12 +551,27 @@ fn template_session(path: &str, rate: Option<SampleRate>) -> Result<Session> {
     Ok(s)
 }
 
+/// The folders listed in `media.configure`'s optional parameter `key`.
+#[cfg(any(unix, windows))]
+fn p_paths(params: &Value, key: &str) -> Result<Vec<std::path::PathBuf>> {
+    let list = params.get(key).cloned().unwrap_or_else(|| json!([]));
+    serde_json::from_value(list).map_err(|err| bad("media.configure", format!("`{key}`: {err}")))
+}
+
 #[cfg(any(unix, windows))]
 fn configure_media(e: &mut Engine, params: &Value) -> Result<Value> {
     let settings: crate::managed::Settings = serde_json::from_value(params.clone()).map_err(|err| bad("media.configure", err.to_string()))?;
-    settings.validate()?;
-    e.media_catalog = settings;
-    Ok(json!(&e.media_catalog))
+    let mut old = e.media_catalog.clone();
+    for folder in p_paths(params, "forget_drives")? {
+        old.mounts.remove(&folder);
+    }
+    e.set_media_catalog(settings.replacing(&old)?);
+    let mut set = json!(&e.media_catalog);
+    // Where a drive is mounted can be outside the folders a caller may read.
+    if let Some(set) = set.as_object_mut() {
+        set.remove("mounts");
+    }
+    Ok(set)
 }
 
 #[cfg(any(unix, windows))]
@@ -608,6 +814,31 @@ fn loudness_target(p: &Value) -> Result<Option<crate::io::LoudnessTarget>> {
     Ok(Some(crate::io::LoudnessTarget { lufs: lufs as f32, true_peak_ceiling_db: ceiling as f32 }))
 }
 
+/// The `format` (WAV when left out) and `bit_depth` of an export that writes several files.
+fn encode_options(name: &str, p: &Value, format: Option<&Value>) -> Result<craft_audio::EncodeOptions> {
+    let format_name = match format {
+        None => "wav",
+        Some(value) => value.as_str().ok_or_else(|| bad(name, "`format` must be a string"))?,
+    };
+    let format = craft_audio::encode_format_for(format_name).ok_or_else(|| {
+        let supported = craft_audio::ENCODE_EXTENSIONS.join(", ");
+        bad(name, format!("cannot write `{format_name}` files (supported: {supported})"))
+    })?;
+    Ok(craft_audio::EncodeOptions::new(format).with_bit_depth(bounce_bit_depth(name, p)?))
+}
+
+/// The `bit_depth` of a bounce: 16, 24 (default) or 32 / "32f" (float), as a number or a string.
+/// Any other depth is refused rather than bounced at 24-bit, so a successful bounce has the
+/// depth that was asked for.
+fn bounce_bit_depth(name: &str, p: &Value) -> Result<craft_audio::BitDepth> {
+    match p.get("bit_depth").filter(|b| !b.is_null()).map(|b| b.to_string().trim_matches('"').to_string()).as_deref() {
+        Some("16") => Ok(craft_audio::BitDepth::Int16),
+        None | Some("24") => Ok(craft_audio::BitDepth::Int24),
+        Some("32") | Some("32f") => Ok(craft_audio::BitDepth::Float32),
+        Some(other) => Err(bad(name, format!("bit_depth must be 16, 24, 32 or \"32f\", not {other}"))),
+    }
+}
+
 /// The bounce `file.bounce_mix` runs for `p`, not rendered yet.
 pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     let path = str_param(p, "path").ok_or_else(|| bad("file.bounce_mix", "`path` required"))?.to_string();
@@ -618,11 +849,7 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
         let supported = craft_audio::ENCODE_EXTENSIONS.join(", ");
         bad("file.bounce_mix", format!("cannot write `{format_name}` files (supported: {supported})"))
     })?;
-    let bit_depth = match p.get("bit_depth").map(|b| b.to_string().trim_matches('"').to_string()).as_deref() {
-        Some("16") => craft_audio::BitDepth::Int16,
-        Some("32") | Some("32f") => craft_audio::BitDepth::Float32,
-        _ => craft_audio::BitDepth::Int24,
-    };
+    let bit_depth = bounce_bit_depth("file.bounce_mix", p)?;
     let opts = craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(bool_or(p, "dither", true));
     let normalize = bool_or(p, "normalize", false);
     let fold = fold_down_param(p, "file.bounce_mix")?;
@@ -677,6 +904,7 @@ fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> 
         None => std::env::temp_dir().join(format!("{}.{ext}", crate::io::sanitize_name(&setup.title))).to_string_lossy().to_string(),
     };
     crate::io::write_file(&path, text.as_bytes())?;
+    e.wrote_other_session(std::path::Path::new(&path));
     let measures = parts.iter().map(|p| p.measures.len()).max().unwrap_or(0);
     Ok(json!({"path": path, "parts": parts.len(), "measures": measures}))
 }

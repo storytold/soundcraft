@@ -6,8 +6,8 @@ use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
 use soundcraft_playback::AudioConfig;
-use soundcraft_playback::devices::{AudioSystem, DeviceInfo};
-use std::sync::Arc;
+use soundcraft_playback::devices::{AudioSystem, DeviceInfo, open_name};
+use std::sync::{Arc, OnceLock};
 
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     audio_health(app, ctx);
@@ -292,8 +292,17 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.label(egui::RichText::new(n.start.to_string()).font(mono(11.0)));
                     ui.label(soundcraft_midi::note_name(n.pitch));
                     let mut v = i64::from(n.velocity);
-                    if ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity")).changed() {
-                        let _ = app.engine.execute("midi.note_edit", &json!({"clip": cid.0, "index": i, "velocity": v}));
+                    let velocity = ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
+                    let step = || format!("event_velocity:{}:{i}", cid.0);
+                    if velocity.changed() {
+                        let params = json!({"clip": cid.0, "index": i, "velocity": v});
+                        let _ = app.engine.execute_merged("midi.note_edit", &params, &step());
+                    }
+                    // Selecting typed text with the mouse is a drag too, but not the end of the edit. The step of
+                    // something else, such as an automation pass, goes on.
+                    let ended = velocity.lost_focus() || (velocity.drag_stopped() && !velocity.has_focus());
+                    if ended && app.engine.merge_key() == Some(step().as_str()) {
+                        app.engine.end_merge();
                     }
                     ui.label(n.length.to_string());
                     if crate::widgets::close_button(ui, "Delete note").clicked() {
@@ -381,40 +390,37 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.label(egui::RichText::new(&dir).small());
             });
             ui.separator();
-            // Names stay paths: a name that is not valid Unicode is shown lossily, and opening it says so.
-            let mut entries: Vec<(std::path::PathBuf, String, bool)> = std::fs::read_dir(&dir)
-                .map(|rd| {
-                    rd.flatten()
-                        .filter_map(|e| {
-                            let path = e.path();
-                            let name = e.file_name().to_string_lossy().into_owned();
-                            if name.starts_with('.') {
-                                return None;
-                            }
-                            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
-                            let ext = path.extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-                            (is_dir
-                                || craft_audio::DECODE_EXTENSIONS.contains(&ext.as_str())
-                                || ["mid", "midi", SESSION_EXTENSION].contains(&ext.as_str()))
-                            .then_some((path, name, is_dir))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            entries.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+            let found = workspace_entries(ctx, &dir, read_workspace);
+            match found.as_deref() {
+                None => {
+                    ui.label(egui::RichText::new(crate::localization::text("Reading the folder…")).small());
+                }
+                // A folder that is gone or may not be read is not an empty one.
+                Some(Err(_)) => {
+                    let message = crate::localization::text("The folder can't be read.");
+                    let said = ui.label(egui::RichText::new(message).small());
+                    ui.ctx().accesskit_node_builder(said.id, |node| {
+                        node.set_role(egui::accesskit::Role::Status);
+                        node.set_label(message);
+                        node.set_live(egui::accesskit::Live::Polite);
+                    });
+                }
+                Some(Ok(_)) => {}
+            }
+            let entries = found.as_deref().and_then(|found| found.as_ref().ok());
             egui::ScrollArea::vertical().show(ui, |ui| {
-                for (path, name, is_dir) in entries.into_iter().take(2000) {
-                    let label = if is_dir { format!("📁 {name}") } else { format!("🔊 {name}") };
+                for (path, name, is_dir) in entries.into_iter().flatten().take(2000) {
+                    let label = if *is_dir { format!("📁 {name}") } else { format!("🔊 {name}") };
                     let r = ui.selectable_label(false, label);
                     if r.double_clicked() {
-                        if is_dir {
+                        if *is_dir {
                             // The folder is kept as text in the preferences.
-                            match crate::dialogs::unicode(&path) {
+                            match crate::dialogs::unicode(path) {
                                 Ok(p) => app.ui.workspace_dir = p.to_owned(),
                                 Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
                             }
                         } else {
-                            crate::dialogs::open_path(app, &path);
+                            crate::dialogs::open_path(app, path);
                         }
                     }
                 }
@@ -424,6 +430,98 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
             );
         });
     app.ui.show_workspace = open;
+}
+
+/// What the Workspace window lists of a folder: the path and the name of each entry, and whether it is a folder.
+/// Names stay paths: a name that is not valid Unicode is shown lossily, and opening it says so.
+type WorkspaceEntries = Vec<(std::path::PathBuf, String, bool)>;
+
+/// What a read of a folder found: its entries, or why it could not be read.
+type WorkspaceRead = std::io::Result<WorkspaceEntries>;
+
+/// The folders in `dir`, then the files a session can take in, each by name.
+fn read_workspace(dir: &str) -> WorkspaceRead {
+    let mut entries = WorkspaceEntries::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+        let ext = path.extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+        if is_dir || craft_audio::DECODE_EXTENSIONS.contains(&ext.as_str()) || ["mid", "midi", SESSION_EXTENSION].contains(&ext.as_str()) {
+            entries.push((path, name, is_dir));
+        }
+    }
+    entries.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    Ok(entries)
+}
+
+/// How long the Workspace window shows a folder as it was read, in seconds, before it reads it again.
+const WORKSPACE_TTL: f64 = 2.0;
+
+/// The folder the Workspace window shows, kept between frames.
+#[derive(Clone, Default)]
+struct WorkspaceFolder {
+    dir: String,
+    /// What its last read found, and when that came in (egui's input time).
+    read: Option<(Arc<WorkspaceRead>, f64)>,
+    /// The reads that run, of this folder and of those shown before it. Each fills its slot when it is done.
+    reading: Vec<(String, Arc<OnceLock<Arc<WorkspaceRead>>>)>,
+    /// The number of the last frame that showed the window.
+    frame: u64,
+}
+
+/// What the last read of `dir` found; nothing until its first read is done. `read` runs on a thread of its own, when
+/// the folder changes or the window opens, and again once [`WORKSPACE_TTL`] has passed since the last read came in, so that
+/// a slow drive or a large folder holds up no frame. A folder has one read at a time, however often the window comes back
+/// to it.
+fn workspace_entries(
+    ctx: &egui::Context,
+    dir: &str,
+    read: impl FnOnce(&str) -> WorkspaceRead + Clone + Send + 'static,
+) -> Option<Arc<WorkspaceRead>> {
+    let id = egui::Id::unique("workspace_folder");
+    let (now, frame) = (ctx.input(|i| i.time), ctx.cumulative_frame_nr());
+    let mut folder = ctx.data(|d| d.get_temp::<WorkspaceFolder>(id)).unwrap_or_default();
+    if folder.dir != dir {
+        folder.dir = dir.to_owned();
+        folder.read = None;
+    }
+    // The window was not in the last frame: what is known of the folder may be from long ago.
+    let opened = std::mem::replace(&mut folder.frame, frame).saturating_add(1) < frame;
+    folder.reading.retain(|(of, slot)| {
+        // Looked at once: a read that is done between two looks would be forgotten without being shown.
+        let found = slot.get();
+        if let Some(entries) = found.filter(|_| of == dir) {
+            folder.read = Some((Arc::clone(entries), now));
+        }
+        found.is_none()
+    });
+    let due = opened || folder.read.as_ref().is_none_or(|(_, at)| now - at > WORKSPACE_TTL);
+    if due && folder.reading.iter().all(|(of, _)| of != dir) {
+        let slot = Arc::new(OnceLock::new());
+        let (filled, dir, repaint) = (Arc::clone(&slot), dir.to_owned(), ctx.clone());
+        let work = move || {
+            let _ = filled.set(Arc::new(read(&dir)));
+            repaint.request_repaint();
+        };
+        // Without a thread to spare (the browser has none) it is read on this one.
+        if std::thread::Builder::new().name("workspace-folder".into()).spawn(work.clone()).is_ok() {
+            folder.reading.push((folder.dir.clone(), slot));
+        } else {
+            // `now` is from before this read, which the time until the next one must not count.
+            let began = web_time::Instant::now();
+            work();
+            let came_in = now + began.elapsed().as_secs_f64();
+            folder.read = slot.get().map(|entries| (Arc::clone(entries), came_in));
+        }
+    }
+    let entries = folder.read.as_ref().map(|(entries, _)| Arc::clone(entries));
+    ctx.data_mut(|d| d.insert_temp(id, folder));
+    entries
 }
 
 /// Window Configurations window: capture the current UI state and restore a saved configuration after validating both
@@ -467,10 +565,12 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     crate::docking::validate(&st.docking).and_then(|()| crate::docking::validate_mix(&st.mix_docking))?;
     st.configurations = app.ui.configurations.clone();
     st.theme = app.ui.theme;
+    st.custom_look = app.ui.custom_look.clone();
     // Language is a global preference like the theme: recalling a configuration keeps the current one.
     st.language = app.ui.language;
     st.show_preferences = app.ui.show_preferences;
     st.preferences_page = app.ui.preferences_page;
+    st.show_unavailable_preferences = app.ui.show_unavailable_preferences;
     st.preferences_window_pos = app.ui.preferences_window_pos;
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.show_frame_time = app.ui.show_frame_time;
@@ -482,6 +582,11 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.color_palette_held = app.ui.color_palette_held;
     st.color_palette_target = app.ui.color_palette_target;
     st.color_palette_item = app.ui.color_palette_item;
+    // The person's shortcuts are a preference like the theme, and an open Keyboard Shortcuts dialog stays open with
+    // what Cancel goes back to.
+    st.shortcuts = app.ui.shortcuts.clone();
+    st.shortcut_edit = app.ui.shortcut_edit.clone();
+    st.show_shortcuts = app.ui.show_shortcuts;
     #[cfg(any(unix, windows))]
     {
         st.media_catalog = app.ui.media_catalog.clone();
@@ -494,10 +599,16 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
 }
 
 /// The audio systems as last enumerated (enumerating probes devices: done when the window opens
-/// and on Refresh, not every frame).
-fn audio_systems(ctx: &egui::Context, refresh: bool) -> Arc<Vec<AudioSystem>> {
+/// and on Refresh, not every frame). While the output device has not answered (`blocked`) the audio
+/// system may be stuck, and enumerating asks it on the UI thread: the list as last enumerated, else
+/// none, until the device has answered.
+fn audio_systems(ctx: &egui::Context, refresh: bool, blocked: bool) -> Arc<Vec<AudioSystem>> {
     let id = egui::Id::unique("audio_systems");
-    if !refresh && let Some(s) = ctx.data(|d| d.get_temp::<Arc<Vec<AudioSystem>>>(id)) {
+    let cached = ctx.data(|d| d.get_temp::<Arc<Vec<AudioSystem>>>(id));
+    if blocked {
+        return cached.unwrap_or_default();
+    }
+    if !refresh && let Some(s) = cached {
         return s;
     }
     let s = Arc::new(soundcraft_playback::devices::audio_systems());
@@ -516,7 +627,7 @@ fn chosen_system<'a>(systems: &'a [AudioSystem], cfg: &AudioConfig) -> Option<&'
 
 /// The device a config means (by name, else the system default).
 fn chosen_device<'a>(devices: &'a [DeviceInfo], name: Option<&str>) -> Option<&'a DeviceInfo> {
-    name.and_then(|n| devices.iter().find(|d| d.name == n)).or_else(|| devices.iter().find(|d| d.is_default))
+    name.and_then(|n| soundcraft_playback::devices::saved_device(devices, n)).or_else(|| devices.iter().find(|d| d.is_default))
 }
 
 /// Device picker with a Default entry and channel counts, labelled for accessibility.
@@ -678,7 +789,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     };
     let mut refresh = false;
     let mut apply = false;
-    let systems = audio_systems(ctx, false);
+    let waiting = app.player().is_some_and(soundcraft_playback::Player::output_pending);
+    let systems = audio_systems(ctx, false, waiting);
     win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
         let t = Tokens::current();
         egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
@@ -713,13 +825,17 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Buffer size"));
             // The combo lists standard power-of-two sizes. `setup.playback_engine` does not round
             // onto this list: it keeps any integer 16..=8192, the same as `ui.audio_device`.
-            let buffers = out.map(DeviceInfo::buffer_sizes).unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
+            let session = app.engine.session().sample_rate.hz();
+            let wanted = [draft.sample_rate.unwrap_or(session), session];
+            let buffers = out
+                .map(|d| d.buffer_sizes(d.opening_rate(&wanted).unwrap_or(session)))
+                .unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
             number_combo(ui, "pe-buffer", "Buffer size", &mut draft.buffer_size, &buffers, "samples");
             ui.end_row();
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button(crate::localization::text("Refresh devices")).clicked() {
+            if ui.add_enabled(!waiting, egui::Button::new(crate::localization::text("Refresh devices"))).clicked() {
                 refresh = true;
             }
             let changed = draft != app.ui.audio;
@@ -745,7 +861,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
             ui.label(crate::localization::text("Output"));
             ui.label(app.player().map_or(crate::localization::text("none").to_string(), |p| {
-                if p.silent {
+                if p.output_pending() {
+                    crate::localization::text("device not answering yet (silent clock)").to_string()
+                } else if p.silent {
                     crate::localization::text("no device (silent clock)").to_string()
                 } else {
                     // On the device default, the size it runs at: on Core Audio not always the size
@@ -755,7 +873,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                         (None, Some(n)) => crate::localized_format!("Device default ({} samples)", n),
                         (None, None) => crate::localization::text("default buffer").to_string(),
                     };
-                    crate::localized_format!("{} · {} Hz · {} ch · {}", p.device_name, p.device_rate, p.device_channels, buf)
+                    let name = open_name(&p.device_name, &p.device_id, app.ui.audio.output.as_deref());
+                    crate::localized_format!("{} · {} Hz · {} ch · {}", name, p.device_rate, p.device_channels, buf)
                 }
             }));
             ui.end_row();
@@ -766,9 +885,15 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             }
             ui.label(crate::localization::text("Input"));
             ui.label(app.recorder.as_ref().map_or(crate::localization::text("opened on first record or monitor").to_string(), |r| {
-                crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
+                let name = open_name(&r.device_name, &r.device_id, app.ui.audio.input.as_deref());
+                crate::localized_format!("{} · {} Hz · {} ch", name, r.sample_rate, r.channels)
             }));
             ui.end_row();
+            if let Some(note) = input_buffer_note(app) {
+                ui.label("");
+                ui.label(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
+                ui.end_row();
+            }
             ui.label(crate::localization::text("Latency"));
             ui.label(latency_line(app));
             ui.end_row();
@@ -797,7 +922,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         midi_inputs(app, ui);
     });
     if refresh {
-        audio_systems(ctx, true);
+        audio_systems(ctx, true, waiting);
     }
     if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
         app.ui.status = e;
@@ -833,14 +958,16 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
     serde_json::to_value(load).map_err(|e| e.to_string())
 }
 
-/// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
+/// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices (`systems` is
+/// null while the output device has not answered yet: the audio system may be stuck, so it is not
+/// asked to list them);
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. Always returns the choice, the open device (with the
+/// the choice and reopens the devices. Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
-/// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size,
-/// and the `latency` the backend reports for the output and input (`{samples, ms}` each, the
-/// typical full-period report of the last half to one second; null when nothing was reported, the
-/// report was zero, or the stream was lost).
+/// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size
+/// (`input_buffer_note` for the open input), and the `latency` the backend reports for the output
+/// and input (`{samples, ms}` each, the typical full-period report of the last half to one second;
+/// null when nothing was reported, the report was zero, or the stream was lost).
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut changed = false;
@@ -865,16 +992,23 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     }
     let device = app.player().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
+        json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "pending": pl.output_pending()})
     });
+    let input = app.recorder.as_ref().map(|r| json!({"name": r.device_name, "id": r.device_id}));
     let mut out = json!({
         "config": app.ui.audio,
         "device": device,
+        // The open input: null until the first record or monitor opens it.
+        "input_device": input,
         "buffer_note": buffer_note(app).map(|n| n.english()),
+        "input_buffer_note": input_buffer_note(app).map(|n| n.english()),
         "latency": latency_json(app),
     });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
-        out["systems"] = json!(soundcraft_playback::devices::audio_systems());
+        // Not while the output device has not answered: the audio system may be stuck, and
+        // listing asks it on the UI thread. `systems` is null until the device has answered.
+        let pending = app.player().is_some_and(soundcraft_playback::Player::output_pending);
+        out["systems"] = if pending { Value::Null } else { json!(soundcraft_playback::devices::audio_systems()) };
     }
     Ok(out)
 }
@@ -928,6 +1062,11 @@ fn buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNot
     )
 }
 
+/// The same for the open input.
+fn input_buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNote> {
+    app.recorder.as_ref()?.buffer_note(app.ui.audio.buffer_size)
+}
+
 /// The window's wording of a [`soundcraft_playback::devices::BufferNote`].
 fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
     use soundcraft_playback::devices::BufferNote;
@@ -946,6 +1085,7 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
             crate::localized_format!("The device did not take {} samples; it runs at its default buffer.", want)
         }
         BufferNote::Rounded { want, running } => crate::localized_format!("The device runs at {} samples, not {}.", running, want),
+        BufferNote::Raised { want, used } => crate::localized_format!("The device was opened with {} samples, not {}.", used, want),
     }
 }
 
@@ -953,11 +1093,14 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list);
 /// both go through [`audio_device_command`]. Delay compensation still goes through the engine
 /// command, and only after the device change has been accepted. The result is the open device:
-/// its name, the buffer actually in use (`buffer_size`: the chosen size, or on the device default
-/// the size the open stream runs at, null when it reports none), `buffer_default` (true when the
-/// output is open in Device default mode, with no fixed size chosen), a `buffer_note` when that is
-/// not the chosen size, its sample rate, the reported output and input `latency`, and delay
-/// compensation. `applied` is true only when an audio device is open.
+/// its name, the buffer actually in use (`buffer_size`: the size it was opened with, or on the
+/// device default the size the open stream runs at, null when it reports none), `buffer_default`
+/// (true when the output is open in Device default mode, with no fixed size chosen), a
+/// `buffer_note` when that is not the chosen size (`input_buffer_note` for the open input), its
+/// sample rate, the reported output and input `latency`, and delay compensation. `applied` is
+/// true only when an audio device is open. `pending` is true while the output device has not
+/// answered yet (as in `ui.audio_device`): `applied: false` then is not final, the device is taken
+/// up when it answers.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -990,10 +1133,14 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     };
     Ok(json!({
         "applied": applied,
+        "pending": app.player.as_ref().is_some_and(soundcraft_playback::Player::output_pending),
         "device": device,
+        // Which one is open when two have that name, or when the default replaced the chosen one.
+        "device_id": app.player.as_ref().map(|player| &player.device_id),
         "buffer_size": buffer_size,
         "buffer_default": buffer_default,
         "buffer_note": buffer_note(app).map(|n| n.english()),
+        "input_buffer_note": input_buffer_note(app).map(|n| n.english()),
         "sample_rate": sample_rate,
         "bit_depth": app.engine.session().bit_depth,
         "latency": latency_json(app),
@@ -1087,25 +1234,7 @@ fn lfe_lowpass_row(app: &mut SoundApp, ui: &mut egui::Ui, main: soundcraft_model
 
 /// Setup › Keyboard Shortcuts.
 pub fn shortcuts_window(app: &mut SoundApp, ctx: &egui::Context) {
-    let mut open = app.ui.show_shortcuts;
-    let mac = ctx.os().is_mac();
-    win(ctx, &mut open, "Keyboard Shortcuts", vec2(520.0, 480.0), |ui| {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("sc").num_columns(3).striped(true).show(ui, |ui| {
-                let engine = soundcraft_engine::command_specs().iter().map(|c| (c.shortcut, c.label, c.menu.join(" › ")));
-                let windows = crate::menus::UI_COMMANDS.iter().map(|c| (c.3, c.1, c.2.replace(" > ", " › ")));
-                for (shortcut, label, menu) in engine.chain(windows) {
-                    let Some(shortcut) = shortcut else { continue };
-                    ui.label(egui::RichText::new(crate::shortcuts::display_shortcut(shortcut, mac)).font(mono(11.0)));
-                    ui.label(crate::localization::text(label));
-                    let menu = menu.split(" › ").map(crate::localization::text).collect::<Vec<_>>().join(" › ");
-                    ui.label(egui::RichText::new(menu).small());
-                    ui.end_row();
-                }
-            });
-        });
-    });
-    app.ui.show_shortcuts = open;
+    super::keyboard_shortcuts::show(app, ctx);
 }
 
 /// Clip Effects: per-clip EQ, dynamics and gain (stored as `clip_fx.<clip>.*` values).
@@ -1261,6 +1390,150 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod workspace_tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Holds back the reads that were given it until it is set.
+    type Gate = Arc<OnceLock<()>>;
+
+    /// Frames that show a folder, at times the test sets.
+    #[derive(Default)]
+    struct Frames {
+        ctx: egui::Context,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Frames {
+        /// What a frame at `time` shows of `dir`: here the folder's name and the number of the read that found it.
+        fn at(&self, time: f64, dir: &str, gate: &Gate) -> Option<String> {
+            let (reads, gate, frame) = (Arc::clone(&self.reads), Arc::clone(gate), std::thread::current().id());
+            let read = move |dir: &str| {
+                assert_ne!(std::thread::current().id(), frame, "a frame read the folder itself");
+                let number = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                gate.wait();
+                Ok(vec![(dir.into(), format!("{dir} {number}"), true)])
+            };
+            let mut shown = None;
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut output = self.ctx.run_ui(input, |ui| shown = workspace_entries(ui.ctx(), dir, read.clone()));
+            output.textures_delta.clear();
+            shown.map(|found| found.as_ref().as_ref().unwrap()[0].1.clone())
+        }
+
+        /// A frame at `time` in which the window is closed.
+        fn without_the_window(&self, time: f64) {
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut output = self.ctx.run_ui(input, |_| {});
+            output.textures_delta.clear();
+        }
+
+        /// Waits until `n` reads have begun.
+        fn begun(&self, n: usize) {
+            let give_up = Instant::now() + Duration::from_secs(60);
+            while self.reads.load(Ordering::SeqCst) < n {
+                assert!(Instant::now() < give_up, "read {n} never began");
+                std::thread::yield_now();
+            }
+        }
+
+        /// Frames at `time`, as a host draws them: one whenever a repaint is asked for, until `dir` shows `expected`.
+        fn until(&self, time: f64, dir: &str, gate: &Gate, expected: &str) {
+            let give_up = Instant::now() + Duration::from_secs(60);
+            while self.at(time, dir, gate).as_deref() != Some(expected) {
+                while !self.ctx.has_requested_repaint() {
+                    assert!(Instant::now() < give_up, "{expected}: no repaint was asked for when the read was done");
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    /// The frames between two reads show what the last one found (#924).
+    #[test]
+    fn the_workspace_folder_is_not_read_with_every_frame() {
+        let (frames, open) = (Frames::default(), Gate::new(OnceLock::from(())));
+        frames.until(10.0, "a", &open, "a 1");
+        for i in 0..100 {
+            let time = 10.0 + WORKSPACE_TTL * f64::from(i) / 100.0;
+            assert_eq!(frames.at(time, "a", &open).as_deref(), Some("a 1"));
+        }
+        assert_eq!(frames.reads.load(Ordering::SeqCst), 1, "one read serves all these frames");
+        let later = 10.0 + 2.0 * WORKSPACE_TTL;
+        assert_eq!(frames.at(later, "a", &open).as_deref(), Some("a 1"), "the listing stays while the folder is read again");
+        frames.until(later, "a", &open, "a 2");
+    }
+
+    /// What was found before the window closed may be out of date: it is shown, and the folder is read again at once.
+    #[test]
+    fn a_reopened_workspace_window_reads_its_folder_again() {
+        let (frames, open) = (Frames::default(), Gate::new(OnceLock::from(())));
+        frames.until(10.0, "a", &open, "a 1");
+        frames.without_the_window(10.0);
+        assert_eq!(frames.at(10.0, "a", &open).as_deref(), Some("a 1"));
+        frames.until(10.0, "a", &open, "a 2");
+    }
+
+    /// Frames go on while a folder on a slow drive is read, also those that show another folder by then. Coming back to it
+    /// starts no second read beside the one that still runs (#924).
+    #[test]
+    fn a_frame_does_not_wait_for_the_workspace_folder() {
+        let (frames, open, closed) = (Frames::default(), Gate::new(OnceLock::from(())), Gate::default());
+        for i in 0..10 {
+            assert_eq!(frames.at(f64::from(i), "slow", &closed), None);
+        }
+        frames.begun(1);
+        frames.until(10.0, "quick", &open, "quick 2");
+        assert_eq!(frames.at(10.0, "slow", &closed), None, "the other folder's files are not shown as this one's");
+        closed.set(()).unwrap();
+        frames.until(10.0, "slow", &closed, "slow 1");
+        assert_eq!(frames.reads.load(Ordering::SeqCst), 2);
+    }
+
+    /// The window shows what the read finds: folders, then the files a session can take in.
+    #[test]
+    fn the_workspace_window_lists_folders_and_the_files_a_session_takes_in() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Takes")).unwrap();
+        for name in ["Bass.wav", "Notes.txt"] {
+            std::fs::write(dir.path().join(name), []).unwrap();
+        }
+        let h = window_showing(dir.path());
+        let top = |label: &str| h.query_by_label(label).map(|entry| entry.rect().top());
+        assert!(top("📁 Takes").unwrap() < top("🔊 Bass.wav").unwrap());
+        assert_eq!(top("🔊 Notes.txt"), None);
+    }
+
+    /// A folder can go away while its row is still listed; opening it then must not show an empty folder.
+    #[test]
+    fn the_workspace_window_says_when_a_folder_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = |h: &Harness<'_, SoundApp>| h.query_by_label("The folder can't be read.").is_some();
+        assert!(!said(&window_showing(dir.path())), "an empty folder can be read");
+        assert!(said(&window_showing(&dir.path().join("Gone"))));
+    }
+
+    /// The Workspace window on `dir`, once the folder has been read.
+    fn window_showing(dir: &std::path::Path) -> Harness<'static, SoundApp> {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.show_workspace = true;
+        app.ui.workspace_dir = dir.to_str().unwrap().to_owned();
+        // The bundled fonts, all a test has, lack the ⬆ of the button.
+        let builder = Harness::builder().allow_missing_glyphs().with_context_setup(crate::framework::install_headless);
+        let mut h = builder.build_ui_state(|ui, app| workspace(app, ui.ctx()), app);
+        let give_up = Instant::now() + Duration::from_secs(60);
+        while h.query_by_label("Reading the folder…").is_some() {
+            assert!(Instant::now() < give_up, "the folder's content never came");
+            h.step();
+        }
+        h
     }
 }
 
