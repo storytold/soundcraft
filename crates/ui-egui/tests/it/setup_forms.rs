@@ -666,13 +666,18 @@ fn typing_the_shown_offset_again_changes_nothing() {
     assert_eq!(h.state_mut().run("setup.video_sync_offset", json!({})).unwrap()["samples"], 1.0, "typed {shown}");
 }
 
-/// Typing the shown timecode again moves nothing in any spelling the command takes: here the insertion point lies between
-/// two frames, so sending the timecode would move the session start.
+/// Typing the shown timecode again moves nothing in any spelling the command takes, zero with a minus among them: here the
+/// insertion point lies between two frames, so sending the timecode would move the session start.
 #[test]
 fn typing_the_shown_timecode_again_changes_nothing() {
-    let spellings: [fn(&str) -> String; 3] = [str::to_owned, |shown| shown.replace(':', "."), |shown| shown.trim_start_matches("00:").to_owned()];
-    for spelling in spellings {
-        let mut h = position_form(0, 480_100, |_| {});
+    let spellings: [(i64, fn(&str) -> String); 4] = [
+        (480_100, str::to_owned),
+        (480_100, |shown| shown.replace(':', ".")),
+        (480_100, |shown| shown.trim_start_matches("00:").to_owned()),
+        (100, |zero| format!("-{zero}")),
+    ];
+    for (at, spelling) in spellings {
+        let mut h = position_form(0, at, |_| {});
         let before = h.state().engine.session().timecode_start;
         let typed = spelling(&focused_value(&h));
         type_over(&mut h, &typed);

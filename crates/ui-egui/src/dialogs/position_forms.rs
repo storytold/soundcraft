@@ -64,6 +64,12 @@ pub(super) fn open(s: &Session, id: &str, document_epoch: u64) -> Option<Dialog>
     Some(Dialog::Position(PositionForm { form, opened: value.clone(), value, document_epoch, refusal: None }))
 }
 
+/// The timecode `text` names, None when it names none. Zero with a minus is zero.
+fn timecode(text: &str) -> Option<Timecode> {
+    let t = Timecode::parse(text).ok()?;
+    Some(Timecode { negative: t.negative && [t.hours, t.minutes, t.seconds, t.frames] != [0; 4], ..t })
+}
+
 impl PositionForm {
     /// The command OK runs: the key of its shared dialog.
     pub(super) fn command(&self) -> &'static str {
@@ -141,7 +147,7 @@ impl PositionForm {
     fn unchanged(&self) -> bool {
         match (&self.value, &self.opened) {
             (FieldValue::Text(typed), FieldValue::Text(shown)) if self.form.key == "timecode" && typed.contains([':', ';', '.']) => {
-                Timecode::parse(typed).ok() == Timecode::parse(shown).ok()
+                timecode(typed) == timecode(shown)
             }
             (value, opened) => value == opened,
         }
