@@ -509,7 +509,8 @@ fn a_missing_plugin_is_noticed_wherever_the_render_plays_it() {
     assert_eq!(left_out(&s), None);
 }
 
-/// A frozen track plays its render in the freeze of its return, and that can go on after a long gap.
+/// A frozen track plays its render in the freeze of its return, and that can go on after a long gap:
+/// a render in memory, and one read from its file.
 #[test]
 fn a_late_echo_of_a_frozen_track_is_in_the_freeze_of_its_return() {
     let mut s = Session::default();
@@ -526,9 +527,45 @@ fn a_late_echo_of_a_frozen_track_is_in_the_freeze_of_its_return() {
     let echo = [vec![0.01; 24_000], vec![0.0; 9 * LEN as usize], vec![0.01; 24_000]].concat();
     let render = source(&mut s, 903, vec![echo; 2]);
     set_frozen_source(&mut s, t, Some(render));
+    let mut from_file = s.clone();
+    let format = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    let path = std::env::temp_dir().join(format!("soundcraft-late-echo-{}.wav", std::process::id()));
+    std::fs::write(&path, craft_audio::encode(&s.pool.get(render).unwrap().buffer, &format).unwrap()).unwrap();
+    from_file.pool.insert(render, soundcraft_mix::open_streamed(&path, 48_000, 0).unwrap().unwrap());
     let range = Range::new(0, 11 * LEN);
     let live = render_range(&s, range, 1024);
     assert!(live[0][9 * LEN as usize..].iter().any(|x| x.abs() > 0.005));
-    freeze(&mut s, verb);
-    assert!(difference(&live, &render_range(&s, range, 1024)) < 1e-4);
+    for mut s in [s, from_file] {
+        freeze(&mut s, verb);
+        assert!(difference(&live, &render_range(&s, range, 1024)) < 1e-4);
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// Only a plugin that is played can ring on: a bypassed one's tail must not add to the render.
+#[test]
+fn a_bypassed_plugins_tail_does_not_make_the_render_longer() {
+    let mut s = Session::default();
+    let hit = source(&mut s, 902, vec![vec![0.5; 24_000]; 2]);
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let clip = s.new_clip_id();
+    let tr = s.track_mut(t).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(clip, "hit", hit, 0, 0, 24_000));
+    let blocks = |s: &Session| {
+        let mut r = FreezeRender::new(s, t).unwrap();
+        let mut n = 0;
+        r.step(|| {
+            n += 1;
+            true
+        })
+        .unwrap();
+        n
+    };
+    let none = blocks(&s);
+    s.track_mut(t).unwrap().mixer.inserts[0] = insert("mod_delay", &[("time", 2000.0), ("feedback", 90.0), ("mix", 0.0)]);
+    let played = blocks(&s);
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = true;
+    let bypassed = blocks(&s);
+    assert!(played > none, "the test plugin says that it rings on");
+    assert_eq!(bypassed, none);
 }

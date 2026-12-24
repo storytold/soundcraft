@@ -215,6 +215,13 @@ impl SoundApp {
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
         }
+        // One from a script or an agent, while the window renders another: it would read the plugins'
+        // states, which the running one no longer compares with.
+        if id == "track.freeze" && self.freeze.is_some() && !self.freeze_storing {
+            let refused = crate::localization::text("Finish or cancel the freeze first").to_string();
+            self.ui.say(refused.clone());
+            return Err(refused);
+        }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
                 self.document_command_status = None;
@@ -245,7 +252,7 @@ impl SoundApp {
             self.capture_plugin_states_of(&slots);
         }
         let mut params = params;
-        if id == "track.freeze" && self.freeze.is_none() {
+        if id == "track.freeze" && !self.freeze_storing {
             params = soundcraft_engine::freeze::with_value(&self.engine, params);
             if let Err(e) = self.capture_plugin_states_to_freeze(&params) {
                 self.ui.say(e.clone());

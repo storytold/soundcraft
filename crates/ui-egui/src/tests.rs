@@ -4142,3 +4142,35 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
     assert_eq!(cutoff(&part), Some(440.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A plugin can give other settings each time it is asked, with nobody touching it.
+#[test]
+fn an_autosave_during_a_freeze_does_not_stop_it() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-freeze-autosave-{}", std::process::id()));
+    let mut e = soundcraft_engine::demo::demo_engine();
+    e.execute("mix.insert", &json!({"track": "Kick", "slot": "a", "plugin": "gain"})).unwrap();
+    let kick = e.session().track_by_name("Kick").unwrap().id;
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let gives = |app: &SoundApp, state: &'static [u8]| {
+        app.player.as_ref().unwrap().set_state_reader(kick, 0, Box::new(move || Some(state.to_vec())));
+    };
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    app.autosave_dir = Some(dir.clone());
+    gives(&app, b"settings");
+    let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+    h.run_steps(1);
+    let app = h.state_mut();
+    crate::freeze::start(app, json!({"tracks": ["Kick"]}));
+    assert!(app.freeze.is_some(), "{}", app.ui.status);
+    gives(app, b"settings, with an automated knob elsewhere");
+    app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
+    for _ in 0..100_000 {
+        if h.state().freeze.is_none() {
+            break;
+        }
+        h.step();
+    }
+    let app = h.state();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(app.engine.session().track(kick).unwrap().frozen, "{}", app.ui.status);
+}

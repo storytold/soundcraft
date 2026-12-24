@@ -178,6 +178,7 @@ impl SoundApp {
             video: video_track::VideoPool::default(),
             bounce: None,
             freeze: None,
+            freeze_storing: false,
             imports: import::Imports::default(),
             #[cfg(any(unix, windows))]
             media: Default::default(),

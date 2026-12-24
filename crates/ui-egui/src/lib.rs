@@ -848,6 +848,8 @@ pub struct SoundApp {
     pub bounce: Option<soundcraft_engine::io::Bounce>,
     /// The Freeze in progress, rendered a slice per frame, and what it was asked for.
     pub(crate) freeze: Option<(soundcraft_engine::freeze::FreezeJob, serde_json::Value)>,
+    /// That Freeze is rendered and being stored: the only `track.freeze` that may run beside it.
+    pub(crate) freeze_storing: bool,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
     #[cfg(any(unix, windows))]

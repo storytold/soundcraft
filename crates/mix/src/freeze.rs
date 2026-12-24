@@ -296,7 +296,9 @@ impl FreezeRender {
             // A track of notes plays later than its clips by its MIDI Track Offset.
             let late = super::midi::midi_offset(&session, t).max(0);
             // One that is frozen plays its render, which may ring long after its clips.
-            let render = frozen_source(&session, t).and_then(|id| session.pool.get(id)).map_or(0, |a| i64::try_from(a.frames()).unwrap_or(i64::MAX));
+            let render = frozen_source(&session, t)
+                .and_then(|id| session.pool.get(id))
+                .map_or(0, |a| i64::try_from(crate::source_frames(a)).unwrap_or(i64::MAX));
             t.clips().iter().map(Clip::end).max().unwrap_or(0).saturating_add(late).max(points).max(render)
         };
         let end = through.iter().filter_map(|id| session.track(*id)).map(last).max().unwrap_or(0);
@@ -352,9 +354,14 @@ impl FreezeRender {
     /// How long it must have been quiet for the sound to be over: longer with a plugin that says it
     /// can go on after a pause, like a long echo. Some say that they never end.
     fn quiet(&self) -> usize {
-        let strips = self.render.eng.strips.values().filter(|s| !s.plays_frozen);
-        let tail = strips.flat_map(|s| s.instrument.iter().chain(s.plugins.iter().flatten())).map(|p| p.plugin.tail_samples());
-        self.quiet.saturating_add(tail.fold(0, usize::saturating_add).min(self.longest_tail))
+        let played = self.session.tracks.iter().filter_map(|t| Some((t, self.render.eng.strips.get(&t.id).filter(|s| !s.plays_frozen)?)));
+        let plugins = played.flat_map(|(t, s)| {
+            // A bypassed or inactive insert is not run, so nothing of it rings.
+            let inserts = t.mixer.inserts.iter().zip(&s.plugins).filter(|(i, _)| i.as_ref().is_some_and(|i| i.active && !i.bypass));
+            s.instrument.iter().chain(inserts.filter_map(|(_, slot)| slot.as_ref()))
+        });
+        let tail = plugins.map(|p| p.plugin.tail_samples()).fold(0, usize::saturating_add);
+        self.quiet.saturating_add(tail.min(self.longest_tail))
     }
 
     /// Whether some of the audio read so far could not be read from its file, and so was silent.

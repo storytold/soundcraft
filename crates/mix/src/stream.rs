@@ -1594,6 +1594,58 @@ mod tests {
         (block * STREAM_BLOCK as u64) as i64
     }
 
+    /// A soloed track makes a frozen return play live. When the solo ends, the return's delays are
+    /// filled from its render, which can be further back than the block before the playhead.
+    #[test]
+    fn a_frozen_return_keeps_what_its_delays_need_while_it_plays_live() {
+        struct Late(Box<dyn soundcraft_dsp::Plugin>);
+        impl soundcraft_dsp::Plugin for Late {
+            fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+                self.0.info()
+            }
+            fn prepare(&mut self, sr: f32, block: usize, ch: usize) {
+                self.0.prepare(sr, block, ch);
+            }
+            fn reset(&mut self) {
+                self.0.reset();
+            }
+            fn set_param(&mut self, id: &str, v: f32) -> bool {
+                self.0.set_param(id, v)
+            }
+            fn param(&self, id: &str) -> Option<f32> {
+                self.0.param(id)
+            }
+            fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+                self.0.process(io, frames);
+            }
+            fn latency(&self) -> usize {
+                3 * STREAM_BLOCK
+            }
+        }
+        let dir = Scratch::new("frozen-return");
+        let (mut s, st) = shared_source(&dir, 60);
+        let vox = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let verb = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+        let slot = s.track_mut(vox).unwrap();
+        slot.mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:test.late"));
+        slot.mixer.solo = true;
+        crate::set_frozen_source(&mut s, verb, Some(SourceId(7)));
+        let _paused = lock(&st.gate);
+        on_audio_thread(move || {
+            let mut eng = crate::MixEngine::new(48_000.0, 512);
+            eng.set_external_instances(true);
+            let mut gain = soundcraft_dsp::create("gain").unwrap();
+            gain.prepare(48_000.0, 512, 1);
+            eng.adopt(vec![crate::PreparedInstance { track: vox, slot: 0, id: "clap:test.late".into(), ch: 1, plugin: Box::new(Late(gain)) }]);
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            for n in 0..3 {
+                eng.render(&s, block_offset(50) + 512 * n, 512, &mut out);
+            }
+        });
+        let want = st.wanted();
+        assert!((47..=51).all(|b| want.contains(&b)), "{want:?}");
+    }
+
     /// Clips of one source playing in the same block each keep their read-ahead: one clip's
     /// hint does not push another's out. The clips are further apart than one clip's read-ahead,
     /// so each block wanted comes from its own clip's hint.

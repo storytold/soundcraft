@@ -54,8 +54,10 @@ fn finish(h: &mut Harness<'_, SoundApp>) {
 fn freeze_shows_its_progress_and_is_one_undo_step() {
     let mut h = harness();
     freeze_from_menu(&mut h);
-    let refused = h.state_mut().run("session.new", json!({})).unwrap_err();
-    assert!(refused.contains("freeze"), "{refused}");
+    for (id, params) in [("session.new", json!({})), ("track.freeze", json!({"tracks": ["Snare"], "value": true}))] {
+        let refused = h.state_mut().run(id, params).unwrap_err();
+        assert!(refused.contains("freeze"), "{refused}");
+    }
     finish(&mut h);
     assert_eq!(frozen(&h).len(), 2, "{}", h.state().ui.status);
     assert_eq!(h.get_by_label("Freeze for Kick").accesskit_node().toggled(), Some(Toggled::True));

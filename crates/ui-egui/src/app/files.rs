@@ -53,7 +53,10 @@ impl SoundApp {
             return;
         }
         self.last_autosave = Some(std::time::Instant::now());
-        self.capture_plugin_states();
+        // A freeze under way renders the settings read when it began, and is refused when they change.
+        if self.freeze.is_none() {
+            self.capture_plugin_states();
+        }
         self.autosave_to(&dir);
     }
 

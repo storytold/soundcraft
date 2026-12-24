@@ -1,5 +1,5 @@
 //! Track > Freeze renders a slice per frame behind a progress window, as Bounce Mix does. The tracks
-//! change only when all of them are rendered, in one undo step, so Cancel leaves nothing behind.
+//! change only when all of them are rendered, in one undo step, so Cancel leaves them as they were.
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold};
@@ -77,8 +77,10 @@ pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
         p.insert("value".into(), json!(true));
     }
     app.engine.offer_freeze(rendered);
-    // (`app.freeze` is still set: the plugins' states are not read again, so they are the ones rendered)
+    // The plugins' states are not read again for it, so they are the ones rendered.
+    app.freeze_storing = true;
     let done = app.run(FREEZE, params);
+    app.freeze_storing = false;
     app.freeze = None;
     if let Ok(r) = done {
         let tracks = r["tracks"].as_array().map_or(0, Vec::len);

@@ -778,6 +778,11 @@ impl MixEngine {
                 // It may play again in any block, when a solo or its live input ends.
                 if let Some(audio) = &st.frozen {
                     stream::hint_audio(audio, pos);
+                    // Then its delays are filled with what came before, as far back as they are long.
+                    let behind = st.bus_latency.saturating_add(st.latency).saturating_add(st.align.len);
+                    if behind > stream::STREAM_BLOCK {
+                        stream::hint_audio(audio, pos.saturating_sub_unsigned(behind as u64));
+                    }
                 }
             }
             st.plays_frozen = frozen;
