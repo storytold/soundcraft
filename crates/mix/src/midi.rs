@@ -161,6 +161,13 @@ impl ClipNotes {
         &self.pitches
     }
 
+    /// The [`super::strip::place`] of each list it keeps.
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> [(usize, usize); 3] {
+        use super::strip::place;
+        [place(&self.pitches), place(&self.events), place(&self.strikes)]
+    }
+
     pub(crate) fn clear(&mut self) {
         self.pitches.clear();
         self.ends.fill(None);
