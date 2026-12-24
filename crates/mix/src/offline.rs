@@ -285,24 +285,21 @@ fn render_selected_clips(s: &Session, track: TrackId, range: Range, only: Option
 pub struct PreFader {
     /// Planar, in the track's channel format.
     pub audio: Vec<Vec<f32>>,
-    /// The delay taken off the head of the render: that of the first block while Delay Compensation is on, else 0.
-    pub head: Samples,
     /// `(from, by)`: from sample `from` of the audio on, it is `by` samples behind the timeline. The first is at 0 and
     /// each further one is a change of the delay of the instrument and inserts. With Delay Compensation off `by` is
-    /// that delay; with it on, how far the delay is from [`PreFader::head`].
+    /// that delay; with it on, how far the delay is from that of the first block, which is taken off the head.
     pub late: Vec<(Samples, Samples)>,
 }
 
 /// Render one track through its inserts (pre-fader) — Commit / Freeze.
 pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreFader {
-    let mut head = 0;
     let mut late: Vec<(Samples, Samples)> = Vec::new();
     let mut audio = render_in_memory(&pre_fader_session(s, track), None, range, 1024, |render, before| {
         // A block that ends inside the head that is taken off left nothing in the audio.
         if render.done <= render.latency {
             return;
         }
-        head = Samples::try_from(render.latency).unwrap_or(Samples::MAX);
+        let head = Samples::try_from(render.latency).unwrap_or(Samples::MAX);
         let age = match render.eng.strips.get(&track).map(|strip| strip.send_post_age) {
             Some(SignalAge::Known(age)) => Samples::try_from(age).unwrap_or(Samples::MAX),
             _ => 0,
@@ -319,19 +316,7 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
         let g = std::f32::consts::SQRT_2;
         audio = vec![l.iter().map(|x| x * g).collect()];
     }
-    PreFader { audio, head, late }
-}
-
-/// How long Delay Compensation makes the tracks of the mix of `s` wait at the start of the timeline: as long as the
-/// slowest of them needs. 0 while it is off.
-pub fn compensation_delay(s: &Session) -> Samples {
-    if !s.edit.delay_compensation {
-        return 0;
-    }
-    // One block: it settles the latency of the plugins, as for a render.
-    let mut first = RangeRender::new(s, None, Range::new(0, 1024), 1024);
-    first.next_block(s);
-    Samples::try_from(first.eng.track_latency).unwrap_or(Samples::MAX)
+    PreFader { audio, late }
 }
 
 /// The session in which only `track` plays, and only up to its fader.

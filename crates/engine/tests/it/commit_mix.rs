@@ -50,7 +50,11 @@ fn far_apart(a: &Engine, b: &Engine) -> bool {
 }
 
 fn far_apart_in_blocks(a: &Engine, b: &Engine, block: usize) -> bool {
-    let mix = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, FRAMES as i64), block).concat();
+    let mix = |e: &Engine| {
+        let mix = soundcraft_mix::render_range(e.session(), Range::new(0, FRAMES as i64), block).concat();
+        assert!(mix.iter().all(|x| x.is_finite()), "a sample that is no number differs from nothing");
+        mix
+    };
     mix(a).iter().zip(mix(b)).any(|(a, b)| (a - b).abs() > 1e-3)
 }
 
@@ -116,8 +120,8 @@ fn the_sends_sound_the_same_after_commit_without_delay_compensation() {
     }
 }
 
-/// Behind a late insert the mixer reads the curves of a track early. With the insert in the clip it no longer does, so
-/// Commit moves their points.
+/// The mixer reads a curve where the sound comes from on the timeline, and that is where the sound is in the new clip. So
+/// the points stay where they were drawn. Without Delay Compensation the clip is late, and they move along.
 #[test]
 fn the_curves_sound_the_same_after_commit_behind_a_late_insert() {
     // Steep, so that a few samples are heard.
@@ -132,8 +136,7 @@ fn the_curves_sound_the_same_after_commit_behind_a_late_insert() {
         ("pan", steps("pan", -1.0, 1.0)),
         ("send level", steps("send_a_level", -60.0, 6.0)),
     ];
-    // The Compressor's lookahead makes a track 64 samples late: as many as the mixer reads pan in steps of, and as the
-    // blocks here, once in each of which it reads a send level.
+    // The Compressor's lookahead makes a track 64 samples late: as many as the mixer reads pan in steps of.
     let late = |track: &str, slot: usize, param: &str| {
         [
             ("mix.insert", json!({"track": track, "slot": slot, "plugin": "compressor"})),
@@ -155,10 +158,14 @@ fn the_curves_sound_the_same_after_commit_behind_a_late_insert() {
             run(&mut before, steps);
             let mut after = Engine::new(before.session().clone());
             run(&mut after, &[("track.commit", json!({"tracks": committed}))]);
-            assert!(
-                !far_apart_in_blocks(&before, &after, 64),
-                "{what}, {committed:?}, Band late: {band_is_late}, compensation: {delay_compensation}"
-            );
+            let case = format!("{what}, {committed:?}, Band late: {band_is_late}, compensation: {delay_compensation}");
+            assert!(!far_apart_in_blocks(&before, &after, 64), "{case}");
+            let drawn = |e: &Engine, name: &str| {
+                let track = e.session().tracks.iter().find(|t| t.name == name).unwrap();
+                track.automation.iter().find(|lane| lane.points[0].at > 0).unwrap().points.iter().map(|p| p.at).collect::<Vec<_>>()
+            };
+            let late = if delay_compensation { 0 } else { 64 };
+            assert_eq!(drawn(&after, "Vox.cm"), drawn(&before, "Vox").iter().map(|at| at + late).collect::<Vec<_>>(), "{case}");
         }
     }
 }
@@ -186,6 +193,12 @@ fn the_curves_follow_a_delay_that_changes_along_the_timeline() {
                 point("send_a_pan", 3_201, 1.0),
                 point("send_a_mute", 0, 0.0),
                 point("send_a_mute", 3_500, 1.0),
+                point("volume", 2_500, 0.0),
+                point("volume", 2_501, -20.0),
+                point("plugin:255:trim", 2_700, 0.0),
+                point("plugin:255:trim", 2_701, 6.0),
+                point("mute", 0, 0.0),
+                point("mute", 3_800, 1.0),
             ],
         );
         let mut after = Engine::new(before.session().clone());
@@ -266,4 +279,20 @@ fn a_track_that_was_committed_is_not_committed_again() {
     assert_eq!(out["tracks"], json!([]));
     assert_eq!(e.session().tracks.len(), tracks);
     assert!(!soundcraft_mix::solo_mutes(e.session(), e.session().tracks.iter().find(|t| t.name == "Band").unwrap()));
+}
+
+/// What moves the other tracks of its group moves the new track, too, and not only the old one, which is hidden.
+#[test]
+fn a_committed_track_stays_in_its_group() {
+    let mut e = session(ChannelFormat::Mono);
+    run(
+        &mut e,
+        &[
+            ("track.group", json!({"tracks": ["Vox", "Band"], "attributes": ["volume"]})),
+            ("track.commit", json!({"tracks": ["Vox"]})),
+            ("mix.volume", json!({"track": "Band", "db": -6.0})),
+        ],
+    );
+    let volume = |name: &str| e.session().tracks.iter().find(|t| t.name == name).unwrap().mixer.volume_db;
+    assert_eq!((volume("Band"), volume("Vox.cm")), (-6.0, -6.0));
 }

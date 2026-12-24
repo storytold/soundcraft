@@ -152,11 +152,6 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     Ok(true)
 }
 
-/// The mixer reads these behind Delay Compensation, so when they act depends on the slowest track of the mix.
-fn read_behind_compensation(param: &AutoParam) -> bool {
-    matches!(param, AutoParam::Pan(_) | AutoParam::SendLevel(_))
-}
-
 /// Move the curve of `lane` along with the sound it acts on. Each `(from, by)` holds from sample `from` to the next one's:
 /// there the lane takes the value that it had `by` samples earlier. The first is at 0. What ends up before 0 or past
 /// the end of the timeline is cut off there, so that no two points come to the same time.
@@ -194,61 +189,8 @@ fn move_curve(lane: &mut AutomationLane, moves: &[(Samples, Samples)]) {
     lane.points = moved;
 }
 
-/// Commit the inserts of each of `tracks` into a new audio track (Track › Commit). Returns the new tracks.
-pub fn commit_tracks(e: &mut Engine, tracks: &[TrackId]) -> Result<Vec<TrackId>> {
-    let mut committed = Vec::new();
-    for &t in tracks {
-        committed.extend(commit_track(e, t)?);
-    }
-    follow_compensation(e, &committed);
-    Ok(committed.iter().map(|c| c.track).collect())
-}
-
-/// A new track of a Commit, and the delay that its clip is made of (see [`soundcraft_mix::PreFader`]).
-struct Committed {
-    track: TrackId,
-    head: Samples,
-    late: Vec<(Samples, Samples)>,
-}
-
-/// Move the curves that are read behind Delay Compensation. That is known only now that all of the Commit is done: the
-/// tracks wait for the slowest one, which may have been committed.
-fn follow_compensation(e: &mut Engine, committed: &[Committed]) {
-    let s = e.session();
-    let routed = |c: &Committed| {
-        s.track(c.track).is_some_and(|t| t.automation.iter().any(|lane| read_behind_compensation(&lane.param) && !lane.points.is_empty()))
-    };
-    let delayed = committed.iter().any(|c| c.head != 0 || c.late.iter().any(|&(_, by)| by != 0));
-    // Without Delay Compensation nothing waits, and these curves act where they did.
-    if !s.edit.delay_compensation || !delayed || !committed.iter().any(routed) {
-        return;
-    }
-    // How long the tracks wait now, and how long they waited for a track other than the one at hand.
-    let now = soundcraft_mix::compensation_delay(s);
-    let waited: Vec<Samples> =
-        (0..committed.len()).map(|i| committed.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, c)| c.head).fold(now, Samples::max)).collect();
-    let s = e.session_mut();
-    for (c, waited) in committed.iter().zip(waited) {
-        let mut moves: Vec<(Samples, Samples)> = c
-            .late
-            .iter()
-            .enumerate()
-            .map(|(i, &(from, late))| {
-                let own = c.head.saturating_add(late);
-                let by = own.min(waited).saturating_sub(c.head).saturating_sub(waited.saturating_sub(now));
-                // The mixer reads these `now` samples behind the clip.
-                (if i == 0 { 0 } else { from.saturating_add(now) }, by)
-            })
-            .collect();
-        moves.dedup_by_key(|&mut (_, by)| by);
-        let Some(track) = s.track_mut(c.track) else { continue };
-        for lane in track.automation.iter_mut().filter(|lane| read_behind_compensation(&lane.param)) {
-            move_curve(lane, &moves);
-        }
-    }
-}
-
-fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<Committed>> {
+/// Commit a track's inserts into a new audio track (Track › Commit).
+pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
     // A MIDI track with an instrument of its own sounds as an instrument track does.
@@ -278,10 +220,10 @@ fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<Committed>> {
         return Err(too_long());
     }
     let range = Range::new(0, end);
-    let (mut head, mut late) = (0, Vec::new());
+    let mut late = Vec::new();
     let audio = render_track_checked(s, t, range, &tr.name, |s, t, range| {
         let render = soundcraft_mix::render_track_pre_fader(s, t, range);
-        (head, late) = (render.head, render.late);
+        late = render.late;
         render.audio
     })?;
     if audio.len() != fmt.channels() || audio.iter().any(|channel| channel.len() != frames) {
@@ -290,16 +232,10 @@ fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<Committed>> {
     let name = format!("{}.cm", tr.name);
     let (mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
     automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
-    // The curves stay on the same sound. The mixer reads the pan and mute of sends where the sound comes from
-    // (docs/send-automation.md), which it can't tell from a clip, so they move by how late the clip is. Volume, trim
-    // and mute it reads at the fader, behind the inserts: they move by what was taken off the head of the clip.
+    // The mixer reads a curve where its sound comes from on the timeline (docs/send-automation.md). Where the clip is
+    // late against the timeline it can't tell that any more, so the points go with the sound.
     for lane in &mut automation {
-        match lane.param {
-            AutoParam::SendPan(_) | AutoParam::SendMute(_) => move_curve(lane, &late),
-            // See `follow_compensation`.
-            _ if read_behind_compensation(&lane.param) => {}
-            _ => move_curve(lane, &[(0, head.saturating_neg())]),
-        }
+        move_curve(lane, &late);
     }
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
     let s = e.session_mut();
@@ -320,11 +256,15 @@ fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<Committed>> {
             pl.clips.push(Clip::audio(cid, name, src, 0, 0, range.len()));
         }
     }
+    // What moves the other tracks of a group moves the new track in place of the old one, which is hidden now.
+    for group in s.groups.iter_mut().filter(|g| g.members.contains(&t)) {
+        group.members.push(nt);
+    }
     if let Some(old) = s.track_mut(t) {
         old.inactive = true;
         old.hidden = true;
     }
-    Ok(Some(Committed { track: nt, head, late }))
+    Ok(Some(nt))
 }
 
 pub fn sanitize_name(n: &str) -> String {
