@@ -108,7 +108,14 @@ pub fn tool_definitions() -> Vec<Value> {
             // A saved template is a session file read from disk, as `open_session` reads one.
             Effect::Files,
         ),
-        tool("open_session", "Open Session", "Open a .scraft session file.", json!({"path": {"type": "string"}}), &["path"], Effect::Files),
+        tool(
+            "open_session",
+            "Open Session",
+            "Open a .scraft session file (replace: true to discard unsaved changes in the open session).",
+            json!({"path": {"type": "string"}, "replace": {"type": "boolean"}}),
+            &["path"],
+            Effect::Files,
+        ),
         tool(
             "save_session",
             "Save Session",
