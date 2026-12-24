@@ -347,6 +347,27 @@ fn a_saved_template_starts_a_new_session_headless() {
     assert!(missing.stderr.contains("cannot use the template"), "{}", missing.stderr);
 }
 
+/// Opened by a relative path or by its bare name while its audio is away, and saved into another folder, a session still
+/// names the file it had, so it finds it once it is back.
+#[test]
+fn a_session_saved_elsewhere_finds_audio_that_was_missing_then() {
+    let dir = sandbox("save-elsewhere");
+    let import = r#"file.import_audio={"path":"in.wav"}"#;
+    let ok = |folder: &str, args: &[&str]| {
+        let got = invoke(&dir.join(folder), args);
+        assert_eq!(got.code, 0, "{args:?}: {}", got.stderr);
+        got
+    };
+    ok("", &["run", "--cmd", "track.new", "--cmd", import, "--save", "a/s.scraft"]);
+    let (audio, away) = (dir.join("a/Audio Files"), dir.join("away"));
+    for (folder, old, new) in [("", "a/s.scraft", "b/s.scraft"), ("a", "s.scraft", "../c/s.scraft")] {
+        std::fs::rename(&audio, &away).unwrap();
+        assert!(ok(folder, &["run", "--in", old, "--save", new]).stderr.contains("missing"));
+        std::fs::rename(&away, &audio).unwrap();
+        assert_eq!(ok(folder, &["run", "--in", new, "--inspect"]).stderr, "", "{new}");
+    }
+}
+
 #[test]
 fn run_imports_a_midi_file_and_bounces_audible_wav() {
     let dir = sandbox("midi-wav");
@@ -537,6 +558,38 @@ fn an_output_that_is_an_input_is_refused_before_any_work() {
     );
 }
 
+/// Writing over another hard link would replace that name only and leave the input as it was.
+#[test]
+fn an_in_place_output_that_is_another_hard_link_to_the_input_is_refused() {
+    let dir = sandbox_with_session("in-place-hard-link");
+    std::fs::hard_link(dir.join("in.wav"), dir.join("hard.wav")).unwrap();
+    std::fs::hard_link(dir.join("s.scraft"), dir.join("hard.scraft")).unwrap();
+    let (wav, session) = (std::fs::read(dir.join("in.wav")).unwrap(), std::fs::read(dir.join("s.scraft")).unwrap());
+    assert_usage_error(
+        &invoke(&dir, &["convert", "in.wav", "hard.wav", "--rate", "44100", "--in-place"]),
+        "<OUT> hard.wav is another hard link to the <IN> file",
+    );
+    for save in ["hard.scraft", "hard"] {
+        assert_usage_error(
+            &invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", save, "--in-place"]),
+            "--save hard.scraft is another hard link to the --in session",
+        );
+    }
+    // The input's file name in another folder is another name too.
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    std::fs::hard_link(dir.join("s.scraft"), dir.join("sub/s.scraft")).unwrap();
+    assert_usage_error(
+        &invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "sub/s.scraft", "--in-place"]),
+        "--save sub/s.scraft is another hard link to the --in session",
+    );
+    assert_eq!(std::fs::read(dir.join("in.wav")).unwrap(), wav);
+    assert_eq!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
+    // The input's own name is still replaced, though the file has a second one.
+    let got = invoke(&dir, &["run", "--in", "s.scraft", "--cmd", "track.new", "--save", "./s.scraft", "--in-place"]);
+    assert_eq!(got.code, 0, "{}", got.stderr);
+    assert_ne!(std::fs::read(dir.join("s.scraft")).unwrap(), session);
+}
+
 /// `--save s` writes `s.scraft`, so that is the file that may not be the session.
 #[test]
 fn a_save_without_its_extension_is_refused_too_when_it_would_replace_the_session() {
@@ -601,6 +654,23 @@ fn in_place_replaces_the_input_and_other_files_are_still_replaced() {
     let got = invoke(&dir, &["run", "--in", "s.scraft", "--save", "other.scraft"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
     assert_eq!(next_track("other.scraft"), "track.new: {\"tracks\":[2]}\n");
+}
+
+/// The input's own name is known by its path, even in a folder that can be written but not listed.
+#[cfg(unix)]
+#[test]
+fn an_in_place_output_in_an_unreadable_folder_is_still_the_input() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = sandbox("in-place-unreadable");
+    let private = dir.join("private");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::rename(dir.join("in.wav"), private.join("in.wav")).unwrap();
+    std::fs::hard_link(private.join("in.wav"), dir.join("hard.wav")).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let got = invoke(&dir, &["convert", "private/in.wav", "private/in.wav", "--rate", "44100", "--in-place"]);
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(got.code, 0, "{}", got.stderr);
+    assert_eq!(rate_of(&dir, "private/in.wav"), 44_100);
 }
 
 /// A write that fails leaves the input as it was: the new bytes go to a new file first.

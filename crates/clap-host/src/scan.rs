@@ -13,12 +13,23 @@ const MAX_ENTRIES: usize = 100_000;
 /// The standard CLAP search locations for this OS (existing or not), followed by every entry
 /// of the `CLAP_PATH` environment variable.
 pub fn default_search_paths() -> Vec<PathBuf> {
-    let mut v = os_search_paths(
-        std::env::var_os("HOME").map(PathBuf::from),
-        std::env::var_os("COMMONPROGRAMFILES").map(PathBuf::from),
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
-    );
-    if let Some(cp) = std::env::var_os("CLAP_PATH") {
+    search_paths(|k| std::env::var_os(k), true)
+}
+
+/// Only the entries of `CLAP_PATH`: what the registry scans once a test harness has turned the
+/// system folders off (`set_system_folders(false)`).
+pub fn env_search_paths() -> Vec<PathBuf> {
+    search_paths(|k| std::env::var_os(k), false)
+}
+
+/// The search list with the environment given; the standard locations only if `system_folders`.
+fn search_paths(env: impl Fn(&str) -> Option<std::ffi::OsString>, system_folders: bool) -> Vec<PathBuf> {
+    let mut v = if system_folders {
+        os_search_paths(env("HOME").map(PathBuf::from), env("COMMONPROGRAMFILES").map(PathBuf::from), env("LOCALAPPDATA").map(PathBuf::from))
+    } else {
+        Vec::new()
+    };
+    if let Some(cp) = env("CLAP_PATH") {
         v.extend(std::env::split_paths(&cp).filter(|p| !p.as_os_str().is_empty()));
     }
     v
@@ -227,7 +238,34 @@ mod tests {
         } else {
             assert_eq!(v, vec![PathBuf::from("/home/u/.clap"), PathBuf::from("/usr/lib/clap"), PathBuf::from("/usr/local/lib/clap")]);
         }
-        assert!(default_search_paths().len() >= v.len().saturating_sub(1));
+        let env = |k: &str| match k {
+            "HOME" => Some("/home/u".into()),
+            "COMMONPROGRAMFILES" => Some("C:/CPF".into()),
+            "LOCALAPPDATA" => Some("C:/LAD".into()),
+            _ => None,
+        };
+        assert_eq!(search_paths(env, true), v);
+    }
+
+    /// The roots a scan reads: the system folders unless a test harness turned them off, and
+    /// `CLAP_PATH` either way. No environment variable turns them off, so a debug app started from
+    /// a shell that exported the old test switch still finds its plugins.
+    #[test]
+    fn only_the_harness_switch_leaves_out_the_system_folders() {
+        let extra = std::env::join_paths(["/opt/clap-a", "/opt/clap-b"]).unwrap();
+        let env = |k: &str| match k {
+            "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("1".into()),
+            "HOME" => Some("/home/u".into()),
+            "COMMONPROGRAMFILES" => Some("C:/CPF".into()),
+            "LOCALAPPDATA" => Some("C:/LAD".into()),
+            "CLAP_PATH" => Some(extra.clone()),
+            _ => None,
+        };
+        let only_path = vec![PathBuf::from("/opt/clap-a"), PathBuf::from("/opt/clap-b")];
+        let system = os_search_paths(Some("/home/u".into()), Some("C:/CPF".into()), Some("C:/LAD".into()));
+        assert!(!system.is_empty());
+        assert_eq!(search_paths(env, true), [system, only_path.clone()].concat());
+        assert_eq!(search_paths(env, false), only_path);
     }
 
     #[test]
