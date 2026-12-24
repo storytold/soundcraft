@@ -6,6 +6,7 @@
 mod common;
 
 fn main() {
+    soundcraft_vst3_host::register_ui_thread();
     // nextest lists custom-harness tests with `--list`; each binary here is one test.
     if std::env::args().any(|a| a == "--list") {
         println!("editor_main_thread: test");
@@ -13,16 +14,9 @@ fn main() {
     }
     let dir = common::fixture_dir();
     let gain = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Gain").expect("fixture").id;
+    choice_labels_off_the_main_thread_are_replaced(&gain);
     let mut p = soundcraft_vst3_host::instantiate_plugin(&gain).expect("instantiate");
-    // Editor windows are hosted on macOS, Windows and X11 (Linux, BSDs); elsewhere the probe reports "unsupported".
-    if cfg!(any(target_os = "macos", windows, unix)) {
-        assert_eq!(p.editor_size(), Ok((320, 240)));
-    } else {
-        assert!(p.editor_size().is_err());
-    }
-    // A resizable view: user resizes of the host window are negotiated with the view.
-    assert_eq!(p.editor_resize(640, 480), Ok(Some((640, 480))), "a size the view accepts stands");
-    assert_eq!(p.editor_resize(50, 2000), Ok(Some((200, 900))), "checkSizeConstraint clamps the request");
+    the_view_is_probed_and_resizes_within_its_constraints(&mut p);
     let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
     assert!(!ed.is_open());
     assert_eq!(ed.idle().len(), 1, "the fixture's setup edit");
@@ -39,9 +33,55 @@ fn main() {
     assert_eq!(ed.value_text("7", 1.5), None);
     assert_eq!(ed.value_text("3", 1.0), None);
     assert_eq!(ed.value_text("nope", 0.5), None);
+    assert!((soundcraft_dsp::Plugin::value_from_text(&mut p, "13", "-6.0 dB").unwrap_or(-1.0) - 0.375).abs() < 1e-6);
+    assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", "bad"), None);
+    // The fixture's text for "Level" has no unit, and its parser does not strip "dB". The host
+    // appends the unit on the way out and takes that one suffix back off on the way in.
+    let shown = soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375).expect("level text");
+    assert_eq!(shown, "\u{2212}6.0 dB");
+    let back = soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &shown).expect("round trip");
+    assert!((back - 0.375).abs() < 1e-6, "{shown} -> {back}");
+    assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &"x".repeat(257)), None, "over 256 scalars is refused before the plugin parse");
+    assert_eq!(ed.value_from_text("13", &"x".repeat(257)), None, "over 256 scalars is refused before the editor parse");
+    // The editor handle parses every mapping (not only the identity display) and reads the live
+    // value, on the main thread, through the same controller. It strips one appended unit too.
+    assert!((ed.value_from_text("13", "-6.0 dB").unwrap_or(-1.0) - 0.375).abs() < 1e-6);
+    let editor_back = ed.value_from_text("13", &shown).expect("editor round trip");
+    assert!((editor_back - back).abs() < 1e-6, "{shown} -> {editor_back}");
+    assert_eq!(ed.value_from_text("13", "bad"), None);
+    assert!((ed.param("7").unwrap_or(-1.0) - 1.5).abs() < 1e-6);
     drop(p);
     assert_eq!(ed.value_text("13", 0.375), None, "the plugin is gone");
+    assert_eq!(ed.param("7"), None, "the plugin is gone");
+    assert_eq!(ed.value_from_text("13", "-6.0 dB"), None, "the plugin is gone");
     assert!(!ed.is_open());
     assert!(ed.open().is_err(), "the plugin is gone");
     println!("editor_main_thread: ok");
+}
+
+/// The view's size is probed without a window, and a resize is negotiated with the view.
+fn the_view_is_probed_and_resizes_within_its_constraints(p: &mut soundcraft_vst3_host::Vst3Plugin) {
+    // Editor windows are hosted on macOS, Windows and X11 (Linux, BSDs); elsewhere the probe reports "unsupported".
+    if cfg!(any(target_os = "macos", windows, unix)) {
+        assert_eq!(p.editor_size(), Ok((320, 240)));
+    } else {
+        assert!(p.editor_size().is_err());
+    }
+    // A resizable view: user resizes of the host window are negotiated with the view.
+    assert_eq!(p.editor_resize(640, 480), Ok(Some((640, 480))), "a size the view accepts stands");
+    assert_eq!(p.editor_resize(50, 2000), Ok(Some((200, 900))), "checkSizeConstraint clamps the request");
+}
+
+/// The first introspection runs off the main thread, where the controller's text cannot be read:
+/// its choice labels are step numbers, and that info must not stay cached. The main thread, and
+/// every thread after it, gets the plugin's own labels.
+fn choice_labels_off_the_main_thread_are_replaced(gain: &str) {
+    let mode_labels = || soundcraft_vst3_host::plugin_info(gain).expect("info").param("3").expect("mode").choices.to_vec();
+    let off_main = std::thread::scope(|s| s.spawn(mode_labels).join().expect("off-main lookup"));
+    if cfg!(any(target_os = "macos", windows, unix)) {
+        assert_eq!(off_main, ["0", "1", "2"], "off the main thread the labels cannot be read");
+    }
+    assert_eq!(mode_labels(), ["A", "B", "C"], "the main thread reads the plugin's choice text");
+    let again = std::thread::scope(|s| s.spawn(mode_labels).join().expect("off-main lookup"));
+    assert_eq!(again, ["A", "B", "C"], "once read on the main thread, every thread gets the real labels");
 }

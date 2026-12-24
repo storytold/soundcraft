@@ -49,9 +49,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+mod activation;
 mod bundle;
 mod events;
 mod gui;
+pub(crate) use gui::on_main_thread;
 mod host;
 mod instance;
 /// The timers and descriptors a plugin registered through `clap.timer-support` and

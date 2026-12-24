@@ -3,6 +3,28 @@ use super::{Plugin, SampleSource, Session, TrackId, main_channels};
 use soundcraft_model::{Insert, SourceId};
 use std::sync::Arc;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PLUGIN_FACTORIES: std::cell::RefCell<std::collections::HashMap<String, Box<dyn Fn() -> Box<dyn Plugin>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Installs a factory for one test plugin id on this thread (tests use it to observe plugins
+/// created inside `sync`, which they cannot adopt before the sync happens).
+#[cfg(test)]
+pub(crate) fn register_test_plugin(id: &str, factory: impl Fn() -> Box<dyn Plugin> + 'static) {
+    TEST_PLUGIN_FACTORIES.with(|factories| {
+        factories.borrow_mut().insert(id.to_string(), Box::new(factory));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn unregister_test_plugin(id: &str) {
+    TEST_PLUGIN_FACTORIES.with(|factories| {
+        factories.borrow_mut().remove(id);
+    });
+}
+
 /// Slot index used for a track's instrument plugin in [`InstanceSpec`] and [`PreparedInstance`]
 /// (insert slots use their index).
 pub const INSTRUMENT_SLOT: usize = usize::MAX;
@@ -12,6 +34,18 @@ pub fn is_third_party(id: &str) -> bool {
     id.starts_with(soundcraft_clap_host::ID_PREFIX)
         || id.starts_with(soundcraft_vst3_host::ID_PREFIX)
         || id.starts_with(soundcraft_au_host::ID_PREFIX)
+}
+
+/// Whether a hosted plugin can parse parameter text on this thread. CLAP and VST3 parsers are
+/// main-thread only; Audio Units and built-in processors parse anywhere.
+pub fn param_text_on_this_thread(id: &str) -> bool {
+    if id.starts_with(soundcraft_clap_host::ID_PREFIX) {
+        soundcraft_clap_host::param_text_on_this_thread()
+    } else if id.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+        soundcraft_vst3_host::param_text_on_this_thread()
+    } else {
+        true
+    }
 }
 
 /// Whether an insert's instance is made off the audio thread in realtime use: a hosted third-party
@@ -145,13 +179,18 @@ impl PluginFailures {
 }
 
 /// A built-in plugin, else a hosted CLAP plugin (`clap:<id>`).
-fn create_plugin(id: &str) -> Option<Box<dyn Plugin>> {
+pub(crate) fn create_plugin(id: &str) -> Option<Box<dyn Plugin>> {
     // Tests never load real plug-ins; adopt a fake instead. Scanning the machine's plug-in folders
     // loads every installed plug-in in-process, and some never unload, so a test that reached the
     // real hosts would hang on a developer machine (CI has none installed).
     #[cfg(test)]
-    if is_third_party(id) {
-        return None;
+    {
+        if let Some(p) = TEST_PLUGIN_FACTORIES.with(|factories| factories.borrow().get(id).map(|factory| factory())) {
+            return Some(p);
+        }
+        if is_third_party(id) {
+            return None;
+        }
     }
     soundcraft_dsp::create(id)
         .or_else(|| soundcraft_clap_host::create(id))
