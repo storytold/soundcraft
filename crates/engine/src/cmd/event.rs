@@ -279,7 +279,7 @@ fn insert_time(e: &mut Engine, p: &Value) -> Result<Value> {
 /// the whole number of ticks between `upto` and `to`. The clips move by the exact number of samples: when the edit is
 /// not on a tick, a moved change can be up to about one tick (some 25 samples at 120 bpm and 48 kHz) off the music it
 /// moves with.
-fn move_tempo_and_meter(s: &mut Session, from: Samples, upto: Samples, to: Samples) -> std::result::Result<(), TimeError> {
+pub(super) fn move_tempo_and_meter(s: &mut Session, from: Samples, upto: Samples, to: Samples) -> std::result::Result<(), TimeError> {
     let (map, sr) = (&mut s.tempo, s.sample_rate);
     let (from, upto) = (map.samples_to_ticks(from, sr), map.samples_to_ticks(upto, sr));
     let (bpm, meter) = (map.tempo_at_tick(upto), map.meter_at_tick(upto));

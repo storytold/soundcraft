@@ -309,6 +309,7 @@ impl SoundApp {
                     "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     "edit.fades_create" => self.report_fades(&v),
+                    "event.move_song_start" => self.report_song_start(&v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
@@ -373,6 +374,17 @@ impl SoundApp {
             self.ui.announce_status();
         } else if count("shortened") > 0 {
             self.ui.status = crate::localization::text("Crossfade shortened to the audio both clips have past the boundary").to_string();
+            self.ui.announce_status();
+        }
+    }
+
+    /// Says when moving the song start back took changes away with the time before the new start.
+    fn report_song_start(&mut self, v: &Value) {
+        if v["changes_lost"] == true {
+            self.ui.status = crate::localization::text(
+                "The time taken away had tempo, meter, key or automation changes in it, and they went with it. Undo brings them back.",
+            )
+            .to_string();
             self.ui.announce_status();
         }
     }
