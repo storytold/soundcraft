@@ -462,6 +462,35 @@ fn elastic_properties_stays_open_with_the_reason_when_the_command_refuses_the_ra
     assert!(length(h.state(), clips[0]) < original);
 }
 
+/// The demo's kick is three clips, each starting where the one before ends.
+#[test]
+fn elastic_properties_stays_open_when_the_longer_clips_would_cover_each_other() {
+    let mut clips = Vec::new();
+    let mut h = harness(|app| {
+        polyphonic(app, "Kick");
+        clips = app.engine.session().track_by_name("Kick").unwrap().clips().iter().map(|c| c.id).collect();
+        app.run("edit.select", json!({"clips": clips})).unwrap();
+        menus::invoke_menu(app, "clip.elastic_properties", "Clip > Elastic Properties");
+    });
+    let before = h.state().engine.session().to_json().unwrap();
+    let steps = h.state().engine.undo_history().len();
+    type_over(&mut h, "2");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().engine.session().to_json().unwrap(), before, "no clip is cut or gone");
+    assert_eq!(h.state().engine.undo_history().len(), steps, "there is nothing to undo");
+    assert_eq!(h.state().dialogs.open_name(), Some("elastic_properties"), "the dialog stays open");
+    let names = names_under(&h, "Elastic Properties");
+    assert!(names.iter().any(|(_, name)| name.contains("cover each other") && !name.contains("clip.")), "it says why: {names:?}");
+    assert!(heard(&h, "cover each other"), "a screen reader hears why");
+
+    assert_eq!(focused_name(&h).as_deref(), Some("Stretch ratio"), "another ratio can be typed right away");
+    type_over(&mut h, "0.5");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "a ratio that leaves them room goes through");
+    let ratios: Vec<_> = clips.iter().map(|id| soundcraft_engine::cmd::elastic_ratio(h.state().engine.session(), *id)).collect();
+    assert_eq!(ratios, [Some(0.5); 3]);
+}
+
 /// Undo and another session close the dialog, and a menu item can open another one in its place.
 #[test]
 fn elastic_properties_takes_the_reason_for_a_refused_ratio_with_it_however_it_closes() {
