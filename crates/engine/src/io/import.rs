@@ -529,10 +529,13 @@ pub(crate) fn soundtrack_name(path: &str) -> String {
 /// Reads the movie at `path` and prepares it for a session at `rate`. Thread-safe and slow (the whole file is
 /// read and its soundtrack decoded): run it off the UI thread. Fails only when the file cannot be read.
 pub fn prepare_movie(path: &str, rate: u32) -> Result<PreparedMovie> {
-    // Taken before the read: a file that changes while it is read has another stamp when it is placed.
+    // The file's name and stamp are taken before the read, name first: a file that changes while it is read has
+    // another stamp when it is placed, and a link pointed at another file meanwhile names another file by then, so
+    // the bytes read are never offered under the name of a file they are not of.
+    let key = super::file_key(Path::new(path));
     let stamp = super::movie_stamp(Path::new(path));
     let bytes = read_file(path)?;
-    Ok(PreparedMovie { stamp, ..prepare_movie_bytes(path, bytes, rate) })
+    Ok(PreparedMovie { key, stamp, ..prepare_movie_bytes(path, bytes, rate) })
 }
 
 /// [`prepare_movie`] for a movie already in memory.
