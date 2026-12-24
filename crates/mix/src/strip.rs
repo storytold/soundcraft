@@ -10,7 +10,7 @@ use super::{
     db_to_gain,
 };
 use soundcraft_dsp::ParamAdmission;
-use soundcraft_model::{AutomationLane, INSTRUMENT_AUTO_SLOT};
+use soundcraft_model::{AutomationLane, INSTRUMENT_AUTO_SLOT, SEND_SLOTS};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -140,6 +140,8 @@ pub(crate) struct Strip {
     /// The level the faders ended the previous block on, so a fader move between blocks ramps
     /// across the next block instead of stepping. `None` before the first block.
     pub(crate) fader_db: Option<FaderEnd>,
+    /// The same for the fader of each send ([`super::automation::send_fader`]).
+    pub(crate) send_faders: [Option<(BusId, f32)>; SEND_SLOTS],
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
     clipbuf: Vec<Vec<f32>>,
@@ -287,6 +289,12 @@ impl DelayLine {
 }
 
 impl Strip {
+    /// The next block doesn't follow on the last one, so a fader moved meanwhile starts at its new level, instead of ramping to it.
+    pub(crate) fn forget_faders(&mut self) {
+        self.fader_db = None;
+        self.send_faders = [None; SEND_SLOTS];
+    }
+
     /// Empty the delay-compensation lines (no allocation), so what they hold is never played: the live input of a track that stopped hearing it.
     pub(crate) fn forget_delay(&mut self) {
         self.align.clear();
@@ -311,6 +319,7 @@ impl Strip {
             clock: Clock::from(0),
             gr: 0.0,
             fader_db: None,
+            send_faders: [None; SEND_SLOTS],
             clip_fx: HashMap::new(),
             clipbuf: Vec::new(),
             latency: 0,

@@ -52,6 +52,14 @@ transport is stopped, the sound is the live input, and the lanes are read at the
 Fader and send levels written during playback are stored by the same clock (`StripMeter::late`),
 so a move comes back with the sound it was applied to.
 
+## Moving the fader
+
+A send's fader that is moved during playback gets to its new level over the next block, linearly
+in dB, as the track's fader does. It starts at its own level in the first block after the transport
+was moved, and when it wasn't in its slot, went to another bus or was on an inactive track in the
+block before. A move made while the send is muted isn't heard later. With automation of its level,
+the send follows the curve alone.
+
 ## Routing compatibility
 
 Without a qualifying pan lane, routing uses the current static matrix. Mono sends retain their

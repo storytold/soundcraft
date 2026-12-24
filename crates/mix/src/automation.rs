@@ -1,5 +1,5 @@
 use super::send_automation::Clock;
-use super::{AutoParam, Range, Samples, Session, TICKS_PER_QUARTER, Track, Transport, db_to_gain};
+use super::{AutoParam, BusId, Range, Route, Samples, Session, TICKS_PER_QUARTER, Track, Transport, db_to_gain};
 use soundcraft_dsp::MIN_DB;
 use soundcraft_model::AutomationLane;
 
@@ -288,26 +288,61 @@ pub(crate) fn pan_segment(t: &Track, clock: Clock, start: usize, frames: usize) 
     (at.max(clock.start), start.saturating_add(left).min(frames))
 }
 
-/// The gain of a send for the block of `frames` that `clock` reads. Automation that moves within the block comes along instead,
-/// for [`with_level`]: the gain is 1 then.
-pub(crate) fn send_gain(t: &Track, i: usize, base: f32, clock: Clock, frames: usize) -> (f32, Option<Level<'_>>) {
-    match send_level_ramp(t, i, clock, frames) {
-        Some(level) => (1.0, Some(level)),
-        None => (db_to_gain(send_level(t, i, base, clock.at(0))), None),
-    }
+/// The bus that the send in slot `i` goes to and the level of its fader, when it is the fader that sets the level.
+pub(crate) fn send_fader(t: &Track, i: usize) -> Option<(BusId, f32)> {
+    let send = t.mixer.sends.get(i)?.as_ref()?;
+    let Route::Bus(bus) = send.target else { return None };
+    send_lane(t, i).is_none().then_some((bus, send.level_db))
+}
+
+/// What goes on top of the level of a send whose fader moved to `now` since the previous block, when it was at `before`
+/// ([`send_fader`]): as on a track ([`fader_ramp`]), the level goes from there to the new one over this block. A send that
+/// wasn't in its slot then, or that went to another bus, starts at its own level.
+pub(crate) fn send_ramp(before: &mut Option<(BusId, f32)>, now: Option<(BusId, f32)>, frames: usize) -> Option<Level<'static>> {
+    // An empty block renders nothing, so it must not consume a pending ramp.
+    let last = frames.checked_sub(1)?;
+    let ((from, was), (to, is)) = std::mem::replace(before, now).zip(now)?;
+    let start = was - is;
+    // A one-frame block has no room for a ramp, so the new level applies at once.
+    (from == to && start != 0.0 && start.is_finite() && last > 0).then_some(Level::Ramp { last, start, end: 0.0 })
+}
+
+/// The gain of a send for the block of `frames` that `clock` reads. A level that moves within the block, by automation or by
+/// the `ramp` of its fader, comes along instead, for [`with_level`]: the gain is 1 then.
+pub(crate) fn send_gain<'a>(
+    t: &'a Track,
+    i: usize,
+    base: f32,
+    ramp: Option<Level<'a>>,
+    clock: Clock,
+    frames: usize,
+) -> (f32, Option<[Level<'a>; 2]>) {
+    let moving = ramp.map(|ramp| [Level::Fixed(base), ramp]).or_else(|| Some([send_level_ramp(t, i, clock, frames)?, Level::Fixed(0.0)]));
+    if moving.is_some() { (1.0, moving) } else { (db_to_gain(send_level(t, i, base, clock.at(0))), None) }
 }
 
 /// What a send taps, with a level that moves within the block on a copy of it in `buf`.
-pub(crate) fn with_level<'a>(level: Option<Level<'_>>, clock: Clock, frames: usize, tap: &'a [Vec<f32>], buf: &'a mut [Vec<f32>]) -> &'a [Vec<f32>] {
+pub(crate) fn with_level<'a>(
+    level: Option<[Level<'_>; 2]>,
+    clock: Clock,
+    frames: usize,
+    tap: &'a [Vec<f32>],
+    buf: &'a mut [Vec<f32>],
+) -> &'a [Vec<f32>] {
     let Some(level) = level else { return tap };
-    copy_with_gain(&[level], clock, frames, crate::SEND_LEVEL_MAX_DB, tap, buf);
+    copy_with_gain(&level, clock, frames, crate::SEND_LEVEL_MAX_DB, tap, buf);
     buf.get(..tap.len()).unwrap_or_default()
+}
+
+/// The automation that sets the level of the send in slot `i`, when the track reads it and there is some.
+fn send_lane(t: &Track, i: usize) -> Option<&AutomationLane> {
+    t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0))).filter(|lane| t.mixer.automation_mode.reads() && !lane.points.is_empty())
 }
 
 /// The automation of a send's level, when it moves within the block of `frames` that `clock` reads. Otherwise [`send_level`]
 /// holds for the whole block.
 fn send_level_ramp(t: &Track, i: usize, clock: Clock, frames: usize) -> Option<Level<'_>> {
-    let lane = t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0))).filter(|_| t.mixer.automation_mode.reads())?;
+    let lane = send_lane(t, i)?;
     let level = Level::Lane(lane, 0.0);
     let (first, last) = (clock.at(0), clock.at(frames.saturating_sub(1)));
     let (from, to) = (lane.points.partition_point(|p| p.at <= first), lane.points.partition_point(|p| p.at <= last));
@@ -321,11 +356,5 @@ fn send_level_ramp(t: &Track, i: usize, clock: Clock, frames: usize) -> Option<L
 }
 
 pub(crate) fn send_level(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
-    if t.mixer.automation_mode.reads()
-        && let Some(l) = t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0)))
-        && !l.points.is_empty()
-    {
-        return l.value_at(pos, base).clamp(soundcraft_dsp::MIN_DB, crate::SEND_LEVEL_MAX_DB);
-    }
-    base
+    send_lane(t, i).map_or(base, |l| l.value_at(pos, base).clamp(soundcraft_dsp::MIN_DB, crate::SEND_LEVEL_MAX_DB))
 }
