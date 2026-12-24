@@ -109,7 +109,8 @@ fn same_content(a: &Clip, b: &Clip) -> bool {
 }
 
 fn same_material(a: &Clip, b: &Clip) -> bool {
-    a.length == b.length && (a.loop_id.is_some() && a.loop_id == b.loop_id || same_content(a, b))
+    // Copies of a loop that an import brought to another tempo or sample rate can differ by a sample.
+    if a.loop_id.is_some() && a.loop_id == b.loop_id { a.length.abs_diff(b.length) <= 1 } else { a.length == b.length && same_content(a, b) }
 }
 
 /// Whether `short` is the last iteration of `full`'s loop, cut short at its end. It shares the loop,

@@ -205,3 +205,24 @@ fn absurd_beats_and_performances_in_a_clip_group_do_no_harm() {
         assert!(note.start < i64::MAX && note.length > 0);
     }
 }
+
+/// At another tempo the copies of a loop can differ by a sample. They are still one loop.
+#[test]
+fn a_midi_loop_in_a_clip_group_is_still_a_loop_at_another_tempo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.scgrp");
+    let mut e = Engine::default();
+    let track = e.execute("track.new", &json!({"kind": "midi"})).unwrap()["tracks"][0].clone();
+    let clip = e.execute("midi.new_clip", &json!({"track": track, "start": 0, "length": 96_000})).unwrap()["clip"].clone();
+    e.execute("clip.loop", &json!({"clips": [clip], "count": 4})).unwrap();
+    let ids: Vec<ClipId> = e.session().tracks[0].clips().iter().map(|c| c.id).collect();
+    export(&mut e, &path, &ids);
+
+    for bpm in [60.0, 97.0, 133.0] {
+        let mut n = Engine::default();
+        n.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+        let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+        let first = placed(&n, &r)[0].id.0;
+        assert_eq!(n.execute("clip.unloop", &json!({"clips": [first]})).unwrap()["copies"], 3, "{bpm} BPM");
+    }
+}
