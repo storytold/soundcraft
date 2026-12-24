@@ -808,7 +808,8 @@ mod tests {
             let path = format!("Event > Tempo Operations > {leaf}");
             let id = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()).unwrap();
             crate::menus::invoke_menu(&mut app, &id, &path);
-            assert!(app.ui.show_tempo_ops, "{leaf}");
+            assert!(std::mem::take(&mut app.ui.show_tempo_ops), "{leaf}");
+            assert!(crate::menus::invoke_shortcut_dialog(&mut app, &id) && app.ui.show_tempo_ops, "{leaf} from a shortcut");
             assert_eq!(tempo_ops_apply(&app.ops.tempo_curve, 100.0, 120.0).0, command);
             assert_eq!(app.engine.undo_history().len(), before, "nothing changes before Apply");
             let mut h = egui_kittest::Harness::builder()
